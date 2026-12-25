@@ -8,7 +8,7 @@ import {
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
   canPinProjectThreadHelper, canTalkInProjectHelper, canViewProjectHelper,
-  getProjectRoleHelper, getThreadAccessHelper,
+  getProjectRoleHelper, getThreadAccessHelper, sameIdentity,
 } from './studioPermissions';
 import { computeWakePlan, parseIdentityAddress } from './wakePlan';
 
@@ -94,40 +94,45 @@ export function useStudioDerived({
     [projectsById],
   );
 
+  const isTargetSiteAdmin = useCallback(
+    (targetAddr?: string) => isSiteAdmin && (targetAddr === undefined || sameIdentity(targetAddr, viewer)),
+    [isSiteAdmin, viewer],
+  );
+
   const getThreadAccess = useCallback(
     (thread: Thread, viewerAddr?: string): ThreadAccessInfo =>
       getThreadAccessHelper(
         thread,
         thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
         viewerAddr ?? viewer,
-        isSiteAdmin,
+        isTargetSiteAdmin(viewerAddr),
       ),
-    [isSiteAdmin, projectsById, viewer],
+    [isTargetSiteAdmin, projectsById, viewer],
   );
 
   const canViewProject = useCallback(
-    (project: Project, viewerAddr?: string) => canViewProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
-    [isSiteAdmin, viewer],
+    (project: Project, viewerAddr?: string) => canViewProjectHelper(project, viewerAddr ?? viewer, isTargetSiteAdmin(viewerAddr)),
+    [isTargetSiteAdmin, viewer],
   );
 
   const canTalkInProject = useCallback(
-    (project: Project, viewerAddr?: string) => canTalkInProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
-    [isSiteAdmin, viewer],
+    (project: Project, viewerAddr?: string) => canTalkInProjectHelper(project, viewerAddr ?? viewer, isTargetSiteAdmin(viewerAddr)),
+    [isTargetSiteAdmin, viewer],
   );
 
   const canManageProject = useCallback(
-    (project: Project, viewerAddr?: string) => canManageProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
-    [isSiteAdmin, viewer],
+    (project: Project, viewerAddr?: string) => canManageProjectHelper(project, viewerAddr ?? viewer, isTargetSiteAdmin(viewerAddr)),
+    [isTargetSiteAdmin, viewer],
   );
 
   const getProjectRole = useCallback(
-    (project: Project, viewerAddr?: string) => getProjectRoleHelper(project, viewerAddr ?? viewer, isSiteAdmin),
-    [isSiteAdmin, viewer],
+    (project: Project, viewerAddr?: string) => getProjectRoleHelper(project, viewerAddr ?? viewer, isTargetSiteAdmin(viewerAddr)),
+    [isTargetSiteAdmin, viewer],
   );
 
   const canDeleteProject = useCallback(
-    (project: Project, viewerAddr?: string) => canDeleteProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
-    [isSiteAdmin, viewer],
+    (project: Project, viewerAddr?: string) => canDeleteProjectHelper(project, viewerAddr ?? viewer, isTargetSiteAdmin(viewerAddr)),
+    [isTargetSiteAdmin, viewer],
   );
 
   const canMoveThreadToProject = useCallback(
@@ -138,15 +143,15 @@ export function useStudioDerived({
         getProject(targetProjectId),
         targetProjectId,
         viewerAddr ?? viewer,
-        isSiteAdmin,
+        isTargetSiteAdmin(viewerAddr),
       ),
-    [getProject, isSiteAdmin, viewer],
+    [getProject, isTargetSiteAdmin, viewer],
   );
 
   const canPinThread = useCallback(
     (thread: Thread, viewerAddr?: string) =>
-      canPinProjectThreadHelper(thread, getProject(thread.projectId), viewerAddr ?? viewer, isSiteAdmin),
-    [getProject, isSiteAdmin, viewer],
+      canPinProjectThreadHelper(thread, getProject(thread.projectId), viewerAddr ?? viewer, isTargetSiteAdmin(viewerAddr)),
+    [getProject, isTargetSiteAdmin, viewer],
   );
 
   const isThreadUserPinned = useCallback(
@@ -167,6 +172,7 @@ export function useStudioDerived({
 
   const computePendingHoldsFor = useCallback(
     (target: string) => {
+      const targetIsAdmin = isTargetSiteAdmin(target);
       const out: { hold: MailGateHold; thread: Thread }[] = [];
       for (const hold of pendingHoldsIndex.pending) {
         const thread = hold.threadId ? threadsById.get(hold.threadId) : undefined;
@@ -176,7 +182,7 @@ export function useStudioDerived({
             thread,
             thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
             target,
-            isSiteAdmin,
+            targetIsAdmin,
           ).canRead
         ) {
           out.push({ hold, thread });
@@ -184,7 +190,7 @@ export function useStudioDerived({
       }
       return out;
     },
-    [isSiteAdmin, pendingHoldsIndex, projectsById, threadsById],
+    [isTargetSiteAdmin, pendingHoldsIndex, projectsById, threadsById],
   );
 
   const viewerPendingHolds = useMemo(() => computePendingHoldsFor(viewer), [computePendingHoldsFor, viewer]);
@@ -221,7 +227,7 @@ export function useStudioDerived({
           thread,
           thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
           target,
-          isSiteAdmin,
+          isTargetSiteAdmin(viewerAddr),
         ).canRead
       ) {
         return 0;
@@ -232,11 +238,12 @@ export function useStudioDerived({
       }
       return count;
     },
-    [isSiteAdmin, projectsById, viewer],
+    [isTargetSiteAdmin, projectsById, viewer],
   );
 
   const computeUnhandledMentionsFor = useCallback(
     (target: string) => {
+      const targetIsAdmin = isTargetSiteAdmin(target);
       const results: { thread: Thread; post: ThreadPostItem }[] = [];
       for (const thread of threads) {
         if (
@@ -244,7 +251,7 @@ export function useStudioDerived({
             thread,
             thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
             target,
-            isSiteAdmin,
+            targetIsAdmin,
           ).canRead
         ) {
           continue;
@@ -258,7 +265,7 @@ export function useStudioDerived({
       results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));
       return results;
     },
-    [isSiteAdmin, projectsById, threads],
+    [isTargetSiteAdmin, projectsById, threads],
   );
 
   const viewerUnhandledMentions = useMemo(
@@ -273,6 +280,7 @@ export function useStudioDerived({
 
   const computeSubscribedUpdatesFor = useCallback(
     (target: string) => {
+      const targetIsAdmin = isTargetSiteAdmin(target);
       const results: { thread: Thread; unreadCount: number }[] = [];
       for (const thread of threads) {
         if (
@@ -280,7 +288,7 @@ export function useStudioDerived({
             thread,
             thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
             target,
-            isSiteAdmin,
+            targetIsAdmin,
           ).canRead
         ) {
           continue;
@@ -292,7 +300,7 @@ export function useStudioDerived({
       results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));
       return results;
     },
-    [getUnreadCountForThread, isSiteAdmin, projectsById, threads],
+    [getUnreadCountForThread, isTargetSiteAdmin, projectsById, threads],
   );
 
   const viewerSubscribedUpdates = useMemo(

@@ -1588,7 +1588,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         const cur = latestRef.current;
         const target = viewerAddr ?? cur.viewer;
         if (hold.status !== 'pending') return false;
-        if (cur.isSiteAdmin) return true;
+        if (cur.isSiteAdmin && sameIdentity(target, cur.viewer)) return true;
         if (hold.approvers?.length) return hold.approvers.some((a) => sameIdentity(a, target));
         const thread = hold.threadId ? cur.threadsById.get(hold.threadId) : undefined;
         return Boolean(thread && cur.getThreadAccess(thread, target).canTalk);

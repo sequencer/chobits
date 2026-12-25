@@ -48,17 +48,23 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
+  const draftId = draft?.id;
+  const draftRound = draft?.round;
+  const draftStatus = draft?.status;
+  const draftMarkdown = draft?.draftMarkdown;
+  const draftComments = draft?.comments;
+
   useEffect(() => {
-    if (!draft) return;
-    setDraftText(draft.draftMarkdown);
-    setComments(draft.comments);
+    if (!draftId) return;
+    setDraftText(draftMarkdown ?? '');
+    setComments(draftComments ?? []);
     setActiveLine(null);
     setLineCommentInput('');
     setLocalError(null);
-    if (draft.status === 'reviewing') {
+    if (draftStatus === 'reviewing') {
       setGeneralNote('');
     }
-  }, [draft?.id, draft?.round, draft?.status, draft?.draftMarkdown]);
+  }, [draftId, draftRound, draftStatus, draftMarkdown, draftComments]);
 
   const lines = useMemo(() => draftText.replace(/\r\n/g, '\n').split('\n'), [draftText]);
   const commentsByLine = useMemo(() => {

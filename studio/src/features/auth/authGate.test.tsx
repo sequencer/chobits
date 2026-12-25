@@ -17,12 +17,19 @@ import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/stu
 import { StudioProvider } from '../../api/studioStore';
 import { AppErrorBoundary } from '../../components/AppErrorBoundary';
 import { I18nProvider } from '../../i18n';
+import type { ThreadAccessInfo } from '../../types/models';
 import {
   clearMintedSecretLeases,
   expandSecretMagicTokensForWire,
   recordMintedSecretLeases,
 } from '../../lib/secretLeaseTokens';
-import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_SITES, INITIAL_THREADS } from '../../__tests__/fixtures';
+import {
+  INITIAL_IDENTITIES,
+  INITIAL_MAIL_HOLDS,
+  INITIAL_PROJECTS,
+  INITIAL_SITES,
+  INITIAL_THREADS,
+} from '../../__tests__/fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -515,5 +522,78 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     } finally {
       unregister();
     }
+  });
+
+  it('scopes isSiteAdmin to the signed-in viewer when inspecting another user permissions', async () => {
+    const adminBootstrap: StudioBootstrapResponse = {
+      ...makeBootstrap('dave@eu-gpu'),
+      isSiteAdmin: true,
+    };
+    const projSec = INITIAL_PROJECTS.find((p) => p.id === 'proj-sec')!;
+    const th39 = INITIAL_THREADS.find((t) => t.id === 'th-39')!;
+    const pendingHoldOnTh39 = {
+      ...INITIAL_MAIL_HOLDS[0]!,
+      id: 'hold-sec-scope-test',
+      threadId: th39.id,
+      status: 'pending' as const,
+      approvers: undefined,
+    };
+
+    let adminSelfAccess: ThreadAccessInfo | undefined;
+    let otherAccess: ThreadAccessInfo | undefined;
+    let otherCanView = true;
+    let otherProjRole = '';
+    let selfCanDecide = false;
+    let otherCanDecide = true;
+
+    function PermissionProbe() {
+      const {
+        getThreadAccess,
+        canViewProject,
+        getProjectRole,
+        canDecideMailHold,
+      } = useStudioSelector(
+        (s) => ({
+          getThreadAccess: s.getThreadAccess,
+          canViewProject: s.canViewProject,
+          getProjectRole: s.getProjectRole,
+          canDecideMailHold: s.canDecideMailHold,
+        }),
+        shallowEqual,
+      );
+
+      adminSelfAccess = getThreadAccess(th39);
+      otherAccess = getThreadAccess(th39, 'alice@laptop');
+      otherCanView = canViewProject(projSec, 'alice@laptop');
+      otherProjRole = getProjectRole(projSec, 'alice@laptop').roleLabel;
+      selfCanDecide = canDecideMailHold(pendingHoldOnTh39);
+      otherCanDecide = canDecideMailHold(pendingHoldOnTh39, 'alice@laptop');
+      return null;
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            session={{
+              viewer: 'dave@eu-gpu',
+              isSiteAdmin: true,
+              sessionKey: 'dave@eu-gpu:1',
+              bootstrap: adminBootstrap,
+            }}
+          >
+            <PermissionProbe />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(adminSelfAccess).toMatchObject({ canRead: true, canTalk: true, roleLabel: 'Admin' });
+    expect(otherAccess).toMatchObject({ canRead: false, canTalk: false, roleLabel: 'No access' });
+    expect(otherCanView).toBe(false);
+    expect(otherProjRole).toBe('No access');
+    expect(selfCanDecide).toBe(true);
+    expect(otherCanDecide).toBe(false);
   });
 });
