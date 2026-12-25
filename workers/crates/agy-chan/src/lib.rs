@@ -263,6 +263,9 @@ const HOOKLESS_STREAM_AFTER: Duration = Duration::from_secs(5);
 const HOOKLESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the TUI must stay idle before a turn without any hook is considered over.
 const HOOKLESS_IDLE_SETTLE: Duration = Duration::from_secs(3);
+/// `agy` wakes itself when a background task reports back. After this long without a hook, stop holding
+/// the turn open (e.g. for a dev server that never exits); the process stays pooled with its tasks.
+const BACKGROUND_SILENCE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 fn agy_prompt_start_timeout() -> Duration {
     if let Ok(raw) = std::env::var("CHOBITS_AGY_PROMPT_START_TIMEOUT_MS")
@@ -1518,6 +1521,8 @@ pub struct AgyWorkerAdapter {
     env_override: Mutex<Option<HashMap<String, String>>>,
     #[cfg(test)]
     prompt_start_timeout_override: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    background_silence_override: Mutex<Option<Duration>>,
 }
 
 impl AgyWorkerAdapter {
@@ -1541,6 +1546,8 @@ impl AgyWorkerAdapter {
             env_override: Mutex::new(None),
             #[cfg(test)]
             prompt_start_timeout_override: Mutex::new(None),
+            #[cfg(test)]
+            background_silence_override: Mutex::new(None),
         }
     }
 
@@ -1618,6 +1625,14 @@ impl AgyWorkerAdapter {
     #[cfg(test)]
     fn set_prompt_start_timeout_for_test(&self, timeout: Option<Duration>) {
         *lock_unpoisoned(&self.prompt_start_timeout_override) = timeout;
+    }
+
+    fn effective_background_silence_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *lock_unpoisoned(&self.background_silence_override) {
+            return d;
+        }
+        BACKGROUND_SILENCE_TIMEOUT
     }
 
     fn effective_prompt_start_timeout(&self) -> Duration {
@@ -2742,6 +2757,15 @@ impl AgyWorkerAdapter {
         };
         warm.hook_session.set_responder(Some(responder));
 
+        // A pooled `agy` can be in a run it started itself (a background task reported back). It queues our
+        // prompt behind that run, whose `Stop` must not end this turn.
+        let mut in_earlier_run = !is_fresh
+            && warm
+                .hook_session
+                .events_since(hook_cursor.saturating_sub(1))
+                .first()
+                .is_some_and(|ev| ev.event_name != "Stop");
+
         // 6. Send sanitized prompt via bracketed paste + Enter
         let sanitized_prompt = sanitize_pty_prompt(&prompt);
         let prompt_sent_wall = SystemTime::now();
@@ -2784,7 +2808,7 @@ impl AgyWorkerAdapter {
             return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
         }
 
-        let prompt_sent_at = Instant::now();
+        let mut prompt_sent_at = Instant::now();
         let prompt_start_timeout = self.effective_prompt_start_timeout();
         let mut retried_enter = false;
         let mut saw_turn_hook = false;
@@ -2793,6 +2817,10 @@ impl AgyWorkerAdapter {
         let mut thought_seq: u64 = 0;
         // Whether the newest model record is the final answer (not a tool call or its output).
         let ends_with_answer = Cell::new(false);
+        let saw_user_input = Cell::new(false);
+        // Set while the model has stopped but its background tasks still run.
+        let mut background_since: Option<Instant> = None;
+        let background_silence_timeout = self.effective_background_silence_timeout();
         let mut busy_since: Option<Instant> = None;
         let mut idle_since: Option<Instant> = None;
         let mut next_hookless_poll = Instant::now();
@@ -2808,6 +2836,7 @@ impl AgyWorkerAdapter {
                 if is_user_input_record(&val) {
                     *last_final = None;
                     ends_with_answer.set(false);
+                    saw_user_input.set(true);
                     continue;
                 }
                 if val.get("source").and_then(Value::as_str) == Some("MODEL") {
@@ -2858,6 +2887,7 @@ impl AgyWorkerAdapter {
             let mut stop_outcome: Option<StopOutcome> = None;
 
             for ev in new_events {
+                background_since = None;
                 let mut to_emit: Vec<String> = Vec::new();
                 let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                 let mut sid_to_bind: Option<String> = None;
@@ -2983,7 +3013,12 @@ impl AgyWorkerAdapter {
                         let was_continued = lock_unpoisoned(&stop_continued)
                             .pop_front()
                             .unwrap_or(false);
-                        if !was_continued {
+                        if in_earlier_run && !saw_user_input.get() {
+                            // The earlier run ended; `agy` now submits the queued prompt.
+                            in_earlier_run = false;
+                            saw_turn_hook = false;
+                            prompt_sent_at = Instant::now();
+                        } else if !was_continued {
                             let reason = ev
                                 .payload
                                 .get("terminationReason")
@@ -3013,6 +3048,12 @@ impl AgyWorkerAdapter {
                             } else {
                                 StopOutcome::Completed
                             });
+                            if matches!(stop_outcome, Some(StopOutcome::Completed))
+                                && ev.payload.get("fullyIdle").and_then(Value::as_bool) == Some(false)
+                            {
+                                stop_outcome = None;
+                                background_since = Some(Instant::now());
+                            }
                         }
                     }
                     _ => {
@@ -3038,6 +3079,10 @@ impl AgyWorkerAdapter {
                 if stop_outcome.is_some() {
                     break;
                 }
+            }
+
+            if background_since.is_some_and(|t| t.elapsed() >= background_silence_timeout) {
+                stop_outcome = Some(StopOutcome::Completed);
             }
 
             if let Some(outcome) = stop_outcome {
@@ -3071,7 +3116,8 @@ impl AgyWorkerAdapter {
 
             // On a cold boot `agy` can start the turn before it finishes reloading plugin hooks, and then
             // fires none for the whole turn. Follow the TUI footer and transcript instead of waiting forever.
-            if !saw_turn_hook && Instant::now() >= next_hookless_poll && warm.pty.is_alive() {
+            // A pooled process has working hooks, and its footer is no guide while our prompt is queued.
+            if is_fresh && !saw_turn_hook && Instant::now() >= next_hookless_poll && warm.pty.is_alive() {
                 let now = Instant::now();
                 next_hookless_poll = now + HOOKLESS_POLL_INTERVAL;
                 if is_agy_busy(&warm.pty.visible_text()) {
@@ -3127,7 +3173,7 @@ impl AgyWorkerAdapter {
 
             // Handle late onboarding/trust modals, retry Enter once safely, and fail on prompt-start timeout.
             // A busy TUI means the turn did start, only without hooks: the block above finishes it.
-            if !saw_turn_hook && busy_since.is_none() && warm.pty.is_alive() {
+            if !saw_turn_hook && !in_earlier_run && busy_since.is_none() && warm.pty.is_alive() {
                 let vis = warm.pty.visible_text();
                 let _ = handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals);
                 let vis_low = vis.to_lowercase();
@@ -5664,6 +5710,129 @@ screen("quoting: esc to cancel\nhookless-answer", "? for shortcuts")"#;
         let last = cps.last().unwrap();
         assert_eq!(last["state"], "failed");
         assert_eq!(last["summary"], "You've reached your quota limit. Resets 1:32 PM.");
+    }
+
+    /// Run one turn per prompt against a single fake `agy` whose body is `script`.
+    fn run_scripted_turns(script: &str, prompts: &[&str], tune: impl Fn(&AgyWorkerAdapter)) -> (Vec<Value>, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-scripted"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+import time
+set_noncanon()
+common = {{"conversationId": "sid-scripted", "transcriptPath": {tp:?}}}
+buf = bytearray()
+def screen(body, footer):
+    print("\x1b[2J\x1b[H" + body + "\n> \n" + footer, flush=True)
+def record(**kw):
+    with open({tp:?}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(kw) + "\n")
+def user(prompt):
+    record(source="USER_EXPLICIT", type="USER_INPUT", content=prompt)
+def begin():
+    post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+def answer(text, idle=True):
+    record(source="MODEL", type="PLANNER_RESPONSE", content=text)
+    post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": idle, "error": ""}})
+screen("", "? for shortcuts")
+{script}
+time.sleep(30)
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+        tune(&adapter);
+        let mut sid = "";
+        let mut last = Vec::new();
+        for prompt in prompts {
+            api.clear();
+            execute_claimed_attempt(
+                &cfg,
+                Arc::clone(&api),
+                default_turn(prompt, sid, json!({})),
+                Arc::clone(&adapter),
+                None,
+                None,
+                Duration::from_millis(20),
+                CheckpointerOptions::default(),
+            )
+            .unwrap()
+            .unwrap();
+            last.push(lock_unpoisoned(&api.state).checkpoints.last().unwrap().clone());
+            sid = "sid-scripted";
+        }
+        let pooled = adapter.warm_pool.len();
+        adapter.shutdown();
+        (last, pooled)
+    }
+
+    #[test]
+    fn pty_turn_stays_open_until_background_tasks_finish() {
+        let (last, pooled) = run_scripted_turns(
+            r#"user(read_prompt(buf))
+begin()
+answer("still simulating", idle=False)
+time.sleep(1)
+record(source="SYSTEM", type="SYSTEM_MESSAGE", content="Background command finished")
+begin()
+answer("simulation result")"#,
+            &["a-bg"],
+            |_| {},
+        );
+        assert_eq!(last[0]["state"], "completed");
+        assert_eq!(last[0]["final_text"], "simulation result");
+        assert_eq!(pooled, 1);
+    }
+
+    #[test]
+    fn pty_turn_with_endless_background_task_ends_and_keeps_the_process() {
+        let (last, pooled) = run_scripted_turns(
+            r#"user(read_prompt(buf))
+begin()
+answer("dev server is up", idle=False)"#,
+            &["a-server"],
+            |adapter| {
+                *lock_unpoisoned(&adapter.background_silence_override) = Some(Duration::from_millis(300));
+            },
+        );
+        assert_eq!(last[0]["state"], "completed");
+        assert_eq!(last[0]["final_text"], "dev server is up");
+        assert_eq!(pooled, 1);
+    }
+
+    #[test]
+    fn pty_prompt_queued_behind_a_self_started_run_is_answered() {
+        let (last, pooled) = run_scripted_turns(
+            r#"user(read_prompt(buf))
+begin()
+answer("first answer")
+begin()
+screen("", "esc to cancel")
+prompt = read_prompt(buf)
+time.sleep(1)
+screen("queued", "? for shortcuts")
+time.sleep(4)
+answer("self-started run")
+time.sleep(0.5)
+user(prompt)
+begin()
+answer("second answer")"#,
+            &["a-queue-1", "a-queue-2"],
+            |adapter| adapter.set_prompt_start_timeout_for_test(Some(Duration::from_secs(2))),
+        );
+        assert_eq!(last[0]["final_text"], "first answer");
+        assert_eq!(last[1]["state"], "completed");
+        assert_eq!(last[1]["final_text"], "second answer");
+        assert_eq!(pooled, 1, "the busy process must survive");
     }
 
     #[test]
