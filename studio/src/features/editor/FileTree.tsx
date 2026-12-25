@@ -4,7 +4,7 @@ import {
   type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { OverflowMenu, OverflowMenuItem } from '@carbon/react';
+import { MenuItem, MenuItemDivider, OverflowMenu } from '@carbon/react';
 import { FastIconButton as IconButton } from '../../components/FastCarbon';
 import { ChevronRight, OverflowMenuHorizontal } from '@carbon/icons-react';
 import { LETTERS, markWords, type GitMark } from '../../files/git';
@@ -60,9 +60,17 @@ export const ActionOverflowMenu = memo(function ActionOverflowMenu({
   actions: readonly ContextMenuAction[]; label: string; size?: 'xs' | 'sm' | 'md' | 'lg';
 }) {
   return (
-    <OverflowMenu size={size} flipped iconDescription={label} aria-label={label} renderIcon={OverflowMenuHorizontal}>
-      {actions.map((a) => (
-        <OverflowMenuItem key={a.id} itemText={a.label} disabled={a.disabled} isDelete={a.danger} hasDivider={a.hasDivider} onClick={a.onSelect} />
+    <OverflowMenu size={size} menuAlignment="bottom-end" label={label} renderIcon={OverflowMenuHorizontal}>
+      {actions.map((a, idx) => (
+        <Fragment key={a.id}>
+          {a.hasDivider && idx > 0 && <MenuItemDivider />}
+          <MenuItem
+            label={a.label}
+            disabled={a.disabled}
+            kind={a.danger ? 'danger' : 'default'}
+            onClick={a.onSelect}
+          />
+        </Fragment>
       ))}
     </OverflowMenu>
   );

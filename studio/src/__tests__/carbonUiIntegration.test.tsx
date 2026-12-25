@@ -10,7 +10,10 @@ vi.mock('../features/editor/MonacoCompareSurface', () => ({
   MonacoCompareSurface: () => <div data-surface="monaco-compare-mock" />,
 }));
 
+import { StudioContext, useStudio } from '../api/studioContext';
 import { StudioProvider } from '../api/studioStore';
+import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
+import { CronjobsPage } from '../features/cronjobs/CronjobsPage';
 import { I18nProvider } from '../i18n';
 import App from '../App';
 import { InboxDashboard } from '../features/dashboard/InboxDashboard';
@@ -71,25 +74,27 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     const project = INITIAL_PROJECTS[0]!;
 
     const html = renderToStaticMarkup(
-      <I18nProvider>
-        <StudioProvider initialBootstrap={FULL_BOOTSTRAP}>
-          <InboxDashboard />
-          <ProjectDashboard />
-          <GlobalWikiDashboard />
-          <ProjectWikiPage />
-          <UserSettingsPage />
-          <ThreadInfoSidebar thread={thread} />
-          <AgentRunsSidebar thread={thread} />
-          <DevtoolsSidebar
-            thread={thread}
-            detailHeight={220}
-            onDetailHeightChange={() => {}}
-          />
-          <ProjectMembersSidebar project={project} />
-          <WikiTocSidebar project={project} />
-          <StudioEditorPane thread={thread} />
-        </StudioProvider>
-      </I18nProvider>,
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={FULL_BOOTSTRAP}>
+            <InboxDashboard />
+            <ProjectDashboard />
+            <GlobalWikiDashboard />
+            <ProjectWikiPage />
+            <UserSettingsPage />
+            <ThreadInfoSidebar thread={thread} />
+            <AgentRunsSidebar thread={thread} />
+            <DevtoolsSidebar
+              thread={thread}
+              detailHeight={220}
+              onDetailHeightChange={() => {}}
+            />
+            <ProjectMembersSidebar project={project} />
+            <WikiTocSidebar project={project} />
+            <StudioEditorPane thread={thread} />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
     );
 
     expect(html.length).toBeGreaterThan(2000);
@@ -108,11 +113,13 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
 
   it('renders unified LeftSidebar with collapsible project folders, only new-thread row action, and Uncategorized folder', () => {
     const sidebarOnlyHtml = renderToStaticMarkup(
-      <I18nProvider>
-        <StudioProvider initialBootstrap={FULL_BOOTSTRAP}>
-          <LeftSidebar />
-        </StudioProvider>
-      </I18nProvider>,
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={FULL_BOOTSTRAP}>
+            <LeftSidebar />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
     );
 
     expect(sidebarOnlyHtml).toContain('cb-folder-collapse-btn');
@@ -144,5 +151,72 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(pickerHtml).toContain('data-project-style-picker="proj-axi"');
     expect(pickerHtml).toContain('data-project-icon-opt="cpu"');
     expect(pickerHtml).toContain('data-project-color-opt="blue"');
+  });
+
+  it('emits no Carbon feature-flag notices or IBM Products TagSet deprecation warnings across all pages', () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const thread = INITIAL_THREADS[0]!;
+    const project = INITIAL_PROJECTS[0]!;
+
+    function ViewOverride({
+      centerView,
+      activeProjectId,
+      children,
+    }: {
+      centerView: 'project' | 'wiki' | 'settings';
+      activeProjectId?: string;
+      children: React.ReactNode;
+    }) {
+      const ctx = useStudio();
+      return (
+        <StudioContext.Provider
+          value={{
+            ...ctx,
+            centerView,
+            ...(activeProjectId ? { activeProjectId } : {}),
+          }}
+        >
+          {children}
+        </StudioContext.Provider>
+      );
+    }
+
+    renderToStaticMarkup(<App />);
+
+    const pagesHtml = renderToStaticMarkup(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={FULL_BOOTSTRAP}>
+            <ViewOverride centerView="project" activeProjectId={project.id}>
+              <ProjectDashboard />
+            </ViewOverride>
+            <ViewOverride centerView="wiki">
+              <GlobalWikiDashboard />
+            </ViewOverride>
+            <ViewOverride centerView="settings">
+              <UserSettingsPage />
+            </ViewOverride>
+            <CronjobsPage />
+            <StudioEditorPane thread={thread} />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    );
+
+    expect(pagesHtml).toContain('cb-page-header');
+    expect(pagesHtml).toContain('user-settings-page');
+    expect(pagesHtml).toContain('cronjobs-page');
+
+    const infoMessages = infoSpy.mock.calls.map((args) => args.map(String).join(' '));
+    const warnMessages = warnSpy.mock.calls.map((args) => args.map(String).join(' '));
+
+    expect(infoMessages.filter((m) => m.includes('[@carbon/feature-flags]'))).toEqual([]);
+    expect(
+      warnMessages.filter(
+        (m) => m.includes('Carbon for IBM Products (WARNING)') || m.includes('TagSet'),
+      ),
+    ).toEqual([]);
   });
 });

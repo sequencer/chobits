@@ -5,7 +5,8 @@ import {
 } from '@carbon/react';
 import { FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, Attachment, Book, Bot, Chat, Pin, PinFilled, UserMultiple } from '@carbon/icons-react';
-import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
+import { NoDataEmptyState } from '@carbon/ibm-products';
+import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { CarbonDonutBreakdown, CarbonSimpleBarChart } from '../../components/CarbonCharts';
@@ -17,7 +18,6 @@ import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { isUncategorizedProjectId, type Project, type ThreadPostItem } from '../../types/models';
-import '../../styles/carbon-page-header.scss';
 import '../dashboard/dashboard.scss';
 import '../../lib/carbonSetup';
 import '../../styles/carbon-empty-states.scss';
@@ -125,16 +125,14 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
 
   return (
     <div className="gl-dashboard">
-      <PageHeader
-        className="cb-page-header"
-        fullWidthGrid
+      <StudioPageHeader
         breadcrumbs={[{
           key: 'dashboard',
           label: t('topbarDashboard'),
           href: '/',
-          ...({ onClick: (e: React.MouseEvent<HTMLElement>) => { e.preventDefault(); openDashboard(); } } as Record<string, unknown>),
+          onClick: (e) => { e.preventDefault(); openDashboard(); },
         }]}
-        breadcrumbOverflowAriaLabel={t('topbarNavAria')}
+        breadcrumbAriaLabel={t('topbarNavAria')}
         title={isUncategorized ? t('sidebarDefaultFolderName') : activeProject!.name}
         subtitle={
           <span className="cb-inline-flex">
@@ -159,7 +157,6 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
           title: role.canTalk ? (isUncategorized ? t('sidebarNewUncategorizedThreadTitle') : t('projectNewThreadTitle')) : t('projectReadOnlyNotice'),
           onClick: () => openNewThreadModal(isUncategorized ? null : activeProject!.id),
         }]}
-        pageActionsOverflowLabel={t('projectNewThreadBtn').replace(/^\+\s*/, '')}
       />
 
       <div className="cb-page-body">

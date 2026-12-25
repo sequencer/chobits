@@ -31,6 +31,12 @@
 
 // Page Chrome, Typography & Section Headers
 .cb-page-header, .cb-settings-tabs-bar { border-bottom: 1px solid var(--cds-border-subtle-01); background: var(--cds-layer-01); }
+.cb-page-header-actions {
+  @include row($spacing-03);
+  justify-content: flex-end;
+  @include breakpoint-down(md) { justify-content: flex-start; }
+}
+.cb-page-header-subtitle { color: var(--cds-text-secondary); }
 .cb-page-body { @include col($spacing-06); padding-block: $spacing-06 $spacing-08; }
 .cb-inline-flex { @include irow($spacing-02, center, wrap); }
 .cb-mono-meta { @include type.type-style('code-01'); color: var(--cds-text-helper); }

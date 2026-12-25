@@ -18,6 +18,7 @@ import {
 } from '../../api/studioStore';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { SlashCommandMenu } from '../../components/SlashCommandWizard';
+import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
 import { DemoVirtualServer } from '../../demo/virtualServer';
 import { I18nProvider } from '../../i18n';
 import { MarkdownBody } from '../../lib/markdownRenderer';
@@ -213,22 +214,24 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     ];
 
     const html = renderToStaticMarkup(
-      <I18nProvider>
-        <StudioProvider
-          initialBootstrap={{
-            viewer: 'alice@laptop',
-            sites: INITIAL_SITES,
-            identities: INITIAL_IDENTITIES,
-            workerResources: INITIAL_WORKER_RESOURCES,
-            projects: INITIAL_PROJECTS,
-            threads: INITIAL_THREADS,
-            mailHolds: INITIAL_MAIL_HOLDS,
-            secrets: sampleSecrets,
-          }}
-        >
-          <SettingsSectionHarness section="secrets" />
-        </StudioProvider>
-      </I18nProvider>,
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              sites: INITIAL_SITES,
+              identities: INITIAL_IDENTITIES,
+              workerResources: INITIAL_WORKER_RESOURCES,
+              projects: INITIAL_PROJECTS,
+              threads: INITIAL_THREADS,
+              mailHolds: INITIAL_MAIL_HOLDS,
+              secrets: sampleSecrets,
+            }}
+          >
+            <SettingsSectionHarness section="secrets" />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
     );
     expect(html).toContain('user-settings-page');
     expect(html).toContain('cb-settings-tab-panel');

@@ -2,6 +2,7 @@ import '../../lib/carbonSetup';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { StudioProvider } from '../../api/studioStore';
+import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
 import { DemoVirtualServer } from '../../demo/virtualServer';
 import { I18nProvider } from '../../i18n';
 import {
@@ -18,22 +19,24 @@ import { CronjobsPage } from './CronjobsPage';
 describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => {
   it('renders CronjobsPage empty state and job cards with Carbon indicators and tags', () => {
     const emptyHtml = renderToStaticMarkup(
-      <I18nProvider>
-        <StudioProvider
-          initialBootstrap={{
-            viewer: 'alice@laptop',
-            sites: INITIAL_SITES,
-            identities: INITIAL_IDENTITIES,
-            workerResources: INITIAL_WORKER_RESOURCES,
-            projects: INITIAL_PROJECTS,
-            threads: INITIAL_THREADS,
-            mailHolds: INITIAL_MAIL_HOLDS,
-            cronjobs: [],
-          }}
-        >
-          <CronjobsPage />
-        </StudioProvider>
-      </I18nProvider>,
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              sites: INITIAL_SITES,
+              identities: INITIAL_IDENTITIES,
+              workerResources: INITIAL_WORKER_RESOURCES,
+              projects: INITIAL_PROJECTS,
+              threads: INITIAL_THREADS,
+              mailHolds: INITIAL_MAIL_HOLDS,
+              cronjobs: [],
+            }}
+          >
+            <CronjobsPage />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
     );
     expect(emptyHtml).toContain('cronjobs-page');
 
@@ -123,22 +126,24 @@ describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => 
     ];
 
     const populatedHtml = renderToStaticMarkup(
-      <I18nProvider>
-        <StudioProvider
-          initialBootstrap={{
-            viewer: 'alice@laptop',
-            sites: INITIAL_SITES,
-            identities: INITIAL_IDENTITIES,
-            workerResources: INITIAL_WORKER_RESOURCES,
-            projects: INITIAL_PROJECTS,
-            threads: INITIAL_THREADS,
-            mailHolds: INITIAL_MAIL_HOLDS,
-            cronjobs: sampleJobs,
-          }}
-        >
-          <CronjobsPage />
-        </StudioProvider>
-      </I18nProvider>,
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              sites: INITIAL_SITES,
+              identities: INITIAL_IDENTITIES,
+              workerResources: INITIAL_WORKER_RESOURCES,
+              projects: INITIAL_PROJECTS,
+              threads: INITIAL_THREADS,
+              mailHolds: INITIAL_MAIL_HOLDS,
+              cronjobs: sampleJobs,
+            }}
+          >
+            <CronjobsPage />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
     );
     expect(populatedHtml).toContain('Daily Health Audit');
     expect(populatedHtml).toContain('Webhook Feed Poller');

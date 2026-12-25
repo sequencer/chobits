@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense, useCallback, useState, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.scss';
+import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { buildStudioUrl, parseStudioLocation } from '../lib/studioRouter';
 import type { DemoScenarioCopy } from './demoMessages';
 
@@ -103,6 +104,8 @@ function DemoAppRoot(): JSX.Element {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <DemoAppRoot />
+    <StudioFeatureFlags>
+      <DemoAppRoot />
+    </StudioFeatureFlags>
   </StrictMode>,
 );

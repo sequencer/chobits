@@ -6,8 +6,9 @@ import {
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowRight, Edit, EventSchedule, Flash, Play, RecentlyViewed, Renew, TrashCan, Webhook } from '@carbon/icons-react';
-import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
+import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
+import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -17,7 +18,6 @@ import { formatLocalDateTime } from '../../lib/localTime';
 import type { Cronjob, CronjobRun } from '../../types/models';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
-import '../../styles/carbon-page-header.scss';
 import '../../styles/carbon-structured-list.scss';
 import '../../styles/carbon-tabs.scss';
 import '../dashboard/dashboard.scss';
@@ -266,26 +266,23 @@ export const CronjobsPage = memo(function CronjobsPage() {
 
   return (
     <div className="gl-dashboard" data-testid="cronjobs-page">
-      <PageHeader
-        className="cb-page-header"
-        fullWidthGrid
+      <StudioPageHeader
         breadcrumbs={[
           {
             key: 'dashboard',
             label: ts('topbarDashboard'),
             href: '/',
-            ...({ onClick: (e: React.MouseEvent<HTMLElement>) => { e.preventDefault(); openDashboard(); } } as Record<string, unknown>),
+            onClick: (e) => { e.preventDefault(); openDashboard(); },
           },
           { key: 'cronjobs', label: t('breadcrumbTitle'), isCurrentPage: true },
         ]}
-        breadcrumbOverflowAriaLabel={ts('topbarNavAria')}
+        breadcrumbAriaLabel={ts('topbarNavAria')}
         title={t('pageTitle')}
         subtitle={t('pageSubtitle')}
         pageActions={[
           { key: 'new-poll', kind: 'tertiary', label: t('newPollBtn'), renderIcon: Webhook, onClick: () => openCronjobModal({ defaultKind: 'url_poll' }) },
           { key: 'new-cron', kind: 'primary', label: t('newCronBtn'), renderIcon: Add, onClick: () => openCronjobModal({ defaultKind: 'cron' }) },
         ]}
-        pageActionsOverflowLabel={t('newJobBtn')}
       />
 
       <div className="cb-page-body">

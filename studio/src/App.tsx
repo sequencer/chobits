@@ -19,6 +19,7 @@ import { PANEL_MESSAGES } from './i18n/panelMessages';
 import { SHELL_MESSAGES } from './i18n/shellMessages';
 import { FastIconButton as IconButton } from './components/FastCarbon';
 import { PanelResizeHandle } from './components/PanelResizeHandle';
+import { StudioFeatureFlags } from './components/StudioFeatureFlags';
 import { InboxDashboard } from './features/dashboard/InboxDashboard';
 import { Topbar } from './features/shell/Topbar';
 import { LeftSidebar } from './features/sidebar/LeftSidebar';
@@ -609,10 +610,12 @@ function StudioShell(): JSX.Element {
 
 export default function App(): JSX.Element {
   return (
-    <I18nProvider>
-      <StudioProvider>
-        <StudioShell />
-      </StudioProvider>
-    </I18nProvider>
+    <StudioFeatureFlags>
+      <I18nProvider>
+        <StudioProvider>
+          <StudioShell />
+        </StudioProvider>
+      </I18nProvider>
+    </StudioFeatureFlags>
   );
 }

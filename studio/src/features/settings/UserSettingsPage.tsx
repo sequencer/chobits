@@ -10,8 +10,9 @@ import {
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
-import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
+import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
+import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
@@ -26,7 +27,6 @@ import '../../styles/carbon-data-table.scss';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
 import '../../styles/carbon-modal.scss';
-import '../../styles/carbon-page-header.scss';
 import '../../styles/carbon-structured-list.scss';
 import '../../styles/carbon-tabs.scss';
 import '../../styles/carbon-tooltip.scss';
@@ -200,16 +200,14 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
 
   return (
     <div className="gl-dashboard" data-testid="user-settings-page">
-      <PageHeader
-        className="cb-page-header"
-        fullWidthGrid
+      <StudioPageHeader
         breadcrumbs={[{
           key: 'dashboard',
           label: t('topbarDashboard'),
           href: '/',
-          ...({ onClick: (e: React.MouseEvent<HTMLElement>) => { e.preventDefault(); openDashboard(); } } as Record<string, unknown>),
+          onClick: (e) => { e.preventDefault(); openDashboard(); },
         }]}
-        breadcrumbOverflowAriaLabel={t('topbarNavAria')}
+        breadcrumbAriaLabel={t('topbarNavAria')}
         title={t('settingsTitle')}
         subtitle={<span className="cb-inline-flex"><span>{t('settingsSubtitlePrefix')}</span><IdentityBadge address={viewer} alwaysFull /></span>}
       />

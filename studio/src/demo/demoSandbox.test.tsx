@@ -19,6 +19,7 @@ import {
   submitWorkerLoginSession,
   type StudioStreamEvent,
 } from '../api/httpClient';
+import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { DemoOverlay } from './DemoOverlay';
 import { installDemoTransport, type InstalledDemoTransport } from './installDemoTransport';
 import { PromoLandingPage } from './PromoLandingPage';
@@ -181,7 +182,9 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
   it('renders Carbon DemoOverlay pill, product tour, and PromoLandingPage cleanly in SSR', () => {
     server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
     const overlayHtml = renderToStaticMarkup(
-      <DemoOverlay server={server} onBackToPromo={() => {}} />,
+      <StudioFeatureFlags>
+        <DemoOverlay server={server} onBackToPromo={() => {}} />
+      </StudioFeatureFlags>,
     );
     expect(overlayHtml).toContain('cb-demo-dock');
     expect(overlayHtml).toContain('cb-demo-scene-nav');
@@ -190,7 +193,9 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(overlayHtml).not.toContain('cb-demo-scenario-select');
 
     const promoHtml = renderToStaticMarkup(
-      <PromoLandingPage onLaunchFullscreenStudio={() => {}} />,
+      <StudioFeatureFlags>
+        <PromoLandingPage onLaunchFullscreenStudio={() => {}} />
+      </StudioFeatureFlags>,
     );
     expect(promoHtml).toContain('cb-promo-root');
     expect(promoHtml).toContain('cds--header');

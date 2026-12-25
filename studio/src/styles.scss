@@ -2,6 +2,7 @@
   $font-path: '@ibm/plex',
   $use-akamai-cdn: false
 );
+@use '@carbon/react/scss/feature-flags' as carbon-flags;
 @use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
@@ -33,12 +34,14 @@
 @use '@carbon/styles/scss/components/stack';
 @use '@carbon/styles/scss/components/tag';
 @use '@carbon/styles/scss/components/text-input';
-@use '@carbon/styles/scss/components/tile';
+@use '@carbon/styles/scss/components/tile/tile';
 @use '@carbon/styles/scss/components/ui-shell/content';
 @use '@carbon/styles/scss/components/ui-shell/header';
 
+@include carbon-flags.enable('enable-v12-tile-radio-icons');
 @include theme.add-component-tokens(notification-tokens.$notification-tokens);
 @include inline-notification.inline-notification;
+@include tile.tile($enable-v12-tile-radio-icons: true);
 @include content.content;
 @include header.header;
 

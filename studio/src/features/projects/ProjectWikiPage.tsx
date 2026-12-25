@@ -320,6 +320,7 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
                       <ClickableTile
                         href={`#wiki-${prefix}-${page.slug}`}
                         className={`cb-wiki-pager-tile${cls}`}
+                        renderIcon={iconFirst ? ArrowLeft : ArrowRight}
                         onClick={(e) => { e.preventDefault(); selectProjectWikiPage(project.id, page.slug); }}
                       >
                         <span className="cb-wiki-pager-label">

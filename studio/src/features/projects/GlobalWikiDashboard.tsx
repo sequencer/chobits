@@ -2,7 +2,8 @@ import { memo, useMemo, useState } from 'react';
 import { ClickableTile, Column, Grid, Layer, Search, Tile } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { ArrowRight, Chat, Document, FolderOpen } from '@carbon/icons-react';
-import { NoDataEmptyState, NotFoundEmptyState, PageHeader, ProductiveCard } from '@carbon/ibm-products';
+import { NoDataEmptyState, NotFoundEmptyState, ProductiveCard } from '@carbon/ibm-products';
+import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -14,7 +15,6 @@ import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { groupWikiPages } from '../../lib/wikiToc';
 import type { Project } from '../../types/models';
-import '../../styles/carbon-page-header.scss';
 import '../../styles/carbon-productive-card.scss';
 import '../dashboard/dashboard.scss';
 import '../../lib/carbonSetup';
@@ -85,9 +85,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
 
   return (
     <div className="gl-dashboard">
-      <PageHeader
-        className="cb-page-header"
-        fullWidthGrid
+      <StudioPageHeader
         title={t('globalWikiTitle')}
         subtitle={t('globalWikiSubtitle', { projects: visibleProjects.length, pages: totalWikiPages })}
       />
