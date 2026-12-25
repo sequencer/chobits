@@ -1,19 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, JSX } from 'react';
 import {
-  Button,
   Content,
-  Form,
   GlobalTheme,
-  InlineNotification,
   Loading,
-  Stack,
-  TextInput,
-  Tile,
 } from '@carbon/react';
 import { Close } from '@carbon/icons-react';
+import type { StudioBootstrapResponse } from './api/httpClient';
+import { SessionProvider, useSession } from './api/sessionStore';
 import { StudioProvider } from './api/studioStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
+import { BootScreen, OnboardingScreen, UnauthorizedScreen } from './features/auth/AuthScreens';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
 import { PANEL_MESSAGES } from './i18n/panelMessages';
 import { SHELL_MESSAGES } from './i18n/shellMessages';
@@ -107,12 +105,11 @@ const ThreadTimeline = lazy(() =>
   import('./features/thread/ThreadTimeline').then((m) => ({ default: m.ThreadTimeline })),
 );
 
-function StudioShell(): JSX.Element {
+function StudioWorkspaceShell(): JSX.Element {
   const {
     theme,
     bootstrapSettled,
     isOfflineBlocked,
-    authState,
     centerView,
     activeProjectId,
     activeThreadId,
@@ -141,7 +138,6 @@ function StudioShell(): JSX.Element {
       theme: s.theme,
       bootstrapSettled: s.bootstrapSettled,
       isOfflineBlocked: s.isOfflineBlocked,
-      authState: s.authState,
       centerView: s.centerView,
       activeProjectId: s.activeProjectId,
       activeThreadId: s.activeThreadId,
@@ -160,7 +156,7 @@ function StudioShell(): JSX.Element {
       cronjobModalOpen: s.cronjobModalState.open,
     };
   }, shallowEqual);
-  const { completeOnboarding, toggleRightPanelMode } = useStudioActions();
+  const { toggleRightPanelMode } = useStudioActions();
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'white';
   const { tc } = useI18n();
@@ -342,11 +338,6 @@ function StudioShell(): JSX.Element {
     });
   };
 
-  const [onboardHandle, setOnboardHandle] = useState('');
-  const [onboardDisplay, setOnboardDisplay] = useState('');
-  const [onboardError, setOnboardError] = useState<string | null>(null);
-  const [onboardBusy, setOnboardBusy] = useState(false);
-
   const handleToggleMobileRight = () => {
     setMobileNavOpen(false);
     if (isThreadView && activeThread) {
@@ -355,78 +346,6 @@ function StudioShell(): JSX.Element {
       setMobileAuxRightOpen((open) => !open);
     }
   };
-
-  if (authState.kind === 'unmapped') {
-    return (
-      <GlobalTheme theme={carbonTheme}>
-        <div className="gl-auth-screen cb-auth-screen" data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
-          <Tile className="cb-auth-tile">
-            <Form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setOnboardError(null);
-                setOnboardBusy(true);
-                const err = await completeOnboarding(onboardHandle, onboardDisplay);
-                setOnboardBusy(false);
-                if (err) setOnboardError(err);
-              }}
-            >
-              <Stack gap={5}>
-                <div>
-                  <h1 className="cb-auth-heading">Complete Your Chobits Account</h1>
-                  <p className="cb-auth-subtitle">
-                    Choose a local handle for this site. Your identity is verified by your site
-                    proxy{authState.subject ? ` (${authState.subject})` : ''}.
-                  </p>
-                </div>
-                <TextInput
-                  id="chobits-onboard-handle"
-                  labelText="Handle"
-                  placeholder="alice"
-                  required
-                  value={onboardHandle}
-                  onChange={(e) => setOnboardHandle(e.target.value)}
-                />
-                <TextInput
-                  id="chobits-onboard-display"
-                  labelText="Display Name"
-                  placeholder="Alice"
-                  value={onboardDisplay}
-                  onChange={(e) => setOnboardDisplay(e.target.value)}
-                />
-                {onboardError && (
-                  <InlineNotification kind="error" lowContrast hideCloseButton title="Error" subtitle={onboardError} />
-                )}
-                <Button type="submit" disabled={onboardBusy}>
-                  {onboardBusy ? 'Creating account...' : 'Create account'}
-                </Button>
-              </Stack>
-            </Form>
-          </Tile>
-        </div>
-      </GlobalTheme>
-    );
-  }
-
-  if (authState.kind === 'unauthorized') {
-    return (
-      <GlobalTheme theme={carbonTheme}>
-        <div className="gl-auth-screen cb-auth-screen" data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
-          <Tile className="cb-auth-tile">
-            <Stack gap={5}>
-              <h1 className="cb-auth-heading">Sign in required</h1>
-              <p className="cb-auth-subtitle">
-                {authState.message || 'Authentication is required to access Chobits Studio.'}
-              </p>
-              <Button type="button" onClick={() => window.location.reload()}>
-                Sign in / Reload
-              </Button>
-            </Stack>
-          </Tile>
-        </div>
-      </GlobalTheme>
-    );
-  }
 
   const shellWrapperRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -608,13 +527,48 @@ function StudioShell(): JSX.Element {
   );
 }
 
-export default function App(): JSX.Element {
+export function AuthGate(): JSX.Element {
+  const { state, retryBootstrap, completeOnboarding, switchSession } = useSession();
+
+  switch (state.kind) {
+    case 'booting':
+      return (
+        <BootScreen
+          reconnecting={state.reconnecting}
+          errorMessage={state.errorMessage}
+          onRetry={retryBootstrap}
+        />
+      );
+    case 'unmapped':
+      return <OnboardingScreen subject={state.subject} onSubmit={completeOnboarding} />;
+    case 'unauthorized':
+      return <UnauthorizedScreen message={state.message} />;
+    case 'authenticated':
+      return (
+        <StudioProvider
+          key={state.session.sessionKey}
+          session={state.session}
+          onSessionSwitch={switchSession}
+        >
+          <StudioWorkspaceShell />
+        </StudioProvider>
+      );
+  }
+}
+
+export interface AppProps {
+  initialBootstrap?: Partial<StudioBootstrapResponse>;
+}
+
+export default function App({ initialBootstrap }: AppProps = {}): JSX.Element {
   return (
     <StudioFeatureFlags>
       <I18nProvider>
-        <StudioProvider>
-          <StudioShell />
-        </StudioProvider>
+        <AppErrorBoundary>
+          <SessionProvider initialBootstrap={initialBootstrap}>
+            <AuthGate />
+          </SessionProvider>
+        </AppErrorBoundary>
       </I18nProvider>
     </StudioFeatureFlags>
   );

@@ -60,6 +60,36 @@ export class ApiError extends Error {
   }
 }
 
+export type HttpAuthError =
+  | { kind: 'unmapped'; issuer?: string; subject?: string; message: string }
+  | { kind: 'unauthorized'; message: string };
+
+export function parseAuthErrorFromApiError(err: unknown): HttpAuthError | null {
+  if (!(err instanceof ApiError) || err.status !== 401) return null;
+  const details =
+    err.details && typeof err.details === 'object'
+      ? (err.details as { code?: string; issuer?: string; subject?: string })
+      : undefined;
+  if (details?.code === 'unmapped_user') {
+    return {
+      kind: 'unmapped',
+      issuer: details.issuer,
+      subject: details.subject,
+      message: err.message,
+    };
+  }
+  return { kind: 'unauthorized', message: err.message };
+}
+
+const authErrorListeners = new Set<(err: HttpAuthError) => void>();
+
+export function subscribeHttpAuthErrors(listener: (err: HttpAuthError) => void): () => void {
+  authErrorListeners.add(listener);
+  return () => {
+    authErrorListeners.delete(listener);
+  };
+}
+
 export interface StudioBootstrapResponse {
   bootId?: string;
   currentSeq?: number;
@@ -139,7 +169,20 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       }
     } catch { /* keep status message */ }
     recordHttpFailure(captureId, res.status, msg);
-    throw new ApiError(res.status, msg, details);
+    const apiErr = new ApiError(res.status, msg, details);
+    if (res.status === 401) {
+      const authErr = parseAuthErrorFromApiError(apiErr);
+      if (authErr) {
+        for (const listener of authErrorListeners) {
+          try {
+            listener(authErr);
+          } catch {
+            /* ignore auth listener errors */
+          }
+        }
+      }
+    }
+    throw apiErr;
   }
 
   if (res.status === 204) {

@@ -273,76 +273,157 @@ const DefaultP = defaultComponents.p;
 const DefaultTd = defaultComponents.td;
 const DefaultTh = defaultComponents.th;
 
-export const SHARED_MARKDOWN_COMPONENTS: Components = {
-  h1: ({ node, children, ...props }) => {
+type HeadingComp = Components['h1'];
+
+function makeMarkdownHeading(Tag: typeof DefaultH1): HeadingComp {
+  return function MarkdownHeading({ node, children, ...props }) {
     const ctx = useContext(MarkdownRenderContext);
     const id = resolveHeadingId(ctx, node, children);
-    return <DefaultH1 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH1>;
-  },
-  h2: ({ node, children, ...props }) => {
+    return <Tag {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</Tag>;
+  };
+}
+
+function makeMarkdownEnriched<K extends 'h5' | 'h6' | 'p' | 'td' | 'th'>(
+  Tag: NonNullable<Components[K]>,
+): NonNullable<Components[K]> {
+  const TagComp = Tag as unknown as (props: Record<string, unknown> & { children?: ReactNode }) => ReactNode;
+  return function MarkdownEnriched({ children, ...props }: Record<string, unknown> & { children?: ReactNode }) {
     const ctx = useContext(MarkdownRenderContext);
-    const id = resolveHeadingId(ctx, node, children);
-    return <DefaultH2 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH2>;
-  },
-  h3: ({ node, children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    const id = resolveHeadingId(ctx, node, children);
-    return <DefaultH3 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH3>;
-  },
-  h4: ({ node, children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    const id = resolveHeadingId(ctx, node, children);
-    return <DefaultH4 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH4>;
-  },
-  h5: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultH5 {...props}>{enrichChildren(children, ctx)}</DefaultH5>;
-  },
-  h6: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultH6 {...props}>{enrichChildren(children, ctx)}</DefaultH6>;
-  },
-  p: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultP {...props}>{enrichChildren(children, ctx)}</DefaultP>;
-  },
-  td: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultTd {...props}>{enrichChildren(children, ctx)}</DefaultTd>;
-  },
-  th: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultTh {...props}>{enrichChildren(children, ctx)}</DefaultTh>;
-  },
-  li: ({ children, className, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    const DefaultLi = defaultComponents.li!;
-    const mergedClass =
-      typeof className === 'string' && className.includes('task-list-item')
-        ? `${className} md-task-item`
-        : className;
-    return <DefaultLi className={mergedClass} {...props}>{enrichChildren(children, ctx)}</DefaultLi>;
-  },
-  strong: ({ node: _node, children, className, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return (
-      <strong
-        data-streamdown="strong"
-        className={className ? `font-semibold ${className}` : 'font-semibold'}
-        {...props}
-      >
-        {enrichChildren(children, ctx)}
-      </strong>
+    return <TagComp {...props}>{enrichChildren(children, ctx)}</TagComp>;
+  } as unknown as NonNullable<Components[K]>;
+}
+
+const MarkdownEm: Components['em'] = function MarkdownEm({ node: _node, children, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  return <em {...props}>{enrichChildren(children, ctx)}</em>;
+};
+
+const MarkdownDel: Components['del'] = function MarkdownDel({ node: _node, children, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  return <del {...props}>{enrichChildren(children, ctx)}</del>;
+};
+
+const MarkdownListItem: Components['li'] = function MarkdownListItem({ children, className, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  const DefaultLi = defaultComponents.li!;
+  const mergedClass =
+    typeof className === 'string' && className.includes('task-list-item')
+      ? `${className} md-task-item`
+      : className;
+  return <DefaultLi className={mergedClass} {...props}>{enrichChildren(children, ctx)}</DefaultLi>;
+};
+
+const MarkdownStrong: Components['strong'] = function MarkdownStrong({ node: _node, children, className, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  return (
+    <strong
+      data-streamdown="strong"
+      className={className ? `font-semibold ${className}` : 'font-semibold'}
+      {...props}
+    >
+      {enrichChildren(children, ctx)}
+    </strong>
+  );
+};
+
+const MarkdownLink: Components['a'] = function MarkdownLink({ node: _node, href, title, children, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  const cleaned = stripUuidsInReactChildren(children);
+  if (!href || !isAllowedRenderedLinkHref(href, ctx.allowedBlobShas)) return <>{cleaned}</>;
+  return (
+    <a
+      href={href}
+      title={title ? stripAddressUuids(title) : undefined}
+      target="_blank"
+      rel="noreferrer"
+      data-streamdown="link"
+      {...props}
+    >
+      {cleaned}
+    </a>
+  );
+};
+
+const MarkdownImage: Components['img'] = function MarkdownImage({ src, alt, title }) {
+  const ctx = useContext(MarkdownRenderContext);
+  if (!src) return null;
+  const verdict = isAllowedRenderedImageSrc(src, ctx.allowedBlobShas);
+  if (!verdict.allowed) return null;
+  const cleanAlt = alt ? stripAddressUuids(alt) : '';
+  const cleanTitle = title ? stripAddressUuids(title) : undefined;
+  const imgEl = (
+    <img
+      src={src}
+      alt={cleanAlt}
+      title={cleanTitle}
+      className="md-image"
+      loading="lazy"
+      referrerPolicy={verdict.isExternal ? 'no-referrer' : undefined}
+    />
+  );
+  if (!ctx.wrapImagesInLinks) return imgEl;
+  return (
+    <a href={src} target="_blank" rel="noreferrer" className="md-image-link" title={cleanTitle || cleanAlt || undefined}>
+      {imgEl}
+    </a>
+  );
+};
+
+const MarkdownBlockquote: Components['blockquote'] = function MarkdownBlockquote({ children, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  const qp = props as Record<string, unknown>;
+  const rawAuthor = qp['data-quote-author'];
+  const seq = typeof qp['data-quote-seq'] === 'string' ? Number(qp['data-quote-seq']) : NaN;
+  if (ctx.fullEnrich && typeof rawAuthor === 'string' && rawAuthor && Number.isFinite(seq) && seq > 0) {
+    const hasBody = Children.toArray(children).some(
+      (child) => !(typeof child === 'string' && child.trim() === ''),
     );
-  },
-  em: ({ node: _node, children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <em {...props}>{enrichChildren(children, ctx)}</em>;
-  },
-  del: ({ node: _node, children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <del {...props}>{enrichChildren(children, ctx)}</del>;
-  },
+    return (
+      <div className="dl-inline-quote" data-quoted-seq={seq}>
+        <div className="dl-inline-quote-head">
+          <span className="dl-inline-quote-meta">
+            {ctx.hasStudio && <Avatar address={rawAuthor} size="xs" disablePopover />}
+            {renderMentionNode(rawAuthor, `qh-${seq}`, ctx.hasStudio)}
+            <a
+              href={`#post-${seq}`}
+              className="gl-reply-pill mono"
+              onClick={(e) => {
+                const { onOpenChain, onJumpSeq } = ctx.callbacksRef.current;
+                if (onOpenChain) {
+                  e.preventDefault();
+                  onOpenChain(seq);
+                } else if (onJumpSeq) {
+                  e.preventDefault();
+                  onJumpSeq(seq);
+                }
+              }}
+            >
+              #{seq}
+            </a>
+          </span>
+        </div>
+        {hasBody && <div className="dl-inline-quote-text">{children}</div>}
+      </div>
+    );
+  }
+  const DefaultBq = defaultComponents.blockquote!;
+  return <DefaultBq {...props}>{enrichChildren(children, ctx)}</DefaultBq>;
+};
+
+export const SHARED_MARKDOWN_COMPONENTS: Components = {
+  h1: makeMarkdownHeading(DefaultH1),
+  h2: makeMarkdownHeading(DefaultH2),
+  h3: makeMarkdownHeading(DefaultH3),
+  h4: makeMarkdownHeading(DefaultH4),
+  h5: makeMarkdownEnriched<'h5'>(DefaultH5),
+  h6: makeMarkdownEnriched<'h6'>(DefaultH6),
+  p: makeMarkdownEnriched<'p'>(DefaultP),
+  td: makeMarkdownEnriched<'td'>(DefaultTd),
+  th: makeMarkdownEnriched<'th'>(DefaultTh),
+  li: MarkdownListItem,
+  strong: MarkdownStrong,
+  em: MarkdownEm,
+  del: MarkdownDel,
   inlineCode: ({ node: _node, children, className, ...props }) => (
     <code
       data-streamdown="inline-code"
@@ -352,87 +433,9 @@ export const SHARED_MARKDOWN_COMPONENTS: Components = {
       {stripUuidsInReactChildren(children)}
     </code>
   ),
-  a: ({ node: _node, href, title, children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    const cleaned = stripUuidsInReactChildren(children);
-    if (!href || !isAllowedRenderedLinkHref(href, ctx.allowedBlobShas)) return <>{cleaned}</>;
-    return (
-      <a
-        href={href}
-        title={title ? stripAddressUuids(title) : undefined}
-        target="_blank"
-        rel="noreferrer"
-        data-streamdown="link"
-        {...props}
-      >
-        {cleaned}
-      </a>
-    );
-  },
-  img: ({ src, alt, title }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    if (!src) return null;
-    const verdict = isAllowedRenderedImageSrc(src, ctx.allowedBlobShas);
-    if (!verdict.allowed) return null;
-    const cleanAlt = alt ? stripAddressUuids(alt) : '';
-    const cleanTitle = title ? stripAddressUuids(title) : undefined;
-    const imgEl = (
-      <img
-        src={src}
-        alt={cleanAlt}
-        title={cleanTitle}
-        className="md-image"
-        loading="lazy"
-        referrerPolicy={verdict.isExternal ? 'no-referrer' : undefined}
-      />
-    );
-    if (!ctx.wrapImagesInLinks) return imgEl;
-    return (
-      <a href={src} target="_blank" rel="noreferrer" className="md-image-link" title={cleanTitle || cleanAlt || undefined}>
-        {imgEl}
-      </a>
-    );
-  },
-  blockquote: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    const qp = props as Record<string, unknown>;
-    const rawAuthor = qp['data-quote-author'];
-    const seq = typeof qp['data-quote-seq'] === 'string' ? Number(qp['data-quote-seq']) : NaN;
-    if (ctx.fullEnrich && typeof rawAuthor === 'string' && rawAuthor && Number.isFinite(seq) && seq > 0) {
-      const hasBody = Children.toArray(children).some(
-        (child) => !(typeof child === 'string' && child.trim() === ''),
-      );
-      return (
-        <div className="dl-inline-quote" data-quoted-seq={seq}>
-          <div className="dl-inline-quote-head">
-            <span className="dl-inline-quote-meta">
-              {ctx.hasStudio && <Avatar address={rawAuthor} size="xs" disablePopover />}
-              {renderMentionNode(rawAuthor, `qh-${seq}`, ctx.hasStudio)}
-              <a
-                href={`#post-${seq}`}
-                className="gl-reply-pill mono"
-                onClick={(e) => {
-                  const { onOpenChain, onJumpSeq } = ctx.callbacksRef.current;
-                  if (onOpenChain) {
-                    e.preventDefault();
-                    onOpenChain(seq);
-                  } else if (onJumpSeq) {
-                    e.preventDefault();
-                    onJumpSeq(seq);
-                  }
-                }}
-              >
-                #{seq}
-              </a>
-            </span>
-          </div>
-          {hasBody && <div className="dl-inline-quote-text">{children}</div>}
-        </div>
-      );
-    }
-    const DefaultBq = defaultComponents.blockquote!;
-    return <DefaultBq {...props}>{enrichChildren(children, ctx)}</DefaultBq>;
-  },
+  a: MarkdownLink,
+  img: MarkdownImage,
+  blockquote: MarkdownBlockquote,
 };
 
 export const MarkdownBody = memo(function MarkdownBody({

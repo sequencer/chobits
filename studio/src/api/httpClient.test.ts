@@ -16,18 +16,22 @@ import {
   cancelWorkerLoginSession,
   createStudioTeam,
   deleteStudioTeam,
+  fetchStudioBootstrap,
   fetchStudioTeams,
   fetchWorkerAccounts,
   getWorkerLoginSession,
   logoutWorkerAccountSlot,
   mapHumanUser,
   openStudioEventStream,
+  parseAuthErrorFromApiError,
   removeStudioTeamMember,
   requestBorrowWorkerAccountSlot,
   startWorkerLoginSession,
   submitWorkerLoginSession,
+  subscribeHttpAuthErrors,
   updateStudioTeam,
   updateWorkerAccountSlot,
+  type HttpAuthError,
 } from './httpClient';
 
 describe('httpClient v2 wire contracts', () => {
@@ -439,5 +443,70 @@ describe('httpClient v2 wire contracts', () => {
       },
       { url: '/fed/v1/studio/teams/team-1', method: 'DELETE', body: undefined },
     ]);
+  });
+
+  it('notifies subscribeHttpAuthErrors on 401 unmapped_user and generic 401 responses only', async () => {
+    const received: HttpAuthError[] = [];
+    const unsubscribe = subscribeHttpAuthErrors((err) => received.push(err));
+
+    try {
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              error: 'External identity is not mapped to a local user',
+              details: {
+                code: 'unmapped_user',
+                issuer: 'https://idm.example/oauth2',
+                subject: 'sub-123',
+              },
+            }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'Session expired' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'Forbidden' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        ) as unknown as typeof fetch;
+
+      await expect(fetchStudioBootstrap()).rejects.toBeInstanceOf(ApiError);
+      await expect(fetchStudioTeams()).rejects.toBeInstanceOf(ApiError);
+      await expect(fetchWorkerAccounts()).rejects.toBeInstanceOf(ApiError);
+
+      expect(received).toEqual([
+        {
+          kind: 'unmapped',
+          issuer: 'https://idm.example/oauth2',
+          subject: 'sub-123',
+          message: 'External identity is not mapped to a local user',
+        },
+        {
+          kind: 'unauthorized',
+          message: 'Session expired',
+        },
+      ]);
+
+      unsubscribe();
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized after unsubscribe' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ) as unknown as typeof fetch;
+      await expect(fetchStudioTeams()).rejects.toBeInstanceOf(ApiError);
+      expect(received).toHaveLength(2);
+      expect(parseAuthErrorFromApiError(new ApiError(500, 'Boom'))).toBeNull();
+    } finally {
+      unsubscribe();
+    }
   });
 });

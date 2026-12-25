@@ -17,16 +17,18 @@ buildNpmPackage {
       ../../studio/index.html
       ../../studio/tsconfig.json
       ../../studio/vite.config.ts
+      ../../studio/eslint.config.mjs
       ../../studio/src
     ];
   };
 
-  npmDepsHash = "sha256-p9YcPUc9UPj7S3sDoxVZ5eVc3PsgOwYS+RDD0Oe0anc=";
+  npmDepsHash = "sha256-fSaF69VIYeRfIrGmso8STZlpHMLvJa8uXieAn8Zillo=";
   npmBuildScript = "build";
 
   doCheck = true;
   checkPhase = ''
     runHook preCheck
+    npm run lint
     npm test
     runHook postCheck
   '';

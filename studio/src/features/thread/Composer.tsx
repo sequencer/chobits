@@ -238,6 +238,14 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     };
   }, [canTalk, draft, identities, pendingQuotes, quoteMode, replyPingEnabled, replyTarget, silentMode, skippedMap, t, thread, viewer]);
 
+  const blockedMentionAgents = useMemo(() => {
+    if (!canTalk || silentMode || !draft.trim()) return [];
+    const byAddr = new Map(identities.map((id) => [id.address, id]));
+    return extractMentions(draft, identities)
+      .map((addr) => byAddr.get(addr))
+      .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id) && !skippedMap?.[id.address]));
+  }, [canTalk, draft, identities, silentMode, skippedMap]);
+
   const chainExitDock = (
     <div className="cb-chain-exit-dock" data-carbon-surface-state={isChainMode ? 'enter' : 'exit'} aria-hidden={!isChainMode}>
       <Button kind="primary" size="2xl" className="cb-chain-exit-btn" renderIcon={Return} tabIndex={isChainMode ? 0 : -1} title={t('exitReplyChainHint')} onClick={() => actions.setThreadFocusSeq(null)}>
@@ -333,14 +341,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
-
-  const blockedMentionAgents = useMemo(() => {
-    if (!canTalk || silentMode || !draft.trim()) return [];
-    const byAddr = new Map(identities.map((id) => [id.address, id]));
-    return extractMentions(draft, identities)
-      .map((addr) => byAddr.get(addr))
-      .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id) && !skippedMap?.[id.address]));
-  }, [canTalk, draft, identities, silentMode, skippedMap]);
 
   const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0;
 

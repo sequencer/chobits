@@ -112,7 +112,7 @@ export interface StudioApi {
   requestRevealInFiles(threadId: string, filePath: string): void;
   grantResourceShare(resourceAddress: string, granteeAddress: string): void;
   setResourceSharePolicy(resourceAddress: string, granteeAddress: string, policy: ResourceSharePolicy): void;
-  revokeResourceShare(shareId: string): void; completeOnboarding(localName: string, displayName: string): Promise<string | null>;
+  revokeResourceShare(shareId: string): void;
   updateWorkerAccountSlot(slotId: string, patch: UpdateWorkerAccountSlotPatch): Promise<{ slot?: WorkerAccountSlot; error?: string }>;
   logoutWorkerAccountSlot(slotId: string): Promise<{ slot?: WorkerAccountSlot; error?: string }>;
   probeWorkerAccountSlot(slotId: string): Promise<{ ok?: boolean; error?: string }>;
@@ -129,14 +129,9 @@ export interface StudioApi {
   removeTeamMember(teamId: string, address: string): Promise<{ team?: StudioTeam; error?: string }>;
 }
 
-export type StudioAuthState =
-  | { kind: 'ok' }
-  | { kind: 'unmapped'; issuer?: string; subject?: string }
-  | { kind: 'unauthorized'; message: string };
-
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
-  authState: StudioAuthState; isSiteAdmin: boolean;
+  isSiteAdmin: boolean;
   resourceShares: ResourceShare[]; approvalHistory: ApprovalHistoryItem[]; workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];
   cronjobModalState: CronjobModalState; secrets: UserSecret[]; theme: ThemeMode; viewer: string;
@@ -222,45 +217,65 @@ export function shallowEqual<T>(a: T, b: T): boolean {
 const NOOP_SUBSCRIBE = () => () => {};
 const IS_SERVER = typeof window === 'undefined';
 
-export function useStudioSelector<T>(
+function useStudioSelectorServer<T>(
+  selector: (state: StudioContextValue) => T,
+  _isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const ctx = useContext(StudioContext);
+  const store = useContext(StudioStoreContext);
+  const snap = ctx ?? store?.getSnapshot();
+  if (!snap) throw new Error('useStudioSelector must be used inside <StudioProvider>');
+  return selector(snap);
+}
+
+function useStudioSelectorClient<T>(
   selector: (state: StudioContextValue) => T,
   isEqual: (a: T, b: T) => boolean = Object.is,
 ): T {
-  if (IS_SERVER) {
-    const snap = useContext(StudioContext) ?? useContext(StudioStoreContext)?.getSnapshot();
-    if (!snap) throw new Error('useStudioSelector must be used inside <StudioProvider>');
-    return selector(snap);
-  }
   const store = useContext(StudioStoreContext);
-  if (!store) throw new Error('useStudioSelector must be used inside <StudioProvider>');
   const cacheRef = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
   const getSelection = () => {
+    if (!store) throw new Error('useStudioSelector must be used inside <StudioProvider>');
     const next = selector(store.getSnapshot());
     if (cacheRef.current.has && isEqual(cacheRef.current.value, next)) return cacheRef.current.value;
     cacheRef.current = { has: true, value: next };
     return next;
   };
-  return useSyncExternalStore(store.subscribe, getSelection, getSelection);
+  return useSyncExternalStore(store ? store.subscribe : NOOP_SUBSCRIBE, getSelection, getSelection);
 }
 
-export function useStudioChannelSelector<T>(
+export const useStudioSelector = IS_SERVER ? useStudioSelectorServer : useStudioSelectorClient;
+
+function useStudioChannelSelectorServer<T>(
+  _channel: StudioStoreChannel,
+  selector: (state: StudioContextValue) => T,
+  _isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const ctx = useContext(StudioContext);
+  const store = useContext(StudioStoreContext);
+  const snap = ctx ?? store?.getSnapshot();
+  if (!snap) throw new Error('useStudioChannelSelector must be used inside <StudioProvider>');
+  return selector(snap);
+}
+
+function useStudioChannelSelectorClient<T>(
   channel: StudioStoreChannel,
   selector: (state: StudioContextValue) => T,
   isEqual: (a: T, b: T) => boolean = Object.is,
 ): T {
-  if (IS_SERVER) {
-    const snap = useContext(StudioContext) ?? useContext(StudioStoreContext)?.getSnapshot();
-    if (!snap) throw new Error('useStudioChannelSelector must be used inside <StudioProvider>');
-    return selector(snap);
-  }
   const store = useContext(StudioStoreContext);
-  if (!store) throw new Error('useStudioChannelSelector must be used inside <StudioProvider>');
   const cacheRef = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
   const subscribe = useCallback(
-    (listener: () => void) => (store.subscribeChannel ? store.subscribeChannel(channel, listener) : store.subscribe(listener)),
+    (listener: () => void) =>
+      store
+        ? store.subscribeChannel
+          ? store.subscribeChannel(channel, listener)
+          : store.subscribe(listener)
+        : NOOP_SUBSCRIBE(),
     [store, channel],
   );
   const getSelection = () => {
+    if (!store) throw new Error('useStudioChannelSelector must be used inside <StudioProvider>');
     const next = selector(store.getSnapshot());
     if (cacheRef.current.has && isEqual(cacheRef.current.value, next)) return cacheRef.current.value;
     cacheRef.current = { has: true, value: next };
@@ -269,15 +284,26 @@ export function useStudioChannelSelector<T>(
   return useSyncExternalStore(subscribe, getSelection, getSelection);
 }
 
-export function useOptionalStudioSelector<T>(
+export const useStudioChannelSelector = IS_SERVER
+  ? useStudioChannelSelectorServer
+  : useStudioChannelSelectorClient;
+
+function useOptionalStudioSelectorServer<T>(
+  selector: (state: StudioContextValue) => T,
+  fallback: T,
+  _isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const ctx = useContext(StudioContext);
+  const store = useContext(StudioStoreContext);
+  const snap = ctx ?? store?.getSnapshot();
+  return snap ? selector(snap) : fallback;
+}
+
+function useOptionalStudioSelectorClient<T>(
   selector: (state: StudioContextValue) => T,
   fallback: T,
   isEqual: (a: T, b: T) => boolean = Object.is,
 ): T {
-  if (IS_SERVER) {
-    const snap = useContext(StudioContext) ?? useContext(StudioStoreContext)?.getSnapshot();
-    return snap ? selector(snap) : fallback;
-  }
   const store = useContext(StudioStoreContext);
   const cacheRef = useRef<{ has: boolean; value: T }>({ has: false, value: fallback });
   const getSelection = () => {
@@ -290,16 +316,25 @@ export function useOptionalStudioSelector<T>(
   return useSyncExternalStore(store ? store.subscribe : NOOP_SUBSCRIBE, getSelection, getSelection);
 }
 
-export function useStudioActions(): StudioApi {
-  if (IS_SERVER) {
-    const res = useContext(StudioContext) ?? useContext(StudioStoreContext)?.actions;
-    if (res) return res;
-    throw new Error('useStudioActions must be used inside <StudioProvider>');
-  }
+export const useOptionalStudioSelector = IS_SERVER
+  ? useOptionalStudioSelectorServer
+  : useOptionalStudioSelectorClient;
+
+function useStudioActionsServer(): StudioApi {
+  const ctx = useContext(StudioContext);
+  const store = useContext(StudioStoreContext);
+  const res = ctx ?? store?.actions;
+  if (res) return res;
+  throw new Error('useStudioActions must be used inside <StudioProvider>');
+}
+
+function useStudioActionsClient(): StudioApi {
   const store = useContext(StudioStoreContext);
   if (!store) throw new Error('useStudioActions must be used inside <StudioProvider>');
   return store.actions;
 }
+
+export const useStudioActions = IS_SERVER ? useStudioActionsServer : useStudioActionsClient;
 
 export function useStudio(): StudioContextValue {
   const ctx = useContext(StudioContext);

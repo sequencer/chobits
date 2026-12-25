@@ -25,8 +25,9 @@ import { buildStudioUrl, parseStudioLocation, resolveThreadFromRef } from '../li
 import { isMobileViewport } from '../lib/panelSizing';
 import { StudioContext, StudioStoreContext } from './studioContext';
 import type {
-  MailGateDecisionResult, StudioApi, StudioAuthState, StudioContextValue, StudioSelectorStore,
+  MailGateDecisionResult, StudioApi, StudioContextValue, StudioSelectorStore,
 } from './studioContext';
+import type { AuthenticatedSession } from './sessionStore';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
 import { useOptionalI18n } from '../i18n';
 
@@ -255,54 +256,136 @@ const validateAgentName = (rawName: string, site: string, identities: readonly I
 
 export interface StudioProviderProps {
   children: ReactNode;
+  session?: AuthenticatedSession;
+  onSessionSwitch?: (nextBootstrap: StudioBootstrapResponse) => void;
   initialBootstrap?: Partial<StudioBootstrapResponse>;
 }
 
-export function StudioProvider({ children, initialBootstrap }: StudioProviderProps) {
+function requireSeedBootstrap(
+  session: AuthenticatedSession | undefined,
+  initialBootstrap: Partial<StudioBootstrapResponse> | undefined,
+): Partial<StudioBootstrapResponse> {
+  const seed = session?.bootstrap ?? initialBootstrap;
+  if (!seed) {
+    throw new Error('StudioProvider requires an authenticated session or an initialBootstrap fixture');
+  }
+  return seed;
+}
+
+export function StudioProvider({ children, session, onSessionSwitch, initialBootstrap }: StudioProviderProps) {
+  const seedBootstrap = requireSeedBootstrap(session, initialBootstrap);
+  const isLiveSession = Boolean(session);
   const i18n = useOptionalI18n();
   const i18nRef = useRef(i18n);
   i18nRef.current = i18n;
-  const usingInitialBootstrapRef = useRef(Boolean(initialBootstrap));
-  const reconnectRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const reconnectAttemptRef = useRef(0);
   const initialRoute = useMemo(() => parseStudioLocation(typeof window !== 'undefined' ? window.location : null), []);
-  const initialRouteRef = useRef(initialRoute);
-  const resolvedInitialThreadId = useMemo(() => {
-    if (!initialRoute.threadRef) return initialBootstrap?.threads?.[0]?.id ?? '';
-    return initialBootstrap?.threads
-      ? (resolveThreadFromRef(initialBootstrap.threads, initialRoute.threadRef)?.id ?? initialRoute.threadRef)
-      : initialRoute.threadRef;
-  }, [initialBootstrap?.threads, initialRoute]);
+  const normalizedInitialThreads = useMemo(
+    () =>
+      (seedBootstrap.threads ?? []).map((t) => ({
+        ...t,
+        participants: t.participants.map((p) => ({
+          ...p,
+          triggerPolicy: normalizeTriggerPolicy(p.triggerPolicy),
+        })),
+      })),
+    [seedBootstrap.threads],
+  );
+  const reconciledInit = useMemo(() => {
+    const authThreads = normalizedInitialThreads;
+    const authProjects = seedBootstrap.projects ?? [];
+    const authViewer = seedBootstrap.viewer ?? '';
+    const authAdmin = Boolean(seedBootstrap.isSiteAdmin);
+    let nextCenterView = initialRoute.centerView;
+    let nextProjectId = initialRoute.projectId;
+    let nextThreadId =
+      resolveThreadFromRef(authThreads, initialRoute.threadRef)?.id ??
+      authThreads.find((t) =>
+        getThreadAccessHelper(
+          t,
+          t.projectId ? (authProjects.find((pr) => pr.id === t.projectId) ?? null) : null,
+          authViewer,
+          authAdmin,
+        ).canRead,
+      )?.id ??
+      authThreads[0]?.id ??
+      '';
+    let initialEditorFileForThread: { threadId: string; file: string } | null = null;
+    let shouldLoadInitialWorkspace = false;
 
-  const [bootstrapSettled, setBootstrapSettled] = useState(() => typeof window === 'undefined');
-  const [backendConnected, setBackendConnected] = useState(false);
+    if (initialRoute.centerView === 'thread') {
+      const matched = resolveThreadFromRef(authThreads, initialRoute.threadRef);
+      const proj = matched?.projectId
+        ? (authProjects.find((pr) => pr.id === matched.projectId) ?? null)
+        : null;
+      if (matched && getThreadAccessHelper(matched, proj, authViewer, authAdmin).canRead) {
+        nextThreadId = matched.id;
+        if (initialRoute.editorFile) {
+          initialEditorFileForThread = { threadId: matched.id, file: initialRoute.editorFile };
+        }
+        if (
+          isLiveSession &&
+          initialRoute.rightPanelMode === 'editor' &&
+          (initialRoute.rightPanelOpen ?? true)
+        ) {
+          shouldLoadInitialWorkspace = true;
+        }
+      } else {
+        nextCenterView = 'dashboard';
+      }
+    } else if (
+      initialRoute.centerView === 'project' ||
+      initialRoute.centerView === 'project-wiki'
+    ) {
+      if (isUncategorizedProjectId(initialRoute.projectId)) {
+        nextProjectId = UNCATEGORIZED_PROJECT_ID;
+        nextCenterView = 'project';
+      } else {
+        const proj = initialRoute.projectId
+          ? authProjects.find((p) => p.id === initialRoute.projectId)
+          : undefined;
+        if (!proj || !canViewProjectHelper(proj, authViewer, authAdmin)) {
+          nextCenterView = 'dashboard';
+          nextProjectId = null;
+        }
+      }
+    }
+
+    return {
+      centerView: nextCenterView,
+      projectId: nextProjectId,
+      threadId: nextThreadId,
+      initialEditorFileForThread,
+      shouldLoadInitialWorkspace,
+    };
+  }, [initialRoute, isLiveSession, normalizedInitialThreads, seedBootstrap.isSiteAdmin, seedBootstrap.projects, seedBootstrap.viewer]);
+
+  const bootstrapSettled = true;
+  const backendConnected = isLiveSession;
   const [streamReconnecting, setStreamReconnecting] = useState(false);
-  const backendConnectedRef = useRef(false);
-  const [peeringEnabled, setPeeringEnabled] = useState(() => Boolean(initialBootstrap?.peeringEnabled));
-  const [authState, setAuthState] = useState<StudioAuthState>({ kind: 'ok' });
-  const [sessionEpoch, setSessionEpoch] = useState(0);
-  const [isSiteAdmin, setIsSiteAdmin] = useState(() => Boolean(initialBootstrap?.isSiteAdmin));
-  const [resourceShares, setResourceShares] = useState<ResourceShare[]>(() => initialBootstrap?.resourceShares ?? []);
-  const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(() => initialBootstrap?.approvalHistory ?? []);
-  const [workerResources, setWorkerResources] = useState<WorkerResource[]>(() => initialBootstrap?.workerResources ?? []);
-  const [workerAccounts, setWorkerAccounts] = useState<WorkerAccountSlot[]>(() => initialBootstrap?.workerAccounts ?? []);
-  const [teams, setTeams] = useState<StudioTeam[]>(() => initialBootstrap?.teams ?? []);
-  const [cronjobs, setCronjobs] = useState<Cronjob[]>(() => initialBootstrap?.cronjobs ?? []);
+  const backendConnectedRef = useRef(isLiveSession);
+  const [peeringEnabled, setPeeringEnabled] = useState(() => Boolean(seedBootstrap.peeringEnabled));
+  const [isSiteAdmin, setIsSiteAdmin] = useState(() => Boolean(seedBootstrap.isSiteAdmin));
+  const [resourceShares, setResourceShares] = useState<ResourceShare[]>(() => seedBootstrap.resourceShares ?? []);
+  const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(() => seedBootstrap.approvalHistory ?? []);
+  const [workerResources, setWorkerResources] = useState<WorkerResource[]>(() => seedBootstrap.workerResources ?? []);
+  const [workerAccounts, setWorkerAccounts] = useState<WorkerAccountSlot[]>(() => seedBootstrap.workerAccounts ?? []);
+  const [teams, setTeams] = useState<StudioTeam[]>(() => seedBootstrap.teams ?? []);
+  const [cronjobs, setCronjobs] = useState<Cronjob[]>(() => seedBootstrap.cronjobs ?? []);
   const [cronjobModalState, setCronjobModalState] = useState<CronjobModalState>({ open: false });
-  const [secrets, setSecrets] = useState<UserSecret[]>(() => initialBootstrap?.secrets ?? []);
+  const [secrets, setSecrets] = useState<UserSecret[]>(() => seedBootstrap.secrets ?? []);
   const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
 
-  const [theme, setThemeState] = useState<ThemeMode>('light');
-  const [viewer, setViewerState] = useState(() => initialBootstrap?.viewer ?? '');
-  const [sites, setSites] = useState<SiteInfo[]>(() => initialBootstrap?.sites ?? []);
-  const [identities, setIdentities] = useState<Identity[]>(() => initialBootstrap?.identities ?? []);
-  const [projects, setProjects] = useState<Project[]>(() => initialBootstrap?.projects ?? []);
-  const [threads, setThreads] = useState<Thread[]>(() => initialBootstrap?.threads ?? []);
+  const [theme, setThemeState] = useState<ThemeMode>(() => seedBootstrap.preferences?.theme ?? 'light');
+  const [viewer, setViewerState] = useState(() => seedBootstrap.viewer ?? '');
+  const [sites, setSites] = useState<SiteInfo[]>(() => seedBootstrap.sites ?? []);
+  const [identities, setIdentities] = useState<Identity[]>(() => seedBootstrap.identities ?? []);
+  const [projects, setProjects] = useState<Project[]>(() => seedBootstrap.projects ?? []);
+  const [threads, setThreads] = useState<Thread[]>(() => normalizedInitialThreads);
 
-  const [centerView, setCenterView] = useState<CenterViewMode>(initialRoute.centerView);
+  const [centerView, setCenterView] = useState<CenterViewMode>(reconciledInit.centerView);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => initialRoute.settingsSection ?? 'general');
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(initialRoute.projectId);
-  const [activeThreadId, setActiveThreadId] = useState(resolvedInitialThreadId);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(reconciledInit.projectId);
+  const [activeThreadId, setActiveThreadId] = useState(reconciledInit.threadId);
   const [scrollTargetSeq, setScrollTargetSeq] = useState<{ seq: number; nonce: number } | null>(() =>
     initialRoute.postSeq !== undefined ? { seq: initialRoute.postSeq, nonce: 1 } : null,
   );
@@ -326,21 +409,25 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [selectedRunIdByThread, setSelectedRunIdByThread] = useState<Record<string, string | null>>({});
 
   const [openTabsByThread, setOpenTabsByThread] = useState<Record<string, string[]>>(() =>
-    initialRoute.editorFile && resolvedInitialThreadId ? { [resolvedInitialThreadId]: [initialRoute.editorFile] } : {},
+    reconciledInit.initialEditorFileForThread
+      ? { [reconciledInit.initialEditorFileForThread.threadId]: [reconciledInit.initialEditorFileForThread.file] }
+      : {},
   );
   const [previewTabByThread, setPreviewTabByThread] = useState<Record<string, string | null>>({});
   const [activeFileByThread, setActiveFileByThread] = useState<Record<string, string | null>>(() =>
-    initialRoute.editorFile && resolvedInitialThreadId ? { [resolvedInitialThreadId]: initialRoute.editorFile } : {},
+    reconciledInit.initialEditorFileForThread
+      ? { [reconciledInit.initialEditorFileForThread.threadId]: reconciledInit.initialEditorFileForThread.file }
+      : {},
   );
-  const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(() => initialBootstrap?.filesByThread ?? {});
-  const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>(() => initialBootstrap?.foldersByThread ?? {});
-  const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>(() => initialBootstrap?.gitByThread ?? {});
+  const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(() => seedBootstrap.filesByThread ?? {});
+  const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>(() => seedBootstrap.foldersByThread ?? {});
+  const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>(() => seedBootstrap.gitByThread ?? {});
   const [compareFileByThread, setCompareFileByThread] = useState<Record<string, Record<string, boolean>>>({});
   const [languageOverridesByThread, setLanguageOverridesByThread] = useState<Record<string, Record<string, string | undefined>>>({});
   const [markdownPreviewByThread, setMarkdownPreviewByThread] = useState<Record<string, Record<string, boolean>>>({});
   const [revealFileRequest, setRevealFileRequest] = useState<{ threadId: string; path: string; nonce: number } | null>(null);
-  const [editorWordWrap, setEditorWordWrapState] = useState(false);
-  const [compareSideBySide, setCompareSideBySideState] = useState(true);
+  const [editorWordWrap, setEditorWordWrapState] = useState(() => Boolean(seedBootstrap.preferences?.editorWordWrap));
+  const [compareSideBySide, setCompareSideBySideState] = useState(() => seedBootstrap.preferences?.compareSideBySide ?? true);
 
   const selectorStoreRef = useRef<(StudioSelectorStore & {
     snapshot: StudioContextValue;
@@ -369,7 +456,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [composerQuotesByThread, setComposerQuotesByThread] = useState<Record<string, ComposerQuoteItem[]>>({});
   const [composerQuoteModeByThread, setComposerQuoteModeByThread] = useState<Record<string, MultiQuoteMode>>({});
   const [skippedWakeByThread, setSkippedWakeByThread] = useState<Record<string, Record<string, boolean>>>({});
-  const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(() => initialBootstrap?.wikiByProject ?? {});
+  const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(() => seedBootstrap.wikiByProject ?? {});
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(() =>
     initialRoute.projectId && initialRoute.wikiSlug ? { [initialRoute.projectId]: initialRoute.wikiSlug } : {},
   );
@@ -377,18 +464,35 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [wikiDraftGroup, setWikiDraftGroup] = useState('');
   const [wikiDraftTitle, setWikiDraftTitle] = useState('');
   const [wikiDraftBody, setWikiDraftBody] = useState('');
-  const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>(() => initialBootstrap?.userPinnedByViewer ?? {});
-  const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>({});
+  const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>(() => {
+    if (seedBootstrap.userPinnedByViewer) return seedBootstrap.userPinnedByViewer;
+    if (seedBootstrap.userPinnedThreads && seedBootstrap.viewer) {
+      return { [seedBootstrap.viewer]: seedBootstrap.userPinnedThreads };
+    }
+    return {};
+  });
+  const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>(() => {
+    if (seedBootstrap.userArchivedByViewer) return seedBootstrap.userArchivedByViewer;
+    if (seedBootstrap.userArchivedThreads && seedBootstrap.viewer) {
+      return { [seedBootstrap.viewer]: seedBootstrap.userArchivedThreads };
+    }
+    return {};
+  });
   const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState(false);
   const [collapsedProjectsByViewer, setCollapsedProjectsByViewer] = useState<Record<string, Record<string, boolean>>>({});
   const [userThreadDraftsByViewer, setUserThreadDraftsByViewer] = useState<Record<string, NewThreadDraft[]>>(() => {
-    const raw = initialBootstrap?.userThreadDraftsByViewer ?? {};
     const clamped: Record<string, NewThreadDraft[]> = {};
-    for (const [k, list] of Object.entries(raw)) clamped[k] = list.slice(0, 1);
+    if (seedBootstrap.userThreadDraftsByViewer) {
+      for (const [k, list] of Object.entries(seedBootstrap.userThreadDraftsByViewer)) {
+        clamped[k] = list.slice(0, 1);
+      }
+    } else if (seedBootstrap.userThreadDrafts && seedBootstrap.viewer) {
+      clamped[seedBootstrap.viewer] = seedBootstrap.userThreadDrafts.slice(0, 1);
+    }
     return clamped;
   });
-  const [mailHolds, setMailHolds] = useState<MailGateHold[]>(() => initialBootstrap?.mailHolds ?? []);
-  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(() => initialBootstrap?.mailGatePolicy ?? EMPTY_MAIL_GATE_POLICY);
+  const [mailHolds, setMailHolds] = useState<MailGateHold[]>(() => seedBootstrap.mailHolds ?? []);
+  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(() => seedBootstrap.mailGatePolicy ?? EMPTY_MAIL_GATE_POLICY);
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState(false);
   const [newThreadModalOpen, setNewThreadModalOpen] = useState(false);
@@ -399,7 +503,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState(false);
 
   const frameRequests = useMemo(createFrameRequests, []);
-  useEffect(() => () => frameRequests.clear(), [frameRequests, sessionEpoch]);
+  useEffect(() => () => frameRequests.clear(), [frameRequests]);
 
   const scrollNonceRef = useRef(initialRoute.postSeq !== undefined ? 1 : 0);
   const loadedWorkspacesRef = useRef<Set<string>>(new Set());
@@ -643,13 +747,31 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     if (gitRes.status === 'fulfilled' && gitRes.value) setGitByThread((prev) => ({ ...prev, [threadId]: gitRes.value }));
   }, []);
 
-  // Bootstrap + SSE stream + recovery
+  const initialLocale = seedBootstrap.preferences?.locale;
   useEffect(() => {
+    if (initialLocale === 'zh-CN' || initialLocale === 'en') {
+      i18nRef.current?.syncLocale(initialLocale);
+    }
+  }, [initialLocale]);
+
+  // Live SSE stream + recovery (only when mounted with a live authenticated session)
+  useEffect(() => {
+    if (!isLiveSession || !session) return undefined;
     let cancelled = false;
-    let closeSse: (() => void) | null = null;
+    const handleBootstrapSnapshot = (data: StudioBootstrapResponse) => {
+      if (cancelled) return;
+      if (data.viewer && !sameIdentity(data.viewer, session.viewer) && onSessionSwitch) {
+        onSessionSwitch(data);
+        return;
+      }
+      applyBootstrap(data);
+    };
     const recovery = createStreamRecovery({
       onRestoring: setStreamReconnecting,
-      refreshAll: async () => { const data = await api.fetchStudioBootstrap(); if (!cancelled) applyBootstrap(data); },
+      refreshAll: async () => {
+        const data = await api.fetchStudioBootstrap();
+        handleBootstrapSnapshot(data);
+      },
       refreshThread: async (threadId) => {
         const next = await api.apiGetThread(threadId);
         if (!cancelled) setThreads((prev) => prev.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, next) : t)));
@@ -665,224 +787,168 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       recovery.resync([...targets]);
     };
 
-    const reconcileInitialRoute = (authThreads: readonly Thread[], authProjects: readonly Project[], authViewer: string, authAdmin = false) => {
-      if (userNavigatedRef.current) { setBootstrapSettled(true); return; }
-      const init = initialRouteRef.current;
-      if (init.centerView === 'thread') {
-        const matched = resolveThreadFromRef(authThreads, init.threadRef);
-        const proj = matched?.projectId ? (authProjects.find((pr) => pr.id === matched.projectId) ?? null) : null;
-        if (matched && getThreadAccessHelper(matched, proj, authViewer, authAdmin).canRead) {
-          setActiveThreadId(matched.id);
-          if (init.editorFile) {
-            const tf = init.editorFile;
-            setOpenTabsByThread((p) => ((p[matched.id] ?? []).includes(tf) ? p : { ...p, [matched.id]: [...(p[matched.id] ?? []), tf] }));
-            setActiveFileByThread((p) => ({ ...p, [matched.id]: p[matched.id] ?? tf }));
-          }
-          if (backendConnectedRef.current && init.rightPanelMode === 'editor' && (init.rightPanelOpen ?? true)) void loadThreadWorkspace(matched.id);
-        } else setCenterView('dashboard');
-      } else if (init.centerView === 'project' || init.centerView === 'project-wiki') {
-        if (isUncategorizedProjectId(init.projectId)) { setActiveProjectId(UNCATEGORIZED_PROJECT_ID); setCenterView('project'); }
-        else {
-          const proj = init.projectId ? authProjects.find((p) => p.id === init.projectId) : undefined;
-          if (!proj || !canViewProjectHelper(proj, authViewer, authAdmin)) { setCenterView('dashboard'); setActiveProjectId(null); }
-        }
+    if (reconciledInit.shouldLoadInitialWorkspace && reconciledInit.threadId) {
+      void loadThreadWorkspace(reconciledInit.threadId);
+    }
+
+    let cursor = { bootId: session.bootstrap.bootId, currentSeq: session.bootstrap.currentSeq };
+    const closeSse = api.openStudioEventStream((evt) => {
+      if (cancelled) return;
+      if (evt.type === 'hello' && evt.payload && typeof evt.payload === 'object') {
+        const hello = evt.payload as StudioHello;
+        recovery.connected();
+        if (needsSnapshot(hello, cursor)) resync();
+        cursor = { bootId: hello.bootId, currentSeq: hello.replayFromSeq ?? hello.currentSeq };
+        return;
       }
-      setBootstrapSettled(true);
-    };
-
-    void (async () => {
-      try {
-        const bootstrap = await api.fetchStudioBootstrap();
-        if (cancelled) return;
-        applyBootstrap(bootstrap);
-        reconnectAttemptRef.current = 0;
-        if (reconnectRetryRef.current) { clearTimeout(reconnectRetryRef.current); reconnectRetryRef.current = null; }
-        backendConnectedRef.current = true;
-        setBackendConnected(true);
-        setStreamReconnecting(false);
-        reconcileInitialRoute(bootstrap.threads ?? [], bootstrap.projects ?? [], bootstrap.viewer || '', Boolean(bootstrap.isSiteAdmin));
-
-        let cursor = { bootId: bootstrap.bootId, currentSeq: bootstrap.currentSeq };
-        closeSse = api.openStudioEventStream((evt) => {
-          if (cancelled) return;
-          if (evt.type === 'hello' && evt.payload && typeof evt.payload === 'object') {
-            const hello = evt.payload as StudioHello;
-            recovery.connected();
-            if (needsSnapshot(hello, cursor)) resync();
-            cursor = { bootId: hello.bootId, currentSeq: hello.replayFromSeq ?? hello.currentSeq };
-            return;
-          }
-          if (evt.type === 'resync_required') { resync(); return; }
-          if (evt.type === 'bootstrap' && evt.payload && typeof evt.payload === 'object' && 'threads' in evt.payload) {
-            applyBootstrap(evt.payload as StudioBootstrapResponse);
-            return;
-          }
-
-          let innerPayload: unknown = evt.payload;
-          let eventThreadId: string | null = null;
-          let eventEmittedAt: string | undefined;
-          if (evt.payload && typeof evt.payload === 'object') {
-            const env = evt.payload as { seq?: number; threadId?: string | null; emittedAt?: string; payload?: unknown };
-            if (typeof env.seq === 'number') cursor.currentSeq = Math.max(cursor.currentSeq ?? 0, env.seq);
-            if (typeof env.threadId === 'string') eventThreadId = env.threadId;
-            if (typeof env.emittedAt === 'string') eventEmittedAt = env.emittedAt;
-            if ('payload' in env && env.payload !== undefined) innerPayload = env.payload;
-          }
-
-          if (evt.type === 'run_frames' && innerPayload && typeof innerPayload === 'object') {
-            const rf = innerPayload as { runId?: string; turnId?: string; attemptId?: string; firstFrameSeq?: number; lastFrameSeq?: number; rawFrames?: string[] };
-            if (rf.runId && Array.isArray(rf.rawFrames) && rf.rawFrames.length > 0) {
-              const baseSeq = typeof rf.firstFrameSeq === 'number' ? rf.firstFrameSeq : 1;
-              const incoming: ThreadRunFrame[] = rf.rawFrames.map((rawJson, idx) => ({
-                frameSeq: baseSeq + idx, rawJson, ...(eventEmittedAt ? { createdAt: eventEmittedAt } : {}),
-              }));
-              setThreads((prev) => prev.map((t) => {
-                if (eventThreadId && t.id !== eventThreadId) return t;
-                let touched = false;
-                const nextItems = t.items.map((item) => {
-                  if (item.type !== 'run' || item.runId !== rf.runId) return item;
-                  touched = true;
-                  return mergeRunFrames(item, { turnId: rf.turnId, attemptId: rf.attemptId, lastFrameSeq: rf.lastFrameSeq, frames: incoming });
-                });
-                return touched ? { ...t, items: nextItems } : t;
-              }));
-            }
-            return;
-          }
-
-          if (evt.type === 'run_updated' && innerPayload && typeof innerPayload === 'object') {
-            const ru = innerPayload as Partial<ThreadRunItem> & { threadId?: string; streamPreview?: string | null; hopBudgetPaused?: boolean };
-            const targetThreadId = ru.threadId ?? eventThreadId;
-            const matchedRun = latestRef.current.threads.some(
-              (th) => (!targetThreadId || th.id === targetThreadId) && th.items.some((item) => item.type === 'run' && item.runId === ru.runId),
-            );
-            if (ru.runId) {
-              setThreads((prev) => prev.map((t) => {
-                if (targetThreadId && t.id !== targetThreadId) return t;
-                let touched = false;
-                const nextItems = t.items.map((item) => {
-                  if (item.type !== 'run' || item.runId !== ru.runId || isStaleRunUpdate(item, ru)) return item;
-                  touched = true;
-                  const resetFrames = Boolean(ru.attemptId && item.attemptId && ru.attemptId !== item.attemptId);
-                  return {
-                    ...item, turnId: ru.turnId ?? item.turnId, attemptId: ru.attemptId ?? item.attemptId, status: ru.status ?? item.status,
-                    deliveryStage: ru.status && ru.status !== 'running' ? undefined : ru.deliveryStage !== undefined ? ru.deliveryStage : item.deliveryStage,
-                    turnStatus: ru.turnStatus ?? item.turnStatus, attemptStatus: ru.attemptStatus ?? item.attemptStatus,
-                    workerId: ru.workerId ?? item.workerId, harness: ru.harness ?? item.harness, sessionId: ru.sessionId ?? item.sessionId,
-                    lastCheckpointSeq: ru.lastCheckpointSeq ?? item.lastCheckpointSeq, claimedAt: ru.claimedAt ?? item.claimedAt,
-                    finishedAt: ru.finishedAt ?? item.finishedAt, leaseExpiresAt: ru.leaseExpiresAt ?? item.leaseExpiresAt,
-                    cancelRequestedAt: ru.cancelRequestedAt ?? item.cancelRequestedAt, summary: ru.summary !== undefined ? ru.summary : item.summary,
-                    streamPreview: ru.streamPreview === null || (ru.status && ru.status !== 'running' && ru.streamPreview === undefined) ? undefined : ru.streamPreview !== undefined ? ru.streamPreview : item.streamPreview,
-                    events: Array.isArray(ru.events) ? ru.events : item.events, producedPostSeq: ru.producedPostSeq ?? item.producedPostSeq,
-                    rawFrames: resetFrames ? [] : item.rawFrames,
-                    lastFrameSeq: resetFrames ? ru.lastFrameSeq ?? 0 : Math.max(item.lastFrameSeq ?? 0, ru.lastFrameSeq ?? 0) || item.lastFrameSeq,
-                    usage: ru.usage ?? item.usage,
-                  };
-                });
-                return touched ? { ...t, items: nextItems } : t;
-              }));
-            }
-            if (!matchedRun || (ru.status !== undefined && ru.status !== 'running') || ru.hopBudgetPaused) {
-              const knownThread = targetThreadId ? latestRef.current.threadsById.has(targetThreadId) : false;
-              recovery.refresh(knownThread ? targetThreadId! : undefined);
-            }
-            return;
-          }
-
-          if (evt.type === 'worker_login_updated' && innerPayload && typeof innerPayload === 'object') {
-            const ls = innerPayload as WorkerLoginSession;
-            if (ls.id) {
-              for (const l of loginUpdateListenersRef.current) { try { l(ls); } catch { /* ignore */ } }
-              if (ls.status === 'completed' && ls.committedSlot) setWorkerAccounts((p) => upsertById(p, ls.committedSlot!, true));
-            }
-            return;
-          }
-          if (evt.type === 'worker_accounts_updated') {
-            const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { accounts?: WorkerAccountSlot[]; workerAccounts?: WorkerAccountSlot[]; identities?: Identity[] }) : null;
-            const list = Array.isArray(p?.accounts) ? p.accounts : Array.isArray(p?.workerAccounts) ? p.workerAccounts : null;
-            if (list) setWorkerAccounts(list); else void api.fetchWorkerAccounts().then((a) => { if (!cancelled && Array.isArray(a)) setWorkerAccounts(a); }).catch(() => {});
-            if (Array.isArray(p?.identities)) setIdentities(p.identities);
-            return;
-          }
-          if (evt.type === 'presence_updated' && innerPayload && typeof innerPayload === 'object') {
-            const p = innerPayload as { address?: string; status?: Identity['status'] };
-            if (p.address && p.status) {
-              setIdentities((prev) => prev.map((id) => (sameIdentity(id.address, p.address) && id.status !== 'archived' ? { ...id, status: p.status! } : id)));
-            }
-            return;
-          }
-          if (evt.type === 'gate_policy_updated' && innerPayload && typeof innerPayload === 'object') {
-            setMailGatePolicy(innerPayload as MailGatePolicy);
-            return;
-          }
-          if (evt.type === 'teams_updated') {
-            const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { teams?: StudioTeam[] }) : null;
-            if (Array.isArray(p?.teams)) setTeams(p.teams); else void api.fetchStudioTeams().then((t) => { if (!cancelled && Array.isArray(t)) setTeams(t); }).catch(() => {});
-            return;
-          }
-          if (evt.type === 'cronjob_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) { setCronjobs((p) => upsertById(p, innerPayload as Cronjob, true)); return; }
-          if (evt.type === 'cronjob_deleted') { const id = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { id?: string }).id : undefined; if (id) setCronjobs((p) => p.filter((j) => j.id !== id)); return; }
-          if (evt.type === 'secret_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) { setSecrets((p) => upsertById(p, innerPayload as UserSecret).sort((a, b) => a.name.localeCompare(b.name))); return; }
-          if (evt.type === 'secret_deleted') { const id = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { id?: string }).id : undefined; if (id) setSecrets((p) => p.filter((s) => s.id !== id)); return; }
-
-          if (innerPayload && typeof innerPayload === 'object') {
-            const p = innerPayload as {
-              thread?: Thread; hold?: MailGateHold; resourceShare?: ResourceShare; agent?: Identity;
-              workerResources?: WorkerResource[]; workerAccounts?: WorkerAccountSlot[];
-              identities?: Identity[];
-              teams?: StudioTeam[]; approvalRecord?: ApprovalHistoryItem;
-            };
-            if (Array.isArray(p.identities)) setIdentities(p.identities);
-            if (p.agent?.address) {
-              const a = p.agent;
-              setIdentities((prev) => prev.some((id) => sameIdentity(id.address, a.address))
-                ? prev.map((id) => (sameIdentity(id.address, a.address) ? a : id)) : [...prev, a]);
-            }
-            if (Array.isArray(p.workerResources)) setWorkerResources(p.workerResources);
-            if (Array.isArray(p.workerAccounts)) setWorkerAccounts(p.workerAccounts);
-            if (Array.isArray(p.teams)) setTeams(p.teams);
-            if (p.approvalRecord?.id) setApprovalHistory((prev) => upsertById(prev, p.approvalRecord!, true));
-            if (p.thread?.id) {
-              const u = p.thread;
-              setThreads((prev) => prev.some((t) => t.id === u.id)
-                ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev]);
-            }
-            if (p.hold?.id) setMailHolds((prev) => upsertById(prev, p.hold!));
-            if (p.resourceShare?.id) setResourceShares((prev) => upsertById(prev, p.resourceShare!));
-          }
-          const knownPost = evt.type === 'post_created' && Boolean(eventThreadId && latestRef.current.threadsById.has(eventThreadId));
-          recovery.refresh(knownPost ? eventThreadId! : undefined);
-        }, recovery.disconnected, bootstrap);
-      } catch (err) {
-        backendConnectedRef.current = false;
-        setBackendConnected(false);
-        if (cancelled) return;
-        if (err instanceof api.ApiError && err.status === 401) {
-          const d = err.details && typeof err.details === 'object' ? (err.details as { code?: string; issuer?: string; subject?: string }) : undefined;
-          setAuthState(d?.code === 'unmapped_user' ? { kind: 'unmapped', issuer: d.issuer, subject: d.subject } : { kind: 'unauthorized', message: err.message });
-          setBootstrapSettled(true);
-        } else if (usingInitialBootstrapRef.current) {
-          setBootstrapSettled(true);
-        } else {
-          setStreamReconnecting(true);
-          setBootstrapSettled(true);
-          const delay = Math.min(10_000, 2_000 * Math.pow(2, reconnectAttemptRef.current));
-          reconnectAttemptRef.current += 1;
-          reconnectRetryRef.current = setTimeout(() => {
-            reconnectRetryRef.current = null;
-            if (!cancelled) setSessionEpoch((n) => n + 1);
-          }, delay);
-        }
+      if (evt.type === 'resync_required') { resync(); return; }
+      if (evt.type === 'bootstrap' && evt.payload && typeof evt.payload === 'object' && 'threads' in evt.payload) {
+        handleBootstrapSnapshot(evt.payload as StudioBootstrapResponse);
+        return;
       }
-    })();
+
+      let innerPayload: unknown = evt.payload;
+      let eventThreadId: string | null = null;
+      let eventEmittedAt: string | undefined;
+      if (evt.payload && typeof evt.payload === 'object') {
+        const env = evt.payload as { seq?: number; threadId?: string | null; emittedAt?: string; payload?: unknown };
+        if (typeof env.seq === 'number') cursor.currentSeq = Math.max(cursor.currentSeq ?? 0, env.seq);
+        if (typeof env.threadId === 'string') eventThreadId = env.threadId;
+        if (typeof env.emittedAt === 'string') eventEmittedAt = env.emittedAt;
+        if ('payload' in env && env.payload !== undefined) innerPayload = env.payload;
+      }
+
+      if (evt.type === 'run_frames' && innerPayload && typeof innerPayload === 'object') {
+        const rf = innerPayload as { runId?: string; turnId?: string; attemptId?: string; firstFrameSeq?: number; lastFrameSeq?: number; rawFrames?: string[] };
+        if (rf.runId && Array.isArray(rf.rawFrames) && rf.rawFrames.length > 0) {
+          const baseSeq = typeof rf.firstFrameSeq === 'number' ? rf.firstFrameSeq : 1;
+          const incoming: ThreadRunFrame[] = rf.rawFrames.map((rawJson, idx) => ({
+            frameSeq: baseSeq + idx, rawJson, ...(eventEmittedAt ? { createdAt: eventEmittedAt } : {}),
+          }));
+          setThreads((prev) => prev.map((t) => {
+            if (eventThreadId && t.id !== eventThreadId) return t;
+            let touched = false;
+            const nextItems = t.items.map((item) => {
+              if (item.type !== 'run' || item.runId !== rf.runId) return item;
+              touched = true;
+              return mergeRunFrames(item, { turnId: rf.turnId, attemptId: rf.attemptId, lastFrameSeq: rf.lastFrameSeq, frames: incoming });
+            });
+            return touched ? { ...t, items: nextItems } : t;
+          }));
+        }
+        return;
+      }
+
+      if (evt.type === 'run_updated' && innerPayload && typeof innerPayload === 'object') {
+        const ru = innerPayload as Partial<ThreadRunItem> & { threadId?: string; streamPreview?: string | null; hopBudgetPaused?: boolean };
+        const targetThreadId = ru.threadId ?? eventThreadId;
+        const matchedRun = latestRef.current.threads.some(
+          (th) => (!targetThreadId || th.id === targetThreadId) && th.items.some((item) => item.type === 'run' && item.runId === ru.runId),
+        );
+        if (ru.runId) {
+          setThreads((prev) => prev.map((t) => {
+            if (targetThreadId && t.id !== targetThreadId) return t;
+            let touched = false;
+            const nextItems = t.items.map((item) => {
+              if (item.type !== 'run' || item.runId !== ru.runId || isStaleRunUpdate(item, ru)) return item;
+              touched = true;
+              const resetFrames = Boolean(ru.attemptId && item.attemptId && ru.attemptId !== item.attemptId);
+              return {
+                ...item, turnId: ru.turnId ?? item.turnId, attemptId: ru.attemptId ?? item.attemptId, status: ru.status ?? item.status,
+                deliveryStage: ru.status && ru.status !== 'running' ? undefined : ru.deliveryStage !== undefined ? ru.deliveryStage : item.deliveryStage,
+                turnStatus: ru.turnStatus ?? item.turnStatus, attemptStatus: ru.attemptStatus ?? item.attemptStatus,
+                workerId: ru.workerId ?? item.workerId, harness: ru.harness ?? item.harness, sessionId: ru.sessionId ?? item.sessionId,
+                lastCheckpointSeq: ru.lastCheckpointSeq ?? item.lastCheckpointSeq, claimedAt: ru.claimedAt ?? item.claimedAt,
+                finishedAt: ru.finishedAt ?? item.finishedAt, leaseExpiresAt: ru.leaseExpiresAt ?? item.leaseExpiresAt,
+                cancelRequestedAt: ru.cancelRequestedAt ?? item.cancelRequestedAt, summary: ru.summary !== undefined ? ru.summary : item.summary,
+                streamPreview: ru.streamPreview === null || (ru.status && ru.status !== 'running' && ru.streamPreview === undefined) ? undefined : ru.streamPreview !== undefined ? ru.streamPreview : item.streamPreview,
+                events: Array.isArray(ru.events) ? ru.events : item.events, producedPostSeq: ru.producedPostSeq ?? item.producedPostSeq,
+                rawFrames: resetFrames ? [] : item.rawFrames,
+                lastFrameSeq: resetFrames ? ru.lastFrameSeq ?? 0 : Math.max(item.lastFrameSeq ?? 0, ru.lastFrameSeq ?? 0) || item.lastFrameSeq,
+                usage: ru.usage ?? item.usage,
+              };
+            });
+            return touched ? { ...t, items: nextItems } : t;
+          }));
+        }
+        if (!matchedRun || (ru.status !== undefined && ru.status !== 'running') || ru.hopBudgetPaused) {
+          const knownThread = targetThreadId ? latestRef.current.threadsById.has(targetThreadId) : false;
+          recovery.refresh(knownThread ? targetThreadId! : undefined);
+        }
+        return;
+      }
+
+      if (evt.type === 'worker_login_updated' && innerPayload && typeof innerPayload === 'object') {
+        const ls = innerPayload as WorkerLoginSession;
+        if (ls.id) {
+          for (const l of loginUpdateListenersRef.current) { try { l(ls); } catch { /* ignore */ } }
+          if (ls.status === 'completed' && ls.committedSlot) setWorkerAccounts((p) => upsertById(p, ls.committedSlot!, true));
+        }
+        return;
+      }
+      if (evt.type === 'worker_accounts_updated') {
+        const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { accounts?: WorkerAccountSlot[]; workerAccounts?: WorkerAccountSlot[]; identities?: Identity[] }) : null;
+        const list = Array.isArray(p?.accounts) ? p.accounts : Array.isArray(p?.workerAccounts) ? p.workerAccounts : null;
+        if (list) setWorkerAccounts(list); else void api.fetchWorkerAccounts().then((a) => { if (!cancelled && Array.isArray(a)) setWorkerAccounts(a); }).catch(() => {});
+        if (Array.isArray(p?.identities)) setIdentities(p.identities);
+        return;
+      }
+      if (evt.type === 'presence_updated' && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as { address?: string; status?: Identity['status'] };
+        if (p.address && p.status) {
+          setIdentities((prev) => prev.map((id) => (sameIdentity(id.address, p.address) && id.status !== 'archived' ? { ...id, status: p.status! } : id)));
+        }
+        return;
+      }
+      if (evt.type === 'gate_policy_updated' && innerPayload && typeof innerPayload === 'object') {
+        setMailGatePolicy(innerPayload as MailGatePolicy);
+        return;
+      }
+      if (evt.type === 'teams_updated') {
+        const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { teams?: StudioTeam[] }) : null;
+        if (Array.isArray(p?.teams)) setTeams(p.teams); else void api.fetchStudioTeams().then((t) => { if (!cancelled && Array.isArray(t)) setTeams(t); }).catch(() => {});
+        return;
+      }
+      if (evt.type === 'cronjob_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) { setCronjobs((p) => upsertById(p, innerPayload as Cronjob, true)); return; }
+      if (evt.type === 'cronjob_deleted') { const id = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { id?: string }).id : undefined; if (id) setCronjobs((p) => p.filter((j) => j.id !== id)); return; }
+      if (evt.type === 'secret_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) { setSecrets((p) => upsertById(p, innerPayload as UserSecret).sort((a, b) => a.name.localeCompare(b.name))); return; }
+      if (evt.type === 'secret_deleted') { const id = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { id?: string }).id : undefined; if (id) setSecrets((p) => p.filter((s) => s.id !== id)); return; }
+
+      if (innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as {
+          thread?: Thread; hold?: MailGateHold; resourceShare?: ResourceShare; agent?: Identity;
+          workerResources?: WorkerResource[]; workerAccounts?: WorkerAccountSlot[];
+          identities?: Identity[];
+          teams?: StudioTeam[]; approvalRecord?: ApprovalHistoryItem;
+        };
+        if (Array.isArray(p.identities)) setIdentities(p.identities);
+        if (p.agent?.address) {
+          const a = p.agent;
+          setIdentities((prev) => prev.some((id) => sameIdentity(id.address, a.address))
+            ? prev.map((id) => (sameIdentity(id.address, a.address) ? a : id)) : [...prev, a]);
+        }
+        if (Array.isArray(p.workerResources)) setWorkerResources(p.workerResources);
+        if (Array.isArray(p.workerAccounts)) setWorkerAccounts(p.workerAccounts);
+        if (Array.isArray(p.teams)) setTeams(p.teams);
+        if (p.approvalRecord?.id) setApprovalHistory((prev) => upsertById(prev, p.approvalRecord!, true));
+        if (p.thread?.id) {
+          const u = p.thread;
+          setThreads((prev) => prev.some((t) => t.id === u.id)
+            ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev]);
+        }
+        if (p.hold?.id) setMailHolds((prev) => upsertById(prev, p.hold!));
+        if (p.resourceShare?.id) setResourceShares((prev) => upsertById(prev, p.resourceShare!));
+      }
+      const knownPost = evt.type === 'post_created' && Boolean(eventThreadId && latestRef.current.threadsById.has(eventThreadId));
+      recovery.refresh(knownPost ? eventThreadId! : undefined);
+    }, recovery.disconnected, session.bootstrap);
 
     return () => {
       cancelled = true;
-      if (reconnectRetryRef.current) { clearTimeout(reconnectRetryRef.current); reconnectRetryRef.current = null; }
       recovery.close();
-      closeSse?.();
+      closeSse();
     };
-  }, [applyBootstrap, loadThreadWorkspace, sessionEpoch]);
+  }, [applyBootstrap, isLiveSession, loadThreadWorkspace, onSessionSwitch, reconciledInit.shouldLoadInitialWorkspace, reconciledInit.threadId, session]);
 
   // Browser Back/Forward sync
   useEffect(() => {
@@ -891,7 +957,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       const route = parseStudioLocation(window.location);
       const cur = latestRef.current;
       userNavigatedRef.current = true;
-      initialRouteRef.current = route;
       skipNextHistoryWriteRef.current = true;
       lastWrittenPathRef.current = window.location.pathname;
       const nextFocus = route.centerView === 'thread' ? (route.focusSeq ?? null) : null;
@@ -1896,14 +1961,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         setResourceShares((prev) => prev.filter((s) => s.id !== shareId));
         if (backendConnectedRef.current) void api.apiDeleteResourceShare(shareId).catch(() => {});
       },
-      async completeOnboarding(localName, displayName) {
-        try {
-          await api.mapHumanUser({ local_name: localName.trim(), display_name: displayName.trim() || localName.trim() });
-          setAuthState({ kind: 'ok' });
-          setSessionEpoch((n) => n + 1);
-          return null;
-        } catch (err) { return errMessage(err); }
-      },
       subscribeWorkerLoginUpdates(listener) {
         loginUpdateListenersRef.current.add(listener);
         return () => { loginUpdateListenersRef.current.delete(listener); };
@@ -1962,11 +2019,11 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
   }, [actions, backendConnected, streamReconnecting, threads]);
 
-  const isOfflineBlocked = typeof window !== 'undefined' && !usingInitialBootstrapRef.current && bootstrapSettled && authState.kind === 'ok' && (!backendConnected || streamReconnecting);
+  const isOfflineBlocked = typeof window !== 'undefined' && isLiveSession && bootstrapSettled && (!backendConnected || streamReconnecting);
 
   const value: StudioContextValue = {
     ...actions,
-    bootstrapSettled, backendConnected, streamReconnecting, isOfflineBlocked, peeringEnabled, authState,
+    bootstrapSettled, backendConnected, streamReconnecting, isOfflineBlocked, peeringEnabled,
     isSiteAdmin, resourceShares, approvalHistory, workerResources, workerAccounts, teams,
     cronjobs, cronjobModalState, secrets, theme, viewer, sites, identities, projects, threads,
     centerView, settingsSection, activeProjectId, activeThreadId, scrollTargetSeq, threadFocusSeq,

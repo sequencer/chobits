@@ -22,7 +22,7 @@ buildNpmPackage {
     ];
   };
 
-  npmDepsHash = "sha256-p9YcPUc9UPj7S3sDoxVZ5eVc3PsgOwYS+RDD0Oe0anc=";
+  npmDepsHash = "sha256-fSaF69VIYeRfIrGmso8STZlpHMLvJa8uXieAn8Zillo=";
   npmBuildScript = "build:demo";
 
   env.VITE_BASE_URL = baseUrl;

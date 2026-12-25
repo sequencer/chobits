@@ -140,6 +140,7 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
   color: var(--cds-text-primary);
 }
 .cb-auth-tile { width: 100%; max-width: 440px; padding: $spacing-06; }
+.cb-auth-boot { display: flex; flex-direction: column; align-items: center; gap: $spacing-05; text-align: center; }
 .cb-auth-heading { @include type.type-style('heading-03'); margin: 0; }
 .cb-auth-subtitle { @include type.type-style('body-compact-01'); margin: $spacing-03 0 0; color: var(--cds-text-secondary); }
 

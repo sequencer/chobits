@@ -51,8 +51,15 @@ const FULL_BOOTSTRAP = {
 };
 
 describe('Carbon UI full-stack SSR smoke suite', () => {
-  it('renders App shell with Carbon g100 Header, Content, and White GlobalTheme', () => {
+  it('renders booting auth screen when App has no initialBootstrap without mounting workspace shell', () => {
     const html = renderToStaticMarkup(<App />);
+    expect(html).toContain('cb-auth-screen');
+    expect(html).toContain('data-studio-settled="false"');
+    expect(html).not.toContain('cds--header');
+  });
+
+  it('renders App shell with Carbon g100 Header, Content, and White GlobalTheme', () => {
+    const html = renderToStaticMarkup(<App initialBootstrap={FULL_BOOTSTRAP} />);
     expect(html).toContain('cds--header');
     expect(html).toContain('cds--content');
     expect(html).toContain('Chobits');
