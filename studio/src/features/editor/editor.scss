@@ -158,7 +158,7 @@ $git-colors: (
   scrollbar-width: none;
 }
 
-.cb-editor-file-meta { @include row($spacing-02); flex: 1; min-width: 0; }
+.cb-editor-file-meta { @include row($spacing-02); flex: 1; min-width: 0; overflow: hidden; }
 .cb-editor-file-path { @include type.type-style('code-01'); color: var(--cds-text-secondary); @include ellipsis; direction: rtl; text-align: left; }
 
 .cb-editor-git-letter {
@@ -233,6 +233,7 @@ $git-colors: (
 .cb-editor-status-gap, .cb-file-toolbar-spacer { flex: 1; min-width: $spacing-02; }
 
 @container gl-right (max-width: 30rem) {
+  .cb-editor-toolbar:has(.cb-line-counts) .cb-editor-file-meta { display: none; }
   .cb-editor-status { gap: $spacing-02; padding: 0 $spacing-03; }
   .cb-editor-status-detail { display: none; }
   .cb-md-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }

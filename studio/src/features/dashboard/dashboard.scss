@@ -205,7 +205,13 @@
 .cb-resource-group-list, .cb-secret-modal-stack { @include col($spacing-05); }
 .cb-resource-group-tile { @include col($spacing-04); padding: $spacing-05; border: 1px solid var(--cds-border-subtle-01); }
 .cb-resource-group-head { @include row($spacing-04); justify-content: space-between; padding-bottom: $spacing-03; border-bottom: 1px solid var(--cds-border-subtle-00); }
-.cb-table-wrap, .cb-secret-audit-table-wrap { border: 1px solid var(--cds-border-subtle-01); background: var(--cds-layer-01); overflow-x: auto; }
+.cb-table-wrap, .cb-secret-audit-table-wrap {
+  max-width: 100%;
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+  overflow-x: auto;
+  .gl-id { white-space: nowrap; }
+}
 .cb-policy-select-wrap { min-width: 12rem; }
 .cb-secret-name-cell { @include irow($spacing-03, center, wrap); }
 .cb-secret-key-chip { @include irow($spacing-02); @include type.type-style('code-01'); color: var(--cds-text-primary); font-weight: 600; }
@@ -262,6 +268,7 @@
     grid-template-columns: 3fr 6.2fr 3.4fr 3.4fr;
     grid-template-rows: 5fr 2.2fr 2.8fr;
     height: clamp(27rem, calc(100vh - 12.25rem), 56rem);
+    height: clamp(27rem, calc(100dvh - 12.25rem), 56rem);
     transition:
       grid-template-columns $duration-moderate-02 motion(standard, expressive),
       grid-template-rows $duration-moderate-02 motion(standard, expressive);
@@ -667,6 +674,22 @@
 }
 
 @media (max-width: 41.99rem) {
+  .cb-settings-res-table {
+    border: none;
+    overflow-x: visible;
+    .cds--structured-list { display: block; min-width: 0; margin-bottom: 0; }
+    .cds--structured-list-thead { display: none; }
+    .cds--structured-list-tbody { display: flex; flex-direction: column; gap: $spacing-03; }
+    .cds--structured-list-row {
+      display: flex;
+      flex-direction: column;
+      gap: $spacing-02;
+      padding: $spacing-03 0;
+      border-top: 1px solid var(--cds-border-subtle-01);
+    }
+    .cds--structured-list-td { display: block; padding: 0; border: 0; width: 100%; min-width: 0; }
+    .cb-policy-select-wrap { min-width: 0; width: 100%; }
+  }
   .cb-pane-edge-handle:is(.is-bottom, .is-top) { display: flex; }
   .cb-fluid-pane-head { min-height: 2.5rem; padding: $spacing-02 $spacing-04; }
   .cb-fluid-batch-bar.is-open .cb-fluid-batch-inner { padding: $spacing-03 $spacing-04; }

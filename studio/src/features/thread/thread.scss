@@ -495,6 +495,24 @@
   transition: opacity $duration-fast-01 motion(standard, productive);
 }
 
+@media (hover: none), (max-width: 41.99rem) {
+  .dl-turn {
+    display: flex;
+    flex-direction: column;
+    > .dl-actions {
+      position: static;
+      order: 3;
+      align-self: flex-end;
+      margin-top: $spacing-02;
+      opacity: 0.78;
+      background: transparent;
+      border-color: transparent;
+    }
+    > .dl-downstream { order: 4; }
+    &:focus-within > .dl-actions { opacity: 1; }
+  }
+}
+
 .dl-turn-prose { color: var(--cds-text-primary); }
 .dl-inline-quote { @include col($spacing-02); margin: $spacing-04 0; padding: $spacing-03 $spacing-04; border-left: 2px solid var(--cds-border-strong-01); background: var(--cds-layer-01); }
 .dl-inline-quote-head { @include row($spacing-03, center, wrap); justify-content: space-between; }
@@ -590,6 +608,7 @@
   max-width: 50rem;
   margin: 0 auto;
   padding: max(5rem, 24vh) $spacing-05 max(9.5rem, 36vh);
+  padding: max(5rem, 24dvh) $spacing-05 max(9.5rem, 36dvh);
   @include surface((
     kind: reveal,
     duration: slow-01,

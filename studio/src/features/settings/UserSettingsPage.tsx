@@ -501,6 +501,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                 </div>
                                 <Tag type="blue" size="sm">{t('settingsResOwnerNote')}</Tag>
                               </div>
+                              <div className="cb-table-wrap cb-settings-res-table">
                               <StructuredListWrapper isCondensed>
                                 <StructuredListHead>
                                   <StructuredListRow head>
@@ -551,6 +552,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                   })}
                                 </StructuredListBody>
                               </StructuredListWrapper>
+                              </div>
                             </Tile>
                           );
                         })}

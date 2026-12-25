@@ -36,10 +36,13 @@
 .cb-demo-bar-left {
   display: flex;
   align-items: center;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
   flex-wrap: nowrap;
 
   .cds--btn--sm {
+    min-inline-size: 0;
     padding-inline: $spacing-03 $spacing-07;
     white-space: nowrap;
     .cds--btn__icon { inset-inline-end: $spacing-03; }
@@ -103,4 +106,12 @@
 
 @media (max-width: 42rem) {
   .cb-demo-dock { left: $spacing-03; right: $spacing-03; bottom: $spacing-03; width: auto; max-width: none; }
+  .cb-demo-bar { gap: $spacing-01; }
+  .cb-demo-bar-left {
+    .cds--btn--sm {
+      padding-inline: $spacing-03;
+      .cds--btn__icon { display: none; }
+    }
+  }
+  .cb-demo-lang-btn.cds--btn--sm { padding-inline: $spacing-02; }
 }
