@@ -48,9 +48,14 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const localActiveAgents = useMemo(() => {
     const hostLower = thread.hostSite.toLowerCase();
     return identities.filter(
-      (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived' && (!hostLower || !id.site || id.site.toLowerCase() === hostLower),
+      (id) =>
+        id.kind === 'agent' &&
+        !id.archived &&
+        id.status !== 'archived' &&
+        (!hostLower || !id.site || id.site.toLowerCase() === hostLower) &&
+        (!id.originThreadId || id.originThreadId === thread.id),
     );
-  }, [identities, thread.hostSite]);
+  }, [identities, thread.hostSite, thread.id]);
   const isRefreshing = useMemo(() => isThreadSummaryRefreshing(thread), [thread]);
 
   useEffect(() => { setIsEditing(false); setPickerOpen(false); }, [thread.id]);

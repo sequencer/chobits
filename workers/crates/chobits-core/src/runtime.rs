@@ -4,7 +4,9 @@ use crate::account_pool::{
     AccountControlOptions, InspectedSlotAuth, sha256_hex, spawn_account_control_loop,
     wipe_dir_contents_safe,
 };
-use crate::checkpoint::{AbortCallback, AttemptCheckpointer, CheckpointerOptions, FatalCallback};
+use crate::checkpoint::{
+    AbortCallback, AttemptCheckpointer, CheckpointerOptions, FatalCallback, SteerSecretSink,
+};
 use crate::client::WorkerApi;
 use crate::config::{
     WorkerConfig, resolve_accounts_root, resolve_effective_permission, resolve_turn_workspace,
@@ -298,6 +300,10 @@ impl TurnContext {
 
     pub fn set_abort_handler(&self, cb: Option<AbortCallback>) {
         self.checkpointer.set_abort_handler(cb);
+    }
+
+    pub fn set_steer_secret_sink(&self, sink: Option<SteerSecretSink>) {
+        self.checkpointer.set_steer_secret_sink(sink);
     }
 
     pub fn make_binding(&self, session_id_override: &str) -> HarnessBinding {

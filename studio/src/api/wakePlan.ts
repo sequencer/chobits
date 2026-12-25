@@ -107,6 +107,7 @@ export function computeWakePlan(
   const seenAgents = new Set<string>(), seenHumans = new Set<string>();
 
   const add = (addr: string, id: Identity, reason: WakeEntry['reason']) => {
+    if (id.kind === 'agent' && id.originThreadId && id.originThreadId !== thread.id) return;
     const isAgent = id.kind === 'agent', seen = isAgent ? seenAgents : seenHumans;
     if (seen.has(addr)) return;
     seen.add(addr);

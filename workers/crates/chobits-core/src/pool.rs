@@ -205,9 +205,12 @@ impl<C: WarmChild> WarmSessionPool<C> {
         )
     }
 
-    /// Acquire a matching live warm child scoped to `account_slot_id`, or close stale children for the same identity and spawn a new one.
+    /// Take a matching live warm child scoped to `account_slot_id` without spawning a new one.
+    ///
+    /// If no matching live child exists, evicts and closes any stale children for the same
+    /// `(site, id)` identity (matching [`Self::acquire_for_slot`] semantics) and returns `None`.
     #[allow(clippy::too_many_arguments)]
-    pub fn acquire_for_slot<F>(
+    pub fn take_existing_for_slot(
         &self,
         addr: &ParsedAddress,
         session_id: &str,
@@ -216,11 +219,7 @@ impl<C: WarmChild> WarmSessionPool<C> {
         model_hint: Option<&str>,
         effort_hint: Option<&str>,
         account_slot_id: Option<&str>,
-        spawn_fn: F,
-    ) -> Result<C, WorkerError>
-    where
-        F: FnOnce(&str, &str, &Path, Option<&str>, Option<&str>) -> Result<C, WorkerError>,
-    {
+    ) -> Option<C> {
         let key = Self::make_key_for_slot(
             addr,
             session_id,
@@ -260,11 +259,41 @@ impl<C: WarmChild> WarmSessionPool<C> {
             }
         }
 
-        if let Some(child) = hit {
-            return Ok(child);
+        if hit.is_some() {
+            return hit;
         }
         for stale in stale_children {
             stale.close();
+        }
+        None
+    }
+
+    /// Acquire a matching live warm child scoped to `account_slot_id`, or close stale children for the same identity and spawn a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_for_slot<F>(
+        &self,
+        addr: &ParsedAddress,
+        session_id: &str,
+        perm: &str,
+        working_dir: &Path,
+        model_hint: Option<&str>,
+        effort_hint: Option<&str>,
+        account_slot_id: Option<&str>,
+        spawn_fn: F,
+    ) -> Result<C, WorkerError>
+    where
+        F: FnOnce(&str, &str, &Path, Option<&str>, Option<&str>) -> Result<C, WorkerError>,
+    {
+        if let Some(child) = self.take_existing_for_slot(
+            addr,
+            session_id,
+            perm,
+            working_dir,
+            model_hint,
+            effort_hint,
+            account_slot_id,
+        ) {
+            return Ok(child);
         }
 
         let canon_dir = realpath_best_effort(working_dir);
@@ -638,5 +667,69 @@ mod tests {
         assert!(c2.is_closed());
         assert!(!c3_switched.is_closed());
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn take_existing_for_slot_hits_live_and_closes_stale_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool: WarmSessionPool<FakeChild> =
+            WarmSessionPool::new_with_options(4, Duration::from_secs(60), None, false);
+        let a1 = parse_address("alice@site~1").unwrap();
+
+        assert!(
+            pool.take_existing_for_slot(
+                &a1,
+                "s1",
+                "full-access",
+                dir.path(),
+                Some("m1"),
+                None,
+                Some("slot-1"),
+            )
+            .is_none()
+        );
+
+        let k1 = WarmSessionPool::<FakeChild>::make_key_for_slot(
+            &a1,
+            "s1",
+            "full-access",
+            dir.path(),
+            Some("m1"),
+            None,
+            Some("slot-1"),
+        );
+        let c1 = FakeChild::new(11);
+        pool.release(k1.clone(), c1.clone(), TurnState::Completed, false);
+
+        let taken = pool
+            .take_existing_for_slot(
+                &a1,
+                "s1",
+                "full-access",
+                dir.path(),
+                Some("m1"),
+                None,
+                Some("slot-1"),
+            )
+            .expect("expected live warm hit");
+        assert_eq!(taken.id, 11);
+        assert_eq!(pool.len(), 0);
+
+        // Put it back, then query with a different model_hint -> miss & closes stale child.
+        pool.release(k1, taken, TurnState::Completed, false);
+        assert!(
+            pool.take_existing_for_slot(
+                &a1,
+                "s1",
+                "full-access",
+                dir.path(),
+                Some("m2"),
+                None,
+                Some("slot-1"),
+            )
+            .is_none()
+        );
+        assert!(c1.is_closed());
+        assert_eq!(pool.len(), 0);
     }
 }

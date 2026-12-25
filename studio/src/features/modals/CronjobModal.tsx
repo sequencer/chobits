@@ -58,6 +58,12 @@ function parseHeaderLines(raw: string): Record<string, string> {
 
 function buildInitialForm(editJob: Cronjob | null, modalState: CronjobModalState, writableThreads: Thread[], siteAgents: Identity[]): CronForm {
   const defThreadId = modalState.defaultThreadId ?? writableThreads[0]?.id ?? '';
+  const targetMode = editJob?.targetMode ?? (defThreadId ? 'existing_thread' : 'new_thread');
+  const threadId = editJob ? (editJob.threadId ?? writableThreads[0]?.id ?? '') : defThreadId;
+  const scopedDefaultAgent =
+    targetMode === 'existing_thread'
+      ? (siteAgents.find((ag) => !ag.originThreadId || ag.originThreadId === threadId)?.address ?? '')
+      : '';
   return {
     name: editJob?.name ?? '', description: editJob?.description ?? '', enabled: editJob ? editJob.enabled : true,
     triggerKind: editJob?.triggerKind ?? modalState.defaultKind ?? 'cron',
@@ -67,10 +73,10 @@ function buildInitialForm(editJob: Cronjob | null, modalState: CronjobModalState
     pollCondition: editJob?.pollCondition || 'on_change', pollFireOnInitial: Boolean(editJob?.pollFireOnInitial),
     pollMatchPattern: editJob?.pollMatchPattern || '', pollJsonPath: editJob?.pollJsonPath || '',
     pollHeadersText: editJob ? Object.entries(editJob.pollHeaders ?? {}).map(([k, v]) => `${k}: ${v}`).join('\n') : '',
-    pollBody: editJob?.pollBody || '', targetMode: editJob?.targetMode ?? (defThreadId ? 'existing_thread' : 'new_thread'),
-    threadId: editJob ? (editJob.threadId ?? writableThreads[0]?.id ?? '') : defThreadId,
+    pollBody: editJob?.pollBody || '', targetMode,
+    threadId,
     projectId: editJob?.projectId ?? '', threadTitleTemplate: editJob?.threadTitleTemplate || '',
-    agentAddress: editJob ? (editJob.agentAddress ?? '') : (siteAgents[0]?.address ?? ''), promptTemplate: editJob?.promptTemplate ?? '',
+    agentAddress: editJob ? (targetMode === 'new_thread' ? '' : (editJob.agentAddress ?? '')) : scopedDefaultAgent, promptTemplate: editJob?.promptTemplate ?? '',
   };
 }
 
@@ -112,6 +118,10 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
   );
 
   const [form, setForm] = useState<CronForm>(() => buildInitialForm(editJob, modalState, writableThreads, siteAgents));
+  const threadAgents = useMemo(() => {
+    if (form.targetMode !== 'existing_thread') return [];
+    return siteAgents.filter((id) => !id.originThreadId || id.originThreadId === form.threadId);
+  }, [form.targetMode, form.threadId, siteAgents]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -212,13 +222,41 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
         <div className="cb-cron-modal-section">
           <h3 className="cb-cron-modal-section-title">{t('sectionTargetTitle')}</h3>
           <div className="cb-cron-modal-row">
-            <SelectField id={`${uid}-target-mode`} label={t('fieldTargetModeLabel')} value={form.targetMode} onChange={(v) => patch({ targetMode: v as CronjobTargetMode })} options={[['existing_thread', t('targetModeExistingOption')], ['new_thread', t('targetModeNewOption')]]} />
-            <SelectField id={`${uid}-target-agent`} label={t('fieldTargetAgentLabel')} value={form.agentAddress} onChange={(agentAddress) => patch({ agentAddress })} options={[['', t('fieldTargetAgentAutoMention')], ...siteAgents.map((ag): [string, string] => [ag.address, `@${ag.name}@${ag.site}${ag.harness ? ` (${ag.harness})` : ''}`])]} />
+            <SelectField
+              id={`${uid}-target-mode`}
+              label={t('fieldTargetModeLabel')}
+              value={form.targetMode}
+              onChange={(v) => {
+                const nextMode = v as CronjobTargetMode;
+                patch({ targetMode: nextMode, ...(nextMode === 'new_thread' ? { agentAddress: '' } : {}) });
+              }}
+              options={[['existing_thread', t('targetModeExistingOption')], ['new_thread', t('targetModeNewOption')]]}
+            />
+            {form.targetMode === 'existing_thread' && (
+              <SelectField
+                id={`${uid}-target-agent`}
+                label={t('fieldTargetAgentLabel')}
+                value={form.agentAddress}
+                onChange={(agentAddress) => patch({ agentAddress })}
+                options={[['', t('fieldTargetAgentAutoMention')], ...threadAgents.map((ag): [string, string] => [ag.address, `@${ag.name}@${ag.site}${ag.harness ? ` (${ag.harness})` : ''}`])]}
+              />
+            )}
           </div>
 
           {form.targetMode === 'existing_thread' ? (
             writableThreads.length > 0
-              ? <SelectField id={`${uid}-target-thread`} label={t('fieldTargetThreadLabel')} value={form.threadId} onChange={(threadId) => patch({ threadId })} options={writableThreads.map((th) => [th.id, `#${th.iid} · ${th.title}`])} />
+              ? (
+                <SelectField
+                  id={`${uid}-target-thread`}
+                  label={t('fieldTargetThreadLabel')}
+                  value={form.threadId}
+                  onChange={(threadId) => {
+                    const keepAgent = siteAgents.some((ag) => ag.address === form.agentAddress && (!ag.originThreadId || ag.originThreadId === threadId));
+                    patch({ threadId, ...(keepAgent ? {} : { agentAddress: '' }) });
+                  }}
+                  options={writableThreads.map((th) => [th.id, `#${th.iid} · ${th.title}`])}
+                />
+              )
               : <InlineNotification kind="warning" lowContrast hideCloseButton title={t('fieldTargetThreadEmpty')} />
           ) : (
             <div className="cb-cron-modal-row">

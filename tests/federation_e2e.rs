@@ -2973,3 +2973,398 @@ async fn e2e_cross_site_mail_gate_holds_outbound_inbound_and_allows_result() {
     }
     dir_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_agent_token_mail_blob_and_readonly_scope() {
+    let dir = EphemeralDir::start();
+    let cfg = SiteConfig::builder()
+        .site_id("agent-scope-site")
+        .endpoint("http://127.0.0.1:0")
+        .database_url(dir.db_path("agent_scope"))
+        .worker_token(Some("worker-secret-token".into()))
+        .build();
+    let eng = FederationEngine::open(cfg).await.unwrap();
+
+    let proxy_app = chobits::federation::http::proxy_routes(eng.clone());
+    let worker_app = chobits::federation::http::worker_agent_routes(eng.clone());
+    let (proxy_addr, h_proxy) = spawn_router(proxy_app).await;
+    let (agent_addr, h_agent) = spawn_router(worker_app).await;
+    let proxy_url = format!("http://{proxy_addr}");
+    let agent_url = format!("http://{agent_addr}");
+    let http = reqwest::Client::new();
+
+    let ops_mapped: Value = http
+        .post(format!("{proxy_url}/fed/v1/users/map"))
+        .header("x-auth-issuer", "https://idp.example")
+        .header("x-auth-subject", "sub-ops")
+        .json(&json!({ "local_name": "ops", "display_name": "Ops Admin" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ops_addr: Address = ops_mapped["address"].as_str().unwrap().parse().unwrap();
+    eng.grant_console_admin(&ops_addr.as_canonical())
+        .await
+        .unwrap();
+
+    let worker_addr = register_worker_service(&eng, "codex", "codex").await;
+
+    // Spawn two agents: @sender and @receiver
+    let sender_res: Address = {
+        let mk_agent = |name: &str| {
+            let http = http.clone();
+            let proxy_url = proxy_url.clone();
+            let w_canon = worker_addr.as_canonical();
+            let name = name.to_owned();
+            async move {
+                http.post(format!("{proxy_url}/fed/v1/studio/agents"))
+                    .header("x-auth-issuer", "https://idp.example")
+                    .header("x-auth-subject", "sub-ops")
+                    .json(&json!({
+                        "name": name,
+                        "workerAddress": w_canon,
+                        "sandboxMode": "workspace-write"
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let sender_json = mk_agent("sender").await;
+        let receiver_json = mk_agent("receiver").await;
+        let sender_addr: Address = sender_json["address"].as_str().unwrap().parse().unwrap();
+        let receiver_addr: Address = receiver_json["address"].as_str().unwrap().parse().unwrap();
+
+        // Create thread mentioning @sender and set summaryAgent = @sender
+        let th_res: Value = http
+            .post(format!("{proxy_url}/fed/v1/threads"))
+            .header("x-auth-issuer", "https://idp.example")
+            .header("x-auth-subject", "sub-ops")
+            .json(&json!({
+                "title": "Agent outbound mail scope",
+                "prompt": format!("@{} send a report to receiver", sender_addr.as_canonical()),
+                "summaryAgent": sender_addr.as_canonical()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let thread_id = th_res["thread"]["id"].as_str().unwrap().to_owned();
+
+        let worker_inst = Uuid::new_v4();
+
+        // Claim writable turn for @sender on worker_agent_routes
+        let claimed: ClaimedTurn = http
+            .post(format!("{agent_url}/fed/v1/worker/claim"))
+            .bearer_auth("worker-secret-token")
+            .json(&ClaimTurnRequest {
+                worker_id: "w-codex".into(),
+                worker_instance_id: worker_inst,
+                harness: "codex".into(),
+                supports_steer: true,
+                lease_seconds: 30,
+                wait_ms: 0,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!claimed.agent_token.is_empty());
+
+        // 1. Writable agent_token can upload blob via POST /fed/v1/blobs
+        let blob_manifest: Value = http
+            .post(format!("{agent_url}/fed/v1/blobs?name=report.txt"))
+            .bearer_auth(&claimed.agent_token)
+            .header("Content-Type", "text/plain")
+            .body("report contents")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let blob_sha = blob_manifest["sha256"].as_str().unwrap().to_owned();
+
+        // 2. Rejects MessageKind::Result (400) and raw chobits-file:// (400)
+        assert_eq!(
+            http.post(format!("{agent_url}/fed/v1/messages"))
+                .bearer_auth(&claimed.agent_token)
+                .json(&json!({
+                    "to": [receiver_addr.as_canonical()],
+                    "kind": "result",
+                    "payload": { "text": "spoofed result" }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            http.post(format!("{agent_url}/fed/v1/messages"))
+                .bearer_auth(&claimed.agent_token)
+                .json(&json!({
+                    "to": [receiver_addr.as_canonical()],
+                    "kind": "job_request",
+                    "payload": { "text": "see chobits-file://secret.txt" }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+
+        // 3. Valid POST /fed/v1/messages succeeds (202), status check (200), mailbox read (200)
+        let send_resp: Value = http
+            .post(format!("{agent_url}/fed/v1/messages"))
+            .bearer_auth(&claimed.agent_token)
+            .header("Idempotency-Key", "agent-send-1")
+            .json(&json!({
+                "to": [receiver_addr.as_canonical()],
+                "kind": "job_request",
+                "payload": {
+                    "text": format!("Please check chobits-blob://sha256/{blob_sha}/report.txt")
+                },
+                "attachment_refs": [blob_manifest]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sent_msg_id = send_resp["message_id"].as_str().unwrap().to_owned();
+        assert_eq!(send_resp["from"], sender_addr.as_canonical());
+
+        let status_resp: Value = http
+            .get(format!("{agent_url}/fed/v1/messages/{sent_msg_id}"))
+            .bearer_auth(&claimed.agent_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_resp["message_id"], sent_msg_id);
+
+        let mbox_resp: Value = http
+            .get(format!("{agent_url}/fed/v1/mailbox?after_cursor=0&limit=10"))
+            .bearer_auth(&claimed.agent_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mbox_resp["address"], sender_addr.as_canonical());
+
+        // 4. Complete writable turn (seq=0 running barrier, then seq=1 completed), then trigger read-only summary/refresh turn -> POST /messages & /blobs return 403!
+        for body in [
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+            CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "s1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "done".into(),
+                summary: "done".into(),
+            },
+        ] {
+            http.post(format!(
+                "{agent_url}/fed/v1/worker/attempts/{}/checkpoint",
+                claimed.attempt_id
+            ))
+            .bearer_auth("worker-secret-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        }
+
+        // Drain receiver turn too so claim below gets the summary_refresh turn cleanly
+        let drain_resp = http
+            .post(format!("{agent_url}/fed/v1/worker/claim"))
+            .bearer_auth("worker-secret-token")
+            .json(&ClaimTurnRequest {
+                worker_id: "w-codex".into(),
+                worker_instance_id: worker_inst,
+                harness: "codex".into(),
+                supports_steer: true,
+                lease_seconds: 30,
+                wait_ms: 0,
+            })
+            .send()
+            .await
+            .unwrap();
+        if drain_resp.status() == reqwest::StatusCode::OK {
+            let recv_claim: ClaimedTurn = drain_resp.json().await.unwrap();
+            for body in [
+                CheckpointRequest::Running {
+                    checkpoint_seq: 0,
+                    lease_seconds: 30,
+                    acked_steer_seq: 0,
+                    session_id: "".into(),
+                    raw_frames: vec![],
+                    status_events: vec![],
+                    usage: None,
+                },
+                CheckpointRequest::Completed {
+                    checkpoint_seq: 1,
+                    acked_steer_seq: 0,
+                    harness_binding: HarnessBinding {
+                        session_id: "s2".into(),
+                        harness: "codex".into(),
+                        worker_id: "w-codex".into(),
+                        permission: "workspace-write".into(),
+                    },
+                    raw_frames: vec![],
+                    status_events: vec![],
+                    usage: None,
+                    final_text: "ok".into(),
+                    summary: "ok".into(),
+                },
+            ] {
+                http.post(format!(
+                    "{agent_url}/fed/v1/worker/attempts/{}/checkpoint",
+                    recv_claim.attempt_id
+                ))
+                .bearer_auth("worker-secret-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            }
+        }
+
+        // Trigger read-only summary refresh
+        http.post(format!("{proxy_url}/fed/v1/threads/{thread_id}/summary/refresh"))
+            .header("x-auth-issuer", "https://idp.example")
+            .header("x-auth-subject", "sub-ops")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let ro_claim: ClaimedTurn = http
+            .post(format!("{agent_url}/fed/v1/worker/claim"))
+            .bearer_auth("worker-secret-token")
+            .json(&ClaimTurnRequest {
+                worker_id: "w-codex".into(),
+                worker_instance_id: worker_inst,
+                harness: "codex".into(),
+                supports_steer: true,
+                lease_seconds: 30,
+                wait_ms: 0,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Read-only turn still permits GET /threads/{id} and GET /mailbox, but forbids POST /messages and POST /blobs
+        assert_eq!(
+            http.get(format!("{agent_url}/fed/v1/threads/{thread_id}"))
+                .bearer_auth(&ro_claim.agent_token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            http.get(format!("{agent_url}/fed/v1/mailbox"))
+                .bearer_auth(&ro_claim.agent_token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            http.post(format!("{agent_url}/fed/v1/messages"))
+                .bearer_auth(&ro_claim.agent_token)
+                .json(&json!({
+                    "to": [receiver_addr.as_canonical()],
+                    "kind": "job_request",
+                    "payload": { "text": "blocked" }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+        assert_eq!(
+            http.post(format!("{agent_url}/fed/v1/blobs?name=blocked.txt"))
+                .bearer_auth(&ro_claim.agent_token)
+                .body("nope")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+
+        h_proxy.abort();
+        h_agent.abort();
+        sender_addr
+    };
+    let _ = sender_res;
+}

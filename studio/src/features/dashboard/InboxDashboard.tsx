@@ -141,18 +141,19 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const {
-    theme, viewer, sites, identities, workerResources, threads,
+    theme, viewer, sites, identities, threads,
     wikiByProject, centerView,
     getIdentity, getProject, getProjectRole, isThreadUserArchived,
-    getVisibleProjects, getVisiblePendingMailHolds, getUnreadCountForThread, getUnhandledMentionsForViewer,
+    getVisibleProjects, getVisiblePendingMailHolds, getVisiblePendingSpawnRequests, getUnreadCountForThread, getUnhandledMentionsForViewer,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
-      workerResources: s.workerResources, threads: s.threads,
+      threads: s.threads,
       wikiByProject: s.wikiByProject, centerView: s.centerView,
       getIdentity: s.getIdentity, getProject: s.getProject, getProjectRole: s.getProjectRole,
       isThreadUserArchived: s.isThreadUserArchived, getVisibleProjects: s.getVisibleProjects,
       getVisiblePendingMailHolds: s.getVisiblePendingMailHolds,
+      getVisiblePendingSpawnRequests: s.getVisiblePendingSpawnRequests,
       getUnreadCountForThread: s.getUnreadCountForThread,
       getUnhandledMentionsForViewer: s.getUnhandledMentionsForViewer,
     }),
@@ -160,7 +161,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
   );
   const {
     openThread, openProjectDashboard, openProjectWiki, openNewThreadModal, setNewProjectModalOpen,
-    openSpawnAgentModal, setDirectoryOpen, decideMailGateHold, canDecideMailHold,
+    setDirectoryOpen, decideMailGateHold, canDecideMailHold, decideSpawnRequest, canDecideSpawnRequest,
     markMentionHandled, markAllMentionsHandled, markThreadRead,
   } = useStudioActions();
 
@@ -200,6 +201,8 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
     if (!isDash) return null;
     const pendingMailHolds = getVisiblePendingMailHolds();
     const decidableHolds = pendingMailHolds.filter(({ hold }) => canDecideMailHold(hold));
+    const pendingSpawnRequests = getVisiblePendingSpawnRequests();
+    const decidableSpawnRequests = pendingSpawnRequests.filter(({ request }) => canDecideSpawnRequest(request));
     const unhandledMentions = getUnhandledMentionsForViewer();
     const visibleProjects = getVisibleProjects();
     const visibleProjectIds = new Set(visibleProjects.map((p) => p.id));
@@ -228,25 +231,29 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
         return aRun !== bRun ? Number(bRun) - Number(aRun) : b.updatedAt.localeCompare(a.updatedAt);
       })
       .slice(0, 8);
-    const activeAgents = identities.filter((id) => id.kind === 'agent' && !id.archived && id.status !== 'archived');
-    let onlineAgentsCount = 0;
-    for (const a of activeAgents) {
-      if (a.status === 'online' || a.status === 'busy' || runningThreadByAgent.has(a.address)) onlineAgentsCount++;
-    }
+    const activeAgents = identities.filter(
+      (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived' && runningThreadByAgent.has(id.address),
+    );
+    const onlineAgentsCount = activeAgents.length;
+    const totalPendingCount = pendingMailHolds.length + pendingSpawnRequests.length;
+    const totalDecidableCount = decidableHolds.length + decidableSpawnRequests.length;
     return {
-      pendingMailHolds, decidableHolds, unhandledMentions, visibleProjects,
+      pendingMailHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests,
+      totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
       openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount,
-      attentionCount: pendingMailHolds.length + unhandledMentions.length,
+      attentionCount: totalPendingCount + unhandledMentions.length,
     };
   }, [
     isDash, threads, identities,
-    getVisiblePendingMailHolds, canDecideMailHold, getUnhandledMentionsForViewer, getVisibleProjects, isThreadUserArchived,
+    getVisiblePendingMailHolds, canDecideMailHold, getVisiblePendingSpawnRequests, canDecideSpawnRequest,
+    getUnhandledMentionsForViewer, getVisibleProjects, isThreadUserArchived,
   ]);
 
   if (!derived) return null;
 
   const {
-    pendingMailHolds, decidableHolds, unhandledMentions, visibleProjects,
+    pendingMailHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests,
+    totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
     openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount, attentionCount,
   } = derived;
   const dashboardTheme = theme === 'dark' ? 'g100' : 'g10';
@@ -269,25 +276,50 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
     }
   };
 
-  const handleBatchHoldDecision = async (action: 'release' | 'reject') => {
-    if (batchBusy || decidableHolds.length === 0) return;
-    const targets = decidableHolds.filter(({ hold }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, hold.id));
-    if (targets.length === 0) return;
-    setBatchBusy(true);
-    const stepMs = computeCascadeStepMs(targets.length);
-    const delays: Record<string, number> = {};
-    targets.forEach(({ hold }, idx) => { delays[hold.id] = idx * stepMs; });
-    setExitingHoldDelays((prev) => ({ ...prev, ...delays }));
-    let conflictTarget: { threadId: string; seq: number } | null = null;
+  const handleQuickSpawnDecision = async (requestId: string, threadId: string, triggeredBySeq: number | null | undefined, action: 'approve' | 'reject') => {
+    if (batchBusy || Object.prototype.hasOwnProperty.call(exitingHoldDelays, requestId)) return;
+    setExitingHoldDelays((prev) => ({ ...prev, [requestId]: 0 }));
     try {
-      await waitForAnimation((targets.length - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
-      for (const { hold } of targets) {
+      await waitForAnimation(ITEM_EXIT_TOTAL_MS);
+      const res = await decideSpawnRequest(requestId, { action });
+      if (!res.ok) openThread(threadId, triggeredBySeq ?? undefined);
+    } finally {
+      setExitingHoldDelays((prev) => { const next = { ...prev }; delete next[requestId]; return next; });
+    }
+  };
+
+  const handleBatchHoldDecision = async (action: 'release' | 'reject') => {
+    if (batchBusy || totalDecidableCount === 0) return;
+    const holdTargets = decidableHolds.filter(({ hold }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, hold.id));
+    const spawnTargets = decidableSpawnRequests.filter(({ request }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, request.id));
+    const totalTargets = holdTargets.length + spawnTargets.length;
+    if (totalTargets === 0) return;
+    setBatchBusy(true);
+    const stepMs = computeCascadeStepMs(totalTargets);
+    const delays: Record<string, number> = {};
+    let idx = 0;
+    for (const { hold } of holdTargets) delays[hold.id] = idx++ * stepMs;
+    for (const { request } of spawnTargets) delays[request.id] = idx++ * stepMs;
+    setExitingHoldDelays((prev) => ({ ...prev, ...delays }));
+    let conflictTarget: { threadId: string; seq?: number } | null = null;
+    try {
+      await waitForAnimation((totalTargets - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
+      for (const { hold } of holdTargets) {
         const res = await decideMailGateHold(hold.id, action);
         if (!res.ok && !conflictTarget) conflictTarget = { threadId: hold.threadId, seq: hold.triggeredBySeq };
       }
+      for (const { request } of spawnTargets) {
+        const res = await decideSpawnRequest(request.id, { action: action === 'release' ? 'approve' : 'reject' });
+        if (!res.ok && !conflictTarget) conflictTarget = { threadId: request.threadId, seq: request.triggeredBySeq ?? undefined };
+      }
       if (conflictTarget) openThread(conflictTarget.threadId, conflictTarget.seq);
     } finally {
-      setExitingHoldDelays((prev) => { const next = { ...prev }; for (const { hold } of targets) delete next[hold.id]; return next; });
+      setExitingHoldDelays((prev) => {
+        const next = { ...prev };
+        for (const { hold } of holdTargets) delete next[hold.id];
+        for (const { request } of spawnTargets) delete next[request.id];
+        return next;
+      });
       setBatchBusy(false);
     }
   };
@@ -399,7 +431,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                   <div className="cb-fluid-pane-head">
                     <div className="cb-2x-head-left">
                       <h2 id="home-approvals-heading" className="cb-2x-title">{t('homePendingApprovalTitle')}</h2>
-                      <Tag size="sm" type={pendingMailHolds.length > 0 ? 'red' : 'cool-gray'}>{pendingMailHolds.length}</Tag>
+                      <Tag size="sm" type={totalPendingCount > 0 ? 'red' : 'cool-gray'}>{totalPendingCount}</Tag>
                     </div>
                     <IconButton kind="ghost" size="sm" label={approvalsToggleLabel} onClick={() => toggleExpanded('approvals')}>
                       {isApprovalsExpanded ? <Minimize size={16} /> : <Maximize size={16} />}
@@ -408,12 +440,12 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
 
                   <div className={`cb-fluid-batch-bar${isApprovalsExpanded ? ' is-open' : ''}`} aria-hidden={!isApprovalsExpanded}>
                     <div className="cb-fluid-batch-inner">
-                      <span className="cb-fluid-batch-label">{t('homeExpandedBatchSummary', { count: decidableHolds.length })}</span>
+                      <span className="cb-fluid-batch-label">{t('homeExpandedBatchSummary', { count: totalDecidableCount })}</span>
                       <div className="cb-fluid-batch-actions">
-                        <Button kind="danger--tertiary" size="sm" renderIcon={Close} tabIndex={isApprovalsExpanded ? 0 : -1} disabled={batchBusy || decidableHolds.length === 0} onClick={() => void handleBatchHoldDecision('reject')}>
+                        <Button kind="danger--tertiary" size="sm" renderIcon={Close} tabIndex={isApprovalsExpanded ? 0 : -1} disabled={batchBusy || totalDecidableCount === 0} onClick={() => void handleBatchHoldDecision('reject')}>
                           {t('homeDenyAllBtn')}
                         </Button>
-                        <Button kind="primary" size="sm" renderIcon={Checkmark} tabIndex={isApprovalsExpanded ? 0 : -1} disabled={batchBusy || decidableHolds.length === 0} onClick={() => void handleBatchHoldDecision('release')}>
+                        <Button kind="primary" size="sm" renderIcon={Checkmark} tabIndex={isApprovalsExpanded ? 0 : -1} disabled={batchBusy || totalDecidableCount === 0} onClick={() => void handleBatchHoldDecision('release')}>
                           {t('homeApproveAllBtn')}
                         </Button>
                       </div>
@@ -421,8 +453,54 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                   </div>
 
                   <div className="cb-fluid-pane-body">
-                    {pendingMailHolds.length > 0 ? (
+                    {totalPendingCount > 0 ? (
                       <ul className="cb-fluid-feed">
+                        {pendingSpawnRequests.map(({ request, thread: reqThread }) => {
+                          const canDecide = canDecideSpawnRequest(request);
+                          const exitDelay = exitingHoldDelays[request.id];
+                          const isExiting = exitDelay !== undefined;
+                          const isBusy = batchBusy || isExiting;
+                          const summary = request.reason?.trim() || t('homeSpawnRequestLine', { iid: reqThread.iid, harness: request.harness, model: request.model ? ` (${request.model})` : '' });
+                          return (
+                            <li
+                              key={`spawn:${request.id}`}
+                              className={`cb-anim-feed-item${isExiting ? ' is-exiting' : ''}`}
+                              style={isExiting && exitDelay > 0 ? ({ '--cb-exit-delay': `${exitDelay}ms` } as CSSProperties) : undefined}
+                            >
+                              <div className="cb-anim-feed-clip">
+                                <div className="cb-fluid-feed-card">
+                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(request.threadId, request.triggeredBySeq ?? undefined)}>
+                                    <div className="cb-fluid-card-top">
+                                      <span className="cb-2x-hold-actors">
+                                        <Avatar address={request.requesterAddress} size="xs" disablePopover />
+                                        <span className="cb-2x-actor-name">{formatVisibleName(request.requesterAddress)}</span>
+                                        <Tag size="sm" type="purple">{t('homeSpawnRequestKindTag')}</Tag>
+                                        <span className="cb-2x-actor-target">{request.harness}{request.model ? ` · ${request.model}` : ''}</span>
+                                      </span>
+                                      <span className="cb-2x-mono">#{reqThread.iid}</span>
+                                    </div>
+                                    <p className="cb-fluid-card-excerpt" title={summary}>{summary}</p>
+                                  </button>
+                                  <div className="cb-fluid-card-footer">
+                                    <span className="cb-2x-mono">{formatLocalDateTime(request.createdAt)}</span>
+                                    {canDecide ? (
+                                      <div className="cb-2x-hold-actions">
+                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickSpawnDecision(request.id, request.threadId, request.triggeredBySeq, 'reject')}>
+                                          {t('homeSpawnRejectBtn')}
+                                        </Button>
+                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickSpawnDecision(request.id, request.threadId, request.triggeredBySeq, 'approve')}>
+                                          {t('homeSpawnApproveBtn')}
+                                        </Button>
+                                      </div>
+                                    ) : (
+                                      <span className="cb-2x-waiting-note">{t('inboxGateWaitingOwner')}</span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
                         {pendingMailHolds.map(({ hold, thread: holdThread }) => {
                           const canDecide = canDecideMailHold(hold);
                           const summary = prettifyPlainTextMentions(hold.payloadPreview.trim() || hold.reason, { mode: 'name-only' });
@@ -651,11 +729,6 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                       <h2 id="home-agents-heading" className="cb-2x-title">{t('homeAgentStatusTitle')}</h2>
                       <Tag size="sm" type="purple">{activeAgents.length}</Tag>
                     </div>
-                    {workerResources.length > 0 && (
-                      <IconButton kind="ghost" size="sm" label={t('spawnAgentModalTitle')} onClick={() => openSpawnAgentModal()}>
-                        <Add size={16} />
-                      </IconButton>
-                    )}
                   </div>
                   <div className="cb-fluid-pane-body">
                     {activeAgents.length > 0 ? (

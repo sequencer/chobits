@@ -77,6 +77,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const capsuleRef = useRef<HTMLDivElement | null>(null);
+  const composerInnerRef = useRef<HTMLDivElement | null>(null);
   const ghostRef = useRef<GhostWordCompletionBinding | null>(null);
   const isComposingRef = useRef(false);
   const pointerDownInCapsuleRef = useRef(false);
@@ -141,7 +142,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     ghostRef.current = ghostCompletion;
   });
 
-  const { scrollContainerRef, registerComposerTextarea } = useStudioDom();
+  const { centerContainerRef, scrollContainerRef, registerComposerTextarea } = useStudioDom();
   const capsuleTimer = useSafeTimeout();
   const hasReplyTarget = Boolean(replyTarget);
   const replySeq = replyTarget?.seq;
@@ -210,6 +211,38 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     return () => document.removeEventListener('mousedown', onDocMouseDown);
   }, [attachOpen, mentionOpen, closeMention, slashOpen, closeSlash]);
 
+  // Keep .gl-scroll bottom clearance synced with real docked composer height so
+  // growing multiline drafts, whisper bars, or reply headers never cover bottom posts.
+  useEffect(() => {
+    const inner = composerInnerRef.current;
+    const center = centerContainerRef.current ?? inner?.closest<HTMLElement>('.gl-center') ?? null;
+    if (!inner || !center) return undefined;
+    let lastH = -1;
+    const sync = () => {
+      if (isChainMode) return;
+      const nextH = Math.ceil(inner.getBoundingClientRect().height);
+      if (nextH <= 0 || nextH === lastH) return;
+      const delta = lastH > 0 ? nextH - lastH : 0;
+      lastH = nextH;
+      center.style.setProperty('--cb-composer-height', `${nextH}px`);
+      const scroller = scrollContainerRef.current;
+      if (delta > 0 && scroller) {
+        const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (distFromBottom <= delta + 48) {
+          scroller.scrollTop += delta;
+        }
+      }
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const obs = new ResizeObserver(sync);
+    obs.observe(inner);
+    return () => {
+      obs.disconnect();
+      center.style.removeProperty('--cb-composer-height');
+    };
+  }, [canTalk, centerContainerRef, isChainMode, scrollContainerRef, thread.id]);
+
   useEffect(() => {
     if (!isChainMode) return undefined;
     closeMention(); closeSlash(); setAttachOpen(false);
@@ -260,6 +293,16 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id) && !skippedMap?.[id.address]));
   }, [canTalk, draft, identities, silentMode, skippedMap]);
 
+  const crossThreadMentionAgents = useMemo(() => {
+    if (!canTalk || silentMode || !draft.trim()) return [];
+    const byAddr = new Map(identities.map((id) => [id.address, id]));
+    return extractMentions(draft, identities)
+      .map((addr) => byAddr.get(addr))
+      .filter((id): id is NonNullable<typeof id> =>
+        Boolean(id && id.kind === 'agent' && !id.archived && id.originThreadId && id.originThreadId !== thread.id),
+      );
+  }, [canTalk, draft, identities, silentMode, thread.id]);
+
   const attachTextareaRef = useCallback(
     (el: HTMLTextAreaElement | null) => {
       textareaRef.current = el;
@@ -280,7 +323,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     return (
       <div className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}`}>
         <div className="cb-composer-dock-shelf" aria-hidden="true" />
-        <div className="cb-composer-inner" aria-hidden={isChainMode}>
+        <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode}>
           <div className="cb-composer-readonly">
             <InlineNotification
               kind="info" lowContrast hideCloseButton title={t('readonlyTitle')}
@@ -364,7 +407,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     }
   };
 
-  const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0;
+  const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0 && crossThreadMentionAgents.length === 0;
 
   const handleSubmit = (forceSilent = false) => {
     if (!canSubmit || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
@@ -463,7 +506,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   return (
     <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}`}>
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
-      <div className="cb-composer-inner" aria-hidden={isChainMode}>
+      <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode}>
         <div className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}>
           {pendingQuotes.length > 0 ? (
             <div className="dl-refs-stack">
@@ -665,6 +708,14 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                     hideCloseButton
                     title={t('agentNotReadyMentionBlocked', { agents: blockedMentionAgents.map((a) => `@${a.displayName}`).join(', ') })}
                     subtitle={blockedMentionAgents.map((a) => a.readinessReason).filter(Boolean).join(' · ') || undefined}
+                  />
+                )}
+                {crossThreadMentionAgents.length > 0 && (
+                  <InlineNotification
+                    kind="warning"
+                    lowContrast
+                    hideCloseButton
+                    title={t('agentCrossThreadMentionBlocked', { agents: crossThreadMentionAgents.map((a) => `@${a.displayName}`).join(', ') })}
                   />
                 )}
                 {uploadError && (

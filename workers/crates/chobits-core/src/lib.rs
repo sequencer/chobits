@@ -2,6 +2,7 @@
 //! `alacritty_terminal`-backed PTY emulator for interactive harness CLIs.
 
 pub mod account_pool;
+pub mod agent_bridge;
 pub mod checkpoint;
 pub mod client;
 pub mod config;
@@ -29,6 +30,9 @@ pub use account_pool::{
     spawn_account_control_loop, try_deliver_local_oauth_callback, validate_oauth_login_submission,
     wipe_dir_contents_safe,
 };
+pub use agent_bridge::{
+    AGENT_BRIDGE_URL_ENV, ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle,
+};
 pub use checkpoint::AttemptCheckpointer;
 pub use client::{WorkerApi, WorkerClient};
 pub use config::{
@@ -48,9 +52,10 @@ pub use hook_bridge::{
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{
     BTW_PURPOSES, BTW_WAKE_MODES, BtwRequest, build_btw_prompt, build_turn_prompt,
-    extract_secret_leases, format_mail_wake_context, format_thread_wake_context,
-    normalize_btw_purpose, parse_btw_request, rewrite_blobs_to_http, rewrite_secrets_to_http,
-    rewrite_turn_uris, unique_attachments,
+    extract_secret_lease_tokens, extract_secret_leases, format_mail_wake_context,
+    format_thread_wake_context, normalize_btw_purpose, parse_btw_request, rewrite_blobs_for_cli,
+    rewrite_blobs_to_http, rewrite_secrets_for_cli, rewrite_secrets_to_http, rewrite_turn_uris,
+    rewrite_turn_uris_for_cli, unique_attachments,
 };
 pub use pty::{PtyConfig, PtyError, PtySession, ScreenSnapshot, TerminalKey, VirtualTerminal};
 pub use runtime::{

@@ -1,4 +1,4 @@
-import type { MailGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
+import type { AgentSpawnRequest, MailGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
 import { formatVisibleAddress, prettifyPlainTextMentions } from './identityPrettifier';
 
 export const DEFAULT_VISIBLE_TAIL_TURNS = 8;
@@ -10,13 +10,15 @@ export interface PostReferenceRow { seq: number; author: string; snippet: string
 
 export interface StreamPostEntry {
   post: ThreadPostItem; index: number; runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: MailGateHold[];
+  spawnRequests: AgentSpawnRequest[];
   extracted: ExtractedPostQuotes; causalParentSeqs: number[]; causalChildSeqs: number[]; nonAdjacentChildSeqs: number[];
   foldedPosts: ThreadPostItem[];
 }
 
 export interface ThreadStreamData {
   entries: StreamPostEntry[]; entryBySeq: Map<number, StreamPostEntry>; postsBySeq: Map<number, ThreadPostItem>;
-  leadingEvents: ThreadEventItem[]; orphanRuns: ThreadRunItem[]; orphanHolds: MailGateHold[]; maxSeq: number;
+  leadingEvents: ThreadEventItem[]; orphanRuns: ThreadRunItem[]; orphanHolds: MailGateHold[];
+  orphanSpawnRequests: AgentSpawnRequest[]; maxSeq: number;
 }
 
 export type StreamTimelineUnit =
@@ -121,14 +123,20 @@ export function extractPostQuotes(body: string): ExtractedPostQuotes {
     : { stackedQuotes: [], allQuotedSeqs, displayBody: normalized };
 }
 
-export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHold[] = []): ThreadStreamData {
+export function buildThreadStreamData(
+  thread: Thread,
+  holds: readonly MailGateHold[] = [],
+  spawnRequests: readonly AgentSpawnRequest[] = [],
+): ThreadStreamData {
   const allPosts: ThreadPostItem[] = [];
   const runsBySeq = new Map<number, ThreadRunItem[]>();
   const eventsBySeq = new Map<number, ThreadEventItem[]>();
   const holdsBySeq = new Map<number, MailGateHold[]>();
+  const spawnReqsBySeq = new Map<number, AgentSpawnRequest[]>();
   const leadingEvents: ThreadEventItem[] = [];
   const orphanRuns: ThreadRunItem[] = [];
   const orphanHolds: MailGateHold[] = [];
+  const orphanSpawnRequests: AgentSpawnRequest[] = [];
 
   let lastPostSeq: number | null = null;
   for (const item of thread.items) {
@@ -162,6 +170,11 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
     if (activeSeqSet.has(hold.triggeredBySeq)) pushToMap(holdsBySeq, hold.triggeredBySeq, hold);
     else if (!foldedSeqSet.has(hold.triggeredBySeq) || hold.status === 'pending') orphanHolds.push(hold);
   }
+  for (const req of spawnRequests) {
+    if (req.threadId !== thread.id) continue;
+    if (req.triggeredBySeq != null && activeSeqSet.has(req.triggeredBySeq)) pushToMap(spawnReqsBySeq, req.triggeredBySeq, req);
+    else if (req.triggeredBySeq == null || !foldedSeqSet.has(req.triggeredBySeq) || req.status === 'pending') orphanSpawnRequests.push(req);
+  }
 
   const entries: StreamPostEntry[] = [];
   const entryBySeq = new Map<number, StreamPostEntry>();
@@ -176,8 +189,8 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
       .sort((a, b) => a.seq - b.seq);
     const entry: StreamPostEntry = {
       post, index, runs: runsBySeq.get(post.seq) ?? [], events: eventsBySeq.get(post.seq) ?? [],
-      holds: holdsBySeq.get(post.seq) ?? [], extracted, causalParentSeqs: Array.from(parentSet),
-      causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
+      holds: holdsBySeq.get(post.seq) ?? [], spawnRequests: spawnReqsBySeq.get(post.seq) ?? [], extracted,
+      causalParentSeqs: Array.from(parentSet), causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
     };
     entries.push(entry);
     entryBySeq.set(post.seq, entry);
@@ -192,7 +205,7 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
     }
   }
 
-  return { entries, entryBySeq, postsBySeq, leadingEvents, orphanRuns, orphanHolds, maxSeq };
+  return { entries, entryBySeq, postsBySeq, leadingEvents, orphanRuns, orphanHolds, orphanSpawnRequests, maxSeq };
 }
 
 export function computeIsolatedChainEntries(data: ThreadStreamData, seedSeq: number): StreamPostEntry[] {

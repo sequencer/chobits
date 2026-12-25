@@ -5,9 +5,9 @@ import type {
   StartWorkerLoginSessionInput, SubmitWorkerLoginInput, UpdateWorkerAccountSlotPatch,
 } from './httpClient';
 import type {
-  AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
+  AgentSpawnRequest, AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
-  CronjobTriggerKind, FuseReviewComment, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy,
+  CronjobTriggerKind, DecideSpawnRequestInput, FuseReviewComment, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
@@ -49,7 +49,10 @@ export interface StudioApi {
   spawnAgent(input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }>;
   spawnAndOpenAgentProfile(anchorEl?: HTMLElement | null, options?: { originThreadId?: string | null; onSpawned?: (identity: Identity) => void }): Promise<{ identity?: Identity; error?: string }>;
   updateAgent(address: string, input: UpdateAgentInput): Promise<{ identity?: Identity; error?: string }>;
-  archiveAgent(address: string): void; setSidebarSearch(query: string): void;
+  archiveAgent(address: string): void;
+  unarchiveAgent(address: string): void;
+  deleteAgent(address: string): Promise<{ ok: boolean; error?: string }>;
+  setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setDirectoryOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
   saveThreadDraft(input: { id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
@@ -95,6 +98,8 @@ export interface StudioApi {
   hydrateRunFrames(threadId: string, runId: string): void;
   decideMailGateHold(holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy, options?: MailGateDecisionOptions): Promise<MailGateDecisionResult>;
   canDecideMailHold(hold: MailGateHold, viewerAddr?: string): boolean;
+  decideSpawnRequest(requestId: string, input: DecideSpawnRequestInput): Promise<{ ok: boolean; spawnRequest?: AgentSpawnRequest; agent?: Identity; thread?: Thread; error?: string }>;
+  canDecideSpawnRequest(req: AgentSpawnRequest, viewerAddr?: string): boolean;
   setSenderPaused(agentAddress: string, paused: boolean, reason?: string): void;
   setTargetInboundHold(agentAddress: string, holdInbound: boolean): void;
   setGateCrossSite(enabled: boolean): void;
@@ -164,7 +169,7 @@ export interface StudioContextValue extends StudioApi {
   userPinnedByViewer: Record<string, string[]>; userArchivedByViewer: Record<string, string[]>;
   archivedThreadsOpen: boolean; collapsedProjectsByViewer: Record<string, Record<string, boolean>>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
-  mailHolds: MailGateHold[]; mailGatePolicy: MailGatePolicy; identityPopover: IdentityPopoverState;
+  mailHolds: MailGateHold[]; spawnRequests: AgentSpawnRequest[]; mailGatePolicy: MailGatePolicy; identityPopover: IdentityPopoverState;
   directoryOpen: boolean; spawnAgentModalOpen: boolean; spawnAgentOriginThreadId: string | null;
   lastAgentRename: { fromAddress: string; toAddress: string; seq: number } | null;
   newThreadModalOpen: boolean; newThreadDefaultProjectId: string | null; newProjectModalOpen: boolean;
@@ -186,6 +191,8 @@ export interface StudioContextValue extends StudioApi {
   getVisibleThreads(): Thread[];
   getPendingMailHoldsForThread(threadId: string): MailGateHold[];
   getVisiblePendingMailHolds(viewerAddr?: string): { hold: MailGateHold; thread: Thread }[];
+  getPendingSpawnRequestsForThread(threadId: string): AgentSpawnRequest[];
+  getVisiblePendingSpawnRequests(viewerAddr?: string): { request: AgentSpawnRequest; thread: Thread }[];
   getUnreadCountForThread(thread: Thread, viewerAddr?: string): number;
   getUnhandledMentionsForViewer(viewerAddr?: string): { thread: Thread; post: ThreadPostItem }[];
   getSubscribedUpdatesForViewer(viewerAddr?: string): { thread: Thread; unreadCount: number }[];

@@ -5,8 +5,10 @@ import {
   computeEffectiveShellWidths,
   DEFAULT_PANEL_SIZES,
   isMobileViewport,
+  isPhoneViewport,
   LEFT_RAIL_WIDTH_PX,
   MOBILE_BREAKPOINT_PX,
+  PHONE_BREAKPOINT_PX,
   PANEL_SIZE_BOUNDS,
   sanitizePanelSizes,
 } from './panelSizing';
@@ -65,11 +67,18 @@ describe('panelSizing helpers', () => {
     expect(computeEffectiveFileBrowserWidth(90, 640)).toBe(PANEL_SIZE_BOUNDS.fileBrowserWidth.min);
   });
 
-  it('detects mobile viewports at and below the 920px breakpoint without altering desktop checks', () => {
+  it('detects mobile and phone viewports without altering desktop checks', () => {
     expect(MOBILE_BREAKPOINT_PX).toBe(920);
     expect(isMobileViewport(390)).toBe(true);
     expect(isMobileViewport(MOBILE_BREAKPOINT_PX)).toBe(true);
     expect(isMobileViewport(MOBILE_BREAKPOINT_PX + 1)).toBe(false);
     expect(isMobileViewport(Number.NaN)).toBe(false);
+
+    expect(PHONE_BREAKPOINT_PX).toBe(540);
+    expect(isPhoneViewport(360)).toBe(true);
+    expect(isPhoneViewport(390)).toBe(true);
+    expect(isPhoneViewport(PHONE_BREAKPOINT_PX)).toBe(true);
+    expect(isPhoneViewport(PHONE_BREAKPOINT_PX + 1)).toBe(false);
+    expect(isPhoneViewport(Number.NaN)).toBe(false);
   });
 });

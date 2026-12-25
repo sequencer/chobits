@@ -6,7 +6,7 @@ import {
 
 export type CompletionTransitionPhase = 'entering' | 'idle' | 'exiting';
 export type CompletionPlacement = 'below-caret' | 'above-container';
-export interface CompletionAnchorCoords { top: number; left: number; }
+export interface CompletionAnchorCoords { top: number; left: number; maxHeight?: number; }
 
 export interface BasePopupState {
   anchorStart: number;
@@ -26,7 +26,14 @@ export function focusNoScroll(el: HTMLElement | null): void {
 }
 
 export function getPopupPositionStyle(placement: CompletionPlacement, coords: CompletionAnchorCoords): CSSProperties {
-  return placement === 'above-container' ? { left: `${coords.left}px` } : { top: `${coords.top}px`, left: `${coords.left}px` };
+  if (placement === 'above-container') {
+    const style: CSSProperties & { '--cb-popup-max-h'?: string } = { left: `${coords.left}px` };
+    if (typeof coords.maxHeight === 'number' && Number.isFinite(coords.maxHeight)) {
+      style['--cb-popup-max-h'] = `${coords.maxHeight}px`;
+    }
+    return style;
+  }
+  return { top: `${coords.top}px`, left: `${coords.left}px` };
 }
 
 const MIRROR_PROPS = [
@@ -91,9 +98,20 @@ export function measureTextareaCaretCoords(
 
   const cw = container?.clientWidth || textarea.clientWidth || 640;
   const ch = container?.clientHeight || textarea.clientHeight || 340;
+  let maxHeight: number | undefined;
+  if (placement === 'above-container' && container && typeof container.getBoundingClientRect === 'function') {
+    const ctTop = container.getBoundingClientRect().top;
+    if (ctTop > 0) {
+      const vvTop = typeof window !== 'undefined' ? (window.visualViewport?.offsetTop ?? 0) : 0;
+      // Reserve Carbon 48px fixed header + 12px top gap + ~52px menu header/borders/gap above capsule
+      const availableList = Math.floor(ctTop - vvTop - 60 - 56);
+      maxHeight = Math.max(88, Math.min(256, availableList));
+    }
+  }
   return {
     top: Math.round(Math.max(36, Math.min(rawTop + entry.lineH + 8, Math.max(56, ch - 48)))),
     left: Math.round(Math.max(minMargin, Math.min(rawLeft, Math.max(minMargin, cw - 368 - minMargin)))),
+    maxHeight,
   };
 }
 
@@ -179,12 +197,25 @@ export function useCompletionPopupCore<S extends BasePopupState>({
       rafId = window.requestAnimationFrame(() => {
         rafId = null;
         const next = measureTextareaCaretCoords(textareaRef.current, anchorContainerRef?.current ?? null, anchorStart, placement);
-        setState((prev) => (prev && (prev.coords.top !== next.top || prev.coords.left !== next.left) ? { ...prev, coords: next } : prev));
+        setState((prev) => (
+          prev && (prev.coords.top !== next.top || prev.coords.left !== next.left || prev.coords.maxHeight !== next.maxHeight)
+            ? { ...prev, coords: next }
+            : prev
+        ));
       });
     };
+    const vv = window.visualViewport;
     ta?.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule, { passive: true });
-    return () => { if (rafId !== null) window.cancelAnimationFrame(rafId); ta?.removeEventListener('scroll', schedule); window.removeEventListener('resize', schedule); };
+    vv?.addEventListener('resize', schedule, { passive: true });
+    vv?.addEventListener('scroll', schedule, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ta?.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      vv?.removeEventListener('resize', schedule);
+      vv?.removeEventListener('scroll', schedule);
+    };
   }, [anchorContainerRef, anchorStart, isOpen, placement, setState, textareaRef]);
 
   const scheduleExit = useCallback(

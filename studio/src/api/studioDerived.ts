@@ -1,9 +1,9 @@
 import { useCallback, useMemo } from 'react';
 import type {
-  Identity, MailGateHold, Project, Thread, ThreadAccessInfo, ThreadPostItem, WakePlan,
+  AgentSpawnRequest, Identity, MailGateHold, Project, Thread, ThreadAccessInfo, ThreadPostItem, WakePlan,
 } from '../types/models';
 import {
-  EMPTY_HOLDS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
+  EMPTY_HOLDS, EMPTY_SPAWN_REQUESTS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
 } from './studioHelpers';
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
@@ -17,6 +17,7 @@ export interface UseStudioDerivedInput {
   projects: readonly Project[];
   threads: readonly Thread[];
   mailHolds: readonly MailGateHold[];
+  spawnRequests: readonly AgentSpawnRequest[];
   viewer: string;
   isSiteAdmin: boolean;
   userPinnedByViewer: Record<string, string[]>;
@@ -29,6 +30,7 @@ export function useStudioDerived({
   projects,
   threads,
   mailHolds,
+  spawnRequests,
   viewer,
   isSiteAdmin,
   userPinnedByViewer,
@@ -71,6 +73,21 @@ export function useStudioDerived({
     }
     return { byThread, pending };
   }, [mailHolds]);
+
+  const pendingSpawnRequestsIndex = useMemo(() => {
+    const byThread = new Map<string, AgentSpawnRequest[]>();
+    const pending: AgentSpawnRequest[] = [];
+    for (const req of spawnRequests) {
+      if (req.status !== 'pending') continue;
+      pending.push(req);
+      if (req.threadId) {
+        const list = byThread.get(req.threadId);
+        if (list) list.push(req);
+        else byThread.set(req.threadId, [req]);
+      }
+    }
+    return { byThread, pending };
+  }, [spawnRequests]);
 
   const getIdentity = useCallback(
     (address: string): Identity | undefined => {
@@ -199,6 +216,46 @@ export function useStudioDerived({
     [computePendingHoldsFor, viewer, viewerPendingHolds],
   );
 
+  const getPendingSpawnRequestsForThread = useCallback(
+    (threadId: string) => pendingSpawnRequestsIndex.byThread.get(threadId) ?? EMPTY_SPAWN_REQUESTS,
+    [pendingSpawnRequestsIndex],
+  );
+
+  const computePendingSpawnRequestsFor = useCallback(
+    (target: string) => {
+      const targetIsAdmin = isTargetSiteAdmin(target);
+      const out: { request: AgentSpawnRequest; thread: Thread }[] = [];
+      for (const req of pendingSpawnRequestsIndex.pending) {
+        const thread = req.threadId ? threadsById.get(req.threadId) : undefined;
+        if (
+          thread &&
+          getThreadAccessHelper(
+            thread,
+            thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+            target,
+            targetIsAdmin,
+          ).canRead
+        ) {
+          out.push({ request: req, thread });
+        }
+      }
+      return out;
+    },
+    [isTargetSiteAdmin, pendingSpawnRequestsIndex, projectsById, threadsById],
+  );
+
+  const viewerPendingSpawnRequests = useMemo(
+    () => computePendingSpawnRequestsFor(viewer),
+    [computePendingSpawnRequestsFor, viewer],
+  );
+  const getVisiblePendingSpawnRequests = useCallback(
+    (viewerAddr?: string) =>
+      viewerAddr === undefined || viewerAddr === viewer
+        ? viewerPendingSpawnRequests
+        : computePendingSpawnRequestsFor(viewerAddr),
+    [computePendingSpawnRequestsFor, viewer, viewerPendingSpawnRequests],
+  );
+
   const visibleProjectsForViewer = useMemo(
     () => projects.filter((p) => canViewProjectHelper(p, viewer, isSiteAdmin)),
     [isSiteAdmin, projects, viewer],
@@ -314,18 +371,23 @@ export function useStudioDerived({
   );
 
   const viewerActionableCount =
-    viewerPendingHolds.length + viewerUnhandledMentions.length + viewerSubscribedUpdates.length;
+    viewerPendingHolds.length +
+    viewerPendingSpawnRequests.length +
+    viewerUnhandledMentions.length +
+    viewerSubscribedUpdates.length;
   const getDashboardActionableCount = useCallback(
     (viewerAddr?: string) => {
       if (viewerAddr === undefined || viewerAddr === viewer) return viewerActionableCount;
       return (
         computePendingHoldsFor(viewerAddr).length +
+        computePendingSpawnRequestsFor(viewerAddr).length +
         computeUnhandledMentionsFor(viewerAddr).length +
         computeSubscribedUpdatesFor(viewerAddr).length
       );
     },
     [
       computePendingHoldsFor,
+      computePendingSpawnRequestsFor,
       computeSubscribedUpdatesFor,
       computeUnhandledMentionsFor,
       viewer,
@@ -358,6 +420,8 @@ export function useStudioDerived({
     isThreadUserArchived,
     getPendingMailHoldsForThread,
     getVisiblePendingMailHolds,
+    getPendingSpawnRequestsForThread,
+    getVisiblePendingSpawnRequests,
     getVisibleProjects,
     getVisibleThreads,
     getUnreadCountForThread,

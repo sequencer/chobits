@@ -52,6 +52,9 @@ pub struct AttemptTokenContext {
     pub worker_id: String,
     pub harness: String,
     pub lease_expires_at: DateTime<Utc>,
+    pub read_only: bool,
+    pub thread_id: Option<String>,
+    pub post_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -213,6 +216,37 @@ fn is_ephemeral_btw_wake_mode(mode: &str) -> bool {
         mode.trim(),
         "summary_refresh" | "fuse_draft" | "btw" | "next_prompt" | "quote_ask"
     )
+}
+
+fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
+    if is_ephemeral_btw_wake_mode(&studio_wake_mode_from_snapshot(snap)) {
+        return true;
+    }
+    let meta = &snap.payload.metadata;
+    if meta.get("btw").and_then(Value::as_bool) == Some(true)
+        || meta.get("ephemeral").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if meta
+        .get("turn_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().eq_ignore_ascii_case("btw"))
+        == Some(true)
+    {
+        return true;
+    }
+    for key in ["permission", "sandbox_mode"] {
+        if meta
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().eq_ignore_ascii_case("read-only"))
+            == Some(true)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn truncate_valid_utf8(s: &str, max_bytes: usize) -> String {
@@ -399,7 +433,7 @@ impl FederationEngine {
         let row = sqlx::query(
             "SELECT a.id, a.turn_id, a.status, a.lease_expires_at,
                     t.current_attempt_id, t.status, t.conversation_address,
-                    a.worker_id, a.harness
+                    a.worker_id, a.harness, t.input_snapshot
              FROM fed_turn_attempts a
              JOIN fed_turns t ON t.id = a.turn_id
              WHERE a.site_id = $1 AND a.agent_token_hash = $2",
@@ -425,6 +459,18 @@ impl FederationEngine {
         let conv_addr = Address::from_str(r.get::<&str, _>(6))?;
         let worker_id: String = r.get(7);
         let harness: String = r.get(8);
+        let input_snapshot_raw: String = r.get(9);
+        let parsed_snap = serde_json::from_str::<InputSnapshot>(&input_snapshot_raw).ok();
+        let read_only = parsed_snap
+            .as_ref()
+            .map(is_snapshot_read_only)
+            .unwrap_or(false);
+        let thread_id = parsed_snap
+            .as_ref()
+            .and_then(studio_thread_id_from_snapshot);
+        let post_seq = parsed_snap
+            .as_ref()
+            .and_then(studio_post_seq_from_snapshot);
 
         if cur_att != Some(attempt_id)
             || !matches!(turn_status.as_str(), "claimed" | "running")
@@ -441,6 +487,9 @@ impl FederationEngine {
             worker_id,
             harness,
             lease_expires_at: ms_to_dt(lease_expires_ms),
+            read_only,
+            thread_id,
+            post_seq,
         }))
     }
 

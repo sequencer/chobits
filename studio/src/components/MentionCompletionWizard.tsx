@@ -161,13 +161,21 @@ export function useMentionCompletionWizard({
       });
     }
 
-    const attIds: Identity[] = [], humanIds: Identity[] = [], agentIds: Identity[] = [];
+    const attIds: Identity[] = [], humanIds: Identity[] = [];
     for (const id of activeIds) {
-      const isAtt = originThread !== null && (
-        attendeeKeys.has(normalizeAddrKey(id.address)) || id.originThreadId === originThread.id ||
-        Boolean(id.workingThreads?.some((wt) => wt.id === originThread.id))
-      );
-      if (isAtt) attIds.push(id); else if (id.kind === 'human') humanIds.push(id); else agentIds.push(id);
+      if (id.kind === 'agent') {
+        if (!originThread) continue;
+        if (id.originThreadId && id.originThreadId !== originThread.id) continue;
+        const belongsToThread =
+          attendeeKeys.has(normalizeAddrKey(id.address)) ||
+          id.originThreadId === originThread.id ||
+          Boolean(id.workingThreads?.some((wt) => wt.id === originThread.id));
+        if (belongsToThread) attIds.push(id);
+        continue;
+      }
+      const isAtt = originThread !== null && attendeeKeys.has(normalizeAddrKey(id.address));
+      if (isAtt) attIds.push(id);
+      else humanIds.push(id);
     }
 
     attIds.sort((a, b) => {
@@ -176,18 +184,16 @@ export function useMentionCompletionWizard({
         Number(a.site !== localSite) - Number(b.site !== localSite) || a.displayName.localeCompare(b.displayName);
     });
     humanIds.sort((a, b) => Number(normalizeAddrKey(a.address) === viewerKey) - Number(normalizeAddrKey(b.address) === viewerKey) || a.displayName.localeCompare(b.displayName));
-    agentIds.sort((a, b) => Number(a.site !== localSite) - Number(b.site !== localSite) || a.displayName.localeCompare(b.displayName));
 
     const attendees = attIds.map((id) => toEntry(id, true));
     const humans = humanIds.map((id) => toEntry(id, originThread ? false : undefined));
-    const agents = agentIds.map((id) => toEntry(id, originThread ? false : undefined));
     const defaultGroups = (originThread
-      ? [attendees.map((e) => e.item), [CREATE_ITEM], humans.map((e) => e.item), agents.map((e) => e.item)]
-      : [[CREATE_ITEM], humans.map((e) => e.item), agents.map((e) => e.item)]
+      ? [attendees.map((e) => e.item), [CREATE_ITEM], humans.map((e) => e.item)]
+      : [[CREATE_ITEM], humans.map((e) => e.item)]
     ).filter((g) => g.length > 0);
     const defaultItems = defaultGroups.flat();
     return {
-      isThreadMode: originThread !== null, attendees, humans, agents,
+      isThreadMode: originThread !== null, attendees, humans,
       emptyResult: { items: defaultItems, rootGroups: defaultGroups, defaultRootActiveKey: defaultItems[0]?.key ?? '', visibleRowCount: defaultItems.length + Math.max(0, defaultGroups.length - 1) },
     };
   }, [identities, localSite, originThread, viewer]);
@@ -223,17 +229,16 @@ export function useMentionCompletionWizard({
       const createScore = bestPreindexedScore(q, createKeywords);
       const createGrp = createScore !== null ? [CREATE_ITEM] : [];
       const humans = filterPreindexed(rootIndex.humans, q);
-      const agents = filterPreindexed(rootIndex.agents, q);
       const attendees = rootIndex.isThreadMode ? filterPreindexed(rootIndex.attendees, q) : [];
       const rootGroups = (rootIndex.isThreadMode
-        ? [attendees.map((x) => x.item), createGrp, humans.map((x) => x.item), agents.map((x) => x.item)]
-        : [createGrp, humans.map((x) => x.item), agents.map((x) => x.item)]
+        ? [attendees.map((x) => x.item), createGrp, humans.map((x) => x.item)]
+        : [createGrp, humans.map((x) => x.item)]
       ).filter((g) => g.length > 0);
       const items = rootGroups.flat();
 
       let bestKey = items[0]?.key ?? '';
       if (!rootIndex.isThreadMode) {
-        const nonCreate = humans[0] && agents[0] ? (agents[0].score > humans[0].score ? agents[0] : humans[0]) : (humans[0] ?? agents[0]);
+        const nonCreate = humans[0];
         if (nonCreate && (createScore === null || nonCreate.score >= createScore)) bestKey = nonCreate.item.key;
         else if (createScore !== null) bestKey = CREATE_ITEM.key;
       } else {
@@ -242,7 +247,6 @@ export function useMentionCompletionWizard({
           attendees[0] && { key: attendees[0].item.key, score: attendees[0].score },
           createScore !== null ? { key: CREATE_ITEM.key, score: createScore } : undefined,
           humans[0] && { key: humans[0].item.key, score: humans[0].score },
-          agents[0] && { key: agents[0].item.key, score: agents[0].score },
         ]) {
           if (c && c.score > bestScore) { bestScore = c.score; bestKey = c.key; }
         }

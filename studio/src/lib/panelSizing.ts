@@ -22,12 +22,16 @@ export const DEFAULT_PANEL_SIZES: PanelSizesState = {
 };
 export const PANEL_SIZES_STORAGE_KEY = 'chobits.panelSizes.v1';
 export const MOBILE_BREAKPOINT_PX = 920;
+export const PHONE_BREAKPOINT_PX = 540;
 export const LEFT_RAIL_WIDTH_PX = 48;
 
 const RAIL_WIDTH_PX = 44, MIN_CENTER_PX = 280, MIN_EDITOR_SURFACE_PX = 200, MIN_EFFECTIVE_BROWSER_PX = 150;
 
 export const isMobileViewport = (viewportWidth: number): boolean =>
   Number.isFinite(viewportWidth) && viewportWidth <= MOBILE_BREAKPOINT_PX;
+
+export const isPhoneViewport = (viewportWidth: number): boolean =>
+  Number.isFinite(viewportWidth) && viewportWidth <= PHONE_BREAKPOINT_PX;
 
 export const clampPanelSize = (val: number, min: number, max: number): number =>
   !Number.isFinite(val) ? min : val < min ? min : val > max ? max : val;
@@ -121,4 +125,55 @@ export function usePanelSizes() {
 
   const resetPanelSize = useCallback((key: PanelSizeKey) => commit(key, PANEL_SIZE_BOUNDS[key].defaultValue), [commit]);
   return { sizes, viewportWidth, setPanelSize, resetPanelSize };
+}
+
+/**
+ * Syncs CSS custom properties (`--cb-vvh`, `--cb-vv-top`) with `window.visualViewport`
+ * via RAF so mobile browsers (iOS Safari keyboard pan, Android address-bar resize)
+ * keep the shell frame, fixed header, and docked composer stable without React re-renders.
+ */
+export function useVisualViewportSync(): void {
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+    const root = document.documentElement;
+    const vv = window.visualViewport;
+    let rafId: number | null = null;
+    let lastH = -1;
+    let lastTop = -1;
+
+    const apply = () => {
+      rafId = null;
+      const nextH = Math.max(200, Math.round(vv ? vv.height : window.innerHeight));
+      const nextTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+      if (nextH !== lastH) {
+        lastH = nextH;
+        root.style.setProperty('--cb-vvh', `${nextH}px`);
+      }
+      if (nextTop !== lastTop) {
+        lastTop = nextTop;
+        root.style.setProperty('--cb-vv-top', `${nextTop}px`);
+        if (nextTop > 0) root.setAttribute('data-vv-shifted', 'true');
+        else root.removeAttribute('data-vv-shifted');
+      }
+    };
+
+    const schedule = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(apply);
+    };
+
+    apply();
+    window.addEventListener('resize', schedule, { passive: true });
+    vv?.addEventListener('resize', schedule, { passive: true });
+    vv?.addEventListener('scroll', schedule, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', schedule);
+      vv?.removeEventListener('resize', schedule);
+      vv?.removeEventListener('scroll', schedule);
+      root.style.removeProperty('--cb-vvh');
+      root.style.removeProperty('--cb-vv-top');
+      root.removeAttribute('data-vv-shifted');
+    };
+  }, []);
 }

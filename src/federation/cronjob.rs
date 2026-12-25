@@ -1606,7 +1606,16 @@ impl FederationEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw_agent) => Some(self.resolve_local_active_agent_address(raw_agent).await?),
+            Some(raw_agent) => {
+                let resolved = self.resolve_local_active_agent_address(raw_agent).await?;
+                self.validate_cronjob_agent_thread_scope(
+                    &resolved,
+                    &target_mode,
+                    thread_id.as_deref(),
+                )
+                .await?;
+                Some(resolved)
+            }
             None => None,
         };
 
@@ -2594,6 +2603,12 @@ impl FederationEngine {
         let mut body = build_rendered_prompt(&job.prompt_template, &job.trigger_kind, vars);
         if let Some(ref raw_agent) = job.agent_address {
             let resolved_agent = self.resolve_local_active_agent_address(raw_agent).await?;
+            self.validate_cronjob_agent_thread_scope(
+                &resolved_agent,
+                &job.target_mode,
+                job.thread_id.as_deref(),
+            )
+            .await?;
             let short_handle = format!("@{}", resolved_agent.split('@').next().unwrap_or(&resolved_agent));
             let canonical_mention = format!("@{resolved_agent}");
             if !body.contains(&canonical_mention) && !body.contains(&short_handle) {
@@ -2680,6 +2695,41 @@ impl FederationEngine {
         Err(FedError::NotFound(format!(
             "Owner account '{raw_addr}' no longer exists"
         )))
+    }
+
+    async fn validate_cronjob_agent_thread_scope(
+        &self,
+        agent_address: &str,
+        target_mode: &str,
+        thread_id: Option<&str>,
+    ) -> FedResult<()> {
+        let origin_tid: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT NULLIF(TRIM(origin_thread_id), '')
+             FROM studio_agents
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(agent_address)
+        .fetch_optional(self.db.pool())
+        .await?
+        .flatten();
+
+        if let Some(origin) = origin_tid {
+            if target_mode == "new_thread" {
+                return Err(FedError::conflict(
+                    "Cannot reuse a thread-bound agent for a new_thread cronjob",
+                ));
+            }
+            if target_mode == "existing_thread"
+                && let Some(tid) = thread_id
+                && origin != tid
+            {
+                return Err(FedError::conflict(
+                    "Agent belongs to another thread and cannot be used in this thread",
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_local_active_agent_address(&self, raw_agent: &str) -> FedResult<String> {

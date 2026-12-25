@@ -157,7 +157,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
                               <Tag type="cool-gray" size="sm">{group.pages.length}</Tag>
                             </div>
                             <Layer>
-                              <Grid narrow className="cb-grid-narrow">
+                              <Grid narrow className="cb-grid-narrow cb-gwiki-grid">
                                 {group.pages.map((page) => (
                                   <Column key={page.slug} sm={4} md={4} lg={4}>
                                     <ClickableTile

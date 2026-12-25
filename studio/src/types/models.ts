@@ -163,6 +163,44 @@ export interface MailGateHold {
   status: MailGateStatus; createdAt: string; decidedBy?: string; decidedAt?: string; approvers?: string[];
 }
 
+export type AgentSpawnRequestStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+
+export type AgentPermission = 'read-only' | 'workspace-write' | 'full-access';
+
+export interface AgentSpawnRequest {
+  id: string;
+  siteId: string;
+  threadId: string;
+  triggeredBySeq?: number | null;
+  requesterAddress: string;
+  workerAddress?: string | null;
+  harness: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  sandboxMode?: AgentPermission | string | null;
+  requestedName?: string | null;
+  reason?: string;
+  initialPrompt?: string | null;
+  status: AgentSpawnRequestStatus;
+  spawnedAgentAddress?: string | null;
+  decidedBy?: string | null;
+  decidedAt?: string | null;
+  decisionNote?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DecideSpawnRequestInput {
+  action: 'approve' | 'reject';
+  workerAddress?: string;
+  accountSlotId?: string;
+  name?: string;
+  model?: string;
+  reasoningEffort?: string;
+  sandboxMode?: AgentPermission | string;
+  note?: string;
+}
+
 export interface MailGatePolicy {
   gateCrossHarness?: boolean; gateCrossSite?: boolean;
   pausedSenders: Record<string, { paused: boolean; reason: string }>;

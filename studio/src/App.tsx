@@ -28,8 +28,10 @@ import { LeftSidebar } from './features/sidebar/LeftSidebar';
 import {
   computeEffectiveShellWidths,
   isMobileViewport,
+  isPhoneViewport,
   PANEL_SIZE_BOUNDS,
   usePanelSizes,
+  useVisualViewportSync,
 } from './lib/panelSizing';
 import { isUncategorizedProjectId } from './types/models';
 
@@ -171,8 +173,10 @@ function StudioWorkspaceShell(): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
   const tStoreSlice = useSliceT(STORE_MESSAGES);
   const actionToastTimer = useSafeTimeout();
+  useVisualViewportSync();
   const { sizes, viewportWidth, setPanelSize } = usePanelSizes();
   const isMobile = isMobileViewport(viewportWidth);
+  const isPhone = isPhoneViewport(viewportWidth);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [mobileAuxRightOpen, setMobileAuxRightOpen] = useState(false);
   const [dashboardNavExpanded, setDashboardNavExpanded] = useState(false);
@@ -295,6 +299,7 @@ function StudioWorkspaceShell(): JSX.Element {
 
   const shellCls = [
     'gl-shell',
+    isPhone ? 'is-phone' : '',
     isLeftRail ? 'has-left-rail' : '',
     hasRightPane ? 'has-right-pane' : '',
     isThreadView ? 'has-session-rail' : '',
@@ -328,9 +333,16 @@ function StudioWorkspaceShell(): JSX.Element {
   const mobileSheetBar = isMobile ? (
     <div className="gl-mobile-sheet-bar">
       <span className="gl-mobile-sheet-title">{mobileSheetTitle}</span>
-      <IconButton kind="ghost" size="sm" label={ts('topbarClosePanel')} onClick={closeMobilePanels}>
-        <Close size={16} />
-      </IconButton>
+      <div className="gl-mobile-sheet-bar-actions">
+        {isPhone && isThreadView && activeThread && (
+          <Suspense fallback={null}>
+            <RightRailSwitcher thread={activeThread} variant="bar" />
+          </Suspense>
+        )}
+        <IconButton kind="ghost" size="sm" label={ts('topbarClosePanel')} onClick={closeMobilePanels}>
+          <Close size={16} />
+        </IconButton>
+      </div>
     </div>
   ) : null;
 
@@ -370,9 +382,11 @@ function StudioWorkspaceShell(): JSX.Element {
     actionToastTimer.schedule(() => dismissActionError(), 6000);
   }, [actionError, actionToastTimer, dismissActionError]);
 
-  const effectiveRightPaneWidth = isMobile
-    ? Math.min(440, Math.max(240, viewportWidth - (isThreadView ? 44 : 0)))
-    : rightWidth;
+  const effectiveRightPaneWidth = isPhone
+    ? Math.max(240, viewportWidth)
+    : isMobile
+      ? Math.min(440, Math.max(240, viewportWidth - (isThreadView ? 44 : 0)))
+      : rightWidth;
 
   return (
     <GlobalTheme theme={carbonTheme}>
@@ -513,7 +527,7 @@ function StudioWorkspaceShell(): JSX.Element {
             </aside>
           )}
 
-          {isThreadView && activeThread && (
+          {isThreadView && activeThread && !isPhone && (
             <Suspense fallback={null}>
               <RightRailSwitcher thread={activeThread} />
             </Suspense>

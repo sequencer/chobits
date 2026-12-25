@@ -110,6 +110,7 @@ html, body, #root {
   padding: 0;
   height: 100%;
   height: 100dvh;
+  height: var(--cb-vvh, 100dvh);
   min-height: 0;
   overscroll-behavior: none;
   font-family: var(--sans);
@@ -129,6 +130,9 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
   min-height: 0;
   width: 100%;
   overflow: hidden;
+}
+html[data-vv-shifted='true'] .cb-shell-frame {
+  transform: translateY(var(--cb-vv-top, 0px));
 }
 
 .cb-shell-content {
@@ -213,12 +217,33 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: $spacing-03 $spacing-04;
+  gap: $spacing-02;
+  padding: $spacing-02 $spacing-03 $spacing-02 $spacing-04;
   background: var(--cds-layer-01);
   border-bottom: 1px solid var(--cds-border-subtle-01);
   flex-shrink: 0;
+  min-width: 0;
 }
-.gl-mobile-sheet-title, .cb-sidebar-heading { @include type.type-style('heading-compact-01'); }
+.gl-mobile-sheet-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-01;
+  flex-shrink: 0;
+}
+.cb-mobile-sheet-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  .session-rail-btn {
+    border-left: none;
+    border-bottom: 2px solid transparent;
+    &[aria-pressed='true'] {
+      border-left-color: transparent;
+      border-bottom-color: var(--cds-interactive);
+    }
+  }
+}
+.gl-mobile-sheet-title, .cb-sidebar-heading { @include type.type-style('heading-compact-01'); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 // 3. Panel Resize Handles
 .gl-resize-handle {
@@ -564,7 +589,7 @@ $proj-colors: (
     @container gl-center (min-width: 34rem) { padding: $spacing-06 $spacing-06 $spacing-09; }
     @container gl-center (min-width: 48rem) { padding: $spacing-08 clamp(2rem, 5cqi, 4rem) $spacing-09; }
   }
-  &:not(.is-chain-page) .gl-scroll.has-docked-composer .gl-container { padding-bottom: 11.5rem; }
+  &:not(.is-chain-page) .gl-scroll.has-docked-composer .gl-container { padding-bottom: calc(var(--cb-composer-height, 11.5rem) + #{$spacing-05}); }
   &.is-chain-page .gl-container { max-width: none; padding: 0; }
 }
 
@@ -689,6 +714,9 @@ $proj-colors: (
   display: inline-flex;
   align-items: center;
   gap: $spacing-02;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 2px $spacing-03;
   font-family: var(--mono);
   font-size: 0.75rem;
@@ -702,6 +730,7 @@ $proj-colors: (
     background-color $duration-fast-01 motion(standard, productive),
     border-color $duration-fast-01 motion(standard, productive),
     color $duration-fast-01 motion(standard, productive);
+  > svg { flex-shrink: 0; }
   &:hover { background: var(--cds-layer-hover-01); border-color: var(--cds-border-strong-01); color: var(--cds-link-primary); }
 }
 
@@ -927,6 +956,19 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
   .cb-header-brand { padding-inline: $spacing-03 $spacing-04; }
   .cb-header-viewer { padding-inline: $spacing-03; border-left: none; }
   .cb-header-reconnecting { padding-inline: $spacing-02; }
+  .gl-shell.has-session-rail,
+  .gl-shell.has-session-rail:not(.has-right-pane),
+  .gl-shell.has-right-pane.has-session-rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .gl-shell > .session-rail { display: none; }
+  .gl-shell > .gl-right,
+  .gl-shell.has-session-rail > .gl-right {
+    right: 0;
+    width: 100%;
+    max-width: 100%;
+    border-left: none;
+  }
 }
 
 .cb-route-loading {

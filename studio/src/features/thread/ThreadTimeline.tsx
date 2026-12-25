@@ -36,6 +36,7 @@ import type {
   ComposerQuoteItem, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem, TimelineFilter,
 } from '../../types/models';
 import { FuseReviewModal } from './FuseReviewModal';
+import { AgentSpawnRequestCard } from './AgentSpawnRequestCard';
 import { MailGateHoldCard } from './MailGateHoldCard';
 import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-tabs.scss';
@@ -67,6 +68,7 @@ function estimateTurnHeight(
   hasRefRows: boolean,
   isSameSpeaker: boolean,
   charsPerLine = 72,
+  hasStaticActionRow = false,
 ): number {
   const body = entry.extracted.displayBody;
   let lineBreaks = 0;
@@ -76,12 +78,14 @@ function estimateTurnHeight(
     if (code === 10) lineBreaks += 1;
     else visualUnits += code >= 0x2e80 ? 1.85 : 1;
   }
-  const safeCpl = Math.max(20, charsPerLine);
-  const approxLines = Math.max(1, Math.min(48, Math.ceil(visualUnits / safeCpl) + Math.floor(lineBreaks * 0.7)));
+  const safeCpl = Math.max(18, charsPerLine);
+  const approxLines = Math.max(1, Math.min(48, Math.ceil(visualUnits / safeCpl) + Math.floor(lineBreaks * 0.75)));
   const fenceCount = body.includes('```') ? (body.match(/```/g)?.length ?? 0) >>> 1 : 0;
-  const base = (isSameSpeaker ? 44 : 84) + (hasRefRows ? 30 : 0);
-  const sub = entry.post.attachments.length * 40 + entry.holds.length * 108 + entry.runs.length * 52;
-  return Math.max(64, Math.min(1280, base + approxLines * 24 + fenceCount * 68 + sub));
+  // On mobile/touch viewports (<= 41.99rem), .dl-actions moves from absolute overlay into flex flow (~36px).
+  const base = (isSameSpeaker ? 44 : 84) + (hasRefRows ? 32 : 0) + (hasStaticActionRow ? 36 : 0);
+  const holdHeight = entry.holds.reduce((sum, h) => sum + (h.status === 'pending' ? 240 : 54), 0);
+  const sub = entry.post.attachments.length * 38 + holdHeight + entry.runs.length * 52;
+  return Math.max(64, Math.min(1280, Math.round(base + approxLines * 26.5 + fenceCount * 68 + sub)));
 }
 
 interface ViewportTurnSlotProps {
@@ -367,7 +371,7 @@ const TimelineTurn = memo(
   }: TimelineTurnProps) {
     const actions = useStudioActions();
     const t = useSliceT(THREAD_MESSAGES);
-    const { post, extracted, runs, events, holds, nonAdjacentChildSeqs, foldedPosts } = entry;
+    const { post, extracted, runs, events, holds, spawnRequests, nonAdjacentChildSeqs, foldedPosts } = entry;
     const isChain = mode === 'chain';
     const [foldedOpen, setFoldedOpen] = useState(false);
 
@@ -379,7 +383,7 @@ const TimelineTurn = memo(
     };
 
     const activeRuns = timelineFilter === 'conversation' ? runs.filter((r) => r.status === 'running') : [];
-    const hasSubItems = holds.length > 0 || activeRuns.length > 0 || (timelineFilter === 'all' && (runs.length > 0 || events.length > 0));
+    const hasSubItems = holds.length > 0 || spawnRequests.length > 0 || activeRuns.length > 0 || (timelineFilter === 'all' && (runs.length > 0 || events.length > 0));
 
     const article = (
       <article id={isChain ? undefined : `note-${post.id}`} ref={(el) => handlers.registerRef(post.seq, el)} data-post-seq={post.seq} data-devtools-post-seq={post.seq} className={turnClass} onDoubleClick={handleDoubleClick}>
@@ -505,6 +509,7 @@ const TimelineTurn = memo(
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
                 {holds.map((hold) => <MailGateHoldCard key={`hold:${hold.id}`} hold={hold} canDecide variant="thread" />)}
+                {spawnRequests.map((req) => <AgentSpawnRequestCard key={`spawn:${req.id}`} request={req} canDecide variant="thread" />)}
                 {activeRuns.map((run) => <RunActivityItem key={`live:${run.runId}`} run={run} threadId={threadId} canTalk={canTalk} variant="live" />)}
                 {timelineFilter === 'all' && (
                   <>
@@ -548,7 +553,7 @@ const TimelineTurn = memo(
     prev.isAdjacentReply === next.isAdjacentReply && prev.showDownstreamRefs === next.showDownstreamRefs &&
     prev.chainCount === next.chainCount && prev.omittedCount === next.omittedCount && prev.handlers === next.handlers &&
     arrayShallowEqual(prev.entry.runs, next.entry.runs) && arrayShallowEqual(prev.entry.events, next.entry.events) &&
-    arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs) &&
+    arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.spawnRequests, next.entry.spawnRequests) && arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs) &&
     arrayShallowEqual(prev.entry.foldedPosts, next.entry.foldedPosts) &&
     refRowsEqual(prev.referenceRows, next.referenceRows),
 );
@@ -556,10 +561,10 @@ const TimelineTurn = memo(
 export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
-  const { viewer, timelineFilter, mailHolds, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
+  const { viewer, timelineFilter, mailHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
-        viewer: s.viewer, timelineFilter: s.timelineFilter, mailHolds: s.mailHolds,
+        viewer: s.viewer, timelineFilter: s.timelineFilter, mailHolds: s.mailHolds, spawnRequests: s.spawnRequests,
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
         scrollTargetSeq: s.scrollTargetSeq, threadFocusSeq: s.threadFocusSeq,
@@ -598,6 +603,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const lastScrollTopRef = useRef(0);
   const preRevealScrollHeightRef = useRef<number | null>(null);
   const scrollAnchorRef = useRef<{ key: string; topOffset: number } | null>(null);
+  const wasNearBottomRef = useRef(false);
+  const prevPostsCountRef = useRef(0);
   const [streamWidthBucket, setStreamWidthBucket] = useState(640);
 
   const [tailKeepCount, setTailKeepCount] = useState(DEFAULT_VISIBLE_TAIL_TURNS);
@@ -616,8 +623,9 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [fuseError, setFuseError] = useState<string | null>(null);
 
   const threadHolds = useMemo(() => mailHolds.filter((h) => h.threadId === thread.id), [mailHolds, thread.id]);
+  const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => r.threadId === thread.id), [spawnRequests, thread.id]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
-  const streamData = useMemo(() => buildThreadStreamData(thread, threadHolds), [thread, threadHolds]);
+  const streamData = useMemo(() => buildThreadStreamData(thread, threadHolds, threadSpawnRequests), [thread, threadHolds, threadSpawnRequests]);
   const pinnedSeqSet = useMemo(() => new Set<number>(pinnedSeqs), [pinnedSeqs]);
 
   const streamDataRef = useRef(streamData);
@@ -648,7 +656,34 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     userScrolledUpRef.current = false;
     preRevealScrollHeightRef.current = null;
     scrollAnchorRef.current = null;
+    wasNearBottomRef.current = false;
+    prevPostsCountRef.current = 0;
   }, [thread.id]);
+
+  // Track whether the reader is pinned near the bottom so newly appended posts stay visible
+  // above the docked composer instead of landing out of view beneath it.
+  useEffect(() => {
+    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    if (!scroller) return undefined;
+    const syncNearBottom = () => {
+      const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      wasNearBottomRef.current = dist <= 120;
+    };
+    syncNearBottom();
+    scroller.addEventListener('scroll', syncNearBottom, { passive: true });
+    return () => scroller.removeEventListener('scroll', syncNearBottom);
+  }, [scrollContainerRef, thread.id]);
+
+  useIsomorphicLayoutEffect(() => {
+    const prev = prevPostsCountRef.current;
+    prevPostsCountRef.current = postsCount;
+    if (prev > 0 && postsCount > prev && wasNearBottomRef.current && threadFocusSeqRef.current === null) {
+      const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+      if (scroller) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    }
+  }, [postsCount, scrollContainerRef]);
 
   useEffect(() => {
     const el = timelineWrapRef.current;
@@ -667,7 +702,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     return () => obs.disconnect();
   }, [thread.id]);
 
-  const estimatedCharsPerLine = Math.max(22, Math.min(72, Math.floor(Math.max(160, streamWidthBucket - 64) / 8.5)));
+  const estimatedCharsPerLine = Math.max(20, Math.min(72, Math.floor(Math.max(160, streamWidthBucket - 64) / 8.5)));
+  const hasStaticActionRow = streamWidthBucket <= 672;
 
   const captureScrollAnchor = useCallback(() => {
     const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
@@ -1328,7 +1364,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               const isLoading = !isHydrated && loadingKeys.has(post.id);
               const estimatedHeight =
                 measuredHeightsRef.current.get(post.id) ??
-                estimateTurnHeight(entry, isRef, isSameSpeakerContinuation, estimatedCharsPerLine);
+                estimateTurnHeight(entry, isRef, isSameSpeakerContinuation, estimatedCharsPerLine, hasStaticActionRow);
 
               return (
                 <ViewportTurnSlot
@@ -1348,8 +1384,11 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
             })}
 
 
-            {streamData.orphanHolds.length > 0 && (
-              <div className="cb-activity-stack">{streamData.orphanHolds.map((hold) => <MailGateHoldCard key={hold.id} hold={hold} canDecide variant="thread" />)}</div>
+            {(streamData.orphanHolds.length > 0 || streamData.orphanSpawnRequests.length > 0) && (
+              <div className="cb-activity-stack">
+                {streamData.orphanHolds.map((hold) => <MailGateHoldCard key={hold.id} hold={hold} canDecide variant="thread" />)}
+                {streamData.orphanSpawnRequests.map((req) => <AgentSpawnRequestCard key={req.id} request={req} canDecide variant="thread" />)}
+              </div>
             )}
             {timelineFilter === 'all' && streamData.orphanRuns.length > 0 && (
               <div className="cb-activity-stack">{streamData.orphanRuns.map((run) => <RunActivityItem key={run.id} run={run} threadId={thread.id} canTalk={canTalk} variant="tile" />)}</div>

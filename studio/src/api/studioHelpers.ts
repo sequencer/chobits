@@ -1,5 +1,5 @@
 import type {
-  Attachment, CenterViewMode, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
+  AgentSpawnRequest, Attachment, CenterViewMode, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
   Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
   Thread, ThreadEventItem, ThreadRunItem, ThreadTimelineItem,
 } from '../types/models';
@@ -17,6 +17,7 @@ import { tStore } from '../i18n/storeMessages';
 
 export const EMPTY_MAIL_GATE_POLICY: MailGatePolicy = { pausedSenders: {}, inboundHoldTargets: {} };
 export const EMPTY_HOLDS: MailGateHold[] = [];
+export const EMPTY_SPAWN_REQUESTS: AgentSpawnRequest[] = [];
 export const DELIVERY_STAGE_RANK: Record<NonNullable<ThreadRunItem['deliveryStage']>, number> = {
   queued: 1,
   claimed: 2,

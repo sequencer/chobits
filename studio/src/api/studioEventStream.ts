@@ -1,5 +1,6 @@
 import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import type {
+  AgentSpawnRequest,
   ApprovalHistoryItem,
   Cronjob,
   Identity,
@@ -48,6 +49,7 @@ export interface UseStudioEventStreamInput {
   setTeams: Dispatch<SetStateAction<StudioTeam[]>>;
   setMailGatePolicy: Dispatch<SetStateAction<MailGatePolicy>>;
   setMailHolds: Dispatch<SetStateAction<MailGateHold[]>>;
+  setSpawnRequests: Dispatch<SetStateAction<AgentSpawnRequest[]>>;
   setResourceShares: Dispatch<SetStateAction<ResourceShare[]>>;
   setApprovalHistory: Dispatch<SetStateAction<ApprovalHistoryItem[]>>;
   setCronjobs: Dispatch<SetStateAction<Cronjob[]>>;
@@ -72,6 +74,7 @@ export function useStudioEventStream({
   setTeams,
   setMailGatePolicy,
   setMailHolds,
+  setSpawnRequests,
   setResourceShares,
   setApprovalHistory,
   setCronjobs,
@@ -373,10 +376,72 @@ export function useStudioEventStream({
         return;
       }
 
+      if (evt.type === 'spawn_request_created' && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as { spawnRequest?: AgentSpawnRequest };
+        if (p.spawnRequest?.id) setSpawnRequests((prev) => upsertById(prev, p.spawnRequest!, true));
+        return;
+      }
+
+      if (evt.type === 'spawn_request_decided' && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as {
+          spawnRequest?: AgentSpawnRequest;
+          agent?: Identity;
+          thread?: Thread;
+          approvalRecord?: ApprovalHistoryItem;
+        };
+        if (p.spawnRequest?.id) setSpawnRequests((prev) => upsertById(prev, p.spawnRequest!));
+        if (p.approvalRecord?.id) setApprovalHistory((prev) => upsertById(prev, p.approvalRecord!, true));
+        if (p.agent?.address) {
+          const a = p.agent;
+          setIdentities((prev) =>
+            prev.some((id) => sameIdentity(id.address, a.address))
+              ? prev.map((id) => (sameIdentity(id.address, a.address) ? a : id))
+              : [...prev, a],
+          );
+        }
+        if (p.thread?.id) {
+          const u = p.thread;
+          setThreads((prev) =>
+            prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
+          );
+        }
+        return;
+      }
+
+      if (evt.type === 'agent_unarchived' && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as { agent?: Identity };
+        if (p.agent?.address) {
+          const a = p.agent;
+          setIdentities((prev) =>
+            prev.some((id) => sameIdentity(id.address, a.address))
+              ? prev.map((id) => (sameIdentity(id.address, a.address) ? a : id))
+              : [...prev, a],
+          );
+        }
+        return;
+      }
+
+      if (evt.type === 'agent_deleted' && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as { agentAddress?: string; address?: string };
+        const deletedAddr = p.agentAddress ?? p.address;
+        if (deletedAddr) {
+          setIdentities((prev) => prev.filter((id) => !sameIdentity(id.address, deletedAddr)));
+          setSpawnRequests((prev) =>
+            prev.map((req) =>
+              req.status === 'pending' && sameIdentity(req.requesterAddress, deletedAddr)
+                ? { ...req, status: 'cancelled' }
+                : req,
+            ),
+          );
+        }
+        return;
+      }
+
       if (innerPayload && typeof innerPayload === 'object') {
         const p = innerPayload as {
           thread?: Thread;
           hold?: MailGateHold;
+          spawnRequest?: AgentSpawnRequest;
           resourceShare?: ResourceShare;
           agent?: Identity;
           workerResources?: WorkerResource[];
@@ -405,6 +470,7 @@ export function useStudioEventStream({
           );
         }
         if (p.hold?.id) setMailHolds((prev) => upsertById(prev, p.hold!));
+        if (p.spawnRequest?.id) setSpawnRequests((prev) => upsertById(prev, p.spawnRequest!));
         if (p.resourceShare?.id) setResourceShares((prev) => upsertById(prev, p.resourceShare!));
       }
 
@@ -434,6 +500,7 @@ export function useStudioEventStream({
     setMailHolds,
     setResourceShares,
     setSecrets,
+    setSpawnRequests,
     setStreamReconnecting,
     setTeams,
     setThreads,

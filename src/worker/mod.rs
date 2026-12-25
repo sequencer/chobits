@@ -491,8 +491,7 @@ impl AttemptCheckpointer {
             if steer.steer_seq > st.max_enqueued_steer_seq {
                 st.max_enqueued_steer_seq = steer.steer_seq;
                 let mut rewritten = steer.clone();
-                rewritten.instruction =
-                    rewrite_secrets_to_http(&rewritten.instruction, self.client.base_url());
+                rewritten.instruction = rewrite_secrets_for_cli(&rewritten.instruction);
                 let _ = self.ctrl_tx.try_send(ExecutionControl::Steer(rewritten));
             }
         }
@@ -1441,13 +1440,93 @@ pub fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String
     rewrite_secrets_to_http(&with_blobs, base)
 }
 
-fn collect_snapshot_secrets(snap: &InputSnapshot, base: &str) -> Vec<(String, String)> {
+/// Rewrite authorized `chobits-blob://sha256/<64-lower-hex>/<path>` links into
+/// `<name> (sha256:<short12>)` for CLI-driven agent prompts.
+pub fn rewrite_blobs_for_cli(
+    text: &str,
+    allowed_hashes: &HashSet<String>,
+    names_by_sha: &HashMap<String, String>,
+) -> String {
+    const PREFIX: &str = "chobits-blob://sha256/";
+    if text.is_empty() || allowed_hashes.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        let hex_ok = after_prefix.len() >= 65
+            && after_prefix.as_bytes()[..64]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && after_prefix.as_bytes()[64] == b'/';
+
+        if !hex_ok {
+            out.push_str(PREFIX);
+            rest = after_prefix;
+            continue;
+        }
+
+        let sha = &after_prefix[..64];
+        let token_end = after_prefix
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(after_prefix.len());
+        let raw_token = &after_prefix[..token_end];
+        let trimmed_token = raw_token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+        let trailing = &raw_token[trimmed_token.len()..];
+
+        if trimmed_token.len() > 65 && allowed_hashes.contains(sha) {
+            let rel_path = &trimmed_token[65..];
+            let name = names_by_sha
+                .get(sha)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    rel_path
+                        .rsplit('/')
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("blob");
+            out.push_str(name);
+            out.push_str(" (sha256:");
+            out.push_str(&sha[..12]);
+            out.push(')');
+            out.push_str(trailing);
+        } else {
+            out.push_str(PREFIX);
+            out.push_str(raw_token);
+        }
+        rest = &after_prefix[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into `$<SECRET_NAME>`.
+pub fn rewrite_secrets_for_cli(text: &str) -> String {
+    redact_secrets_to_names(text)
+}
+
+pub fn rewrite_turn_uris_for_cli(
+    text: &str,
+    allowed_hashes: &HashSet<String>,
+    names_by_sha: &HashMap<String, String>,
+) -> String {
+    let with_blobs = rewrite_blobs_for_cli(text, allowed_hashes, names_by_sha);
+    rewrite_secrets_for_cli(&with_blobs)
+}
+
+fn collect_snapshot_secret_names(snap: &InputSnapshot) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut scan = |t: &str| {
-        for (name, url) in extract_secret_leases(t, base) {
-            if seen.insert(url.clone()) {
-                out.push((name, url));
+        for (name, _url) in extract_secret_leases(t, "") {
+            if seen.insert(name.clone()) {
+                out.push(name);
             }
         }
     };
@@ -1459,6 +1538,63 @@ fn collect_snapshot_secrets(snap: &InputSnapshot, base: &str) -> Vec<(String, St
     }
     scan(&snap.payload.text);
     out
+}
+
+fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
+    let meta = &snap.payload.metadata;
+    if let Some(mode) = meta.get("studio_wake_mode").and_then(Value::as_str)
+        && matches!(
+            mode.trim(),
+            "summary_refresh"
+                | "fuse_draft"
+                | "btw"
+                | "next_prompt"
+                | "suggest_next_prompt"
+                | "prompt_guess"
+                | "quote_ask"
+                | "btw_quote"
+        )
+    {
+        return true;
+    }
+    if meta.get("btw").and_then(Value::as_bool) == Some(true)
+        || meta.get("ephemeral").and_then(Value::as_bool) == Some(true)
+        || meta
+            .get("turn_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().eq_ignore_ascii_case("btw"))
+            == Some(true)
+    {
+        return true;
+    }
+    for key in ["permission", "sandbox_mode"] {
+        if meta
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().eq_ignore_ascii_case("read-only"))
+            == Some(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cli_hint_line(thread_mode: bool, read_only: bool) -> &'static str {
+    match (thread_mode, read_only) {
+        (true, false) => {
+            "CLI: chobits-agent (thread, post, send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"
+        }
+        (true, true) => {
+            "CLI: chobits-agent (thread, post, status, mailbox, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
+        }
+        (false, false) => {
+            "CLI: chobits-agent (send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"
+        }
+        (false, true) => {
+            "CLI: chobits-agent (status, mailbox, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
+        }
+    }
 }
 
 struct ParticipantDirectory {
@@ -1578,7 +1714,6 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         .iter()
         .map(|a| a.sha256.trim().to_ascii_lowercase())
         .collect();
-    let secrets = collect_snapshot_secrets(snap, base);
 
     let mut sections = Vec::new();
 
@@ -1587,12 +1722,19 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    let read_only = is_snapshot_read_only(snap);
+    let names_by_sha: HashMap<String, String> = all_attachments
+        .iter()
+        .map(|a| (a.sha256.trim().to_ascii_lowercase(), a.name.clone()))
+        .collect();
+    let secret_names = collect_snapshot_secret_names(snap);
     if !studio_thread_id.is_empty() {
         sections.push(format_thread_wake_context(
             base,
             snap,
             &claimed.agent_token,
             &participants,
+            read_only,
         ));
     } else if !snap.origin_message_id.trim().is_empty() || !claimed.agent_token.trim().is_empty() {
         sections.push(format_mail_wake_context(
@@ -1600,6 +1742,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
             snap,
             &claimed.agent_token,
             &participants,
+            read_only,
         ));
     }
 
@@ -1608,8 +1751,8 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         for c in &snap.correspondence {
             lines.push(format_correspondence_line(
                 c,
-                base,
                 &allowed_hashes,
+                &names_by_sha,
                 &participants,
             ));
         }
@@ -1623,22 +1766,24 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
             snap.omitted_thread_context_count
         )];
         if snap.omitted_thread_context_count > 0 {
-            let thread_url = if base.is_empty() {
-                format!("/fed/v1/threads/{studio_thread_id}")
-            } else {
-                format!("{base}/fed/v1/threads/{studio_thread_id}")
+            let hint = match snap.thread_context.first() {
+                Some(first) => format!(
+                    "<!-- {} older posts omitted; run: chobits-agent thread --before {} -->",
+                    snap.omitted_thread_context_count, first.seq
+                ),
+                None => format!(
+                    "<!-- {} older posts omitted; run: chobits-agent thread -->",
+                    snap.omitted_thread_context_count
+                ),
             };
-            tc_lines.push(format!(
-                "<!-- {} older posts omitted; GET {thread_url} for full history -->",
-                snap.omitted_thread_context_count
-            ));
+            tc_lines.push(hint);
         }
         for post in &snap.thread_context {
             let reply_attr = post
                 .in_reply_to
                 .map(|r| format!(" reply_to=\"{r}\""))
                 .unwrap_or_default();
-            let body = rewrite_turn_uris(&post.body, base, &allowed_hashes);
+            let body = rewrite_turn_uris_for_cli(&post.body, &allowed_hashes, &names_by_sha);
             let author_canon = post.author.as_canonical();
             let author = participants.short(&author_canon);
             tc_lines.push(format!(
@@ -1651,7 +1796,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         sections.push(tc_lines.join("\n"));
     }
 
-    let body_text = rewrite_turn_uris(&snap.payload.text, base, &allowed_hashes);
+    let body_text = rewrite_turn_uris_for_cli(&snap.payload.text, &allowed_hashes, &names_by_sha);
     if !body_text.trim().is_empty() {
         let sender_canon = meta
             .get("invoked_by")
@@ -1683,29 +1828,32 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         );
     }
 
-    if !secrets.is_empty() {
-        let mut s_lines = Vec::with_capacity(secrets.len() + 2);
+    if !secret_names.is_empty() {
+        let mut s_lines = Vec::with_capacity(secret_names.len() + 2);
         s_lines.push("<secrets>".to_owned());
-        for (name, url) in &secrets {
-            s_lines.push(format!(
-                "- ${name}: GET {url} (returns raw text/plain; time- and access-count bounded; use Auth Bearer header above)"
-            ));
+        for name in &secret_names {
+            s_lines.push(format!("- ${name} (run: `chobits-agent secret {name}`)"));
         }
         s_lines.push("</secrets>".to_owned());
         sections.push(s_lines.join("\n"));
     }
 
     if !all_attachments.is_empty() {
+        let mut name_counts: HashMap<&str, usize> = HashMap::new();
+        for att in &all_attachments {
+            *name_counts.entry(att.name.as_str()).or_insert(0) += 1;
+        }
         let mut att_lines = vec!["<attachments>".to_owned()];
         for att in &all_attachments {
-            let url = if base.is_empty() {
-                format!("/fed/v1/blobs/{}", att.sha256)
+            let sha_lower = att.sha256.trim().to_ascii_lowercase();
+            let fetch_arg = if name_counts.get(att.name.as_str()).copied().unwrap_or(0) > 1 {
+                &sha_lower[..12]
             } else {
-                format!("{base}/fed/v1/blobs/{}", att.sha256)
+                att.name.as_str()
             };
             att_lines.push(format!(
-                "- {} (size={} bytes, type={}, sha256={}, url={url})",
-                att.name, att.size_bytes, att.media_type, att.sha256
+                "- {} (size={} bytes, type={}, sha256={}; run: `chobits-agent blob {fetch_arg}`)",
+                att.name, att.size_bytes, att.media_type, sha_lower
             ));
         }
         att_lines.push("</attachments>".to_owned());
@@ -1721,11 +1869,11 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
 
 fn format_correspondence_line(
     c: &CorrespondenceItem,
-    server_url: &str,
     allowed_hashes: &HashSet<String>,
+    names_by_sha: &HashMap<String, String>,
     participants: &ParticipantDirectory,
 ) -> String {
-    let text = rewrite_turn_uris(&c.payload.text, server_url, allowed_hashes);
+    let text = rewrite_turn_uris_for_cli(&c.payload.text, allowed_hashes, names_by_sha);
     let from_canon = c.from.as_canonical();
     let from_short = participants.short(&from_canon);
     if c.kind == crate::federation::types::MessageKind::Result {
@@ -1749,18 +1897,13 @@ fn format_correspondence_line(
 }
 
 fn format_thread_wake_context(
-    server_url: &str,
+    _server_url: &str,
     snap: &InputSnapshot,
-    agent_token: &str,
+    _agent_token: &str,
     participants: &ParticipantDirectory,
+    read_only: bool,
 ) -> String {
-    let base = server_url.trim_end_matches('/');
     let meta = &snap.payload.metadata;
-    let thread_id = meta
-        .get("studio_thread_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
     let post_seq = meta.get("studio_post_seq").and_then(Value::as_u64);
     let wake_mode = meta
         .get("studio_wake_mode")
@@ -1768,17 +1911,6 @@ fn format_thread_wake_context(
         .map(str::trim)
         .unwrap_or("");
     let omit_anchor = matches!(wake_mode, "summary_refresh" | "fuse_draft");
-
-    let thread_get_url = if !base.is_empty() {
-        format!("{base}/fed/v1/threads/{thread_id}")
-    } else {
-        format!("/fed/v1/threads/{thread_id}")
-    };
-    let discover_url = if !base.is_empty() {
-        format!("{base}/fed/v1/discover")
-    } else {
-        "/fed/v1/discover".to_owned()
-    };
 
     let iid_str = meta
         .get("studio_thread_iid")
@@ -1794,7 +1926,7 @@ fn format_thread_wake_context(
 
     let mut lines = vec![
         "<context>".to_owned(),
-        format!("Thread: #{iid_str} \"{title_str}\" (id={thread_id})"),
+        format!("Thread: #{iid_str} \"{title_str}\""),
     ];
 
     if !omit_anchor && let Some(seq) = post_seq {
@@ -1823,17 +1955,9 @@ fn format_thread_wake_context(
         ));
     }
 
-    lines.push("API:".to_owned());
-    lines.push(format!("- Thread: GET {thread_get_url}"));
-    lines.push(format!("- Discover: GET {discover_url}"));
-    let tok = agent_token.trim();
-    if !tok.is_empty() {
-        lines.push(format!(
-            "- Auth: Authorization: Bearer {tok} (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
-        ));
-    }
+    lines.push(cli_hint_line(true, read_only).to_owned());
     lines.push(
-        "- Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>".to_owned(),
+        "Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>".to_owned(),
     );
     participants.append_xml_lines(&mut lines);
     lines.push("</context>".to_owned());
@@ -1841,12 +1965,12 @@ fn format_thread_wake_context(
 }
 
 fn format_mail_wake_context(
-    server_url: &str,
+    _server_url: &str,
     snap: &InputSnapshot,
-    agent_token: &str,
+    _agent_token: &str,
     participants: &ParticipantDirectory,
+    read_only: bool,
 ) -> String {
-    let base = server_url.trim_end_matches('/');
     let meta = &snap.payload.metadata;
     let sender_canon = meta
         .get("invoked_by")
@@ -1863,11 +1987,6 @@ fn format_mail_wake_context(
         .filter(|s| !s.is_empty())
         .map(|sp| format!(" (sponsored by {})", participants.short(sp)))
         .unwrap_or_default();
-    let discover_url = if !base.is_empty() {
-        format!("{base}/fed/v1/discover")
-    } else {
-        "/fed/v1/discover".to_owned()
-    };
 
     let origin_msg_id = snap.origin_message_id.trim();
     let mail_line = if !origin_msg_id.is_empty() {
@@ -1879,15 +1998,8 @@ fn format_mail_wake_context(
     let mut lines = vec![
         "<context>".to_owned(),
         mail_line,
-        "API:".to_owned(),
-        format!("- Discover: GET {discover_url}"),
+        cli_hint_line(false, read_only).to_owned(),
     ];
-    let tok = agent_token.trim();
-    if !tok.is_empty() {
-        lines.push(format!(
-            "- Auth: Authorization: Bearer {tok} (valid for GET requests to Discover, Blobs, and Secret Leases)"
-        ));
-    }
     participants.append_xml_lines(&mut lines);
     lines.push("</context>".to_owned());
     lines.join("\n")
@@ -2308,18 +2420,21 @@ mod tests {
         let prompt = build_turn_prompt("http://127.0.0.1:8080/", &claimed);
         let allowed_sha = "a".repeat(64);
         let disallowed_sha = "b".repeat(64);
-        assert!(prompt.contains(&format!("http://127.0.0.1:8080/fed/v1/blobs/{allowed_sha}.")));
+        assert!(prompt.contains(&format!("See report.txt (sha256:{}).", &allowed_sha[..12])));
         assert!(prompt.contains(&format!("chobits-blob://sha256/{disallowed_sha}/evil.txt")));
         assert!(prompt.contains("<context>"));
-        assert!(prompt.contains("- Auth: Authorization: Bearer agent-secret-tok"));
+        assert!(prompt.contains("CLI: chobits-agent (thread, post, send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"));
+        assert!(!prompt.contains("agent-secret-tok"));
+        assert!(!prompt.contains("Authorization: Bearer"));
         assert!(prompt.contains("- alice: alice@site-a~11111111-2222-4333-8444-555555555555"));
         assert!(!prompt.contains("chobits-thread://"));
         assert!(prompt.contains("<thread_history omitted=\"3\">"));
-        assert!(prompt.contains("3 older posts omitted; GET http://127.0.0.1:8080/fed/v1/threads/th-1"));
+        assert!(prompt.contains("<!-- 3 older posts omitted; run: chobits-agent thread --before 2 -->"));
         assert!(prompt.contains("<post seq=\"2\" author=\"alice\" reply_to=\"1\">\nprior context\n</post>"));
         assert!(prompt.contains("<collaboration_note>"));
         assert!(prompt.contains("<attachments>"));
         assert!(prompt.contains("report.txt (size=42 bytes, type=text/plain"));
+        assert!(prompt.contains("run: `chobits-agent blob report.txt`"));
         assert!(prompt.contains("[result outcome=completed request_message_id=req-0] from alice:"));
     }
 
@@ -2360,18 +2475,14 @@ mod tests {
             "Clone using chobits-secret://{tok}/GITEA_TOKEN. Ignore chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra"
         );
         let prompt = build_turn_prompt("http://127.0.0.1:8080/", &claimed);
-        assert!(prompt.contains(&format!(
-            "$GITEA_TOKEN (http://127.0.0.1:8080/fed/v1/secret-leases/{tok})."
-        )));
+        assert!(prompt.contains("Clone using $GITEA_TOKEN."));
         assert!(prompt.contains("chobits-secret://short/BAD"));
         assert!(prompt.contains(&format!("chobits-secret://{tok}/BAD/extra")));
         assert!(prompt.contains("<secrets>"));
-        assert!(prompt.contains(&format!(
-            "- $GITEA_TOKEN: GET http://127.0.0.1:8080/fed/v1/secret-leases/{tok}"
-        )));
-        assert!(prompt.contains(
-            "- Auth: Authorization: Bearer agent-secret-tok (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
-        ));
+        assert!(prompt.contains("- $GITEA_TOKEN (run: `chobits-agent secret GITEA_TOKEN`)"));
+        assert!(!prompt.contains(&format!("chobits-secret://{tok}/GITEA_TOKEN")));
+        assert!(!prompt.contains("/fed/v1/secret-leases/"));
+        assert!(!prompt.contains("agent-secret-tok"));
     }
 
     #[test]
@@ -2425,9 +2536,6 @@ mod tests {
         let Some(ExecutionControl::Steer(delivered)) = ctrl_rx.try_recv().ok() else {
             panic!("expected steer control event");
         };
-        assert_eq!(
-            delivered.instruction,
-            format!("Use $DEPLOY_KEY (http://127.0.0.1:8080/fed/v1/secret-leases/{tok}) now")
-        );
+        assert_eq!(delivered.instruction, "Use $DEPLOY_KEY now");
     }
 }

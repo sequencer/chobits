@@ -7,9 +7,13 @@ import type { Thread } from '../../types/models';
 
 export interface RightRailSwitcherProps {
   thread: Thread;
+  variant?: 'rail' | 'bar';
 }
 
-export const RightRailSwitcher = memo(function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
+export const RightRailSwitcher = memo(function RightRailSwitcher({
+  thread,
+  variant = 'rail',
+}: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const actions = useStudioActions();
   const { rightPanelOpen, rightPanelMode, openCount, hasDirty } = useStudioSelector((s) => {
@@ -32,6 +36,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({ thread }: Rig
   const badgeNum = runningCount > 0 ? runningCount : runsCount;
 
   useEffect(() => {
+    if (variant !== 'rail') return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.repeat && (e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'Period') {
         e.preventDefault();
@@ -40,15 +45,20 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({ thread }: Rig
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actions, thread.id]);
+  }, [actions, thread.id, variant]);
 
-  return (
-    <aside className="session-rail" aria-label={t('rightPanelModeAria')}>
-      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'info'} aria-label={t('tabThreadInfo')} title={t('railInspectorTitle')} onClick={() => actions.toggleRightPanelMode('info', thread.id)}>
+  const selectMode = (mode: 'info' | 'runs' | 'editor' | 'devtools') => {
+    if (variant === 'bar' && rightPanelOpen && rightPanelMode === mode) return;
+    actions.toggleRightPanelMode(mode, thread.id);
+  };
+
+  const buttons = (
+    <>
+      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'info'} aria-label={t('tabThreadInfo')} title={t('railInspectorTitle')} onClick={() => selectMode('info')}>
         <SettingsAdjust size={18} aria-hidden="true" />
       </button>
 
-      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'runs'} aria-label={runsCount > 0 ? `${t('tabAgentRuns')} (${runsCount})` : t('tabAgentRuns')} title={t('railRunsTitle')} onClick={() => actions.toggleRightPanelMode('runs', thread.id)}>
+      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'runs'} aria-label={runsCount > 0 ? `${t('tabAgentRuns')} (${runsCount})` : t('tabAgentRuns')} title={t('railRunsTitle')} onClick={() => selectMode('runs')}>
         <Activity size={18} aria-hidden="true" />
         {badgeNum > 0 && (
           <span className={`session-rail-count${runningCount > 0 ? ' is-running' : ''}`} aria-hidden="true">
@@ -57,20 +67,40 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({ thread }: Rig
         )}
       </button>
 
-      <span className="session-rail-divider" aria-hidden="true" />
+      {variant === 'rail' && <span className="session-rail-divider" aria-hidden="true" />}
 
-      <button type="button" className="session-rail-btn" aria-pressed={editorActive} aria-label={openCount > 0 ? `${t('tabStudioEditor')} (${openCount})` : t('tabStudioEditor')} title={t('railEditorTitle')} onClick={() => actions.toggleRightPanelMode('editor', thread.id)}>
+      <button type="button" className="session-rail-btn" aria-pressed={editorActive} aria-label={openCount > 0 ? `${t('tabStudioEditor')} (${openCount})` : t('tabStudioEditor')} title={t('railEditorTitle')} onClick={() => selectMode('editor')}>
         <Code size={18} aria-hidden="true" />
         {openCount > 0 && <span className="session-rail-count" aria-hidden="true">{openCount > 99 ? '99+' : openCount}</span>}
         {hasDirty && !editorActive && <span className="session-rail-dot" aria-hidden="true" />}
       </button>
 
-      <div className="session-rail-bottom">
-        <span className="session-rail-divider" aria-hidden="true" />
-        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => actions.toggleRightPanelMode('devtools', thread.id)}>
+      {variant === 'rail' ? (
+        <div className="session-rail-bottom">
+          <span className="session-rail-divider" aria-hidden="true" />
+          <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => selectMode('devtools')}>
+            <Debug size={18} aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => selectMode('devtools')}>
           <Debug size={18} aria-hidden="true" />
         </button>
+      )}
+    </>
+  );
+
+  if (variant === 'bar') {
+    return (
+      <div className="cb-mobile-sheet-tabs" role="toolbar" aria-label={t('rightPanelModeAria')}>
+        {buttons}
       </div>
+    );
+  }
+
+  return (
+    <aside className="session-rail" aria-label={t('rightPanelModeAria')}>
+      {buttons}
     </aside>
   );
 });

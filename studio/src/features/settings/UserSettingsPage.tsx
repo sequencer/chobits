@@ -9,7 +9,7 @@ import {
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
-import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
+import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, Restart, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
@@ -22,7 +22,7 @@ import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import type { ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
+import type { Identity, ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
 import '../../styles/carbon-data-table.scss';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
@@ -80,23 +80,28 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const t = useSliceT(SHELL_MESSAGES);
   const tp = useSliceT(PANEL_MESSAGES);
   const {
-    centerView, settingsSection, theme, viewer, sites, identities, workerResources,
+    centerView, settingsSection, theme, viewer, isSiteAdmin, sites, identities, workerResources,
     resourceShares, approvalHistory, secrets, getIdentity,
   } = useStudioSelector(
     (s) => ({
       centerView: s.centerView, settingsSection: s.settingsSection, theme: s.theme, viewer: s.viewer,
-      sites: s.sites, identities: s.identities, workerResources: s.workerResources,
+      isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities, workerResources: s.workerResources,
       resourceShares: s.resourceShares, approvalHistory: s.approvalHistory, secrets: s.secrets,
       getIdentity: s.getIdentity,
     }),
     shallowEqual,
   );
   const {
-    setTheme, openDashboard, openUserSettings, openThread, openSpawnAgentModal,
-    archiveAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
+    setTheme, openDashboard, openUserSettings, openThread,
+    archiveAgent, unarchiveAgent, deleteAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
     fetchUserSecretAccesses, revokeSecretLease,
   } = useStudioActions();
 
+  const [agentFilter, setAgentFilter] = useState('');
+  const [deletingAgent, setDeletingAgent] = useState<Identity | null>(null);
+  const [deletingAllArchivedOpen, setDeletingAllArchivedOpen] = useState(false);
+  const [agentDeleteSubmitting, setAgentDeleteSubmitting] = useState(false);
+  const [agentDeleteError, setAgentDeleteError] = useState<string | null>(null);
   const [secretFilter, setSecretFilter] = useState('');
   const [expandedSecretIds, setExpandedSecretIds] = useState<Record<string, boolean>>({});
   const [secretDetailsById, setSecretDetailsById] = useState<Record<string, SecretAccessDetail | undefined>>({});
@@ -210,8 +215,47 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
 
   const q = secretFilter.trim().toLowerCase();
   const filteredSecrets = q ? secrets.filter((sec) => sec.name.toLowerCase().includes(q) || sec.description.toLowerCase().includes(q)) : secrets;
-  const myAgents = identities.filter((id) => id.kind === 'agent' && (sameAddr(id.creator, viewer) || (!id.creator && id.site === siteId)));
+  const aq = agentFilter.trim().toLowerCase();
+  const myAgents = identities.filter(
+    (id) =>
+      id.kind === 'agent' &&
+      (sameAddr(id.creator, viewer) || (!id.creator && id.site === siteId) || (isSiteAdmin && id.site === siteId)),
+  );
+  const filteredAgents = aq
+    ? myAgents.filter((ag) =>
+        `${ag.address} ${ag.name} ${ag.displayName} ${ag.harness ?? ''} ${ag.model ?? ''} ${ag.originThreadTitle ?? ''}`
+          .toLowerCase()
+          .includes(aq),
+      )
+    : myAgents;
+  const archivedAgents = filteredAgents.filter((ag) => Boolean(ag.archived || ag.status === 'archived'));
   const myShares = resourceShares.filter((s) => sameAddr(s.grantorAddress, viewer));
+
+  const handleConfirmDeleteAgent = async () => {
+    if (!deletingAgent || agentDeleteSubmitting) return;
+    setAgentDeleteSubmitting(true);
+    setAgentDeleteError(null);
+    const res = await deleteAgent(deletingAgent.address);
+    setAgentDeleteSubmitting(false);
+    if (!res.ok) setAgentDeleteError(res.error ?? 'Failed to delete agent');
+    else setDeletingAgent(null);
+  };
+
+  const handleConfirmDeleteAllArchived = async () => {
+    if (agentDeleteSubmitting || archivedAgents.length === 0) return;
+    setAgentDeleteSubmitting(true);
+    setAgentDeleteError(null);
+    for (const ag of archivedAgents) {
+      const res = await deleteAgent(ag.address);
+      if (!res.ok) {
+        setAgentDeleteError(res.error ?? 'Failed to delete agent');
+        setAgentDeleteSubmitting(false);
+        return;
+      }
+    }
+    setAgentDeleteSubmitting(false);
+    setDeletingAllArchivedOpen(false);
+  };
 
   const sharesByResource = new Map<string, ResourceShare[]>();
   for (const share of myShares) {
@@ -330,15 +374,33 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                     <SectionHeader
                       id="settings-agents-heading"
                       title={t('settingsSpawnedAgentsHeading')}
-                      count={myAgents.length}
+                      count={filteredAgents.length}
                       subtitle={t('settingsSpawnedAgentsDesc')}
                       action={
-                        <Button kind="primary" size="sm" renderIcon={Add} onClick={() => openSpawnAgentModal()}>
-                          {t('settingsSpawnAgentBtn').replace(/^\+\s*/, '')}
-                        </Button>
+                        archivedAgents.length > 0 ? (
+                          <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => setDeletingAllArchivedOpen(true)}>
+                            {t('settingsDeleteArchivedBtn', { count: archivedAgents.length })}
+                          </Button>
+                        ) : undefined
                       }
                     />
-                    {myAgents.length > 0 ? (
+                    {agentDeleteError && (
+                      <InlineNotification kind="error" lowContrast title={t('settingsSpawnedAgentsHeading')} subtitle={agentDeleteError} onCloseButtonClick={() => setAgentDeleteError(null)} />
+                    )}
+                    {myAgents.length > 0 && (
+                      <div className="cb-dir-search-bar">
+                        <TextInput
+                          id="settings-agents-filter"
+                          size="sm"
+                          labelText={t('settingsAgentSearchPlaceholder')}
+                          hideLabel
+                          placeholder={t('settingsAgentSearchPlaceholder')}
+                          value={agentFilter}
+                          onChange={(e) => setAgentFilter(e.target.value)}
+                        />
+                      </div>
+                    )}
+                    {filteredAgents.length > 0 ? (
                       <div className="cb-table-wrap">
                         <StructuredListWrapper isCondensed>
                           <StructuredListHead>
@@ -349,7 +411,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                             </StructuredListRow>
                           </StructuredListHead>
                           <StructuredListBody>
-                            {myAgents.map((agent) => {
+                            {filteredAgents.map((agent) => {
                               const isArchived = Boolean(agent.archived || agent.status === 'archived');
                               return (
                                 <StructuredListRow key={agent.address}>
@@ -368,9 +430,14 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                     <IconIndicator kind={isArchived ? 'failed' : 'succeeded'} label={isArchived ? tp('archivedBadge') : tc('statusActive')} />
                                   </StructuredListCell>
                                   <StructuredListCell>
-                                    {!isArchived ? (
-                                      <Button kind="danger--ghost" size="sm" renderIcon={Archive} onClick={() => archiveAgent(agent.address)}>{tp('archiveAgentBtn')}</Button>
-                                    ) : <span className="cb-text-helper">{tp('archivedBadge')}</span>}
+                                    <span className="cb-inline-flex">
+                                      {!isArchived ? (
+                                        <Button kind="ghost" size="sm" renderIcon={Archive} onClick={() => archiveAgent(agent.address)}>{tp('archiveAgentBtn')}</Button>
+                                      ) : (
+                                        <Button kind="ghost" size="sm" renderIcon={Restart} onClick={() => unarchiveAgent(agent.address)}>{t('settingsUnarchiveAgentBtn')}</Button>
+                                      )}
+                                      <Button kind="danger--ghost" size="sm" renderIcon={TrashCan} onClick={() => setDeletingAgent(agent)}>{t('settingsDeleteAgentBtn')}</Button>
+                                    </span>
                                   </StructuredListCell>
                                 </StructuredListRow>
                               );
@@ -681,6 +748,38 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
           onRequestSubmit={() => void handleConfirmDeleteSecret()}
         >
           <p className="cb-text-secondary">{t('settingsSecretsDeleteConfirmBody', { name: deletingSecret.name })}</p>
+        </Modal>
+      )}
+
+      {deletingAgent && (
+        <Modal
+          open
+          danger
+          size="sm"
+          modalHeading={t('settingsDeleteAgentConfirmTitle')}
+          primaryButtonText={t('settingsDeleteAgentBtn')}
+          secondaryButtonText={t('spawnAgentCancelBtn')}
+          primaryButtonDisabled={agentDeleteSubmitting}
+          onRequestClose={() => !agentDeleteSubmitting && setDeletingAgent(null)}
+          onRequestSubmit={() => void handleConfirmDeleteAgent()}
+        >
+          <p className="cb-text-secondary">{t('settingsDeleteAgentConfirmBody', { address: deletingAgent.address })}</p>
+        </Modal>
+      )}
+
+      {deletingAllArchivedOpen && (
+        <Modal
+          open
+          danger
+          size="sm"
+          modalHeading={t('settingsDeleteArchivedConfirmTitle')}
+          primaryButtonText={t('settingsDeleteAgentBtn')}
+          secondaryButtonText={t('spawnAgentCancelBtn')}
+          primaryButtonDisabled={agentDeleteSubmitting}
+          onRequestClose={() => !agentDeleteSubmitting && setDeletingAllArchivedOpen(false)}
+          onRequestSubmit={() => void handleConfirmDeleteAllArchived()}
+        >
+          <p className="cb-text-secondary">{t('settingsDeleteArchivedConfirmBody', { count: archivedAgents.length })}</p>
         </Modal>
       )}
 

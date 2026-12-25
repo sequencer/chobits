@@ -12,7 +12,7 @@ use crate::federation::account_pool::{
     WorkerBalanceBatchRequest, WorkerLoginCompleteRequest, WorkerLoginSnapshotRequest,
     WorkerLogoutAckRequest,
 };
-use crate::federation::blobs::is_blob_authorized_for_peer;
+use crate::federation::blobs::{extract_chobits_file_refs, is_blob_authorized_for_peer};
 use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
 use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
@@ -21,14 +21,14 @@ use crate::federation::mail::{
 };
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
-    CommitFuseDraftReq, CreateFuseDraftReq, CreateProjectReq, CreateThreadReq, DecideHoldReq,
-    PeerAgentProxyReq, PredictWordCompleteReq, ReviseFuseDraftReq, SetSummaryAgentReq,
-    SpawnAgentReq, SubmitPostReq, UpdateAgentReq, UpdateFuseDraftReq, UpdateGatePolicyReq,
-    UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq,
-    UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
-    prepare_thread_for_agent, validate_idempotency_key_header,
+    CommitFuseDraftReq, CreateAgentSpawnReq, CreateFuseDraftReq, CreateProjectReq, CreateThreadReq,
+    DecideHoldReq, DecideSpawnRequestReq, PeerAgentProxyReq, PredictWordCompleteReq,
+    ReviseFuseDraftReq, SetSummaryAgentReq, SpawnAgentReq, SubmitPostReq, UpdateAgentReq,
+    UpdateFuseDraftReq, UpdateGatePolicyReq, UpdateParticipantReq, UpdatePreferencesReq,
+    UpdateProjectReq, UpdateSummaryReq, UpdateThreadReq, UpsertDraftReq, UpsertMemberReq,
+    UpsertWikiPageReq, prepare_thread_for_agent, validate_idempotency_key_header,
 };
-use crate::federation::types::{Actor, Address, FedError, FedResult};
+use crate::federation::types::{Actor, Address, FedError, FedResult, MessageKind};
 use crate::federation::worker_api::{
     AttemptTokenContext, CancelTurnRequest, CheckpointRequest, ClaimTurnRequest,
     ReconcileTurnRequest, SteerTurnRequest,
@@ -138,6 +138,16 @@ fn agent_secret_lease_routes(engine: FederationEngine) -> Router<FederationEngin
             "/fed/v1/secret-leases/{lease_token}",
             get(redeem_secret_lease),
         )
+        .route("/fed/v1/mailbox", get(agent_get_mailbox))
+        .route("/fed/v1/agent/workers", get(agent_list_workers))
+        .route(
+            "/fed/v1/agent/spawn-requests",
+            get(agent_list_spawn_requests).post(agent_create_spawn_request),
+        )
+        .route(
+            "/fed/v1/agent/spawn-requests/{request_id}",
+            get(agent_get_spawn_request),
+        )
         .route_layer(middleware::from_fn_with_state(
             engine,
             authenticate_agent_middleware,
@@ -151,10 +161,26 @@ pub fn worker_agent_routes(engine: FederationEngine) -> Router {
     let agent_routes = Router::new()
         .route("/fed/v1/discover", get(discover))
         .route("/fed/v1/threads/{thread_id}", get(get_studio_thread))
+        .route(
+            "/fed/v1/blobs",
+            post(agent_upload_blob).layer(DefaultBodyLimit::disable()),
+        )
         .route("/fed/v1/blobs/{sha256}", get(download_blob))
         .route(
             "/fed/v1/secret-leases/{lease_token}",
             get(redeem_secret_lease),
+        )
+        .route("/fed/v1/messages", post(agent_submit_message))
+        .route("/fed/v1/messages/{message_id}", get(get_message_status))
+        .route("/fed/v1/mailbox", get(agent_get_mailbox))
+        .route("/fed/v1/agent/workers", get(agent_list_workers))
+        .route(
+            "/fed/v1/agent/spawn-requests",
+            get(agent_list_spawn_requests).post(agent_create_spawn_request),
+        )
+        .route(
+            "/fed/v1/agent/spawn-requests/{request_id}",
+            get(agent_get_spawn_request),
         )
         .route_layer(middleware::from_fn_with_state(
             engine.clone(),
@@ -405,6 +431,14 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route("/fed/v1/studio/agents", post(spawn_studio_agent))
         .route(
+            "/fed/v1/studio/spawn-requests",
+            get(list_studio_spawn_requests),
+        )
+        .route(
+            "/fed/v1/studio/spawn-requests/{request_id}/decision",
+            post(decide_studio_spawn_request),
+        )
+        .route(
             "/fed/v1/studio/agents/{addr}",
             patch(update_studio_agent).delete(delete_studio_agent),
         )
@@ -595,22 +629,39 @@ struct VerifiedPeerInfo {
 }
 
 fn route_allowed_for_agent(method: &Method, path: &str) -> bool {
-    if *method != Method::GET {
-        return false;
+    match *method {
+        Method::GET => {
+            if path == "/fed/v1/discover"
+                || path == "/fed/v1/mailbox"
+                || path == "/fed/v1/agent/workers"
+                || path == "/fed/v1/agent/spawn-requests"
+            {
+                return true;
+            }
+            if let Some(rest) = path.strip_prefix("/fed/v1/agent/spawn-requests/") {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            if let Some(rest) = path.strip_prefix("/fed/v1/threads/") {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            if let Some(rest) = path.strip_prefix("/fed/v1/blobs/") {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            if let Some(rest) = path.strip_prefix("/fed/v1/secret-leases/") {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            if let Some(rest) = path.strip_prefix("/fed/v1/messages/") {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            false
+        }
+        Method::POST => {
+            path == "/fed/v1/messages"
+                || path == "/fed/v1/blobs"
+                || path == "/fed/v1/agent/spawn-requests"
+        }
+        _ => false,
     }
-    if path == "/fed/v1/discover" {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix("/fed/v1/threads/") {
-        return !rest.is_empty() && !rest.contains('/');
-    }
-    if let Some(rest) = path.strip_prefix("/fed/v1/blobs/") {
-        return !rest.is_empty() && !rest.contains('/');
-    }
-    if let Some(rest) = path.strip_prefix("/fed/v1/secret-leases/") {
-        return !rest.is_empty() && !rest.contains('/');
-    }
-    false
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -1172,12 +1223,16 @@ async fn discover(
     Extension(actor): Extension<Actor>,
     Query(query): Query<DiscoverQuery>,
 ) -> FedResult<Json<Value>> {
-    // §2.1 & §3.2: agent_token / non-human callers strictly read local cache only.
-    let (sites, resources) = if !actor.is_human {
+    // §2.1 & §3.2: agent_token / non-human callers strictly read local cache only,
+    // and never receive existing Conversation instances from other threads.
+    let (sites, mut resources) = if !actor.is_human {
         engine.discover_all_cached(query.q.as_deref()).await?
     } else {
         engine.discover_all(query.q.as_deref()).await?
     };
+    if !actor.is_human {
+        resources.retain(|r| r.kind != crate::federation::types::CorrespondentKind::Conversation);
+    }
     Ok(Json(json!({ "sites": sites, "resources": resources })))
 }
 
@@ -1276,10 +1331,18 @@ struct BlobUploadQuery {
 async fn upload_blob(
     State(engine): State<FederationEngine>,
     Extension(_actor): Extension<Actor>,
+    attempt_ctx: Option<Extension<AttemptTokenContext>>,
     headers: HeaderMap,
     Query(query): Query<BlobUploadQuery>,
     body: Body,
 ) -> FedResult<(StatusCode, Json<Value>)> {
+    if let Some(Extension(ctx)) = attempt_ctx
+        && ctx.read_only
+    {
+        return Err(FedError::Forbidden(
+            "Blob uploads are disabled for read-only turns".into(),
+        ));
+    }
     let media_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1290,6 +1353,17 @@ async fn upload_blob(
         StatusCode::CREATED,
         Json(serde_json::to_value(manifest).map_err(anyhow::Error::from)?),
     ))
+}
+
+async fn agent_upload_blob(
+    state: State<FederationEngine>,
+    actor: Extension<Actor>,
+    Extension(attempt_ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    query: Query<BlobUploadQuery>,
+    body: Body,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    upload_blob(state, actor, Some(Extension(attempt_ctx)), headers, query, body).await
 }
 
 async fn stream_blob_response(
@@ -1364,9 +1438,29 @@ async fn peer_download_blob(
 async fn submit_message(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    attempt_ctx: Option<Extension<AttemptTokenContext>>,
     headers: HeaderMap,
     Json(mut req): Json<SubmitMessageRequest>,
 ) -> FedResult<(StatusCode, Json<Value>)> {
+    if let Some(Extension(ctx)) = attempt_ctx
+        && ctx.read_only
+    {
+        return Err(FedError::Forbidden(
+            "Outbound messages are disabled for read-only turns".into(),
+        ));
+    }
+    if !actor.is_human {
+        if req.kind == MessageKind::Result {
+            return Err(FedError::BadRequest(
+                "Agents cannot manually send 'result' envelopes".into(),
+            ));
+        }
+        if !extract_chobits_file_refs(&req.payload.text).is_empty() {
+            return Err(FedError::BadRequest(
+                "Upload workspace files via POST /fed/v1/blobs and use chobits-blob:// URIs instead of chobits-file://".into(),
+            ));
+        }
+    }
     let hdr_key = extract_idempotency_key(&headers)?;
     match (hdr_key, req.idempotency_key.as_deref()) {
         (Some(hk), Some(bk)) if hk != bk.trim() => {
@@ -1384,6 +1478,16 @@ async fn submit_message(
         StatusCode::ACCEPTED,
         Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?),
     ))
+}
+
+async fn agent_submit_message(
+    state: State<FederationEngine>,
+    actor: Extension<Actor>,
+    Extension(attempt_ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    body: Json<SubmitMessageRequest>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    submit_message(state, actor, Some(Extension(attempt_ctx)), headers, body).await
 }
 
 async fn get_message_status(
@@ -2157,6 +2261,25 @@ async fn get_mailbox(
     })))
 }
 
+async fn agent_get_mailbox(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Query(query): Query<MailboxQuery>,
+) -> FedResult<Json<Value>> {
+    let entries = engine
+        .fetch_mailbox(&actor, &actor.address, query.after_cursor, query.limit)
+        .await?;
+    let cursor = entries
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or(query.after_cursor);
+    Ok(Json(json!({
+        "address": actor.address,
+        "cursor": cursor,
+        "entries": entries,
+    })))
+}
+
 async fn list_conversation_turns(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
@@ -2825,6 +2948,78 @@ async fn list_studio_workers(
     let workers = engine.worker_supervisor_snapshot().await;
     let items = engine.list_studio_worker_resources(workers.as_ref()).await?;
     Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+}
+
+async fn agent_list_workers(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    if actor.is_human {
+        return Err(FedError::Forbidden(
+            "Agent endpoint requires an agent attempt token".into(),
+        ));
+    }
+    let workers = engine.worker_supervisor_snapshot().await;
+    let items = engine.list_studio_worker_resources(workers.as_ref()).await?;
+    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+}
+
+async fn agent_create_spawn_request(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Extension(attempt_ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAgentSpawnReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    let idem_key = extract_idempotency_key(&headers)?;
+    let workers = engine.worker_supervisor_snapshot().await;
+    let sr = engine
+        .create_agent_spawn_request(&actor, &attempt_ctx, req, workers.as_ref(), idem_key.as_deref())
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::to_value(sr).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn agent_list_spawn_requests(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    let items = engine.list_agent_spawn_requests_for_agent(&actor).await?;
+    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+}
+
+async fn agent_get_spawn_request(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(request_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let item = engine
+        .get_agent_spawn_request_for_agent(&actor, &request_id)
+        .await?;
+    Ok(Json(serde_json::to_value(item).map_err(anyhow::Error::from)?))
+}
+
+async fn list_studio_spawn_requests(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    let items = engine.list_studio_spawn_requests(&actor).await?;
+    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+}
+
+async fn decide_studio_spawn_request(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(request_id): Path<String>,
+    Json(req): Json<DecideSpawnRequestReq>,
+) -> FedResult<Json<Value>> {
+    let workers = engine.worker_supervisor_snapshot().await;
+    let res = engine
+        .decide_studio_spawn_request(&actor, &request_id, req, workers.as_ref())
+        .await?;
+    Ok(Json(res))
 }
 
 async fn spawn_studio_agent(

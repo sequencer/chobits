@@ -125,8 +125,9 @@
 .cb-gwiki-project-head { @include row($spacing-04, flex-start); justify-content: space-between; margin-bottom: $spacing-04; }
 .cb-gwiki-project-ident { @include row($spacing-04, flex-start, nowrap); min-width: 0; flex: 1 1 18rem; }
 .cb-gwiki-project-meta { @include col($spacing-02); min-width: 0; }
-.cb-gwiki-groups { @include col($spacing-05); margin-top: $spacing-04; }
-.cb-gwiki-group { @include col($spacing-03); }
+.cb-gwiki-groups { @include col($spacing-05); margin-top: $spacing-04; min-width: 0; }
+.cb-gwiki-group { @include col($spacing-03); min-width: 0; }
+.cb-gwiki-grid { margin-inline: 0; padding-inline: 0; }
 .cb-gwiki-group-head { @include row($spacing-02, center, nowrap); @include type.type-style('heading-01'); color: var(--cds-text-secondary); }
 
 .cb-gwiki-article-tile {

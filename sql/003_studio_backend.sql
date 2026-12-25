@@ -506,3 +506,33 @@ CREATE TABLE IF NOT EXISTS studio_thread_fuse_drafts (
 
 CREATE INDEX IF NOT EXISTS idx_studio_fuse_drafts_thread
     ON studio_thread_fuse_drafts (thread_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS studio_agent_spawn_requests (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    thread_id TEXT,
+    triggered_by_seq INTEGER,
+    requester_address TEXT NOT NULL,
+    requester_turn_id TEXT,
+    worker_address TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
+    sandbox_mode TEXT NOT NULL DEFAULT '',
+    requested_name TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    initial_prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    spawned_agent_address TEXT,
+    decided_by TEXT,
+    decided_at TEXT,
+    decision_note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_spawn_req_site_status
+    ON studio_agent_spawn_requests (site_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_studio_spawn_req_thread
+    ON studio_agent_spawn_requests (thread_id, created_at ASC);

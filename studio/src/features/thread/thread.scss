@@ -36,8 +36,15 @@
 
 // 1. Thread Header
 .cb-thread-header { @include col($spacing-04); padding-bottom: $spacing-06; margin-bottom: $spacing-06; border-bottom: 1px solid var(--cds-border-subtle-01); }
-.cb-thread-eyebrow-row { @include row($spacing-03); justify-content: space-between; min-height: 2rem; }
-.cb-thread-breadcrumb { min-width: 0; flex: 1; }
+.cb-thread-eyebrow-row { @include row($spacing-02, flex-start, wrap); justify-content: space-between; min-height: 2rem; }
+.cb-thread-breadcrumb {
+  min-width: 0;
+  flex: 1 1 10rem;
+  overflow: hidden;
+  nav, ol { max-width: 100%; flex-wrap: wrap; row-gap: $spacing-01; }
+  li { max-width: 100%; min-width: 0; }
+  a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+}
 .cb-thread-actions, .cb-summary-head-actions, .cb-composer-tools { @include irow($spacing-01); flex-shrink: 0; }
 .cb-thread-actions .is-toggled { color: var(--cds-link-primary); background: var(--cds-layer-selected-01); }
 
@@ -147,6 +154,7 @@
 // 3. Mail Gate Governance Hold Card
 .cb-hold-card {
   @include col($spacing-03);
+  overflow-anchor: none;
   padding: $spacing-04 $spacing-05;
   border: 1px solid var(--cds-border-subtle-01);
   border-left: 2px solid var(--cds-support-warning);
@@ -195,7 +203,7 @@
 .cb-hold-top { @include row($spacing-04, flex-start, wrap); justify-content: space-between; }
 .cb-hold-main {
   @include col($spacing-02);
-  flex: 1 1 280px;
+  flex: 1 1 14rem;
   min-width: 0;
   &.is-clickable { cursor: pointer; &:focus-visible { @include focus-ring; } }
 }
@@ -218,6 +226,25 @@
 .cb-hold-conflict { @include col($spacing-03); width: 100%; }
 .cb-hold-conflict-list { @include col($spacing-02); margin: 0; padding-left: $spacing-05; font-family: var(--sans); @include type.type-style('helper-text-01'); color: var(--cds-text-primary); }
 .cb-hold-conflict-actions { @include row($spacing-02); justify-content: flex-end; }
+.cb-spawn-req-prompt, .cb-spawn-req-note {
+  font-family: var(--sans);
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  overflow-wrap: anywhere;
+}
+.cb-spawn-req-label { color: var(--cds-text-primary); font-weight: 600; }
+.cb-spawn-req-customize {
+  @include col($spacing-03);
+  padding: $spacing-04;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+}
+.cb-spawn-req-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: $spacing-03;
+}
+.cb-spawn-req-note-inline { flex: 1 1 200px; min-width: 160px; }
 
 // 4. Thread Timeline, Hairline Reference Elbows, Spine & Breathable Turns
 .cb-timeline-root {
@@ -375,10 +402,8 @@
 
   &.is-replying-target, &.is-focus, &.is-target-flash {
     background: var(--cds-layer-01);
-    padding-inline: $spacing-04;
-    margin-inline: calc(-1 * #{$spacing-04});
+    box-shadow: calc(-1 * #{$spacing-04}) 0 0 var(--cds-layer-01), #{$spacing-04} 0 0 var(--cds-layer-01);
     outline: none;
-    > .dl-actions { right: $spacing-04; }
   }
 
   &.has-adj-reply-below .dl-avatar-col::after,
@@ -565,6 +590,10 @@
   &:focus-visible { @include focus-ring(-2px); }
 }
 .cb-live-run-text { flex: 1; min-width: 0; @include ellipsis; @include mono-xs(var(--cds-text-secondary)); }
+@container gl-center (max-width: 30rem) {
+  .cb-live-run-trigger { flex-wrap: wrap; row-gap: $spacing-01; }
+  .cb-live-run-text { flex: 1 1 100%; order: 10; }
+}
 .cb-live-steps-panel { @include col($spacing-02); border-top: 1px solid var(--cds-border-subtle-01); padding: $spacing-03 $spacing-04; background: var(--cds-layer-02); }
 .cb-live-step-row { @include row($spacing-03); @include mono-xs(var(--cds-text-primary)); line-height: 1.45; }
 .cb-live-step-label { font-weight: 600; flex-shrink: 0; }
@@ -649,29 +678,23 @@
   &.sc-dock-outer { position: absolute; left: 0; right: 0; bottom: 0; z-index: 25; pointer-events: none; }
 
   .dl-row > .dl-avatar-col, .dl-refs-stack {
-    transform: translateX(0) scale(1);
     opacity: 1;
     transform-origin: right center;
-    will-change: transform, opacity;
     transition:
       transform $duration-moderate-02 motion(entrance, expressive) $duration-moderate-01,
       opacity $duration-moderate-01 motion(entrance, productive) $duration-moderate-01;
   }
 
   .gl-editor-body, .cb-composer-atts, .cb-whisper-bar, .cb-composer-readonly {
-    transform: translateX(0);
     opacity: 1;
-    will-change: transform, opacity;
     transition:
       transform $duration-moderate-02 motion(entrance, expressive) $duration-fast-02,
       opacity $duration-moderate-01 motion(entrance, productive) $duration-fast-02;
   }
 
   .cb-composer-tools {
-    transform: translateX(0) scale(1);
     opacity: 1;
     transform-origin: right center;
-    will-change: transform, opacity;
     transition:
       transform $duration-moderate-02 motion(entrance, expressive) $duration-fast-01,
       opacity $duration-moderate-01 motion(entrance, productive) $duration-fast-01;
@@ -684,6 +707,7 @@
     .dl-row > .dl-avatar-col, .dl-refs-stack {
       transform: translateX(7.5rem) scale(0.65);
       opacity: 0;
+      will-change: transform, opacity;
       transition:
         transform $duration-moderate-02 motion(standard, expressive) 0ms,
         opacity $duration-moderate-01 motion(exit, productive) calc(#{$duration-fast-01} * 0.5);
@@ -691,6 +715,7 @@
     .gl-editor-body, .cb-composer-atts, .cb-whisper-bar, .cb-composer-readonly {
       transform: translateX(12rem);
       opacity: 0;
+      will-change: transform, opacity;
       transition:
         transform $duration-moderate-02 motion(standard, expressive) calc(#{$duration-fast-01} * 0.65),
         opacity $duration-moderate-01 motion(exit, productive) $duration-fast-02;
@@ -698,6 +723,7 @@
     .cb-composer-tools {
       transform: translateX(4.5rem) scale(0.9);
       opacity: 0;
+      will-change: transform, opacity;
       transition:
         transform $duration-moderate-02 motion(standard, expressive) $duration-fast-02,
         opacity $duration-moderate-01 motion(exit, productive) $duration-moderate-01;
@@ -707,6 +733,7 @@
       opacity: 1;
       transform: translateX(0) scale(1, 1);
       clip-path: inset(0 0 0 0);
+      will-change: transform, opacity, clip-path;
       transition:
         opacity $duration-moderate-01 motion(entrance, expressive) $duration-moderate-01,
         transform $duration-moderate-02 motion(entrance, expressive) $duration-moderate-01,
@@ -715,8 +742,9 @@
     }
     .cb-chain-exit-btn { pointer-events: auto; }
     .sc-capsule {
-      clip-path: inset(-26rem -2rem -4rem 100%);
+      clip-path: inset(0 0 0 100%);
       transform: translateX(6rem);
+      will-change: transform, clip-path;
       transition:
         clip-path $duration-moderate-02 motion(standard, expressive) $duration-fast-01,
         transform $duration-moderate-02 motion(standard, expressive) $duration-fast-01,
@@ -731,7 +759,6 @@
   background: var(--cds-background);
   border-top: 1px solid var(--cds-border-subtle-00);
   pointer-events: auto;
-  clip-path: inset(0 0 0 0);
   transition: clip-path $duration-moderate-02 motion(entrance, expressive) $duration-fast-01;
 }
 
@@ -762,14 +789,13 @@
   transform: translateX(-3rem) scale(0.84, 0.52);
   transform-origin: right bottom;
   clip-path: inset(0 0 0 30%);
-  will-change: transform, opacity, clip-path;
   transition:
     opacity $duration-moderate-01 motion(exit, productive) 0ms,
     transform $duration-moderate-01 motion(exit, expressive) 0ms,
     clip-path $duration-moderate-01 motion(exit, expressive) 0ms,
     visibility 0ms linear $duration-moderate-01;
 }
-.cb-chain-exit-btn { min-width: 13.5rem; box-shadow: var(--cds-shadow); @media (max-width: 41.99rem) { min-width: 11rem; } }
+.cb-chain-exit-btn { min-width: 13.5rem; box-shadow: var(--cds-shadow); }
 
 .cb-composer-shell { @include col($spacing-03); &.is-silent-mode .sc-capsule { border-color: var(--cds-support-warning); } }
 .cb-composer-readonly { @include row($spacing-04, center, wrap); justify-content: space-between; }
@@ -780,9 +806,6 @@
   position: relative;
   border: 1px solid var(--cds-border-subtle-01);
   background: var(--cds-layer-01);
-  clip-path: inset(-26rem -2rem -4rem -2rem);
-  transform: translateX(0);
-  will-change: transform, clip-path;
   transition:
     clip-path $duration-moderate-02 motion(entrance, expressive) $duration-fast-01,
     transform $duration-moderate-02 motion(entrance, expressive) $duration-fast-01,
@@ -895,6 +918,9 @@
 @media (max-width: 41.99rem) {
   .dl-composer-wrap .dl-row > .dl-avatar-col { display: none; }
   @include compact-composer;
+  .dl-stream.is-central-chain { padding: $spacing-05 $spacing-04 6.5rem; }
+  .cb-chain-exit-dock { right: $spacing-04; bottom: calc(#{$spacing-04} + env(safe-area-inset-bottom, 0px)); }
+  .cb-chain-exit-btn { min-width: auto; block-size: auto; min-block-size: 2.75rem; padding-block: $spacing-03; padding-inline: $spacing-04 $spacing-08; }
 }
 
 @media (max-height: 540px) {

@@ -1050,15 +1050,49 @@ impl FederationEngine {
             }
         }
 
-        // 2. Verify all remote target sites are paired and pinned (§3.2).
+        // 2. Verify all remote target sites are paired and pinned (§3.2),
+        // and prevent agents from messaging agents bound to another thread.
+        let sender_origin_tid: Option<String> = if !actor.is_human {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT NULLIF(TRIM(origin_thread_id), '')
+                 FROM studio_agents
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(actor.address.as_canonical())
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+        } else {
+            None
+        };
+
         for addr in req.to.iter().chain(req.cc.iter()) {
-            if addr.site != self.site_id()
-                && self.resolve_pinned_peer_tx(&mut *tx, &addr.site).await?.is_none()
-            {
-                return Err(FedError::Forbidden(format!(
-                    "Remote site '{}' is not paired and pinned; pair before sending messages",
-                    addr.site
-                )));
+            if addr.site != self.site_id() {
+                if self.resolve_pinned_peer_tx(&mut *tx, &addr.site).await?.is_none() {
+                    return Err(FedError::Forbidden(format!(
+                        "Remote site '{}' is not paired and pinned; pair before sending messages",
+                        addr.site
+                    )));
+                }
+            } else if !actor.is_human {
+                let target_origin_tid: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT NULLIF(TRIM(origin_thread_id), '')
+                     FROM studio_agents
+                     WHERE site_id = $1 AND address = $2",
+                )
+                .bind(self.site_id())
+                .bind(addr.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+                if let Some(ref target_tid) = target_origin_tid
+                    && sender_origin_tid.as_ref() != Some(target_tid)
+                {
+                    return Err(FedError::conflict(
+                        "Cannot message an agent belonging to another thread; request a new agent spawn instead",
+                    ));
+                }
             }
         }
 

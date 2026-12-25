@@ -1215,6 +1215,8 @@ pub struct StudioBootstrapDto {
     pub cronjobs: Vec<crate::federation::cronjob::CronjobDto>,
     #[serde(default)]
     pub secrets: Vec<crate::federation::secrets::UserSecretDto>,
+    #[serde(default)]
+    pub spawn_requests: Vec<SpawnRequestDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1412,6 +1414,80 @@ pub struct SpawnAgentReq {
     pub account_slot_id: Option<String>,
     #[serde(default, alias = "sponsored_by")]
     pub sponsored_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnRequestDto {
+    pub id: String,
+    pub site_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggered_by_seq: Option<i64>,
+    pub requester_address: String,
+    pub worker_address: String,
+    pub harness: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub sandbox_mode: String,
+    pub requested_name: String,
+    pub reason: String,
+    pub initial_prompt: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_agent_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentSpawnReq {
+    #[serde(default, alias = "worker_address")]
+    pub worker_address: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, alias = "reasoning_effort", alias = "effort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, alias = "permission", alias = "sandbox_mode")]
+    pub sandbox_mode: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, alias = "initial_prompt", alias = "prompt")]
+    pub initial_prompt: Option<String>,
+    #[serde(default, alias = "idempotency_key")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecideSpawnRequestReq {
+    pub action: String,
+    #[serde(default, alias = "worker_address")]
+    pub worker_address: Option<String>,
+    #[serde(default, alias = "account_slot_id")]
+    pub account_slot_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, alias = "reasoning_effort", alias = "effort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, alias = "permission", alias = "sandbox_mode")]
+    pub sandbox_mode: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2240,6 +2316,16 @@ impl FederationEngine {
         .bind(&canonical)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE studio_agent_spawn_requests
+             SET status = 'cancelled', updated_at = $3
+             WHERE site_id = $1 AND requester_address = $2 AND status = 'pending'",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.notify_cronjobs();
 
@@ -2713,6 +2799,7 @@ impl FederationEngine {
         let approval_history = self.list_approval_history(viewer).await?;
         let cronjobs = self.list_cronjobs(viewer).await?;
         let secrets = self.list_user_secrets(viewer).await?;
+        let spawn_requests = self.list_studio_spawn_requests(viewer).await?;
 
         let raw_shares = self.list_resource_shares(viewer).await?;
         let resource_shares = raw_shares
@@ -2744,6 +2831,7 @@ impl FederationEngine {
             approval_history,
             cronjobs,
             secrets,
+            spawn_requests,
         })
     }
 
@@ -5725,6 +5813,16 @@ impl FederationEngine {
         .bind(&canonical)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE studio_agent_spawn_requests
+             SET status = 'cancelled', updated_at = $3
+             WHERE site_id = $1 AND requester_address = $2 AND status = 'pending'",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.notify_cronjobs();
 
@@ -6067,6 +6165,31 @@ impl FederationEngine {
             "UPDATE fed_turns SET conversation_address = $1
              WHERE site_id = $3 AND conversation_address = $2
                AND status NOT IN ('queued', 'claimed', 'running', 'reconciling')",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+
+        let now_str = dt_to_iso(now_dt);
+        sqlx::query(
+            "UPDATE studio_agent_spawn_requests
+             SET status = 'cancelled', updated_at = $3
+             WHERE site_id = $1 AND requester_address = $2 AND status = 'pending'",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_agent_spawn_requests
+             SET requester_address = CASE WHEN requester_address = $2 THEN $1 ELSE requester_address END,
+                 spawned_agent_address = CASE WHEN spawned_agent_address = $2 THEN $1 ELSE spawned_agent_address END,
+                 decided_by = CASE WHEN decided_by = $2 THEN $1 ELSE decided_by END
+             WHERE site_id = $3
+               AND (requester_address = $2 OR spawned_agent_address = $2 OR decided_by = $2)",
         )
         .bind(&deleted_addr)
         .bind(&canonical)
@@ -7937,6 +8060,78 @@ impl FederationEngine {
         Ok(row.get(0))
     }
 
+    async fn ensure_agent_belongs_to_thread_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        raw_addr: &str,
+        thread_id: &str,
+        bind_if_unclaimed: bool,
+    ) -> FedResult<String> {
+        let parsed = Address::from_str(raw_addr.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid agent address '{raw_addr}': {e}")))?;
+        if parsed.site != self.site_id() {
+            return Err(FedError::BadRequest(format!(
+                "Thread agents must be local Active accounts on site '{}' (got '{}')",
+                self.site_id(),
+                parsed
+            )));
+        }
+        let target_id = parsed.discriminator_id().unwrap_or("");
+        let row = sqlx::query(
+            "SELECT address, archived, origin_thread_id, display_name FROM studio_agents
+             WHERE site_id = $1 AND (agent_id = $2 OR address = $3)",
+        )
+        .bind(self.site_id())
+        .bind(target_id)
+        .bind(parsed.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            FedError::BadRequest(format!(
+                "Agent '{}' is not a local Active agent on site '{}'",
+                parsed,
+                self.site_id()
+            ))
+        })?;
+        let canonical: String = row.get(0);
+        let archived: i64 = row.get(1);
+        let origin_tid: Option<String> = row.get(2);
+        let display_name: String = row.get(3);
+        if archived != 0 {
+            return Err(FedError::BadRequest(format!(
+                "Agent '{}' is archived and cannot be added to a Thread",
+                parsed
+            )));
+        }
+        let trimmed_origin = origin_tid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(oid) = trimmed_origin {
+            if oid != thread_id {
+                return Err(FedError::conflict(format!(
+                    "Agent '{}' belongs to another thread and cannot be used in this thread",
+                    display_name
+                )));
+            }
+        } else if bind_if_unclaimed {
+            let now = now_iso();
+            sqlx::query(
+                "UPDATE studio_agents
+                 SET origin_thread_id = $3, updated_at = $4
+                 WHERE site_id = $1 AND address = $2
+                   AND (origin_thread_id IS NULL OR origin_thread_id = '')",
+            )
+            .bind(self.site_id())
+            .bind(&canonical)
+            .bind(thread_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(canonical)
+    }
+
     pub async fn create_studio_thread(
         &self,
         actor: &Actor,
@@ -8002,6 +8197,14 @@ impl FederationEngine {
             candidate_id
         };
 
+        let summary_agent = match summary_agent {
+            Some(sa) => Some(
+                self.ensure_agent_belongs_to_thread_tx(&mut *tx, &sa, &thread_id, false)
+                    .await?,
+            ),
+            None => None,
+        };
+
         sqlx::query(
             "INSERT INTO studio_threads
                 (id, site_id, iid, project_id, host_site, title, status, starter,
@@ -8019,6 +8222,11 @@ impl FederationEngine {
         .bind(&created_at)
         .execute(&mut *tx)
         .await?;
+
+        if let Some(ref sa) = summary_agent {
+            self.ensure_agent_belongs_to_thread_tx(&mut *tx, sa, &thread_id, true)
+                .await?;
+        }
 
         sqlx::query(
             "INSERT INTO studio_thread_participants
@@ -8551,10 +8759,26 @@ impl FederationEngine {
             }
         }
 
-        let active_agents: Vec<(String, bool)> = wake_agents
-            .into_iter()
-            .filter(|(addr, _)| !skipped_agents.contains(addr))
-            .collect();
+        let mut active_agents: Vec<(String, bool)> = Vec::new();
+        for (a_addr, is_mention) in wake_agents {
+            if skipped_agents.contains(&a_addr) {
+                continue;
+            }
+            if let Some(id) = id_by_addr.get(&a_addr)
+                && let Some(ref oid) = id.origin_thread_id
+                && !oid.trim().is_empty()
+                && oid != thread_id
+            {
+                if is_mention {
+                    return Err(FedError::conflict(format!(
+                        "Agent '{}' belongs to another thread and cannot be used in this thread",
+                        id.display_name
+                    )));
+                }
+                continue;
+            }
+            active_agents.push((a_addr, is_mention));
+        }
         for (a_addr, is_mention) in &active_agents {
             if *is_mention
                 && let Some(id) = id_by_addr.get(a_addr)
@@ -8771,6 +8995,8 @@ impl FederationEngine {
 
         // Only authorized `"talk"`+ human posts may auto-enroll a newly @mentioned local Active agent (§7.3).
         for (a_addr, is_mention) in &active_agents {
+            self.ensure_agent_belongs_to_thread_tx(&mut *tx, a_addr, thread_id, true)
+                .await?;
             if *is_mention {
                 let row = sqlx::query(
                     "SELECT subscribed, trigger_policy
@@ -9798,7 +10024,8 @@ impl FederationEngine {
             "SELECT p.address, p.subscribed, p.trigger_policy, a.name, a.harness, a.model, a.archived
              FROM studio_thread_participants p
              LEFT JOIN studio_agents a ON a.site_id = $2 AND a.address = p.address
-             WHERE p.thread_id = $1",
+             WHERE p.thread_id = $1
+               AND (a.address IS NULL OR a.origin_thread_id IS NULL OR a.origin_thread_id = '' OR a.origin_thread_id = p.thread_id)",
         )
         .bind(thread_id)
         .bind(self.site_id())
@@ -10108,7 +10335,10 @@ impl FederationEngine {
 
         let mut tx = self.db.begin_write().await?;
         let next_agent = match raw_opt {
-            Some(raw) => Some(self.validate_local_active_agent_tx(&mut *tx, raw).await?),
+            Some(raw) => Some(
+                self.ensure_agent_belongs_to_thread_tx(&mut *tx, raw, thread_id, true)
+                    .await?,
+            ),
             None => None,
         };
 
@@ -10569,7 +10799,10 @@ impl FederationEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(addr) => Some(self.validate_local_active_agent_tx(&mut *tx, addr).await?),
+            Some(addr) => Some(
+                self.ensure_agent_belongs_to_thread_tx(&mut *tx, addr, thread_id, true)
+                    .await?,
+            ),
             None => self.resolve_effective_summary_agent_tx(&mut *tx, &thread).await?,
         };
 
@@ -10801,14 +11034,20 @@ impl FederationEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(addr) => self.validate_local_active_agent_tx(&mut *tx, addr).await?,
+            Some(addr) => {
+                self.ensure_agent_belongs_to_thread_tx(&mut *tx, addr, thread_id, true)
+                    .await?
+            }
             None => match existing
                 .agent_address
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(addr) => match self.validate_local_active_agent_tx(&mut *tx, addr).await {
+                Some(addr) => match self
+                    .ensure_agent_belongs_to_thread_tx(&mut *tx, addr, thread_id, true)
+                    .await
+                {
                     Ok(valid) => valid,
                     Err(_) => self
                         .resolve_effective_summary_agent_tx(&mut *tx, &thread)
@@ -11347,8 +11586,14 @@ impl FederationEngine {
             != 0;
 
         let target_addr = if is_agent {
-            self.validate_local_active_agent_tx(&mut *tx, &target_parsed.as_canonical())
-                .await?
+            let bind = req.subscribed.unwrap_or(true);
+            self.ensure_agent_belongs_to_thread_tx(
+                &mut *tx,
+                &target_parsed.as_canonical(),
+                thread_id,
+                bind,
+            )
+            .await?
         } else {
             let row = sqlx::query(
                 "SELECT address, archived FROM fed_users
@@ -12486,6 +12731,32 @@ impl FederationEngine {
             }
             return self.is_site_admin_async(viewer).await;
         }
+        if matches!(
+            ev.kind.as_str(),
+            "spawn_request_created" | "spawn_request_decided"
+        ) && ev.thread_id.is_none()
+        {
+            if self.is_site_admin_async(viewer).await? {
+                return Ok(true);
+            }
+            if let Some(req_addr) = ev
+                .payload
+                .get("spawnRequest")
+                .and_then(|sr| sr.get("requesterAddress"))
+                .and_then(Value::as_str)
+                && let Some(creator) = sqlx::query_scalar::<_, String>(
+                    "SELECT creator_address FROM studio_agents WHERE site_id = $1 AND address = $2",
+                )
+                .bind(self.site_id())
+                .bind(req_addr)
+                .fetch_optional(self.db.pool())
+                .await?
+                && let Ok(parsed_creator) = Address::from_str(&creator)
+            {
+                return Ok(same_account_id(&parsed_creator, &viewer.address));
+            }
+            return Ok(false);
+        }
         let access = self
             .studio_read_access(viewer, ev.thread_id.as_deref(), ev.project_id.as_deref())
             .await?;
@@ -12920,6 +13191,1151 @@ impl FederationEngine {
             &serde_json::to_value(&updated).unwrap_or(Value::Null),
         );
         Ok(updated)
+    }
+
+    // ========================================================================
+    // Agent-Requested Spawn & Human Approval Flow
+    // ========================================================================
+
+    fn row_to_spawn_request_dto(row: &sqlx::sqlite::SqliteRow) -> SpawnRequestDto {
+        SpawnRequestDto {
+            id: row.get(0),
+            site_id: row.get(1),
+            thread_id: row.get(2),
+            triggered_by_seq: row.get(3),
+            requester_address: row.get(4),
+            worker_address: row.get(5),
+            harness: row.get(6),
+            model: row.get(7),
+            reasoning_effort: row.get(8),
+            sandbox_mode: row.get(9),
+            requested_name: row.get(10),
+            reason: row.get(11),
+            initial_prompt: row.get(12),
+            status: row.get(13),
+            spawned_agent_address: row.get(14),
+            decided_by: row.get(15),
+            decided_at: row.get(16),
+            decision_note: row.get(17),
+            created_at: row.get(18),
+            updated_at: row.get(19),
+        }
+    }
+
+    fn resolve_worker_for_spawn_request<'a>(
+        &self,
+        resources: &'a [WorkerResourceDto],
+        worker_address: Option<&str>,
+        harness: Option<&str>,
+    ) -> FedResult<&'a WorkerResourceDto> {
+        let w_raw = worker_address.map(str::trim).filter(|s| !s.is_empty());
+        let h_raw = harness.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(w) = w_raw {
+            return resources
+                .iter()
+                .find(|r| r.address.eq_ignore_ascii_case(w) || r.name.eq_ignore_ascii_case(w))
+                .ok_or_else(|| {
+                    FedError::BadRequest(format!("Worker resource '{w}' not found"))
+                });
+        }
+        if let Some(h) = h_raw {
+            if h.contains('@') {
+                return resources
+                    .iter()
+                    .find(|r| r.address.eq_ignore_ascii_case(h))
+                    .ok_or_else(|| {
+                        FedError::BadRequest(format!("Worker resource '{h}' not found"))
+                    });
+            }
+            if let Some(local) = resources.iter().find(|r| {
+                r.site == self.site_id()
+                    && (r.harness.eq_ignore_ascii_case(h) || r.name.eq_ignore_ascii_case(h))
+            }) {
+                return Ok(local);
+            }
+            return resources
+                .iter()
+                .find(|r| r.harness.eq_ignore_ascii_case(h) || r.name.eq_ignore_ascii_case(h))
+                .ok_or_else(|| {
+                    FedError::BadRequest(format!("No worker resource available for harness '{h}'"))
+                });
+        }
+        Err(FedError::BadRequest(
+            "Either workerAddress or harness is required".into(),
+        ))
+    }
+
+    async fn resolve_requester_creator_actor(&self, requester_addr: &str, fallback: &Actor) -> Actor {
+        let creator_opt: Option<String> = sqlx::query_scalar(
+            "SELECT creator_address FROM studio_agents WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(requester_addr)
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()
+        .flatten();
+        if let Some(creator_str) = creator_opt
+            && let Ok(parsed) = Address::from_str(&creator_str)
+            && let Ok(Some(row)) = sqlx::query(
+                "SELECT id, archived FROM fed_users WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(parsed.as_canonical())
+            .fetch_optional(self.db.pool())
+            .await
+            && row.get::<i64, _>(1) == 0
+        {
+            return Actor {
+                address: parsed,
+                is_human: true,
+                user_id: Uuid::parse_str(row.get::<&str, _>(0)).ok(),
+            };
+        }
+        fallback.clone()
+    }
+
+    pub async fn create_agent_spawn_request(
+        &self,
+        actor: &Actor,
+        attempt_ctx: &crate::federation::worker_api::AttemptTokenContext,
+        req: CreateAgentSpawnReq,
+        workers: Option<&WorkerSupervisorSnapshot>,
+        idempotency_key: Option<&str>,
+    ) -> FedResult<SpawnRequestDto> {
+        if actor.is_human {
+            return Err(FedError::Forbidden(
+                "Agent spawn requests require an agent attempt token".into(),
+            ));
+        }
+        if attempt_ctx.read_only {
+            return Err(FedError::Forbidden(
+                "Agent spawn requests are disabled for read-only turns".into(),
+            ));
+        }
+
+        let effective_idem = match (
+            validate_idempotency_key_header(idempotency_key)?,
+            validate_idempotency_key_header(req.idempotency_key.as_deref())?,
+        ) {
+            (Some(h), Some(b)) if h != b => {
+                return Err(FedError::BadRequest(
+                    "Idempotency-Key header conflicts with body idempotencyKey".into(),
+                ));
+            }
+            (Some(h), _) => Some(h),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let resources = self.list_studio_worker_resources(workers).await?;
+        let worker_res = self.resolve_worker_for_spawn_request(
+            &resources,
+            req.worker_address.as_deref(),
+            req.harness.as_deref(),
+        )?;
+
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| worker_res.default_model.clone())
+            .unwrap_or_default();
+        let reasoning_effort = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_default();
+
+        if !worker_res.models.is_empty() {
+            let matched = worker_res
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(&model))
+                .ok_or_else(|| {
+                    FedError::BadRequest(format!(
+                        "Model '{model}' is not reported by worker '{}'",
+                        worker_res.harness
+                    ))
+                })?;
+            if !reasoning_effort.is_empty()
+                && !matched.reasoning_efforts.is_empty()
+                && !matched
+                    .reasoning_efforts
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&reasoning_effort))
+            {
+                return Err(FedError::BadRequest(format!(
+                    "Reasoning effort '{reasoning_effort}' is not supported for model '{}' on worker '{}'",
+                    matched.id, worker_res.harness
+                )));
+            }
+        }
+
+        let sandbox_mode = normalize_agent_permission_opt(req.sandbox_mode.as_deref())?
+            .unwrap_or_default();
+        let requested_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => validate_explicit_agent_name(raw)?,
+            None => String::new(),
+        };
+        let reason = req.reason.as_deref().unwrap_or("").trim().to_owned();
+        let initial_prompt = req
+            .initial_prompt
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+
+        let requester_addr = actor.address.as_canonical();
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
+        let endpoint = "/fed/v1/agent/spawn-requests";
+        let actor_key = actor_idempotency_key(actor);
+        let intent_hash = canonical_hash(&json!({
+            "harness": worker_res.harness,
+            "initial_prompt": initial_prompt,
+            "model": model,
+            "name": requested_name,
+            "reason": reason,
+            "reasoning_effort": reasoning_effort,
+            "requester": requester_addr,
+            "sandbox_mode": sandbox_mode,
+            "worker_address": worker_res.address,
+        }))
+        .map_err(FedError::Internal)?;
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(ref key) = effective_idem
+            && let Some(row) = sqlx::query(
+                "SELECT intent_hash, response_json FROM fed_idempotency_keys
+                 WHERE site_id = $1 AND actor_key = $2 AND endpoint = $3 AND idempotency_key = $4
+                   AND expires_at > $5",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(endpoint)
+            .bind(key)
+            .bind(now_ms)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let stored_hash: String = row.get(0);
+            if stored_hash != intent_hash {
+                return Err(FedError::conflict(
+                    "Idempotency-Key reused with different spawn request payload",
+                ));
+            }
+            let cached: SpawnRequestDto = serde_json::from_str(row.get::<&str, _>(1))
+                .map_err(|e| FedError::Internal(e.into()))?;
+            return Ok(cached);
+        }
+
+        let thread_id = match attempt_ctx.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => Some(tid.to_owned()),
+            None => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT NULLIF(TRIM(origin_thread_id), '')
+                 FROM studio_agents
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&requester_addr)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten(),
+        };
+
+        let request_id = format!("spw-{}", Uuid::new_v4().simple());
+        let turn_id_str = attempt_ctx.turn_id.to_string();
+        sqlx::query(
+            "INSERT INTO studio_agent_spawn_requests (
+                id, site_id, thread_id, triggered_by_seq, requester_address, requester_turn_id,
+                worker_address, harness, model, reasoning_effort, sandbox_mode,
+                requested_name, reason, initial_prompt, status, created_at, updated_at
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11,
+                $12, $13, $14, 'pending', $15, $15
+             )",
+        )
+        .bind(&request_id)
+        .bind(self.site_id())
+        .bind(&thread_id)
+        .bind(attempt_ctx.post_seq)
+        .bind(&requester_addr)
+        .bind(&turn_id_str)
+        .bind(&worker_res.address)
+        .bind(&worker_res.harness)
+        .bind(&model)
+        .bind(&reasoning_effort)
+        .bind(&sandbox_mode)
+        .bind(&requested_name)
+        .bind(&reason)
+        .bind(&initial_prompt)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        let mut project_id: Option<String> = None;
+        if let Some(ref tid) = thread_id
+            && let Some(p_opt) = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT project_id FROM studio_threads WHERE site_id = $1 AND id = $2",
+            )
+            .bind(self.site_id())
+            .bind(tid)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            project_id = p_opt;
+            let detail = [
+                (!model.is_empty()).then(|| format!("model: {model}")),
+                (!reasoning_effort.is_empty()).then(|| format!("effort: {reasoning_effort}")),
+                (!reason.is_empty()).then(|| reason.clone()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            sqlx::query(
+                "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(format!("ev-{}", short_hex(8)))
+            .bind(tid)
+            .bind(&requester_addr)
+            .bind(format!("Requested approval to spawn {} agent", worker_res.harness))
+            .bind((!detail.is_empty()).then_some(detail))
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let dto = SpawnRequestDto {
+            id: request_id.clone(),
+            site_id: self.site_id().to_owned(),
+            thread_id: thread_id.clone(),
+            triggered_by_seq: attempt_ctx.post_seq,
+            requester_address: requester_addr.clone(),
+            worker_address: worker_res.address.clone(),
+            harness: worker_res.harness.clone(),
+            model,
+            reasoning_effort,
+            sandbox_mode,
+            requested_name,
+            reason,
+            initial_prompt,
+            status: "pending".into(),
+            spawned_agent_address: None,
+            decided_by: None,
+            decided_at: None,
+            decision_note: None,
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        };
+
+        if let Some(ref key) = effective_idem {
+            let resp_json = to_json(&dto)?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO fed_idempotency_keys
+                    (site_id, actor_key, endpoint, idempotency_key, intent_hash, status_code, response_json, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, 202, $6, $7)",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(endpoint)
+            .bind(key)
+            .bind(&intent_hash)
+            .bind(&resp_json)
+            .bind(now_ms + 86_400_000)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+
+        self.publish_studio_event(
+            "spawn_request_created",
+            thread_id.as_deref(),
+            project_id.as_deref(),
+            &json!({ "spawnRequest": dto, "threadId": thread_id }),
+        );
+        Ok(dto)
+    }
+
+    pub async fn list_agent_spawn_requests_for_agent(
+        &self,
+        actor: &Actor,
+    ) -> FedResult<Vec<SpawnRequestDto>> {
+        if actor.is_human {
+            return Err(FedError::Forbidden(
+                "Endpoint requires an agent attempt token".into(),
+            ));
+        }
+        let rows = sqlx::query(
+            "SELECT id, site_id, thread_id, triggered_by_seq, requester_address,
+                    worker_address, harness, model, reasoning_effort, sandbox_mode,
+                    requested_name, reason, initial_prompt, status, spawned_agent_address,
+                    decided_by, decided_at, decision_note, created_at, updated_at
+             FROM studio_agent_spawn_requests
+             WHERE site_id = $1 AND requester_address = $2
+             ORDER BY created_at DESC
+             LIMIT 50",
+        )
+        .bind(self.site_id())
+        .bind(actor.address.as_canonical())
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows.iter().map(Self::row_to_spawn_request_dto).collect())
+    }
+
+    pub async fn get_agent_spawn_request_for_agent(
+        &self,
+        actor: &Actor,
+        request_id: &str,
+    ) -> FedResult<SpawnRequestDto> {
+        if actor.is_human {
+            return Err(FedError::Forbidden(
+                "Endpoint requires an agent attempt token".into(),
+            ));
+        }
+        let row = sqlx::query(
+            "SELECT id, site_id, thread_id, triggered_by_seq, requester_address,
+                    worker_address, harness, model, reasoning_effort, sandbox_mode,
+                    requested_name, reason, initial_prompt, status, spawned_agent_address,
+                    decided_by, decided_at, decision_note, created_at, updated_at
+             FROM studio_agent_spawn_requests
+             WHERE site_id = $1 AND id = $2 AND requester_address = $3",
+        )
+        .bind(self.site_id())
+        .bind(request_id.trim())
+        .bind(actor.address.as_canonical())
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Spawn request '{request_id}' not found")))?;
+        Ok(Self::row_to_spawn_request_dto(&row))
+    }
+
+    pub async fn list_studio_spawn_requests(
+        &self,
+        viewer: &Actor,
+    ) -> FedResult<Vec<SpawnRequestDto>> {
+        if !viewer.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans may list studio spawn requests".into(),
+            ));
+        }
+        let threads = self.list_visible_threads(viewer).await?;
+        let visible_tids: HashSet<String> = threads.into_iter().map(|t| t.id).collect();
+        let is_admin = self.is_site_admin_async(viewer).await?;
+        let viewer_addr = viewer.address.as_canonical();
+
+        let rows = sqlx::query(
+            "SELECT r.id, r.site_id, r.thread_id, r.triggered_by_seq, r.requester_address,
+                    r.worker_address, r.harness, r.model, r.reasoning_effort, r.sandbox_mode,
+                    r.requested_name, r.reason, r.initial_prompt, r.status, r.spawned_agent_address,
+                    r.decided_by, r.decided_at, r.decision_note, r.created_at, r.updated_at,
+                    a.creator_address
+             FROM studio_agent_spawn_requests r
+             LEFT JOIN studio_agents a
+               ON a.site_id = r.site_id AND a.address = r.requester_address
+             WHERE r.site_id = $1
+             ORDER BY r.created_at DESC",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let sr = Self::row_to_spawn_request_dto(&r);
+            let allowed = if let Some(ref tid) = sr.thread_id {
+                visible_tids.contains(tid)
+            } else {
+                is_admin
+                    || r.get::<Option<String>, _>(20)
+                        .as_deref()
+                        .and_then(|s| Address::from_str(s).ok())
+                        .is_some_and(|c| same_account_id(&c, &viewer.address))
+                    || sr.decided_by.as_deref() == Some(viewer_addr.as_str())
+            };
+            if allowed {
+                out.push(sr);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn decide_studio_spawn_request(
+        &self,
+        actor: &Actor,
+        request_id: &str,
+        req: DecideSpawnRequestReq,
+        workers: Option<&WorkerSupervisorSnapshot>,
+    ) -> FedResult<Value> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans may approve or reject spawn requests".into(),
+            ));
+        }
+        let action = req.action.trim().to_ascii_lowercase();
+        if !matches!(action.as_str(), "approve" | "reject") {
+            return Err(FedError::BadRequest(format!(
+                "Invalid action '{}' (expected 'approve' or 'reject')",
+                req.action
+            )));
+        }
+
+        let row = sqlx::query(
+            "SELECT id, site_id, thread_id, triggered_by_seq, requester_address,
+                    worker_address, harness, model, reasoning_effort, sandbox_mode,
+                    requested_name, reason, initial_prompt, status, spawned_agent_address,
+                    decided_by, decided_at, decision_note, created_at, updated_at
+             FROM studio_agent_spawn_requests
+             WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(request_id.trim())
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Spawn request '{request_id}' not found")))?;
+        let sr = Self::row_to_spawn_request_dto(&row);
+        if sr.status != "pending" {
+            return Err(FedError::conflict(format!(
+                "Spawn request '{}' is already '{}'",
+                sr.id, sr.status
+            )));
+        }
+
+        let thread_opt = if let Some(ref tid) = sr.thread_id {
+            let th = self.hydrate_thread(tid).await?;
+            let (_, can_talk, _) = self.check_thread_access(&th, actor).await?;
+            if !can_talk {
+                return Err(FedError::Forbidden(
+                    "No talk permission to decide spawn request in this thread".into(),
+                ));
+            }
+            Some(th)
+        } else {
+            let is_admin = self.is_site_admin_async(actor).await?;
+            let req_creator = self
+                .resolve_requester_creator_actor(&sr.requester_address, actor)
+                .await;
+            if !is_admin && !same_account_id(&req_creator.address, &actor.address) {
+                return Err(FedError::Forbidden(
+                    "Only the agent creator or a site admin may decide this spawn request".into(),
+                ));
+            }
+            None
+        };
+
+        let now_dt = Utc::now();
+        let now_str = dt_to_iso(now_dt);
+        let actor_addr = actor.address.as_canonical();
+        let decision_note = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let req_creator_actor = self
+            .resolve_requester_creator_actor(&sr.requester_address, actor)
+            .await;
+
+        let mut spawned_identity: Option<StudioIdentityDto> = None;
+        let mut wake_harnesses: Vec<String> = Vec::new();
+        let mut sse_events: Vec<(String, Option<String>, Option<String>, Value)> = Vec::new();
+
+        if action == "approve" {
+            let eff_worker = req
+                .worker_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sr.worker_address)
+                .to_owned();
+            let eff_model = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| (!sr.model.is_empty()).then(|| sr.model.clone()));
+            let eff_effort = req
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| (!sr.reasoning_effort.is_empty()).then(|| sr.reasoning_effort.clone()));
+            let eff_sandbox = req
+                .sandbox_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| (!sr.sandbox_mode.is_empty()).then(|| sr.sandbox_mode.clone()));
+            let eff_name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| (!sr.requested_name.is_empty()).then(|| sr.requested_name.clone()));
+
+            let mut allow_list = vec![actor_addr.clone()];
+            if !sr.requester_address.is_empty() && sr.requester_address != actor_addr {
+                allow_list.push(sr.requester_address.clone());
+            }
+            let target_worker_site = Address::from_str(&eff_worker)
+                .map(|a| a.site)
+                .unwrap_or_else(|_| self.site_id().to_owned());
+            let access_mode = if actor.address.site == self.site_id() && target_worker_site == self.site_id() {
+                "local"
+            } else {
+                "mesh"
+            };
+            let spawned = self
+                .spawn_studio_agent(
+                    actor,
+                    SpawnAgentReq {
+                        name: eff_name,
+                        display_name: None,
+                        worker_address: eff_worker,
+                        model: eff_model,
+                        reasoning_effort: eff_effort,
+                        sandbox_mode: eff_sandbox,
+                        origin_thread_id: sr.thread_id.clone(),
+                        initial_policy: Some(AgentPolicyRule {
+                            agent_address: String::new(),
+                            access_mode: access_mode.into(),
+                            allow: allow_list,
+                            hold: Vec::new(),
+                            approvers: vec![actor_addr.clone()],
+                            sharable: true,
+                            unmatched_action: "hold".into(),
+                        }),
+                        account_slot_id: req.account_slot_id.clone(),
+                        sponsored_by: None,
+                    },
+                    workers,
+                )
+                .await?;
+
+            let approval_id = format!("ap-{}", short_hex(8));
+            let reason_text = if sr.reason.is_empty() {
+                format!("Agent spawn request ({})", sr.harness)
+            } else {
+                sr.reason.clone()
+            };
+
+            let req_ident_opt = self
+                .list_studio_identities(workers)
+                .await?
+                .into_iter()
+                .find(|i| !i.archived && i.site == self.site_id() && i.address == sr.requester_address);
+
+            let mut tx = self.db.begin_write().await?;
+            let updated_rows = sqlx::query(
+                "UPDATE studio_agent_spawn_requests
+                 SET status = 'approved',
+                     spawned_agent_address = $3,
+                     decided_by = $4,
+                     decided_at = $5,
+                     decision_note = $6,
+                     updated_at = $5
+                 WHERE site_id = $1 AND id = $2 AND status = 'pending'",
+            )
+            .bind(self.site_id())
+            .bind(&sr.id)
+            .bind(&spawned.address)
+            .bind(&actor_addr)
+            .bind(&now_str)
+            .bind(&decision_note)
+            .execute(&mut *tx)
+            .await?;
+            if updated_rows.rows_affected() == 0 {
+                drop(tx);
+                let _ = self.delete_studio_agent(actor, &spawned.address).await;
+                return Err(FedError::conflict(format!(
+                    "Spawn request '{}' is no longer pending",
+                    sr.id
+                )));
+            }
+
+            sqlx::query(
+                "INSERT INTO studio_approval_history
+                    (id, site_id, hold_id, thread_id, resource_address, requester_address,
+                     approver_address, decision, policy_applied, reason, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved', NULL, $8, $9)",
+            )
+            .bind(&approval_id)
+            .bind(self.site_id())
+            .bind(&sr.id)
+            .bind(&sr.thread_id)
+            .bind(&spawned.address)
+            .bind(&sr.requester_address)
+            .bind(&actor_addr)
+            .bind(&reason_text)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+
+            if let Some(ref th) = thread_opt {
+                sqlx::query(
+                    "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(format!("ev-{}", short_hex(8)))
+                .bind(&th.id)
+                .bind(&actor_addr)
+                .bind(format!(
+                    "Approved spawn request and created @{}",
+                    visible_identity_addr(&spawned.address)
+                ))
+                .bind(decision_note.clone())
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+
+                let initial_prompt = sr.initial_prompt.trim();
+                let is_local_spawn = spawned.site == self.site_id();
+                if is_local_spawn && !initial_prompt.is_empty() && th.status == "open" {
+                    let next_seq: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(MAX(seq), 0) + 1
+                         FROM studio_thread_posts
+                         WHERE thread_id = $1",
+                    )
+                    .bind(&th.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let already_mentioned = parse_studio_mentions_v2(
+                        initial_prompt,
+                        std::slice::from_ref(&spawned),
+                        std::slice::from_ref(&spawned),
+                    )
+                    .iter()
+                    .any(|a| a == &spawned.address);
+                    let post_body = if already_mentioned {
+                        initial_prompt.to_owned()
+                    } else {
+                        format!("@{} {}", spawned.address, initial_prompt)
+                    };
+                    let post_id = format!("msg-{}", short_hex(8));
+                    sqlx::query(
+                        "INSERT INTO studio_thread_posts
+                            (id, thread_id, seq, author, in_reply_to, body,
+                             mentions_json, attachments_json, triggered_runs_json, created_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, '[]', '[]', $8)",
+                    )
+                    .bind(&post_id)
+                    .bind(&th.id)
+                    .bind(next_seq)
+                    .bind(&sr.requester_address)
+                    .bind(sr.triggered_by_seq)
+                    .bind(&post_body)
+                    .bind(to_json(&vec![spawned.address.clone()])?)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+
+                    sqlx::query(
+                        "UPDATE studio_threads SET updated_at = $3 WHERE site_id = $1 AND id = $2",
+                    )
+                    .bind(self.site_id())
+                    .bind(&th.id)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+
+                    // Notify subscribed human participants except the approving actor.
+                    let part_rows = sqlx::query(
+                        "SELECT p.address
+                         FROM studio_thread_participants p
+                         JOIN fed_users u ON u.site_id = $2 AND u.address = p.address
+                         WHERE p.thread_id = $1 AND p.subscribed = 1 AND u.archived = 0",
+                    )
+                    .bind(&th.id)
+                    .bind(self.site_id())
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for pr in part_rows {
+                        let h_addr: String = pr.get(0);
+                        if h_addr == actor_addr {
+                            continue;
+                        }
+                        sqlx::query(
+                            "INSERT INTO studio_thread_post_receipts
+                                (thread_id, post_seq, viewer_address, unread, unhandled_mention)
+                             VALUES ($1, $2, $3, 1, 0)
+                             ON CONFLICT (thread_id, post_seq, viewer_address) DO UPDATE SET unread = 1",
+                        )
+                        .bind(&th.id)
+                        .bind(next_seq)
+                        .bind(&h_addr)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+
+                    let mut id_by_addr = HashMap::new();
+                    id_by_addr.insert(spawned.address.clone(), spawned.clone());
+                    let targets = vec![(spawned.address.clone(), true)];
+                    let (harnesses, wake_sse) = self
+                        .dispatch_studio_wakes_tx(
+                            &mut *tx,
+                            actor,
+                            th,
+                            next_seq,
+                            sr.triggered_by_seq,
+                            &post_body,
+                            false,
+                            0,
+                            &targets,
+                            &id_by_addr,
+                            &[],
+                            now_dt,
+                        )
+                        .await?;
+                    wake_harnesses.extend(harnesses);
+                    sse_events.extend(wake_sse);
+                    sse_events.push((
+                        "post_created".into(),
+                        Some(th.id.clone()),
+                        th.project_id.clone(),
+                        json!({ "threadId": th.id, "seq": next_seq }),
+                    ));
+                } else if th.status == "open" {
+                    // Wake requesting agent in-thread with the approved spawned agent address.
+                    if let Some(req_ident) = req_ident_opt {
+                        let max_seq: i64 = sqlx::query_scalar(
+                            "SELECT COALESCE(MAX(seq), 1) FROM studio_thread_posts WHERE thread_id = $1",
+                        )
+                        .bind(&th.id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        let anchor_seq = sr.triggered_by_seq.unwrap_or(max_seq).max(1);
+                        let remote_note = if !is_local_spawn && !initial_prompt.is_empty() {
+                            " Initial prompt has been dispatched to the remote agent."
+                        } else {
+                            ""
+                        };
+                        let wake_body = format!(
+                            "Spawn request {} was approved by @{}. Spawned agent: @{} (harness: {}, model: {}).{}",
+                            sr.id,
+                            visible_identity_addr(&actor_addr),
+                            spawned.address,
+                            spawned.harness.as_deref().unwrap_or(&sr.harness),
+                            spawned.model.as_deref().unwrap_or(&sr.model),
+                            remote_note,
+                        );
+                        let mut id_by_addr = HashMap::new();
+                        id_by_addr.insert(req_ident.address.clone(), req_ident.clone());
+                        let targets = vec![(req_ident.address.clone(), true)];
+                        let (harnesses, wake_sse) = self
+                            .dispatch_studio_wakes_tx(
+                                &mut *tx,
+                                &req_creator_actor,
+                                th,
+                                anchor_seq,
+                                sr.triggered_by_seq,
+                                &wake_body,
+                                false,
+                                0,
+                                &targets,
+                                &id_by_addr,
+                                &[],
+                                now_dt,
+                            )
+                            .await?;
+                        wake_harnesses.extend(harnesses);
+                        sse_events.extend(wake_sse);
+                    }
+                }
+            }
+            tx.commit().await?;
+
+            // If remote spawn + initial_prompt, OR standalone (no thread_id), send direct mail.
+            let initial_prompt = sr.initial_prompt.trim();
+            if let Ok(spawned_parsed) = Address::from_str(&spawned.address) {
+                let is_remote = spawned.site != self.site_id();
+                if (thread_opt.is_none() || is_remote) && !initial_prompt.is_empty() {
+                    let _ = self
+                        .submit_message(
+                            actor,
+                            crate::federation::mail::SubmitMessageRequest {
+                                to: vec![spawned_parsed.clone()],
+                                cc: Vec::new(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                expires_at: None,
+                                kind: crate::federation::types::MessageKind::JobRequest,
+                                payload: crate::federation::types::Payload {
+                                    text: initial_prompt.to_owned(),
+                                    model: spawned.model.clone(),
+                                    harness: spawned.harness.clone(),
+                                    outcome: None,
+                                    turn_id: None,
+                                    request_message_id: None,
+                                    metadata: Value::Object(Map::new()),
+                                },
+                                attachments: Vec::new(),
+                                attachment_refs: Vec::new(),
+                                hold_outbound: false,
+                                hold_reason: None,
+                                idempotency_key: Some(format!("spawn-init-{}", sr.id)),
+                            },
+                        )
+                        .await;
+                } else if thread_opt.is_none()
+                    && let Ok(req_parsed) = Address::from_str(&sr.requester_address)
+                {
+                    let _ = self
+                        .submit_message(
+                            &req_creator_actor,
+                            crate::federation::mail::SubmitMessageRequest {
+                                to: vec![req_parsed],
+                                cc: Vec::new(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                expires_at: None,
+                                kind: crate::federation::types::MessageKind::Message,
+                                payload: crate::federation::types::Payload {
+                                    text: format!(
+                                        "Spawn request {} was approved. New agent address: {}",
+                                        sr.id, spawned.address
+                                    ),
+                                    model: None,
+                                    harness: None,
+                                    outcome: None,
+                                    turn_id: None,
+                                    request_message_id: None,
+                                    metadata: Value::Object(Map::new()),
+                                },
+                                attachments: Vec::new(),
+                                attachment_refs: Vec::new(),
+                                hold_outbound: false,
+                                hold_reason: None,
+                                idempotency_key: Some(format!("spawn-ack-{}", sr.id)),
+                            },
+                        )
+                        .await;
+                }
+            }
+
+            spawned_identity = Some(spawned);
+        } else {
+            let approval_id = format!("ap-{}", short_hex(8));
+            let reason_text = decision_note
+                .clone()
+                .or_else(|| (!sr.reason.is_empty()).then(|| sr.reason.clone()))
+                .unwrap_or_else(|| format!("Rejected agent spawn request ({})", sr.harness));
+
+            let req_ident_opt = self
+                .list_studio_identities(workers)
+                .await?
+                .into_iter()
+                .find(|i| !i.archived && i.site == self.site_id() && i.address == sr.requester_address);
+
+            let mut tx = self.db.begin_write().await?;
+            let updated_rows = sqlx::query(
+                "UPDATE studio_agent_spawn_requests
+                 SET status = 'rejected',
+                     decided_by = $3,
+                     decided_at = $4,
+                     decision_note = $5,
+                     updated_at = $4
+                 WHERE site_id = $1 AND id = $2 AND status = 'pending'",
+            )
+            .bind(self.site_id())
+            .bind(&sr.id)
+            .bind(&actor_addr)
+            .bind(&now_str)
+            .bind(&decision_note)
+            .execute(&mut *tx)
+            .await?;
+            if updated_rows.rows_affected() == 0 {
+                return Err(FedError::conflict(format!(
+                    "Spawn request '{}' is no longer pending",
+                    sr.id
+                )));
+            }
+
+            sqlx::query(
+                "INSERT INTO studio_approval_history
+                    (id, site_id, hold_id, thread_id, resource_address, requester_address,
+                     approver_address, decision, policy_applied, reason, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'rejected', NULL, $8, $9)",
+            )
+            .bind(&approval_id)
+            .bind(self.site_id())
+            .bind(&sr.id)
+            .bind(&sr.thread_id)
+            .bind(&sr.worker_address)
+            .bind(&sr.requester_address)
+            .bind(&actor_addr)
+            .bind(&reason_text)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+
+            if let Some(ref th) = thread_opt {
+                sqlx::query(
+                    "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(format!("ev-{}", short_hex(8)))
+                .bind(&th.id)
+                .bind(&actor_addr)
+                .bind(format!("Rejected spawn request for {} agent", sr.harness))
+                .bind(decision_note.clone())
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+
+                if th.status == "open" {
+                    if let Some(req_ident) = req_ident_opt {
+                        let max_seq: i64 = sqlx::query_scalar(
+                            "SELECT COALESCE(MAX(seq), 1) FROM studio_thread_posts WHERE thread_id = $1",
+                        )
+                        .bind(&th.id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        let anchor_seq = sr.triggered_by_seq.unwrap_or(max_seq).max(1);
+                        let note_suffix = decision_note
+                            .as_deref()
+                            .map(|n| format!(" Reason: {n}"))
+                            .unwrap_or_default();
+                        let wake_body = format!(
+                            "Spawn request {} for harness '{}' was rejected by @{}.{}",
+                            sr.id,
+                            sr.harness,
+                            visible_identity_addr(&actor_addr),
+                            note_suffix,
+                        );
+                        let mut id_by_addr = HashMap::new();
+                        id_by_addr.insert(req_ident.address.clone(), req_ident.clone());
+                        let targets = vec![(req_ident.address.clone(), true)];
+                        let (harnesses, wake_sse) = self
+                            .dispatch_studio_wakes_tx(
+                                &mut *tx,
+                                &req_creator_actor,
+                                th,
+                                anchor_seq,
+                                sr.triggered_by_seq,
+                                &wake_body,
+                                false,
+                                0,
+                                &targets,
+                                &id_by_addr,
+                                &[],
+                                now_dt,
+                            )
+                            .await?;
+                        wake_harnesses.extend(harnesses);
+                        sse_events.extend(wake_sse);
+                    }
+                }
+            }
+            tx.commit().await?;
+
+            if thread_opt.is_none()
+                && let Ok(req_parsed) = Address::from_str(&sr.requester_address)
+            {
+                let note_suffix = decision_note
+                    .as_deref()
+                    .map(|n| format!(" Reason: {n}"))
+                    .unwrap_or_default();
+                let _ = self
+                    .submit_message(
+                        &req_creator_actor,
+                        crate::federation::mail::SubmitMessageRequest {
+                            to: vec![req_parsed],
+                            cc: Vec::new(),
+                            in_reply_to: None,
+                            references: Vec::new(),
+                            expires_at: None,
+                            kind: crate::federation::types::MessageKind::Message,
+                            payload: crate::federation::types::Payload {
+                                text: format!(
+                                    "Spawn request {} for harness '{}' was rejected by @{}.{}",
+                                    sr.id,
+                                    sr.harness,
+                                    visible_identity_addr(&actor_addr),
+                                    note_suffix,
+                                ),
+                                model: None,
+                                harness: None,
+                                outcome: None,
+                                turn_id: None,
+                                request_message_id: None,
+                                metadata: Value::Object(Map::new()),
+                            },
+                            attachments: Vec::new(),
+                            attachment_refs: Vec::new(),
+                            hold_outbound: false,
+                            hold_reason: None,
+                            idempotency_key: Some(format!("spawn-rej-{}", sr.id)),
+                        },
+                    )
+                    .await;
+            }
+        }
+
+        for h in &wake_harnesses {
+            self.notify_turn_queued_for_harness(h);
+        }
+        if !wake_harnesses.is_empty() {
+            self.refresh_deadline_timer();
+        }
+        for (kind, tid_opt, pid_opt, payload) in sse_events {
+            self.publish_studio_event(&kind, tid_opt.as_deref(), pid_opt.as_deref(), &payload);
+        }
+
+        let updated_row = sqlx::query(
+            "SELECT id, site_id, thread_id, triggered_by_seq, requester_address,
+                    worker_address, harness, model, reasoning_effort, sandbox_mode,
+                    requested_name, reason, initial_prompt, status, spawned_agent_address,
+                    decided_by, decided_at, decision_note, created_at, updated_at
+             FROM studio_agent_spawn_requests
+             WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(&sr.id)
+        .fetch_one(self.db.pool())
+        .await?;
+        let updated_sr = Self::row_to_spawn_request_dto(&updated_row);
+        let updated_thread = if let Some(ref tid) = updated_sr.thread_id {
+            self.hydrate_thread(tid).await.ok()
+        } else {
+            None
+        };
+        let approval_record = self
+            .list_approval_history(actor)
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|item| item.hold_id == updated_sr.id));
+
+        let payload = json!({
+            "spawnRequest": updated_sr,
+            "agent": spawned_identity,
+            "thread": updated_thread,
+            "approvalRecord": approval_record,
+        });
+        self.publish_studio_event(
+            "spawn_request_decided",
+            updated_sr.thread_id.as_deref(),
+            updated_thread.as_ref().and_then(|t| t.project_id.as_deref()),
+            &payload,
+        );
+
+        Ok(json!({
+            "spawnRequest": updated_sr,
+            "agent": spawned_identity,
+            "thread": updated_thread,
+        }))
     }
 }
 

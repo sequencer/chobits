@@ -7,7 +7,7 @@ import {
   INITIAL_WIKI_BY_PROJECT, INITIAL_WORKER_RESOURCES,
 } from '../__tests__/fixtures';
 import type {
-  ApprovalHistoryItem, Cronjob, CronjobRun, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
+  AgentSpawnRequest, ApprovalHistoryItem, Cronjob, CronjobRun, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
   Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretLease, SiteInfo, StudioTeam, Thread,
   ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
   WorkerResource, WorkspaceFile, WorkspaceGitRepo,
@@ -35,6 +35,7 @@ export interface DemoWorldState {
   threads: Thread[];
   wikiByProject: Record<string, ProjectWikiPage[]>;
   mailHolds: MailGateHold[];
+  spawnRequests?: AgentSpawnRequest[];
   mailGatePolicy: MailGatePolicy;
   userPinnedByViewer: Record<string, string[]>;
   userArchivedByViewer: Record<string, string[]>;
@@ -267,7 +268,7 @@ export function createInitialDemoWorldState(): DemoWorldState {
     workerAccounts: DEMO_INITIAL_WORKER_ACCOUNTS, teams: DEMO_INITIAL_TEAMS,
     cronjobs: [], cronjobRunsByJob: {}, secrets: [], secretLeasesBySecret: {}, secretAccessesBySecret: {},
     projects: INITIAL_PROJECTS, threads: enrichSeedThreads(structuredClone(INITIAL_THREADS), identities),
-    wikiByProject: INITIAL_WIKI_BY_PROJECT, mailHolds: INITIAL_MAIL_HOLDS, mailGatePolicy: INITIAL_MAIL_GATE_POLICY,
+    wikiByProject: INITIAL_WIKI_BY_PROJECT, mailHolds: INITIAL_MAIL_HOLDS, spawnRequests: [], mailGatePolicy: INITIAL_MAIL_GATE_POLICY,
     userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userArchivedByViewer: {}, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
     resourceShares: INITIAL_RESOURCE_SHARES, approvalHistory: INITIAL_APPROVAL_HISTORY,
     preferencesByViewer: { 'alice@laptop': { ...DEFAULT_PREFS } },
@@ -284,7 +285,7 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
     sites: state.sites, identities: state.identities, workerResources: state.workerResources,
     workerAccounts: state.workerAccounts.map((s) => computeAccountSlotForViewer(s, viewer, teams, isSiteAdmin)),
     teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,
-    mailHolds: state.mailHolds, mailGatePolicy: state.mailGatePolicy,
+    mailHolds: state.mailHolds, spawnRequests: state.spawnRequests ?? [], mailGatePolicy: state.mailGatePolicy,
     userPinnedThreads: state.userPinnedByViewer[viewer] ?? [], userPinnedByViewer: state.userPinnedByViewer,
     userArchivedThreads: state.userArchivedByViewer[viewer] ?? [], userArchivedByViewer: state.userArchivedByViewer,
     userThreadDrafts: state.userThreadDraftsByViewer[viewer] ?? [], userThreadDraftsByViewer: state.userThreadDraftsByViewer,

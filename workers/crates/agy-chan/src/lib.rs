@@ -7,7 +7,8 @@ use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer, HookEvent,
+    ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
+    HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer, HookEvent,
     HookResponder, HookSessionHandle, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, PtyConfig,
     PtySession, SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult,
     TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
@@ -16,12 +17,12 @@ use chobits_core::{
     build_sandboxed_command_for_slot, build_unavailable_balance_report, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, resolve_accounts_root, resolve_hook_relay_command, resolve_slot_home,
-    resolve_workspaces_root, sanitize_pty_prompt, sha256_hex, slot_home_has_credentials,
-    validate_slot_id, which, wipe_dir_contents_safe,
+    parse_agy_usage_json, realpath_best_effort, resolve_accounts_root, resolve_hook_relay_command,
+    resolve_slot_home, resolve_workspaces_root, sanitize_pty_prompt, sha256_hex,
+    slot_home_has_credentials, validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Valid reasoning effort hints accepted by `agy --effort`.
 pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgyModelFamily {
+    canonical_base: String,
+    efforts: Vec<String>,
+    default_effort: String,
+}
 
 fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
     let lower = model_id.trim().to_ascii_lowercase();
@@ -47,8 +55,104 @@ fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
     None
 }
 
-/// Parse `agy --output-format json models` (or TSV `agy models`) stdout into [`HarnessModelSpec`] items.
-pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
+fn strip_agy_label_effort_suffix(label: &str, suffix: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.ends_with(')')
+        && let Some(open_idx) = trimmed.rfind('(')
+    {
+        let inner = trimmed[open_idx + 1..trimmed.len() - 1].trim();
+        if inner.eq_ignore_ascii_case(suffix) {
+            let prefix = trimmed[..open_idx].trim();
+            if !prefix.is_empty() {
+                return prefix.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn choose_agy_default_effort(efforts: &[String], first_seen: &str) -> String {
+    for preferred in ["high", "medium"] {
+        if let Some(found) = efforts.iter().find(|e| e.as_str() == preferred) {
+            return found.clone();
+        }
+    }
+    first_seen.to_owned()
+}
+
+fn known_agy_suffixed_family_default(base_lower: &str) -> Option<&'static str> {
+    match base_lower {
+        "gemini-4-neon"
+        | "gemini-4-carbon"
+        | "gemini-helium"
+        | "gemini-4-hydrogen"
+        | "claude-opus-5-5"
+        | "claude-sonnet-5-5" => Some("high"),
+        _ => None,
+    }
+}
+
+fn resolve_agy_cli_model_and_effort(
+    model_hint: Option<&str>,
+    effort_hint: Option<&str>,
+    discovered: &HashMap<String, AgyModelFamily>,
+) -> (Option<String>, Option<String>) {
+    let Some(raw_model) = model_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, effort_hint.map(ToOwned::to_owned));
+    };
+
+    if let Some((base_lower, existing_suffix)) = split_agy_model_effort_suffix(raw_model) {
+        let base_orig = &raw_model[..raw_model.len() - existing_suffix.len() - 1];
+        let resolved = if let Some(req_eff) = effort_hint {
+            if req_eff.eq_ignore_ascii_case(&existing_suffix) {
+                raw_model.to_owned()
+            } else if let Some(fam) = discovered.get(&base_lower) {
+                if fam
+                    .efforts
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(req_eff))
+                {
+                    format!("{base_orig}-{}", req_eff.to_ascii_lowercase())
+                } else {
+                    raw_model.to_owned()
+                }
+            } else {
+                format!("{base_orig}-{}", req_eff.to_ascii_lowercase())
+            }
+        } else {
+            raw_model.to_owned()
+        };
+        return (Some(resolved), None);
+    }
+
+    let model_lower = raw_model.to_ascii_lowercase();
+    if let Some(fam) = discovered.get(&model_lower)
+        && !fam.efforts.is_empty()
+    {
+        let eff = effort_hint
+            .and_then(|req| {
+                fam.efforts
+                    .iter()
+                    .find(|e| e.eq_ignore_ascii_case(req))
+                    .cloned()
+            })
+            .unwrap_or_else(|| fam.default_effort.clone());
+        return (Some(format!("{}-{eff}", fam.canonical_base)), None);
+    }
+
+    if let Some(default_eff) = known_agy_suffixed_family_default(&model_lower) {
+        let eff = effort_hint
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| default_eff.to_owned());
+        return (Some(format!("{raw_model}-{eff}")), None);
+    }
+
+    (Some(raw_model.to_owned()), effort_hint.map(ToOwned::to_owned))
+}
+
+fn parse_agy_models_with_families(
+    raw: &str,
+) -> (Vec<HarnessModelSpec>, HashMap<String, AgyModelFamily>) {
     let mut raw_models: Vec<(String, Option<String>)> = Vec::new();
     let mut seen = HashSet::new();
 
@@ -109,41 +213,108 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
         }
     }
 
-    let mut family_efforts: HashMap<String, HashSet<String>> = HashMap::new();
-    for (id, _) in &raw_models {
-        if let Some((base, suffix)) = split_agy_model_effort_suffix(id) {
-            family_efforts.entry(base).or_default().insert(suffix);
+    struct FamilyAccum {
+        canonical_base: String,
+        display_name: Option<String>,
+        seen_suffixes: HashSet<String>,
+        first_suffix: Option<String>,
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut accum: HashMap<String, FamilyAccum> = HashMap::new();
+
+    for (id, display_name) in raw_models {
+        if let Some((base_lower, suffix)) = split_agy_model_effort_suffix(&id) {
+            let base_orig = id[..id.len() - suffix.len() - 1].to_owned();
+            let clean_label = display_name
+                .as_deref()
+                .map(|l| strip_agy_label_effort_suffix(l, &suffix))
+                .filter(|s| !s.is_empty());
+            let entry = accum.entry(base_lower.clone()).or_insert_with(|| {
+                order.push(base_lower);
+                FamilyAccum {
+                    canonical_base: base_orig,
+                    display_name: None,
+                    seen_suffixes: HashSet::new(),
+                    first_suffix: None,
+                }
+            });
+            if entry.display_name.is_none() {
+                entry.display_name = clean_label;
+            }
+            if entry.first_suffix.is_none() {
+                entry.first_suffix = Some(suffix.clone());
+            }
+            entry.seen_suffixes.insert(suffix);
+        } else {
+            let key = id.to_ascii_lowercase();
+            let entry = accum.entry(key.clone()).or_insert_with(|| {
+                order.push(key);
+                FamilyAccum {
+                    canonical_base: id.clone(),
+                    display_name: None,
+                    seen_suffixes: HashSet::new(),
+                    first_suffix: None,
+                }
+            });
+            entry.canonical_base = id;
+            if let Some(lbl) = display_name {
+                entry.display_name = Some(lbl);
+            }
         }
     }
 
-    let mut out = Vec::with_capacity(raw_models.len());
-    for (id, display_name) in raw_models {
-        let (reasoning_efforts, default_reasoning_effort) =
-            if let Some((base, suffix)) = split_agy_model_effort_suffix(&id) {
-                let family = family_efforts.get(&base);
-                let efforts = match family {
-                    Some(set) if set.len() > 1 => VALID_AGY_EFFORTS
-                        .iter()
-                        .filter(|e| set.contains(**e))
-                        .map(|e| (*e).to_owned())
-                        .collect(),
-                    _ => vec![suffix.clone()],
-                };
-                (efforts, Some(suffix))
-            } else {
-                (Vec::new(), None)
-            };
-        out.push(HarnessModelSpec {
-            id,
-            display_name,
-            is_default: false,
-            reasoning_efforts,
-            default_reasoning_effort,
-        });
+    let mut out = Vec::with_capacity(order.len());
+    let mut families: HashMap<String, AgyModelFamily> = HashMap::new();
+
+    for key in order {
+        let Some(entry) = accum.remove(&key) else {
+            continue;
+        };
+        if entry.seen_suffixes.is_empty() {
+            out.push(HarnessModelSpec {
+                id: entry.canonical_base,
+                display_name: entry.display_name,
+                is_default: false,
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+            });
+        } else {
+            let efforts: Vec<String> = VALID_AGY_EFFORTS
+                .iter()
+                .filter(|e| entry.seen_suffixes.contains(**e))
+                .map(|e| (*e).to_owned())
+                .collect();
+            let first_seen = entry
+                .first_suffix
+                .as_deref()
+                .unwrap_or_else(|| efforts[0].as_str());
+            let default_effort = choose_agy_default_effort(&efforts, first_seen);
+            families.insert(
+                key,
+                AgyModelFamily {
+                    canonical_base: entry.canonical_base.clone(),
+                    efforts: efforts.clone(),
+                    default_effort: default_effort.clone(),
+                },
+            );
+            out.push(HarnessModelSpec {
+                id: entry.canonical_base,
+                display_name: entry.display_name,
+                is_default: false,
+                reasoning_efforts: efforts,
+                default_reasoning_effort: Some(default_effort),
+            });
+        }
     }
 
     if !out.is_empty() && !out.iter().any(|m| m.is_default) {
         if let Some(preferred) = out
+            .iter_mut()
+            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon"))
+        {
+            preferred.is_default = true;
+        } else if let Some(preferred) = out
             .iter_mut()
             .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon-high"))
         {
@@ -152,7 +323,12 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
             out[0].is_default = true;
         }
     }
-    out
+    (out, families)
+}
+
+/// Parse `agy --output-format json models` (or TSV `agy models`) stdout into [`HarnessModelSpec`] items.
+pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
+    parse_agy_models_with_families(raw).0
 }
 
 const SESSION_LOST_MARKERS: &[&str] = &[
@@ -180,11 +356,14 @@ const READER_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const AGY_BRIDGE_PLUGIN_NAME: &str = "chobits-bridge";
+const AGY_WORKER_SETTINGS_FILENAME: &str = "worker-settings.json";
 const AGY_PTY_COLS: u16 = 120;
 const AGY_PTY_ROWS: u16 = 32;
 const AGY_PTY_SCROLLBACK: usize = 500;
+static AGY_SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 const COLD_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const AGY_MODAL_KEY_DELAY: Duration = Duration::from_millis(150);
+const MAX_FEEDBACK_DISMISS_ATTEMPTS: u8 = 3;
 const DEFAULT_PROMPT_START_TIMEOUT: Duration = Duration::from_secs(20);
 const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -830,11 +1009,13 @@ struct TurnCleanup<'a> {
     err_join: Option<JoinHandle<()>>,
     err_done: Option<mpsc::Receiver<()>>,
     btw_cleanup: Option<(String, String, Arc<Mutex<String>>, HashMap<String, String>)>,
+    _agent_turn_guard: Option<ActiveTurnGuard>,
 }
 
 impl Drop for TurnCleanup<'_> {
     fn drop(&mut self) {
         self.ctx.set_abort_handler(None);
+        self.ctx.set_steer_secret_sink(None);
         self.adapter.unregister_abort(self.abort_tok);
         if try_wait_proc_slot(&self.proc_slot).is_none() {
             terminate_proc_slot(&self.proc_slot);
@@ -987,6 +1168,85 @@ pub fn ensure_agy_bridge_plugin(home_dir: &Path) -> Result<PathBuf, WorkerError>
     Ok(plugin_dir)
 }
 
+/// Stage a worker-managed `worker-settings.json` inside `plugin_dir` to harden `agy` PTY TUI
+/// behavior without mutating the account's user-facing `settings.json`, merging `trusted_workspace`
+/// into `trustedWorkspaces` atomically.
+pub fn ensure_agy_worker_settings(
+    plugin_dir: &Path,
+    trusted_workspace: Option<&Path>,
+) -> Result<PathBuf, WorkerError> {
+    let _guard = lock_unpoisoned(&AGY_SETTINGS_WRITE_LOCK);
+    std::fs::create_dir_all(plugin_dir).map_err(|err| {
+        WorkerError::Config(format!(
+            "failed to create agy worker settings dir {}: {err}",
+            plugin_dir.display()
+        ))
+    })?;
+    let settings_path = plugin_dir.join(AGY_WORKER_SETTINGS_FILENAME);
+
+    let mut trusted_workspaces: BTreeSet<String> = BTreeSet::new();
+    if let Ok(existing_raw) = std::fs::read_to_string(&settings_path)
+        && let Ok(Value::Object(existing_map)) = serde_json::from_str::<Value>(&existing_raw)
+        && let Some(arr) = existing_map
+            .get("trustedWorkspaces")
+            .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    trusted_workspaces.insert(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(ws) = trusted_workspace {
+        let canon = realpath_best_effort(ws).to_string_lossy().into_owned();
+        let trimmed = canon.trim();
+        if !trimmed.is_empty() {
+            trusted_workspaces.insert(trimmed.to_owned());
+        }
+    }
+
+    let mut settings = Map::new();
+    settings.insert("agentViewOnStart".to_owned(), json!(false));
+    settings.insert("colorScheme".to_owned(), json!("terminal"));
+    settings.insert("editorMode".to_owned(), json!("default"));
+    settings.insert("hideActiveItems".to_owned(), json!(true));
+    settings.insert("notifications".to_owned(), json!(false));
+    settings.insert("sharedServer".to_owned(), json!("off"));
+    settings.insert("showFeedbackSurvey".to_owned(), json!(false));
+    settings.insert("showThinking".to_owned(), json!(false));
+    settings.insert("showTips".to_owned(), json!(false));
+    settings.insert("usageIndicators".to_owned(), json!([]));
+    if !trusted_workspaces.is_empty() {
+        let list: Vec<String> = trusted_workspaces.into_iter().collect();
+        settings.insert("trustedWorkspaces".to_owned(), json!(list));
+    }
+
+    let content = serde_json::to_string_pretty(&Value::Object(settings))
+        .map_err(|err| WorkerError::Config(err.to_string()))?
+        + "\n";
+    write_file_if_changed_atomic(&settings_path, &content)?;
+    Ok(settings_path)
+}
+
+fn apply_agy_pty_tui_env(env: &mut HashMap<String, String>) {
+    env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+    env.insert("AGY_CLI_HIDE_LOGO".to_owned(), "1".to_owned());
+    env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "1".to_owned());
+    env.insert(
+        "AGY_CLI_DISABLE_ESCAPE_SEQUENCE_OPTIMIZATIONS".to_owned(),
+        "1".to_owned(),
+    );
+    env.insert("AGY_CLI_OSC94".to_owned(), "off".to_owned());
+    env.insert("AGY_CLI_OSC7501".to_owned(), "off".to_owned());
+    env.insert("AGY_CLI_GRAPHICS".to_owned(), "off".to_owned());
+    env.insert("AGY_CLI_DISABLE_INLINE_MERMAID".to_owned(), "1".to_owned());
+    env.insert("AGY_CLI_DISABLE_LATEX".to_owned(), "1".to_owned());
+}
+
 const AGY_MUTATING_TOOLS: &[&str] = &[
     "run_command",
     "edit_file",
@@ -1039,12 +1299,41 @@ fn is_agy_trust_modal(visible_lower: &str) -> bool {
         || visible_lower.contains("trust this project")
 }
 
+fn is_agy_feedback_survey_modal(visible_lower: &str) -> bool {
+    (visible_lower.contains("1-3 select") && visible_lower.contains("esc dismiss"))
+        || visible_lower.contains("what went wrong? select a category")
+        || ((visible_lower.contains("feedback survey")
+            || visible_lower.contains("how is antigravity")
+            || visible_lower.contains("rate this session")
+            || visible_lower.contains("rate antigravity")
+            || visible_lower.contains("quick feedback"))
+            && (visible_lower.contains("esc dismiss")
+                || visible_lower.contains("esc to dismiss")
+                || visible_lower.contains("not now")))
+}
+
 fn is_agy_blocking_modal(visible_lower: &str) -> bool {
     is_agy_color_scheme_modal(visible_lower)
         || is_agy_tos_modal(visible_lower)
         || is_agy_trust_modal(visible_lower)
+        || is_agy_feedback_survey_modal(visible_lower)
         || visible_lower.contains("select login method")
         || visible_lower.contains("↑/↓ navigate")
+}
+
+fn dismiss_agy_feedback_survey_if_visible(
+    visible_text: &str,
+    pty: &PtySession,
+    dismiss_remaining: &mut u8,
+) -> bool {
+    let vis_low = visible_text.to_lowercase();
+    if *dismiss_remaining == 0 || !is_agy_feedback_survey_modal(&vis_low) {
+        return false;
+    }
+    *dismiss_remaining -= 1;
+    let _ = pty.send_key(TerminalKey::Escape);
+    thread::sleep(AGY_MODAL_KEY_DELAY);
+    true
 }
 
 fn has_agy_focused_button(visible_lower: &str, label: &str) -> bool {
@@ -1154,6 +1443,7 @@ fn is_agy_prompt_ready(visible_text: &str, trust_handled: bool) -> bool {
     let low = visible_text.to_lowercase();
     if is_agy_color_scheme_modal(&low)
         || is_agy_tos_modal(&low)
+        || is_agy_feedback_survey_modal(&low)
         || low.contains("select login method")
     {
         return false;
@@ -1328,6 +1618,7 @@ impl PendingTools {
 struct WarmAgyPty {
     pty: PtySession,
     hook_session: HookSessionHandle,
+    agent_session: AgentSessionHandle,
     transcript: Mutex<TranscriptTailer>,
     observed_sid: Mutex<String>,
     handled_modals: Mutex<HashSet<String>>,
@@ -1369,6 +1660,7 @@ struct PtyTurnCleanup<'a> {
     ctx: &'a TurnContext,
     abort_tok: u64,
     warm: Option<WarmAgyPtyHandle>,
+    _agent_turn_guard: Option<ActiveTurnGuard>,
 }
 
 impl PtyTurnCleanup<'_> {
@@ -1385,6 +1677,7 @@ impl PtyTurnCleanup<'_> {
 impl Drop for PtyTurnCleanup<'_> {
     fn drop(&mut self) {
         self.ctx.set_abort_handler(None);
+        self.ctx.set_steer_secret_sink(None);
         self.adapter.unregister_abort(self.abort_tok);
         if let Some(w) = self.warm.take() {
             w.close();
@@ -1399,9 +1692,11 @@ pub struct AgyWorkerAdapter {
     pub harness_name: String,
     pub agy_bin: String,
     hook_bridge: Arc<HookBridgeServer>,
+    agent_bridge: Arc<AgentBridgeServer>,
     warm_pool: WarmSessionPool<WarmAgyPtyHandle>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
     staged_host_plugin_dirs: Mutex<HashSet<PathBuf>>,
+    discovered_model_families: Mutex<HashMap<String, AgyModelFamily>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
     #[cfg(test)]
@@ -1413,6 +1708,8 @@ impl AgyWorkerAdapter {
         let harness_name = cfg.harness_name.clone();
         let hook_bridge =
             HookBridgeServer::bind().expect("failed to bind loopback hook bridge server");
+        let agent_bridge = AgentBridgeServer::bind(&cfg.server_url)
+            .expect("failed to bind loopback agent bridge server");
         let warm_pool = WarmSessionPool::new(
             cfg.max_warm_sessions,
             Duration::from_secs(cfg.session_idle_ttl_secs),
@@ -1422,14 +1719,25 @@ impl AgyWorkerAdapter {
             harness_name,
             agy_bin: agy_bin.into(),
             hook_bridge,
+            agent_bridge,
             warm_pool,
             active_aborts: Mutex::new((0, HashMap::new())),
             staged_host_plugin_dirs: Mutex::new(HashSet::new()),
+            discovered_model_families: Mutex::new(HashMap::new()),
             #[cfg(test)]
             env_override: Mutex::new(None),
             #[cfg(test)]
             prompt_start_timeout_override: Mutex::new(None),
         }
+    }
+
+    fn resolve_cli_model_and_effort(
+        &self,
+        model_hint: Option<&str>,
+        effort_hint: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let discovered = lock_unpoisoned(&self.discovered_model_families);
+        resolve_agy_cli_model_and_effort(model_hint, effort_hint, &discovered)
     }
 
     fn cleanup_staged_host_plugins(&self) {
@@ -1488,14 +1796,25 @@ impl AgyWorkerAdapter {
     }
 
     fn scrubbed_env_for_child(&self, ctx: Option<&TurnContext>) -> HashMap<String, String> {
-        #[cfg(test)]
-        if let Some(ov) = lock_unpoisoned(&self.env_override).as_ref() {
-            return scrub_child_environment(Some(ov));
-        }
-        match ctx {
-            Some(c) => c.scrubbed_env(),
-            None => scrub_child_environment(None),
-        }
+        let mut env = {
+            #[cfg(test)]
+            if let Some(ov) = lock_unpoisoned(&self.env_override).as_ref() {
+                scrub_child_environment(Some(ov))
+            } else {
+                match ctx {
+                    Some(c) => c.scrubbed_env(),
+                    None => scrub_child_environment(None),
+                }
+            }
+            #[cfg(not(test))]
+            match ctx {
+                Some(c) => c.scrubbed_env(),
+                None => scrub_child_environment(None),
+            }
+        };
+        env.entry("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned())
+            .or_insert_with(|| "1".to_owned());
+        env
     }
 
     #[cfg(test)]
@@ -1731,7 +2050,11 @@ impl HarnessAdapter for AgyWorkerAdapter {
         if !status.success() {
             return Vec::new();
         }
-        parse_agy_models_output(&String::from_utf8_lossy(&stdout))
+        let (specs, families) = parse_agy_models_with_families(&String::from_utf8_lossy(&stdout));
+        if !families.is_empty() {
+            *lock_unpoisoned(&self.discovered_model_families) = families;
+        }
+        specs
     }
 
     fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
@@ -1783,14 +2106,16 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Ok(home) => home,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
+        let (cli_model, cli_effort) =
+            self.resolve_cli_model_and_effort(ctx.model_hint().as_deref(), effort_val.as_deref());
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 5);
         raw_cmd.push(resolved_bin_str.clone());
         raw_cmd.extend(perm_flags);
-        if let Some(model) = ctx.model_hint() {
+        if let Some(model) = cli_model {
             raw_cmd.push("--model".to_owned());
             raw_cmd.push(model);
         }
-        if let Some(effort) = effort_val {
+        if let Some(effort) = cli_effort {
             raw_cmd.push("--effort".to_owned());
             raw_cmd.push(effort);
         }
@@ -1814,7 +2139,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Ok(cmd) => cmd,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
         };
+        let agent_session = self.agent_bridge.register_session();
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
             child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
         }
@@ -1832,6 +2159,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
+        let agent_turn_guard =
+            agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -1842,6 +2172,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             err_join: None,
             err_done: None,
             btw_cleanup: None,
+            _agent_turn_guard: Some(agent_turn_guard),
         };
         ctx.set_abort_handler(Some(abort_cb));
 
@@ -2228,28 +2559,28 @@ impl AgyWorkerAdapter {
         };
         let is_resume = !bound_sid.is_empty();
         let model_hint = ctx.model_hint();
+        let (cli_model, cli_effort) =
+            self.resolve_cli_model_and_effort(model_hint.as_deref(), effort_hint.as_deref());
 
-        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 7);
-        raw_cmd.push(resolved_bin.to_string_lossy().into_owned());
-        raw_cmd.extend(perm_flags);
-        if is_resume {
-            raw_cmd.push("--conversation".to_owned());
-            raw_cmd.push(bound_sid.clone());
-        }
-        if let Some(ref model) = model_hint {
-            raw_cmd.push("--model".to_owned());
-            raw_cmd.push(model.clone());
-        }
-        if let Some(ref effort) = effort_hint {
-            raw_cmd.push("--effort".to_owned());
-            raw_cmd.push(effort.clone());
-        }
-
-        let sandboxed_cmd =
-            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
-                Ok(cmd) => cmd,
-                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-            };
+        let existing_warm = if is_resume {
+            let hit = self.warm_pool.take_existing_for_slot(
+                &ctx.parsed_address,
+                &bound_sid,
+                &ctx.effective_permission,
+                &ctx.working_dir,
+                cli_model.as_deref(),
+                cli_effort.as_deref(),
+                ctx.account_slot_id.as_deref(),
+            );
+            if hit.is_none() {
+                // agy 1.6.1 omits plugin/bridge hooks on cold `--conversation` resume, so
+                // route cold resumes through one-shot stream-json pipe mode.
+                return self.execute_turn_pipe(ctx);
+            }
+            hit
+        } else {
+            None
+        };
 
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         if let Some(ref home) = active_slot_home {
@@ -2282,11 +2613,38 @@ impl AgyWorkerAdapter {
             Ok(dir) => dir,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid)),
         };
+        let settings_path = match ensure_agy_worker_settings(&plugin_dir, Some(&ctx.working_dir)) {
+            Ok(path) => path,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid)),
+        };
         if active_slot_home.is_none() {
             lock_unpoisoned(&self.staged_host_plugin_dirs).insert(plugin_dir);
         }
-        child_env.insert("TERM".to_owned(), "xterm-256color".to_owned());
-        child_env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+        apply_agy_pty_tui_env(&mut child_env);
+
+        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 9);
+        raw_cmd.push(resolved_bin.to_string_lossy().into_owned());
+        raw_cmd.extend(perm_flags);
+        raw_cmd.push("--settings".to_owned());
+        raw_cmd.push(settings_path.to_string_lossy().into_owned());
+        if is_resume {
+            raw_cmd.push("--conversation".to_owned());
+            raw_cmd.push(bound_sid.clone());
+        }
+        if let Some(ref model) = cli_model {
+            raw_cmd.push("--model".to_owned());
+            raw_cmd.push(model.clone());
+        }
+        if let Some(ref effort) = cli_effort {
+            raw_cmd.push("--effort".to_owned());
+            raw_cmd.push(effort.clone());
+        }
+
+        let sandboxed_cmd =
+            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
+                Ok(cmd) => cmd,
+                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+            };
 
         let prompt = ctx.build_prompt();
 
@@ -2317,8 +2675,12 @@ impl AgyWorkerAdapter {
             adapter: self,
             ctx,
             abort_tok,
-            warm: None,
+            warm: existing_warm.clone(),
+            _agent_turn_guard: None,
         };
+        if let Some(ref existing) = existing_warm {
+            *lock_unpoisoned(&active_warm) = Some(existing.clone());
+        }
         ctx.set_abort_handler(Some(abort_cb));
 
         let entered = ctx.enter_running().unwrap_or(false);
@@ -2331,51 +2693,65 @@ impl AgyWorkerAdapter {
 
         // 3. Acquire warm PTY or spawn a fresh one strictly after enter_running() returns Ok(true)
         let was_fresh = Arc::new(AtomicBool::new(false));
-        let was_fresh_spawn = Arc::clone(&was_fresh);
-        let warm = match self.warm_pool.acquire_for_slot(
-            &ctx.parsed_address,
-            &bound_sid,
-            &ctx.effective_permission,
-            &ctx.working_dir,
-            model_hint.as_deref(),
-            effort_hint.as_deref(),
-            ctx.account_slot_id.as_deref(),
-            |sid, _perm, canon_dir, _model, _effort| {
-                was_fresh_spawn.store(true, Ordering::Release);
-                let hook_session = self.hook_bridge.register_session();
-                let mut spawn_env = child_env.clone();
-                spawn_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_session.url());
-                let pty_cfg = PtyConfig {
-                    cols: AGY_PTY_COLS,
-                    rows: AGY_PTY_ROWS,
-                    scrollback: AGY_PTY_SCROLLBACK,
-                    working_dir: Some(canon_dir.to_path_buf()),
-                    env: spawn_env,
-                    scrub_env: false,
-                    replace_env: true,
-                    term: "xterm-256color".to_owned(),
-                };
-                let pty = PtySession::spawn(&sandboxed_cmd[0], &sandboxed_cmd[1..], pty_cfg)
-                    .map_err(|err| WorkerError::Config(format!("Failed to spawn agy PTY: {err}")))?;
-                Ok(WarmAgyPtyHandle(Arc::new(WarmAgyPty {
-                    pty,
-                    hook_session,
-                    transcript: Mutex::new(TranscriptTailer::new()),
-                    observed_sid: Mutex::new(sid.to_owned()),
-                    handled_modals: Mutex::new(HashSet::new()),
-                    hook_cursor: Mutex::new(0),
-                    closed: AtomicBool::new(false),
-                })))
-            },
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid));
+        let warm = if let Some(existing) = existing_warm {
+            existing
+        } else {
+            let was_fresh_spawn = Arc::clone(&was_fresh);
+            match self.warm_pool.acquire_for_slot(
+                &ctx.parsed_address,
+                &bound_sid,
+                &ctx.effective_permission,
+                &ctx.working_dir,
+                cli_model.as_deref(),
+                cli_effort.as_deref(),
+                ctx.account_slot_id.as_deref(),
+                |sid, _perm, canon_dir, _model, _effort| {
+                    was_fresh_spawn.store(true, Ordering::Release);
+                    let hook_session = self.hook_bridge.register_session();
+                    let agent_session = self.agent_bridge.register_session();
+                    let mut spawn_env = child_env.clone();
+                    spawn_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_session.url());
+                    agent_session.apply_env(&mut spawn_env);
+                    let pty_cfg = PtyConfig {
+                        cols: AGY_PTY_COLS,
+                        rows: AGY_PTY_ROWS,
+                        scrollback: AGY_PTY_SCROLLBACK,
+                        working_dir: Some(canon_dir.to_path_buf()),
+                        env: spawn_env,
+                        scrub_env: false,
+                        replace_env: true,
+                        term: "xterm-256color".to_owned(),
+                    };
+                    let pty = PtySession::spawn(&sandboxed_cmd[0], &sandboxed_cmd[1..], pty_cfg)
+                        .map_err(|err| {
+                            WorkerError::Config(format!("Failed to spawn agy PTY: {err}"))
+                        })?;
+                    Ok(WarmAgyPtyHandle(Arc::new(WarmAgyPty {
+                        pty,
+                        hook_session,
+                        agent_session,
+                        transcript: Mutex::new(TranscriptTailer::new()),
+                        observed_sid: Mutex::new(sid.to_owned()),
+                        handled_modals: Mutex::new(HashSet::new()),
+                        hook_cursor: Mutex::new(0),
+                        closed: AtomicBool::new(false),
+                    })))
+                },
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid));
+                }
             }
         };
 
         *lock_unpoisoned(&active_warm) = Some(warm.clone());
         cleanup.warm = Some(warm.clone());
+        ctx.set_steer_secret_sink(Some(warm.agent_session.secret_sink()));
+        cleanup._agent_turn_guard = Some(
+            warm.agent_session
+                .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false)),
+        );
 
         if aborted.load(Ordering::Acquire) {
             let reason = lock_unpoisoned(&abort_reason)
@@ -2386,8 +2762,8 @@ impl AgyWorkerAdapter {
                 &bound_sid,
                 &ctx.effective_permission,
                 &ctx.working_dir,
-                model_hint.as_deref(),
-                effort_hint.as_deref(),
+                cli_model.as_deref(),
+                cli_effort.as_deref(),
                 ctx.account_slot_id.as_deref(),
             );
             cleanup.finish(key, TurnState::Cancelled, true);
@@ -2421,8 +2797,8 @@ impl AgyWorkerAdapter {
                 sid,
                 &ctx.effective_permission,
                 &ctx.working_dir,
-                model_hint.as_deref(),
-                effort_hint.as_deref(),
+                cli_model.as_deref(),
+                cli_effort.as_deref(),
                 ctx.account_slot_id.as_deref(),
             )
         };
@@ -2437,6 +2813,8 @@ impl AgyWorkerAdapter {
             cleanup.finish(make_key(sid), TurnState::Cancelled, true);
             TurnResult::cancelled(reason, ctx.make_binding(sid))
         };
+
+        let mut feedback_dismiss_remaining = MAX_FEEDBACK_DISMISS_ATTEMPTS;
 
         // 4. Cold boot readiness loop (auto-dismiss trust modal once; catch session_lost / auth error)
         if is_fresh {
@@ -2501,7 +2879,13 @@ impl AgyWorkerAdapter {
                     return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
                 }
 
-                if handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals) {
+                if handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals)
+                    || dismiss_agy_feedback_survey_if_visible(
+                        &vis,
+                        &warm.pty,
+                        &mut feedback_dismiss_remaining,
+                    )
+                {
                     continue;
                 }
 
@@ -2615,6 +2999,21 @@ impl AgyWorkerAdapter {
         };
         warm.hook_session.set_responder(Some(responder));
 
+        if !is_fresh {
+            while feedback_dismiss_remaining > 0 && warm.pty.is_alive() {
+                let vis = warm.pty.visible_text();
+                if dismiss_agy_feedback_survey_if_visible(
+                    &vis,
+                    &warm.pty,
+                    &mut feedback_dismiss_remaining,
+                ) || handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals)
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+
         // 6. Send sanitized prompt via bracketed paste + Enter
         let sanitized_prompt = sanitize_pty_prompt(&prompt);
         if let Err(err) = warm
@@ -2659,6 +3058,7 @@ impl AgyWorkerAdapter {
         let prompt_sent_at = Instant::now();
         let prompt_start_timeout = self.effective_prompt_start_timeout();
         let mut retried_enter = false;
+        let mut resent_prompt_after_feedback = false;
         let mut saw_turn_hook = false;
         let mut pending_tools = PendingTools::new();
         let mut last_planner_final_text: Option<String> = None;
@@ -2931,10 +3331,22 @@ impl AgyWorkerAdapter {
                 );
             }
 
-            // Handle late onboarding/trust modals, retry Enter once safely, and fail on prompt-start timeout.
+            // Handle late onboarding/trust/feedback modals, retry Enter once safely, and fail on prompt-start timeout.
             if !saw_turn_hook && warm.pty.is_alive() {
                 let vis = warm.pty.visible_text();
                 let _ = handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals);
+                if dismiss_agy_feedback_survey_if_visible(
+                    &vis,
+                    &warm.pty,
+                    &mut feedback_dismiss_remaining,
+                ) && !resent_prompt_after_feedback
+                {
+                    let _ = warm
+                        .pty
+                        .send_prompt_enter(&sanitized_prompt, PROMPT_ENTER_SETTLE);
+                    resent_prompt_after_feedback = true;
+                    retried_enter = false;
+                }
                 let vis_low = vis.to_lowercase();
                 if is_resume && !parse_state.resume_confirmed && is_session_lost_message(&vis) {
                     let summary = last_non_empty_screen_line(&vis);
@@ -3108,6 +3520,8 @@ impl AgyWorkerAdapter {
         };
         let is_resume = !bound_sid.is_empty();
 
+        let (cli_model, cli_effort) =
+            self.resolve_cli_model_and_effort(ctx.model_hint().as_deref(), effort_val.as_deref());
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 7);
         raw_cmd.push(resolved_bin.to_string_lossy().into_owned());
         raw_cmd.extend(perm_flags);
@@ -3115,11 +3529,11 @@ impl AgyWorkerAdapter {
             raw_cmd.push("--conversation".to_owned());
             raw_cmd.push(bound_sid.clone());
         }
-        if let Some(model) = ctx.model_hint() {
+        if let Some(model) = cli_model {
             raw_cmd.push("--model".to_owned());
             raw_cmd.push(model);
         }
-        if let Some(effort) = effort_val {
+        if let Some(effort) = cli_effort {
             raw_cmd.push("--effort".to_owned());
             raw_cmd.push(effort);
         }
@@ -3129,7 +3543,9 @@ impl AgyWorkerAdapter {
                 Ok(cmd) => cmd,
                 Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
             };
+        let agent_session = self.agent_bridge.register_session();
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
             child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
         }
@@ -3148,6 +3564,9 @@ impl AgyWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
+        let agent_turn_guard =
+            agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -3158,6 +3577,7 @@ impl AgyWorkerAdapter {
             err_join: None,
             err_done: None,
             btw_cleanup: None,
+            _agent_turn_guard: Some(agent_turn_guard),
         };
         ctx.set_abort_handler(Some(abort_cb));
 
@@ -5192,9 +5612,14 @@ print(json.dumps({{
         let raw_models = "Fetching available models...\n{\"status\":\"SUCCESS\",\"command\":{\"name\":\"models\",\"data\":{\"models\":[{\"id\":\"gemini-4-neon-xhigh\",\"label\":\"Gemini Neon (XHigh)\"},{\"id\":\"gemini-4-carbon-high\",\"label\":\"Gemini Carbon (High)\"}]}}}\n";
         let models = parse_agy_models_output(raw_models);
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-4-neon-xhigh");
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].display_name.as_deref(), Some("Gemini Neon"));
+        assert_eq!(models[0].reasoning_efforts, vec!["xhigh"]);
         assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
-        assert_eq!(models[1].id, "gemini-4-carbon-high");
+        assert_eq!(models[1].id, "gemini-4-carbon");
+        assert_eq!(models[1].display_name.as_deref(), Some("Gemini Carbon"));
+        assert_eq!(models[1].reasoning_efforts, vec!["high"]);
+        assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("high"));
         assert!(models[1].is_default);
 
         let raw_usage: Value = serde_json::from_str(r#"{"command":{"name":"usage","data":{"groups":[
@@ -5852,37 +6277,108 @@ while True:
     fn parse_agy_models_groups_family_efforts_and_omits_effort_for_orchestrators() {
         let raw = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini Neon (XHigh)"},{"id":"gemini-4-neon-medium","label":"Gemini Neon (Medium)"},{"id":"gemini-4-neon-low","label":"Gemini Neon (Low)"},{"id":"claude-opus-5-5-low","label":"Claude Opus 5.5 (Low)"},{"id":"claude-opus-5-5-medium","label":"Claude Opus 5.5 (Medium)"},{"id":"claude-opus-5-5-high","label":"Claude Opus 5.5 (High)"},{"id":"gemini-pro-orchestrator-neon","label":"Orchestrator (Neon)"},{"id":"gemini-pro-orchestrator","label":"Orchestrator (Carbon)"}]}}}"#;
         let models = parse_agy_models_output(raw);
+        assert_eq!(models.len(), 4);
         let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
 
+        assert_eq!(find("gemini-4-neon").display_name.as_deref(), Some("Gemini Neon"));
         assert_eq!(
-            find("gemini-4-neon-high").reasoning_efforts,
+            find("gemini-4-neon").reasoning_efforts,
             vec!["low", "medium", "high", "xhigh"]
         );
         assert_eq!(
-            find("gemini-4-neon-xhigh").default_reasoning_effort.as_deref(),
-            Some("xhigh")
+            find("gemini-4-neon").default_reasoning_effort.as_deref(),
+            Some("high")
         );
         assert_eq!(
-            find("claude-opus-5-5-high").reasoning_efforts,
+            find("claude-opus-5-5").display_name.as_deref(),
+            Some("Claude Opus 5.5")
+        );
+        assert_eq!(
+            find("claude-opus-5-5").reasoning_efforts,
             vec!["low", "medium", "high"]
         );
         assert_eq!(
-            find("claude-opus-5-5-medium").default_reasoning_effort.as_deref(),
-            Some("medium")
+            find("claude-opus-5-5").default_reasoning_effort.as_deref(),
+            Some("high")
         );
         assert!(find("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
         assert_eq!(find("gemini-pro-orchestrator-neon").default_reasoning_effort, None);
         assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
         assert_eq!(find("gemini-pro-orchestrator").default_reasoning_effort, None);
 
-        // Single-variant suffixed model must NOT fabricate unsupported effort levels.
+        // Single-variant suffixed model collapses to its base and preserves its single effort.
         let single = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"claude-opus-4-6-high","label":"Claude Opus 4.6 (High)"}]}}}"#;
         let single_models = parse_agy_models_output(single);
         assert_eq!(single_models.len(), 1);
+        assert_eq!(single_models[0].id, "claude-opus-4-6");
+        assert_eq!(
+            single_models[0].display_name.as_deref(),
+            Some("Claude Opus 4.6")
+        );
         assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
         assert_eq!(
             single_models[0].default_reasoning_effort.as_deref(),
             Some("high")
+        );
+
+        // Mixed unsuffixed + suffixed entries merge onto a single entry without duplicates.
+        let mixed = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"custom-foo","label":"Custom Foo"},{"id":"custom-foo-high","label":"Custom Foo (High)"}]}}}"#;
+        let mixed_models = parse_agy_models_output(mixed);
+        assert_eq!(mixed_models.len(), 1);
+        assert_eq!(mixed_models[0].id, "custom-foo");
+        assert_eq!(mixed_models[0].reasoning_efforts, vec!["high"]);
+        assert_eq!(
+            mixed_models[0].default_reasoning_effort.as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn resolve_agy_cli_model_and_effort_collapses_and_preserves_legacy_ids() {
+        let raw = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini Neon (XHigh)"},{"id":"gemini-4-carbon-high","label":"Gemini Carbon (High)"},{"id":"gemini-pro-orchestrator","label":"Orchestrator (Carbon)"}]}}}"#;
+        let (_, discovered) = parse_agy_models_with_families(raw);
+
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), Some("xhigh"), &discovered),
+            (Some("gemini-4-neon-xhigh".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(Some("gemini-4-carbon"), None, &discovered),
+            (Some("gemini-4-carbon-high".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(Some("gemini-4-neon-high"), Some("high"), &discovered),
+            (Some("gemini-4-neon-high".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(
+                Some("gemini-4-neon-high"),
+                Some("xhigh"),
+                &discovered
+            ),
+            (Some("gemini-4-neon-xhigh".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(Some("gemini-3-pro"), Some("xhigh"), &discovered),
+            (Some("gemini-3-pro".to_owned()), Some("xhigh".to_owned()))
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(
+                Some("gemini-pro-orchestrator"),
+                None,
+                &discovered
+            ),
+            (Some("gemini-pro-orchestrator".to_owned()), None)
+        );
+        // Empty discovered map still resolves known collapsed families without --effort.
+        let empty = HashMap::new();
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), None, &empty),
+            (Some("gemini-4-neon-high".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), Some("low"), &empty),
+            (Some("gemini-4-neon-low".to_owned()), None)
         );
     }
 
@@ -6131,6 +6627,285 @@ time.sleep(10)
             "expected screen context in summary: {summary}"
         );
         assert_eq!(adapter.warm_pool.len(), 0);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn agy_prompt_ready_rejects_feedback_survey_banner() {
+        assert!(!is_agy_prompt_ready(
+            "────────────────────────────────\n> \n────────────────────────────────\n? for shortcuts\n↑/↓ navigate · 1-3 select · enter confirm · esc dismiss\nauto · Gemini Neon · high",
+            false
+        ));
+        assert!(!is_agy_prompt_ready(
+            "What went wrong? Select a category to assist your report:\n> 1. Ignored instructions\n? for shortcuts",
+            false
+        ));
+    }
+
+    #[test]
+    fn pty_cold_resume_falls_back_to_pipe_transport() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let argv_log = root.join("cold-resume-argv.json");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-cold-resume"),
+            &format!(
+                r#"import json, sys
+argv = sys.argv[1:]
+with open({argv_log:?}, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv))
+assert "--input-format" in argv and "text" in argv, argv
+assert "--output-format" in argv and "stream-json" in argv, argv
+assert "--conversation" in argv, argv
+conv = argv[argv.index("--conversation") + 1]
+assert conv == "agy-cold-sid-1", conv
+_ = sys.stdin.read()
+print(json.dumps({{"event": "init", "init": {{"conversation_id": conv}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": conv, "status": "OK", "response": "cold-resume-pipe-ok"}}}}), flush=True)
+"#,
+                argv_log = argv_log.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-cold-resume", "agy-cold-sid-1", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        let terminal = st.checkpoints.last().unwrap();
+        assert_eq!(terminal["final_text"], "cold-resume-pipe-ok");
+        assert_eq!(terminal["harness_binding"]["session_id"], "agy-cold-sid-1");
+        let argv: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&argv_log).unwrap()).unwrap();
+        assert!(argv.windows(2).any(|w| w == ["--input-format", "text"]));
+        assert!(argv.windows(2).any(|w| w == ["--conversation", "agy-cold-sid-1"]));
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn ensure_agy_worker_settings_merges_trusted_workspaces_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("chobits-bridge");
+        let ws1 = tmp.path().join("ws1");
+        let ws2 = tmp.path().join("ws2");
+        fs::create_dir_all(&ws1).unwrap();
+        fs::create_dir_all(&ws2).unwrap();
+
+        let p1 = ensure_agy_worker_settings(&plugin_dir, Some(&ws1)).unwrap();
+        assert_eq!(p1, plugin_dir.join(AGY_WORKER_SETTINGS_FILENAME));
+        let v1: Value = serde_json::from_str(&fs::read_to_string(&p1).unwrap()).unwrap();
+        assert_eq!(v1["agentViewOnStart"], false);
+        assert_eq!(v1["colorScheme"], "terminal");
+        assert_eq!(v1["editorMode"], "default");
+        assert_eq!(v1["hideActiveItems"], true);
+        assert_eq!(v1["notifications"], false);
+        assert_eq!(v1["sharedServer"], "off");
+        assert_eq!(v1["showFeedbackSurvey"], false);
+        assert_eq!(v1["showThinking"], false);
+        assert_eq!(v1["showTips"], false);
+        assert_eq!(v1["usageIndicators"], json!([]));
+
+        let c1 = realpath_best_effort(&ws1).to_string_lossy().into_owned();
+        let c2 = realpath_best_effort(&ws2).to_string_lossy().into_owned();
+        assert_eq!(v1["trustedWorkspaces"], json!([c1]));
+
+        let p2 = ensure_agy_worker_settings(&plugin_dir, Some(&ws2)).unwrap();
+        assert_eq!(p2, p1);
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&p2).unwrap()).unwrap();
+        let tw2: HashSet<String> = v2["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(tw2, HashSet::from([c1.clone(), c2.clone()]));
+
+        // Idempotent when re-called with ws1 (no duplicates).
+        ensure_agy_worker_settings(&plugin_dir, Some(&ws1)).unwrap();
+        let v3: Value = serde_json::from_str(&fs::read_to_string(&p1).unwrap()).unwrap();
+        let arr3 = v3["trustedWorkspaces"].as_array().unwrap();
+        assert_eq!(arr3.len(), 2);
+    }
+
+    #[test]
+    fn pty_warm_reuse_dismisses_feedback_survey_banner_before_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let argv_log = root.join("pty-argv.json");
+        let env_log = root.join("pty-env.json");
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-feedback-banner"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+with open({argv_log:?}, "w", encoding="utf-8") as af:
+    af.write(json.dumps(sys.argv[1:]))
+with open({env_log:?}, "w", encoding="utf-8") as ef:
+    ef.write(json.dumps(dict(os.environ)))
+set_noncanon()
+print("> \r\n? for shortcuts", flush=True)
+buf = bytearray()
+tp = {tp:?}
+
+# Turn 1
+p1 = read_prompt(buf)
+assert p1 is not None
+common = {{"conversationId": "sid-fb-1", "transcriptPath": tp}}
+with open(tp, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": p1}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "fb-turn-1"}}) + "\n")
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+
+# Render inline feedback survey banner before Turn 2 starts.
+sys.stdout.write("\x1b[2J\x1b[H")
+print("> \r\n? for shortcuts\r\n↑/↓ navigate · 1-3 select · enter confirm · esc dismiss", flush=True)
+
+# Must receive standalone Esc BEFORE any bracketed paste (\x1b[200~).
+fd = sys.stdin.fileno()
+while True:
+    if b"\x1b" in buf:
+        idx = buf.index(b"\x1b")
+        if buf[idx:idx+6] == b"\x1b[200~":
+            raise AssertionError(f"received bracketed paste while feedback banner open: {{bytes(buf)!r}}")
+        del buf[:idx + 1]
+        break
+    chunk = os.read(fd, 64)
+    assert chunk, "EOF waiting for Escape"
+    buf.extend(chunk)
+
+sys.stdout.write("\x1b[2J\x1b[H")
+print("> \r\n? for shortcuts", flush=True)
+p2 = read_prompt(buf)
+assert p2 is not None
+with open(tp, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": p2}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "fb-turn-2"}}) + "\n")
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                argv_log = argv_log.to_string_lossy(),
+                env_log = env_log.to_string_lossy(),
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let r1 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-fb-1", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r1.state, "completed");
+
+        let argv: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&argv_log).unwrap()).unwrap();
+        let settings_idx = argv
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("expected --settings in PTY argv");
+        let settings_arg = &argv[settings_idx + 1];
+        assert!(
+            settings_arg.ends_with("chobits-bridge/worker-settings.json"),
+            "unexpected --settings path: {settings_arg}"
+        );
+        let settings_val: Value =
+            serde_json::from_str(&fs::read_to_string(settings_arg).unwrap()).unwrap();
+        assert_eq!(settings_val["showFeedbackSurvey"], false);
+        assert_eq!(settings_val["showTips"], false);
+        assert_eq!(settings_val["sharedServer"], "off");
+        assert_eq!(settings_val["editorMode"], "default");
+        assert_eq!(settings_val["agentViewOnStart"], false);
+        let expected_ws = realpath_best_effort(
+            &root
+                .join("workspaces")
+                .join("conv-laptop-7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+        )
+        .to_string_lossy()
+        .into_owned();
+        assert!(
+            settings_val["trustedWorkspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(expected_ws.as_str())),
+            "expected {expected_ws} in trustedWorkspaces: {settings_val}"
+        );
+
+        let child_env: HashMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(&env_log).unwrap()).unwrap();
+        assert_eq!(child_env.get("AGY_CLI_HIDE_LOGO").map(String::as_str), Some("1"));
+        assert_eq!(
+            child_env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(child_env.get("AGY_CLI_OSC94").map(String::as_str), Some("off"));
+        assert_eq!(child_env.get("AGY_CLI_OSC7501").map(String::as_str), Some("off"));
+        assert_eq!(child_env.get("AGY_CLI_GRAPHICS").map(String::as_str), Some("off"));
+        assert_eq!(
+            child_env
+                .get("AGY_CLI_DISABLE_ESCAPE_SEQUENCE_OPTIMIZATIONS")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            child_env
+                .get("AGY_CLI_DISABLE_INLINE_MERMAID")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            child_env.get("AGY_CLI_DISABLE_LATEX").map(String::as_str),
+            Some("1")
+        );
+
+        api.clear();
+        let r2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-fb-2", "sid-fb-1", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r2.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "fb-turn-2");
         adapter.shutdown();
     }
 }

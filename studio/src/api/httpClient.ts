@@ -1,4 +1,5 @@
 import type {
+  AgentSpawnRequest,
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
@@ -7,6 +8,7 @@ import type {
   CronjobInput,
   CronjobPatch,
   CronjobRun,
+  DecideSpawnRequestInput,
   FuseReviewComment,
   Identity,
   MailGateHold,
@@ -116,6 +118,7 @@ export interface StudioBootstrapResponse {
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
   approvalHistory?: ApprovalHistoryItem[];
+  spawnRequests?: AgentSpawnRequest[];
   cronjobs?: Cronjob[];
   secrets?: UserSecret[];
   preferences?: Partial<UserPreferences>;
@@ -213,6 +216,7 @@ const del = <T>(path: string, body?: unknown) => send<T>('DELETE', path, body);
 const SSE_EVENTS = [
   'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
   'hold_created', 'hold_decided', 'gate_policy_updated',
+  'spawn_request_created', 'spawn_request_decided',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
   'thread_read', 'participant_updated',
   'project_created', 'project_updated', 'project_deleted', 'project_member_updated',
@@ -414,6 +418,15 @@ export const apiUpdateStudioAgent = (addr: string, input: UpdateAgentInput) => {
 };
 export const apiArchiveStudioAgent = (addr: string) =>
   post<Identity>(`/fed/v1/studio/agents/${enc(addr)}/archive`);
+export const apiUnarchiveStudioAgent = (addr: string) =>
+  post<Identity>(`/fed/v1/studio/agents/${enc(addr)}/unarchive`);
+export const apiDeleteStudioAgent = (addr: string) =>
+  del<{ deleted?: boolean; address?: string }>(`/fed/v1/studio/agents/${enc(addr)}`);
+export const apiDecideSpawnRequest = (requestId: string, input: DecideSpawnRequestInput) =>
+  post<{ spawnRequest: AgentSpawnRequest; agent?: Identity; thread?: Thread; approvalRecord?: ApprovalHistoryItem }>(
+    `/fed/v1/studio/spawn-requests/${enc(requestId)}/decision`,
+    input,
+  );
 export const apiListApprovalHistory = () => get<ApprovalHistoryItem[]>('/fed/v1/me/approval-history');
 
 export interface TurnFrameEntry {

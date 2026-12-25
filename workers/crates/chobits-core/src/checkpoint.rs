@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 pub type AbortCallback = Arc<dyn Fn() + Send + Sync>;
 pub type FatalCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type SteerSecretSink = Arc<dyn Fn(&[(String, String)]) + Send + Sync>;
 
 /// Retry timing configuration for `AttemptCheckpointer`.
 #[derive(Debug, Clone)]
@@ -197,6 +198,7 @@ pub struct AttemptCheckpointer {
     http_inflight_mu: Mutex<()>,
     controls: ControlQueue,
     wake: WakeSignal,
+    steer_secret_sink: Mutex<Option<SteerSecretSink>>,
 }
 
 impl AttemptCheckpointer {
@@ -248,6 +250,7 @@ impl AttemptCheckpointer {
             http_inflight_mu: Mutex::new(()),
             controls: ControlQueue::new(),
             wake: WakeSignal::new(),
+            steer_secret_sink: Mutex::new(None),
         }
     }
 
@@ -281,6 +284,10 @@ impl AttemptCheckpointer {
 
     pub fn set_abort_handler(&self, cb: Option<AbortCallback>) {
         lock_unpoisoned(&self.state_mu).abort_handler = cb;
+    }
+
+    pub fn set_steer_secret_sink(&self, sink: Option<SteerSecretSink>) {
+        *lock_unpoisoned(&self.steer_secret_sink) = sink;
     }
 
     /// Return the underlying [`WorkerApi`] transport handle.
@@ -1041,8 +1048,14 @@ impl AttemptCheckpointer {
         for s in steers {
             if s.steer_seq > st.max_enqueued_steer_seq {
                 st.max_enqueued_steer_seq = s.steer_seq;
-                let rewritten =
-                    crate::prompt::rewrite_secrets_to_http(&s.instruction, &self.config.server_url);
+                let leases = crate::prompt::extract_secret_lease_tokens(&s.instruction);
+                if !leases.is_empty() {
+                    let sink = lock_unpoisoned(&self.steer_secret_sink).clone();
+                    if let Some(cb) = sink {
+                        cb(&leases);
+                    }
+                }
+                let rewritten = crate::prompt::rewrite_secrets_for_cli(&s.instruction);
                 self.controls.push(ControlEvent {
                     kind: ControlKind::Steer,
                     steer_seq: s.steer_seq,
@@ -1665,11 +1678,9 @@ mod tests {
         assert_eq!(s1.steer_seq, 1);
         assert_eq!(s1.instruction, "first");
         assert_eq!(s2.steer_seq, 2);
-        assert_eq!(
-            s2.instruction,
-            "second $PAT_TOKEN (http://127.0.0.1:8787/fed/v1/secret-leases/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789)"
-        );
+        assert_eq!(s2.instruction, "second $PAT_TOKEN");
         assert!(!s2.instruction.contains("chobits-secret://"));
+        assert!(!s2.instruction.contains("/fed/v1/secret-leases/"));
         assert!(cp.poll_control(None).is_none());
 
         // Ack steer and finish terminal commit (drains "line-b" first or includes it).

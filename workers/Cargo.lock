@@ -146,6 +146,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chobits-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chobits-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "chobits-core"
 version = "0.1.0"
 dependencies = [
@@ -160,6 +173,7 @@ dependencies = [
  "signal-hook 0.3.18",
  "tempfile",
  "thiserror",
+ "url",
  "uuid",
 ]
 

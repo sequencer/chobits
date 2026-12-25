@@ -183,23 +183,30 @@ export function buildRootMentionGroups(params: {
 
   const attendees: Scored[] = [];
   const humans: Scored[] = [];
-  const agents: Scored[] = [];
   for (const id of identities) {
     if (id.kind === 'agent' && (id.archived || id.status === 'archived')) continue;
+    if (id.kind === 'agent') {
+      if (!originThread) continue;
+      if (id.originThreadId && id.originThreadId !== originThread.id) continue;
+    }
     const score = bestFuzzyScore(q, [
       id.displayName, id.name, id.address, formatHandle ? formatHandle(id.address) : id.address,
       id.kind === 'human' ? id.role : id.harness, id.model, id.originThreadTitle,
     ]);
     if (score === null) continue;
-    const isAttendee = originThread !== null && (
-      attendeeKeys.has(normalizeAddrKey(id.address)) || id.originThreadId === originThread.id ||
-      Boolean(id.workingThreads?.some((wt) => wt.id === originThread.id))
-    );
-    (isAttendee ? attendees : id.kind === 'human' ? humans : agents).push({ id, score });
+    if (id.kind === 'agent') {
+      const belongsToThread =
+        attendeeKeys.has(normalizeAddrKey(id.address)) ||
+        id.originThreadId === originThread!.id ||
+        Boolean(id.workingThreads?.some((wt) => wt.id === originThread!.id));
+      if (belongsToThread) attendees.push({ id, score });
+      continue;
+    }
+    const isAttendee = originThread !== null && attendeeKeys.has(normalizeAddrKey(id.address));
+    (isAttendee ? attendees : humans).push({ id, score });
   }
 
   humans.sort((a, b) => (q && b.score - a.score) || Number(normalizeAddrKey(a.id.address) === viewerKey) - Number(normalizeAddrKey(b.id.address) === viewerKey) || a.id.displayName.localeCompare(b.id.displayName));
-  agents.sort((a, b) => (q && b.score - a.score) || Number(a.id.site !== localSite) - Number(b.id.site !== localSite) || a.id.displayName.localeCompare(b.id.displayName));
   attendees.sort((a, b) => {
     const aKey = normalizeAddrKey(a.id.address);
     const bKey = normalizeAddrKey(b.id.address);
@@ -214,14 +221,13 @@ export function buildRootMentionGroups(params: {
     ...(isThreadAttendee !== undefined ? { isThreadAttendee } : {}),
   });
   const humanGroup = humans.map((x) => toEntry(x, originThread ? false : undefined));
-  const agentGroup = agents.map((x) => toEntry(x, originThread ? false : undefined));
   const createGroup = createEntry ? [createEntry] : [];
-  const groups = (originThread ? [attendees.map((x) => toEntry(x, true)), createGroup, humanGroup, agentGroup] : [createGroup, humanGroup, agentGroup]).filter((g) => g.length > 0);
+  const groups = (originThread ? [attendees.map((x) => toEntry(x, true)), createGroup, humanGroup] : [createGroup, humanGroup]).filter((g) => g.length > 0);
   const flatItems = groups.flat();
 
   let bestActiveKey = flatItems[0]?.key ?? '';
   if (q && flatItems.length > 0) {
-    const candidates = originThread ? flatItems : [...humanGroup, ...agentGroup, ...createGroup];
+    const candidates = originThread ? flatItems : [...humanGroup, ...createGroup];
     let best = candidates[0]!;
     for (const entry of candidates) if (entry.score > best.score) best = entry;
     bestActiveKey = best.key;

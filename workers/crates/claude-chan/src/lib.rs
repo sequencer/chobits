@@ -17,9 +17,9 @@ use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, ControlKind, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec,
-    HookBridgeServer, HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth,
-    LoginSnapshotPayload, MAX_FRAME_LINE_BYTES, ParsedRateLimit, PtyConfig, PtySession,
+    ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
+    ControlKind, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer,
+    HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth, LoginSnapshotPayload, MAX_FRAME_LINE_BYTES, ParsedRateLimit, PtyConfig, PtySession,
     ScreenSnapshot, SlotBalanceReport, SlotHealth, TerminalKey, TranscriptTailer, TurnContext,
     TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
     WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
@@ -1323,11 +1323,13 @@ struct TurnCleanup<'a> {
     out_done: Option<mpsc::Receiver<()>>,
     err_join: Option<JoinHandle<()>>,
     err_done: Option<mpsc::Receiver<()>>,
+    _agent_turn_guard: Option<ActiveTurnGuard>,
 }
 
 impl Drop for TurnCleanup<'_> {
     fn drop(&mut self) {
         self.ctx.set_abort_handler(None);
+        self.ctx.set_steer_secret_sink(None);
         self.adapter.unregister_abort(self.abort_tok);
         if try_wait_proc_slot(&self.proc_slot).is_none() {
             terminate_proc_slot(&self.proc_slot);
@@ -1478,6 +1480,7 @@ pub fn handle_claude_startup_modals(
 struct WarmClaudePty {
     pty: PtySession,
     hook_session: HookSessionHandle,
+    agent_session: AgentSessionHandle,
     transcript: Mutex<TranscriptTailer>,
     observed_sid: Mutex<String>,
     handled_modals: Mutex<HashSet<String>>,
@@ -1486,10 +1489,16 @@ struct WarmClaudePty {
 }
 
 impl WarmClaudePty {
-    fn new(pty: PtySession, hook_session: HookSessionHandle, initial_sid: &str) -> Self {
+    fn new(
+        pty: PtySession,
+        hook_session: HookSessionHandle,
+        agent_session: AgentSessionHandle,
+        initial_sid: &str,
+    ) -> Self {
         Self {
             pty,
             hook_session,
+            agent_session,
             transcript: Mutex::new(TranscriptTailer::new()),
             observed_sid: Mutex::new(initial_sid.to_owned()),
             handled_modals: Mutex::new(HashSet::new()),
@@ -1543,11 +1552,13 @@ struct PtyTurnAbortGuard<'a> {
     adapter: &'a ClaudeWorkerAdapter,
     ctx: &'a TurnContext,
     abort_tok: u64,
+    _agent_turn_guard: Option<ActiveTurnGuard>,
 }
 
 impl Drop for PtyTurnAbortGuard<'_> {
     fn drop(&mut self) {
         self.ctx.set_abort_handler(None);
+        self.ctx.set_steer_secret_sink(None);
         self.adapter.unregister_abort(self.abort_tok);
     }
 }
@@ -1608,6 +1619,7 @@ pub struct ClaudeWorkerAdapter {
     pub harness_name: String,
     pub claude_bin: String,
     hook_bridge: Arc<HookBridgeServer>,
+    agent_bridge: Arc<AgentBridgeServer>,
     warm_pool: WarmSessionPool<WarmClaudePtyHandle>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
     login_auto_prompts: Mutex<HashSet<String>>,
@@ -1622,6 +1634,8 @@ impl ClaudeWorkerAdapter {
         let harness_name = cfg.harness_name.clone();
         let hook_bridge =
             HookBridgeServer::bind().expect("failed to bind Claude hook bridge loopback server");
+        let agent_bridge = AgentBridgeServer::bind(&cfg.server_url)
+            .expect("failed to bind Claude agent bridge loopback server");
         let warm_pool = WarmSessionPool::new(
             cfg.max_warm_sessions,
             Duration::from_secs(cfg.session_idle_ttl_secs),
@@ -1631,6 +1645,7 @@ impl ClaudeWorkerAdapter {
             harness_name,
             claude_bin: claude_bin.into(),
             hook_bridge,
+            agent_bridge,
             warm_pool,
             active_aborts: Mutex::new((0, HashMap::new())),
             login_auto_prompts: Mutex::new(HashSet::new()),
@@ -2507,6 +2522,7 @@ impl ClaudeWorkerAdapter {
     ) -> Result<WarmClaudePtyHandle, WorkerError> {
         let hook_session = self.hook_bridge.register_session();
         let hook_url = hook_session.url();
+        let agent_session = self.agent_bridge.register_session();
         let relay_cmd = resolve_hook_relay_command("claude-chan");
         let settings_json = build_claude_hooks_settings_json(&hook_url, &relay_cmd);
         let raw_cmd = build_claude_pty_raw_cmd(
@@ -2525,6 +2541,7 @@ impl ClaudeWorkerAdapter {
             Self::apply_slot_env(&mut child_env, home);
         }
         child_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_url);
+        agent_session.apply_env(&mut child_env);
 
         let pty_cfg = PtyConfig {
             cols: PTY_COLS,
@@ -2541,6 +2558,7 @@ impl ClaudeWorkerAdapter {
         Ok(WarmClaudePtyHandle(Arc::new(WarmClaudePty::new(
             pty,
             hook_session,
+            agent_session,
             bound_sid,
         ))))
     }
@@ -2950,10 +2968,11 @@ impl ClaudeWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        let _abort_guard = PtyTurnAbortGuard {
+        let mut _abort_guard = PtyTurnAbortGuard {
             adapter: self,
             ctx,
             abort_tok,
+            _agent_turn_guard: None,
         };
         ctx.set_abort_handler(Some(abort_cb));
 
@@ -2994,6 +3013,11 @@ impl ClaudeWorkerAdapter {
                 return TurnResult::failed(err.to_string(), ctx.make_binding(bound_sid));
             }
         };
+        ctx.set_steer_secret_sink(Some(warm.agent_session.secret_sink()));
+        _abort_guard._agent_turn_guard = Some(
+            warm.agent_session
+                .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false)),
+        );
         let initial_pool_key = WarmSessionPool::<WarmClaudePtyHandle>::make_key_for_slot(
             &ctx.parsed_address,
             bound_sid,
@@ -3850,7 +3874,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
                 Ok(cmd) => cmd,
                 Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
             };
+        let agent_session = self.agent_bridge.register_session();
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
             Self::apply_slot_env(&mut child_env, home);
         }
@@ -3869,6 +3895,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
+        let agent_turn_guard =
+            agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -3878,6 +3907,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             out_done: None,
             err_join: None,
             err_done: None,
+            _agent_turn_guard: Some(agent_turn_guard),
         };
         ctx.set_abort_handler(Some(abort_cb));
 
@@ -3975,7 +4005,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
         };
 
+        let agent_session = self.agent_bridge.register_session();
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
             Self::apply_slot_env(&mut child_env, home);
         }
@@ -3993,6 +4025,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
+        let agent_turn_guard =
+            agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -4002,6 +4037,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             out_done: None,
             err_join: None,
             err_done: None,
+            _agent_turn_guard: Some(agent_turn_guard),
         };
         ctx.set_abort_handler(Some(abort_cb));
 

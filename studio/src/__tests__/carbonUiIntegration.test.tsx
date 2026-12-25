@@ -22,7 +22,11 @@ import { GlobalWikiDashboard } from '../features/projects/GlobalWikiDashboard';
 import { ProjectWikiPage } from '../features/projects/ProjectWikiPage';
 import { UserSettingsPage } from '../features/settings/UserSettingsPage';
 import { AgentRunsSidebar } from '../features/right-panel/AgentRunsSidebar';
+import { AgentSpawnRequestCard } from '../features/thread/AgentSpawnRequestCard';
+import { DirectoryModal } from '../components/DirectoryModal';
 import { DevtoolsSidebar } from '../features/right-panel/DevtoolsSidebar';
+import { computeWakePlan } from '../api/wakePlan';
+import type { AgentSpawnRequest, Identity, Thread } from '../types/models';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
 import { ProjectMembersSidebar } from '../features/right-panel/ProjectMembersSidebar';
 import { WikiTocSidebar } from '../features/right-panel/WikiTocSidebar';
@@ -225,5 +229,161 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
         (m) => m.includes('Carbon for IBM Products (WARNING)') || m.includes('TagSet'),
       ),
     ).toEqual([]);
+  });
+
+  it('scopes DirectoryModal, InboxDashboard running agents, SpawnRequest cards, UserSettingsPage cleanup, and wakePlan isolation', () => {
+    const runningThread: Thread = {
+      ...INITIAL_THREADS[0]!,
+      items: [
+        ...INITIAL_THREADS[0]!.items,
+        {
+          type: 'run',
+          id: 'run-live-test',
+          runId: 'run-live-test',
+          agent: 'codex-5.3@laptop',
+          triggeredBySeq: 1,
+          status: 'running',
+          startedAt: '16:15:00',
+          duration: '2s',
+          summary: 'Running',
+          events: [],
+        },
+      ],
+    };
+    const archivedAgent: Identity = {
+      address: 'retired-bot@laptop',
+      name: 'retired-bot',
+      site: 'laptop',
+      kind: 'agent',
+      displayName: 'Retired Bot',
+      role: 'Retired agent',
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      creator: 'alice@laptop',
+      status: 'archived',
+      archived: true,
+      originThreadId: 'th-42',
+      originThreadIid: 42,
+    };
+    const pendingSpawnReq: AgentSpawnRequest = {
+      id: 'sr-ui-1',
+      siteId: 'laptop',
+      threadId: 'th-42',
+      triggeredBySeq: 1,
+      requesterAddress: 'codex-5.3@laptop',
+      workerAddress: 'codex-runner@laptop',
+      harness: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      sandboxMode: 'workspace-write',
+      requestedName: 'auditor-ui',
+      reason: 'Need security review',
+      initialPrompt: 'Inspect auth handlers',
+      status: 'pending',
+      createdAt: '2026-12-25T10:00:00Z',
+      updatedAt: '2026-12-25T10:00:00Z',
+    };
+    const decidedSpawnReq: AgentSpawnRequest = {
+      ...pendingSpawnReq,
+      id: 'sr-ui-2',
+      status: 'approved',
+      spawnedAgentAddress: 'qwen-coder@laptop',
+      decidedBy: 'alice@laptop',
+      decidedAt: '2026-12-25T10:01:00Z',
+    };
+
+    const customBootstrap = {
+      ...FULL_BOOTSTRAP,
+      identities: [...INITIAL_IDENTITIES, archivedAgent],
+      threads: [runningThread, ...INITIAL_THREADS.slice(1)],
+      spawnRequests: [pendingSpawnReq],
+    };
+
+    function StateOverride({
+      overrides,
+      children,
+    }: {
+      overrides: Partial<React.ComponentProps<typeof StudioContext.Provider>['value']>;
+      children: React.ReactNode;
+    }) {
+      const ctx = useStudio();
+      return <StudioContext.Provider value={{ ...ctx, ...overrides }}>{children}</StudioContext.Provider>;
+    }
+
+    // 1. DirectoryModal omits Agents section completely while rendering Sites & Humans
+    const dirHtml = renderToStaticMarkup(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={customBootstrap}>
+            <StateOverride overrides={{ directoryOpen: true }}>
+              <DirectoryModal />
+            </StateOverride>
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    );
+    expect(dirHtml).toContain('陈艾丽');
+    expect(dirHtml).not.toContain('智能体（模型-Harness 身份）');
+
+    // 2. InboxDashboard shows only running agents (codex-5.3), omits non-running (gemini-pro) & '+' spawn button, and lists pending spawn requests
+    const dashHtml = renderToStaticMarkup(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={customBootstrap}>
+            <InboxDashboard />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    );
+    const agentsPane = dashHtml.slice(dashHtml.indexOf('id="home-agents-heading"'));
+    expect(agentsPane).toContain('Codex 5.3');
+    expect(agentsPane).toContain('Qwen Coder');
+    expect(agentsPane).not.toContain('Gemini Pro');
+    expect(agentsPane).not.toContain('Claude Opus');
+    expect(dashHtml).toContain('创建请求');
+    expect(dashHtml).toContain('批准并创建');
+
+    // 3. AgentSpawnRequestCard pending + decided rendering
+    const reqCardsHtml = renderToStaticMarkup(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={customBootstrap}>
+            <AgentSpawnRequestCard request={pendingSpawnReq} canDecide variant="thread" />
+            <AgentSpawnRequestCard request={decidedSpawnReq} canDecide variant="thread" />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    );
+    expect(reqCardsHtml).toContain('Need security review');
+    expect(reqCardsHtml).toContain('Inspect auth handlers');
+    expect(reqCardsHtml).toContain('批准并创建');
+    expect(reqCardsHtml).toContain('status-approved is-decided');
+
+    // 4. UserSettingsPage shows lifecycle cleanup actions and omits '+ Spawn agent'
+    const settingsHtml = renderToStaticMarkup(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={customBootstrap}>
+            <StateOverride overrides={{ centerView: 'settings', settingsSection: 'general' }}>
+              <UserSettingsPage />
+            </StateOverride>
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    );
+    expect(settingsHtml).toContain('retired-bot');
+    expect(settingsHtml).toContain('取消归档');
+    expect(settingsHtml).toContain('清理全部已归档');
+    expect(settingsHtml).not.toContain('新建智能体');
+
+    // 5. computeWakePlan skips agents bound to another originThreadId
+    const wake = computeWakePlan(
+      INITIAL_THREADS[0]!,
+      '@gemini-pro@eu-gpu @codex-5.3@laptop check',
+      'alice@laptop',
+      INITIAL_IDENTITIES,
+    );
+    expect(wake.agents.map((a) => a.address)).toEqual(['codex-5.3@laptop', 'claude-opus@idc']);
+    expect(wake.agents.map((a) => a.address)).not.toContain('gemini-pro@eu-gpu');
   });
 });

@@ -3102,6 +3102,27 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
         .unwrap();
 
     // 4. Automatic background scheduler loop with `json_match` + `new_thread` target mode!
+    let sentinel2_addr = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("sentinel-new-thread".into()),
+                display_name: Some("Sentinel New Thread".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: Some("gpt-5".into()),
+                reasoning_effort: Some("medium".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+
     let bg_job: Value = http
         .post(format!("{url}/fed/v1/cronjobs"))
         .header("x-auth-issuer", "idp")
@@ -3113,7 +3134,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
             "intervalSecs": 5,
             "targetMode": "new_thread",
             "threadTitleTemplate": "[Alert] {{job_name}} ({{matched_value}})",
-            "agentAddress": sentinel_addr,
+            "agentAddress": sentinel2_addr,
             "pollUrl": format!("{upstream_base}/alerts"),
             "pollCondition": "json_match",
             "pollJsonPath": "alerts[0].severity",
@@ -5135,6 +5156,584 @@ async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
         .collect();
     assert_eq!(ctx_seqs, vec![1, 3]);
 
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_thread_origin_isolation_discover_filtering_and_agent_spawn_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "iso-spawn", 43, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("codex", "iso-spawn").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({
+                "harness": "codex",
+                "default_model": "gpt-5.4",
+                "permission": "workspace-write"
+            }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let th_a: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Thread Alpha",
+            "prompt": "Kick off thread alpha",
+            "spawnAgent": {
+                "name": "alpha-agent",
+                "workerAddress": worker_addr.as_canonical(),
+                "sandboxMode": "workspace-write"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_a = th_a["thread"]["id"].as_str().unwrap().to_owned();
+
+    let th_b: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Thread Beta",
+            "prompt": "Kick off thread beta",
+            "spawnAgent": {
+                "name": "beta-agent",
+                "workerAddress": worker_addr.as_canonical(),
+                "sandboxMode": "read-only"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_b = th_b["thread"]["id"].as_str().unwrap().to_owned();
+
+    let bootstrap: Value = http
+        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let identities = bootstrap["identities"].as_array().unwrap();
+    let alpha_addr = identities
+        .iter()
+        .find(|id| id["name"] == "alpha-agent")
+        .unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let beta_addr = identities
+        .iter()
+        .find(|id| id["name"] == "beta-agent")
+        .unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Cross-thread isolation checks return 409 Conflict
+    let cross_post = http
+        .post(format!("{url}/fed/v1/threads/{thread_a}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{beta_addr} help here") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_post.status().as_u16(), 409);
+
+    let cross_part = http
+        .put(format!("{url}/fed/v1/threads/{thread_a}/participants/{beta_addr}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "subscribed": true, "triggerPolicy": "mention" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_part.status().as_u16(), 409);
+
+    let cross_summary = http
+        .put(format!("{url}/fed/v1/threads/{thread_a}/summary-agent"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "agentAddress": beta_addr }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_summary.status().as_u16(), 409);
+
+    let cross_cron_new = http
+        .post(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Bad New Thread Agent",
+            "triggerKind": "cron",
+            "cronExpr": "0 9 * * *",
+            "timezone": "UTC",
+            "targetMode": "new_thread",
+            "agentAddress": alpha_addr,
+            "promptTemplate": "ping"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_cron_new.status().as_u16(), 409);
+
+    let cross_cron_existing = http
+        .post(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Bad Existing Thread Agent",
+            "triggerKind": "cron",
+            "cronExpr": "0 9 * * *",
+            "timezone": "UTC",
+            "targetMode": "existing_thread",
+            "threadId": thread_b,
+            "agentAddress": alpha_addr,
+            "promptTemplate": "ping"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_cron_existing.status().as_u16(), 409);
+
+    // 2. Claim initial turns queued on thread creation for alpha_agent & beta_agent
+    let worker_client = WorkerClient::new(&url, engine.config.worker_token.clone()).unwrap();
+    let inst = Uuid::new_v4();
+    let claim1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let claim2 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (alpha_claim, beta_claim) = if claim1.input_snapshot.target_address.as_canonical() == alpha_addr {
+        (claim1, claim2)
+    } else {
+        (claim2, claim1)
+    };
+    assert_eq!(alpha_claim.input_snapshot.target_address.as_canonical(), alpha_addr);
+    assert_eq!(beta_claim.input_snapshot.target_address.as_canonical(), beta_addr);
+
+    // 3. `/fed/v1/discover` returns Conversation entries for humans, omits them for agent_token
+    let conv_addr = Address::new("legacy-conv", "iso-spawn").unwrap();
+    engine
+        .register_correspondent(
+            &conv_addr,
+            CorrespondentKind::Conversation,
+            "Legacy sharable conversation agent",
+            json!({ "harness": "codex" }),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let human_disc: Value = http
+        .get(format!("{url}/fed/v1/discover"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let human_entries = human_disc["resources"].as_array().unwrap();
+    assert!(human_entries.iter().any(|e| e["kind"] == "conversation"));
+
+    let agent_disc: Value = http
+        .get(format!("{url}/fed/v1/discover"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_entries = agent_disc["resources"].as_array().unwrap();
+    assert!(!agent_entries.iter().any(|e| e["kind"] == "conversation"));
+    assert!(agent_entries.iter().any(|e| e["kind"] == "service" || e["kind"] == "human"));
+
+    // 4. `/fed/v1/agent/workers` lists harness/model metadata
+    let agent_workers: Value = http
+        .get(format!("{url}/fed/v1/agent/workers"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let workers_arr = agent_workers.as_array().unwrap();
+    assert!(workers_arr.iter().any(|w| w["harness"] == "codex"));
+
+    // 5. Read-only agent cannot submit spawn requests (403); writable agent gets 202 Accepted
+    let ro_resp = http
+        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .bearer_auth(&beta_claim.agent_token)
+        .json(&json!({ "harness": "codex", "reason": "should fail" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_resp.status().as_u16(), 403);
+
+    let req1_resp = http
+        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .json(&json!({
+            "harness": "codex",
+            "model": "gpt-5.4",
+            "reasoningEffort": "high",
+            "sandboxMode": "workspace-write",
+            "name": "auditor-one",
+            "reason": "Audit auth flow",
+            "initialPrompt": "Please inspect src/auth.rs"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(req1_resp.status().as_u16(), 202);
+    let req1: Value = req1_resp.json().await.unwrap();
+    let req1_id = req1["id"].as_str().unwrap().to_owned();
+    assert_eq!(req1["status"], "pending");
+
+    let req2: Value = http
+        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .json(&json!({
+            "harness": "codex",
+            "name": "helper-two",
+            "reason": "No initial prompt"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req2_id = req2["id"].as_str().unwrap().to_owned();
+
+    let req3: Value = http
+        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .json(&json!({
+            "harness": "codex",
+            "name": "rejected-three",
+            "reason": "Not needed"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req3_id = req3["id"].as_str().unwrap().to_owned();
+
+    let agent_list: Value = http
+        .get(format!("{url}/fed/v1/agent/spawn-requests"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agent_list.as_array().unwrap().len(), 3);
+
+    let agent_one: Value = http
+        .get(format!("{url}/fed/v1/agent/spawn-requests/{req1_id}"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agent_one["requestedName"], "auditor-one");
+
+    let studio_list: Value = http
+        .get(format!("{url}/fed/v1/studio/spawn-requests"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(studio_list.as_array().unwrap().len(), 3);
+
+    // Finish requester turn so wake notifications can queue cleanly on idle mailbox
+    for (seq_i, c) in [(0, &alpha_claim), (0, &beta_claim)] {
+        worker_client
+            .checkpoint(
+                c.attempt_id,
+                &CheckpointRequest::Running {
+                    checkpoint_seq: seq_i,
+                    lease_seconds: 60,
+                    acked_steer_seq: 0,
+                    session_id: c.harness_binding.session_id.clone(),
+                    raw_frames: vec![],
+                    status_events: vec![],
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        worker_client
+            .checkpoint(
+                c.attempt_id,
+                &CheckpointRequest::Completed {
+                    checkpoint_seq: seq_i + 1,
+                    acked_steer_seq: 0,
+                    harness_binding: HarnessBinding {
+                        session_id: "sid-init".into(),
+                        harness: "codex".into(),
+                        worker_id: "w-codex".into(),
+                        permission: "workspace-write".into(),
+                    },
+                    raw_frames: vec![],
+                    status_events: vec![],
+                    usage: None,
+                    final_text: "Done".into(),
+                    summary: "Done".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // 6a. Approve req1 (with initial_prompt) -> spawns auditor-one & wakes it immediately without Mail Gate hold
+    let dec1: Value = http
+        .post(format!("{url}/fed/v1/studio/spawn-requests/{req1_id}/decision"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "action": "approve" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec1["spawnRequest"]["status"], "approved");
+    let spawned1 = dec1["spawnRequest"]["spawnedAgentAddress"].as_str().unwrap().to_owned();
+    assert_eq!(dec1["agent"]["originThreadId"], thread_a);
+
+    let child_claim = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|| {
+            panic!("spawned child with initial_prompt must wake immediately; dec1={dec1:#}")
+        });
+    assert_eq!(child_claim.input_snapshot.target_address.as_canonical(), spawned1);
+
+    // 6b. Approve req2 (no initial_prompt) -> spawns helper-two & wakes alpha_agent
+    let dec2: Value = http
+        .post(format!("{url}/fed/v1/studio/spawn-requests/{req2_id}/decision"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "action": "approve" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec2["spawnRequest"]["status"], "approved");
+    assert_eq!(dec2["agent"]["originThreadId"], thread_a);
+
+    let req_wake1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("requester alpha_agent should wake when spawn-only request approved");
+    assert_eq!(req_wake1.input_snapshot.target_address.as_canonical(), alpha_addr);
+
+    // Finish wake turn before rejecting req3
+    worker_client
+        .checkpoint(
+            req_wake1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: req_wake1.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            req_wake1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: req_wake1.harness_binding.session_id.clone(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "Noted".into(),
+                summary: "Noted".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 6c. Reject req3 -> marks rejected and wakes alpha_agent
+    let dec3: Value = http
+        .post(format!("{url}/fed/v1/studio/spawn-requests/{req3_id}/decision"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "action": "reject", "note": "use existing worker" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec3["spawnRequest"]["status"], "rejected");
+
+    let req_wake2 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("requester alpha_agent should wake on rejection");
+    assert_eq!(req_wake2.input_snapshot.target_address.as_canonical(), alpha_addr);
+
+    // 7. Archive / Unarchive / Delete lifecycle for spawned agents
+    let arch_resp = http
+        .post(format!("{url}/fed/v1/studio/agents/{spawned1}/archive"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arch_resp.status().as_u16(), 200);
+
+    let unarch_resp = http
+        .post(format!("{url}/fed/v1/studio/agents/{spawned1}/unarchive"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unarch_resp.status().as_u16(), 200);
+    let unarch_json: Value = unarch_resp.json().await.unwrap();
+    assert_eq!(unarch_json["archived"], false);
+
+    let del_resp = http
+        .delete(format!("{url}/fed/v1/studio/agents/{spawned1}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert!(del_resp.status().is_success());
+
+    let _ = alice;
     for h in handles {
         h.abort();
     }

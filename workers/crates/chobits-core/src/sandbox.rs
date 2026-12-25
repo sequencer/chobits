@@ -38,6 +38,7 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
                 | "CHOBITS_WORKER_TOKEN"
                 | "CHOBITS_WORKER_TOKEN_FILE"
                 | "CHOBITS_AUTH_PROXY_TOKEN"
+                | "CHOBITS_AGENT_URL"
                 | "CREDENTIALS_DIRECTORY"
                 | "DATABASE_URL"
         )

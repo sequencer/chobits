@@ -2,10 +2,10 @@
 
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
-    BtwRequest, ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth,
-    SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
-    WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
-    build_auth_expired_balance_report, build_exhausted_balance_report,
+    ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
+    ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, SlotBalanceReport,
+    TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig,
+    WorkerError, WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_sandboxed_command_for_slot,
     build_unavailable_balance_report, codex_sandbox_for_permission, ensure_slot_home_dir,
     get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
@@ -499,6 +499,7 @@ struct ProcessInner {
     child: Mutex<Option<Child>>,
     reaped: AtomicBool,
     stdout_eof: AtomicBool,
+    agent_session: Option<AgentSessionHandle>,
     state: Mutex<ProcessState>,
     msg_tx: mpsc::Sender<Option<Value>>,
     msg_rx: Mutex<mpsc::Receiver<Option<Value>>>,
@@ -519,7 +520,11 @@ pub struct CodexAppServerProcess {
 }
 
 impl CodexAppServerProcess {
-    pub fn new(mut child: Child) -> Self {
+    pub fn new(child: Child) -> Self {
+        Self::new_with_session(child, None)
+    }
+
+    pub fn new_with_session(mut child: Child, agent_session: Option<AgentSessionHandle>) -> Self {
         let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -533,6 +538,7 @@ impl CodexAppServerProcess {
             child: Mutex::new(Some(child)),
             reaped: AtomicBool::new(false),
             stdout_eof: AtomicBool::new(false),
+            agent_session,
             state: Mutex::new(ProcessState {
                 rpc_seq: 0,
                 initialized: false,
@@ -579,6 +585,10 @@ impl CodexAppServerProcess {
 
     pub fn pid(&self) -> u32 {
         self.inner.pid
+    }
+
+    pub fn agent_session(&self) -> Option<&AgentSessionHandle> {
+        self.inner.agent_session.as_ref()
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -1079,6 +1089,7 @@ pub struct CodexWorkerAdapter {
     pub codex_bin: String,
     pub mcp_args: Vec<String>,
     pub approval_policy: String,
+    agent_bridge: Arc<AgentBridgeServer>,
     warm_pool: Option<Arc<WarmSessionPool<CodexAppServerProcess>>>,
     active_aborts: Mutex<HashMap<String, (Option<String>, AbortCallback)>>,
     rate_limit_snapshots: Mutex<HashMap<String, Value>>,
@@ -1111,6 +1122,8 @@ impl CodexWorkerAdapter {
         } else {
             raw_policy
         };
+        let agent_bridge = AgentBridgeServer::bind(&cfg.server_url)
+            .map_err(|e| WorkerError::Config(format!("Failed to bind agent bridge: {e}")))?;
         let pool = warm_pool.or_else(|| {
             (cfg.max_warm_sessions > 0).then(|| {
                 Arc::new(WarmSessionPool::new(
@@ -1126,6 +1139,7 @@ impl CodexWorkerAdapter {
             codex_bin: codex_bin.into(),
             mcp_args,
             approval_policy: policy,
+            agent_bridge,
             warm_pool: pool,
             active_aborts: Mutex::new(HashMap::new()),
             rate_limit_snapshots: Mutex::new(HashMap::new()),
@@ -1488,7 +1502,9 @@ impl CodexWorkerAdapter {
             &ctx.config.harness_state_dirs,
             Some(&ctx.config.working_dir),
         )?;
+        let agent_session = self.agent_bridge.register_session();
         let mut env = self.scrubbed_env(ctx);
+        agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
             env.insert(
                 "CODEX_HOME".to_owned(),
@@ -1507,7 +1523,10 @@ impl CodexWorkerAdapter {
                 Stdio::piped(),
             )
             .map_err(|err| WorkerError::Transient(format!("Failed to spawn Codex: {err}")))?;
-        Ok(CodexAppServerProcess::new(child))
+        Ok(CodexAppServerProcess::new_with_session(
+            child,
+            Some(agent_session),
+        ))
     }
 
     fn start_ephemeral_thread(
@@ -1715,12 +1734,14 @@ impl HarnessAdapter for CodexWorkerAdapter {
             working_dir: &'a Path,
             model_hint: Option<&'a str>,
             effort_hint: Option<&'a str>,
+            _agent_turn_guard: Option<ActiveTurnGuard>,
         }
 
         impl Drop for TurnCleanupGuard<'_> {
             fn drop(&mut self) {
                 self.adapter.unregister_abort(self.abort_key);
                 self.ctx.set_abort_handler(None);
+                self.ctx.set_steer_secret_sink(None);
                 if let Some(child) = self.child.take() {
                     child.set_frame_callback(None);
                     let (state, clean_completed, thread_id) =
@@ -1750,6 +1771,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
             }
         }
 
+        let agent_turn_guard = child.agent_session().map(|s| {
+            ctx.set_steer_secret_sink(Some(s.secret_sink()));
+            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false))
+        });
+
         let mut guard = TurnCleanupGuard {
             adapter: self,
             ctx,
@@ -1761,6 +1787,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             working_dir: &working_dir,
             model_hint: model_hint.as_deref(),
             effort_hint: effort_hint.as_deref(),
+            _agent_turn_guard: agent_turn_guard,
         };
 
         let aborted = Arc::new(AtomicBool::new(false));
@@ -2258,12 +2285,14 @@ impl HarnessAdapter for CodexWorkerAdapter {
             ctx: &'a TurnContext,
             abort_key: &'a str,
             child: Option<CodexAppServerProcess>,
+            _agent_turn_guard: Option<ActiveTurnGuard>,
         }
 
         impl Drop for BtwCleanupGuard<'_> {
             fn drop(&mut self) {
                 self.adapter.unregister_abort(self.abort_key);
                 self.ctx.set_abort_handler(None);
+                self.ctx.set_steer_secret_sink(None);
                 if let Some(child) = self.child.take() {
                     child.set_frame_callback(None);
                     child.close();
@@ -2271,11 +2300,17 @@ impl HarnessAdapter for CodexWorkerAdapter {
             }
         }
 
+        let agent_turn_guard = child.agent_session().map(|s| {
+            ctx.set_steer_secret_sink(Some(s.secret_sink()));
+            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true))
+        });
+
         let guard = BtwCleanupGuard {
             adapter: self,
             ctx,
             abort_key: &abort_key,
             child: Some(child.clone()),
+            _agent_turn_guard: agent_turn_guard,
         };
 
         let aborted = Arc::new(AtomicBool::new(false));

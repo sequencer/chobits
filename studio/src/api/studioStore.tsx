@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
-  ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem, Cronjob, CronjobModalState,
-  Identity, IdentityPopoverState, MailGateHold, MailGatePolicy, MultiQuoteMode,
+  AgentSpawnRequest, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem, Cronjob, CronjobModalState,
+  DecideSpawnRequestInput, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy, MultiQuoteMode,
   NewThreadDraft, Project, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   RightPanelMode, SettingsSection, SiteInfo, StudioTeam, ThemeMode, Thread, ThreadEventItem,
   ThreadFuseDraft, ThreadPostItem, ThreadRunItem, TimelineFilter, UpdateAgentInput, UserSecret,
@@ -272,6 +272,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     return clamped;
   });
   const [mailHolds, setMailHolds] = useState<MailGateHold[]>(() => seedBootstrap.mailHolds ?? []);
+  const [spawnRequests, setSpawnRequests] = useState<AgentSpawnRequest[]>(() => seedBootstrap.spawnRequests ?? []);
   const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(() => seedBootstrap.mailGatePolicy ?? EMPTY_MAIL_GATE_POLICY);
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState(false);
@@ -301,6 +302,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     projects,
     threads,
     mailHolds,
+    spawnRequests,
     viewer,
     isSiteAdmin,
     userPinnedByViewer,
@@ -324,6 +326,8 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     isThreadUserArchived,
     getPendingMailHoldsForThread,
     getVisiblePendingMailHolds,
+    getPendingSpawnRequestsForThread,
+    getVisiblePendingSpawnRequests,
     getVisibleProjects,
     getVisibleThreads,
     getUnreadCountForThread,
@@ -336,7 +340,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
 
   const latestState = {
     bootstrapSettled, isSiteAdmin, viewer, identities, workerResources, projects, threads,
-    projectsById, threadsById, mailHolds, resourceShares, centerView, activeProjectId, activeThreadId,
+    projectsById, threadsById, mailHolds, spawnRequests, resourceShares, centerView, activeProjectId, activeThreadId,
     rightPanelOpen, rightPanelMode, openTabsByThread, previewTabByThread, activeFileByThread,
     filesByThread, gitByThread, composerDraftByThread, composerAttachmentsByThread,
     replyTargetByThread, composerQuotesByThread, composerQuoteModeByThread, skippedWakeByThread,
@@ -389,6 +393,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     }
     if (data.wikiByProject) setWikiByProject(data.wikiByProject);
     if (data.mailHolds) setMailHolds(data.mailHolds);
+    if (Array.isArray(data.spawnRequests)) setSpawnRequests(data.spawnRequests);
     if (data.mailGatePolicy) setMailGatePolicy(data.mailGatePolicy);
     if (data.resourceShares) setResourceShares(data.resourceShares);
     if (Array.isArray(data.approvalHistory)) setApprovalHistory(data.approvalHistory);
@@ -493,6 +498,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     setTeams,
     setMailGatePolicy,
     setMailHolds,
+    setSpawnRequests,
     setResourceShares,
     setApprovalHistory,
     setCronjobs,
@@ -685,10 +691,39 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       archiveAgent(address) {
         const archivedAt = nowTime();
         setIdentities((prev) => prev.map((id) => (id.address === address ? { ...id, status: 'archived', archived: true, archivedAt } : id)));
+        setSpawnRequests((prev) =>
+          prev.map((req) => (req.status === 'pending' && sameIdentity(req.requesterAddress, address) ? { ...req, status: 'cancelled' } : req)),
+        );
         if (backendConnectedRef.current) {
           void api.apiArchiveStudioAgent(address)
             .then((u) => { if (u?.address) setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id))); })
             .catch((err) => handleMutationFailure(err));
+        }
+      },
+      unarchiveAgent(address) {
+        setIdentities((prev) =>
+          prev.map((id) =>
+            id.address === address ? { ...id, status: 'idle', archived: false, archivedAt: undefined } : id,
+          ),
+        );
+        if (backendConnectedRef.current) {
+          void api.apiUnarchiveStudioAgent(address)
+            .then((u) => { if (u?.address) setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id))); })
+            .catch((err) => handleMutationFailure(err));
+        }
+      },
+      async deleteAgent(address) {
+        try {
+          await api.apiDeleteStudioAgent(address);
+          setIdentities((prev) => prev.filter((id) => !sameIdentity(id.address, address)));
+          setSpawnRequests((prev) =>
+            prev.map((req) => (req.status === 'pending' && sameIdentity(req.requesterAddress, address) ? { ...req, status: 'cancelled' } : req)),
+          );
+          if (backendConnectedRef.current) void refreshBootstrapFromBackend();
+          return { ok: true };
+        } catch (err) {
+          handleMutationFailure(err);
+          return { ok: false, error: errMessage(err, 'Failed to delete agent') };
         }
       },
 
@@ -1619,6 +1654,35 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
           return { ok: false, error: errMessage(err, 'Hold decision failed') };
         }
       },
+      canDecideSpawnRequest(req, viewerAddr) {
+        const cur = latestRef.current, target = viewerAddr ?? cur.viewer, thread = req.threadId ? cur.threadsById.get(req.threadId) : undefined;
+        return Boolean(thread && cur.getThreadAccess(thread, target).canTalk);
+      },
+      async decideSpawnRequest(requestId, input: DecideSpawnRequestInput) {
+        const cur = latestRef.current;
+        const req = cur.spawnRequests.find((r) => r.id === requestId);
+        if (!req || !apiObj.canDecideSpawnRequest(req, cur.viewer)) {
+          return { ok: false, error: 'Unauthorized or spawn request not found' };
+        }
+        try {
+          const res = await api.apiDecideSpawnRequest(requestId, input);
+          if (res?.spawnRequest?.id) setSpawnRequests((prev) => upsertById(prev, res.spawnRequest));
+          if (res?.approvalRecord?.id) setApprovalHistory((prev) => upsertById(prev, res.approvalRecord!, true));
+          if (res?.agent?.address) {
+            const spawned = res.agent;
+            setIdentities((prev) =>
+              prev.some((id) => sameIdentity(id.address, spawned.address))
+                ? prev.map((id) => (sameIdentity(id.address, spawned.address) ? spawned : id))
+                : [...prev, spawned],
+            );
+          }
+          if (res?.thread?.id) syncThread(res.thread.id, res.thread);
+          if (backendConnectedRef.current) void refreshBootstrapFromBackend();
+          return { ok: true, spawnRequest: res?.spawnRequest, agent: res?.agent, thread: res?.thread };
+        } catch (err) {
+          return { ok: false, error: errMessage(err, 'Spawn request decision failed') };
+        }
+      },
       setSenderPaused(agentAddress, paused, reason) {
         const resolvedReason = reason ?? tStore(loc(), 'defaultPauseReason');
         setMailGatePolicy((prev) => ({ ...prev, pausedSenders: { ...prev.pausedSenders, [agentAddress]: { paused, reason: resolvedReason } } }));
@@ -1943,12 +2007,13 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     composerQuoteModeByThread, skippedWakeByThread,
     wikiByProject, activeWikiSlugByProject, wikiDraftMode,
     wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer, userArchivedByViewer,
-    archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds,
+    archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds, spawnRequests,
     mailGatePolicy, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,
     spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename, newProjectModalOpen,
     getIdentity, getProject, getThreadAccess, canViewProject, canTalkInProject, canManageProject, getProjectRole, canDeleteProject,
     canMoveThreadToProject, canPinThread, isThreadUserPinned, isThreadUserArchived,
     getVisibleProjects, getVisibleThreads, getPendingMailHoldsForThread, getVisiblePendingMailHolds,
+    getPendingSpawnRequestsForThread, getVisiblePendingSpawnRequests,
     getUnreadCountForThread, getUnhandledMentionsForViewer, getSubscribedUpdatesForViewer,
     getDashboardActionableCount, computeThreadWakePlan, getThreadWorkspaceSlug,
   };

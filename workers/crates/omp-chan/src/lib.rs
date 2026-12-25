@@ -3,9 +3,10 @@
 use anyhow::{Result, anyhow};
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
-    BtwRequest, ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth,
-    MAX_FRAME_LINE_BYTES, SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild,
-    WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
+    ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
+    SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
+    WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_sandboxed_command_for_slot,
     build_unavailable_balance_report, decode_utf8_lossy, ensure_slot_home_dir, expand_user,
@@ -786,6 +787,7 @@ struct OmpRpcInner {
     close_mu: Mutex<()>,
     terminated: AtomicBool,
     stdout_eof: Arc<AtomicBool>,
+    agent_session: Option<AgentSessionHandle>,
     state: Mutex<OmpRpcState>,
     tx: mpsc::Sender<Option<Value>>,
     rx: Mutex<mpsc::Receiver<Option<Value>>>,
@@ -947,7 +949,11 @@ pub struct OmpRpcProcess {
 }
 
 impl OmpRpcProcess {
-    pub fn new(mut proc: Child) -> Self {
+    pub fn new(proc: Child) -> Self {
+        Self::new_with_session(proc, None)
+    }
+
+    pub fn new_with_session(mut proc: Child, agent_session: Option<AgentSessionHandle>) -> Self {
         let pid = proc.id();
         let stdin = proc.stdin.take();
         let stdout = proc.stdout.take();
@@ -962,6 +968,7 @@ impl OmpRpcProcess {
             close_mu: Mutex::new(()),
             terminated: AtomicBool::new(false),
             stdout_eof: Arc::clone(&stdout_eof),
+            agent_session,
             state: Mutex::new(OmpRpcState {
                 closed: false,
                 exited: false,
@@ -1010,6 +1017,10 @@ impl OmpRpcProcess {
 
     pub fn pid(&self) -> u32 {
         self.inner.pid
+    }
+
+    pub fn agent_session(&self) -> Option<&AgentSessionHandle> {
+        self.inner.agent_session.as_ref()
     }
 
     pub fn next_rpc_id(&self) -> String {
@@ -1172,6 +1183,7 @@ pub struct OmpWorkerAdapter {
     pub harness_name: String,
     pub omp_bin: String,
     pub session_dir: String,
+    agent_bridge: Arc<AgentBridgeServer>,
     warm_pool: Option<Arc<WarmSessionPool<OmpRpcProcess>>>,
     active_aborts: Mutex<HashMap<String, (Option<String>, AbortCallback)>>,
     abort_seq: AtomicU64,
@@ -1205,11 +1217,14 @@ impl OmpWorkerAdapter {
         let resolved_session_dir =
             session_dir.unwrap_or_else(default_omp_session_dir);
         let harness_name = cfg.harness_name.clone();
+        let agent_bridge = AgentBridgeServer::bind(&cfg.server_url)
+            .expect("failed to bind omp agent bridge server");
         Self {
             cfg,
             harness_name,
             omp_bin: omp_bin.into(),
             session_dir: resolved_session_dir,
+            agent_bridge,
             warm_pool,
             active_aborts: Mutex::new(std::collections::HashMap::new()),
             abort_seq: AtomicU64::new(0),
@@ -1343,6 +1358,8 @@ impl OmpWorkerAdapter {
         };
         #[cfg(not(test))]
         let mut env = ctx.scrubbed_env();
+        let agent_session = self.agent_bridge.register_session();
+        agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
             let home_str = slot_home.to_string_lossy().into_owned();
             env.insert("HOME".to_owned(), home_str.clone());
@@ -1382,7 +1399,7 @@ impl OmpWorkerAdapter {
             Stdio::piped(),
             Stdio::piped(),
         )?;
-        Ok(OmpRpcProcess::new(proc))
+        Ok(OmpRpcProcess::new_with_session(proc, Some(agent_session)))
     }
 
     fn switch_to_session(
@@ -1838,12 +1855,14 @@ struct ExecuteTurnGuard<'a> {
     outcome: TurnState,
     cancelled_or_aborted: bool,
     pool_key: Option<WarmPoolKey>,
+    _agent_turn_guard: Option<ActiveTurnGuard>,
 }
 
 impl Drop for ExecuteTurnGuard<'_> {
     fn drop(&mut self) {
         self.adapter.unregister_abort(&self.abort_key);
         self.ctx.set_abort_handler(None);
+        self.ctx.set_steer_secret_sink(None);
         if let Some(child) = self.child_opt.take() {
             child.set_frame_callback(None);
             let clean_completed = self.outcome == TurnState::Completed
@@ -1879,10 +1898,13 @@ struct ExecuteBtwGuard<'a> {
     child_ref: Arc<Mutex<Option<OmpRpcProcess>>>,
     temp_session_files: Vec<String>,
     parent_session_file: Option<String>,
+    agent_turn_guard: Option<ActiveTurnGuard>,
 }
 
 impl ExecuteBtwGuard<'_> {
-    fn replace_child(&self, new_child: Option<OmpRpcProcess>) {
+    fn replace_child(&mut self, new_child: Option<OmpRpcProcess>) {
+        self.agent_turn_guard = None;
+        self.ctx.set_steer_secret_sink(None);
         let old = {
             let mut slot = lock_unpoisoned(&self.child_ref);
             std::mem::replace(&mut *slot, new_child.clone())
@@ -1892,6 +1914,11 @@ impl ExecuteBtwGuard<'_> {
             old_c.close();
         }
         if let Some(new_c) = new_child {
+            if let Some(s) = new_c.agent_session() {
+                self.ctx.set_steer_secret_sink(Some(s.secret_sink()));
+                self.agent_turn_guard =
+                    Some(s.activate_turn(ActiveAgentTurn::from_turn_context(self.ctx, true)));
+            }
             let ctx_for_frame = self.ctx.clone();
             new_c.set_frame_callback(Some(Arc::new(move |line: &str| {
                 ctx_for_frame.emit_frames(&[line.to_owned()]);
@@ -1904,6 +1931,8 @@ impl Drop for ExecuteBtwGuard<'_> {
     fn drop(&mut self) {
         self.adapter.unregister_abort(&self.abort_key);
         self.ctx.set_abort_handler(None);
+        self.ctx.set_steer_secret_sink(None);
+        self.agent_turn_guard = None;
         self.replace_child(None);
         for tmp_file in self.temp_session_files.drain(..) {
             let p = Path::new(&tmp_file);
@@ -2057,6 +2086,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
             outcome: TurnState::Failed,
             cancelled_or_aborted: false,
             pool_key: None,
+            _agent_turn_guard: None,
         };
 
         let child = if let Some(ref p) = pool {
@@ -2121,6 +2151,10 @@ impl HarnessAdapter for OmpWorkerAdapter {
         };
 
         guard.child_opt = Some(child.clone());
+        guard._agent_turn_guard = child.agent_session().map(|s| {
+            ctx.set_steer_secret_sink(Some(s.secret_sink()));
+            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false))
+        });
 
         let child_for_abort = child.clone();
         let aborted_for_cb = Arc::clone(&aborted_event);
@@ -2298,6 +2332,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
             child_ref: Arc::clone(&child_ref),
             temp_session_files: Vec::new(),
             parent_session_file: None,
+            agent_turn_guard: None,
         };
 
         let aborted_for_cb = Arc::clone(&aborted_event);

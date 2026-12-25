@@ -14,13 +14,13 @@
   z-index: 9250;
   inline-size: min(23rem, calc(100vw - #{$spacing-07}));
   background: var(--cds-background);
-  border: 1px solid var(--cds-border-subtle-01);
+  border: 1px solid var(--cds-border-strong-01);
   box-shadow: 0 12px 32px var(--cds-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
 
-  &--above { inset-block-end: calc(100% + #{$spacing-02}); inset-block-start: auto; }
+  &--above { inset-block-end: calc(100% + #{$spacing-03}); inset-block-start: auto; }
 }
 
 .cb-nt-completion-head, .cb-slash-footer {
@@ -56,7 +56,7 @@
   display: flex;
   flex-direction: column;
   max-block-size: 16rem;
-  max-block-size: min(16rem, max(6.5rem, calc(100dvh - 15.5rem)));
+  max-block-size: min(16rem, max(5.5rem, var(--cb-popup-max-h, calc(var(--cb-vvh, 100dvh) - 16rem))));
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;

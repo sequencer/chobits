@@ -274,7 +274,7 @@ describe('newThreadIsland helpers', () => {
       },
     ];
 
-    // New Thread: Create -> Humans -> Agents in other threads
+    // New Thread: Create -> Humans (no agents from previous/other threads)
     const newThreadRes = buildRootMentionGroups({
       query: '',
       identities: mockIdentities,
@@ -286,11 +286,10 @@ describe('newThreadIsland helpers', () => {
     expect(newThreadRes.groups.map((g) => g.map((e) => e.key))).toEqual([
       ['create'],
       ['human:bob@laptop', 'human:dave@eu-gpu', 'human:alice@laptop'],
-      ['agent:codex-42@laptop', 'agent:gemini-41@eu-gpu'],
     ]);
     expect(newThreadRes.bestActiveKey).toBe('create');
 
-    // Thread Reply: Thread Attendees -> Create -> Other Humans -> Other Agents in other threads
+    // Thread Reply: Thread Attendees -> Create -> Other Humans (agents in other threads omitted)
     const mockThread: Thread = {
       id: 'th-42',
       iid: 42,
@@ -349,7 +348,6 @@ describe('newThreadIsland helpers', () => {
       ['agent:codex-42@laptop', 'human:bob@laptop', 'human:alice@laptop'],
       ['create'],
       ['human:dave@eu-gpu'],
-      ['agent:gemini-41@eu-gpu'],
     ]);
     expect(replyRes.bestActiveKey).toBe('agent:codex-42@laptop');
   });
