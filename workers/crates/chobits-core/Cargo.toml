@@ -9,6 +9,7 @@ name = "chobits_core"
 path = "src/lib.rs"
 
 [dependencies]
+chobits-config = { path = "../chobits-config" }
 alacritty_terminal.workspace = true
 chrono.workspace = true
 libc.workspace = true

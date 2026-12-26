@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 
 pub fn init_logging(directives: &str) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_new(directives)
-        .context("Invalid logging.filter or RUST_LOG directive")?;
+        .context("Invalid log_filter or RUST_LOG directive")?;
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

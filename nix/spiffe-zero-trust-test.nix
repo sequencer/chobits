@@ -232,6 +232,7 @@ let
           instances = [ ];
           harnessPackages = [ mockCodex ];
           extraEnvironment = {
+            CHOBITS_HARNESS_NAME = harnessName;
             CHOBITS_CODEX_BIN = "${mockCodex}/bin/mock-codex";
             CODEX_HOME = "/var/tmp/mock-codex";
             BAO_TOKEN = "test-only-canary";
@@ -241,16 +242,15 @@ let
 
         settings = {
           worker = {
-            harness_name = harnessName;
             poll_interval_ms = 150;
           };
-          sandbox = {
-            bwrap_bin = "${pkgs.bubblewrap}/bin/bwrap";
+          worker.sandbox = {
+            bubblewrap_binary = "${pkgs.bubblewrap}/bin/bwrap";
             mask_paths = [
               "/run/spire"
               "/run/openbao"
             ];
-            harness_state_dirs = [ "/var/tmp/mock-codex" ];
+            writable_state_dirs = [ "/var/tmp/mock-codex" ];
           };
         };
       };
@@ -576,7 +576,7 @@ pkgs.testers.runNixOSTest {
           "name": "ops",
           "displayName": "Ops Admin",
       })
-      siteA.succeed("chobits configure --domain site-a --state-dir /var/lib/chobits --admin ops --non-interactive")
+      siteA.succeed("chobits person admin ops --domain site-a --state-dir /var/lib/chobits --non-interactive")
       local_api(siteA, "POST", "/fed/v1/directory/publish", {
           "address": "planner@site-a",
           "kind": "agent",
@@ -587,7 +587,7 @@ pkgs.testers.runNixOSTest {
           "name": "secadmin",
           "displayName": "Security Admin",
       })
-      siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin secadmin --non-interactive")
+      siteB.succeed("chobits person admin secadmin --domain site-b --state-dir /var/lib/chobits --non-interactive")
       local_api(siteB, "POST", "/fed/v1/directory/publish", {
           "address": "codex-deploy@site-b",
           "kind": "service",

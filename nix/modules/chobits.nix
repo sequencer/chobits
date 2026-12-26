@@ -15,7 +15,7 @@ let
     socketPath = lib.mkOption {
       type = lib.types.str;
       default = "/run/spire/agent/public/api.sock";
-      description = "SPIRE Agent Workload API Unix socket path (`spiffe.socket`).";
+      description = "SPIRE Agent Workload API Unix socket path (`spiffe.workload_socket`).";
     };
 
     trustDomains = lib.mkOption {
@@ -53,13 +53,13 @@ let
   effectivePeerListenAddress =
     if cfg.peerListenAddress != null then
       cfg.peerListenAddress
-    else if cfg.spiffe.enable then
+    else if cfg.spiffe.enable && cfg.siteEndpoint != null then
       "0.0.0.0"
     else
       null;
 
   hasSupervisedWorkerEntries =
-    ((cfg.settings.site or { }).workers or { }).entries or [ ] != [ ];
+    lib.any (h: h.managed or false) (lib.attrValues (cfg.settings.worker.harnesses or { }));
 in
 {
   imports = [
@@ -74,7 +74,7 @@ in
     };
 
     workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
-      extraDescription = "Must provide `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, `chobits-agent`, and `zstd` (plus default harness CLIs unless overridden via `harnessPackages`) when `site.workers.entries` is used.";
+      extraDescription = "Must provide `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, `chobits-agent`, and `zstd` (plus default harness CLIs unless overridden via `harnessPackages`) when `worker.harnesses` is used.";
     };
 
     harnessPackages = lib.mkOption {
@@ -82,7 +82,7 @@ in
       default = [ ];
       description = ''
         Optional host-side harness CLI packages prepended ahead of `workersPackage` on
-        `chobits.service`'s `PATH` when `site.workers.entries` is non-empty.
+        `chobits.service`'s `PATH` when `worker.harnesses` is non-empty.
       '';
     };
 
@@ -102,7 +102,7 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Optional dedicated IP address for the human/Studio HTTP proxy listener (`site.http.proxy_listen_addr`).
+        Optional dedicated IP address for the human/Studio HTTP proxy listener (`site.studio.listen_addr`).
         Independent of the worker/agent TCP listener and SPIFFE peer listener. Requires explicit
         `services.chobits.trustedProxies` entries (default-deny when empty).
       '';
@@ -123,7 +123,7 @@ in
         "10.233.1.1/32"
       ];
       description = ''
-        Explicitly trusted reverse-proxy socket peer IPs or CIDRs (`site.http.trusted_proxies`)
+        Explicitly trusted reverse-proxy socket peer IPs or CIDRs (`site.studio.trusted_proxies`)
         allowed on the dedicated human/Studio HTTP proxy listener (`X-Forwarded-*` is ignored
         for trust; default-deny when empty).
       '';
@@ -140,15 +140,16 @@ in
       default = "${cfg.runtimeDir}/proxy/http.sock";
       defaultText = lib.literalExpression ''"''${config.services.chobits.runtimeDir}/proxy/http.sock"'';
       description = ''
-        Unix domain socket path (`site.http.proxy_socket`) exposed exclusively to a local
+        Unix domain socket path (`site.studio.socket_path`) exposed exclusively to a local
         reverse auth proxy for human/Studio HTTP requests. Can coexist with `proxyListenAddress`.
       '';
     };
 
     enableProxySocket = lib.mkOption {
       type = lib.types.bool;
-      default = true;
-      description = "Whether to bind `services.chobits.proxySocket` (`site.http.enable_proxy_socket`).";
+      default = cfg.proxyListenAddress == null;
+      defaultText = lib.literalExpression "config.services.chobits.proxyListenAddress == null";
+      description = "Whether to bind `services.chobits.proxySocket` (`site.studio.socket_path`).";
     };
 
     adminSocket = lib.mkOption {
@@ -156,7 +157,7 @@ in
       default = "${cfg.runtimeDir}/admin.sock";
       defaultText = lib.literalExpression ''"''${config.services.chobits.runtimeDir}/admin.sock"'';
       description = ''
-        Local console control Unix domain socket path (`site.http.admin_socket`, mode `0600`)
+        Local console control Unix domain socket path (`site.admin_socket_path`, mode `0600`)
         used by `chobits peer` commands without OIDC user credentials.
       '';
     };
@@ -164,7 +165,7 @@ in
     enableAdminSocket = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Whether to bind `services.chobits.adminSocket` (`site.http.enable_admin_socket`).";
+      description = "Whether to bind `services.chobits.adminSocket` (`site.admin_socket_path`).";
     };
 
     proxyGroup = lib.mkOption {
@@ -183,8 +184,8 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Optional dedicated IP address for the peer federation listener (`site.http.peer_listen_addr`).
-        When `null` and `spiffe.enable = true`, defaults to `0.0.0.0`.
+        Optional dedicated IP address for the peer federation listener (`site.federation.listen_addr`).
+        Defaults to `0.0.0.0` when SPIFFE and siteEndpoint are configured.
       '';
     };
 
@@ -204,7 +205,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Allow binding to a non-loopback address (`site.http.allow_non_loopback`).
+        Allow binding to a non-loopback address (`site.worker_api.allow_non_loopback`).
         Required for multi-host or multi-VM federation where peer sites reach `/fed/v1/*`.
       '';
     };
@@ -225,33 +226,33 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "https://site-a.internal:8788";
-      description = "Reachable HTTP(S) base URL advertised to peer federation sites (`site.http.public_url`).";
+      description = "Reachable HTTPS origin advertised to peer federation sites (`site.federation.advertised_url`).";
     };
 
     directoryUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "http://127.0.0.1:8700";
-      description = "Shared federation directory base URL (`site.directory_url`).";
+      description = "Shared federation directory base URL (`site.federation.directory_url`).";
     };
 
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/chobits";
-      description = "Persistent state directory storing `site.db`, `blobs/`, `credentials/`, `workspaces/`, and `accounts/` (`site.state_dir`).";
+      description = "Persistent state directory storing `site.db`, `blobs/`, `credentials/`, `workspaces/`, and `accounts/` (`paths.state_dir`).";
     };
 
     runtimeDir = lib.mkOption {
       type = lib.types.str;
       default = "/run/chobits";
-      description = "Ephemeral runtime directory for `admin.sock` and `proxy/http.sock` (`site.runtime_dir`).";
+      description = "Ephemeral runtime directory for `admin.sock` and `proxy/http.sock` (`paths.runtime_dir`).";
     };
 
     workspacesDir = lib.mkOption {
       type = lib.types.str;
       default = "${cfg.stateDir}/workspaces";
       defaultText = lib.literalExpression ''"''${config.services.chobits.stateDir}/workspaces"'';
-      description = "Shared per-ThreadRef workspaces root directory (`site.workspaces_dir`, `<workspaces_dir>/<workspace_id>`).";
+      description = "Shared per-ThreadRef workspaces root directory (`paths.workspaces_dir`, `<workspaces_dir>/<workspace_id>`).";
     };
 
     workingDirectory = lib.mkOption {
@@ -314,19 +315,19 @@ in
       directorySpiffePath = lib.mkOption {
         type = lib.types.str;
         default = "/directory";
-        description = "Expected SPIFFE URI path when dialing `directoryUrl` (`site.directory_spiffe_path`).";
+        description = "Expected SPIFFE URI path when dialing `directoryUrl` (`site.federation.directory_spiffe_path`).";
       };
 
       autoAcceptPeers = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "SPIFFE ID or site patterns automatically accepted for inbound peer pairing (`spiffe.auto_accept_peers`).";
+        description = "SPIFFE ID or site patterns automatically accepted for inbound peer pairing (`site.federation.auto_accept_peers`).";
       };
 
       peers = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Declarative peer HTTPS endpoints automatically bootstrapped over SPIFFE mTLS (`spiffe.peers`).";
+        description = "Declarative peer HTTPS endpoints automatically bootstrapped over SPIFFE mTLS (`site.federation.bootstrap_peers`).";
       };
     };
 
@@ -334,7 +335,7 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Optional SQLite database path (`site.database_url`). When `null`, defaults to `<stateDir>/site.db`.
+        Optional SQLite database path (`site.database_path`). When `null`, defaults to `<stateDir>/site.db`.
       '';
     };
   };
@@ -388,6 +389,18 @@ in
   config = {
     assertions = [
       {
+        assertion = !cfg.enable || cfg.spiffe.requireForPeers;
+        message = "Peer connections always require SPIFFE authentication.";
+      }
+      {
+        assertion = (cfg.enable && cfg.proxyListenAddress != null) -> cfg.trustedProxies != [ ];
+        message = "Studio TCP requires services.chobits.trustedProxies with at least one proxy IP or CIDR.";
+      }
+      {
+        assertion = (cfg.enable && effectivePeerListenAddress != null) -> cfg.siteEndpoint != null;
+        message = "Federation requires services.chobits.siteEndpoint (the advertised HTTPS origin).";
+      }
+      {
         assertion = cfg.enable -> (isLoopback cfg.listenAddress || cfg.allowNonLoopback);
         message = ''
           services.chobits.listenAddress (${cfg.listenAddress}) is not a loopback address.
@@ -431,65 +444,63 @@ in
 
     # Populate `/etc/chobits/config.json` declaratively via `services.chobits.settings`
     # so `chobits.service`, supervised workers, and console subcommands (`chobits status`,
-    # `chobits configure --admin`, `chobits peer`) share one single source of truth.
+    # `chobits person admin`, `chobits peer`) share one single source of truth.
     services.chobits.settings = lib.mkIf cfg.enable (
       {
-        site =
-          {
-            id = lib.mkDefault cfg.siteId;
-            state_dir = lib.mkDefault cfg.stateDir;
-            runtime_dir = lib.mkDefault cfg.runtimeDir;
-            workspaces_dir = lib.mkDefault cfg.workspacesDir;
-            http =
-              {
-                listen_addr = lib.mkDefault "${formatHost cfg.listenAddress}:${toString cfg.port}";
-                proxy_socket = lib.mkDefault cfg.proxySocket;
-                enable_proxy_socket = lib.mkDefault cfg.enableProxySocket;
-                admin_socket = lib.mkDefault cfg.adminSocket;
-                enable_admin_socket = lib.mkDefault cfg.enableAdminSocket;
-                allow_non_loopback = lib.mkDefault cfg.allowNonLoopback;
+        paths = {
+          state_dir = lib.mkDefault cfg.stateDir;
+          runtime_dir = lib.mkDefault cfg.runtimeDir;
+          workspaces_dir = lib.mkDefault cfg.workspacesDir;
+        };
+        site = {
+          id = lib.mkDefault cfg.siteId;
+          worker_api = {
+            listen_addr = lib.mkDefault "${formatHost cfg.listenAddress}:${toString cfg.port}";
+            allow_non_loopback = lib.mkDefault cfg.allowNonLoopback;
+          };
+          admin_socket_path = lib.mkDefault (if cfg.enableAdminSocket then cfg.adminSocket else null);
+          studio =
+            if !cfg.enableProxySocket && cfg.proxyListenAddress == null then
+              lib.mkDefault null
+            else
+              lib.optionalAttrs cfg.enableProxySocket {
+                socket_path = lib.mkDefault cfg.proxySocket;
               }
               // lib.optionalAttrs (cfg.proxyListenAddress != null) {
-                proxy_listen_addr = lib.mkDefault "${formatHost cfg.proxyListenAddress}:${toString cfg.proxyPort}";
-              }
-              // lib.optionalAttrs (cfg.trustedProxies != [ ]) {
+                listen_addr = lib.mkDefault "${formatHost cfg.proxyListenAddress}:${toString cfg.proxyPort}";
                 trusted_proxies = lib.mkDefault cfg.trustedProxies;
-              }
-              // lib.optionalAttrs (effectivePeerListenAddress != null) {
-                peer_listen_addr = lib.mkDefault "${formatHost effectivePeerListenAddress}:${toString cfg.peerPort}";
-              }
-              // lib.optionalAttrs (cfg.siteEndpoint != null) {
-                public_url = lib.mkDefault cfg.siteEndpoint;
               };
-          }
-          // lib.optionalAttrs (cfg.directoryUrl != null) {
-            directory_url = lib.mkDefault cfg.directoryUrl;
-          }
-          // lib.optionalAttrs (cfg.databasePath != null) {
-            database_url = lib.mkDefault cfg.databasePath;
-          }
-          // lib.optionalAttrs (cfg.studioDist != null) {
-            studio_dist = lib.mkDefault (toString cfg.studioDist);
-          }
-          // lib.optionalAttrs cfg.spiffe.enable {
-            require_spiffe_peers = lib.mkDefault cfg.spiffe.requireForPeers;
-            directory_spiffe_path = lib.mkDefault cfg.spiffe.directorySpiffePath;
-          };
+        }
+        // lib.optionalAttrs (cfg.databasePath != null) {
+          database_path = lib.mkDefault cfg.databasePath;
+        }
+        // lib.optionalAttrs (cfg.studioDist != null) {
+          studio_assets_dir = lib.mkDefault (toString cfg.studioDist);
+        }
+        // lib.optionalAttrs (effectivePeerListenAddress != null || cfg.directoryUrl != null) {
+          federation =
+            lib.optionalAttrs (effectivePeerListenAddress != null) {
+              listen_addr = lib.mkDefault "${formatHost effectivePeerListenAddress}:${toString cfg.peerPort}";
+              advertised_url = lib.mkDefault cfg.siteEndpoint;
+            }
+            // lib.optionalAttrs (cfg.directoryUrl != null) {
+              directory_url = lib.mkDefault cfg.directoryUrl;
+              directory_spiffe_path = lib.mkDefault cfg.spiffe.directorySpiffePath;
+            }
+            // lib.optionalAttrs (cfg.spiffe.autoAcceptPeers != [ ]) {
+              auto_accept_peers = lib.mkDefault cfg.spiffe.autoAcceptPeers;
+            }
+            // lib.optionalAttrs (cfg.spiffe.peers != [ ]) {
+              bootstrap_peers = lib.mkDefault cfg.spiffe.peers;
+            };
+        };
       }
-      // lib.optionalAttrs (cfg.spiffe.enable || cfg.spiffe.autoAcceptPeers != [ ] || cfg.spiffe.peers != [ ] || cfg.spiffe.trustDomains != [ ]) {
-        spiffe =
-          lib.optionalAttrs cfg.spiffe.enable {
-            socket = lib.mkDefault cfg.spiffe.socketPath;
-          }
-          // lib.optionalAttrs (cfg.spiffe.trustDomains != [ ]) {
-            trust_domains = lib.mkDefault cfg.spiffe.trustDomains;
-          }
-          // lib.optionalAttrs (cfg.spiffe.autoAcceptPeers != [ ]) {
-            auto_accept_peers = lib.mkDefault cfg.spiffe.autoAcceptPeers;
-          }
-          // lib.optionalAttrs (cfg.spiffe.peers != [ ]) {
-            peers = lib.mkDefault cfg.spiffe.peers;
-          };
+      // lib.optionalAttrs cfg.spiffe.enable {
+        spiffe = {
+          workload_socket = lib.mkDefault cfg.spiffe.socketPath;
+        } // lib.optionalAttrs (cfg.spiffe.trustDomains != [ ]) {
+          trust_domains = lib.mkDefault cfg.spiffe.trustDomains;
+        };
       }
     );
 
@@ -525,7 +536,8 @@ in
             ]
           );
         environment =
-          lib.optionalAttrs (cfg.studioDist != null) {
+          { CHOBITS_CONFIG_FILE = "/etc/chobits/config.json"; }
+          // lib.optionalAttrs (cfg.studioDist != null) {
             CHOBITS_STUDIO_DIST = toString cfg.studioDist;
           }
           // cfg.extraEnvironment;

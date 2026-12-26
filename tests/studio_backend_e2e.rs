@@ -1236,6 +1236,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
 async fn e2e_studio_worker_status_events_stream_and_settle() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |cfg| {
+        cfg.default_worker_permission = Some("full-access".into());
         cfg.worker_entries = vec![worker_spec("agy", "full-access")];
     })
     .await;

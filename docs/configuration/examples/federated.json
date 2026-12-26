@@ -1,0 +1,15 @@
+{
+  "site": {
+    "id": "build.example.org",
+    "federation": {
+      "listen_addr": "10.0.0.2:8788",
+      "advertised_url": "https://build.example.org:8788",
+      "directory_url": "https://directory.example.org:8700"
+    },
+    "blobs": { "backend": "s3", "bucket": "build-artifacts" }
+  },
+  "spiffe": {
+    "trust_domains": ["example.org"],
+    "workload_socket": "/run/spire/agent/public/api.sock"
+  }
+}

@@ -159,6 +159,10 @@ do the work. To request a new one, inspect the worker catalog, choose a site,
 harness, model, and supported reasoning effort, then submit a spawn request.
 A worker address selects a resource. A mention can wake only an enrolled agent.
 
+The resource site limits execution to `workspace-write` by default. A harness
+may further restrict that ceiling. The catalog advertises the permitted
+tiers and the resource site enforces the ceiling when issuing a claim.
+
 A human reviews the proposed settings, reason, and optional initial task.
 After approval and enrollment, the home publishes the task as a post mentioning
 the new agent. Without a task the agent joins quietly. The requester may finish

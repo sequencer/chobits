@@ -1,4 +1,4 @@
-//! Nested TOML/JSON configuration schema (`deny_unknown_fields`) and environment bindings.
+//! Internal settings (`deny_unknown_fields`) and environment bindings.
 use crate::federation::types::SiteFeatures;
 use crate::worker::WorkerMcpServer;
 use anyhow::{Context, Result};
@@ -10,119 +10,194 @@ use std::path::PathBuf;
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    pub(super) site: SiteOptions,
-    pub(super) directory: DirectoryOptions,
-    pub(super) worker: WorkerOptions,
-    pub(super) sandbox: SandboxOptions,
+    #[serde(skip)]
+    pub(crate) config_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "SiteOptions::is_empty")]
+    pub(crate) site: SiteOptions,
+    #[serde(skip_serializing_if = "DirectoryOptions::is_empty")]
+    pub(crate) directory: DirectoryOptions,
+    #[serde(skip_serializing_if = "WorkerOptions::is_empty")]
+    pub(crate) worker: WorkerOptions,
+    #[serde(skip_serializing_if = "SandboxOptions::is_empty")]
+    pub(crate) sandbox: SandboxOptions,
+    #[serde(skip_serializing_if = "SpiffeOptions::is_empty")]
     pub(crate) spiffe: SpiffeOptions,
-    pub(super) logging: LoggingOptions,
+    #[serde(skip_serializing_if = "LoggingOptions::is_empty")]
+    pub(crate) logging: LoggingOptions,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct SiteStudioOptions {
+pub(crate) struct SiteStudioOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_agent_hop_depth: Option<u32>,
+    pub(crate) max_agent_hop_depth: Option<u32>,
+}
+
+impl SiteStudioOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.max_agent_hop_depth.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct SiteOptions {
+pub(crate) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none", alias = "domain")]
-    pub(super) id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allow_loopback_peers: Option<bool>,
+    pub(crate) allow_loopback_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) default_worker_permission: Option<String>,
+    pub(crate) default_worker_permission: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) features: Option<SiteFeatures>,
-    pub(super) http: SiteHttpOptions,
+    pub(crate) features: Option<SiteFeatures>,
+    #[serde(skip_serializing_if = "SiteHttpOptions::is_empty")]
+    pub(crate) http: SiteHttpOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) database_url: Option<String>,
+    pub(crate) database_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) directory_url: Option<String>,
+    pub(crate) directory_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) state_dir: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) runtime_dir: Option<PathBuf>,
+    pub(crate) runtime_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) workspaces_dir: Option<PathBuf>,
+    pub(crate) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) studio_dist: Option<PathBuf>,
+    pub(crate) studio_dist: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) secrets_key_file: Option<PathBuf>,
-    pub(super) studio: SiteStudioOptions,
-    pub(super) workers: SiteWorkersOptions,
-    pub(super) storage: SiteStorageOptions,
+    pub(crate) secrets_key_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "SiteStudioOptions::is_empty")]
+    pub(crate) studio: SiteStudioOptions,
+    #[serde(skip_serializing_if = "SiteWorkersOptions::is_empty")]
+    pub(crate) workers: SiteWorkersOptions,
+    #[serde(skip_serializing_if = "SiteStorageOptions::is_empty")]
+    pub(crate) storage: SiteStorageOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) require_spiffe_peers: Option<bool>,
+    pub(crate) require_spiffe_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) directory_spiffe_path: Option<String>,
+    pub(crate) directory_spiffe_path: Option<String>,
+}
+
+impl SiteOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.allow_loopback_peers.is_none()
+            && self.default_worker_permission.is_none()
+            && self.description.is_none()
+            && self.features.is_none()
+            && self.http.is_empty()
+            && self.database_url.is_none()
+            && self.directory_url.is_none()
+            && self.state_dir.is_none()
+            && self.runtime_dir.is_none()
+            && self.workspaces_dir.is_none()
+            && self.studio_dist.is_none()
+            && self.secrets_key_file.is_none()
+            && self.studio.is_empty()
+            && self.workers.is_empty()
+            && self.storage.is_empty()
+            && self.require_spiffe_peers.is_none()
+            && self.directory_spiffe_path.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct SiteStorageOptions {
+pub(crate) struct SiteStorageOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) backend: Option<String>,
+    pub(crate) backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) root: Option<PathBuf>,
+    pub(crate) root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) bucket: Option<String>,
+    pub(crate) bucket: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) region: Option<String>,
+    pub(crate) region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) endpoint: Option<String>,
+    pub(crate) endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) access_key_id: Option<String>,
+    pub(crate) access_key_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) secret_access_key: Option<String>,
+    pub(crate) secret_access_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_blob_bytes: Option<u64>,
+    pub(crate) max_blob_bytes: Option<u64>,
+}
+
+impl SiteStorageOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.backend.is_none()
+            && self.root.is_none()
+            && self.bucket.is_none()
+            && self.prefix.is_none()
+            && self.region.is_none()
+            && self.endpoint.is_none()
+            && self.access_key_id.is_none()
+            && self.secret_access_key.is_none()
+            && self.max_blob_bytes.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct SiteHttpOptions {
+pub(crate) struct SiteHttpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) public_url: Option<String>,
+    pub(crate) public_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) listen_addr: Option<String>,
+    pub(crate) listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) proxy_listen_addr: Option<String>,
+    pub(crate) proxy_listen_addr: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "string_list"
     )]
-    pub(super) trusted_proxies: Option<Vec<String>>,
+    pub(crate) trusted_proxies: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) proxy_socket: Option<PathBuf>,
+    pub(crate) proxy_socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) enable_proxy_socket: Option<bool>,
+    pub(crate) enable_proxy_socket: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) admin_socket: Option<PathBuf>,
+    pub(crate) admin_socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) enable_admin_socket: Option<bool>,
+    pub(crate) enable_admin_socket: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) peer_listen_addr: Option<String>,
+    pub(crate) peer_listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allow_non_loopback: Option<bool>,
+    pub(crate) allow_non_loopback: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_body_bytes: Option<usize>,
+    pub(crate) max_body_bytes: Option<usize>,
+}
+
+impl SiteHttpOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.public_url.is_none()
+            && self.listen_addr.is_none()
+            && self.proxy_listen_addr.is_none()
+            && self.trusted_proxies.is_none()
+            && self.proxy_socket.is_none()
+            && self.enable_proxy_socket.is_none()
+            && self.admin_socket.is_none()
+            && self.enable_admin_socket.is_none()
+            && self.peer_listen_addr.is_none()
+            && self.allow_non_loopback.is_none()
+            && self.max_body_bytes.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct SiteWorkersOptions {
+pub(crate) struct SiteWorkersOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) local_owners: Option<BTreeMap<String, Vec<String>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) entries: Option<Vec<ManagedWorkerSpec>>,
+    pub(crate) entries: Option<Vec<ManagedWorkerSpec>>,
+}
+
+impl SiteWorkersOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,115 +246,191 @@ pub struct ManagedWorkerSpec {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct DirectoryOptions {
+pub(crate) struct DirectoryOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) listen_addr: Option<String>,
+    pub(crate) listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) require_spiffe_read: Option<bool>,
+    pub(crate) require_spiffe_read: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) database_path: Option<String>,
+    pub(crate) database_path: Option<String>,
+}
+
+impl DirectoryOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.listen_addr.is_none()
+            && self.require_spiffe_read.is_none()
+            && self.database_path.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerOptions {
+pub(crate) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) server_url: Option<String>,
+    pub(crate) server_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) token: Option<String>,
+    pub(crate) token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) token_file: Option<PathBuf>,
+    pub(crate) token_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) harness_name: Option<String>,
+    pub(crate) harness_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) state_dir: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) workspaces_dir: Option<PathBuf>,
+    pub(crate) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) server_spiffe_path: Option<String>,
+    pub(crate) server_spiffe_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) heartbeat_interval_ms: Option<u64>,
+    pub(crate) heartbeat_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) poll_interval_ms: Option<u64>,
+    pub(crate) poll_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_concurrency: Option<usize>,
+    pub(crate) max_concurrency: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_warm_sessions: Option<usize>,
+    pub(crate) max_warm_sessions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) session_idle_ttl_secs: Option<u64>,
+    pub(crate) session_idle_ttl_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) permission: Option<String>,
-    pub(super) codex: WorkerCodexOptions,
-    pub(super) agy: WorkerAgyOptions,
-    pub(super) omp: WorkerOmpOptions,
-    pub(super) claude: WorkerClaudeOptions,
-    pub(super) mcp: WorkerMcpOptions,
+    pub(crate) permission: Option<String>,
+    #[serde(skip_serializing_if = "WorkerCodexOptions::is_empty")]
+    pub(crate) codex: WorkerCodexOptions,
+    #[serde(skip_serializing_if = "WorkerAgyOptions::is_empty")]
+    pub(crate) agy: WorkerAgyOptions,
+    #[serde(skip_serializing_if = "WorkerOmpOptions::is_empty")]
+    pub(crate) omp: WorkerOmpOptions,
+    #[serde(skip_serializing_if = "WorkerClaudeOptions::is_empty")]
+    pub(crate) claude: WorkerClaudeOptions,
+    #[serde(skip_serializing_if = "WorkerMcpOptions::is_empty")]
+    pub(crate) mcp: WorkerMcpOptions,
+}
+
+impl WorkerOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.server_url.is_none()
+            && self.id.is_none()
+            && self.token.is_none()
+            && self.token_file.is_none()
+            && self.harness_name.is_none()
+            && self.state_dir.is_none()
+            && self.workspaces_dir.is_none()
+            && self.server_spiffe_path.is_none()
+            && self.heartbeat_interval_ms.is_none()
+            && self.poll_interval_ms.is_none()
+            && self.max_concurrency.is_none()
+            && self.max_warm_sessions.is_none()
+            && self.session_idle_ttl_secs.is_none()
+            && self.permission.is_none()
+            && self.codex.is_empty()
+            && self.agy.is_empty()
+            && self.omp.is_empty()
+            && self.claude.is_empty()
+            && self.mcp.is_empty()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerAgyOptions {
+pub(crate) struct WorkerAgyOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) binary: Option<String>,
+    pub(crate) binary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) permission: Option<String>,
+    pub(crate) permission: Option<String>,
+}
+
+impl WorkerAgyOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.binary.is_none() && self.permission.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerCodexOptions {
+pub(crate) struct WorkerCodexOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) binary: Option<String>,
+    pub(crate) binary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) sandbox: Option<String>,
+    pub(crate) sandbox: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) approval_policy: Option<String>,
+    pub(crate) approval_policy: Option<String>,
+}
+
+impl WorkerCodexOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.binary.is_none() && self.sandbox.is_none() && self.approval_policy.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerOmpOptions {
+pub(crate) struct WorkerOmpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) binary: Option<String>,
+    pub(crate) binary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) permission: Option<String>,
+    pub(crate) permission: Option<String>,
+}
+
+impl WorkerOmpOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.binary.is_none() && self.permission.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerClaudeOptions {
+pub(crate) struct WorkerClaudeOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) binary: Option<String>,
+    pub(crate) binary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) permission: Option<String>,
+    pub(crate) permission: Option<String>,
+}
+
+impl WorkerClaudeOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.binary.is_none() && self.permission.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerMcpOptions {
+pub(crate) struct WorkerMcpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) servers: Option<Vec<WorkerMcpServer>>,
+    pub(crate) servers: Option<Vec<WorkerMcpServer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) url: Option<String>,
+    pub(crate) url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) tool_timeout_secs: Option<u64>,
+    pub(crate) tool_timeout_secs: Option<u64>,
     #[serde(skip)]
-    pub(super) env_servers: Option<String>,
+    pub(crate) env_servers: Option<String>,
+}
+
+impl WorkerMcpOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.servers.is_none()
+            && self.url.is_none()
+            && self.name.is_none()
+            && self.tool_timeout_secs.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct SandboxOptions {
+pub(crate) struct SandboxOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) bwrap_bin: Option<String>,
+    pub(crate) bwrap_bin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) mask_paths: Option<Vec<PathBuf>>,
+    pub(crate) mask_paths: Option<Vec<PathBuf>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) harness_state_dirs: Option<Vec<PathBuf>>,
+    pub(crate) harness_state_dirs: Option<Vec<PathBuf>>,
+}
+
+impl SandboxOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bwrap_bin.is_none() && self.mask_paths.is_none() && self.harness_state_dirs.is_none()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -305,7 +456,18 @@ pub(crate) struct SpiffeOptions {
         deserialize_with = "string_list"
     )]
     pub(crate) peers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "SpiffeTlsOptions::is_empty")]
     pub(crate) tls: SpiffeTlsOptions,
+}
+
+impl SpiffeOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.socket.is_none()
+            && self.trust_domains.is_none()
+            && self.auto_accept_peers.is_none()
+            && self.peers.is_none()
+            && self.tls.is_empty()
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -319,11 +481,23 @@ pub(crate) struct SpiffeTlsOptions {
     pub(crate) bundle: Option<String>,
 }
 
+impl SpiffeTlsOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cert.is_none() && self.key.is_none() && self.bundle.is_none()
+    }
+}
+
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct LoggingOptions {
+pub(crate) struct LoggingOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) filter: Option<String>,
+    pub(crate) filter: Option<String>,
+}
+
+impl LoggingOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.filter.is_none()
+    }
 }
 
 fn string_list<'de, D: serde::Deserializer<'de>>(
@@ -351,7 +525,7 @@ impl Settings {
         env.flag(
             "CHOBITS_ALLOW_LOOPBACK_PEERS",
             &mut self.site.allow_loopback_peers,
-        );
+        )?;
         env.string(
             "CHOBITS_DEFAULT_WORKER_PERMISSION",
             &mut self.site.default_worker_permission,
@@ -424,12 +598,12 @@ impl Settings {
         env.flag(
             "CHOBITS_ENABLE_PROXY_SOCKET",
             &mut self.site.http.enable_proxy_socket,
-        );
+        )?;
         env.path("CHOBITS_ADMIN_SOCKET", &mut self.site.http.admin_socket);
         env.flag(
             "CHOBITS_ENABLE_ADMIN_SOCKET",
             &mut self.site.http.enable_admin_socket,
-        );
+        )?;
         env.string(
             "CHOBITS_PEER_LISTEN_ADDR",
             &mut self.site.http.peer_listen_addr,
@@ -437,7 +611,7 @@ impl Settings {
         env.flag(
             "CHOBITS_FEDERATION_ALLOW_NON_LOOPBACK",
             &mut self.site.http.allow_non_loopback,
-        );
+        )?;
         if let Some(value) = env.text("CHOBITS_MAX_BODY_BYTES") {
             self.site.http.max_body_bytes = Some(
                 value
@@ -448,7 +622,7 @@ impl Settings {
         env.flag(
             "CHOBITS_REQUIRE_SPIFFE_PEERS",
             &mut self.site.require_spiffe_peers,
-        );
+        )?;
         env.string(
             "CHOBITS_DIRECTORY_SPIFFE_PATH",
             &mut self.site.directory_spiffe_path,
@@ -460,7 +634,7 @@ impl Settings {
         env.flag(
             "CHOBITS_DIRECTORY_REQUIRE_SPIFFE_READ",
             &mut self.directory.require_spiffe_read,
-        );
+        )?;
         env.string(
             "CHOBITS_DIRECTORY_DB_PATH",
             &mut self.directory.database_path,
@@ -469,12 +643,12 @@ impl Settings {
         env.string("CHOBITS_WORKER_ID", &mut self.worker.id);
         let has_env_token = read("CHOBITS_WORKER_TOKEN").is_some();
         let env_token_file = read("CHOBITS_WORKER_TOKEN_FILE")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty());
+            .map(PathBuf::from);
         if has_env_token {
             env.string("CHOBITS_WORKER_TOKEN", &mut self.worker.token);
             self.worker.token_file = None;
         } else if let Some(path) = env_token_file {
+            anyhow::ensure!(!path.as_os_str().is_empty(), "CHOBITS_WORKER_TOKEN_FILE must not be empty");
             // Explicit runtime CHOBITS_WORKER_TOKEN_FILE overrides any stale inline config token.
             self.worker.token_file = Some(path);
             self.worker.token = None;
@@ -499,20 +673,20 @@ impl Settings {
         env.number(
             "CHOBITS_HEARTBEAT_INTERVAL_MS",
             &mut self.worker.heartbeat_interval_ms,
-        );
-        env.number("CHOBITS_POLL_INTERVAL_MS", &mut self.worker.poll_interval_ms);
+        )?;
+        env.number("CHOBITS_POLL_INTERVAL_MS", &mut self.worker.poll_interval_ms)?;
         env.number(
             "CHOBITS_WORKER_MAX_CONCURRENCY",
             &mut self.worker.max_concurrency,
-        );
+        )?;
         env.number(
             "CHOBITS_MAX_WARM_SESSIONS",
             &mut self.worker.max_warm_sessions,
-        );
+        )?;
         env.number(
             "CHOBITS_SESSION_IDLE_TTL_SECS",
             &mut self.worker.session_idle_ttl_secs,
-        );
+        )?;
         env.string("CHOBITS_AGENT_PERMISSION", &mut self.worker.permission);
         env.string("CHOBITS_CODEX_BIN", &mut self.worker.codex.binary);
         env.string("CHOBITS_CODEX_SANDBOX", &mut self.worker.codex.sandbox);
@@ -520,6 +694,8 @@ impl Settings {
             "CHOBITS_CODEX_APPROVAL_POLICY",
             &mut self.worker.codex.approval_policy,
         );
+        env.string("CHOBITS_AGY_BIN", &mut self.worker.agy.binary);
+        env.string("CHOBITS_AGY_PERMISSION", &mut self.worker.agy.permission);
         env.string("CHOBITS_OMP_BIN", &mut self.worker.omp.binary);
         if self.worker.omp.binary.is_none() {
             env.string("CHOBITS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
@@ -530,10 +706,10 @@ impl Settings {
         self.worker.mcp.env_servers = env.text("CHOBITS_MCP_SERVERS");
         env.string("CHOBITS_MCP_URL", &mut self.worker.mcp.url);
         env.string("CHOBITS_MCP_NAME", &mut self.worker.mcp.name);
-        env.trimmed_number(
+        env.number(
             "CHOBITS_MCP_TOOL_TIMEOUT_SECS",
             &mut self.worker.mcp.tool_timeout_secs,
-        );
+        )?;
         env.string("CHOBITS_BWRAP_BIN", &mut self.sandbox.bwrap_bin);
         env.paths("CHOBITS_SANDBOX_MASK_PATHS", &mut self.sandbox.mask_paths);
         env.paths(
@@ -558,7 +734,9 @@ impl Settings {
         env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
         env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
-        env.string("RUST_LOG", &mut self.logging.filter);
+        if let Some(filter) = env.text("RUST_LOG").filter(|s| !s.trim().is_empty()) {
+            self.logging.filter = Some(filter);
+        }
         Ok(())
     }
 }
@@ -582,22 +760,22 @@ impl<F: Fn(&str) -> Option<OsString>> Environment<F> {
         }
     }
 
-    fn flag(&self, key: &str, field: &mut Option<bool>) {
+    fn flag(&self, key: &str, field: &mut Option<bool>) -> Result<()> {
         if let Some(value) = self.text(key) {
-            *field = Some(value == "1" || value.eq_ignore_ascii_case("true"));
+            *field = Some(match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => anyhow::bail!("{key} must be true, false, 1 or 0"),
+            });
         }
+        Ok(())
     }
 
-    fn number<T: std::str::FromStr>(&self, key: &str, field: &mut Option<T>) {
+    fn number<T: std::str::FromStr>(&self, key: &str, field: &mut Option<T>) -> Result<()> {
         if let Some(value) = self.text(key) {
-            *field = value.parse().ok();
+            *field = Some(value.trim().parse().ok().with_context(|| format!("Invalid integer for {key}"))?);
         }
-    }
-
-    fn trimmed_number(&self, key: &str, field: &mut Option<u64>) {
-        if let Some(value) = self.text(key) {
-            *field = value.trim().parse().ok();
-        }
+        Ok(())
     }
 
     fn list(&self, key: &str, field: &mut Option<Vec<String>>) {

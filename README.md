@@ -40,8 +40,9 @@ Each harness has a worker process that claims turns through the
 
 Rust binaries ([Cargo.toml](Cargo.toml)):
 
-- [`chobits`](src/main.rs) — site server (`serve`, default), status check (`status`), config wizard (`configure`), SPIFFE peer
-  pairing (`peer`), and same-site resource sharing (`share`). Splits the local loopback
+- [`chobits`](src/main.rs) — site server (`serve`, default), status check (`status`), server bring-up wizard (`configure`),
+  human login & admin management (`person`), supervised harness setup (`harness`), and console-only SPIFFE peer
+  pairing (`peer`). Splits the local loopback
   HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
   assets, runs outbox/recovery loops, and optionally supervises local workers.
 - [`chobits-directory`](src/bin/chobits-directory.rs) — shared federation directory server (`SharedDirectoryService`).
@@ -58,57 +59,29 @@ All workers wrap execution with the shared `/btw` side-query wrapper ([`chobits-
 
 ## Configuration
 
-Chobits enforces one unified authentication model across all deployments (no separate `local` vs.
-`federation` mode):
-
-- **Human/Studio HTTP proxy listener (`site.http.proxy_listen_addr` / `CHOBITS_PROXY_LISTEN_ADDR`) & coexisting Unix socket (`site.http.proxy_socket` / `CHOBITS_PROXY_SOCKET`, default `<runtime_dir>/proxy/http.sock`):**
-  Exclusively serves Studio and human API routes, trusting single non-empty `X-Auth-Issuer` and `X-Auth-Subject`
-  headers injected by the upstream auth gateway. On TCP `proxy_listen_addr`, access is **default-deny** and gated
-  strictly by actual socket peer address against `site.http.trusted_proxies` (`CHOBITS_TRUSTED_PROXIES`, IPs or CIDRs;
-  `X-Forwarded-*` headers are ignored for trust). The local Unix socket can coexist for local dev or be disabled via
-  `site.http.enable_proxy_socket = false` (`--no-proxy-socket`).
-- **Worker/agent TCP listener (`site.http.listen_addr`, default `127.0.0.1:8787`):**
-  Exclusively serves operator probes (`/fed/v1/health`, `/fed/v1/ready`, `/fed/v1/version`), `/fed/v1/site`,
-  `/fed/v1/worker/*` (requiring non-empty `CHOBITS_WORKER_TOKEN` / `CHOBITS_WORKER_TOKEN_FILE`), and
-  attempt-scoped `agent_token` routes for the worker bridge. It never accepts `x-auth-*` headers.
-- **Peer SPIFFE mTLS listener (`site.http.peer_listen_addr`):** Optional, enabled independently when
-  `spiffe.socket` or `spiffe.tls` is configured for cross-site peering.
-
-Human access to Chobits requires an OIDC frontend. See
-[Deployment and CI](docs/deployment-and-ci.md) for package pins, NixOS runtime configuration, and release checks.
-For local development without TLS, run `just dev` (or
-`scripts/dev-auth-proxy.py`).
-
-Rust binaries load JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`,
-`${XDG_CONFIG_HOME:-~/.config}/chobits/config.json`, or `/etc/chobits/config.json`; Rust workers in `workers/` discover `config.json` in the exact same order
-(reading `worker`, `site`, and `sandbox`). Environment variables override file fields, and omitted fields use defaults:
+Start with a site ID and supply a worker token at runtime. The following
+file uses the local worker API at `127.0.0.1:8787`, the Studio Unix socket at
+`<runtime_dir>/proxy/http.sock` and filesystem blob storage.
 
 ```json
 {
-  "site": {
-    "id": "workstation",
-    "state_dir": "/var/lib/chobits",
-    "runtime_dir": "/run/chobits",
-    "http": {
-      "listen_addr": "127.0.0.1:8787",
-      "proxy_socket": "/run/chobits/proxy/http.sock"
-    }
-  },
-  "worker": {
-    "server_url": "http://127.0.0.1:8787",
-    "mcp": { "servers": [{ "name": "tools", "url": "http://127.0.0.1:8792/mcp" }] }
-  },
-  "logging": { "filter": "info,chobits::federation=debug" }
+  "site": { "id": "workstation.example.com" },
+  "worker": { "token_file": "/run/secrets/chobits-worker-token" }
 }
 ```
 
-Top-level config sections are `site`, `directory`, `worker`, `sandbox`, `spiffe`,
-and `logging` (see [src/config/schema.rs](src/config/schema.rs)). Unknown config fields are rejected at startup (`deny_unknown_fields`). By default, `state_dir` resolves to `${XDG_DATA_HOME:-~/.local/share}/chobits` (or `/var/lib/chobits` on NixOS), SQLite lives at
-`<state_dir>/site.db` (`site.database_url` / `CHOBITS_DATABASE_URL`), blobs at `<state_dir>/blobs`
-(`site.storage`, with transient uploads staged under `<blobs_root>/.staging`), workspaces at `<state_dir>/workspaces` (`site.workspaces_dir` /
-`CHOBITS_WORKSPACES_DIR`, storing `<workspace_id>` UUIDv4 directories), and worker account-pool slots at `<state_dir>/accounts/<harness>/<slot_id>/home`. The HTTP body limit defaults to 16 MiB (`CHOBITS_MAX_BODY_BYTES`), and logs go to
-stderr (`RUST_LOG` overrides `logging.filter`, default `info`). Inject secrets via environment variables or
-systemd credentials rather than world-readable config files.
+- Point the OIDC gateway at `site.studio`. For TCP, set `listen_addr` and
+  `trusted_proxies` to the actual source IPs or CIDRs of the gateway.
+  The gateway supplies `X-Auth-Issuer` and `X-Auth-Subject`.
+- Workers and agents use `site.worker_api`. The API accepts bearer credentials
+  and rejects human identity headers. Worker permissions default to
+  `workspace-write`.
+- Peering uses a dedicated SPIFFE mTLS listener under `site.federation`.
+
+See the [configuration guide](docs/configuration/README.md) for required
+fields, defaults, examples and migration. Export the [JSON Schema](workers/crates/chobits-config/config.schema.json)
+with `chobits config-schema`. See [deployment and CI](docs/deployment-and-ci.md)
+for service configuration and release checks.
 
 ## Run locally
 
@@ -118,16 +91,18 @@ Inside `nix develop` (provides Rust, SQLite, `zstd`, Node 24, Python 3, `codex`,
 # Optional static Studio build (or set CHOBITS_STUDIO_DIST)
 (cd studio && npm ci && npm run build)
 
-# Generate a config file, start the site server + dev auth proxy, then select site admins from console
-cargo run --locked --bin chobits -- configure --domain workstation.example.com
-CHOBITS_WORKER_TOKEN="$(openssl rand -hex 32)" cargo run --locked --bin chobits -- serve
+# Generate server bring-up config, optionally attach harnesses, start the site server + dev auth proxy
+cargo run --locked --bin chobits -- configure --site-id workstation.example.com --generate-worker-token
+cargo run --locked --bin chobits -- harness setup
+cargo run --locked --bin chobits -- serve
 python3 scripts/dev-auth-proxy.py
 
-# After logging into Studio once, grant site admin privileges from the local console TUI:
-cargo run --locked --bin chobits -- configure --admin
+# Pre-provision a login or grant site admin privileges from the local console:
+cargo run --locked --bin chobits -- person login --issuer https://dev.local --subject dev-user --name dev --admin --non-interactive
+cargo run --locked --bin chobits -- person admin
 ```
 
-`chobits serve` only spawns local workers explicitly listed in `site.workers.entries` (empty `entries` runs in server-only mode). Run external workers or a standalone directory separately as needed:
+`chobits serve` starts only adapters with `worker.harnesses.<name>.managed = true`. Run external workers or a standalone directory separately as needed:
 
 ```sh
 cargo run --locked --bin chobits-directory
@@ -155,7 +130,7 @@ services.chobits = {
   enable = true;
   siteId = "workstation";
   directoryUrl = "http://127.0.0.1:8700";
-  workerTokenFile = "/run/secrets/chobits-worker-token"; # or environmentFile / spiffe.enable
+  workerTokenFile = "/run/secrets/chobits-worker-token";
 
   worker = {
     enable = true;

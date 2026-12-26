@@ -1242,7 +1242,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
     );
 
     // 2. Live `chobits serve` starts with 0 admins, binds 0600 `admin.sock`, unmounts web `/fed/v1/peers/*`,
-    //    serves `chobits peer list` over `admin.sock`, and honors live `chobits configure --admin`.
+    //    serves `chobits peer list` over `admin.sock`, and honors live `chobits person admin` / `chobits person login`.
     let wk_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -1344,13 +1344,13 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
 
     let grant_out = tokio::process::Command::new(bin)
         .args([
-            "configure",
+            "person",
+            "admin",
+            "alice",
             "--domain",
             "console.example.com",
             "--state-dir",
             &state_dir.to_string_lossy(),
-            "--admin",
-            "alice",
             "--non-interactive",
         ])
         .output()
@@ -1358,7 +1358,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .unwrap();
     assert!(
         grant_out.status.success(),
-        "chobits configure --admin failed: {}",
+        "chobits person admin failed: {}",
         String::from_utf8_lossy(&grant_out.stderr)
     );
 
@@ -1373,6 +1373,50 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .await
         .unwrap();
     assert_eq!(boot_after["me"]["isAdmin"], true);
+
+    // Pre-provisioning a human login via `chobits person login` allows immediate proxy access without /fed/v1/users/map.
+    let login_out = tokio::process::Command::new(bin)
+        .args([
+            "person",
+            "login",
+            "--domain",
+            "console.example.com",
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--issuer",
+            ISSUER,
+            "--subject",
+            "carol-sub",
+            "--name",
+            "carol",
+            "--display-name",
+            "Carol Preprovisioned",
+            "--non-interactive",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        login_out.status.success(),
+        "chobits person login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let carol_boot_res = client
+        .get(format!("http://{px_addr}/fed/v1/studio/bootstrap"))
+        .header("X-Auth-Issuer", ISSUER)
+        .header("X-Auth-Subject", "carol-sub")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(carol_boot_res.status().as_u16(), 200);
+    let carol_boot: Value = carol_boot_res.json().await.unwrap();
+    assert!(
+        carol_boot["me"]["address"]
+            .as_str()
+            .unwrap()
+            .starts_with("carol@console.example.com~")
+    );
+    assert_eq!(carol_boot["me"]["isAdmin"], false);
 
     // Manual peering endpoints remain unmounted (404) on the human web proxy even for site admins.
     let web_peer_res = client

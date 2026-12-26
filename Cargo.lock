@@ -316,6 +316,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "chobits-config",
  "chrono",
  "ed25519-dalek",
  "hex",
@@ -346,6 +347,17 @@ dependencies = [
  "typed-builder",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "chobits-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

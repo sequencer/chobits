@@ -45,7 +45,7 @@ pkgs.testers.runNixOSTest {
       siteId = "workstation";
       directoryUrl = "http://127.0.0.1:8700";
       environmentFile = "/etc/chobits/local.env";
-      settings.site.http.max_body_bytes = 4096;
+      settings.site.max_request_bytes = 4096;
     };
   };
 
@@ -143,7 +143,7 @@ pkgs.testers.runNixOSTest {
     )
     assert st_map == 200, st_map
     workstation.succeed(
-        "runuser -u alice -- ${chobitsPkg}/bin/chobits configure --admin owner --non-interactive"
+        "runuser -u alice -- ${chobitsPkg}/bin/chobits person admin owner --non-interactive"
     )
 
     # Register and publish a local resource to the shared directory.
@@ -258,8 +258,12 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(
         "${chobitsPkg}/bin/chobits configure --non-interactive "
         "--config /tmp/solo.json --domain solo --listen 127.0.0.1:18787 "
-        "--state-dir /tmp/solo-state --codex-bin /opt/mock-codex "
-        "--codex-wrapper ${workersPkg}/bin/codex-chan"
+        "--state-dir /tmp/solo-state"
+    )
+    workstation.succeed(
+        "${chobitsPkg}/bin/chobits harness add codex "
+        "--config /tmp/solo.json --bin /opt/mock-codex "
+        "--wrapper ${workersPkg}/bin/codex-chan"
     )
     workstation.succeed("test -f /tmp/solo.json")
 
@@ -291,7 +295,7 @@ pkgs.testers.runNixOSTest {
     )
     owner_addr = mapped_owner["address"]
     workstation.succeed(
-        "${chobitsPkg}/bin/chobits configure --config /tmp/solo.json --admin owner --non-interactive"
+        "${chobitsPkg}/bin/chobits person admin owner --config /tmp/solo.json --non-interactive"
     )
 
     worker_pid = None

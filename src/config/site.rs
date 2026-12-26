@@ -66,6 +66,7 @@ fn socket_addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {
 }
 
 pub struct SiteSettings {
+    pub config_path: Option<PathBuf>,
     pub listen_addr: SocketAddr,
     pub proxy_listen_addr: Option<SocketAddr>,
     pub trusted_proxies: Vec<TrustedProxyNet>,
@@ -84,16 +85,17 @@ pub struct SiteSettings {
     pub studio_dist: Option<PathBuf>,
     pub worker_entries: Vec<ManagedWorkerSpec>,
     pub default_codex_bin: Option<String>,
+    pub default_agy_bin: Option<String>,
     pub default_omp_bin: Option<String>,
     pub default_claude_bin: Option<String>,
     pub default_worker_permission: Option<String>,
     pub default_codex_sandbox: Option<String>,
     pub default_codex_approval_policy: Option<String>,
+    pub default_agy_permission: Option<String>,
     pub default_omp_permission: Option<String>,
     pub default_claude_permission: Option<String>,
     pub worker_token: Option<String>,
     pub site_id: String,
-    pub worker_local_owners: std::collections::BTreeMap<String, Vec<String>>,
     pub allow_loopback_peers: bool,
     pub max_agent_hop_depth: u32,
     pub description: String,
@@ -123,7 +125,7 @@ impl SiteSettings {
             .is_some_and(|s| !s.is_empty());
         anyhow::ensure!(
             has_worker,
-            "non-empty worker_token (worker.token or CHOBITS_WORKER_TOKEN) is required"
+            "non-empty worker token required: supply worker.token_file, systemd worker-token, CHOBITS_WORKER_TOKEN_FILE or CHOBITS_WORKER_TOKEN"
         );
         Ok(())
     }
@@ -150,7 +152,7 @@ impl Settings {
             .addr("127.0.0.1:8787", "CHOBITS_LISTEN_ADDR")?;
         anyhow::ensure!(
             listen_addr.ip().is_loopback() || self.site.http.allow_non_loopback.unwrap_or(false),
-            "CHOBITS_LISTEN_ADDR requires a loopback address"
+            "site.worker_api.listen_addr must be loopback unless site.worker_api.allow_non_loopback is true"
         );
         let peer_listen_addr = self
             .site
@@ -172,15 +174,18 @@ impl Settings {
                     .with_context(|| "CHOBITS_PROXY_LISTEN_ADDR must be an IP address and port")
             })
             .transpose()?;
+        if let Some(peer) = peer_listen_addr {
+            anyhow::ensure!(!socket_addrs_collide(peer, listen_addr), "site.federation.listen_addr collides with site.worker_api.listen_addr");
+        }
         if let Some(p_addr) = proxy_listen_addr {
             anyhow::ensure!(
                 !socket_addrs_collide(p_addr, listen_addr),
-                "site.http.proxy_listen_addr ({p_addr}) must not collide with worker listen_addr ({listen_addr})"
+                "site.studio.listen_addr ({p_addr}) must not collide with worker listen_addr ({listen_addr})"
             );
             if let Some(peer_addr) = peer_listen_addr {
                 anyhow::ensure!(
                     !socket_addrs_collide(p_addr, peer_addr),
-                    "site.http.proxy_listen_addr ({p_addr}) must not collide with peer_listen_addr ({peer_addr})"
+                    "site.studio.listen_addr ({p_addr}) must not collide with peer_listen_addr ({peer_addr})"
                 );
             }
         }
@@ -193,7 +198,8 @@ impl Settings {
             .into_iter()
             .map(|entry| parse_trusted_proxy_net(&entry))
             .collect::<Result<Vec<_>>>()?;
-        let enable_proxy_socket = self.site.http.enable_proxy_socket.unwrap_or(true);
+        let enable_proxy_socket = self.site.http.enable_proxy_socket
+            .unwrap_or(proxy_listen_addr.is_none() || self.site.http.proxy_socket.is_some());
         let enable_admin_socket = self.site.http.enable_admin_socket.unwrap_or(true);
         let state_dir: PathBuf = self
             .site
@@ -220,6 +226,10 @@ impl Settings {
             .clone()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| runtime_dir.join("admin.sock"));
+        anyhow::ensure!(
+            !(enable_proxy_socket && enable_admin_socket && proxy_socket == admin_socket),
+            "site.admin_socket_path must differ from site.studio.socket_path"
+        );
         let workspaces_dir: PathBuf = self
             .site
             .workspaces_dir
@@ -253,7 +263,7 @@ impl Settings {
                     .bucket
                     .trimmed_string()
                     .ok_or_else(|| {
-                        anyhow::anyhow!("site.storage.bucket is required for S3 backend")
+                        anyhow::anyhow!("site.blobs.bucket is required for S3 backend")
                     })?;
                 BlobStorageConfig::S3 {
                     bucket,
@@ -268,7 +278,7 @@ impl Settings {
             "memory" => BlobStorageConfig::Memory,
             other => {
                 anyhow::bail!(
-                    "Unsupported site.storage.backend '{other}' (expected 'fs', 's3', or 'memory')"
+                    "Unsupported site.blobs.backend '{other}' (expected 'fs', 's3', or 'memory')"
                 )
             }
         };
@@ -310,7 +320,7 @@ impl Settings {
             .trimmed()
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "site.id (or --domain / CHOBITS_SITE_ID) is required; run `chobits configure --domain <DOMAIN>`"
+                    "site.id is required. Run `chobits configure --site-id <DOMAIN>`"
                 )
             })?
             .to_owned();
@@ -326,7 +336,7 @@ impl Settings {
         let default_worker_permission = self.site.default_worker_permission.trimmed_string();
         if let Some(ref perm) = default_worker_permission {
             normalize_permission(perm)
-                .map_err(|e| anyhow::anyhow!("Invalid default_worker_permission: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("Invalid site.max_worker_permission: {e}"))?;
         }
 
         // Explicit token_file takes precedence over any inline config-file worker.token.
@@ -356,6 +366,7 @@ impl Settings {
             None => detected_features,
         };
         Ok(SiteSettings {
+            config_path: self.config_path.clone(),
             listen_addr,
             proxy_listen_addr,
             trusted_proxies,
@@ -382,16 +393,17 @@ impl Settings {
             studio_dist: self.site.studio_dist.clone(),
             worker_entries,
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
+            default_agy_bin: self.worker.agy.binary.trimmed_string(),
             default_omp_bin: self.worker.omp.binary.trimmed_string(),
             default_claude_bin: self.worker.claude.binary.trimmed_string(),
             default_worker_permission,
             default_codex_sandbox: self.worker.codex.sandbox.trimmed_string(),
             default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),
+            default_agy_permission: self.worker.agy.permission.trimmed_string(),
             default_omp_permission: self.worker.omp.permission.trimmed_string(),
             default_claude_permission: self.worker.claude.permission.trimmed_string(),
             worker_token,
             site_id,
-            worker_local_owners: self.site.workers.local_owners.clone().unwrap_or_default(),
             allow_loopback_peers,
             max_agent_hop_depth,
             description: self.site.description.trimmed_string().unwrap_or_default(),

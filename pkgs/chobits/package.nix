@@ -23,8 +23,10 @@ let
           ../../Cargo.toml
           ../../Cargo.lock
           ../../src
+          ../../workers/crates/chobits-config
           ../../sql
           ../../tests
+          ../../docs/configuration/examples
         ];
       };
 

@@ -17,6 +17,7 @@ name = "chobits-directory"
 path = "src/bin/chobits-directory.rs"
 
 [dependencies]
+chobits-config = { path = "workers/crates/chobits-config" }
 aes-gcm = "0.11"
 anyhow = "1"
 axum = "0.8"

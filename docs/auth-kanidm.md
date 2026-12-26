@@ -152,10 +152,10 @@ in
 }
 ```
 
-After Alice logs into Studio once via Kanidm, grant site administrator privileges from the machine console (fuzzy-search multi-select TUI over registered accounts, no raw OIDC `sub` UUID required):
+After Alice logs into Studio once via Kanidm (or after pre-provisioning her mapping with `chobits person login`), grant site administrator privileges from the machine console (fuzzy-search multi-select TUI over registered accounts, no raw OIDC `sub` UUID required):
 
 ```sh
-sudo -u chobits chobits configure --admin
+sudo -u chobits chobits person admin
 ```
 
 ---
@@ -177,4 +177,4 @@ services.chobits = {
 };
 ```
 
-Verify readiness on the site host with `chobits status --json`, and manage site admins from the console via `chobits configure --admin`.
+Verify readiness on the site host with `chobits status --json`, and manage human logins and site admins from the console via `chobits person` (`list`, `login`, `admin`, `archive`, `unarchive`, `delete`).

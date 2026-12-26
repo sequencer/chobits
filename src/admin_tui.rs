@@ -1,6 +1,6 @@
 //! Console-only site administrator fuzzy-search multi-select TUI and SQLite persistence.
 //!
-//! Invoked via `chobits configure --admin` so operators can pick from already-registered
+//! Invoked via `chobits person admin` so operators can pick from already-registered
 //! Studio users without dealing with raw OIDC `sub` UUIDs or declarative config files.
 
 use crate::federation::db::FedDb;
@@ -410,7 +410,7 @@ pub async fn load_registered_candidates(
     let rows = sqlx::query(
         "SELECT id, address, display_name, issuer, subject, is_admin
          FROM users
-         WHERE site_id = $1 AND archived = 0
+         WHERE site_id = $1 AND archived = 0 AND retired = 0
          ORDER BY created_at ASC",
     )
     .bind(site_id)
@@ -437,7 +437,7 @@ pub async fn apply_selected_admins(
 ) -> Result<Vec<String>> {
     let mut tx = db.begin_write().await?;
     let rows = sqlx::query(
-        "SELECT id, address FROM users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
+        "SELECT id, address FROM users WHERE site_id = $1 AND archived = 0 AND retired = 0 ORDER BY created_at ASC",
     )
     .bind(site_id)
     .fetch_all(&mut *tx)

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/chobits-config",
     "crates/chobits-core",
     "crates/chobits-agent",
     "crates/codex-chan",

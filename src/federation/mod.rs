@@ -35,7 +35,7 @@ use crypto::SiteIdentity;
 use db::FedDb;
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -114,9 +114,6 @@ pub struct SiteConfig {
     /// Expected SPIFFE path of the shared directory service (default `/directory`).
     #[builder(default = "/directory".to_owned(), setter(into))]
     pub directory_spiffe_path: String,
-    /// Configured per-worker-resource local owners (`worker_address_or_name -> [patterns]`).
-    #[builder(default)]
-    pub worker_local_owners: BTreeMap<String, Vec<String>>,
     /// Allow loopback peer endpoints during pairing/outbox (for local multi-site testing).
     #[builder(default)]
     pub allow_loopback_peers: bool,
@@ -173,7 +170,6 @@ impl SiteConfig {
             .spiffe_svid(transport.svid.clone())
             .spiffe_trust_domains(transport.domains.clone())
             .require_spiffe_peers(tls && settings.require_peers)
-            .worker_local_owners(settings.worker_local_owners.clone())
             .allow_loopback_peers(settings.allow_loopback_peers)
             .max_agent_hop_depth(settings.max_agent_hop_depth)
             .default_worker_permission(settings.default_worker_permission.clone())

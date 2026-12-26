@@ -130,6 +130,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = map (instance: {
+      assertion = !(config.services.chobits.settings.worker.harnesses.${instance}.managed or false);
+      message = "Harness ${instance} cannot run under both systemd and the Chobits supervisor.";
+    }) cfg.instances;
+
     environment.systemPackages =
       (map lib.hiPrio cfg.harnessPackages)
       ++ [ cfg.workersPackage ]
@@ -182,6 +187,8 @@ in
         CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
         DISABLE_AUTOUPDATER = "1";
         NO_UPDATE_NOTIFIER = "1";
+      } // lib.optionalAttrs (config.services.chobits.settings != { }) {
+        CHOBITS_CONFIG_FILE = "/etc/chobits/config.json";
       } // cfg.extraEnvironment;
       serviceConfig =
         {

@@ -852,23 +852,6 @@ impl FederationEngine {
             }
         }
 
-        // Also include worker_local_owners configured in site config if resource is a local worker resource.
-        if resource.site == self.site_id() {
-            let key_canon = resource.as_canonical();
-            let key_short = resource.short_name();
-            for (wk, configured_owners) in &self.config.worker_local_owners {
-                if wk == &key_canon || wk.eq_ignore_ascii_case(key_short) {
-                    for pat in configured_owners {
-                        for human in &local_humans {
-                            if self.matches_principal_entry_tx(conn, human, pat).await? {
-                                push_unique(human.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         for table in ["directory_resources"] {
             let sql = format!("SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2");
             if let Some(caps_str) = sqlx::query_scalar::<_, String>(&sql)

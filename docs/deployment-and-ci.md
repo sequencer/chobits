@@ -30,7 +30,7 @@ services.chobits.worker = {
 };
 ```
 
-You can also override the package derivation directly with `chobits-worker-package.override { harnessPackages = [ ... ]; }` or set per-harness paths in `/etc/chobits/config.json` (`worker.codex.binary`, `worker.agy.binary`, `worker.omp.binary`, `worker.claude.binary`).
+You can also override the package derivation directly with `chobits-worker-package.override { harnessPackages = [ ... ]; }` or set per-harness paths in `/etc/chobits/config.json` (`worker.harnesses.<name>.cli_binary`).
 
 ## Worker configuration and startup
 
@@ -60,19 +60,34 @@ Each worker adapter (`codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan`) di
 3. XDG configuration (`$XDG_CONFIG_HOME/chobits/config.json` or `~/.config/chobits/config.json`).
 4. `/etc/chobits/config.json` (generated declaratively from `services.chobits.settings`).
 
-An empty `trusted_proxies` list denies all requests to the TCP HTTP proxy listener. Restart the service after configuration or credential changes.
+The NixOS site and worker units select the generated configuration through
+`CHOBITS_CONFIG_FILE` when present. An explicit service environment override
+can select a different file. This keeps old user configuration under the
+service account's home from overriding the deployed settings.
+
+Set `site.studio.listen_addr` and a nonempty `site.studio.trusted_proxies`
+list for TCP Studio. The Unix socket defaults off when TCP is configured.
+To enable both on NixOS set `services.chobits.enableProxySocket = true`.
+Restart after configuration or credential changes. For an OAuth2 upstream
+error, check the Studio listener from the proxy host. The worker health
+endpoint alone cannot confirm that Studio is reachable.
+
+See the [configuration guide](configuration/README.md) for the JSON Schema,
+migration table and examples. Use `chobits configure` for site settings,
+`chobits harness` for managed workers and `chobits person` for human access.
+Keep systemd instances out of the site's managed harness list.
 
 ### Worker token
 
 Supply a non-empty worker token at runtime via `services.chobits.workerTokenFile` (loaded into systemd as `$CREDENTIALS_DIRECTORY/worker-token`). Keep the source file owned by root with mode `0600`.
 
-The server checks sources in descending priority:
+The server and workers check sources in descending priority.
 
 1. `CHOBITS_WORKER_TOKEN`
 2. `CHOBITS_WORKER_TOKEN_FILE`
 3. The systemd worker credential (`$CREDENTIALS_DIRECTORY/worker-token`)
 4. `worker.token_file` in `config.json`
-5. An existing inline `worker.token`
+5. Inline `worker.token` in previous-format files only
 
 Explicit token file paths must be readable by the service user. A missing or empty explicit file stops startup. Keep secrets out of the Nix store.
 

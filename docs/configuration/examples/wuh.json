@@ -1,0 +1,9 @@
+{
+  "site": {
+    "id": "chobits.wuh.xinpian.tech",
+    "studio": {
+      "listen_addr": "10.233.2.2:8789",
+      "trusted_proxies": ["10.233.2.1"]
+    }
+  }
+}

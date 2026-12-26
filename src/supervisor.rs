@@ -766,6 +766,9 @@ fn build_worker_env(
     let state_dir_str = abs_state_dir.to_string_lossy().into_owned();
 
     let mut env = BTreeMap::new();
+    if let Some(path) = &site.config_path {
+        env.insert("CHOBITS_CONFIG_FILE".into(), resolve_absolute_path(path).to_string_lossy().into_owned());
+    }
     env.insert("CHOBITS_SERVER_URL".into(), server_url.to_owned());
     env.insert("CHOBITS_WORKER_ID".into(), format!("local-{name}"));
     env.insert("CHOBITS_HARNESS_NAME".into(), harness.to_owned());
@@ -801,14 +804,19 @@ fn build_worker_env(
             env.insert("CHOBITS_CODEX_BIN".into(), bin.to_owned());
         }
     }
-    if let Some(perm) = permission.or(site.default_worker_permission.as_deref()) {
-        env.insert("CHOBITS_AGENT_PERMISSION".into(), perm.to_owned());
-    }
+    let ceiling = crate::federation::gate::resolve_worker_ceiling(
+        permission,
+        site.default_worker_permission.as_deref(),
+    );
+    env.insert("CHOBITS_AGENT_PERMISSION".into(), ceiling.to_owned());
     if let Some(sandbox) = site.default_codex_sandbox.as_deref() {
         env.insert("CHOBITS_CODEX_SANDBOX".into(), sandbox.to_owned());
     }
     if let Some(policy) = site.default_codex_approval_policy.as_deref() {
         env.insert("CHOBITS_CODEX_APPROVAL_POLICY".into(), policy.to_owned());
+    }
+    if let Some(aperm) = site.default_agy_permission.as_deref() {
+        env.insert("CHOBITS_AGY_PERMISSION".into(), aperm.to_owned());
     }
     if let Some(operm) = site.default_omp_permission.as_deref() {
         env.insert("CHOBITS_OMP_PERMISSION".into(), operm.to_owned());
@@ -920,8 +928,10 @@ pub fn discover_workers_with_env(
                         .map(|p| p.to_string_lossy().into_owned())
                         .or_else(|| site.default_omp_bin.clone())
                 } else if harness_lower == "agy" || harness_lower.starts_with("agy-") {
-                    find_executable_with_path("agy", path_var, &[])
+                    let q = site.default_agy_bin.as_deref().unwrap_or("agy");
+                    find_executable_with_path(q, path_var, &[])
                         .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| site.default_agy_bin.clone())
                 } else if harness_lower == "claude" || harness_lower.starts_with("claude-") {
                     let q = site.default_claude_bin.as_deref().unwrap_or("claude");
                     find_executable_with_path(q, path_var, &[])

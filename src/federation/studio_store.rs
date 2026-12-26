@@ -4153,6 +4153,21 @@ impl FederationEngine {
     // Worker Catalog & Agent Spawn Requests (`server-spec.md` §5.2)
     // -----------------------------------------------------------------------
 
+    fn catalog_permissions(&self, harness: &str) -> (String, Vec<String>) {
+        let ceiling = crate::federation::gate::resolve_worker_ceiling(
+            self.harness_permission(harness),
+            self.config.default_worker_permission.as_deref(),
+        );
+        let mut allowed = vec!["read-only".to_owned()];
+        if matches!(ceiling, "workspace-write" | "full-access") {
+            allowed.push("workspace-write".to_owned());
+        }
+        if ceiling == "full-access" {
+            allowed.push("full-access".to_owned());
+        }
+        (ceiling.to_owned(), allowed)
+    }
+
     pub async fn build_local_worker_catalog(
         &self,
         site_filter: Option<&str>,
@@ -4178,16 +4193,7 @@ impl FederationEngine {
                 .account_pool
                 .harness_models(&harness)
                 .unwrap_or((None, Vec::new()));
-            let default_perm = entry
-                .permission
-                .clone()
-                .or_else(|| self.config.default_worker_permission.clone())
-                .unwrap_or_else(|| "full-access".into());
-            let allowed = match default_perm.as_str() {
-                "read-only" => vec!["read-only".into()],
-                "workspace-write" => vec!["read-only".into(), "workspace-write".into()],
-                _ => vec!["read-only".into(), "workspace-write".into(), "full-access".into()],
-            };
+            let (default_perm, allowed) = self.catalog_permissions(&harness);
             let models_loading = models.is_empty() && !self.account_pool.has_models_loaded(&harness);
             out.push(WorkerCatalogEntry {
                 address: format!("{harness}@{}", self.site_id()),
@@ -4222,16 +4228,7 @@ impl FederationEngine {
                     .account_pool
                     .harness_models(&harness)
                     .unwrap_or((None, Vec::new()));
-                let default_perm = self
-                    .config
-                    .default_worker_permission
-                    .clone()
-                    .unwrap_or_else(|| "full-access".into());
-                let allowed = match default_perm.as_str() {
-                    "read-only" => vec!["read-only".into()],
-                    "workspace-write" => vec!["read-only".into(), "workspace-write".into()],
-                    _ => vec!["read-only".into(), "workspace-write".into(), "full-access".into()],
-                };
+                let (default_perm, allowed) = self.catalog_permissions(&harness);
                 let models_loading = models.is_empty() && !self.account_pool.has_models_loaded(&harness);
                 out.push(WorkerCatalogEntry {
                     address: format!("{harness}@{}", self.site_id()),
@@ -4257,16 +4254,7 @@ impl FederationEngine {
                 .account_pool
                 .harness_models(&harness)
                 .unwrap_or((None, Vec::new()));
-            let default_perm = self
-                .config
-                .default_worker_permission
-                .clone()
-                .unwrap_or_else(|| "full-access".into());
-            let allowed = match default_perm.as_str() {
-                "read-only" => vec!["read-only".into()],
-                "workspace-write" => vec!["read-only".into(), "workspace-write".into()],
-                _ => vec!["read-only".into(), "workspace-write".into(), "full-access".into()],
-            };
+            let (default_perm, allowed) = self.catalog_permissions(&harness);
             let models_loading = models.is_empty() && !self.account_pool.has_models_loaded(&harness);
             out.push(WorkerCatalogEntry {
                 address: format!("{harness}@{}", self.site_id()),

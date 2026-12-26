@@ -40,22 +40,111 @@ impl TextSetting for Option<String> {
     }
 }
 
-fn default_config_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(dir) = env("XDG_CONFIG_HOME")
+pub const CONFIG_FILENAME: &str = "config.json";
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/chobits";
+pub const SYSTEM_STATE_DIR: &str = "/var/lib/chobits";
+pub const SYSTEM_RUNTIME_DIR: &str = "/run/chobits";
+
+const SYSTEM_HOME_PREFIXES: &[&str] = &[
+    "/var/lib",
+    "/var/empty",
+    "/var/run",
+    "/var/cache",
+    "/var/spool",
+    "/var/log",
+    "/var/db",
+    "/var/local",
+    "/run",
+    "/etc",
+    "/srv",
+    "/usr",
+    "/opt",
+    "/sbin",
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+    "/nonexistent",
+    "/nix",
+];
+
+/// Return true when `path` is a system path where dot-prefixed XDG directories
+/// (`.config`, `.local`) must never be placed.
+pub fn is_system_home_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty()
+        || path == Path::new("/")
+        || path == Path::new("/var")
+    {
+        return true;
+    }
+    SYSTEM_HOME_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
+}
+
+/// Return true when `path` refers to a system configuration directory (`/etc/...`
+/// or `$CHOBITS_SYSTEM_CONFIG_DIR/...`).
+pub fn is_system_config_path_with(path: &Path, env: impl Fn(&str) -> Option<OsString>) -> bool {
+    if path.starts_with(Path::new("/etc")) {
+        return true;
+    }
+    if let Some(sys_dir) = env("CHOBITS_SYSTEM_CONFIG_DIR")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(dir).join("chobits"));
+        return path.starts_with(Path::new(&sys_dir));
     }
-    let home = env("HOME")
-        .and_then(|v| v.into_string().ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(home).join(".config").join("chobits"))
+    false
 }
 
-pub const CONFIG_FILENAME: &str = "config.json";
+/// Return true when the current effective UID is a system account (`0` or `< 1000`).
+pub fn is_running_as_system_uid() -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(euid_str) = rest.split_whitespace().nth(1)
+                    && let Ok(euid) = euid_str.parse::<u32>()
+                {
+                    return euid == 0 || euid < 1000;
+                }
+                break;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn non_empty_env_str(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<String> {
+    env(key)
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_config_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env_str(&env, "XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(dir).join("chobits"));
+    }
+    let home = non_empty_env_str(&env, "HOME")?;
+    let home_path = Path::new(&home);
+    if is_system_home_path(home_path) {
+        return None;
+    }
+    Some(home_path.join(".config").join("chobits"))
+}
 
 pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     Some(default_config_dir_with(env)?.join(CONFIG_FILENAME))
@@ -64,6 +153,100 @@ pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Optio
 pub fn system_config_path_in(dir: &Path) -> Option<PathBuf> {
     let candidate = dir.join(CONFIG_FILENAME);
     candidate.is_file().then_some(candidate)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConfigDefaults {
+    pub config_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub is_system: bool,
+}
+
+/// Resolve target config path and default state/runtime directories for `configure`,
+/// `harness`, and `person` commands without placing dot-prefixed paths under system homes.
+pub fn resolve_configure_defaults_with(
+    explicit_config: Option<&Path>,
+    system_flag: bool,
+    is_system_uid: bool,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> ResolvedConfigDefaults {
+    let sys_config_dir = non_empty_env_str(&env, "CHOBITS_SYSTEM_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG_DIR));
+    let sys_config_path = sys_config_dir.join(CONFIG_FILENAME);
+    let env_config = non_empty_env_str(&env, "CHOBITS_CONFIG_FILE").map(PathBuf::from);
+    let effective_explicit = explicit_config
+        .map(Path::to_path_buf)
+        .or_else(|| (!system_flag).then(|| env_config.clone()).flatten());
+
+    let has_xdg_config = non_empty_env_str(&env, "XDG_CONFIG_HOME").is_some();
+    let has_xdg_data = non_empty_env_str(&env, "XDG_DATA_HOME").is_some();
+
+    let is_system = if system_flag {
+        true
+    } else if let Some(ref p) = effective_explicit {
+        is_system_config_path_with(p, &env)
+    } else if has_xdg_config {
+        false
+    } else {
+        is_system_uid || default_config_path_with(&env).is_none()
+    };
+
+    let state_is_system = if system_flag {
+        true
+    } else if let Some(ref p) = effective_explicit {
+        if is_system_config_path_with(p, &env) {
+            true
+        } else {
+            !has_xdg_data && (is_system_uid || default_state_dir_with(&env).is_none())
+        }
+    } else {
+        is_system
+    };
+
+    let config_path = if let Some(p) = explicit_config {
+        p.to_path_buf()
+    } else if system_flag {
+        sys_config_path.clone()
+    } else if let Some(p) = env_config {
+        p
+    } else if is_system {
+        sys_config_path
+    } else {
+        default_config_path_with(&env).unwrap_or(sys_config_path)
+    };
+
+    let state_dir = if state_is_system && !has_xdg_data {
+        PathBuf::from(SYSTEM_STATE_DIR)
+    } else {
+        default_state_dir_with(&env).unwrap_or_else(|| PathBuf::from(SYSTEM_STATE_DIR))
+    };
+
+    let runtime_dir = if state_is_system {
+        PathBuf::from(SYSTEM_RUNTIME_DIR)
+    } else {
+        default_runtime_dir_with(&env).unwrap_or_else(|| state_dir.join("run"))
+    };
+
+    ResolvedConfigDefaults {
+        config_path,
+        state_dir,
+        runtime_dir,
+        is_system: is_system || state_is_system,
+    }
+}
+
+pub fn resolve_configure_defaults(
+    explicit_config: Option<&Path>,
+    system_flag: bool,
+) -> ResolvedConfigDefaults {
+    resolve_configure_defaults_with(
+        explicit_config,
+        system_flag,
+        is_running_as_system_uid(),
+        |key| std::env::var_os(key),
+    )
 }
 
 /// Resolve the active config file path using precedence:
@@ -103,23 +286,15 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 pub fn default_state_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(dir) = env("XDG_DATA_HOME")
-        .and_then(|v| v.into_string().ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(dir) = non_empty_env_str(&env, "XDG_DATA_HOME") {
         return Some(PathBuf::from(dir).join("chobits"));
     }
-    let home = env("HOME")
-        .and_then(|v| v.into_string().ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("chobits"),
-    )
+    let home = non_empty_env_str(&env, "HOME")?;
+    let home_path = Path::new(&home);
+    if is_system_home_path(home_path) {
+        return None;
+    }
+    Some(home_path.join(".local").join("share").join("chobits"))
 }
 
 pub fn default_state_dir() -> Option<PathBuf> {
@@ -139,7 +314,7 @@ pub fn default_runtime_dir() -> Option<PathBuf> {
 }
 
 pub fn parse_settings_str(raw: &str, _path: Option<&Path>) -> Result<Settings> {
-    Ok(serde_json::from_str::<Settings>(raw)?)
+    Ok(serde_json::from_value(chobits_config::parse(raw)?)?)
 }
 
 impl Settings {
@@ -166,43 +341,15 @@ impl Settings {
         explicit_config: Option<&Path>,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<(Self, Option<PathBuf>)> {
-        let resolved_config = resolve_active_config_path_with(explicit_config, &env, true);
-        let mut settings: Settings = match resolved_config.as_deref() {
-            Some(path) => {
-                let raw = std::fs::read_to_string(path)
-                    .with_context(|| format!("Reading configuration file {}", path.display()))?;
-                parse_settings_str(&raw, Some(path))
-                    .with_context(|| format!("Parsing configuration file {}", path.display()))?
-            }
-            None => Settings::default(),
-        };
-        settings.apply_environment(&env)?;
+        let mut settings = Self::load_inner(explicit_config, env, true)?;
         if let Some(ref tf) = settings.worker.token_file
             && tf.starts_with("/run/credentials")
             && !tf.exists()
         {
             settings.worker.token_file = None;
         }
-        if settings.site.state_dir.is_none() {
-            settings.site.state_dir = default_state_dir_with(&env);
-        }
-        if settings.site.runtime_dir.is_none() {
-            let sys_rt = PathBuf::from("/run/chobits");
-            let xdg_rt = default_runtime_dir_with(&env);
-            if sys_rt.join("proxy").join("http.sock").exists() {
-                settings.site.runtime_dir = Some(sys_rt);
-            } else if let Some(xdg) = xdg_rt
-                .as_ref()
-                .filter(|d| d.join("proxy").join("http.sock").exists())
-            {
-                settings.site.runtime_dir = Some(xdg.clone());
-            } else if sys_rt.is_dir() {
-                settings.site.runtime_dir = Some(sys_rt);
-            } else {
-                settings.site.runtime_dir = xdg_rt;
-            }
-        }
-        Ok((settings, resolved_config))
+        let path = settings.config_path.clone();
+        Ok((settings, path))
     }
 
     fn load_inner(
@@ -222,12 +369,25 @@ impl Settings {
             None => Settings::default(),
         };
         settings.apply_environment(&env)?;
-        if settings.site.state_dir.is_none() {
+        let using_system_config = resolved_config
+            .as_deref()
+            .is_some_and(|p| is_system_config_path_with(p, &env));
+        let has_xdg_data = non_empty_env_str(&env, "XDG_DATA_HOME").is_some();
+        if settings.site.state_dir.is_none() && !(using_system_config && !has_xdg_data) {
             settings.site.state_dir = default_state_dir_with(&env);
         }
         if settings.site.runtime_dir.is_none() {
-            settings.site.runtime_dir = default_runtime_dir_with(&env);
+            let system_home = non_empty_env_str(&env, "HOME")
+                .is_some_and(|home| is_system_home_path(Path::new(&home)));
+            settings.site.runtime_dir = if using_system_config
+                || (system_home && settings.site.state_dir.is_none() && default_runtime_dir_with(&env).is_none())
+            {
+                Some(PathBuf::from("/run/chobits"))
+            } else {
+                default_runtime_dir_with(&env)
+            };
         }
+        settings.config_path = resolved_config;
         Ok(settings)
     }
 
@@ -254,12 +414,14 @@ impl Settings {
             self.site.http.trusted_proxies = Some(trusted.to_vec());
         }
         if let Some(sock) = proxy_socket {
+            self.site.http.enable_proxy_socket = Some(true);
             self.site.http.proxy_socket = Some(sock.to_path_buf());
         }
         if no_proxy_socket {
             self.site.http.enable_proxy_socket = Some(false);
         }
         if let Some(sock) = admin_socket {
+            self.site.http.enable_admin_socket = Some(true);
             self.site.http.admin_socket = Some(sock.to_path_buf());
         }
         if no_admin_socket {
@@ -744,6 +906,7 @@ mod tests {
         assert!(parse_settings_str(r#"{"site":{"workers":{"managed":true}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"auto_discover":true}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"admins":["alice@site-a"]}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"id":"site-a","workers":{"local_owners":{}}}}"#, None).is_err());
 
         // Valid v2 config resolves all v2 fields
         let v2_json = json!({
@@ -943,5 +1106,101 @@ mod tests {
             both_cfg.site().unwrap().worker_token.as_deref(),
             Some("dummy-file-token-v2")
         );
+    }
+
+    #[test]
+    fn system_paths_never_use_dot_prefixed_xdg_dirs() {
+        for sys_home in [
+            "/var/lib/chobits",
+            "/var/lib",
+            "/var/empty",
+            "/var",
+            "/run/chobits",
+            "/etc/chobits",
+            "/root",
+            "/",
+            "/nonexistent",
+        ] {
+            let env = |k: &str| (k == "HOME").then(|| OsString::from(sys_home));
+            assert!(
+                is_system_home_path(Path::new(sys_home)),
+                "expected system path: {sys_home}"
+            );
+            assert_eq!(default_config_path_with(env), None, "home={sys_home}");
+            assert_eq!(default_state_dir_with(env), None, "home={sys_home}");
+
+            let loaded = Settings::load_with_override(None, |k| match k {
+                "HOME" => Some(OsString::from(sys_home)),
+                "CHOBITS_SITE_ID" => Some(OsString::from("sys.example.org")),
+                _ => None,
+            })
+            .unwrap();
+            let site = loaded.site().unwrap();
+            assert_eq!(site.state_dir, PathBuf::from("/var/lib/chobits"));
+            assert_eq!(site.runtime_dir, PathBuf::from("/run/chobits"));
+            let state_str = site.state_dir.to_string_lossy();
+            assert!(!state_str.contains("/.local"), "home={sys_home}: {state_str}");
+            assert!(!state_str.contains("/.config"), "home={sys_home}: {state_str}");
+
+            let resolved = resolve_configure_defaults_with(None, false, false, env);
+            assert!(resolved.is_system, "home={sys_home}");
+            assert_eq!(resolved.config_path, PathBuf::from("/etc/chobits/config.json"));
+            assert_eq!(resolved.state_dir, PathBuf::from("/var/lib/chobits"));
+            assert_eq!(resolved.runtime_dir, PathBuf::from("/run/chobits"));
+        }
+
+        // System config path defaults state/runtime to /var/lib/chobits and /run/chobits even for regular user HOME
+        let dir = tempfile::tempdir().unwrap();
+        let sys_cfg_dir = dir.path().join("etc-chobits");
+        std::fs::create_dir_all(&sys_cfg_dir).unwrap();
+        std::fs::write(
+            sys_cfg_dir.join("config.json"),
+            r#"{"site":{"id":"etc-site.example.org"}}"#,
+        )
+        .unwrap();
+        let env_user = |k: &str| match k {
+            "HOME" => Some(OsString::from("/home/alice")),
+            "CHOBITS_SYSTEM_CONFIG_DIR" => Some(sys_cfg_dir.clone().into_os_string()),
+            _ => None,
+        };
+        let sys_loaded =
+            Settings::load_with_override(Some(&sys_cfg_dir.join("config.json")), env_user).unwrap();
+        assert_eq!(
+            sys_loaded.site().unwrap().state_dir,
+            PathBuf::from("/var/lib/chobits")
+        );
+
+        let sys_defaults = resolve_configure_defaults_with(None, true, false, env_user);
+        assert!(sys_defaults.is_system);
+        assert_eq!(sys_defaults.config_path, sys_cfg_dir.join("config.json"));
+        assert_eq!(sys_defaults.state_dir, PathBuf::from("/var/lib/chobits"));
+        assert_eq!(sys_defaults.runtime_dir, PathBuf::from("/run/chobits"));
+
+        // Normal user HOME uses XDG paths
+        let user_defaults = resolve_configure_defaults_with(None, false, false, |k| {
+            (k == "HOME").then(|| OsString::from("/home/alice"))
+        });
+        assert!(!user_defaults.is_system);
+        assert_eq!(
+            user_defaults.config_path,
+            PathBuf::from("/home/alice/.config/chobits/config.json")
+        );
+        assert_eq!(
+            user_defaults.state_dir,
+            PathBuf::from("/home/alice/.local/share/chobits")
+        );
+        assert_eq!(
+            user_defaults.runtime_dir,
+            PathBuf::from("/home/alice/.local/share/chobits/run")
+        );
+
+        // System UID uses system paths even if HOME is /home/svc
+        let uid_defaults = resolve_configure_defaults_with(None, false, true, |k| {
+            (k == "HOME").then(|| OsString::from("/home/svc"))
+        });
+        assert!(uid_defaults.is_system);
+        assert_eq!(uid_defaults.config_path, PathBuf::from("/etc/chobits/config.json"));
+        assert_eq!(uid_defaults.state_dir, PathBuf::from("/var/lib/chobits"));
+        assert_eq!(uid_defaults.runtime_dir, PathBuf::from("/run/chobits"));
     }
 }

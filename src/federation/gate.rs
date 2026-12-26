@@ -8,7 +8,7 @@ use crate::federation::FederationEngine;
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid};
 use crate::federation::peering::{address_matches_any, is_valid_share_policy};
 use crate::federation::types::{
-    Actor, Address, AgentAccessDecision, FedError, FedResult, HoldHashBinding, PERM_FULL_ACCESS,
+    Actor, Address, AgentAccessDecision, FedError, FedResult, HoldHashBinding,
     PERM_READ_ONLY, PermissionAuthorization, RelatedHoldSummary, RelatedHoldWarningDetails,
     ThreadRef, min_perm, normalize_permission, normalize_permission_or_default,
     normalize_permission_strict, perm_rank, same_account_id,
@@ -102,11 +102,10 @@ pub fn resolve_worker_ceiling(
     worker_perm: Option<&str>,
     default_worker_perm: Option<&str>,
 ) -> &'static str {
-    let first = worker_perm
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| default_worker_perm.map(str::trim).filter(|s| !s.is_empty()));
-    normalize_permission_or_default(first, PERM_FULL_ACCESS).unwrap_or(PERM_FULL_ACCESS)
+    let site = normalize_permission_or_default(default_worker_perm, chobits_config::DEFAULT_PERMISSION)
+        .unwrap_or(PERM_READ_ONLY);
+    let harness = normalize_permission_or_default(worker_perm, site).unwrap_or(PERM_READ_ONLY);
+    min_perm(site, harness)
 }
 
 pub fn resolve_configured_permission(
@@ -228,10 +227,11 @@ fn row_to_hold_record(row: &sqlx::sqlite::SqliteRow) -> FedResult<ExecutionHoldR
 }
 
 impl FederationEngine {
-    pub(crate) fn load_worker_permission_and_owners(&self, worker_address: &Address) -> (Option<String>, Vec<String>) {
-        let mut permission = None;
-        let short = worker_address.short_name();
-        let canon = worker_address.as_canonical();
+    pub(crate) fn load_worker_permission(&self, worker_address: &Address) -> Option<String> {
+        self.harness_permission(worker_address.short_name()).map(str::to_owned)
+    }
+
+    pub(crate) fn harness_permission(&self, short: &str) -> Option<&str> {
         for entry in &self.config.worker_entries {
             let eff_harness = entry
                 .harness
@@ -239,18 +239,11 @@ impl FederationEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| entry.name.trim());
-            if eff_harness.eq_ignore_ascii_case(short) || entry.name.eq_ignore_ascii_case(short) {
-                permission = entry.permission.clone();
-                break;
+            if eff_harness.eq_ignore_ascii_case(short) {
+                return entry.permission.as_deref();
             }
         }
-        let mut owners = Vec::new();
-        for (k, v) in &self.config.worker_local_owners {
-            if k == &canon || k.eq_ignore_ascii_case(short) {
-                owners.extend(v.clone());
-            }
-        }
-        (permission, owners)
+        None
     }
 
     pub(crate) async fn ensure_worker_policy_version_tx(
@@ -258,11 +251,9 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         worker_address: &Address,
     ) -> FedResult<u64> {
-        let (perm, owners) = self.load_worker_permission_and_owners(worker_address);
+        let perm = self.load_worker_permission(worker_address);
         let eff_perm = resolve_worker_ceiling(perm.as_deref(), self.config.default_worker_permission.as_deref());
-        let fp = crate::federation::crypto::sha256_hex(
-            format!("{eff_perm}|{}", owners.join(",")).as_bytes(),
-        );
+        let fp = crate::federation::crypto::sha256_hex(eff_perm.as_bytes());
         let canon = worker_address.as_canonical();
         let existing = sqlx::query(
             "SELECT config_fingerprint, permission_policy_version FROM worker_policy_states

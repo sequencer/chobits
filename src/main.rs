@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use chobits::cli::{
-    CliCommand, help_text, parse_args, run_configure, run_configure_admin, run_peer_command,
-    run_status_command, runtime_wrapper_dirs,
+    CliCommand, help_text, parse_args, run_configure, run_harness_command, run_peer_command,
+    run_person_command, run_status_command, runtime_wrapper_dirs,
 };
 use chobits::config::Settings;
 use chobits::spiffe::SpiffeTransport;
@@ -60,6 +60,10 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> Result<()> {
     match parse_args(std::env::args_os())? {
+        CliCommand::ConfigSchema => {
+            print!("{}", chobits_config::SCHEMA);
+            return Ok(());
+        }
         CliCommand::Help => {
             print!("{}", help_text());
             return Ok(());
@@ -69,17 +73,27 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         CliCommand::Configure(args) => {
-            if args.admin {
-                let stdout = std::io::stdout();
-                let mut writer = stdout.lock();
-                run_configure_admin(args, &mut writer).await?;
-            } else {
-                let stdin = std::io::stdin();
-                let stdout = std::io::stdout();
-                let mut reader = stdin.lock();
-                let mut writer = stdout.lock();
-                run_configure(args, &mut reader, &mut writer)?;
-            }
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            run_configure(args, &mut reader, &mut writer)?;
+            return Ok(());
+        }
+        CliCommand::Person(cmd) => {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            run_person_command(cmd, &mut reader, &mut writer).await?;
+            return Ok(());
+        }
+        CliCommand::Harness(cmd) => {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            run_harness_command(cmd, &mut reader, &mut writer)?;
             return Ok(());
         }
         CliCommand::Peer(cmd) => {
@@ -134,18 +148,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     let transport = SpiffeTransport::initialize(&config).await?;
     if site.peer_listen_addr.is_some() && transport.svid.is_none() {
         anyhow::bail!(
-            "site.http.peer_listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
+            "site.federation.listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
         );
     }
-    let peer_addr = match (&transport.svid, site.peer_listen_addr) {
-        (Some(_), Some(addr)) => Some(addr),
-        (Some(_), None) => Some(SocketAddr::new(
-            site.listen_addr.ip(),
-            site.listen_addr.port().saturating_add(1),
-        )),
-        (None, _) => None,
-    };
-    let peer_listener = if let Some(addr) = peer_addr {
+    // A SPIFFE identity may be used for outbound requests alone.
+    let peer_listener = if let Some(addr) = site.peer_listen_addr {
         Some(tokio::net::TcpListener::bind(addr).await?)
     } else {
         None
@@ -166,7 +173,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     let extra_wrapper_dirs = runtime_wrapper_dirs();
     let supervisor = WorkerSupervisor::spawn_with_engine(
         &site,
-        &format!("http://{local_addr}"),
+        &format!("http://{}", chobits_config::connect_target_for_bind_addr(local_addr)),
         &extra_wrapper_dirs,
         Some(engine.clone()),
     )

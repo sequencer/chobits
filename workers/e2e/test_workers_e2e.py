@@ -319,7 +319,7 @@ def test_worker_agy_against_live_server(
     tmp_path: Path,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
-    site = start_live_site("agy-chan-site", "agy-worker-secret")
+    site = start_live_site("agy-chan-site", "agy-worker-secret", max_permission="full-access")
     created = site.create_thread("agy-chan worker E2E")
     thread_id = created["id"]
 

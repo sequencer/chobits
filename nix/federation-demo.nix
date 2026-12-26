@@ -343,28 +343,28 @@ EOF
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
 
-      settings.sandbox.bwrap_bin = "${pkgs.bubblewrap}/bin/bwrap";
-      settings.site.workers.entries =
-        (pkgs.lib.mapAttrsToList (
-          name: w: {
-            inherit name;
-            wrapper = "codex-chan";
-            harness = w.harnessName or "codex-${name}";
-            harness_bin = "${mockCodex}/bin/mock-codex";
-            env = {
+      settings.worker.sandbox.bubblewrap_binary = "${pkgs.bubblewrap}/bin/bwrap";
+      settings.worker.harnesses =
+        (pkgs.lib.mapAttrs' (name: w:
+          pkgs.lib.nameValuePair (w.harnessName or "codex-${name}") {
+            managed = true;
+            label = name;
+            adapter_binary = "codex-chan";
+            cli_binary = "${mockCodex}/bin/mock-codex";
+            adapter_env = {
               CODEX_HOME = "/tmp/codex-${name}";
               CHOBITS_POLL_INTERVAL_MS = "150";
             };
           }
         ) codexWorkers)
-        ++ pkgs.lib.optional enableOmp {
-          name = "omp";
-          wrapper = "omp-chan";
-          harness = "omp";
-          harness_bin = "${mockOmp}/bin/mock-omp";
-          env = {
-            HOME = "/tmp/omp-default";
-            CHOBITS_POLL_INTERVAL_MS = "150";
+        // pkgs.lib.optionalAttrs enableOmp {
+          omp = {
+            managed = true;
+            cli_binary = "${mockOmp}/bin/mock-omp";
+            adapter_env = {
+              HOME = "/tmp/omp-default";
+              CHOBITS_POLL_INTERVAL_MS = "150";
+            };
           };
         };
     };
@@ -446,9 +446,9 @@ EOF
     api(siteA, "POST", "/fed/v1/users/map", {"name": "alice", "displayName": "Alice (Site A)"})
     api(siteB, "POST", "/fed/v1/users/map", {"name": "admin", "displayName": "Bob Admin (Site B)"})
     api(siteC, "POST", "/fed/v1/users/map", {"name": "carol", "displayName": "Carol (Site C)"})
-    siteA.succeed("runuser -u chobits -- chobits configure --admin alice --non-interactive")
-    siteB.succeed("runuser -u chobits -- chobits configure --admin admin --non-interactive")
-    siteC.succeed("runuser -u chobits -- chobits configure --admin carol --non-interactive")
+    siteA.succeed("runuser -u chobits -- chobits person admin alice --non-interactive")
+    siteB.succeed("runuser -u chobits -- chobits person admin admin --non-interactive")
+    siteC.succeed("runuser -u chobits -- chobits person admin carol --non-interactive")
 
     for node, host in [(siteB, "siteB"), (siteC, "siteC")]:
         node.wait_for_open_port(8788)
@@ -685,7 +685,7 @@ pkgs.testers.runNixOSTest {
 
     def account(node, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"name": name, "displayName": name})
-        node.succeed(f"runuser -u chobits -- chobits configure --admin {name} --non-interactive")
+        node.succeed(f"runuser -u chobits -- chobits person admin {name} --non-interactive")
         return user["address"]
 
     def pair(node, host):

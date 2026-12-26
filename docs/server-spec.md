@@ -127,7 +127,7 @@ recovery in section 6 may transfer live work to a replacement.
 | Agent on worker TCP | Server-issued attempt bearer token held by the worker bridge | Operations scoped to the active thread and attempt |
 | Peer mTLS | SPIFFE identity and pinned site key after pairing | Pairing, thread operations, authorized blob transfer |
 
-Trust the actual proxy socket peer against `site.http.trusted_proxies` on TCP.
+Trust the actual proxy socket peer against `site.studio.trusted_proxies` on TCP.
 Ignore forwarded client addresses for this decision. The proxy strips incoming
 `x-auth-*` and `x-chobits-*`. Reject duplicate, partial, control-character or
 hop-by-hop identity headers and `X-Chobits-Actor` with 400. Missing identity
@@ -867,21 +867,26 @@ runs with no turn yet. Reconcile remote memberships before starting pending
 work. Arm the next deadline from persisted expirations. An idle server with
 no deadlines needs no polling queries.
 
-Manage one worker process per harness. On exit release its process lease,
+Read the [shared configuration](configuration/README.md). Require `site.id`
+in the site section. Supervise only `worker.harnesses.<name>.managed` entries
+set to true. Manage one worker process per harness. On exit release its process lease,
 expire unstarted attempts, and restart with backoff from 1 to 30 seconds.
-Pass the configured worker token, resolved workspaces root, and runtime
+Pass the selected config file, worker token, resolved workspaces root, and runtime
 paths to the worker. Apply the worker sandbox before launching a harness.
 
 | Role | CLI / Env / Config | User Default (XDG) | NixOS Default | Contents & Permissions |
 |---|---|---|---|---|
 | **Config** | `--config` / `CHOBITS_CONFIG_FILE` | `$XDG_CONFIG_HOME/chobits/config.json` | `/etc/chobits/config.json` | Non-secret site/worker JSON configuration (`deny_unknown_fields`). |
-| **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `site.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with `blobs/.staging/` reconciled on startup when `storage.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
+| **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `paths.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with `blobs/.staging/` reconciled on startup when `site.blobs.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
 | **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/chobits/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`). |
-| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `site.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `0700`). |
-| **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `site.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_PROXY_SOCKET` / `site.http.proxy_socket`). |
+| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `paths.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `0700`). |
+| **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_PROXY_SOCKET` / `site.studio.socket_path`). |
 
+- **System vs. user path rule:** Dot-prefixed XDG paths (`.config`, `.local`) are strictly for regular non-system user homes (or explicit `XDG_*` overrides) and MUST never be placed under system paths (such as `/var/lib`, `/var`, `/run`, `/etc`, `/root`, `/`) or used when running as a system account.
 - **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/chobits`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and `proxy_socket`'s parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).
-- **Config key cleanup:** Legacy `site.federation.{workspaces_dir,worker_token}`, `federation.{workspaces_dir,worker_token}`, `site.workers.token`, and server fallbacks to `worker.{state_dir,workspaces_dir}` are not supported; `worker.{state_dir,workspaces_dir,token}` remain solely for standalone worker processes.
+- **Worker permissions** use the lower of `site.max_worker_permission`
+  (default `workspace-write`) and `site.harness_permission_limits.<name>`.
+  Apply this ceiling to catalog choices, policy versioning and authorization.
 
 ### 8.3 Clean-cut v3 baseline
 
@@ -901,6 +906,9 @@ implement the v3 claim schema and reject any claim without a `ThreadRef`.
 Use at least two independently stored sites. Run the ordinary collaboration
 cases both locally and across a peer link.
 
+- Configure a read-only harness and another with no explicit limit. Check
+  the catalog and resulting claims against the site ceiling. Raising the
+  second harness to full access requires an explicit site opt-in.
 - Invite a human, join through their site, expand a folded source, and fetch an
   older attachment. Verify unrelated local users see no thread or dashboard count.
 - Host the same thread ID at two homes. Join both from one site and verify

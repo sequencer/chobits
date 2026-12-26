@@ -314,11 +314,64 @@ fn parse_int_setting(
 
 pub const CONFIG_FILENAME: &str = "config.json";
 
+const SYSTEM_HOME_PREFIXES: &[&str] = &[
+    "/var/lib",
+    "/var/empty",
+    "/var/run",
+    "/var/cache",
+    "/var/spool",
+    "/var/log",
+    "/var/db",
+    "/var/local",
+    "/run",
+    "/etc",
+    "/srv",
+    "/usr",
+    "/opt",
+    "/sbin",
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+    "/nonexistent",
+    "/nix",
+];
+
+fn is_system_home_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty()
+        || path == Path::new("/")
+        || path == Path::new("/var")
+    {
+        return true;
+    }
+    SYSTEM_HOME_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
+}
+
+fn is_system_config_path(path: &Path, env: &HashMap<String, String>) -> bool {
+    if path.starts_with(Path::new("/etc")) {
+        return true;
+    }
+    if let Some(sys_dir) = trimmed_env(env, "CHOBITS_SYSTEM_CONFIG_DIR") {
+        return path.starts_with(Path::new(&sys_dir));
+    }
+    false
+}
+
 fn default_xdg_config_path(env: &HashMap<String, String>) -> Option<PathBuf> {
     let dir = if let Some(xdg) = trimmed_env(env, "XDG_CONFIG_HOME") {
         PathBuf::from(xdg).join("chobits")
     } else if let Some(home) = trimmed_env(env, "HOME") {
-        PathBuf::from(home).join(".config").join("chobits")
+        let home_path = Path::new(&home);
+        if is_system_home_path(home_path) {
+            return None;
+        }
+        home_path.join(".config").join("chobits")
     } else {
         return None;
     };
@@ -339,14 +392,17 @@ fn default_state_dir_from_env(
         );
     }
     if let Some(home) = trimmed_env(env, "HOME") {
-        return Some(
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("chobits")
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let home_path = Path::new(&home);
+        if !is_system_home_path(home_path) {
+            return Some(
+                home_path
+                    .join(".local")
+                    .join("share")
+                    .join("chobits")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
     }
     allow_default_system.then(|| "/var/lib/chobits".to_owned())
 }
@@ -377,9 +433,9 @@ pub fn resolve_worker_config_path(
 }
 
 fn parse_config_object(raw: &str, path: &Path) -> Result<Map<String, Value>, WorkerError> {
-    let val = serde_json::from_str::<Value>(raw).map_err(|json_err| {
+    let val = chobits_config::parse(raw).map_err(|json_err| {
         WorkerError::Config(format!(
-            "Failed to parse configuration file '{}': {json_err}",
+            "Failed to parse configuration file '{}': {json_err:#}",
             path.display()
         ))
     })?;
@@ -392,12 +448,12 @@ fn parse_config_object(raw: &str, path: &Path) -> Result<Map<String, Value>, Wor
     }
 }
 
-/// Load optional TOML/JSON configuration resolved from `env` (without implicit `/etc/chobits` fallback).
+/// Load optional JSON configuration resolved from `env` (without implicit `/etc/chobits` fallback).
 pub fn load_file_settings(env: &HashMap<String, String>) -> Result<Map<String, Value>, WorkerError> {
     load_file_settings_with(env, false)
 }
 
-/// Load optional TOML/JSON configuration resolved from `env`, optionally probing `/etc/chobits`.
+/// Load optional JSON configuration resolved from `env`, optionally probing `/etc/chobits`.
 pub fn load_file_settings_with(
     env: &HashMap<String, String>,
     allow_default_etc: bool,
@@ -500,7 +556,11 @@ pub fn load_worker_config(
 ) -> Result<WorkerConfig, WorkerError> {
     let env: HashMap<String, String> = std::env::vars().collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    load_worker_config_from_env_with(default_harness, default_harness_state_dirs, &env, cwd, true)
+    let config = load_worker_config_from_env_with(default_harness, default_harness_state_dirs, &env, cwd, true)?;
+    if config.token.is_none() {
+        return Err(WorkerError::Config("A worker token is required. Set worker.token_file, CHOBITS_WORKER_TOKEN_FILE or a worker-token credential".into()));
+    }
+    Ok(config)
 }
 
 pub fn load_worker_config_from_env(
@@ -532,7 +592,7 @@ pub fn load_worker_config_from_env_with(
         Some(Value::Object(m)) => m,
         Some(_) => {
             return Err(WorkerError::Config(
-                "Config file 'worker' section must be a JSON/TOML object".into(),
+                "Config file 'worker' section must be a JSON object".into(),
             ));
         }
     };
@@ -541,7 +601,7 @@ pub fn load_worker_config_from_env_with(
         Some(Value::Object(m)) => m,
         Some(_) => {
             return Err(WorkerError::Config(
-                "Config file 'sandbox' section must be a JSON/TOML object".into(),
+                "Config file 'sandbox' section must be a JSON object".into(),
             ));
         }
     };
@@ -566,8 +626,15 @@ pub fn load_worker_config_from_env_with(
         .or_else(|| trimmed_value(wcfg.get("id")))
         .unwrap_or_else(|| format!("chobits-{harness_name}"));
 
+    let local_api = site_cfg.get("http")
+        .and_then(|http| http.get("listen_addr"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .map(chobits_config::connect_target_for_bind_addr)
+        .map(|addr| format!("http://{addr}"));
     let server_url = trimmed_env(env, "CHOBITS_SERVER_URL")
         .or_else(|| trimmed_value(wcfg.get("server_url")))
+        .or(local_api)
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned())
         .trim_end_matches('/')
         .to_owned();
@@ -578,7 +645,9 @@ pub fn load_worker_config_from_env_with(
 
     let token = if env.contains_key("CHOBITS_WORKER_TOKEN") {
         trimmed_env(env, "CHOBITS_WORKER_TOKEN")
-    } else if let Some(raw_path) = trimmed_env(env, "CHOBITS_WORKER_TOKEN_FILE") {
+    } else if env.contains_key("CHOBITS_WORKER_TOKEN_FILE") {
+        let raw_path = trimmed_env(env, "CHOBITS_WORKER_TOKEN_FILE")
+            .ok_or_else(|| WorkerError::Config("CHOBITS_WORKER_TOKEN_FILE must not be empty".into()))?;
         let p = expand_user_with(&raw_path, env);
         Some(read_non_empty_token_file(&p, "CHOBITS_WORKER_TOKEN_FILE")?)
     } else if let Some(cred_path) = cred_token_path {
@@ -593,12 +662,20 @@ pub fn load_worker_config_from_env_with(
         trimmed_value(wcfg.get("token"))
     };
 
+    let using_system_config = resolve_worker_config_path(env, allow_default_etc)
+        .is_some_and(|p| is_system_config_path(&p, env));
     let state_dir = if env.contains_key("CHOBITS_STATE_DIR") {
         trimmed_env(env, "CHOBITS_STATE_DIR")
     } else {
         trimmed_value(wcfg.get("state_dir"))
             .or_else(|| trimmed_value(site_cfg.get("state_dir")))
-            .or_else(|| default_state_dir_from_env(env, allow_default_etc))
+            .or_else(|| {
+                if using_system_config && trimmed_env(env, "XDG_DATA_HOME").is_none() {
+                    Some("/var/lib/chobits".to_owned())
+                } else {
+                    default_state_dir_from_env(env, allow_default_etc)
+                }
+            })
     };
 
     let workspaces_dir = if env.contains_key("CHOBITS_WORKSPACES_DIR") {
@@ -632,7 +709,7 @@ pub fn load_worker_config_from_env_with(
     };
     let default_permission = env_perm
         .or(file_perm)
-        .unwrap_or_else(|| "full-access".to_owned());
+        .unwrap_or_else(|| chobits_config::DEFAULT_PERMISSION.to_owned());
 
     let heartbeat_interval_ms = parse_int_setting(
         env,
@@ -641,6 +718,9 @@ pub fn load_worker_config_from_env_with(
         DEFAULT_HEARTBEAT_INTERVAL_MS as i64,
         1,
     )? as u64;
+    if heartbeat_interval_ms >= DEFAULT_LEASE_SECONDS as u64 * 1000 {
+        return Err(WorkerError::Config("Worker heartbeat must be shorter than the lease".into()));
+    }
     let poll_interval_ms = parse_int_setting(
         env,
         "CHOBITS_POLL_INTERVAL_MS",
@@ -1393,6 +1473,32 @@ mod tests {
     }
 
     #[test]
+    fn shared_site_and_worker_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let token = dir.path().join("token");
+        fs::write(&token, "test-token\n").unwrap();
+        let settings = serde_json::json!({
+            "site": {"id":"dev", "worker_api":{"listen_addr":"127.0.0.1:9000"}},
+            "paths": {"state_dir":dir.path(),"workspaces_dir":dir.path().join("ws")},
+            "worker": {
+                "harnesses": {"codex":{"cli_binary":"/opt/bin/codex"}},
+                "token_file":token,"max_concurrency":2, "max_idle_sessions":0
+            }
+        });
+        fs::write(&file, settings.to_string()).unwrap();
+        let env = HashMap::from([("CHOBITS_CONFIG_FILE".to_owned(), file.display().to_string())]);
+        let cfg = load_worker_config_from_env("codex", None, &env, dir.path().to_owned()).unwrap();
+        assert_eq!(cfg.server_url, "http://127.0.0.1:9000");
+        assert_eq!(cfg.default_permission, "workspace-write");
+        assert_eq!(cfg.token.as_deref(), Some("test-token"));
+        assert_eq!(cfg.worker_section().unwrap()["codex"]["binary"], "/opt/bin/codex");
+        assert_eq!(cfg.state_dir.as_deref(), dir.path().to_str());
+        assert_eq!(cfg.workspaces_dir.as_deref(), dir.path().join("ws").to_str());
+        assert_eq!((cfg.max_concurrency, cfg.max_warm_sessions), (2, 0));
+    }
+
+    #[test]
     fn json_discovery_system_dir_xdg_and_token_file_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let etc_dir = dir.path().join("etc-chobits");
@@ -1578,5 +1684,43 @@ mod tests {
             vec!["--permission-mode", "plan"]
         );
         assert!(claude_pty_flags_for_permission(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn system_home_paths_never_resolve_to_dot_config_or_dot_local() {
+        for sys_home in ["/var/lib/chobits", "/var/lib", "/root", "/run/chobits", "/"] {
+            let mut env = HashMap::new();
+            env.insert("HOME".into(), sys_home.into());
+            assert_eq!(default_xdg_config_path(&env), None, "home={sys_home}");
+            assert_eq!(
+                default_state_dir_from_env(&env, false),
+                None,
+                "home={sys_home}"
+            );
+            assert_eq!(
+                default_state_dir_from_env(&env, true).as_deref(),
+                Some("/var/lib/chobits"),
+                "home={sys_home}"
+            );
+        }
+
+        // System config path defaults state_dir to /var/lib/chobits even if HOME is a user home.
+        let dir = tempfile::tempdir().unwrap();
+        let sys_dir = dir.path().join("etc-chobits");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(
+            sys_dir.join("config.json"),
+            r#"{"worker":{"id":"sys-w","server_url":"http://127.0.0.1:8787"}}"#,
+        )
+        .unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), "/home/alice".into());
+        env.insert(
+            "CHOBITS_SYSTEM_CONFIG_DIR".into(),
+            sys_dir.to_string_lossy().into_owned(),
+        );
+        let cfg =
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(cfg.state_dir.as_deref(), Some("/var/lib/chobits"));
     }
 }

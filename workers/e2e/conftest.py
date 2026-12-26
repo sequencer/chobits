@@ -566,7 +566,7 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
     active_sites: list[LiveSite] = []
     sock_tmpdirs: list[tempfile.TemporaryDirectory[str]] = []
 
-    def _factory(site_id: str, worker_token: str) -> LiveSite:
+    def _factory(site_id: str, worker_token: str, *, max_permission: str | None = None) -> LiveSite:
         # Keep Unix domain socket path well below Linux's 108-byte sun_path limit.
         sock_dir = tempfile.TemporaryDirectory(prefix="chobits-sock-")
         sock_tmpdirs.append(sock_dir)
@@ -575,8 +575,11 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         site_root = tmp_path / site_id
         state_dir = site_root / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
-        config_file = site_root / "empty.json"
-        config_file.write_text("{}\n", encoding="utf-8")
+        config_file = site_root / "config.json"
+        site_settings = {"id": site_id}
+        if max_permission is not None:
+            site_settings["max_worker_permission"] = max_permission
+        config_file.write_text(json.dumps({"site": site_settings}), encoding="utf-8")
         server_log = site_root / "server.log"
 
         port = _allocate_free_port()
@@ -650,15 +653,13 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         subprocess.run(
             [
                 str(chobits_bin),
-                "configure",
+                "person",
+                "admin",
+                "owner",
                 "--config",
                 str(config_file),
-                "--domain",
-                site_id,
                 "--state-dir",
                 str(state_dir),
-                "--admin",
-                site.owner_address,
                 "--non-interactive",
             ],
             env=env,

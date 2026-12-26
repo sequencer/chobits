@@ -97,6 +97,12 @@ pkgs.testers.runNixOSTest {
     )
     assert proxy_status() == "200"
 
+    site.succeed("jq -e '.site.studio.listen_addr == \"127.0.0.1:8789\" and .site.worker_api.listen_addr == \"127.0.0.1:8787\"' " + native)
+    site.succeed("mkdir -p /var/lib/chobits/.config/chobits")
+    write("/var/lib/chobits/.config/chobits/config.json", "invalid stale config")
+    site.succeed("systemctl restart chobits")
+    site.wait_until_succeeds(f"curl -fsS {proxy_ready}", timeout=30)
+
     # 2. Wrapped Studio SPA (CHOBITS_STUDIO_DIST -> $out/share/chobits/studio) works without setting studioDist.
     studio_html = site.succeed(
         "curl -fsS -H 'X-Auth-Issuer: https://idp.example.com' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/"

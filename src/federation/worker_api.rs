@@ -1134,7 +1134,7 @@ impl FederationEngine {
             let agent_effort: String = ar.try_get("reasoning_effort")?;
             let agent_sandbox: String = ar.try_get("sandbox_mode")?;
             let _agent_pol_ver: i64 = ar.try_get("permission_policy_version")?;
-            let (worker_perm_opt, _) = self.load_worker_permission_and_owners(&worker_addr);
+            let worker_perm_opt = self.load_worker_permission(&worker_addr);
             let _ = self
                 .ensure_worker_policy_version_tx(&mut *tx, &worker_addr)
                 .await?;
@@ -2104,7 +2104,7 @@ impl FederationEngine {
             // Revalidate gate & policy versions & released hold ceilings at claim for ALL wake modes (R05, Finding 6).
             let worker_addr = Address::from_str(&trow.try_get::<String, _>("worker_address")?)
                 .unwrap_or_else(|_| Address::new(harness, self.site_id()).unwrap());
-            let (worker_perm_opt, _) = self.load_worker_permission_and_owners(&worker_addr);
+            let worker_perm_opt = self.load_worker_permission(&worker_addr);
             let worker_pol_ver = self
                 .ensure_worker_policy_version_tx(&mut *tx, &worker_addr)
                 .await?;

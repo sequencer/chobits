@@ -56,26 +56,31 @@ with summary `Worker shutting down`. Terminate all idle children before exit.
 
 ### 2.2 Configuration
 
+The [shared configuration](configuration/README.md) groups adapter settings
+under `worker.harnesses.<name>`. The executable selects the harness by default.
+If `worker.api_url` is absent, derive it from `site.worker_api.listen_addr`
+when available. Managed workers use the site-selected file and API endpoint.
+
 Environment values take precedence over the JSON document selected by
 `CHOBITS_CONFIG_FILE`, followed by defaults. A malformed value fails startup.
 
 | Environment Variable | JSON Config Key | Type | Default | Description |
 |---|---|---|---|---|
-| `CHOBITS_SERVER_URL` | `worker.server_url` | string | `"http://127.0.0.1:8787"` | Base HTTP URL of the local Site Server (trailing slash trimmed). |
-| `CHOBITS_WORKER_ID` | `worker.id` | string | `"chobits-<harness>"` | Stable logical identifier recorded diagnostically on `/claim` and in `harness_binding`. |
-| `CHOBITS_WORKER_TOKEN` | `worker.token` | string | required | Resolve a nonempty credential as described in [deployment](deployment-and-ci.md#worker-token). |
-| `CHOBITS_HARNESS_NAME` | `worker.harness_name` | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
-| `CHOBITS_STATE_DIR` | `worker.state_dir` / `site.state_dir` | string | `"$XDG_DATA_HOME/chobits"` *(or `"/var/lib/chobits"` on system installs)* | Base state directory storing `<state_dir>/accounts/<harness>/<slot_id>/home` and default `<state_dir>/workspaces`; automatically masked inside `bwrap`. |
-| `CHOBITS_WORKSPACES_DIR` | `worker.workspaces_dir` / `site.workspaces_dir` | string | `<state_dir>/workspaces` | Absolute root shared by this worker and its local server. |
-| `CHOBITS_AGENT_PERMISSION` | `worker.permission` | string | `full-access` | Local configuration default. It cannot override the authorized tier in a claim. |
+| `CHOBITS_SERVER_URL` | `worker.api_url` | string | `"http://127.0.0.1:8787"` | Base HTTP URL of the local Site Server (trailing slash trimmed). |
+| `CHOBITS_WORKER_ID` | Environment only | string | `"chobits-<harness>"` | Stable logical identifier recorded diagnostically on `/claim` and in `harness_binding`. |
+| `CHOBITS_WORKER_TOKEN` | `worker.token_file` (path) | string | required | Resolve a nonempty credential as described in [deployment](deployment-and-ci.md#worker-token). |
+| `CHOBITS_HARNESS_NAME` | Environment only | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
+| `CHOBITS_STATE_DIR` | `paths.state_dir` | string | `"$XDG_DATA_HOME/chobits"` *(or `"/var/lib/chobits"` on system installs)* | Base state directory storing `<state_dir>/accounts/<harness>/<slot_id>/home` and default `<state_dir>/workspaces`; automatically masked inside `bwrap`. |
+| `CHOBITS_WORKSPACES_DIR` | `paths.workspaces_dir` | string | `<state_dir>/workspaces` | Absolute root shared by this worker and its local server. |
+| `CHOBITS_AGENT_PERMISSION` | `site.max_worker_permission` | string | `workspace-write` | Local configuration default. It cannot override the authorized tier in a claim. |
 | `CHOBITS_HEARTBEAT_INTERVAL_MS` | `worker.heartbeat_interval_ms` | integer | `5000` | Maximum idle interval before sending an idle heartbeat `/checkpoint` (suppressed while a sealed batch awaits retry). |
 | `CHOBITS_POLL_INTERVAL_MS` | `worker.poll_interval_ms` | integer | `200` | Pause between `/claim` retries if server returns before `wait_ms`. |
 | `CHOBITS_WORKER_MAX_CONCURRENCY` | `worker.max_concurrency` | integer | `4` | Maximum concurrent active Turns per Worker Process. |
-| `CHOBITS_MAX_WARM_SESSIONS` | `worker.max_warm_sessions` | integer | `8` | Maximum pooled `Warm-Idle` harness child processes. |
-| `CHOBITS_SESSION_IDLE_TTL_SECS` | `worker.session_idle_ttl_secs` | integer | `180` | Idle TTL after which a `Warm-Idle` child process MUST be terminated by the pool reaper. |
-| `CHOBITS_BWRAP_BIN` | `sandbox.bwrap_bin` | string \| null | `null` | Path to `bwrap` binary for mount/PID isolation. |
-| `CHOBITS_SANDBOX_MASK_PATHS` | `sandbox.mask_paths` | colon list \| string[] | `"/run/spire:/run/openbao"` *(plus `workspaces_root`, `<state_dir>`, `<cwd>/.chobits`)* | Host paths overlaid with empty `--tmpfs` (dirs) or `--ro-bind /dev/null` (regular files) inside child processes. |
-| `CHOBITS_HARNESS_STATE_DIRS` | `sandbox.harness_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
+| `CHOBITS_MAX_WARM_SESSIONS` | `worker.max_idle_sessions` | integer | `8` | Maximum pooled `Warm-Idle` harness child processes. |
+| `CHOBITS_SESSION_IDLE_TTL_SECS` | `worker.idle_session_timeout_secs` | integer | `180` | Idle TTL after which a `Warm-Idle` child process MUST be terminated by the pool reaper. |
+| `CHOBITS_BWRAP_BIN` | `worker.sandbox.bubblewrap_binary` | string \| null | `null` | Path to `bwrap` binary for mount/PID isolation. |
+| `CHOBITS_SANDBOX_MASK_PATHS` | `worker.sandbox.mask_paths` | colon list \| string[] | `"/run/spire:/run/openbao"` *(plus `workspaces_root`, `<state_dir>`, `<cwd>/.chobits`)* | Host paths overlaid with empty `--tmpfs` (dirs) or `--ro-bind /dev/null` (regular files) inside child processes. |
+| `CHOBITS_HARNESS_STATE_DIRS` | `worker.sandbox.writable_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
 
 ---
 
@@ -1012,8 +1017,8 @@ fail preflight.
 
 | Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) *(PTY default)* | Claude Code (`claude`) *(PTY default)* |
 |---|---|---|---|---|
-| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--mode auto --dangerously-skip-permissions` | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
-| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--mode accept-edits --dangerously-skip-permissions` | `--permission-mode acceptEdits --dangerously-skip-permissions` |
+| `full-access` | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--mode auto --dangerously-skip-permissions` | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
+| `workspace-write` *(default)* | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--mode accept-edits --dangerously-skip-permissions` | `--permission-mode acceptEdits --dangerously-skip-permissions` |
 | `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--mode plan` | `--permission-mode plan` |
 
 The `agy-chan` and `claude-chan` adapters default to pooled interactive PTYs
@@ -1112,6 +1117,9 @@ interface TurnContext:
 
 ### 7.2 Conformance scenarios
 
+- Load the managed example with a non-default local API port, verify the
+  derived URL and check that a missing token fails before polling. Verify
+  an explicit worker URL takes precedence for a standalone adapter.
 - List the same harness on two sites. Check site filtering, defaults, and
   per-model effort choices in both output formats. Verify invalid options
   report actionable errors. Read-only turns can inspect but cannot spawn.

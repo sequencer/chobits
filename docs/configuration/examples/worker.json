@@ -1,0 +1,7 @@
+{
+  "worker": {
+    "api_url": "http://127.0.0.1:9000",
+    "token_file": "/run/secrets/chobits-worker-token",
+    "max_concurrency": 2
+  }
+}

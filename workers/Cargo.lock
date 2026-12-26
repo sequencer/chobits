@@ -159,10 +159,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "chobits-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "chobits-core"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "chobits-config",
  "chrono",
  "libc",
  "rand",

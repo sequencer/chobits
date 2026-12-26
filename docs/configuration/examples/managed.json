@@ -1,0 +1,13 @@
+{
+  "site": {
+    "id": "dev.example.org",
+    "worker_api": { "listen_addr": "127.0.0.1:9000" }
+  },
+  "worker": {
+    "token_file": "/run/secrets/chobits-worker-token",
+    "harnesses": {
+      "codex": { "managed": true },
+      "claude": { "managed": true, "cli_binary": "/opt/bin/claude" }
+    }
+  }
+}
