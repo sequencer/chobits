@@ -1,28 +1,27 @@
-//! Shared agent CLI (`chobits-agent`) for browsing threads, sending mail, and fetching blobs/secrets
+//! Chobits v3 agent CLI (`chobits-agent`) for reading threads, replying, requesting agents,
+//! uploading/downloading portable artifacts, inspecting blobs, and reading leased secrets
 //! via the worker-managed `CHOBITS_AGENT_URL` loopback bridge.
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 use url::form_urlencoded;
 
 const AGENT_URL_ENV: &str = "CHOBITS_AGENT_URL";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const AGENT_URL_FILE_ENV: &str = "CHOBITS_AGENT_URL_FILE";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Help(Option<String>),
     Version,
     Thread {
-        thread_id: Option<String>,
         before: Option<i64>,
         after: Option<i64>,
         around: Option<i64>,
@@ -32,33 +31,18 @@ enum Command {
         json: bool,
     },
     Post {
-        seq: i64,
-        thread_id: Option<String>,
+        seq: u64,
         chain: bool,
         replies: bool,
         include_folded: bool,
         json: bool,
     },
-    Send {
-        to: Vec<String>,
-        cc: Vec<String>,
-        kind: String,
-        in_reply_to: Option<String>,
+    Reply {
+        to: u64,
         attach: Vec<String>,
-        attach_sha: Vec<String>,
-        harness: Option<String>,
         idempotency_key: Option<String>,
         body_file: Option<String>,
         text_parts: Vec<String>,
-        json: bool,
-    },
-    Status {
-        message_id: String,
-        json: bool,
-    },
-    Mailbox {
-        after: Option<i64>,
-        limit: Option<i64>,
         json: bool,
     },
     Harnesses {
@@ -81,14 +65,39 @@ enum Command {
         request_id: Option<String>,
         json: bool,
     },
+    Upload {
+        path: String,
+        json: bool,
+    },
+    Download {
+        target: String,
+        extract: Option<String>,
+        json: bool,
+    },
     Blob {
         target: String,
-        output: Option<String>,
-        json: bool,
     },
     Secret {
         name: String,
     },
+}
+
+impl Command {
+    fn wants_json(&self) -> bool {
+        match self {
+            Command::Thread { json, .. }
+            | Command::Post { json, .. }
+            | Command::Reply { json, .. }
+            | Command::Harnesses { json, .. }
+            | Command::Spawn { json, .. }
+            | Command::SpawnStatus { json, .. }
+            | Command::Upload { json, .. }
+            | Command::Download { json, .. } => *json,
+            Command::Help(_) | Command::Version | Command::Blob { .. } | Command::Secret { .. } => {
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -102,35 +111,38 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
+#[derive(Debug)]
+struct JsonBridgeError(String);
+
+impl std::fmt::Display for JsonBridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonBridgeError {}
+
 fn usage_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!(UsageError(msg.into()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AttachmentManifest {
-    name: String,
-    media_type: String,
-    size_bytes: u64,
-    sha256: String,
-}
-
 fn global_help() -> &'static str {
     "\
-chobits-agent — CLI for Chobits thread history, mail, attachments, and leased secrets
+chobits-agent — CLI for Chobits v3 threads, replies, agents, artifacts, and leased secrets
 
 USAGE:
   chobits-agent <COMMAND> [OPTIONS]
 
 COMMANDS:
-  thread        Browse thread posts, summary, and pagination windows
+  thread        Read the compact timeline, roster, summary, and pagination windows
   post          Read a specific post (and optional reply chain / direct replies)
-  send          Send a federation message or job_request to another account
-  status        Inspect delivery status for a sent message_id
-  mailbox       Read incoming mailbox correspondence for this agent
-  harnesses     List available harnesses, models, and thinking efforts for spawning
-  spawn         Request human approval to spawn a new agent (async)
-  spawn-status  Check status of submitted spawn approval requests
-  blob          Download an attachment blob by filename or sha256
+  reply         Submit an explicit reply to a post in the current thread
+  harnesses     List requestable worker resources, models, permissions, and efforts
+  spawn         Request human approval to add a new agent to the current thread
+  spawn-status  Inspect one spawn request or list requests in the current thread
+  upload        Stage one regular file or compressed directory snapshot for attachment
+  download      Retrieve an authorized artifact into the workspace (explicit --extract for archives)
+  blob          Stream a referenced blob to stdout without modifying the workspace
   secret        Print the raw value of a leased secret
 
 Run `chobits-agent <COMMAND> --help` for subcommand flags.
@@ -150,8 +162,7 @@ OPTIONS:
   --around <seq>       Show a window of posts centered on #<seq>
   --limit <n>          Maximum posts to return (1..=50, default 20)
   --include-folded     Include posts folded into a Thread Fuse agreement
-  --summary            Show thread summary and participants only
-  --thread <id>        Target another readable thread (default: current turn's thread)
+  --summary            Show thread summary and roster only
   --json               Output structured JSON instead of XML
 ",
         ),
@@ -164,38 +175,20 @@ OPTIONS:
   --chain              Include reply_to ancestor posts leading to #<seq>
   --replies            Include direct replies to #<seq>
   --include-folded     Include posts folded into a Thread Fuse agreement
-  --thread <id>        Target another readable thread (default: current turn's thread)
   --json               Output structured JSON instead of XML
 ",
         ),
-        "send" => Some(
+        "reply" => Some(
             "\
 USAGE:
-  chobits-agent send --to <addr> [OPTIONS] [text... | -]
+  chobits-agent reply --to <seq> [OPTIONS] [TEXT | - | --body-file PATH]
 
 OPTIONS:
-  --to <addr>              Recipient <name>@<site>~<id> (repeatable or comma-separated)
-  --cc <addr>              Cc recipient <name>@<site>~<id> (repeatable or comma-separated)
-  --kind <kind>            'job_request' (default) or 'message'
-  --reply-to <message_id>  Message ID being replied to
-  --attach <rel_path>      Upload and attach a file (repeatable)
-  --attach-sha <sha256>    Re-attach an accessible blob by sha256 or filename (repeatable)
-  --harness <name>         Optional target harness hint
+  --to <seq>               Parent post sequence number in the current thread
+  --attach <ref>           Attach a staged or published artifact reference (repeatable)
   --idempotency-key <key>  Optional caller retry idempotency key
-  --body-file <path>       Read message text from a file
+  --body-file <path>       Read reply text from a file
   --json                   Output structured JSON instead of XML
-",
-        ),
-        "status" => Some(
-            "\
-USAGE:
-  chobits-agent status <message_id> [--json]
-",
-        ),
-        "mailbox" => Some(
-            "\
-USAGE:
-  chobits-agent mailbox [--after <cursor>] [--limit <n>] [--json]
 ",
         ),
         "harnesses" => Some(
@@ -203,26 +196,24 @@ USAGE:
 USAGE:
   chobits-agent harnesses [--site <site>] [--json]
 
-Lists available worker harnesses, supported models, and thinking efforts.
+Lists available worker resources, allowedPermissions, models, and reasoning efforts.
 ",
         ),
         "spawn" => Some(
             "\
 USAGE:
-  chobits-agent spawn --harness <name_or_worker> [OPTIONS] [initial_prompt... | -]
+  chobits-agent spawn --harness <target> [OPTIONS] [PROMPT | - | --body-file PATH]
 
 OPTIONS:
-  --harness <name>         Target harness name or worker address (<worker>@<site>) (alias: --worker)
-  --model <id>             Model ID (defaults to worker default model)
-  --effort <level>         Thinking/reasoning effort level
-  --name <short>           Optional requested short name for the new agent
-  --permission <tier>      Optional sandbox permission tier (read-only, workspace-write, full-access)
-  --reason <text>          Short explanation shown to the human approver
+  --harness <target>       Target worker address (<harness>@<site>) or bare harness (alias: --worker)
+  --model <id>             Model ID (defaults to worker defaultModel)
+  --effort <level>         Reasoning effort level from model's reasoningEfforts
+  --name <short>           Proposed short account name for the new agent
+  --permission <tier>      Permission tier from worker's allowedPermissions
+  --reason <text>          Human-facing rationale (never becomes a task instruction)
   --idempotency-key <key>  Optional caller retry idempotency key
   --body-file <path>       Read optional initial prompt from a file
   --json                   Output structured JSON instead of XML
-
-Submits an asynchronous spawn request requiring human approval.
 ",
         ),
         "spawn-status" => Some(
@@ -231,14 +222,29 @@ USAGE:
   chobits-agent spawn-status [request_id] [--json]
 ",
         ),
+        "upload" => Some(
+            "\
+USAGE:
+  chobits-agent upload <PATH> [--json]
+
+Stages a regular workspace file or directory snapshot (`.` -> workspace.tar.zst, `<dir>` -> <basename>.tar.zst).
+",
+        ),
+        "download" => Some(
+            "\
+USAGE:
+  chobits-agent download <REF> [--extract <DIR>] [--json]
+
+Retrieves an authorized artifact by unique filename, digest, or chobits-blob:// ref.
+Refuses to overwrite existing workspace paths. With --extract DIR, safely extracts a .tar.zst snapshot into a new or empty directory.
+",
+        ),
         "blob" => Some(
             "\
 USAGE:
-  chobits-agent blob <name_or_sha256> [-o <dest_path>] [--json]
+  chobits-agent blob <REF>
 
-OPTIONS:
-  -o, --output <path>  Destination path (default: ./<filename>; use '-' for raw stdout)
-  --json               Output saved attachment metadata as JSON
+Streams the referenced blob to stdout without modifying the workspace.
 ",
         ),
         "secret" => Some(
@@ -272,13 +278,12 @@ fn take_i64(args: &[String], idx: &mut usize, flag: &str) -> Result<i64> {
         .map_err(|_| usage_err(format!("Invalid integer for {flag}: '{raw}'")))
 }
 
-fn push_addrs(dest: &mut Vec<String>, raw: &str) {
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        if !trimmed.is_empty() {
-            dest.push(trimmed.to_owned());
-        }
-    }
+fn take_u64(args: &[String], idx: &mut usize, flag: &str) -> Result<u64> {
+    let raw = take_arg(args, idx, flag)?;
+    raw.trim()
+        .trim_start_matches('#')
+        .parse::<u64>()
+        .map_err(|_| usage_err(format!("Invalid post sequence for {flag}: '{raw}'")))
 }
 
 fn parse_args(args: &[String]) -> Result<Command> {
@@ -305,7 +310,6 @@ fn parse_args(args: &[String]) -> Result<Command> {
 
     match first {
         "thread" => {
-            let mut thread_id = None;
             let mut before = None;
             let mut after = None;
             let mut around = None;
@@ -321,7 +325,6 @@ fn parse_args(args: &[String]) -> Result<Command> {
                     "--after" => after = Some(take_i64(rest, &mut i, "--after")?),
                     "--around" => around = Some(take_i64(rest, &mut i, "--around")?),
                     "--limit" => limit = Some(take_i64(rest, &mut i, "--limit")?),
-                    "--thread" => thread_id = Some(take_arg(rest, &mut i, "--thread")?),
                     "--include-folded" => include_folded = true,
                     "--summary" => summary = true,
                     "--json" => json = true,
@@ -337,9 +340,6 @@ fn parse_args(args: &[String]) -> Result<Command> {
                     _ if arg.starts_with("--limit=") => {
                         limit = Some(take_i64(rest, &mut i, "--limit")?)
                     }
-                    _ if arg.starts_with("--thread=") => {
-                        thread_id = Some(take_arg(rest, &mut i, "--thread")?)
-                    }
                     other => {
                         return Err(usage_err(format!("Unknown flag for thread: '{other}'")));
                     }
@@ -347,7 +347,6 @@ fn parse_args(args: &[String]) -> Result<Command> {
                 i += 1;
             }
             Ok(Command::Thread {
-                thread_id,
                 before,
                 after,
                 around,
@@ -358,26 +357,19 @@ fn parse_args(args: &[String]) -> Result<Command> {
             })
         }
         "post" => {
-            let mut seq: Option<i64> = None;
-            let mut thread_id = None;
+            let mut seq: Option<u64> = None;
             let mut chain = false;
             let mut replies = false;
             let mut include_folded = false;
             let mut json = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                match arg {
+            for arg in rest {
+                match arg.as_str() {
                     "--chain" => chain = true,
                     "--replies" => replies = true,
                     "--include-folded" => include_folded = true,
                     "--json" => json = true,
-                    "--thread" => thread_id = Some(take_arg(rest, &mut i, "--thread")?),
-                    _ if arg.starts_with("--thread=") => {
-                        thread_id = Some(take_arg(rest, &mut i, "--thread")?)
-                    }
-                    _ if arg.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for post: '{arg}'")));
+                    s if s.starts_with('-') => {
+                        return Err(usage_err(format!("Unknown flag for post: '{s}'")));
                     }
                     pos => {
                         if seq.is_some() {
@@ -385,31 +377,24 @@ fn parse_args(args: &[String]) -> Result<Command> {
                         }
                         let parsed = pos
                             .trim_start_matches('#')
-                            .parse::<i64>()
+                            .parse::<u64>()
                             .map_err(|_| usage_err(format!("Invalid post sequence '{pos}'")))?;
                         seq = Some(parsed);
                     }
                 }
-                i += 1;
             }
             let seq = seq.ok_or_else(|| usage_err("post requires a <seq> argument"))?;
             Ok(Command::Post {
                 seq,
-                thread_id,
                 chain,
                 replies,
                 include_folded,
                 json,
             })
         }
-        "send" => {
-            let mut to = Vec::new();
-            let mut cc = Vec::new();
-            let mut kind = "job_request".to_owned();
-            let mut in_reply_to = None;
+        "reply" => {
+            let mut to: Option<u64> = None;
             let mut attach = Vec::new();
-            let mut attach_sha = Vec::new();
-            let mut harness = None;
             let mut idempotency_key = None;
             let mut body_file = None;
             let mut text_parts = Vec::new();
@@ -425,44 +410,16 @@ fn parse_args(args: &[String]) -> Result<Command> {
                 }
                 match arg {
                     "--" => after_double_dash = true,
-                    "--to" => {
-                        let v = take_arg(rest, &mut i, "--to")?;
-                        push_addrs(&mut to, &v);
-                    }
-                    "--cc" => {
-                        let v = take_arg(rest, &mut i, "--cc")?;
-                        push_addrs(&mut cc, &v);
-                    }
-                    "--kind" => kind = take_arg(rest, &mut i, "--kind")?,
-                    "--reply-to" => in_reply_to = Some(take_arg(rest, &mut i, "--reply-to")?),
+                    "--to" => to = Some(take_u64(rest, &mut i, "--to")?),
                     "--attach" => attach.push(take_arg(rest, &mut i, "--attach")?),
-                    "--attach-sha" => attach_sha.push(take_arg(rest, &mut i, "--attach-sha")?),
-                    "--harness" => harness = Some(take_arg(rest, &mut i, "--harness")?),
                     "--idempotency-key" => {
                         idempotency_key = Some(take_arg(rest, &mut i, "--idempotency-key")?)
                     }
                     "--body-file" => body_file = Some(take_arg(rest, &mut i, "--body-file")?),
                     "--json" => json = true,
-                    _ if arg.starts_with("--to=") => {
-                        let v = take_arg(rest, &mut i, "--to")?;
-                        push_addrs(&mut to, &v);
-                    }
-                    _ if arg.starts_with("--cc=") => {
-                        let v = take_arg(rest, &mut i, "--cc")?;
-                        push_addrs(&mut cc, &v);
-                    }
-                    _ if arg.starts_with("--kind=") => kind = take_arg(rest, &mut i, "--kind")?,
-                    _ if arg.starts_with("--reply-to=") => {
-                        in_reply_to = Some(take_arg(rest, &mut i, "--reply-to")?)
-                    }
+                    _ if arg.starts_with("--to=") => to = Some(take_u64(rest, &mut i, "--to")?),
                     _ if arg.starts_with("--attach=") => {
                         attach.push(take_arg(rest, &mut i, "--attach")?)
-                    }
-                    _ if arg.starts_with("--attach-sha=") => {
-                        attach_sha.push(take_arg(rest, &mut i, "--attach-sha")?)
-                    }
-                    _ if arg.starts_with("--harness=") => {
-                        harness = Some(take_arg(rest, &mut i, "--harness")?)
                     }
                     _ if arg.starts_with("--idempotency-key=") => {
                         idempotency_key = Some(take_arg(rest, &mut i, "--idempotency-key")?)
@@ -472,71 +429,21 @@ fn parse_args(args: &[String]) -> Result<Command> {
                     }
                     "-" => text_parts.push("-".to_owned()),
                     _ if arg.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for send: '{arg}'")));
+                        return Err(usage_err(format!("Unknown flag for reply: '{arg}'")));
                     }
                     pos => text_parts.push(pos.to_owned()),
                 }
                 i += 1;
             }
-            if to.is_empty() {
-                return Err(usage_err("send requires at least one --to <addr>"));
-            }
-            Ok(Command::Send {
+            let to = to.ok_or_else(|| usage_err("reply requires --to <seq>"))?;
+            Ok(Command::Reply {
                 to,
-                cc,
-                kind,
-                in_reply_to,
                 attach,
-                attach_sha,
-                harness,
                 idempotency_key,
                 body_file,
                 text_parts,
                 json,
             })
-        }
-        "status" => {
-            let mut message_id = None;
-            let mut json = false;
-            for arg in rest {
-                if arg == "--json" {
-                    json = true;
-                } else if arg.starts_with('-') {
-                    return Err(usage_err(format!("Unknown flag for status: '{arg}'")));
-                } else if message_id.is_none() {
-                    message_id = Some(arg.clone());
-                } else {
-                    return Err(usage_err(format!("Unexpected argument '{arg}' for status")));
-                }
-            }
-            let message_id =
-                message_id.ok_or_else(|| usage_err("status requires a <message_id> argument"))?;
-            Ok(Command::Status { message_id, json })
-        }
-        "mailbox" => {
-            let mut after = None;
-            let mut limit = None;
-            let mut json = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                match arg {
-                    "--after" => after = Some(take_i64(rest, &mut i, "--after")?),
-                    "--limit" => limit = Some(take_i64(rest, &mut i, "--limit")?),
-                    "--json" => json = true,
-                    _ if arg.starts_with("--after=") => {
-                        after = Some(take_i64(rest, &mut i, "--after")?)
-                    }
-                    _ if arg.starts_with("--limit=") => {
-                        limit = Some(take_i64(rest, &mut i, "--limit")?)
-                    }
-                    other => {
-                        return Err(usage_err(format!("Unknown flag for mailbox: '{other}'")));
-                    }
-                }
-                i += 1;
-            }
-            Ok(Command::Mailbox { after, limit, json })
         }
         "harnesses" => {
             let mut site = None;
@@ -629,7 +536,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
             let harness = harness
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| usage_err("spawn requires --harness <name_or_worker>"))?;
+                .ok_or_else(|| usage_err("spawn requires --harness <target>"))?;
             Ok(Command::Spawn {
                 harness,
                 model,
@@ -661,38 +568,70 @@ fn parse_args(args: &[String]) -> Result<Command> {
             }
             Ok(Command::SpawnStatus { request_id, json })
         }
-        "blob" => {
+        "upload" => {
+            let mut path = None;
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else if arg.starts_with('-') {
+                    return Err(usage_err(format!("Unknown flag for upload: '{arg}'")));
+                } else if path.is_none() {
+                    path = Some(arg.clone());
+                } else {
+                    return Err(usage_err(format!("Unexpected argument '{arg}' for upload")));
+                }
+            }
+            let path = path.ok_or_else(|| usage_err("upload requires a <PATH> argument"))?;
+            Ok(Command::Upload { path, json })
+        }
+        "download" => {
             let mut target = None;
-            let mut output = None;
+            let mut extract = None;
             let mut json = false;
             let mut i = 0usize;
             while i < rest.len() {
                 let arg = rest[i].as_str();
                 match arg {
-                    "-o" | "--output" => output = Some(take_arg(rest, &mut i, arg)?),
+                    "--extract" => extract = Some(take_arg(rest, &mut i, "--extract")?),
                     "--json" => json = true,
-                    _ if arg.starts_with("--output=") => {
-                        output = Some(take_arg(rest, &mut i, "--output")?)
+                    _ if arg.starts_with("--extract=") => {
+                        extract = Some(take_arg(rest, &mut i, "--extract")?)
                     }
                     _ if arg.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for blob: '{arg}'")));
+                        return Err(usage_err(format!("Unknown flag for download: '{arg}'")));
                     }
                     pos => {
                         if target.is_some() {
-                            return Err(usage_err(format!("Unexpected argument '{pos}' for blob")));
+                            return Err(usage_err(format!(
+                                "Unexpected argument '{pos}' for download"
+                            )));
                         }
                         target = Some(pos.to_owned());
                     }
                 }
                 i += 1;
             }
-            let target =
-                target.ok_or_else(|| usage_err("blob requires a <name_or_sha256> argument"))?;
-            Ok(Command::Blob {
+            let target = target.ok_or_else(|| usage_err("download requires a <REF> argument"))?;
+            Ok(Command::Download {
                 target,
-                output,
+                extract,
                 json,
             })
+        }
+        "blob" => {
+            let mut target = None;
+            for arg in rest {
+                if arg.starts_with('-') {
+                    return Err(usage_err(format!("Unknown flag for blob: '{arg}'")));
+                } else if target.is_none() {
+                    target = Some(arg.clone());
+                } else {
+                    return Err(usage_err(format!("Unexpected argument '{arg}' for blob")));
+                }
+            }
+            let target = target.ok_or_else(|| usage_err("blob requires a <REF> argument"))?;
+            Ok(Command::Blob { target })
         }
         "secret" => {
             let mut name = None;
@@ -717,11 +656,21 @@ fn parse_args(args: &[String]) -> Result<Command> {
 fn resolve_bridge_base_url(override_url: Option<&str>) -> Result<String> {
     let raw = match override_url {
         Some(u) => u.to_owned(),
-        None => env::var(AGENT_URL_ENV).unwrap_or_default(),
+        None => {
+            let file_val = env::var(AGENT_URL_FILE_ENV).unwrap_or_default();
+            let file_path = file_val.trim();
+            if !file_path.is_empty() {
+                fs::read_to_string(file_path).with_context(|| {
+                    format!("Failed reading {AGENT_URL_FILE_ENV} ({file_path}) — is a Chobits turn active?")
+                })?
+            } else {
+                env::var(AGENT_URL_ENV).unwrap_or_default()
+            }
+        }
     };
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        bail!("{AGENT_URL_ENV} is not set (must be run inside an active Chobits worker turn)");
+        bail!("{AGENT_URL_FILE_ENV}/{AGENT_URL_ENV} is not set (must be run inside an active Chobits worker turn)");
     }
     Ok(trimmed.to_owned())
 }
@@ -734,12 +683,29 @@ fn build_client() -> Result<Client> {
         .context("failed to build HTTP client")
 }
 
-fn check_response_bytes(resp: reqwest::blocking::Response) -> Result<(reqwest::header::HeaderMap, Vec<u8>)> {
+fn check_response_bytes(
+    resp: reqwest::blocking::Response,
+    want_json_err: bool,
+) -> Result<(reqwest::header::HeaderMap, Vec<u8>)> {
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = resp.bytes().context("failed reading bridge response")?.to_vec();
     if !status.is_success() {
         let msg = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if want_json_err {
+            if let Ok(val) = serde_json::from_str::<Value>(&msg)
+                && val.get("code").is_some()
+                && val.get("message").is_some()
+            {
+                return Err(anyhow!(JsonBridgeError(msg)));
+            }
+            let err_json = serde_json::to_string(&json!({
+                "code": format!("http_{}", status.as_u16()),
+                "message": if msg.is_empty() { format!("HTTP {}", status.as_u16()) } else { msg },
+            }))
+            .unwrap();
+            return Err(anyhow!(JsonBridgeError(err_json)));
+        }
         if msg.is_empty() {
             bail!("chobits-agent request failed with HTTP {}", status.as_u16());
         }
@@ -748,49 +714,42 @@ fn check_response_bytes(resp: reqwest::blocking::Response) -> Result<(reqwest::h
     Ok((headers, bytes))
 }
 
-fn guess_media_type(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "md" => "text/markdown",
-        "txt" | "log" | "rs" | "py" | "ts" | "tsx" | "js" | "toml" | "yaml" | "yml" => {
-            "text/plain"
-        }
-        _ => "application/octet-stream",
-    }
-}
-
 fn encode_query_pair(k: &str, v: &str) -> String {
     let ek: String = form_urlencoded::byte_serialize(k.as_bytes()).collect();
     let ev: String = form_urlencoded::byte_serialize(v.as_bytes()).collect();
     format!("{ek}={ev}")
 }
 
-fn xml_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => {}
-            '\n' => out.push(' '),
-            other => out.push(other),
-        }
+fn read_text_input(
+    body_file: Option<String>,
+    text_parts: Vec<String>,
+    stdin_override: Option<&[u8]>,
+) -> Result<String> {
+    if let Some(path) = body_file {
+        return fs::read_to_string(&path)
+            .with_context(|| format!("failed reading --body-file '{path}'"));
     }
-    out
+    if text_parts == ["-"] {
+        let mut buf = String::new();
+        if let Some(bytes) = stdin_override {
+            buf = String::from_utf8_lossy(bytes).into_owned();
+        } else {
+            io::stdin().read_to_string(&mut buf)?;
+        }
+        return Ok(buf);
+    }
+    if !text_parts.is_empty() {
+        return Ok(text_parts.join(" "));
+    }
+    if let Some(bytes) = stdin_override {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        return Ok(buf);
+    }
+    Ok(String::new())
 }
 
 fn execute_command(
@@ -816,7 +775,6 @@ fn execute_command(
             Ok(())
         }
         Command::Thread {
-            thread_id,
             before,
             after,
             around,
@@ -828,9 +786,6 @@ fn execute_command(
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let mut params = Vec::new();
-            if let Some(tid) = thread_id {
-                params.push(encode_query_pair("thread_id", &tid));
-            }
             if let Some(b) = before {
                 params.push(encode_query_pair("before", &b.to_string()));
             }
@@ -858,7 +813,7 @@ fn execute_command(
                 format!("?{}", params.join("&"))
             };
             let resp = client.get(format!("{base}/thread{qs}")).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
                 out.write_all(b"\n")?;
@@ -867,7 +822,6 @@ fn execute_command(
         }
         Command::Post {
             seq,
-            thread_id,
             chain,
             replies,
             include_folded,
@@ -876,9 +830,6 @@ fn execute_command(
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let mut params = Vec::new();
-            if let Some(tid) = thread_id {
-                params.push(encode_query_pair("thread_id", &tid));
-            }
             if chain {
                 params.push("chain=true".to_owned());
             }
@@ -897,21 +848,16 @@ fn execute_command(
                 format!("?{}", params.join("&"))
             };
             let resp = client.get(format!("{base}/post/{seq}{qs}")).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
                 out.write_all(b"\n")?;
             }
             Ok(())
         }
-        Command::Send {
+        Command::Reply {
             to,
-            cc,
-            kind,
-            in_reply_to,
             attach,
-            attach_sha,
-            harness,
             idempotency_key,
             body_file,
             text_parts,
@@ -919,119 +865,25 @@ fn execute_command(
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
-
-            let text = if let Some(path) = body_file {
-                fs::read_to_string(&path)
-                    .with_context(|| format!("failed reading --body-file '{path}'"))?
-            } else if text_parts == ["-"] {
-                let mut buf = String::new();
-                if let Some(bytes) = stdin_override {
-                    buf = String::from_utf8_lossy(bytes).into_owned();
-                } else {
-                    io::stdin().read_to_string(&mut buf)?;
-                }
-                buf
-            } else if text_parts.is_empty() {
-                if let Some(bytes) = stdin_override {
-                    String::from_utf8_lossy(bytes).into_owned()
-                } else if !io::stdin().is_terminal() {
-                    let mut buf = String::new();
-                    io::stdin().read_to_string(&mut buf)?;
-                    buf
-                } else {
-                    return Err(usage_err(
-                        "send requires message text (positional arg, --body-file, or stdin)",
-                    ));
-                }
-            } else {
-                text_parts.join(" ")
-            };
-
-            if text.trim().is_empty() {
-                return Err(usage_err("Message text cannot be empty"));
+            let text = read_text_input(body_file, text_parts, stdin_override)?;
+            if text.trim().is_empty() && attach.is_empty() {
+                return Err(usage_err(
+                    "reply requires text or at least one --attach <ref>",
+                ));
             }
-
-            let mut uploaded_attachments = Vec::with_capacity(attach.len());
-            for raw_path in attach {
-                let p = Path::new(&raw_path);
-                let data = fs::read(p)
-                    .with_context(|| format!("failed reading attachment '{raw_path}'"))?;
-                let file_name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("attachment.bin");
-                let enc_name: String = form_urlencoded::byte_serialize(file_name.as_bytes()).collect();
-                let resp = client
-                    .post(format!("{base}/blob?name={enc_name}"))
-                    .header(CONTENT_TYPE, guess_media_type(p))
-                    .body(data)
-                    .send()?;
-                let (_hdrs, bytes) = check_response_bytes(resp)?;
-                let manifest: AttachmentManifest =
-                    serde_json::from_slice(&bytes).context("invalid blob upload manifest")?;
-                uploaded_attachments.push(manifest);
-            }
-
             let body_json = serde_json::to_vec(&json!({
                 "to": to,
-                "cc": cc,
-                "kind": kind,
                 "text": text,
-                "in_reply_to": in_reply_to,
-                "harness": harness,
+                "attach": attach,
                 "idempotency_key": idempotency_key,
-                "uploaded_attachments": uploaded_attachments,
-                "attach_shas": attach_sha,
                 "format": if json { "json" } else { "xml" },
             }))?;
-
             let resp = client
-                .post(format!("{base}/send"))
+                .post(format!("{base}/reply"))
                 .header(CONTENT_TYPE, "application/json")
                 .body(body_json)
                 .send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
-            out.write_all(&bytes)?;
-            if !bytes.ends_with(b"\n") {
-                out.write_all(b"\n")?;
-            }
-            Ok(())
-        }
-        Command::Status { message_id, json } => {
-            let base = resolve_bridge_base_url(bridge_url_override)?;
-            let client = build_client()?;
-            let enc_id: String =
-                form_urlencoded::byte_serialize(message_id.trim().as_bytes()).collect();
-            let qs = if json { "?format=json" } else { "" };
-            let resp = client.get(format!("{base}/status/{enc_id}{qs}")).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
-            out.write_all(&bytes)?;
-            if !bytes.ends_with(b"\n") {
-                out.write_all(b"\n")?;
-            }
-            Ok(())
-        }
-        Command::Mailbox { after, limit, json } => {
-            let base = resolve_bridge_base_url(bridge_url_override)?;
-            let client = build_client()?;
-            let mut params = Vec::new();
-            if let Some(a) = after {
-                params.push(encode_query_pair("after", &a.to_string()));
-            }
-            if let Some(l) = limit {
-                params.push(encode_query_pair("limit", &l.to_string()));
-            }
-            if json {
-                params.push("format=json".to_owned());
-            }
-            let qs = if params.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", params.join("&"))
-            };
-            let resp = client.get(format!("{base}/mailbox{qs}")).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
                 out.write_all(b"\n")?;
@@ -1054,7 +906,7 @@ fn execute_command(
                 format!("?{}", params.join("&"))
             };
             let resp = client.get(format!("{base}/harnesses{qs}")).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
                 out.write_all(b"\n")?;
@@ -1075,29 +927,7 @@ fn execute_command(
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
-
-            let initial_prompt = if let Some(path) = body_file {
-                fs::read_to_string(&path)
-                    .with_context(|| format!("failed reading --body-file '{path}'"))?
-            } else if text_parts == ["-"] {
-                let mut buf = String::new();
-                if let Some(bytes) = stdin_override {
-                    buf = String::from_utf8_lossy(bytes).into_owned();
-                } else {
-                    io::stdin().read_to_string(&mut buf)?;
-                }
-                buf
-            } else if !text_parts.is_empty() {
-                text_parts.join(" ")
-            } else if let Some(bytes) = stdin_override {
-                String::from_utf8_lossy(bytes).into_owned()
-            } else if !io::stdin().is_terminal() {
-                let mut buf = String::new();
-                io::stdin().read_to_string(&mut buf)?;
-                buf
-            } else {
-                String::new()
-            };
+            let initial_prompt = read_text_input(body_file, text_parts, stdin_override)?;
 
             let mut payload = serde_json::Map::new();
             if harness.contains('@') {
@@ -1133,9 +963,9 @@ fn execute_command(
             let resp = client
                 .post(format!("{base}/spawn"))
                 .header(CONTENT_TYPE, "application/json")
-                .body(serde_json::to_vec(&serde_json::Value::Object(payload))?)
+                .body(serde_json::to_vec(&Value::Object(payload))?)
                 .send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
                 out.write_all(b"\n")?;
@@ -1155,75 +985,67 @@ fn execute_command(
                 None => format!("{base}/spawns{qs}"),
             };
             let resp = client.get(url).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
                 out.write_all(b"\n")?;
             }
             Ok(())
         }
-        Command::Blob {
+        Command::Upload { path, json } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let body_json = serde_json::to_vec(&json!({
+                "path": path,
+                "format": if json { "json" } else { "xml" },
+            }))?;
+            let resp = client
+                .post(format!("{base}/upload"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(body_json)
+                .send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Command::Download {
             target,
-            output,
+            extract,
             json,
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
-            let qs = encode_query_pair("ref", target.trim());
-            let resp = client.get(format!("{base}/blob?{qs}")).send()?;
-            let (hdrs, bytes) = check_response_bytes(resp)?;
-            let blob_name = hdrs
-                .get("x-chobits-blob-name")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| Path::new(s).file_name().and_then(|f| f.to_str()))
-                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                .unwrap_or("blob.bin")
-                .to_owned();
-            let sha256 = hdrs
-                .get("x-chobits-blob-sha256")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_owned();
-            let media_type = hdrs
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-
-            if output.as_deref() == Some("-") {
-                out.write_all(&bytes)?;
-                return Ok(());
+            let mut params = vec![encode_query_pair("ref", target.trim())];
+            if let Some(dir) = extract {
+                params.push(encode_query_pair("extract", &dir));
             }
-
-            let dest_path = output.unwrap_or_else(|| blob_name.clone());
-            if let Some(parent) = Path::new(&dest_path).parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dest_path, &bytes)
-                .with_context(|| format!("failed writing blob to '{dest_path}'"))?;
-
             if json {
-                let meta = json!({
-                    "name": blob_name,
-                    "sha256": sha256,
-                    "size_bytes": bytes.len(),
-                    "media_type": media_type,
-                    "path": dest_path,
-                });
-                writeln!(out, "{}", serde_json::to_string_pretty(&meta)?)?;
-            } else {
-                writeln!(
-                    out,
-                    "<blob_saved name=\"{}\" sha256=\"{}\" size_bytes=\"{}\" media_type=\"{}\" path=\"{}\" />",
-                    xml_escape_attr(&blob_name),
-                    xml_escape_attr(&sha256),
-                    bytes.len(),
-                    xml_escape_attr(&media_type),
-                    xml_escape_attr(&dest_path),
-                )?;
+                params.push("format=json".to_owned());
             }
+            let resp = client
+                .get(format!("{base}/download?{}", params.join("&")))
+                .send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Command::Blob { target } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let qs = encode_query_pair("ref", target.trim());
+            let mut resp = client.get(format!("{base}/blob?{qs}")).send()?;
+            if !resp.status().is_success() {
+                let (_hdrs, _bytes) = check_response_bytes(resp, false)?;
+                unreachable!("non-success status returns error");
+            }
+            io::copy(&mut resp, out)?;
+            out.flush()?;
             Ok(())
         }
         Command::Secret { name } => {
@@ -1235,7 +1057,7 @@ fn execute_command(
             }
             let enc_name: String = form_urlencoded::byte_serialize(clean.as_bytes()).collect();
             let resp = client.get(format!("{base}/secret/{enc_name}")).send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp)?;
+            let (_hdrs, bytes) = check_response_bytes(resp, false)?;
             out.write_all(&bytes)?;
             Ok(())
         }
@@ -1251,17 +1073,35 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-
+    let wants_json = cmd.wants_json();
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     match execute_command(cmd, None, None, &mut handle) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.downcast_ref::<JsonBridgeError>().is_some() => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
         Err(err) if err.downcast_ref::<UsageError>().is_some() => {
-            eprintln!("error: {err}");
+            if wants_json {
+                eprintln!(
+                    "{}",
+                    serde_json::to_string(&json!({ "code": "usage_error", "message": err.to_string() })).unwrap()
+                );
+            } else {
+                eprintln!("error: {err}");
+            }
             ExitCode::from(2)
         }
         Err(err) => {
-            eprintln!("error: {err:#}");
+            if wants_json {
+                eprintln!(
+                    "{}",
+                    serde_json::to_string(&json!({ "code": "error", "message": format!("{err:#}") })).unwrap()
+                );
+            } else {
+                eprintln!("error: {err:#}");
+            }
             ExitCode::from(1)
         }
     }
@@ -1270,7 +1110,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chobits_core::{ActiveAgentTurn, AgentBridgeServer};
+    use chobits_core::{ActiveAgentTurn, AgentBridgeServer, ThreadRef};
     use std::collections::HashMap;
 
     fn sv(items: &[&str]) -> Vec<String> {
@@ -1278,17 +1118,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_covers_all_commands_and_excludes_discover_and_exec() {
+    fn parse_args_supports_all_v3_commands_and_rejects_retired() {
         assert_eq!(parse_args(&sv(&[])).unwrap(), Command::Help(None));
         assert_eq!(
-            parse_args(&sv(&["thread", "--before", "12", "--limit=5", "--summary"])).unwrap(),
+            parse_args(&sv(&["thread", "--before", "12", "--limit=5", "--include-folded", "--summary"])).unwrap(),
             Command::Thread {
-                thread_id: None,
                 before: Some(12),
                 after: None,
                 around: None,
                 limit: Some(5),
-                include_folded: false,
+                include_folded: true,
                 summary: true,
                 json: false,
             }
@@ -1297,7 +1136,6 @@ mod tests {
             parse_args(&sv(&["post", "#7", "--chain", "--replies"])).unwrap(),
             Command::Post {
                 seq: 7,
-                thread_id: None,
                 chain: true,
                 replies: true,
                 include_folded: false,
@@ -1306,37 +1144,45 @@ mod tests {
         );
         assert_eq!(
             parse_args(&sv(&[
-                "send",
+                "reply",
                 "--to",
-                "a@s~1,b@s~2",
-                "--cc",
-                "c@s~3",
+                "12",
                 "--attach",
-                "plot.png",
-                "hello",
-                "world"
+                "chobits-blob://sha256/abc/diff.patch",
+                "--idempotency-key",
+                "k1",
+                "@deepseek",
+                "go"
             ]))
             .unwrap(),
-            Command::Send {
-                to: sv(&["a@s~1", "b@s~2"]),
-                cc: sv(&["c@s~3"]),
-                kind: "job_request".to_owned(),
-                in_reply_to: None,
-                attach: sv(&["plot.png"]),
-                attach_sha: vec![],
-                harness: None,
-                idempotency_key: None,
+            Command::Reply {
+                to: 12,
+                attach: sv(&["chobits-blob://sha256/abc/diff.patch"]),
+                idempotency_key: Some("k1".to_owned()),
                 body_file: None,
-                text_parts: sv(&["hello", "world"]),
+                text_parts: sv(&["@deepseek", "go"]),
                 json: false,
             }
         );
         assert_eq!(
-            parse_args(&sv(&["blob", "data.csv", "-o", "out/data.csv"])).unwrap(),
+            parse_args(&sv(&["upload", ".", "--json"])).unwrap(),
+            Command::Upload {
+                path: ".".to_owned(),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["download", "workspace.tar.zst", "--extract", "./review", "--json"])).unwrap(),
+            Command::Download {
+                target: "workspace.tar.zst".to_owned(),
+                extract: Some("./review".to_owned()),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["blob", "data.csv"])).unwrap(),
             Command::Blob {
                 target: "data.csv".to_owned(),
-                output: Some("out/data.csv".to_owned()),
-                json: false,
             }
         );
         assert_eq!(
@@ -1346,77 +1192,60 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(&sv(&["harnesses", "--site", "laptop", "--json"])).unwrap(),
+            parse_args(&sv(&["harnesses", "--site", "site-b", "--json"])).unwrap(),
             Command::Harnesses {
-                site: Some("laptop".to_owned()),
+                site: Some("site-b".to_owned()),
                 json: true,
             }
         );
         assert_eq!(
-            parse_args(&sv(&[
-                "spawn",
-                "--harness",
-                "codex",
-                "--model",
-                "gpt-5.4",
-                "--effort",
-                "high",
-                "--name",
-                "auditor",
-                "--permission",
-                "workspace-write",
-                "--reason",
-                "audit security",
-                "inspect auth module"
-            ]))
-            .unwrap(),
+            parse_args(&sv(&["spawn", "--harness", "codex@site-b", "--permission", "read-only", "review"])).unwrap(),
             Command::Spawn {
-                harness: "codex".to_owned(),
-                model: Some("gpt-5.4".to_owned()),
-                effort: Some("high".to_owned()),
-                name: Some("auditor".to_owned()),
-                permission: Some("workspace-write".to_owned()),
-                reason: Some("audit security".to_owned()),
+                harness: "codex@site-b".to_owned(),
+                model: None,
+                effort: None,
+                name: None,
+                permission: Some("read-only".to_owned()),
+                reason: None,
                 idempotency_key: None,
                 body_file: None,
-                text_parts: sv(&["inspect auth module"]),
+                text_parts: sv(&["review"]),
                 json: false,
             }
         );
         assert_eq!(
-            parse_args(&sv(&["spawn-status", "sr-1", "--json"])).unwrap(),
+            parse_args(&sv(&["spawn-status", "sr-7", "--json"])).unwrap(),
             Command::SpawnStatus {
-                request_id: Some("sr-1".to_owned()),
+                request_id: Some("sr-7".to_owned()),
                 json: true,
-            }
-        );
-        assert_eq!(
-            parse_args(&sv(&["spawn-status"])).unwrap(),
-            Command::SpawnStatus {
-                request_id: None,
-                json: false,
             }
         );
 
-        // No `discover` command and no `--exec` flag on `secret`
-        assert!(parse_args(&sv(&["discover"])).is_err());
-        assert!(parse_args(&sv(&["secret", "DEPLOY_PAT", "--exec", "env"])).is_err());
-        assert!(!global_help().contains("discover"));
-        assert!(!subcommand_help("secret").unwrap().contains("--exec"));
-        assert!(global_help().contains("harnesses"));
-        assert!(global_help().contains("spawn-status"));
+        // Retired commands and flags must be rejected
+        for bad in [
+            vec!["send", "--to", "a@s~1", "hi"],
+            vec!["status", "msg-1"],
+            vec!["mailbox"],
+            vec!["discover"],
+            vec!["thread", "--thread", "other"],
+            vec!["post", "1", "--thread", "other"],
+            vec!["blob", "x", "-o", "out"],
+            vec!["secret", "TOK", "--exec", "env"],
+        ] {
+            assert!(parse_args(&sv(&bad)).is_err(), "expected error for {bad:?}");
+        }
     }
 
     #[test]
-    fn cli_end_to_end_against_live_agent_bridge() {
+    fn cli_read_only_blocks_reply_upload_and_spawn_with_structured_json_error() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = AgentBridgeServer::bind("http://127.0.0.1:1").unwrap();
         let session = bridge.register_session();
 
-        let _guard = session.activate_turn(ActiveAgentTurn {
+        let guard = session.activate_turn(ActiveAgentTurn {
             agent_token: "tok".to_owned(),
-            conversation_address: "coder@local~1".to_owned(),
-            thread_id: Some("th-1".to_owned()),
+            conversation_address: "coder@local~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("local", "th-1"),
             working_dir: dir.path().to_path_buf(),
             read_only: true,
             participants: vec![],
@@ -1424,32 +1253,22 @@ mod tests {
             secret_leases: HashMap::new(),
         });
 
-        // Help works without env; read-only send and spawn return 403 from bridge
-        let mut help_buf = Vec::new();
-        execute_command(Command::Help(None), None, None, &mut help_buf).unwrap();
-        let help_txt = String::from_utf8(help_buf).unwrap();
-        assert!(help_txt.contains("thread"));
-        assert!(help_txt.contains("harnesses"));
-        assert!(!help_txt.contains("discover"));
-
-        let mut out_buf = Vec::new();
-        let err = execute_command(
-            parse_args(&sv(&["send", "--to", "a@local~2", "hi"])).unwrap(),
-            Some(&session.url()),
-            None,
-            &mut out_buf,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("403"), "{err}");
-
-        let mut spawn_buf = Vec::new();
-        let spawn_err = execute_command(
-            parse_args(&sv(&["spawn", "--harness", "codex", "do work"])).unwrap(),
-            Some(&session.url()),
-            None,
-            &mut spawn_buf,
-        )
-        .unwrap_err();
-        assert!(spawn_err.to_string().contains("403"), "{spawn_err}");
+        for args in [
+            vec!["reply", "--to", "1", "--json", "hi"],
+            vec!["upload", ".", "--json"],
+            vec!["spawn", "--harness", "codex", "--json", "do work"],
+        ] {
+            let mut out = Vec::new();
+            let err = execute_command(
+                parse_args(&sv(&args)).unwrap(),
+                Some(&guard.url()),
+                None,
+                &mut out,
+            )
+            .unwrap_err();
+            let val: Value = serde_json::from_str(&err.to_string()).unwrap();
+            assert!(val.get("code").is_some(), "{val}");
+            assert!(val.get("message").is_some(), "{val}");
+        }
     }
 }

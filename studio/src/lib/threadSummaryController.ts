@@ -1,5 +1,5 @@
 import { parseIdentityAddress } from '../api/wakePlan';
-import type { Identity, MailGateHold, Thread, ThreadRunItem } from '../types/models';
+import type { ExecutionGateHold, Identity, Thread, ThreadRunItem } from '../types/models';
 
 export const AUTO_SUMMARY_SETTLE_MS = 450;
 export interface ResolvedSummaryAgent { mode: 'auto' | 'pinned'; address: string | null; identity: Identity | null; }
@@ -52,10 +52,10 @@ export function isThreadSummaryRefreshing(thread: Thread): boolean {
   return thread.items.some((it): it is ThreadRunItem => it.type === 'run' && it.kind === 'summary_refresh' && it.status === 'running');
 }
 
-export function hasActiveThreadTurn(thread: Thread, mailHolds: readonly MailGateHold[] = []): boolean {
+export function hasActiveThreadTurn(thread: Thread, executionHolds: readonly ExecutionGateHold[] = []): boolean {
   return (
     thread.items.some((it): it is ThreadRunItem => it.type === 'run' && it.status === 'running') ||
-    mailHolds.some((h) => h.threadId === thread.id && h.status === 'pending')
+    executionHolds.some((h) => h.threadId === thread.id && h.status === 'pending')
   );
 }
 
@@ -68,9 +68,9 @@ export function getThreadMaxPostSeq(thread: Thread): number {
 export function computeSummaryRefreshAnchor(
   thread: Thread,
   identities: readonly Identity[],
-  mailHolds: readonly MailGateHold[] = [],
+  executionHolds: readonly ExecutionGateHold[] = [],
 ): number | null {
-  if (hasActiveThreadTurn(thread, mailHolds)) return null;
+  if (hasActiveThreadTurn(thread, executionHolds)) return null;
   let maxPostSeq = 0;
   let hasAgentActivity = false;
 

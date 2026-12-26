@@ -134,7 +134,7 @@ pub struct PeerRequestRecord {
     pub created_at: String,
 }
 
-/// Pinned peer site record from `fed_site_pins` joined with endpoint/block state.
+/// Pinned peer site record from `site_pins` joined with endpoint/block state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedPeer {
     pub site_id: String,
@@ -392,7 +392,7 @@ impl FederationEngine {
                 return Ok(false);
             };
             let rows = sqlx::query(
-                "SELECT address, issuer, subject FROM fed_users WHERE site_id = $1 AND archived = 0",
+                "SELECT address, issuer, subject FROM users WHERE site_id = $1 AND archived = 0",
             )
             .bind(self.site_id())
             .fetch_all(&mut *conn)
@@ -412,7 +412,7 @@ impl FederationEngine {
         Ok(addr.matches_acl_pattern(trimmed))
     }
 
-    /// Check whether `actor` is an active local site admin (`fed_users.is_admin = 1` and `archived = 0`).
+    /// Check whether `actor` is an active local site admin (`users.is_admin = 1` and `archived = 0`).
     pub(crate) async fn is_site_admin_tx(
         &self,
         conn: &mut SqliteConnection,
@@ -422,7 +422,7 @@ impl FederationEngine {
             return Ok(false);
         }
         let is_admin: Option<i64> = sqlx::query_scalar(
-            "SELECT is_admin FROM fed_users WHERE site_id = $1 AND address = $2 AND archived = 0",
+            "SELECT is_admin FROM users WHERE site_id = $1 AND address = $2 AND archived = 0",
         )
         .bind(self.site_id())
         .bind(actor.address.as_canonical())
@@ -448,7 +448,7 @@ impl FederationEngine {
             && let Some((issuer, subject)) = oidc_spec.split_once('|')
         {
             let existing: Option<String> = sqlx::query_scalar(
-                "SELECT address FROM fed_users
+                "SELECT address FROM users
                  WHERE site_id = $1 AND issuer = $2 AND subject = $3 AND archived = 0",
             )
             .bind(self.site_id())
@@ -466,7 +466,7 @@ impl FederationEngine {
 
         let mut tx = self.db.begin_write().await?;
         let rows = sqlx::query(
-            "SELECT id, address, issuer, subject FROM fed_users WHERE site_id = $1 AND archived = 0",
+            "SELECT id, address, issuer, subject FROM users WHERE site_id = $1 AND archived = 0",
         )
         .bind(self.site_id())
         .fetch_all(&mut *tx)
@@ -504,7 +504,7 @@ impl FederationEngine {
             )));
         };
 
-        sqlx::query("UPDATE fed_users SET is_admin = 1 WHERE site_id = $1 AND id = $2")
+        sqlx::query("UPDATE users SET is_admin = 1 WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(&uid)
             .execute(&mut *tx)
@@ -512,7 +512,7 @@ impl FederationEngine {
 
         let now_ms = dt_to_ms(Utc::now());
         sqlx::query(
-            "UPDATE fed_worker_policy_states
+            "UPDATE worker_policy_states
              SET permission_policy_version = permission_policy_version + 1,
                  permission_updated_at = $2
              WHERE site_id = $1",
@@ -536,9 +536,9 @@ impl FederationEngine {
             return Ok(false);
         }
         if let Some(id) = addr.discriminator_id() {
-            // Check studio_agents by immutable (site_id, agent_id)
+            // Check agents by immutable (site_id, agent_id)
             let agent_archived: Option<i64> = sqlx::query_scalar(
-                "SELECT archived FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+                "SELECT archived FROM agents WHERE site_id = $1 AND agent_id = $2",
             )
             .bind(self.site_id())
             .bind(id)
@@ -548,9 +548,9 @@ impl FederationEngine {
                 return Ok(arch == 0);
             }
 
-            // Check fed_users by address / id
+            // Check users by address / id
             let user_rows = sqlx::query(
-                "SELECT address, archived FROM fed_users WHERE site_id = $1",
+                "SELECT address, archived FROM users WHERE site_id = $1",
             )
             .bind(self.site_id())
             .fetch_all(&mut *conn)
@@ -565,25 +565,25 @@ impl FederationEngine {
             }
         }
 
-        // Check fed_correspondents by address (or matching (site, id))
-        let corr_rows = sqlx::query(
-            "SELECT address, archived FROM fed_correspondents WHERE site_id = $1",
+        // Check agents by address (or matching (site, id))
+        let agent_rows = sqlx::query(
+            "SELECT address, archived, retired FROM agents WHERE site_id = $1",
         )
         .bind(self.site_id())
         .fetch_all(&mut *conn)
         .await?;
-        for r in corr_rows {
+        for r in agent_rows {
             let row_addr_str: String = r.get(0);
             if let Ok(parsed) = Address::from_str(&row_addr_str)
                 && same_account_id(&parsed, addr)
             {
-                return Ok(r.get::<i64, _>(1) == 0);
+                return Ok(r.get::<i64, _>(1) == 0 && r.get::<i64, _>(2) == 0);
             }
         }
         Ok(false)
     }
 
-    /// Persist or update an agent ACL policy rule in `fed_agent_policies`.
+    /// Persist or update an agent ACL policy rule in `agent_policies`.
     pub async fn upsert_agent_policy(&self, rule: &AgentPolicyRule) -> FedResult<()> {
         let mut tx = self.db.begin_write().await?;
         self.upsert_agent_policy_tx(&mut *tx, rule).await?;
@@ -601,7 +601,7 @@ impl FederationEngine {
         let approvers_json = to_json(&rule.approvers)?;
         let sharable_i64: i64 = if rule.sharable { 1 } else { 0 };
         sqlx::query(
-            "INSERT INTO fed_agent_policies
+            "INSERT INTO agent_policies
                 (site_id, agent_address, access_mode, allow_json, hold_json,
                  approvers_json, sharable, unmatched_action)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -642,7 +642,7 @@ impl FederationEngine {
         }
         for candidate in candidate_addrs {
             if let Some(existing_caps) = sqlx::query_scalar::<_, String>(
-                "SELECT capabilities FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+                "SELECT capabilities FROM directory_resources WHERE site_id = $1 AND address = $2",
             )
             .bind(self.site_id())
             .bind(&candidate)
@@ -658,35 +658,7 @@ impl FederationEngine {
                 }
                 let caps_str = to_json(&caps)?;
                 sqlx::query(
-                    "UPDATE fed_correspondents
-                     SET capabilities = $1,
-                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-                     WHERE site_id = $2 AND address = $3",
-                )
-                .bind(&caps_str)
-                .bind(self.site_id())
-                .bind(&candidate)
-                .execute(&mut *conn)
-                .await?;
-            }
-            if let Some(existing_caps) = sqlx::query_scalar::<_, String>(
-                "SELECT capabilities FROM fed_directory_resources WHERE site_id = $1 AND address = $2",
-            )
-            .bind(self.site_id())
-            .bind(&candidate)
-            .fetch_optional(&mut *conn)
-            .await?
-            {
-                let mut caps = parse_json(&existing_caps).unwrap_or_else(|_| json!({}));
-                if !caps.is_object() {
-                    caps = json!({});
-                }
-                if let Some(obj) = caps.as_object_mut() {
-                    obj.insert("acl".to_owned(), acl_value.clone());
-                }
-                let caps_str = to_json(&caps)?;
-                sqlx::query(
-                    "UPDATE fed_directory_resources
+                    "UPDATE directory_resources
                      SET capabilities = $1
                      WHERE site_id = $2 AND address = $3",
                 )
@@ -705,7 +677,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT agent_address, access_mode, allow_json, hold_json,
                     approvers_json, sharable, unmatched_action
-             FROM fed_agent_policies
+             FROM agent_policies
              WHERE site_id = $1
              ORDER BY agent_address ASC",
         )
@@ -730,7 +702,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT agent_address, access_mode, allow_json, hold_json,
                     approvers_json, sharable, unmatched_action
-             FROM fed_agent_policies
+             FROM agent_policies
              WHERE site_id = $1",
         )
         .bind(self.site_id())
@@ -761,7 +733,7 @@ impl FederationEngine {
             candidates.push(format!("{}@{}", resource.short_name(), resource.site));
         }
         for addr in candidates {
-            for table in ["fed_directory_resources", "fed_correspondents"] {
+            for table in ["directory_resources"] {
                 let sql = format!(
                     "SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2"
                 );
@@ -841,7 +813,7 @@ impl FederationEngine {
         }
 
         let local_humans: Vec<Address> = sqlx::query_scalar::<_, String>(
-            "SELECT address FROM fed_users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
+            "SELECT address FROM users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
         )
         .bind(self.site_id())
         .fetch_all(&mut *conn)
@@ -897,7 +869,7 @@ impl FederationEngine {
             }
         }
 
-        for table in ["fed_directory_resources", "fed_correspondents"] {
+        for table in ["directory_resources"] {
             let sql = format!("SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2");
             if let Some(caps_str) = sqlx::query_scalar::<_, String>(&sql)
                 .bind(self.site_id())
@@ -958,7 +930,7 @@ impl FederationEngine {
 
         if let Some(id) = target_conv.discriminator_id() {
             if let Some(row) = sqlx::query(
-                "SELECT address, worker_address, account_slot_id FROM studio_agents
+                "SELECT address, worker_address, account_slot_id FROM agents
                  WHERE site_id = $1 AND agent_id = $2",
             )
             .bind(self.site_id())
@@ -1177,7 +1149,7 @@ impl FederationEngine {
         }
         let rows = sqlx::query(
             "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM fed_resource_shares
+             FROM resource_shares
              WHERE site_id = $1",
         )
         .bind(self.site_id())
@@ -1214,7 +1186,7 @@ impl FederationEngine {
         Ok(false)
     }
 
-    /// Check whether an active target-site local Mail Gate hold-bypass share exists for
+    /// Check whether an active target-site local Execution Gate hold-bypass share exists for
     /// `(resource, grantee)` at `now` (§3.3).
     pub(crate) async fn has_active_local_gate_share_tx(
         &self,
@@ -1228,7 +1200,7 @@ impl FederationEngine {
         }
         let rows = sqlx::query(
             "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM fed_resource_shares
+             FROM resource_shares
              WHERE site_id = $1",
         )
         .bind(self.site_id())
@@ -1285,7 +1257,7 @@ impl FederationEngine {
         let now = Utc::now();
         let rows = sqlx::query(
             "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM fed_resource_shares
+             FROM resource_shares
              WHERE site_id = $1
              ORDER BY created_at ASC",
         )
@@ -1368,7 +1340,7 @@ impl FederationEngine {
 
         let effective_owners = if owners.is_empty() {
             sqlx::query_scalar::<_, String>(
-                "SELECT address FROM fed_users
+                "SELECT address FROM users
                  WHERE site_id = $1 AND archived = 0 AND is_admin = 1",
             )
             .bind(self.site_id())
@@ -1406,13 +1378,13 @@ impl FederationEngine {
         let now_str = now.to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let row = sqlx::query(
-            "INSERT INTO fed_resource_shares
+            "INSERT INTO resource_shares
                 (id, site_id, resource_address, grantor_address, grantee_address,
                  policy, expires_at, last_requested_at, request_count, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, 'always_ask', NULL, $6, 1, $6, $6)
              ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
                 last_requested_at = excluded.last_requested_at,
-                request_count = fed_resource_shares.request_count + 1,
+                request_count = resource_shares.request_count + 1,
                 updated_at = excluded.updated_at
              RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
         )
@@ -1521,11 +1493,28 @@ impl FederationEngine {
                     details: None,
                 });
             }
-        } else if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
-            return Err(FedError::Conflict {
-                message: format!("Resource {} is not active on site {}", resource, self.site_id()),
-                details: None,
-            });
+        } else if resource.site == self.site_id() {
+            let active = if resource.is_worker_resource() {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM directory_resources
+                     WHERE site_id = $1 AND resource_site = $1 AND LOWER(address) = LOWER($2)
+                       AND kind = 'service' AND blocked = 0
+                     LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(resource.as_canonical())
+                .fetch_optional(&mut *conn)
+                .await?
+                .is_some()
+            } else {
+                self.is_account_active_tx(conn, resource).await?
+            };
+            if !active {
+                return Err(FedError::Conflict {
+                    message: format!("Resource {} is not active on site {}", resource, self.site_id()),
+                    details: None,
+                });
+            }
         }
 
         let expires_at = compute_share_expiry(policy, now)?;
@@ -1534,7 +1523,7 @@ impl FederationEngine {
 
         let owners = self.resolve_local_resource_owners_tx(conn, resource).await?;
         let existing_grantor = sqlx::query_scalar::<_, String>(
-            "SELECT grantor_address FROM fed_resource_shares
+            "SELECT grantor_address FROM resource_shares
              WHERE site_id = $1 AND resource_address = $2 AND grantor_address = $3 AND grantee_address = $4",
         )
         .bind(self.site_id())
@@ -1550,7 +1539,7 @@ impl FederationEngine {
             && resource.site == self.site_id()
         {
             sqlx::query_scalar::<_, String>(
-                "SELECT creator_address FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+                "SELECT creator_address FROM agents WHERE site_id = $1 AND agent_id = $2",
             )
             .bind(self.site_id())
             .bind(res_id)
@@ -1578,7 +1567,7 @@ impl FederationEngine {
         }
 
         let row = sqlx::query(
-            "INSERT INTO fed_resource_shares
+            "INSERT INTO resource_shares
                 (id, site_id, resource_address, grantor_address, grantee_address,
                  policy, expires_at, last_requested_at, request_count, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 0, $8, $8)
@@ -1649,7 +1638,7 @@ impl FederationEngine {
         }
         let mut conn = self.db.pool().acquire().await?;
         let row = sqlx::query(
-            "SELECT grantor_address FROM fed_resource_shares WHERE site_id = $1 AND id = $2",
+            "SELECT grantor_address FROM resource_shares WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
         .bind(share_id)
@@ -1667,7 +1656,7 @@ impl FederationEngine {
             ));
         }
 
-        sqlx::query("DELETE FROM fed_resource_shares WHERE site_id = $1 AND id = $2")
+        sqlx::query("DELETE FROM resource_shares WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(share_id)
             .execute(&mut *conn)
@@ -1689,7 +1678,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT id, resource_address, grantor_address, grantee_address,
                     policy, expires_at, last_requested_at, request_count, created_at, updated_at
-             FROM fed_resource_shares
+             FROM resource_shares
              WHERE site_id = $1
              ORDER BY created_at ASC",
         )
@@ -1739,7 +1728,38 @@ impl FederationEngine {
         Ok(records)
     }
 
-    /// Look up a pinned peer in `fed_site_pins` (1:1 per `remote_site_id`), joined with endpoint and block status.
+    /// Look up a pinned peer in `site_pins` (1:1 per `remote_site_id`), joined with endpoint and block status.
+    pub async fn list_pinned_peers(&self) -> FedResult<Vec<PinnedPeer>> {
+        let rows = sqlx::query(
+            "SELECT sp.remote_site_id, sp.remote_site_uuid, sp.trust_domain,
+                    sp.public_key_b64, COALESCE(ds.endpoint, ''), COALESCE(ds.blocked, 0)
+             FROM site_pins sp
+             LEFT JOIN directory_sites ds
+               ON ds.site_id = sp.site_id AND ds.remote_site_id = sp.remote_site_id
+             WHERE sp.site_id = $1
+             ORDER BY sp.remote_site_id ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let uuid_raw: Option<String> = r.get(1);
+                let site_uuid = uuid_raw.as_deref().and_then(|s| Uuid::parse_str(s).ok());
+                let blocked_i: i64 = r.get(5);
+                PinnedPeer {
+                    site_id: r.get(0),
+                    site_uuid,
+                    trust_domain: r.get(2),
+                    public_key_b64: r.get(3),
+                    endpoint: r.get(4),
+                    blocked: blocked_i != 0,
+                }
+            })
+            .collect())
+    }
+
     pub async fn resolve_pinned_peer(&self, remote_site_id: &str) -> FedResult<Option<PinnedPeer>> {
         let mut conn = self.db.pool().acquire().await?;
         self.resolve_pinned_peer_tx(&mut conn, remote_site_id).await
@@ -1753,8 +1773,8 @@ impl FederationEngine {
         let row = sqlx::query(
             "SELECT p.remote_site_uuid, p.trust_domain, p.public_key_b64,
                     s.endpoint, s.blocked
-             FROM fed_site_pins p
-             LEFT JOIN fed_directory_sites s
+             FROM site_pins p
+             LEFT JOIN directory_sites s
                ON s.site_id = p.site_id AND s.remote_site_id = p.remote_site_id
              WHERE p.site_id = $1 AND p.remote_site_id = $2
              LIMIT 1",
@@ -1776,7 +1796,7 @@ impl FederationEngine {
 
         if endpoint.trim().is_empty()
             && let Some(req_ep) = sqlx::query_scalar::<_, String>(
-                "SELECT peer_endpoint FROM fed_peer_requests
+                "SELECT peer_endpoint FROM peer_requests
                  WHERE site_id = $1 AND peer_site_id = $2 AND status = 'approved'
                  ORDER BY created_at DESC LIMIT 1",
             )
@@ -1845,7 +1865,7 @@ impl FederationEngine {
         Ok(self.http_client.clone())
     }
 
-    /// Pin and verify a remote site's `(trust_domain, site_uuid, public_key_b64)` 1:1 in `fed_site_pins` (§3.1).
+    /// Pin and verify a remote site's `(trust_domain, site_uuid, public_key_b64)` 1:1 in `site_pins` (§3.1).
     /// Returns `Ok(true)` if already pinned identically, `Ok(false)` if newly pinned, or `409 Conflict` on mismatch.
     pub async fn pin_and_verify_remote_site(
         &self,
@@ -1899,7 +1919,7 @@ impl FederationEngine {
 
         if let Some(row) = sqlx::query(
             "SELECT remote_site_uuid, trust_domain, public_key_b64
-             FROM fed_site_pins
+             FROM site_pins
              WHERE site_id = $1 AND remote_site_id = $2",
         )
         .bind(self.site_id())
@@ -1923,7 +1943,7 @@ impl FederationEngine {
         }
 
         sqlx::query(
-            "INSERT INTO fed_site_pins
+            "INSERT INTO site_pins
                 (site_id, remote_site_id, remote_site_uuid, trust_domain, public_key_b64)
              VALUES ($1, $2, $3, $4, $5)",
         )
@@ -2048,7 +2068,7 @@ impl FederationEngine {
 
         // Check pair_nonce uniqueness across prior inbound requests for this peer.
         let nonce_used: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM fed_peer_requests
+            "SELECT COUNT(*) FROM peer_requests
              WHERE site_id = $1 AND peer_site_id = $2 AND pair_nonce = $3",
         )
         .bind(self.site_id())
@@ -2063,7 +2083,7 @@ impl FederationEngine {
             )));
         }
 
-        // Check if peer is already 1:1 pinned in fed_site_pins.
+        // Check if peer is already 1:1 pinned in site_pins.
         let existing_pin = self.resolve_pinned_peer_tx(&mut *tx, &peer_site_id).await?;
         let already_pinned_match = if let Some(ref pin) = existing_pin {
             if pin.public_key_b64 != payload.public_key_b64
@@ -2122,7 +2142,7 @@ impl FederationEngine {
 
         let id = Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO fed_peer_requests
+            "INSERT INTO peer_requests
                 (id, site_id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
                  peer_public_key_b64, peer_endpoint, peer_description, peer_features_json,
                  pair_nonce, direction, status, decided_by, decided_at, created_at)
@@ -2176,7 +2196,7 @@ impl FederationEngine {
                 "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
                         peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
                         direction, status, decided_by, decided_at, created_at
-                 FROM fed_peer_requests
+                 FROM peer_requests
                  WHERE site_id = $1 AND status = $2
                  ORDER BY created_at ASC",
             )
@@ -2189,7 +2209,7 @@ impl FederationEngine {
                 "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
                         peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
                         direction, status, decided_by, decided_at, created_at
-                 FROM fed_peer_requests
+                 FROM peer_requests
                  WHERE site_id = $1
                  ORDER BY created_at ASC",
             )
@@ -2214,7 +2234,7 @@ impl FederationEngine {
             "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
                     peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
                     direction, status, decided_by, decided_at, created_at, peer_features_json
-             FROM fed_peer_requests
+             FROM peer_requests
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -2271,7 +2291,7 @@ impl FederationEngine {
         }
 
         sqlx::query(
-            "UPDATE fed_peer_requests
+            "UPDATE peer_requests
              SET status = $3, decided_by = $4, decided_at = $5
              WHERE site_id = $1 AND id = $2",
         )
@@ -2411,7 +2431,7 @@ impl FederationEngine {
 
         let req_row = sqlx::query(
             "SELECT id, peer_public_key_b64, peer_site_uuid, peer_trust_domain
-             FROM fed_peer_requests
+             FROM peer_requests
              WHERE site_id = $1 AND peer_site_id = $2 AND pair_nonce = $3
                AND direction = 'outbound' AND status = 'pending'
              LIMIT 1",
@@ -2448,7 +2468,7 @@ impl FederationEngine {
         let new_status = if ack.approved { "approved" } else { "rejected" };
         let decided_at = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE fed_peer_requests
+            "UPDATE peer_requests
              SET status = $3, decided_by = $4, decided_at = $5
              WHERE site_id = $1 AND id = $2",
         )
@@ -2629,7 +2649,7 @@ impl FederationEngine {
         let peer_uuid_str = peer_uuid.to_string();
         let features_json = to_json(&peer_features)?;
         sqlx::query(
-            "INSERT INTO fed_peer_requests
+            "INSERT INTO peer_requests
                 (id, site_id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
                  peer_public_key_b64, peer_endpoint, peer_description, peer_features_json,
                  pair_nonce, direction, status, created_at)
@@ -2665,7 +2685,7 @@ impl FederationEngine {
         {
             Ok(r) => r,
             Err(e) => {
-                let _ = sqlx::query("DELETE FROM fed_peer_requests WHERE id = $1 AND status = 'pending'")
+                let _ = sqlx::query("DELETE FROM peer_requests WHERE id = $1 AND status = 'pending'")
                     .bind(&id)
                     .execute(self.db.pool())
                     .await;
@@ -2676,7 +2696,7 @@ impl FederationEngine {
         };
 
         if resp.status().as_u16() == 409 {
-            let _ = sqlx::query("DELETE FROM fed_peer_requests WHERE id = $1 AND status = 'pending'")
+            let _ = sqlx::query("DELETE FROM peer_requests WHERE id = $1 AND status = 'pending'")
                 .bind(&id)
                 .execute(self.db.pool())
                 .await;
@@ -2686,7 +2706,7 @@ impl FederationEngine {
         }
         if !resp.status().is_success() {
             let code = resp.status();
-            let _ = sqlx::query("DELETE FROM fed_peer_requests WHERE id = $1 AND status = 'pending'")
+            let _ = sqlx::query("DELETE FROM peer_requests WHERE id = $1 AND status = 'pending'")
                 .bind(&id)
                 .execute(self.db.pool())
                 .await;
@@ -2740,7 +2760,7 @@ impl FederationEngine {
             )
             .await?;
             sqlx::query(
-                "UPDATE fed_peer_requests
+                "UPDATE peer_requests
                  SET status = 'approved', decided_by = $2, decided_at = $3
                  WHERE id = $1",
             )
@@ -2783,15 +2803,15 @@ impl FederationEngine {
         let refreshed_ms = dt_to_ms(entry.refreshed_at);
         let uuid_str = entry.site_uuid.map(|u| u.to_string());
         sqlx::query(
-            "INSERT INTO fed_directory_sites
+            "INSERT INTO directory_sites
                 (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
                  description, features, refreshed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (site_id, remote_site_id) DO UPDATE SET
                 endpoint = excluded.endpoint,
                 public_key_b64 = excluded.public_key_b64,
-                site_uuid = COALESCE(excluded.site_uuid, fed_directory_sites.site_uuid),
-                trust_domain = COALESCE(excluded.trust_domain, fed_directory_sites.trust_domain),
+                site_uuid = COALESCE(excluded.site_uuid, directory_sites.site_uuid),
+                trust_domain = COALESCE(excluded.trust_domain, directory_sites.trust_domain),
                 description = excluded.description,
                 features = excluded.features,
                 refreshed_at = excluded.refreshed_at",
@@ -2843,11 +2863,11 @@ impl FederationEngine {
 
         if !self.config.auto_accept_peers.is_empty()
             && let Ok(rows) = sqlx::query(
-                "SELECT d.site_id, d.endpoint, d.trust_domain
-                 FROM fed_directory_sites d
-                 LEFT JOIN fed_remote_site_pins p
-                   ON p.local_site_id = $1 AND p.peer_site_id = d.site_id
-                 WHERE d.site_id != $1 AND p.peer_site_id IS NULL",
+                "SELECT d.remote_site_id, d.endpoint, d.trust_domain
+                 FROM directory_sites d
+                 LEFT JOIN site_pins p
+                   ON p.site_id = $1 AND p.remote_site_id = d.remote_site_id
+                 WHERE d.site_id = $1 AND d.remote_site_id != $1 AND p.remote_site_id IS NULL",
             )
             .bind(self.site_id())
             .fetch_all(self.db.pool())
@@ -2880,11 +2900,11 @@ impl FederationEngine {
         }
 
         let pinned_endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT LOWER(TRIM(TRAILING '/' FROM d.endpoint))
-             FROM fed_directory_sites d
-             JOIN fed_remote_site_pins p
-               ON p.local_site_id = $1 AND p.peer_site_id = d.site_id
-             WHERE d.site_id != $1",
+            "SELECT LOWER(RTRIM(d.endpoint, '/'))
+             FROM directory_sites d
+             JOIN site_pins p
+               ON p.site_id = $1 AND p.remote_site_id = d.remote_site_id
+             WHERE d.site_id = $1 AND d.remote_site_id != $1",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
@@ -2897,8 +2917,8 @@ impl FederationEngine {
                 continue;
             }
             let has_pending: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM fed_peer_requests
-                 WHERE site_id = $1 AND LOWER(TRIM(TRAILING '/' FROM peer_endpoint)) = $2
+                "SELECT 1 FROM peer_requests
+                 WHERE site_id = $1 AND LOWER(RTRIM(peer_endpoint, '/')) = $2
                    AND direction = 'outbound' AND status = 'pending'
                  LIMIT 1",
             )

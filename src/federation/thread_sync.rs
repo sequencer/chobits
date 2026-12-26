@@ -1,0 +1,4545 @@
+//! Chobits v3 Federation Thread Protocol (`docs/server-spec.md` §3, §4, §5).
+//!
+//! Handles signed `ThreadOpPayload` verification, `(origin_site, operation_id)` idempotency,
+//! contiguous home revisions (`thread_revisions`), atomic replica snapshot/delta sync,
+//! remote invitations, member removal/revocation fencing, wake delivery, run updates,
+//! remote worker catalogs, agent provisioning, and thread-scoped streaming blob fetches.
+
+use crate::federation::FederationEngine;
+use crate::federation::blobs::{BLOB_STREAM_CHUNK_BYTES, BlobStore};
+use crate::federation::crypto::{
+    canonical_hash, extract_raw_json_member, sha256_hex, verify_signed_thread_op_verbatim,
+};
+use crate::federation::db::{dt_to_ms, parse_json, parse_uuid, to_json};
+use crate::federation::studio_replay::EventAudience;
+use crate::federation::types::{
+    Actor, Address, AgentAccessDecision, AttachmentManifest, FedError, FedResult,
+    PROTOCOL_VERSION, RevisionChange, RevisionEffect, SignedThreadReceipt, ThreadOpPayload,
+    ThreadReceiptPayload, ThreadRef, ThreadRole, new_uuid_v4,
+};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqliteConnection};
+use std::collections::BTreeSet;
+use std::str::FromStr;
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+const DELTA_PAGE_LIMIT: i64 = 200;
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+/// RAII temp file under `<staging_root>/peer-fetch/<uuid>` deleted on drop unless promoted/cleaned.
+struct TempStageFile {
+    path: std::path::PathBuf,
+}
+
+impl TempStageFile {
+    fn new(staging_root: &std::path::Path) -> FedResult<Self> {
+        let dir = staging_root.join("peer-fetch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir);
+        }
+        #[cfg(not(unix))]
+        let _ = std::fs::create_dir_all(&dir);
+        Ok(Self {
+            path: dir.join(format!("{}.part", Uuid::new_v4().hyphenated())),
+        })
+    }
+}
+
+impl Drop for TempStageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Verify a raw JSON request body as a `SignedThreadOp` against the pinned peer matching `mTLS_peer_site`.
+pub async fn verify_incoming_thread_op(
+    engine: &FederationEngine,
+    raw_body: &str,
+    mtls_peer_site: Option<&str>,
+) -> FedResult<(ThreadOpPayload, String)> {
+    let raw_payload = extract_raw_json_member(raw_body, "payload")?
+        .ok_or_else(|| FedError::BadRequest("Missing 'payload' in signed thread op".into()))?;
+    let wrapper: Value = serde_json::from_str(raw_body)
+        .map_err(|e| FedError::BadRequest(format!("Invalid JSON in signed thread op: {e}")))?;
+    let sig_b64 = wrapper
+        .get("signature_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| FedError::BadRequest("Missing 'signature_b64' in signed thread op".into()))?;
+
+    let unverified: ThreadOpPayload = serde_json::from_str(&raw_payload)
+        .map_err(|e| FedError::BadRequest(format!("Malformed ThreadOpPayload: {e}")))?;
+    unverified
+        .validate()
+        .map_err(|e| FedError::BadRequest(e.to_string()))?;
+
+    if let Some(peer_site) = mtls_peer_site
+        && peer_site != unverified.origin_site
+    {
+        return Err(FedError::Forbidden(format!(
+            "mTLS peer '{peer_site}' conflicts with origin_site '{}'",
+            unverified.origin_site
+        )));
+    }
+    if unverified.destination_site != engine.site_id() {
+        return Err(FedError::BadRequest(format!(
+            "Operation destination_site '{}' does not match local site '{}'",
+            unverified.destination_site,
+            engine.site_id()
+        )));
+    }
+
+    let pinned = engine.require_pinned_peer(&unverified.origin_site).await?;
+    if pinned.blocked {
+        return Err(FedError::Forbidden(format!(
+            "Peer site '{}' is blocked",
+            unverified.origin_site
+        )));
+    }
+
+    verify_signed_thread_op_verbatim(&raw_payload, sig_b64, &pinned.public_key_b64)
+        .map_err(|e| FedError::Unauthorized(format!("Invalid ThreadOp signature: {e}")))
+}
+
+impl FederationEngine {
+    /// Ensure a pinned peer does not advertise an incompatible protocol version (< 3).
+    pub(crate) async fn require_peer_supports_v3(&self, peer_site: &str) -> FedResult<()> {
+        if peer_site == self.site_id() {
+            return Ok(());
+        }
+        let features_raw: Option<String> = sqlx::query_scalar(
+            "SELECT features FROM directory_sites WHERE site_id = $1 AND remote_site_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(peer_site)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some(raw) = features_raw
+            && let Ok(features) = serde_json::from_str::<crate::federation::types::SiteFeatures>(&raw)
+            && let Some(ver) = features.protocol_version
+            && ver < PROTOCOL_VERSION
+        {
+            return Err(FedError::with_code(
+                426,
+                "unsupported_protocol_version",
+                format!(
+                    "Peer site '{peer_site}' advertises protocol_version {ver}, requiring v{PROTOCOL_VERSION}"
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Background sync catch-up sweep for remote threads needing snapshots or retries (Finding 17).
+    pub(crate) async fn run_due_remote_syncs(&self) -> bool {
+        let now_ms = dt_to_ms(Utc::now());
+        let rows = match sqlx::query(
+            "SELECT home_site, thread_id, needs_snapshot
+             FROM threads
+             WHERE site_id = $1 AND home_site != $1 AND sync_state != 'revoked'
+               AND (needs_snapshot != 0 OR (next_sync_at IS NOT NULL AND next_sync_at <= $2))
+             ORDER BY COALESCE(next_sync_at, 0) ASC
+             LIMIT 16",
+        )
+        .bind(self.site_id())
+        .bind(now_ms)
+        .fetch_all(self.db.pool())
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(site = self.site_id(), error = %err, "Failed querying due remote syncs");
+                return true;
+            }
+        };
+
+        let mut had_err = false;
+        for r in rows {
+            let home_site: String = match r.try_get("home_site") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let thread_id: String = match r.try_get("thread_id") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let force_snapshot: bool = r.try_get::<i64, _>("needs_snapshot").unwrap_or(0) != 0;
+            let tref = ThreadRef {
+                home_site,
+                thread_id,
+            };
+            if let Err(err) = self
+                .sync_remote_thread_with_mode(&tref, force_snapshot)
+                .await
+            {
+                had_err = true;
+                let backoff_ms = dt_to_ms(Utc::now()) + 2_000;
+                let _ = sqlx::query(
+                    "UPDATE threads SET sync_state = CASE WHEN sync_state = 'revoked' THEN 'revoked' ELSE 'stale' END,
+                         next_sync_at = $4
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .bind(backoff_ms)
+                .execute(self.db.pool())
+                .await;
+                tracing::debug!(thread = %tref, error = %err, "Remote sync catch-up deferred");
+            }
+        }
+        had_err
+    }
+
+    /// Emit a `"runs"` `RevisionEffect` on the thread's home site for a wake's current `thread_runs` row (Finding 16).
+    pub(crate) async fn record_home_run_update_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        wake_id: &str,
+    ) -> FedResult<Option<u64>> {
+        if thread.home_site != self.site_id() {
+            return Ok(None);
+        }
+        let rrow = sqlx::query(
+            "SELECT run_id, wake_id, membership_id, kind, agent, executing_site,
+                    triggered_by_seq, hop_depth, status, publication_status, started_at,
+                    finished_at, duration, summary, produced_post_seq
+             FROM thread_runs
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(wake_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(r) = rrow else {
+            return Ok(None);
+        };
+        let rid: String = r.try_get("run_id")?;
+        let change = self
+            .append_home_revision_tx(
+                tx,
+                thread,
+                vec![RevisionEffect {
+                    collection: "runs".into(),
+                    key: rid.clone(),
+                    value: json!({
+                        "run_id": rid,
+                        "wake_id": r.try_get::<Option<String>, _>("wake_id")?,
+                        "membership_id": r.try_get::<Option<String>, _>("membership_id")?,
+                        "kind": r.try_get::<String, _>("kind")?,
+                        "agent": r.try_get::<String, _>("agent")?,
+                        "executing_site": r.try_get::<String, _>("executing_site")?,
+                        "triggered_by_seq": r.try_get::<Option<i64>, _>("triggered_by_seq")?,
+                        "hop_depth": r.try_get::<i64, _>("hop_depth")?,
+                        "status": r.try_get::<String, _>("status")?,
+                        "publication_status": r.try_get::<Option<String>, _>("publication_status")?,
+                        "started_at": r.try_get::<String, _>("started_at")?,
+                        "finished_at": r.try_get::<Option<String>, _>("finished_at")?,
+                        "duration": r.try_get::<String, _>("duration")?,
+                        "summary": r.try_get::<String, _>("summary")?,
+                        "produced_post_seq": r.try_get::<Option<i64>, _>("produced_post_seq")?,
+                    }),
+                }],
+                &[],
+            )
+            .await?;
+        Ok(Some(change.revision))
+    }
+
+    /// Sign a `ThreadReceiptPayload` and optionally persist `(origin_site, operation_id)` idempotency.
+    pub(crate) async fn commit_and_sign_receipt_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        origin_site: &str,
+        operation_id: Uuid,
+        request_hash: &str,
+        status: &str,
+        revision: Option<u64>,
+        result: Value,
+        store_idempotency: bool,
+    ) -> FedResult<SignedThreadReceipt> {
+        let receipt = self.identity.sign_thread_receipt(ThreadReceiptPayload {
+            version: PROTOCOL_VERSION,
+            operation_id,
+            origin_site: self.site_id().to_owned(),
+            destination_site: origin_site.to_owned(),
+            request_hash: request_hash.to_owned(),
+            status: status.to_owned(),
+            revision,
+            result,
+        })?;
+        if store_idempotency {
+            sqlx::query(
+                "INSERT INTO peer_operations (site_id, origin_site, operation_id, request_hash, status, revision, receipt_json, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(self.site_id())
+            .bind(origin_site)
+            .bind(operation_id.to_string())
+            .bind(request_hash)
+            .bind(status)
+            .bind(revision.map(|r| r as i64))
+            .bind(to_json(&receipt)?)
+            .bind(dt_to_ms(Utc::now()))
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(receipt)
+    }
+
+    /// Look up an existing `(origin_site, operation_id)` idempotency outcome.
+    /// Returns 409 if the same `operation_id` is reused with a different `request_hash`.
+    pub(crate) async fn check_peer_idempotency_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        origin_site: &str,
+        operation_id: Uuid,
+        request_hash: &str,
+    ) -> FedResult<Option<SignedThreadReceipt>> {
+        let row = sqlx::query(
+            "SELECT request_hash, receipt_json FROM peer_operations
+             WHERE site_id = $1 AND origin_site = $2 AND operation_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(origin_site)
+        .bind(operation_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let stored_hash: String = row.try_get("request_hash")?;
+        if stored_hash != request_hash {
+            return Err(FedError::with_code(
+                409,
+                "idempotency_conflict",
+                "operation_id reused with different signed payload",
+                None,
+            ));
+        }
+        let receipt_json: String = row.try_get("receipt_json")?;
+        let receipt: SignedThreadReceipt = serde_json::from_str(&receipt_json)
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Corrupt stored receipt: {e}")))?;
+        Ok(Some(receipt))
+    }
+
+    /// Append a contiguous revision to `thread_revisions`, advance `threads.current_revision`,
+    /// and enqueue `/threads/changes` outbox operations for every distinct remote participating site.
+    pub(crate) async fn append_home_revision_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        effects: Vec<RevisionEffect>,
+        extra_notify_sites: &[String],
+    ) -> FedResult<RevisionChange> {
+        if thread.home_site != self.site_id() {
+            return Err(FedError::BadRequest(format!(
+                "Cannot append home revision for non-home thread {thread} on site '{}'",
+                self.site_id()
+            )));
+        }
+
+        let row = sqlx::query(
+            "SELECT current_revision FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Thread {thread} not found")))?;
+        let prev_rev: i64 = row.try_get("current_revision")?;
+        let next_rev = (prev_rev + 1) as u64;
+        let committed_at = Utc::now();
+        let committed_at_str = committed_at.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let effects_json = to_json(&effects)?;
+        let effects_hash = canonical_hash(&effects)?;
+
+        sqlx::query(
+            "INSERT INTO thread_revisions (site_id, home_site, thread_id, revision, committed_at, effects_json, effects_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(next_rev as i64)
+        .bind(&committed_at_str)
+        .bind(&effects_json)
+        .bind(&effects_hash)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE threads SET current_revision = $4, updated_at = $5
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(next_rev as i64)
+        .bind(&committed_at_str)
+        .execute(&mut *tx)
+        .await?;
+
+        let change = RevisionChange {
+            revision: next_rev,
+            committed_at,
+            effects,
+        };
+
+        let active_set: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT DISTINCT member_site FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND active = 1 AND member_site != $1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+
+        let mut targets: BTreeSet<String> = active_set.clone();
+        for s in extra_notify_sites {
+            if s != self.site_id() {
+                targets.insert(s.clone());
+            }
+        }
+
+        for dest_site in targets {
+            let body = if !active_set.contains(&dest_site) {
+                let revoked_effects: Vec<RevisionEffect> = change
+                    .effects
+                    .iter()
+                    .filter(|e| e.collection == "memberships" && e.value.is_null())
+                    .cloned()
+                    .collect();
+                json!({
+                    "final_revocation": true,
+                    "changes": [{
+                        "revision": change.revision,
+                        "committed_at": change.committed_at,
+                        "effects": revoked_effects,
+                    }]
+                })
+            } else {
+                json!({
+                    "final_revocation": false,
+                    "changes": [change]
+                })
+            };
+
+            let op = ThreadOpPayload {
+                version: PROTOCOL_VERSION,
+                operation_id: new_uuid_v4(),
+                origin_site: self.site_id().to_owned(),
+                destination_site: dest_site,
+                thread: thread.clone(),
+                actor: None,
+                membership_id: None,
+                kind: "changes".into(),
+                issued_at: committed_at,
+                body,
+            };
+            self.enqueue_peer_op_tx(tx, "/threads/changes", op).await?;
+        }
+
+        Ok(change)
+    }
+
+    /// Ensure a thread replica row exists locally for a joined remote `ThreadRef`.
+    pub(crate) async fn ensure_replica_thread_row_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        title: &str,
+        creator: &str,
+        status: &str,
+        iid: i64,
+    ) -> FedResult<String> {
+        if let Some(existing) = sqlx::query_scalar::<_, String>(
+            "SELECT local_id FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(existing);
+        }
+
+        let local_id = format!("rth-{}", new_uuid_v4().simple());
+        let now = now_iso();
+        sqlx::query(
+            "INSERT INTO threads (
+                local_id, site_id, home_site, thread_id, iid, title, status,
+                creator, current_seq, current_revision, sync_state, last_synced_at,
+                created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, 'syncing', $9, $9, $9)",
+        )
+        .bind(&local_id)
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(iid)
+        .bind(title)
+        .bind(status)
+        .bind(creator)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        Ok(local_id)
+    }
+
+    /// Verify a peer site currently holds an active membership on the given home thread.
+    pub(crate) async fn site_has_active_membership_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        site: &str,
+    ) -> FedResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND member_site = $4 AND active = 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(site)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// Verify an actor's `membership_id` is currently active on the home thread and return its role.
+    pub(crate) async fn require_active_membership_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        membership_id: Uuid,
+        actor: &Address,
+    ) -> FedResult<ThreadRole> {
+        let row = sqlx::query(
+            "SELECT member_site, member_account_id, role, active
+             FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(membership_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            FedError::Forbidden(format!(
+                "Membership '{membership_id}' does not exist for thread {thread}"
+            ))
+        })?;
+
+        let active: i64 = row.try_get("active")?;
+        if active == 0 {
+            return Err(FedError::with_code(
+                403,
+                "membership_revoked",
+                format!("Membership '{membership_id}' has been revoked"),
+                None,
+            ));
+        }
+        let m_site: String = row.try_get("member_site")?;
+        let m_id: String = row.try_get("member_account_id")?;
+        let actor_id = actor
+            .discriminator_id()
+            .ok_or_else(|| FedError::Forbidden("Actor must be an account address".into()))?;
+        if m_site != actor.site || m_id != actor_id {
+            return Err(FedError::Forbidden(
+                "Membership does not belong to actor".into(),
+            ));
+        }
+        let role_str: String = row.try_get("role")?;
+        ThreadRole::from_str(&role_str).map_err(FedError::Internal)
+    }
+
+    /// Build a complete thread snapshot for `/threads/sync` (excludes private session IDs,
+    /// native frames, approval credentials, local paths, and personal state).
+    pub(crate) async fn build_thread_snapshot_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+    ) -> FedResult<Value> {
+        let trow = sqlx::query(
+            "SELECT local_id, iid, project_id, title, status, creator, labels_json,
+                    current_seq, current_revision, summary_agent, summary,
+                    summary_updated_at, summary_revision, summary_post_seq, created_at, updated_at
+             FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Thread {thread} not found")))?;
+
+        let revision: i64 = trow.try_get("current_revision")?;
+        let thread_meta = json!({
+            "home_site": thread.home_site,
+            "thread_id": thread.thread_id,
+            "iid": trow.try_get::<i64, _>("iid")?,
+            "title": trow.try_get::<String, _>("title")?,
+            "status": trow.try_get::<String, _>("status")?,
+            "creator": trow.try_get::<String, _>("creator")?,
+            "labels": parse_json(&trow.try_get::<String, _>("labels_json")?)?,
+            "current_seq": trow.try_get::<i64, _>("current_seq")?,
+            "current_revision": revision,
+            "summary_agent": trow.try_get::<Option<String>, _>("summary_agent")?,
+            "summary": trow.try_get::<String, _>("summary")?,
+            "summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
+            "summary_revision": trow.try_get::<i64, _>("summary_revision")?,
+            "summary_post_seq": trow.try_get::<i64, _>("summary_post_seq")?,
+            "created_at": trow.try_get::<String, _>("created_at")?,
+            "updated_at": trow.try_get::<String, _>("updated_at")?,
+        });
+
+        let mut memberships = Map::new();
+        let mrows = sqlx::query(
+            "SELECT membership_id, member_address, member_site, member_account_id, member_kind,
+                    role, trigger_policy, active, admitted_revision, revoked_revision,
+                    created_at, updated_at
+             FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND active = 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in mrows {
+            let mid: String = r.try_get("membership_id")?;
+            memberships.insert(
+                mid.clone(),
+                json!({
+                    "membership_id": mid,
+                    "member_address": r.try_get::<String, _>("member_address")?,
+                    "member_site": r.try_get::<String, _>("member_site")?,
+                    "member_account_id": r.try_get::<String, _>("member_account_id")?,
+                    "member_kind": r.try_get::<String, _>("member_kind")?,
+                    "role": r.try_get::<String, _>("role")?,
+                    "trigger_policy": r.try_get::<String, _>("trigger_policy")?,
+                    "active": true,
+                    "admitted_revision": r.try_get::<i64, _>("admitted_revision")?,
+                    "revoked_revision": r.try_get::<Option<i64>, _>("revoked_revision")?,
+                    "created_at": r.try_get::<String, _>("created_at")?,
+                    "updated_at": r.try_get::<String, _>("updated_at")?,
+                }),
+            );
+        }
+
+        let mut posts = Map::new();
+        let prows = sqlx::query(
+            "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json,
+                    source_wake_id, hop_depth, is_agreement, reviewer, fused_into_seq,
+                    fused_source_seqs_json, created_at
+             FROM thread_posts
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+             ORDER BY seq ASC",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in prows {
+            let seq: i64 = r.try_get("seq")?;
+            posts.insert(
+                seq.to_string(),
+                json!({
+                    "seq": seq,
+                    "author": r.try_get::<String, _>("author")?,
+                    "in_reply_to": r.try_get::<Option<i64>, _>("in_reply_to")?,
+                    "body": r.try_get::<String, _>("body")?,
+                    "mentions": parse_json(&r.try_get::<String, _>("mentions_json")?)?,
+                    "attachments": parse_json(&r.try_get::<String, _>("attachments_json")?)?,
+                    "source_wake_id": r.try_get::<Option<String>, _>("source_wake_id")?,
+                    "hop_depth": r.try_get::<i64, _>("hop_depth")?,
+                    "is_agreement": r.try_get::<i64, _>("is_agreement")? != 0,
+                    "reviewer": r.try_get::<Option<String>, _>("reviewer")?,
+                    "fused_into_seq": r.try_get::<Option<i64>, _>("fused_into_seq")?,
+                    "fused_source_seqs": parse_json(&r.try_get::<String, _>("fused_source_seqs_json")?)?,
+                    "created_at": r.try_get::<String, _>("created_at")?,
+                }),
+            );
+        }
+
+        let mut runs = Map::new();
+        let rrows = sqlx::query(
+            "SELECT run_id, wake_id, membership_id, kind, agent, executing_site,
+                    triggered_by_seq, hop_depth, status, publication_status, started_at,
+                    finished_at, duration, summary, produced_post_seq
+             FROM thread_runs
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in rrows {
+            let rid: String = r.try_get("run_id")?;
+            runs.insert(
+                rid.clone(),
+                json!({
+                    "run_id": rid,
+                    "wake_id": r.try_get::<Option<String>, _>("wake_id")?,
+                    "membership_id": r.try_get::<Option<String>, _>("membership_id")?,
+                    "kind": r.try_get::<String, _>("kind")?,
+                    "agent": r.try_get::<String, _>("agent")?,
+                    "executing_site": r.try_get::<String, _>("executing_site")?,
+                    "triggered_by_seq": r.try_get::<Option<i64>, _>("triggered_by_seq")?,
+                    "hop_depth": r.try_get::<i64, _>("hop_depth")?,
+                    "status": r.try_get::<String, _>("status")?,
+                    "publication_status": r.try_get::<Option<String>, _>("publication_status")?,
+                    "started_at": r.try_get::<String, _>("started_at")?,
+                    "finished_at": r.try_get::<Option<String>, _>("finished_at")?,
+                    "duration": r.try_get::<String, _>("duration")?,
+                    "summary": r.try_get::<String, _>("summary")?,
+                    "produced_post_seq": r.try_get::<Option<i64>, _>("produced_post_seq")?,
+                }),
+            );
+        }
+
+        let mut spawns = Map::new();
+        let srows = sqlx::query(
+            "SELECT id, triggered_by_seq, requester_address, worker_address, target_site,
+                    harness, model, reasoning_effort, sandbox_mode, requested_name, reason,
+                    initial_prompt, status, spawned_agent_address, spawned_membership_id,
+                    initial_post_seq, decided_by, decided_at, decision_note, created_at, updated_at
+             FROM agent_spawn_requests
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in srows {
+            let sid: String = r.try_get("id")?;
+            spawns.insert(
+                sid.clone(),
+                json!({
+                    "id": sid,
+                    "triggered_by_seq": r.try_get::<Option<i64>, _>("triggered_by_seq")?,
+                    "requester_address": r.try_get::<String, _>("requester_address")?,
+                    "worker_address": r.try_get::<String, _>("worker_address")?,
+                    "target_site": r.try_get::<String, _>("target_site")?,
+                    "harness": r.try_get::<String, _>("harness")?,
+                    "model": r.try_get::<String, _>("model")?,
+                    "reasoning_effort": r.try_get::<Option<String>, _>("reasoning_effort")?,
+                    "sandbox_mode": r.try_get::<String, _>("sandbox_mode")?,
+                    "requested_name": r.try_get::<Option<String>, _>("requested_name")?,
+                    "reason": r.try_get::<String, _>("reason")?,
+                    "initial_prompt": r.try_get::<String, _>("initial_prompt")?,
+                    "status": r.try_get::<String, _>("status")?,
+                    "spawned_agent_address": r.try_get::<Option<String>, _>("spawned_agent_address")?,
+                    "spawned_membership_id": r.try_get::<Option<String>, _>("spawned_membership_id")?,
+                    "initial_post_seq": r.try_get::<Option<i64>, _>("initial_post_seq")?,
+                    "decided_by": r.try_get::<Option<String>, _>("decided_by")?,
+                    "decided_at": r.try_get::<Option<String>, _>("decided_at")?,
+                    "decision_note": r.try_get::<Option<String>, _>("decision_note")?,
+                    "created_at": r.try_get::<String, _>("created_at")?,
+                    "updated_at": r.try_get::<String, _>("updated_at")?,
+                }),
+            );
+        }
+
+        let mut events = Map::new();
+        let erows = sqlx::query(
+            "SELECT id, revision, actor, action, detail, created_at
+             FROM thread_events
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in erows {
+            let eid: String = r.try_get("id")?;
+            events.insert(
+                eid.clone(),
+                json!({
+                    "id": eid,
+                    "revision": r.try_get::<i64, _>("revision")?,
+                    "actor": r.try_get::<String, _>("actor")?,
+                    "action": r.try_get::<String, _>("action")?,
+                    "detail": r.try_get::<Option<String>, _>("detail")?,
+                    "created_at": r.try_get::<String, _>("created_at")?,
+                }),
+            );
+        }
+
+        let mut thread_obj = Map::new();
+        thread_obj.insert("meta".into(), thread_meta);
+
+        Ok(json!({
+            "mode": "snapshot",
+            "revision": revision as u64,
+            "collections": {
+                "thread": thread_obj,
+                "memberships": memberships,
+                "posts": posts,
+                "runs": runs,
+                "spawn_requests": spawns,
+                "events": events,
+            }
+        }))
+    }
+
+    /// Apply a single replica `RevisionEffect` atomically inside a write transaction (Finding 29).
+    pub(crate) async fn apply_effect_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        effect: &RevisionEffect,
+        revision: u64,
+    ) -> FedResult<()> {
+        match effect.collection.as_str() {
+            "thread" => {
+                if effect.value.is_null() {
+                    return Ok(());
+                }
+                let v = &effect.value;
+                let title = v.get("title").and_then(Value::as_str).unwrap_or("Thread");
+                let status = v.get("status").and_then(Value::as_str).unwrap_or("open");
+                let creator = v.get("creator").and_then(Value::as_str).unwrap_or("");
+                let iid = v.get("iid").and_then(Value::as_i64).unwrap_or(1);
+                let labels_json = v
+                    .get("labels")
+                    .map(to_json)
+                    .transpose()?
+                    .unwrap_or_else(|| "[]".into());
+                let current_seq = v.get("current_seq").and_then(Value::as_i64).unwrap_or(0);
+                let summary_agent = v.get("summary_agent").and_then(Value::as_str);
+                let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
+                let summary_updated_at = v.get("summary_updated_at").and_then(Value::as_str);
+                let summary_revision = v.get("summary_revision").and_then(Value::as_i64).unwrap_or(0);
+                let summary_post_seq = v.get("summary_post_seq").and_then(Value::as_i64).unwrap_or(0);
+                let now = now_iso();
+                let created_at = v.get("created_at").and_then(Value::as_str).unwrap_or(&now);
+                let updated_at = v.get("updated_at").and_then(Value::as_str).unwrap_or(&now);
+
+                let local_id = self
+                    .ensure_replica_thread_row_tx(tx, thread, title, creator, status, iid)
+                    .await?;
+                sqlx::query(
+                    "UPDATE threads
+                     SET title = $2, status = $3, labels_json = $4, current_seq = MAX(current_seq, $5),
+                         summary_agent = $6, summary = $7, summary_updated_at = $8,
+                         summary_revision = $9, summary_post_seq = $10,
+                         created_at = $11, updated_at = $12, sync_state = 'synced',
+                         last_synced_at = $13
+                     WHERE local_id = $1",
+                )
+                .bind(&local_id)
+                .bind(title)
+                .bind(status)
+                .bind(&labels_json)
+                .bind(current_seq)
+                .bind(summary_agent)
+                .bind(summary)
+                .bind(summary_updated_at)
+                .bind(summary_revision)
+                .bind(summary_post_seq)
+                .bind(created_at)
+                .bind(updated_at)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            "memberships" => {
+                let now_ms = dt_to_ms(Utc::now());
+                if effect.value.is_null() {
+                    let now = now_iso();
+                    sqlx::query(
+                        "UPDATE thread_memberships
+                         SET active = 0, revoked_revision = $5, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&effect.key)
+                    .bind(revision as i64)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_wakes
+                         SET status = 'cancelled', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND target_membership_id = $4
+                           AND status IN ('held', 'waiting', 'admitted')",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&effect.key)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns
+                         SET status = 'cancelled', cancel_requested_at = $5,
+                             cancel_reason = 'Membership revoked', finished_at = $5, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND membership_id = $4
+                           AND status IN ('queued', 'claimed', 'running', 'reconciling')",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&effect.key)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE execution_holds
+                         SET status = 'invalidated', decided_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND target_membership_id = $4 AND status = 'pending'",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&effect.key)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    return Ok(());
+                }
+                let v = &effect.value;
+                let now = now_iso();
+                sqlx::query(
+                    "INSERT INTO thread_memberships (
+                        membership_id, site_id, home_site, thread_id, member_address,
+                        member_site, member_account_id, member_kind, role, trigger_policy,
+                        active, admitted_revision, revoked_revision, created_at, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                     ON CONFLICT (site_id, home_site, thread_id, membership_id) DO UPDATE SET
+                        member_address = excluded.member_address,
+                        role = excluded.role,
+                        trigger_policy = excluded.trigger_policy,
+                        active = excluded.active,
+                        revoked_revision = excluded.revoked_revision,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(&effect.key)
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(v.get("member_address").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("member_site").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("member_account_id").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("member_kind").and_then(Value::as_str).unwrap_or("human"))
+                .bind(v.get("role").and_then(Value::as_str).unwrap_or("read"))
+                .bind(v.get("trigger_policy").and_then(Value::as_str).unwrap_or("mention"))
+                .bind(if v.get("active").and_then(Value::as_bool).unwrap_or(true) { 1 } else { 0 })
+                .bind(v.get("admitted_revision").and_then(Value::as_i64).unwrap_or(revision as i64))
+                .bind(v.get("revoked_revision").and_then(Value::as_i64))
+                .bind(v.get("created_at").and_then(Value::as_str).unwrap_or(&now))
+                .bind(v.get("updated_at").and_then(Value::as_str).unwrap_or(&now))
+                .execute(&mut *tx)
+                .await?;
+            }
+            "posts" => {
+                if effect.value.is_null() {
+                    return Err(FedError::BadRequest("Cannot delete a committed post".into()));
+                }
+                let v = &effect.value;
+                let seq = v
+                    .get("seq")
+                    .and_then(Value::as_i64)
+                    .or_else(|| effect.key.parse::<i64>().ok())
+                    .ok_or_else(|| FedError::BadRequest("Post effect missing seq".into()))?;
+                let existing = sqlx::query(
+                    "SELECT body, author FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(seq)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let fused_into = v.get("fused_into_seq").and_then(Value::as_i64);
+                let fused_sources_opt = v
+                    .get("fused_source_seqs")
+                    .map(to_json)
+                    .transpose()?;
+
+                if let Some(ex) = existing {
+                    let old_body: String = ex.try_get("body")?;
+                    let old_author: String = ex.try_get("author")?;
+                    if let Some(new_body) = v.get("body").and_then(Value::as_str)
+                        && new_body != old_body
+                    {
+                        return Err(FedError::conflict("Cannot overwrite committed post body"));
+                    }
+                    if let Some(new_author) = v.get("author").and_then(Value::as_str)
+                        && new_author != old_author
+                    {
+                        return Err(FedError::conflict("Cannot overwrite committed post author"));
+                    }
+                    sqlx::query(
+                        "UPDATE thread_posts
+                         SET fused_into_seq = COALESCE($5, fused_into_seq),
+                             fused_source_seqs_json = COALESCE($6, fused_source_seqs_json)
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(seq)
+                    .bind(fused_into)
+                    .bind(fused_sources_opt.as_deref())
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    let fused_sources = fused_sources_opt.unwrap_or_else(|| "[]".into());
+                    let now = now_iso();
+                    let atts_val = v.get("attachments").cloned().unwrap_or_else(|| json!([]));
+                    sqlx::query(
+                        "INSERT INTO thread_posts (
+                            site_id, home_site, thread_id, seq, author, in_reply_to, body,
+                            mentions_json, attachments_json, source_wake_id, hop_depth,
+                            is_agreement, reviewer, fused_into_seq, fused_source_seqs_json, created_at
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(seq)
+                    .bind(v.get("author").and_then(Value::as_str).unwrap_or(""))
+                    .bind(v.get("in_reply_to").and_then(Value::as_i64))
+                    .bind(v.get("body").and_then(Value::as_str).unwrap_or(""))
+                    .bind(
+                        v.get("mentions")
+                            .map(to_json)
+                            .transpose()?
+                            .unwrap_or_else(|| "[]".into()),
+                    )
+                    .bind(to_json(&atts_val)?)
+                    .bind(v.get("source_wake_id").and_then(Value::as_str))
+                    .bind(v.get("hop_depth").and_then(Value::as_i64).unwrap_or(0))
+                    .bind(if v.get("is_agreement").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 })
+                    .bind(v.get("reviewer").and_then(Value::as_str))
+                    .bind(fused_into)
+                    .bind(&fused_sources)
+                    .bind(v.get("created_at").and_then(Value::as_str).unwrap_or(&now))
+                    .execute(&mut *tx)
+                    .await?;
+
+                    sqlx::query(
+                        "UPDATE threads SET current_seq = MAX(current_seq, $4)
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(seq)
+                    .execute(&mut *tx)
+                    .await?;
+
+                    if let Some(arr) = atts_val.as_array() {
+                        for att in arr {
+                            if let Some(sha) = att.get("sha256").and_then(Value::as_str) {
+                                sqlx::query(
+                                    "INSERT OR IGNORE INTO blob_post_refs (site_id, home_site, thread_id, post_seq, sha256)
+                                     VALUES ($1, $2, $3, $4, $5)",
+                                )
+                                .bind(self.site_id())
+                                .bind(&thread.home_site)
+                                .bind(&thread.thread_id)
+                                .bind(seq)
+                                .bind(sha.to_ascii_lowercase())
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
+            "runs" => {
+                if effect.value.is_null() {
+                    return Ok(());
+                }
+                let v = &effect.value;
+                let now = now_iso();
+                sqlx::query(
+                    "INSERT INTO thread_runs (
+                        id, run_id, site_id, home_site, thread_id, wake_id, membership_id,
+                        kind, agent, executing_site, triggered_by_seq, hop_depth, status,
+                        publication_status, started_at, finished_at, duration, summary, produced_post_seq
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                     ON CONFLICT (site_id, home_site, thread_id, run_id) DO UPDATE SET
+                        status = excluded.status,
+                        publication_status = COALESCE(excluded.publication_status, thread_runs.publication_status),
+                        finished_at = COALESCE(excluded.finished_at, thread_runs.finished_at),
+                        duration = excluded.duration,
+                        summary = excluded.summary,
+                        produced_post_seq = COALESCE(excluded.produced_post_seq, thread_runs.produced_post_seq)",
+                )
+                .bind(new_uuid_v4().to_string())
+                .bind(&effect.key)
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(v.get("wake_id").and_then(Value::as_str))
+                .bind(v.get("membership_id").and_then(Value::as_str))
+                .bind(v.get("kind").and_then(Value::as_str).unwrap_or("thread_wake"))
+                .bind(v.get("agent").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("executing_site").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("triggered_by_seq").and_then(Value::as_i64))
+                .bind(v.get("hop_depth").and_then(Value::as_i64).unwrap_or(0))
+                .bind(v.get("status").and_then(Value::as_str).unwrap_or("waiting"))
+                .bind(v.get("publication_status").and_then(Value::as_str))
+                .bind(v.get("started_at").and_then(Value::as_str).unwrap_or(&now))
+                .bind(v.get("finished_at").and_then(Value::as_str))
+                .bind(v.get("duration").and_then(Value::as_str).unwrap_or("0s"))
+                .bind(v.get("summary").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("produced_post_seq").and_then(Value::as_i64))
+                .execute(&mut *tx)
+                .await?;
+            }
+            "spawn_requests" => {
+                if effect.value.is_null() {
+                    return Ok(());
+                }
+                let v = &effect.value;
+                let now = now_iso();
+                sqlx::query(
+                    "INSERT INTO agent_spawn_requests (
+                        id, site_id, home_site, thread_id, triggered_by_seq, requester_address,
+                        worker_address, target_site, harness, model, reasoning_effort, sandbox_mode,
+                        requested_name, reason, initial_prompt, status, spawned_agent_address,
+                        spawned_membership_id, initial_post_seq, decided_by, decided_at, decision_note,
+                        created_at, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+                     ON CONFLICT (site_id, home_site, thread_id, id) DO UPDATE SET
+                        status = excluded.status,
+                        spawned_agent_address = COALESCE(excluded.spawned_agent_address, agent_spawn_requests.spawned_agent_address),
+                        spawned_membership_id = COALESCE(excluded.spawned_membership_id, agent_spawn_requests.spawned_membership_id),
+                        initial_post_seq = COALESCE(excluded.initial_post_seq, agent_spawn_requests.initial_post_seq),
+                        decided_by = COALESCE(excluded.decided_by, agent_spawn_requests.decided_by),
+                        decided_at = COALESCE(excluded.decided_at, agent_spawn_requests.decided_at),
+                        decision_note = excluded.decision_note,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(&effect.key)
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(v.get("triggered_by_seq").and_then(Value::as_i64))
+                .bind(v.get("requester_address").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("worker_address").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("target_site").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("harness").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("model").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("reasoning_effort").and_then(Value::as_str))
+                .bind(v.get("sandbox_mode").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("requested_name").and_then(Value::as_str))
+                .bind(v.get("reason").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("initial_prompt").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("status").and_then(Value::as_str).unwrap_or("pending"))
+                .bind(v.get("spawned_agent_address").and_then(Value::as_str))
+                .bind(v.get("spawned_membership_id").and_then(Value::as_str))
+                .bind(v.get("initial_post_seq").and_then(Value::as_i64))
+                .bind(v.get("decided_by").and_then(Value::as_str))
+                .bind(v.get("decided_at").and_then(Value::as_str))
+                .bind(v.get("decision_note").and_then(Value::as_str))
+                .bind(v.get("created_at").and_then(Value::as_str).unwrap_or(&now))
+                .bind(v.get("updated_at").and_then(Value::as_str).unwrap_or(&now))
+                .execute(&mut *tx)
+                .await?;
+            }
+            "events" => {
+                if effect.value.is_null() {
+                    return Ok(());
+                }
+                let v = &effect.value;
+                let now = now_iso();
+                sqlx::query(
+                    "INSERT OR IGNORE INTO thread_events (id, site_id, home_site, thread_id, revision, actor, action, detail, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                )
+                .bind(&effect.key)
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(v.get("revision").and_then(Value::as_i64).unwrap_or(revision as i64))
+                .bind(v.get("actor").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("action").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("detail").and_then(Value::as_str))
+                .bind(v.get("created_at").and_then(Value::as_str).unwrap_or(&now))
+                .execute(&mut *tx)
+                .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Install a full snapshot atomically on a participating non-home site,
+    /// preserving local workspaces, personal drafts, read markers, and wake deduplication records.
+    pub(crate) async fn apply_snapshot_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        snapshot: &Value,
+    ) -> FedResult<u64> {
+        let rev = snapshot
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FedError::BadRequest("Snapshot missing revision".into()))?;
+        let collections = snapshot
+            .get("collections")
+            .and_then(Value::as_object)
+            .ok_or_else(|| FedError::BadRequest("Snapshot missing collections".into()))?;
+
+        for tbl in ["thread_memberships", "thread_posts", "thread_runs", "thread_events"] {
+            sqlx::query(&format!(
+                "DELETE FROM {tbl} WHERE site_id = $1 AND home_site = $2 AND thread_id = $3"
+            ))
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for coll in ["thread", "memberships", "posts", "runs", "spawn_requests", "events"] {
+            if let Some(map) = collections.get(coll).and_then(Value::as_object) {
+                for (k, v) in map {
+                    self.apply_effect_tx(
+                        tx,
+                        thread,
+                        &RevisionEffect {
+                            collection: coll.into(),
+                            key: k.clone(),
+                            value: v.clone(),
+                        },
+                        rev,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE threads
+             SET current_revision = $4, sync_state = 'synced',
+                 needs_snapshot = 0, next_sync_at = NULL,
+                 sync_generation = sync_generation + 1, last_synced_at = $5
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(rev as i64)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        Ok(rev)
+    }
+
+    /// Synchronize a joined remote thread from its home site (`delta` or full `snapshot`).
+    pub async fn sync_remote_thread(&self, thread: &ThreadRef) -> FedResult<u64> {
+        self.sync_remote_thread_with_mode(thread, false).await
+    }
+
+    /// Synchronize a joined remote thread with optional forced snapshot and `sync_generation` fencing (Finding 17).
+    pub async fn sync_remote_thread_with_mode(
+        &self,
+        thread: &ThreadRef,
+        force_snapshot: bool,
+    ) -> FedResult<u64> {
+        if thread.home_site == self.site_id() {
+            let rev: i64 = sqlx::query_scalar(
+                "SELECT current_revision FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .unwrap_or(0);
+            return Ok(rev as u64);
+        }
+
+        let mut attempt = 0u8;
+        loop {
+            match self
+                .sync_remote_thread_once(thread, force_snapshot)
+                .await?
+            {
+                Some(rev) => return Ok(rev),
+                None if attempt < 3 => {
+                    attempt += 1;
+                    continue;
+                }
+                None => {
+                    let rev: i64 = sqlx::query_scalar(
+                        "SELECT current_revision FROM threads
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .fetch_optional(self.db.pool())
+                    .await?
+                    .unwrap_or(0);
+                    return Ok(rev as u64);
+                }
+            }
+        }
+    }
+
+    async fn sync_remote_thread_once(
+        &self,
+        thread: &ThreadRef,
+        force_snapshot: bool,
+    ) -> FedResult<Option<u64>> {
+        let state_row = sqlx::query(
+            "SELECT current_revision, sync_state, sync_generation, needs_snapshot
+             FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        let (initial_gen, after_rev) = match state_row {
+            Some(r) => {
+                let st: String = r.try_get("sync_state")?;
+                let sync_gen: i64 = r.try_get("sync_generation")?;
+                let need_snap: i64 = r.try_get("needs_snapshot")?;
+                let rev: i64 = r.try_get("current_revision")?;
+                let after = if force_snapshot || need_snap != 0 || st == "revoked" || rev <= 0 {
+                    None
+                } else {
+                    Some(rev as u64)
+                };
+                (Some(sync_gen), after)
+            }
+            None => (None, None),
+        };
+
+        let op = ThreadOpPayload {
+            version: PROTOCOL_VERSION,
+            operation_id: new_uuid_v4(),
+            origin_site: self.site_id().to_owned(),
+            destination_site: thread.home_site.clone(),
+            thread: thread.clone(),
+            actor: None,
+            membership_id: None,
+            kind: "sync".into(),
+            issued_at: Utc::now(),
+            body: json!({ "after_revision": after_rev }),
+        };
+        let signed = self.identity.sign_thread_op(op)?;
+        let receipt = match self.send_signed_peer_op("/threads/sync", &signed).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = sqlx::query(
+                    "UPDATE threads SET sync_state = 'stale'
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND sync_state != 'revoked'",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .execute(self.db.pool())
+                .await;
+                return Err(e);
+            }
+        };
+
+        let result = &receipt.payload.result;
+        let mode = result.get("mode").and_then(Value::as_str).unwrap_or("");
+        let has_more = result.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+        let schedule_more = has_more;
+        let new_rev_out: Option<u64>;
+
+        let mut tx = self.db.begin_write().await?;
+        // Re-check sync_generation so an older in-flight sync never overwrites a newer change or revocation.
+        if let Some(expected_gen) = initial_gen {
+            let cur_row = sqlx::query(
+                "SELECT sync_generation, sync_state, current_revision FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(cr) = cur_row {
+                let cur_gen: i64 = cr.try_get("sync_generation")?;
+                let cur_st: String = cr.try_get("sync_state")?;
+                let cur_rev: i64 = cr.try_get("current_revision")?;
+                if cur_st == "revoked" && !force_snapshot && mode == "delta" {
+                    tx.commit().await?;
+                    return Ok(Some(cur_rev as u64));
+                }
+                if cur_gen != expected_gen {
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+            }
+        }
+
+        if mode == "snapshot" {
+            let rev = self.apply_snapshot_tx(&mut *tx, thread, result).await?;
+            new_rev_out = Some(rev);
+        } else if mode == "delta" {
+            let changes: Vec<RevisionChange> = serde_json::from_value(
+                result.get("changes").cloned().unwrap_or_else(|| json!([])),
+            )
+            .map_err(|e| FedError::BadRequest(format!("Invalid delta changes: {e}")))?;
+
+            let mut cur = after_rev.unwrap_or(0);
+            let mut gap_or_conflict = false;
+            for ch in &changes {
+                if ch.revision <= cur {
+                    let existing_hash: Option<String> = sqlx::query_scalar(
+                        "SELECT effects_hash FROM thread_revisions
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND revision = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(ch.revision as i64)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(h) = existing_hash
+                        && h != canonical_hash(&ch.effects)?
+                    {
+                        gap_or_conflict = true;
+                        break;
+                    }
+                    continue;
+                }
+                if ch.revision != cur + 1 {
+                    gap_or_conflict = true;
+                    break;
+                }
+                cur = ch.revision;
+            }
+
+            if gap_or_conflict {
+                let next_at = dt_to_ms(Utc::now()) + 250;
+                sqlx::query(
+                    "UPDATE threads SET needs_snapshot = 1, next_sync_at = $4
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(next_at)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                self.notify_sync_catchup();
+                return Err(FedError::conflict("Gap or hash conflict in sync delta; scheduled snapshot"));
+            }
+
+            cur = after_rev.unwrap_or(0);
+            for ch in changes {
+                if ch.revision <= cur {
+                    continue;
+                }
+                for eff in &ch.effects {
+                    self.apply_effect_tx(&mut *tx, thread, eff, ch.revision)
+                        .await?;
+                }
+                let eff_hash = canonical_hash(&ch.effects)?;
+                sqlx::query(
+                    "INSERT OR REPLACE INTO thread_revisions (site_id, home_site, thread_id, revision, committed_at, effects_json, effects_hash)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(ch.revision as i64)
+                .bind(ch.committed_at.to_rfc3339())
+                .bind(to_json(&ch.effects)?)
+                .bind(&eff_hash)
+                .execute(&mut *tx)
+                .await?;
+                cur = ch.revision;
+            }
+
+            let now = now_iso();
+            let next_at = if schedule_more {
+                Some(dt_to_ms(Utc::now()))
+            } else {
+                None
+            };
+            sqlx::query(
+                "UPDATE threads
+                 SET current_revision = $4, sync_state = 'synced',
+                     needs_snapshot = 0, next_sync_at = $5,
+                     sync_generation = sync_generation + 1, last_synced_at = $6
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(cur as i64)
+            .bind(next_at)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            new_rev_out = Some(cur);
+        } else {
+            return Err(FedError::BadRequest(format!("Unknown sync mode '{mode}'")));
+        }
+
+        tx.commit().await?;
+
+        let rev = new_rev_out.unwrap_or(0);
+        if schedule_more {
+            self.notify_sync_catchup();
+        }
+        self.publish_studio_event_with_audience(
+            "thread_sync_updated",
+            None,
+            None,
+            &json!({
+                "homeSite": thread.home_site,
+                "threadId": thread.thread_id,
+                "revision": rev,
+                "syncState": "synced",
+            }),
+            EventAudience::Thread(thread.clone()),
+        );
+        self.notify_wake_admission();
+        Ok(Some(rev))
+    }
+
+    // -----------------------------------------------------------------------
+    // Incoming peer endpoint handlers (`/fed/v1/peer/threads/*`)
+    // -----------------------------------------------------------------------
+
+    /// `POST /fed/v1/peer/threads/invite` (home -> invited site).
+    pub async fn handle_peer_thread_invite(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        let inv_id = op
+            .body
+            .get("invitation_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing invitation_id".into()))?;
+        let invitee_str = op
+            .body
+            .get("invitee")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing invitee".into()))?;
+        let invitee = Address::from_str(invitee_str)
+            .map_err(|e| FedError::BadRequest(format!("Invalid invitee address: {e}")))?;
+        if invitee.site != self.site_id() {
+            return Err(FedError::BadRequest("Invitee does not belong to this site".into()));
+        }
+        let inviter = op
+            .body
+            .get("inviter")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let role = op.body.get("role").and_then(Value::as_str).unwrap_or("read");
+        let title = op
+            .body
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Thread");
+        let expires_at = op.body.get("expires_at").and_then(Value::as_str);
+        let now = now_iso();
+
+        sqlx::query(
+            "INSERT INTO thread_invitations (
+                invitation_id, site_id, home_site, thread_id, thread_title,
+                inviter_address, invitee_address, invitee_site, invitee_account_id,
+                role, status, expires_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12, $12)
+             ON CONFLICT (site_id, home_site, thread_id, invitation_id) DO UPDATE SET
+                thread_title = excluded.thread_title,
+                role = excluded.role,
+                expires_at = excluded.expires_at,
+                updated_at = excluded.updated_at",
+        )
+        .bind(inv_id)
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(title)
+        .bind(inviter)
+        .bind(invitee.as_canonical())
+        .bind(&invitee.site)
+        .bind(invitee.discriminator_id().unwrap_or(""))
+        .bind(role)
+        .bind(expires_at)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                None,
+                json!({ "invitation_id": inv_id, "status": "pending" }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+
+        self.publish_studio_event_with_audience(
+            "invitation_created",
+            None,
+            None,
+            &json!({
+                "invitationId": inv_id,
+                "homeSite": op.thread.home_site,
+                "threadId": op.thread.thread_id,
+                "threadTitle": title,
+                "invitee": invitee.as_canonical(),
+                "inviter": inviter,
+                "role": role,
+                "status": "pending",
+            }),
+            EventAudience::users_or_admin(vec![invitee.as_canonical()]),
+        );
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/decide` (invitee site -> home).
+    pub async fn handle_peer_thread_decide(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.thread.home_site != self.site_id() {
+            return Err(FedError::BadRequest("Not home site for thread".into()));
+        }
+        let actor = op
+            .actor
+            .as_ref()
+            .ok_or_else(|| FedError::BadRequest("Decision requires actor".into()))?;
+        let inv_id = op
+            .body
+            .get("invitation_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing invitation_id".into()))?;
+        let decision = op
+            .body
+            .get("decision")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing decision".into()))?;
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        let row = sqlx::query(
+            "SELECT inviter_address, invitee_site, invitee_account_id, invitee_address, role, status, expires_at
+             FROM thread_invitations
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(inv_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound("Invitation not found".into()))?;
+
+        let status: String = row.try_get("status")?;
+        if status != "pending" {
+            return Err(FedError::conflict(format!(
+                "Invitation already resolved with status '{status}'"
+            )));
+        }
+        let inv_site: String = row.try_get("invitee_site")?;
+        let inv_acc: String = row.try_get("invitee_account_id")?;
+        if inv_site != actor.site || Some(inv_acc.as_str()) != actor.discriminator_id() {
+            return Err(FedError::Forbidden("Actor does not match invitee".into()));
+        }
+
+        let now = now_iso();
+        // Check expiry inside write tx (Finding 17).
+        if let Some(exp_str) = row.try_get::<Option<String>, _>("expires_at")?
+            && let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str)
+            && exp_dt.with_timezone(&Utc) <= Utc::now()
+        {
+            sqlx::query(
+                "UPDATE thread_invitations SET status = 'expired', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(inv_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "rejected",
+                    None,
+                    json!({ "invitation_id": inv_id, "status": "expired", "error": "Invitation expired" }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        if decision == "decline" {
+            sqlx::query(
+                "UPDATE thread_invitations
+                 SET status = 'declined', decided_at = $5, decided_by = $6, updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(inv_id)
+            .bind(&now)
+            .bind(actor.as_canonical())
+            .execute(&mut *tx)
+            .await?;
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "committed",
+                    None,
+                    json!({ "invitation_id": inv_id, "status": "declined" }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+        if decision != "accept" {
+            return Err(FedError::BadRequest("Decision must be 'accept' or 'decline'".into()));
+        }
+
+        // Revalidate inviter still has admin authority on home thread (or site admin) inside tx (Finding 17).
+        let inviter_str: String = row.try_get("inviter_address")?;
+        if let Ok(inviter_addr) = Address::from_str(&inviter_str) {
+            let inviter_role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM thread_memberships
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND LOWER(member_address) = LOWER($4) AND active = 1
+                 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(inviter_addr.as_canonical())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let inviter_is_site_admin: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT is_admin FROM users WHERE site_id = $1 AND LOWER(address) = LOWER($2) AND archived = 0 AND retired = 0",
+            )
+            .bind(self.site_id())
+            .bind(inviter_addr.as_canonical())
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0)
+                != 0;
+            let inviter_ok = inviter_is_site_admin
+                || inviter_role
+                    .as_deref()
+                    .and_then(|r| ThreadRole::from_str(r).ok())
+                    .is_some_and(|r| r.can_admin());
+            if !inviter_ok {
+                let receipt = self
+                    .commit_and_sign_receipt_tx(
+                        &mut *tx,
+                        &op.origin_site,
+                        op.operation_id,
+                        req_hash,
+                        "rejected",
+                        None,
+                        json!({ "invitation_id": inv_id, "error": "Inviter no longer holds admin authority" }),
+                        true,
+                    )
+                    .await?;
+                tx.commit().await?;
+                return Ok(receipt);
+            }
+        }
+
+        let role_str: String = row.try_get("role")?;
+        let invitee_addr: String = row.try_get("invitee_address")?;
+        let member_kind = op
+            .body
+            .get("member_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("human");
+        let membership_id = new_uuid_v4().to_string();
+
+        let next_rev: i64 = sqlx::query_scalar(
+            "SELECT current_revision + 1 FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO thread_memberships (
+                membership_id, site_id, home_site, thread_id, member_address,
+                member_site, member_account_id, member_kind, role, trigger_policy,
+                active, admitted_revision, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'mention', 1, $10, $11, $11)",
+        )
+        .bind(&membership_id)
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(&invitee_addr)
+        .bind(&inv_site)
+        .bind(&inv_acc)
+        .bind(member_kind)
+        .bind(&role_str)
+        .bind(next_rev)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE thread_invitations
+             SET status = 'accepted', decided_at = $5, decided_by = $6, membership_id = $7, updated_at = $5
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(inv_id)
+        .bind(&now)
+        .bind(actor.as_canonical())
+        .bind(&membership_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let change = self
+            .append_home_revision_tx(
+                &mut *tx,
+                &op.thread,
+                vec![RevisionEffect {
+                    collection: "memberships".into(),
+                    key: membership_id.clone(),
+                    value: json!({
+                        "membership_id": membership_id,
+                        "member_address": invitee_addr,
+                        "member_site": inv_site,
+                        "member_account_id": inv_acc,
+                        "member_kind": member_kind,
+                        "role": role_str,
+                        "trigger_policy": "mention",
+                        "active": true,
+                        "admitted_revision": next_rev,
+                        "revoked_revision": null,
+                        "created_at": now,
+                        "updated_at": now,
+                    }),
+                }],
+                &[],
+            )
+            .await?;
+
+        if change.revision as i64 != next_rev {
+            sqlx::query(
+                "UPDATE thread_memberships SET admitted_revision = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&membership_id)
+            .bind(change.revision as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                Some(change.revision),
+                json!({
+                    "invitation_id": inv_id,
+                    "status": "accepted",
+                    "membership_id": membership_id,
+                }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+        self.notify_outbox();
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/sync` (member site -> home).
+    /// Uses a consistent read transaction, bounded delta pages, and signs OUTSIDE the transaction (Finding 25).
+    pub async fn handle_peer_thread_sync(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.thread.home_site != self.site_id() {
+            return Err(FedError::BadRequest("Not home site for thread".into()));
+        }
+
+        let mut tx = self.db.pool().begin().await?;
+        if !self
+            .site_has_active_membership_tx(&mut *tx, &op.thread, &op.origin_site)
+            .await?
+        {
+            return Err(FedError::Forbidden(format!(
+                "Site '{}' has no active membership on thread {}",
+                op.origin_site, op.thread
+            )));
+        }
+
+        let after_rev = op.body.get("after_revision").and_then(Value::as_u64);
+        let result = if let Some(after) = after_rev {
+            let current_rev: i64 = sqlx::query_scalar(
+                "SELECT current_revision FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| FedError::NotFound("Thread not found".into()))?;
+
+            let rows = sqlx::query(
+                "SELECT revision, committed_at, effects_json
+                 FROM thread_revisions
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND revision > $4
+                 ORDER BY revision ASC
+                 LIMIT $5",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(after as i64)
+            .bind(DELTA_PAGE_LIMIT + 1)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let has_more = (rows.len() as i64) > DELTA_PAGE_LIMIT;
+            let page_rows = if has_more {
+                &rows[..DELTA_PAGE_LIMIT as usize]
+            } else {
+                &rows[..]
+            };
+
+            let mut expected = after + 1;
+            let mut contiguous = true;
+            let mut changes = Vec::with_capacity(page_rows.len());
+            for r in page_rows {
+                let rev = r.try_get::<i64, _>("revision")? as u64;
+                if rev != expected {
+                    contiguous = false;
+                    break;
+                }
+                expected += 1;
+                let ts_str: String = r.try_get("committed_at")?;
+                let committed_at = DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let effects: Vec<RevisionEffect> =
+                    serde_json::from_str(&r.try_get::<String, _>("effects_json")?)
+                        .map_err(|e| FedError::Internal(e.into()))?;
+                changes.push(RevisionChange {
+                    revision: rev,
+                    committed_at,
+                    effects,
+                });
+            }
+
+            if contiguous && (after as i64) <= current_rev {
+                json!({
+                    "mode": "delta",
+                    "after_revision": after,
+                    "revision": current_rev as u64,
+                    "has_more": has_more,
+                    "changes": changes,
+                })
+            } else {
+                self.build_thread_snapshot_tx(&mut *tx, &op.thread).await?
+            }
+        } else {
+            self.build_thread_snapshot_tx(&mut *tx, &op.thread).await?
+        };
+
+        // End read transaction BEFORE ML-DSA-44 signing.
+        tx.commit().await?;
+
+        let rev = result.get("revision").and_then(Value::as_u64);
+        self.identity
+            .sign_thread_receipt(ThreadReceiptPayload {
+                version: PROTOCOL_VERSION,
+                operation_id: op.operation_id,
+                origin_site: self.site_id().to_owned(),
+                destination_site: op.origin_site,
+                request_hash: req_hash.to_owned(),
+                status: "committed".into(),
+                revision: rev,
+                result,
+            })
+            .map_err(FedError::from)
+    }
+
+    /// `POST /fed/v1/peer/threads/changes` (home -> member site).
+    pub async fn handle_peer_thread_changes(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.origin_site != op.thread.home_site {
+            return Err(FedError::Forbidden(
+                "Only thread home site may push /threads/changes".into(),
+            ));
+        }
+
+        let final_revocation = op
+            .body
+            .get("final_revocation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let changes: Vec<RevisionChange> = serde_json::from_value(
+            op.body.get("changes").cloned().unwrap_or_else(|| json!([])),
+        )
+        .map_err(|e| FedError::BadRequest(format!("Invalid changes payload: {e}")))?;
+
+        let mut needs_resync = false;
+        let mut applied_rev: Option<u64> = None;
+        let mut stale_revocation_ignored = false;
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        if final_revocation {
+            let max_rev = changes.iter().map(|c| c.revision).max().unwrap_or(0);
+            // Ignore stale final_revocation if a newer local admission exists (Finding 17).
+            let max_active_adm: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(admitted_revision) FROM thread_memberships
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND member_site = $1 AND active = 1",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            if let Some(adm_rev) = max_active_adm
+                && adm_rev as u64 > max_rev
+            {
+                stale_revocation_ignored = true;
+                applied_rev = Some(adm_rev as u64);
+            } else {
+                for ch in &changes {
+                    for eff in &ch.effects {
+                        self.apply_effect_tx(&mut *tx, &op.thread, eff, ch.revision)
+                            .await?;
+                    }
+                    applied_rev = Some(ch.revision);
+                }
+                sqlx::query(
+                    "UPDATE threads
+                     SET sync_state = 'revoked',
+                         revoked_revision = MAX(COALESCE(revoked_revision, 0), $4),
+                         current_revision = MAX(current_revision, $4),
+                         sync_generation = sync_generation + 1,
+                         needs_snapshot = 0, next_sync_at = NULL
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(max_rev as i64)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else {
+            let cur_row = sqlx::query(
+                "SELECT current_revision, sync_state FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let (cur_rev, cur_state): (Option<i64>, Option<String>) = match cur_row {
+                Some(r) => (
+                    Some(r.try_get("current_revision")?),
+                    Some(r.try_get("sync_state")?),
+                ),
+                None => (None, None),
+            };
+            if cur_state.as_deref() == Some("revoked") {
+                let receipt = self
+                    .commit_and_sign_receipt_tx(
+                        &mut *tx,
+                        &op.origin_site,
+                        op.operation_id,
+                        req_hash,
+                        "committed",
+                        cur_rev.map(|r| r as u64),
+                        json!({
+                            "needs_resync": false,
+                            "final_revocation": false,
+                            "ignored_while_revoked": true,
+                        }),
+                        true,
+                    )
+                    .await?;
+                tx.commit().await?;
+                return Ok(receipt);
+            }
+
+            // Validate whole batch before applying.
+            let mut local_rev = cur_rev.unwrap_or(0) as u64;
+            for ch in &changes {
+                if ch.revision <= local_rev {
+                    let existing_hash: Option<String> = sqlx::query_scalar(
+                        "SELECT effects_hash FROM thread_revisions
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND revision = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(ch.revision as i64)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(h) = existing_hash
+                        && h != canonical_hash(&ch.effects)?
+                    {
+                        needs_resync = true;
+                        break;
+                    }
+                    continue;
+                }
+                if ch.revision != local_rev + 1 {
+                    needs_resync = true;
+                    break;
+                }
+                local_rev = ch.revision;
+            }
+
+            if needs_resync {
+                sqlx::query(
+                    "UPDATE threads SET needs_snapshot = 1, next_sync_at = $4
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(dt_to_ms(Utc::now()))
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let mut cur = cur_rev.unwrap_or(0) as u64;
+                for ch in &changes {
+                    if ch.revision <= cur {
+                        applied_rev = Some(cur);
+                        continue;
+                    }
+                    for eff in &ch.effects {
+                        self.apply_effect_tx(&mut *tx, &op.thread, eff, ch.revision)
+                            .await?;
+                    }
+                    let eff_hash = canonical_hash(&ch.effects)?;
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO thread_revisions (site_id, home_site, thread_id, revision, committed_at, effects_json, effects_hash)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(ch.revision as i64)
+                    .bind(ch.committed_at.to_rfc3339())
+                    .bind(to_json(&ch.effects)?)
+                    .bind(&eff_hash)
+                    .execute(&mut *tx)
+                    .await?;
+                    cur = ch.revision;
+                    applied_rev = Some(cur);
+                }
+                if let Some(r) = applied_rev {
+                    let now = now_iso();
+                    sqlx::query(
+                        "UPDATE threads
+                         SET current_revision = $4, sync_state = 'synced',
+                             sync_generation = sync_generation + 1, last_synced_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(r as i64)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                applied_rev,
+                json!({
+                    "needs_resync": needs_resync,
+                    "final_revocation": final_revocation && !stale_revocation_ignored,
+                    "stale_revocation_ignored": stale_revocation_ignored,
+                }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+
+        if needs_resync {
+            self.notify_sync_catchup();
+        } else {
+            self.publish_studio_event_with_audience(
+                "thread_sync_updated",
+                None,
+                None,
+                &json!({
+                    "homeSite": op.thread.home_site,
+                    "threadId": op.thread.thread_id,
+                    "revision": applied_rev,
+                    "finalRevocation": final_revocation && !stale_revocation_ignored,
+                }),
+                EventAudience::Thread(op.thread.clone()),
+            );
+            if !final_revocation || stale_revocation_ignored {
+                self.notify_wake_admission();
+            }
+        }
+
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/wake` (home -> executing site).
+    pub async fn handle_peer_thread_wake(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.origin_site != op.thread.home_site {
+            return Err(FedError::Forbidden(
+                "Only thread home site may deliver /threads/wake".into(),
+            ));
+        }
+
+        let wake_id_str = op
+            .body
+            .get("wake_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing wake_id".into()))?;
+        let wake_id = parse_uuid(wake_id_str)?;
+        let target_membership_id = op
+            .body
+            .get("target_membership_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing target_membership_id".into()))?;
+        let target_address = op
+            .body
+            .get("target_address")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing target_address".into()))?;
+        let target_addr = Address::from_str(target_address)
+            .map_err(|e| FedError::BadRequest(format!("Invalid target_address: {e}")))?;
+        if target_addr.site != self.site_id() {
+            return Err(FedError::Forbidden(
+                "Wake target_address does not belong to this site".into(),
+            ));
+        }
+
+        let wake_mode = op
+            .body
+            .get("wake_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("thread_wake");
+        let trigger_post_seq = op.body.get("trigger_post_seq").and_then(Value::as_i64);
+        if wake_mode == "thread_wake" && trigger_post_seq.is_none() {
+            return Err(FedError::BadRequest(
+                "Ordinary thread_wake requires trigger_post_seq".into(),
+            ));
+        }
+        let min_revision = op.body.get("min_revision").and_then(Value::as_u64).unwrap_or(0);
+        let requester_address = op
+            .body
+            .get("requester_address")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let hop_depth = op.body.get("hop_depth").and_then(Value::as_i64).unwrap_or(0);
+        let expires_at = op.body.get("expires_at").and_then(Value::as_i64);
+        let now_ms = dt_to_ms(Utc::now());
+        if let Some(exp) = expires_at
+            && exp <= now_ms
+        {
+            return Err(FedError::conflict("Wake has already expired"));
+        }
+        let request_payload_json = op
+            .body
+            .get("payload")
+            .map(to_json)
+            .transpose()?
+            .unwrap_or_else(|| "{}".into());
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        // Verify local agent exists and is bound to this exact ThreadRef (Finding 7).
+        let agent_ok: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM agents
+             WHERE site_id = $1 AND LOWER(address) = LOWER($2)
+               AND home_site = $3 AND thread_id = $4 AND archived = 0 AND retired = 0",
+        )
+        .bind(self.site_id())
+        .bind(target_addr.as_canonical())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if agent_ok.is_none() {
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "rejected",
+                    None,
+                    json!({ "error": "Target agent is missing, inactive, or not bound to this thread" }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO thread_wakes (
+                wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+                executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
+                hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
+                status, expires_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, '{}', 'waiting', $15, $16, $16)",
+        )
+        .bind(wake_id.to_string())
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(target_membership_id)
+        .bind(target_addr.as_canonical())
+        .bind(self.site_id())
+        .bind(trigger_post_seq)
+        .bind(min_revision as i64)
+        .bind(wake_mode)
+        .bind(requester_address)
+        .bind(hop_depth)
+        .bind(&request_payload_json)
+        .bind(sha256_hex(request_payload_json.as_bytes()))
+        .bind(expires_at)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                Some(min_revision),
+                json!({ "wake_id": wake_id, "deduplicated": inserted.rows_affected() == 0 }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+
+        let local_rev: i64 = sqlx::query_scalar(
+            "SELECT current_revision FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .unwrap_or(0);
+
+        if (local_rev as u64) < min_revision {
+            let _ = sqlx::query(
+                "UPDATE threads SET next_sync_at = $4
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(now_ms)
+            .execute(self.db.pool())
+            .await;
+            self.notify_sync_catchup();
+        }
+        self.notify_wake_admission();
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/control` (home -> executing site).
+    pub async fn handle_peer_thread_control(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.origin_site != op.thread.home_site {
+            return Err(FedError::Forbidden(
+                "Only thread home site may send /threads/control".into(),
+            ));
+        }
+        let wake_id = op
+            .body
+            .get("wake_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing wake_id".into()))?;
+        let action = op
+            .body
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing action".into()))?;
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        let now_ms = dt_to_ms(Utc::now());
+        match action {
+            "cancel" => {
+                let reason = op
+                    .body
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Cancelled by home site");
+                sqlx::query(
+                    "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                       AND status IN ('held', 'waiting', 'admitted')",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE turns SET cancel_requested_at = $5, cancel_reason = $6, updated_at = $5,
+                         status = CASE WHEN status IN ('queued', 'reconciling') THEN 'cancelled' ELSE status END,
+                         finished_at = CASE WHEN status IN ('queued', 'reconciling') THEN $5 ELSE finished_at END
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                       AND status IN ('queued', 'claimed', 'running', 'reconciling')",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .bind(now_ms)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                       AND status = 'pending'",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+            "steer" => {
+                // Verify supports_steer, load exact post text from thread_posts, deduplicate, and suppress ordinary wake (Finding 28).
+                let post_seq = op
+                    .body
+                    .get("post_seq")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| FedError::BadRequest("Steer requires post_seq".into()))?;
+                let requested_by = op
+                    .body
+                    .get("requested_by")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let post_body: String = sqlx::query_scalar(
+                    "SELECT body FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(post_seq)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    FedError::conflict(format!("Committed post #{post_seq} not yet synced for steer"))
+                })?;
+
+                let Some(trow) = sqlx::query(
+                    "SELECT id, current_attempt_id, membership_id FROM turns
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND wake_id = $4 AND status IN ('claimed', 'running')",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                else {
+                    return Err(FedError::conflict("No active turn for steer"));
+                };
+                let turn_id: String = trow.try_get("id")?;
+                let target_mid: String = trow.try_get("membership_id")?;
+                let att_id = trow
+                    .try_get::<Option<String>, _>("current_attempt_id")?
+                    .ok_or_else(|| FedError::conflict("Turn has no active attempt"))?;
+                let supports_steer: i64 = sqlx::query_scalar(
+                    "SELECT supports_steer FROM turn_attempts WHERE id = $1",
+                )
+                .bind(&att_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(0);
+                if supports_steer == 0 {
+                    return Err(FedError::conflict("Active attempt does not support steering"));
+                }
+                let dup: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM turn_steers WHERE attempt_id = $1 AND post_seq = $2 LIMIT 1",
+                )
+                .bind(&att_id)
+                .bind(post_seq)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if dup.is_none() {
+                    let next_seq: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(MAX(steer_seq), 0) + 1 FROM turn_steers WHERE attempt_id = $1",
+                    )
+                    .bind(&att_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO turn_steers (id, site_id, turn_id, attempt_id, steer_seq, post_seq, instruction, requested_by, created_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    )
+                    .bind(new_uuid_v4().to_string())
+                    .bind(self.site_id())
+                    .bind(&turn_id)
+                    .bind(&att_id)
+                    .bind(next_seq)
+                    .bind(post_seq)
+                    .bind(&post_body)
+                    .bind(requested_by)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE thread_wakes SET status = 'cancelled', final_summary = 'Delivered via mid-turn steer', updated_at = $6
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND trigger_post_seq = $4 AND target_membership_id = $5
+                       AND wake_mode = 'thread_wake' AND status IN ('held', 'waiting')",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(post_seq)
+                .bind(&target_mid)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+            "reconcile" => {
+                let outcome = op
+                    .body
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("uncertain");
+                let summary = op.body.get("summary").and_then(Value::as_str);
+                sqlx::query(
+                    "UPDATE turns SET status = $5, outcome_summary = COALESCE($6, outcome_summary),
+                         finished_at = $7, updated_at = $7
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND wake_id = $4 AND status = 'reconciling'",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .bind(outcome)
+                .bind(summary)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+            other => {
+                return Err(FedError::BadRequest(format!(
+                    "Unknown control action '{other}'"
+                )));
+            }
+        }
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                None,
+                json!({ "wake_id": wake_id, "action": action }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/workers` (requester's site -> home, or home -> resource site) (Finding 18).
+    pub async fn handle_peer_thread_workers(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        let requester_str = op
+            .actor
+            .as_ref()
+            .map(|a| a.as_canonical())
+            .or_else(|| {
+                op.body
+                    .get("requester")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        let requester = Address::from_str(&requester_str).ok();
+        let site_filter = op.body.get("site_filter").and_then(Value::as_str);
+
+        let catalog = if op.thread.home_site == self.site_id() && op.origin_site != self.site_id() {
+            // Requester's site querying home: verify active membership and forward to paired resource sites.
+            let mut rtx = self.db.pool().begin().await?;
+            let has_mem = self
+                .site_has_active_membership_tx(&mut *rtx, &op.thread, &op.origin_site)
+                .await?;
+            if let (Some(mid), Some(req_addr)) = (op.membership_id, requester.as_ref()) {
+                let _ = self
+                    .require_active_membership_tx(&mut *rtx, &op.thread, mid, req_addr)
+                    .await?;
+            } else if !has_mem {
+                return Err(FedError::Forbidden(
+                    "Origin site has no active membership on thread".into(),
+                ));
+            }
+            rtx.commit().await?;
+
+            let req_addr = requester
+                .as_ref()
+                .ok_or_else(|| FedError::BadRequest("Missing requester for worker catalog".into()))?;
+            let mut entries: Vec<Value> = self
+                .build_local_worker_catalog_for_requester(Some(req_addr), site_filter)
+                .await?
+                .into_iter()
+                .filter_map(|e| serde_json::to_value(e).ok())
+                .collect();
+            if site_filter.is_none_or(|s| s != self.site_id()) {
+                let peer_ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT remote_site_id FROM site_pins WHERE site_id = $1",
+                )
+                .bind(self.site_id())
+                .fetch_all(self.db.pool())
+                .await
+                .unwrap_or_default();
+                for peer_site in peer_ids {
+                    if peer_site == self.site_id()
+                        || site_filter.is_some_and(|s| s != peer_site)
+                    {
+                        continue;
+                    }
+                    let fwd = ThreadOpPayload {
+                        version: PROTOCOL_VERSION,
+                        operation_id: new_uuid_v4(),
+                        origin_site: self.site_id().to_owned(),
+                        destination_site: peer_site.clone(),
+                        thread: op.thread.clone(),
+                        actor: Some(req_addr.clone()),
+                        membership_id: None,
+                        kind: "workers".into(),
+                        issued_at: Utc::now(),
+                        body: json!({
+                            "requester": req_addr.as_canonical(),
+                            "site_filter": peer_site,
+                        }),
+                    };
+                    if let Ok(signed) = self.identity.sign_thread_op(fwd)
+                        && let Ok(receipt) = self.send_signed_peer_op("/threads/workers", &signed).await
+                        && let Some(arr) = receipt.payload.result.get("workers").and_then(Value::as_array)
+                    {
+                        entries.extend(arr.iter().cloned());
+                    }
+                }
+            }
+            entries
+        } else if op.origin_site == op.thread.home_site {
+            // Home querying resource site: return requester-filtered local catalog without write lock.
+            self.build_local_worker_catalog_for_requester(requester.as_ref(), site_filter)
+                .await?
+                .into_iter()
+                .filter_map(|e| serde_json::to_value(e).ok())
+                .collect()
+        } else {
+            return Err(FedError::Forbidden(
+                "Only thread home site may query resource-site worker catalogs".into(),
+            ));
+        };
+
+        self.identity
+            .sign_thread_receipt(ThreadReceiptPayload {
+                version: PROTOCOL_VERSION,
+                operation_id: op.operation_id,
+                origin_site: self.site_id().to_owned(),
+                destination_site: op.origin_site,
+                request_hash: req_hash.to_owned(),
+                status: "committed".into(),
+                revision: None,
+                result: json!({ "workers": catalog }),
+            })
+            .map_err(FedError::from)
+    }
+
+    /// `POST /fed/v1/peer/threads/provision` (home -> resource site) (Finding 18, 25).
+    pub async fn handle_peer_thread_provision(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.origin_site != op.thread.home_site {
+            return Err(FedError::Forbidden(
+                "Only thread home site may request agent provisioning".into(),
+            ));
+        }
+
+        let request_id = op
+            .body
+            .get("request_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing request_id".into()))?;
+        let harness = op
+            .body
+            .get("harness")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing harness".into()))?;
+        let model = op.body.get("model").and_then(Value::as_str).unwrap_or("");
+        let reasoning_effort = op
+            .body
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sandbox_mode = op
+            .body
+            .get("sandbox_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("workspace-write");
+        let requested_name = op
+            .body
+            .get("requested_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requester_addr = op
+            .body
+            .get("requester")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // Read local worker catalog OUTSIDE the write transaction (Finding 25).
+        let catalog = self.build_local_worker_catalog(Some(self.site_id())).await?;
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        // Re-check idempotent provisioning by request_id FIRST.
+        if let Some(existing) = sqlx::query(
+            "SELECT address, worker_address, harness FROM agents
+             WHERE site_id = $1 AND provision_request_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "committed",
+                    None,
+                    json!({
+                        "request_id": request_id,
+                        "agent_address": existing.try_get::<String, _>("address")?,
+                        "worker_address": existing.try_get::<String, _>("worker_address")?,
+                        "harness": existing.try_get::<String, _>("harness")?,
+                        "deduplicated": true,
+                    }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        // Enforce requester policy on target worker resource (Finding 18).
+        let worker_addr = format!("{harness}@{}", self.site_id());
+        if let (Ok(req_a), Ok(w_a)) = (Address::from_str(requester_addr), Address::from_str(&worker_addr)) {
+            let (dec, _) = self
+                .evaluate_single_resource_policy_tx(&mut *tx, &w_a, &req_a, req_a.site == self.site_id())
+                .await?;
+            if let AgentAccessDecision::Reject { reason } = dec {
+                let receipt = self
+                    .commit_and_sign_receipt_tx(
+                        &mut *tx,
+                        &op.origin_site,
+                        op.operation_id,
+                        req_hash,
+                        "rejected",
+                        None,
+                        json!({ "request_id": request_id, "error": reason }),
+                        true,
+                    )
+                    .await?;
+                tx.commit().await?;
+                return Ok(receipt);
+            }
+        }
+
+        let cap_err = match catalog.iter().find(|w| w.harness.eq_ignore_ascii_case(harness)) {
+            None => Some(format!("Worker harness '{harness}' is not available on {}", self.site_id())),
+            Some(w) if w.models_loading => Some(format!("Worker '{harness}' models are still loading")),
+            Some(w) if !w.allowed_permissions.iter().any(|p| p == sandbox_mode) => Some(format!(
+                "Permission '{sandbox_mode}' exceeds allowed ceiling for '{harness}'"
+            )),
+            Some(w) if !model.is_empty() && !w.models.is_empty() && !w.models.iter().any(|m| m.id == model) => {
+                Some(format!("Model '{model}' is not advertised by '{harness}'"))
+            }
+            Some(w) if !reasoning_effort.is_empty() => {
+                w.models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .and_then(|mspec| {
+                        if !mspec.reasoning_efforts.is_empty()
+                            && !mspec.reasoning_efforts.iter().any(|e| e == reasoning_effort)
+                        {
+                            Some(format!(
+                                "Reasoning effort '{reasoning_effort}' is not supported by model '{model}'"
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+            }
+            Some(_) => None,
+        };
+        if let Some(reason) = cap_err {
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "rejected",
+                    None,
+                    json!({ "request_id": request_id, "error": reason }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        let agent_id = new_uuid_v4();
+        let raw_name = requested_name
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{harness}-{}", &agent_id.simple().to_string()[..6]));
+        let agent_addr = Address::with_id(&raw_name, &agent_id, self.site_id())
+            .map_err(|e| FedError::with_code(400, "invalid_name", e.to_string(), None))?;
+
+        let taken: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM users WHERE site_id = $1 AND lower(name) = lower($2))
+                  + (SELECT COUNT(*) FROM agents WHERE site_id = $1 AND lower(name) = lower($2))",
+        )
+        .bind(self.site_id())
+        .bind(&raw_name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken > 0 {
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "rejected",
+                    None,
+                    json!({ "code": "name_taken", "error": format!("Name '{raw_name}' is already taken") }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        let now = now_iso();
+        let binding = to_json(&json!({
+            "session_id": "",
+            "harness": harness,
+            "worker_id": "",
+            "permission": sandbox_mode,
+        }))?;
+
+        sqlx::query(
+            "INSERT INTO agents (
+                address, site_id, agent_id, name, display_name, home_site, thread_id,
+                worker_address, harness, model, reasoning_effort, sandbox_mode,
+                permission_policy_version, permission_updated_at, creator_address,
+                provision_request_id, harness_binding_json, archived, retired, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, $15, 0, 0, $16, $16)",
+        )
+        .bind(agent_addr.as_canonical())
+        .bind(self.site_id())
+        .bind(agent_id.hyphenated().to_string())
+        .bind(&raw_name)
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(&worker_addr)
+        .bind(harness)
+        .bind(model)
+        .bind(reasoning_effort)
+        .bind(sandbox_mode)
+        .bind(dt_to_ms(Utc::now()))
+        .bind(requester_addr)
+        .bind(request_id)
+        .bind(&binding)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        crate::federation::workspace_fs::ensure_thread_workspace_tx(
+            &mut *tx,
+            self.site_id(),
+            &op.thread,
+        )
+        .await?;
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                None,
+                json!({
+                    "request_id": request_id,
+                    "agent_address": agent_addr.as_canonical(),
+                    "worker_address": worker_addr,
+                    "harness": harness,
+                }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/run` (executing site -> home) (Findings 15, 16, 19, 21).
+    pub async fn handle_peer_thread_run(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.thread.home_site != self.site_id() {
+            return Err(FedError::BadRequest("Not home site for thread".into()));
+        }
+        let wake_id_str = op
+            .body
+            .get("wake_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing wake_id".into()))?;
+        let is_final = op.body.get("final").and_then(Value::as_bool).unwrap_or(false);
+        let run_seq = op.body.get("run_seq").and_then(Value::as_i64);
+        let status = op
+            .body
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("running");
+        let summary = op.body.get("summary").and_then(Value::as_str).unwrap_or("");
+        let final_text = op.body.get("final_text").and_then(Value::as_str).unwrap_or("");
+        let attachments: Vec<AttachmentManifest> = op
+            .body
+            .get("attachments")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        if is_final && status == "completed" && !attachments.is_empty() {
+            Self::reject_raw_secret_uris(final_text)?;
+            // Fetch/verify attachments NOT yet published in this thread outside write lock (Finding 21).
+            for att in &attachments {
+                let sha = att.sha256.trim().to_ascii_lowercase();
+                let published_here: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM blob_post_refs
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4 LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&sha)
+                .fetch_optional(self.db.pool())
+                .await?;
+                if published_here.is_none() {
+                    self.fetch_blob_from_peer_for_thread(
+                        &op.origin_site,
+                        &op.thread,
+                        Some(op.operation_id),
+                        &sha,
+                        att.size_bytes,
+                        Some(&att.media_type),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        let outcome_hash = if is_final {
+            Some(sha256_hex(
+                format!("{status}|{final_text}|{summary}|{}", to_json(&attachments)?).as_bytes(),
+            ))
+        } else {
+            None
+        };
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        let wrow = sqlx::query(
+            "SELECT target_membership_id, target_address, executing_site, trigger_post_seq,
+                    hop_depth, status, final_publication_status, final_post_seq,
+                    final_outcome_hash, last_run_seq
+             FROM thread_wakes
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(wake_id_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound("Wake not found at home".into()))?;
+
+        let exec_site: String = wrow.try_get("executing_site")?;
+        if exec_site != op.origin_site {
+            return Err(FedError::Forbidden(
+                "Run update origin_site does not match wake executing_site".into(),
+            ));
+        }
+
+        let target_mid: String = wrow.try_get("target_membership_id")?;
+        if let Some(op_mid) = op.membership_id
+            && op_mid.to_string() != target_mid
+        {
+            return Err(FedError::Forbidden(
+                "Run update membership_id does not match wake target_membership_id".into(),
+            ));
+        }
+
+        let cur_status: String = wrow.try_get("status")?;
+        let target_addr: String = wrow.try_get("target_address")?;
+        let trigger_seq: Option<i64> = wrow.try_get("trigger_post_seq")?;
+        let hop_depth: i64 = wrow.try_get("hop_depth")?;
+        let prev_outcome_hash: Option<String> = wrow.try_get("final_outcome_hash")?;
+        let last_run_seq: i64 = wrow.try_get("last_run_seq")?;
+
+        // Enforce monotonic run_seq when provided.
+        if !is_final
+            && let Some(rseq) = run_seq
+            && rseq <= last_run_seq
+        {
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "committed",
+                    None,
+                    json!({ "wake_id": wake_id_str, "stale_run_seq_ignored": true }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        // First terminal decision at the home wins; reject conflicting final outcome hashes (Finding 19).
+        if matches!(
+            cur_status.as_str(),
+            "completed" | "failed" | "cancelled" | "rejected" | "expired"
+        ) {
+            if is_final
+                && let (Some(prev), Some(inc)) = (prev_outcome_hash.as_deref(), outcome_hash.as_deref())
+                && !prev.is_empty()
+                && prev != inc
+            {
+                let receipt = self
+                    .commit_and_sign_receipt_tx(
+                        &mut *tx,
+                        &op.origin_site,
+                        op.operation_id,
+                        req_hash,
+                        "rejected",
+                        None,
+                        json!({
+                            "wake_id": wake_id_str,
+                            "code": "outcome_conflict",
+                            "error": "Wake already finalized with a different outcome",
+                        }),
+                        true,
+                    )
+                    .await?;
+                tx.commit().await?;
+                return Ok(receipt);
+            }
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "committed",
+                    None,
+                    json!({
+                        "wake_id": wake_id_str,
+                        "status": cur_status,
+                        "publication_status": wrow.try_get::<Option<String>, _>("final_publication_status")?,
+                        "seq": wrow.try_get::<Option<i64>, _>("final_post_seq")?,
+                    }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        let mut published_seq: Option<i64> = None;
+        let mut pub_status: Option<&'static str> = None;
+        let mut rev_out: Option<u64> = None;
+        let mut replacement_membership_id: Option<String> = None;
+        let now_ms = dt_to_ms(Utc::now());
+
+        if let Some(replace_req) = op.body.get("replace_agent_request").and_then(Value::as_object) {
+            let new_addr_str = replace_req
+                .get("replacement_address")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    FedError::BadRequest("replace_agent_request missing replacement_address".into())
+                })?;
+            let new_addr = Address::from_str(new_addr_str)
+                .map_err(|e| FedError::BadRequest(format!("Invalid replacement_address: {e}")))?;
+            let new_id = new_addr.discriminator_id().ok_or_else(|| {
+                FedError::BadRequest("replacement_address must be an account".into())
+            })?;
+            if new_addr.site != exec_site {
+                return Err(FedError::Forbidden(
+                    "Replacement agent must belong to executing_site".into(),
+                ));
+            }
+            let old_mem_row = sqlx::query(
+                "SELECT role, trigger_policy, active FROM thread_memberships
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&target_mid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(om) = old_mem_row else {
+                return Err(FedError::Forbidden("Original membership missing".into()));
+            };
+            if om.try_get::<i64, _>("active")? == 0 {
+                let receipt = self
+                    .commit_and_sign_receipt_tx(
+                        &mut *tx,
+                        &op.origin_site,
+                        op.operation_id,
+                        req_hash,
+                        "rejected",
+                        None,
+                        json!({ "error": "Membership revoked before session_lost replacement" }),
+                        true,
+                    )
+                    .await?;
+                tx.commit().await?;
+                return Ok(receipt);
+            }
+            let role_str: String = om.try_get("role")?;
+            let trigger_policy: String = om.try_get("trigger_policy")?;
+            let now_r = now_iso();
+            let new_mid = new_uuid_v4().to_string();
+
+            sqlx::query(
+                "UPDATE thread_memberships SET active = 0, updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&target_mid)
+            .bind(&now_r)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO thread_memberships (
+                    membership_id, site_id, home_site, thread_id, member_address,
+                    member_site, member_account_id, member_kind, role, trigger_policy,
+                    active, admitted_revision, created_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent', $8, $9, 1, 0, $10, $10)",
+            )
+            .bind(&new_mid)
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(new_addr.as_canonical())
+            .bind(&new_addr.site)
+            .bind(new_id)
+            .bind(&role_str)
+            .bind(&trigger_policy)
+            .bind(&now_r)
+            .execute(&mut *tx)
+            .await?;
+
+            // Charge session_recovery_count ONLY to the affected wake_id (Finding 19).
+            sqlx::query(
+                "UPDATE thread_wakes
+                 SET target_membership_id = $5, target_address = $6,
+                     session_recovery_count = session_recovery_count + 1, updated_at = $7
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(wake_id_str)
+            .bind(&new_mid)
+            .bind(new_addr.as_canonical())
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+
+            // Transfer other pending wakes WITHOUT incrementing recovery count.
+            sqlx::query(
+                "UPDATE thread_wakes
+                 SET target_membership_id = $5, target_address = $6, updated_at = $7
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND target_membership_id = $4 AND wake_id != $8
+                   AND status IN ('held', 'waiting', 'admitted')",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&target_mid)
+            .bind(&new_mid)
+            .bind(new_addr.as_canonical())
+            .bind(now_ms)
+            .bind(wake_id_str)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE threads SET summary_agent = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND summary_agent = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&target_addr)
+            .bind(new_addr.as_canonical())
+            .execute(&mut *tx)
+            .await?;
+
+            let change = self
+                .append_home_revision_tx(
+                    &mut *tx,
+                    &op.thread,
+                    vec![
+                        RevisionEffect {
+                            collection: "memberships".into(),
+                            key: target_mid.clone(),
+                            value: Value::Null,
+                        },
+                        RevisionEffect {
+                            collection: "memberships".into(),
+                            key: new_mid.clone(),
+                            value: json!({
+                                "membership_id": new_mid,
+                                "member_address": new_addr.as_canonical(),
+                                "member_site": new_addr.site,
+                                "member_account_id": new_id,
+                                "member_kind": "agent",
+                                "role": role_str,
+                                "trigger_policy": trigger_policy,
+                                "active": true,
+                                "admitted_revision": 0,
+                                "revoked_revision": null,
+                                "created_at": now_r,
+                                "updated_at": now_r,
+                            }),
+                        },
+                    ],
+                    &[],
+                )
+                .await?;
+            sqlx::query(
+                "UPDATE thread_memberships SET admitted_revision = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&new_mid)
+            .bind(change.revision as i64)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE thread_memberships SET revoked_revision = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&target_mid)
+            .bind(change.revision as i64)
+            .execute(&mut *tx)
+            .await?;
+            rev_out = Some(change.revision);
+            replacement_membership_id = Some(new_mid);
+        } else if is_final && status == "completed" {
+            let mem_active: i64 = sqlx::query_scalar(
+                "SELECT active FROM thread_memberships
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(&target_mid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0);
+            let thread_status: String = sqlx::query_scalar(
+                "SELECT status FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_else(|| "closed".into());
+
+            if mem_active == 0 || thread_status != "open" {
+                pub_status = Some("rejected");
+                sqlx::query(
+                    "UPDATE thread_wakes
+                     SET status = 'cancelled', final_publication_status = 'rejected',
+                         final_summary = $5, final_outcome_hash = $6, updated_at = $7
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id_str)
+                .bind("Membership revoked or thread closed before publication")
+                .bind(&outcome_hash)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let trimmed = final_text.trim();
+                let is_silent = (trimmed.is_empty() || trimmed == "[NO_REPLY]") && attachments.is_empty();
+                if is_silent {
+                    pub_status = Some("silent");
+                    sqlx::query(
+                        "UPDATE thread_wakes
+                         SET status = 'completed', final_publication_status = 'silent',
+                             final_summary = $5, final_outcome_hash = $6, updated_at = $7
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(wake_id_str)
+                    .bind(summary)
+                    .bind(&outcome_hash)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    let author = Address::from_str(&target_addr)
+                        .map_err(|e| FedError::BadRequest(e.to_string()))?;
+                    let (seq, rev, _wakes) = self
+                        .commit_home_post_tx(
+                            &mut *tx,
+                            &op.thread,
+                            &author,
+                            trigger_seq,
+                            final_text,
+                            &attachments,
+                            Some(wake_id_str),
+                            (hop_depth + 1) as u32,
+                            false,
+                            None,
+                            vec![],
+                        )
+                        .await?;
+                    published_seq = Some(seq);
+                    pub_status = Some("committed");
+                    rev_out = Some(rev);
+                    sqlx::query(
+                        "UPDATE thread_wakes
+                         SET status = 'completed', final_publication_status = 'committed',
+                             final_post_seq = $5, final_summary = $6, final_outcome_hash = $7, updated_at = $8
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(wake_id_str)
+                    .bind(seq)
+                    .bind(summary)
+                    .bind(&outcome_hash)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        } else if is_final {
+            pub_status = Some("rejected");
+            sqlx::query(
+                "UPDATE thread_wakes
+                 SET status = $5, final_publication_status = 'rejected',
+                     final_summary = $6, final_outcome_hash = $7, updated_at = $8
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(wake_id_str)
+            .bind(status)
+            .bind(summary)
+            .bind(&outcome_hash)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(rseq) = run_seq {
+            sqlx::query(
+                "UPDATE thread_wakes SET last_run_seq = MAX(last_run_seq, $5)
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(wake_id_str)
+            .bind(rseq)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE thread_runs
+             SET status = $5,
+                 publication_status = COALESCE($6, publication_status),
+                 summary = CASE WHEN $7 != '' THEN $7 ELSE summary END,
+                 produced_post_seq = COALESCE($8, produced_post_seq),
+                 last_run_seq = CASE WHEN $9 IS NOT NULL THEN MAX(last_run_seq, $9) ELSE last_run_seq END,
+                 finished_at = CASE WHEN $10 THEN $11 ELSE finished_at END
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(wake_id_str)
+        .bind(status)
+        .bind(pub_status)
+        .bind(summary)
+        .bind(published_seq)
+        .bind(run_seq)
+        .bind(is_final)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(r) = self
+            .record_home_run_update_tx(&mut *tx, &op.thread, wake_id_str)
+            .await?
+        {
+            rev_out = Some(r);
+        }
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                rev_out,
+                json!({
+                    "wake_id": wake_id_str,
+                    "status": status,
+                    "publication_status": pub_status,
+                    "seq": published_seq,
+                    "replacement_membership_id": replacement_membership_id,
+                }),
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+        self.notify_outbox();
+        self.notify_wake_admission();
+        Ok(receipt)
+    }
+
+    /// `POST /fed/v1/peer/threads/submit` (member site -> home) (Findings 10, 15, 16, 21, 22).
+    pub async fn handle_peer_thread_submit(
+        &self,
+        op: ThreadOpPayload,
+        req_hash: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        if op.thread.home_site != self.site_id() {
+            return Err(FedError::BadRequest("Not home site for thread".into()));
+        }
+        let actor = op
+            .actor
+            .as_ref()
+            .ok_or_else(|| FedError::BadRequest("Submit requires actor".into()))?;
+        let membership_id = op
+            .membership_id
+            .ok_or_else(|| FedError::BadRequest("Submit requires membership_id".into()))?;
+
+        // Pre-fetch/verify attachments NOT yet published in this thread outside write lock (Finding 10, 21).
+        let mut attachments: Vec<AttachmentManifest> = Vec::new();
+        if op.kind == "post" {
+            let text = op.body.get("text").and_then(Value::as_str).unwrap_or("");
+            Self::reject_raw_secret_uris(text)?;
+            attachments = op
+                .body
+                .get("attachments")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            for att in &attachments {
+                let sha = att.sha256.trim().to_ascii_lowercase();
+                let published_here: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM blob_post_refs
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4 LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&sha)
+                .fetch_optional(self.db.pool())
+                .await?;
+                if published_here.is_none() {
+                    self.fetch_blob_from_peer_for_thread(
+                        &op.origin_site,
+                        &op.thread,
+                        Some(op.operation_id),
+                        &sha,
+                        att.size_bytes,
+                        Some(&att.media_type),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        // Delegate spawn_decision and run_control to home Studio methods after auth check.
+        if matches!(op.kind.as_str(), "spawn_decision" | "run_control") {
+            let mut rtx = self.db.pool().begin().await?;
+            let role = self
+                .require_active_membership_tx(&mut *rtx, &op.thread, membership_id, actor)
+                .await?;
+            let mkind: String = sqlx::query_scalar(
+                "SELECT member_kind FROM thread_memberships
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(membership_id.to_string())
+            .fetch_one(&mut *rtx)
+            .await?;
+            let is_human = mkind == "human";
+            rtx.commit().await?;
+
+            if op.kind == "spawn_decision" && (!is_human || !role.can_admin()) {
+                return Err(FedError::Forbidden("Human thread admin required".into()));
+            }
+            if op.kind == "run_control" && (!is_human || !role.can_talk()) {
+                return Err(FedError::Forbidden("Human talk/admin role required".into()));
+            }
+            let home_actor = Actor {
+                address: actor.clone(),
+                is_human,
+                user_id: actor.discriminator_id().and_then(|s| Uuid::parse_str(s).ok()),
+            };
+            let local_id: String = sqlx::query_scalar(
+                "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .ok_or_else(|| FedError::NotFound("Thread not found".into()))?;
+
+            let res = if op.kind == "spawn_decision" {
+                let req_id = op.body.get("request_id").and_then(Value::as_str).unwrap_or("");
+                let decision = op.body.get("decision").and_then(Value::as_str).unwrap_or("");
+                let note = op.body.get("decision_note").and_then(Value::as_str).map(ToOwned::to_owned);
+                self.decide_spawn_request(
+                    &home_actor,
+                    req_id,
+                    crate::federation::studio_store::DecideSpawnRequestReq {
+                        decision: decision.to_owned(),
+                        decision_note: note,
+                        worker_address: None,
+                        model: None,
+                        reasoning_effort: None,
+                        sandbox_mode: None,
+                        name: None,
+                    },
+                )
+                .await?
+            } else {
+                let run_id = op.body.get("run_id").and_then(Value::as_str).unwrap_or("");
+                let action = op.body.get("action").and_then(Value::as_str).unwrap_or("");
+                let post_seq = op.body.get("post_seq").and_then(Value::as_u64);
+                let reason = op.body.get("reason").and_then(Value::as_str);
+                self.control_thread_run(&home_actor, &local_id, run_id, action, post_seq, reason)
+                    .await?
+            };
+            let mut tx = self.db.begin_write().await?;
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "committed",
+                    None,
+                    res,
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+
+        let mut tx = self.db.begin_write().await?;
+        if let Some(cached) = self
+            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+
+        let role = self
+            .require_active_membership_tx(&mut *tx, &op.thread, membership_id, actor)
+            .await?;
+        let actor_kind: String = sqlx::query_scalar(
+            "SELECT member_kind FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&op.thread.home_site)
+        .bind(&op.thread.thread_id)
+        .bind(membership_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let actor_is_human = actor_kind == "human";
+
+        let (revision, result) = match op.kind.as_str() {
+            "post" => {
+                if !role.can_talk() {
+                    return Err(FedError::Forbidden("Insufficient role to post".into()));
+                }
+                let in_reply_to = op.body.get("in_reply_to").and_then(Value::as_i64);
+                let text = op.body.get("text").and_then(Value::as_str).unwrap_or("");
+                let source_wake_id = op.body.get("source_wake_id").and_then(Value::as_str);
+                let hop_depth = op.body.get("hop_depth").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let (seq, rev, wakes) = self
+                    .commit_home_post_tx(
+                        &mut *tx,
+                        &op.thread,
+                        actor,
+                        in_reply_to,
+                        text,
+                        &attachments,
+                        source_wake_id,
+                        hop_depth,
+                        false,
+                        None,
+                        vec![],
+                    )
+                    .await?;
+                (Some(rev), json!({ "seq": seq, "revision": rev, "wakes": wakes }))
+            }
+            "thread_status" => {
+                if !role.can_admin() {
+                    return Err(FedError::Forbidden("Admin role required".into()));
+                }
+                let new_status = op
+                    .body
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FedError::BadRequest("Missing status".into()))?;
+                if !matches!(new_status, "open" | "closed") {
+                    return Err(FedError::BadRequest("Status must be open or closed".into()));
+                }
+                let rev = self
+                    .set_thread_status_home_tx(&mut *tx, &op.thread, actor, new_status)
+                    .await?;
+                (Some(rev), json!({ "status": new_status, "revision": rev }))
+            }
+            "thread_update" => {
+                if !role.can_admin() {
+                    return Err(FedError::Forbidden("Admin role required".into()));
+                }
+                let now = now_iso();
+                if let Some(title) = op.body.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    sqlx::query(
+                        "UPDATE threads SET title = $4, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(title)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(labels) = op.body.get("labels").and_then(Value::as_array) {
+                    sqlx::query(
+                        "UPDATE threads SET labels_json = $4, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(to_json(labels)?)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(st) = op.body.get("status").and_then(Value::as_str)
+                    && matches!(st, "open" | "closed")
+                {
+                    let rev = self
+                        .set_thread_status_home_tx(&mut *tx, &op.thread, actor, st)
+                        .await?;
+                    (Some(rev), json!({ "status": st, "revision": rev }))
+                } else {
+                    let meta_val = self
+                        .build_thread_meta_effect_value_tx(&mut *tx, &op.thread)
+                        .await?;
+                    let ch = self
+                        .append_home_revision_tx(
+                            &mut *tx,
+                            &op.thread,
+                            vec![RevisionEffect {
+                                collection: "thread".into(),
+                                key: "meta".into(),
+                                value: meta_val,
+                            }],
+                            &[],
+                        )
+                        .await?;
+                    (Some(ch.revision), json!({ "revision": ch.revision }))
+                }
+            }
+            "invite" => {
+                if !actor_is_human || !role.can_admin() {
+                    return Err(FedError::Forbidden("Human admin role required to invite".into()));
+                }
+                let invitee_str = op
+                    .body
+                    .get("invitee")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FedError::BadRequest("Missing invitee".into()))?;
+                let invitee = Address::from_str(invitee_str)
+                    .map_err(|e| FedError::BadRequest(format!("Invalid invitee: {e}")))?;
+                let inv_role = op.body.get("role").and_then(Value::as_str).unwrap_or("read");
+                if !matches!(inv_role, "read" | "talk" | "admin") {
+                    return Err(FedError::BadRequest("Invalid invitation role".into()));
+                }
+                let expires_at = op.body.get("expires_at").and_then(Value::as_str);
+                let title: String = sqlx::query_scalar(
+                    "SELECT title FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let inv_id = new_uuid_v4().to_string();
+                let now = now_iso();
+                sqlx::query(
+                    "INSERT INTO thread_invitations (
+                        invitation_id, site_id, home_site, thread_id, thread_title,
+                        inviter_address, invitee_address, invitee_site, invitee_account_id,
+                        role, status, expires_at, created_at, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, $12, $12)",
+                )
+                .bind(&inv_id)
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&title)
+                .bind(actor.as_canonical())
+                .bind(invitee.as_canonical())
+                .bind(&invitee.site)
+                .bind(invitee.discriminator_id().unwrap_or(""))
+                .bind(inv_role)
+                .bind(expires_at)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                if invitee.site != self.site_id() {
+                    let inv_op = ThreadOpPayload {
+                        version: PROTOCOL_VERSION,
+                        operation_id: new_uuid_v4(),
+                        origin_site: self.site_id().to_owned(),
+                        destination_site: invitee.site.clone(),
+                        thread: op.thread.clone(),
+                        actor: None,
+                        membership_id: None,
+                        kind: "invite".into(),
+                        issued_at: Utc::now(),
+                        body: json!({
+                            "invitation_id": inv_id,
+                            "invitee": invitee.as_canonical(),
+                            "inviter": actor.as_canonical(),
+                            "role": inv_role,
+                            "title": title,
+                            "expires_at": expires_at,
+                        }),
+                    };
+                    self.enqueue_peer_op_tx(&mut *tx, "/threads/invite", inv_op).await?;
+                }
+                (None, json!({ "invitation_id": inv_id, "status": "pending" }))
+            }
+            "invitation_withdraw" => {
+                if !actor_is_human || !role.can_admin() {
+                    return Err(FedError::Forbidden("Human admin role required".into()));
+                }
+                let inv_id = op
+                    .body
+                    .get("invitation_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FedError::BadRequest("Missing invitation_id".into()))?;
+                let now = now_iso();
+                sqlx::query(
+                    "UPDATE thread_invitations SET status = 'withdrawn', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND invitation_id = $4 AND status = 'pending'",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(inv_id)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                (None, json!({ "invitation_id": inv_id, "status": "withdrawn" }))
+            }
+            "membership_update" => {
+                if !actor_is_human || !role.can_admin() {
+                    return Err(FedError::Forbidden("Human admin role required".into()));
+                }
+                let target_str = op
+                    .body
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FedError::BadRequest("Missing target".into()))?;
+                let target = Address::from_str(target_str)
+                    .map_err(|e| FedError::BadRequest(format!("Invalid target: {e}")))?;
+                let tid = target.discriminator_id().unwrap_or("");
+                let mrow = sqlx::query(
+                    "SELECT membership_id, member_address, member_site, member_account_id, member_kind,
+                            role, trigger_policy, admitted_revision, created_at
+                     FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND member_site = $4 AND member_account_id = $5 AND active = 1",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&target.site)
+                .bind(tid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| FedError::NotFound("Target membership not found".into()))?;
+                let mid: String = mrow.try_get("membership_id")?;
+                let cur_role: String = mrow.try_get("role")?;
+                let cur_tp: String = mrow.try_get("trigger_policy")?;
+                let new_role = op.body.get("role").and_then(Value::as_str).unwrap_or(&cur_role);
+                if cur_role == "creator" && new_role != "creator" {
+                    return Err(FedError::Forbidden("Cannot demote thread creator".into()));
+                }
+                if !matches!(new_role, "read" | "talk" | "admin" | "creator") {
+                    return Err(FedError::BadRequest("Invalid role".into()));
+                }
+                let new_tp = op
+                    .body
+                    .get("trigger_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&cur_tp);
+                if !matches!(new_tp, "mention" | "auto") {
+                    return Err(FedError::BadRequest("Invalid trigger_policy".into()));
+                }
+                let now = now_iso();
+                sqlx::query(
+                    "UPDATE thread_memberships SET role = $5, trigger_policy = $6, updated_at = $7
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&mid)
+                .bind(new_role)
+                .bind(new_tp)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                let ch = self
+                    .append_home_revision_tx(
+                        &mut *tx,
+                        &op.thread,
+                        vec![RevisionEffect {
+                            collection: "memberships".into(),
+                            key: mid.clone(),
+                            value: json!({
+                                "membership_id": mid,
+                                "member_address": mrow.try_get::<String, _>("member_address")?,
+                                "member_site": mrow.try_get::<String, _>("member_site")?,
+                                "member_account_id": mrow.try_get::<String, _>("member_account_id")?,
+                                "member_kind": mrow.try_get::<String, _>("member_kind")?,
+                                "role": new_role,
+                                "trigger_policy": new_tp,
+                                "active": true,
+                                "admitted_revision": mrow.try_get::<i64, _>("admitted_revision")?,
+                                "revoked_revision": null,
+                                "created_at": mrow.try_get::<String, _>("created_at")?,
+                                "updated_at": now,
+                            }),
+                        }],
+                        &[],
+                    )
+                    .await?;
+                (Some(ch.revision), json!({ "membership_id": mid, "role": new_role, "revision": ch.revision }))
+            }
+            "remove_member" => {
+                if !actor_is_human || !role.can_admin() {
+                    return Err(FedError::Forbidden("Human admin role required".into()));
+                }
+                let target_mid_s = op
+                    .body
+                    .get("target_membership_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FedError::BadRequest("Missing target_membership_id".into()))?;
+                let target_mid = parse_uuid(target_mid_s)?;
+                let rev = self
+                    .remove_membership_home_tx(&mut *tx, &op.thread, target_mid, actor)
+                    .await?;
+                (Some(rev), json!({ "removed": target_mid_s, "revision": rev }))
+            }
+            "leave" => {
+                let rev = self
+                    .remove_membership_home_tx(&mut *tx, &op.thread, membership_id, actor)
+                    .await?;
+                (Some(rev), json!({ "removed": membership_id, "revision": rev }))
+            }
+            "fuse_commit" => {
+                if !actor_is_human || !role.can_talk() {
+                    return Err(FedError::Forbidden("Human with talk role required to commit Fuse".into()));
+                }
+                let source_seqs: Vec<i64> = serde_json::from_value(
+                    op.body.get("source_seqs").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| FedError::BadRequest(format!("Invalid source_seqs: {e}")))?;
+                let markdown = op.body.get("markdown").and_then(Value::as_str).unwrap_or("");
+                let (seq, rev) = self
+                    .commit_fuse_agreement_home_tx(&mut *tx, &op.thread, actor, &source_seqs, markdown)
+                    .await?;
+                (Some(rev), json!({ "seq": seq, "revision": rev }))
+            }
+            "summary_update" => {
+                if !role.can_talk() {
+                    return Err(FedError::Forbidden("Talk role required to update summary".into()));
+                }
+                let new_summary = op.body.get("summary").and_then(Value::as_str).unwrap_or("").trim();
+                let base_ts = op.body.get("base_summary_updated_at").and_then(Value::as_str);
+                let has_base = op.body.get("base_summary_updated_at").is_some();
+                let now = now_iso();
+                let updated = if has_base {
+                    sqlx::query(
+                        "UPDATE threads SET summary = $4, summary_updated_at = $5,
+                             summary_revision = current_revision, summary_post_seq = current_seq, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND (summary_updated_at IS $6 OR ($6 IS NULL AND summary_updated_at IS NULL))",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(new_summary)
+                    .bind(&now)
+                    .bind(base_ts)
+                    .execute(&mut *tx)
+                    .await?
+                } else {
+                    sqlx::query(
+                        "UPDATE threads SET summary = $4, summary_updated_at = $5,
+                             summary_revision = current_revision, summary_post_seq = current_seq, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(new_summary)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?
+                };
+                if updated.rows_affected() > 0 {
+                    let meta_val = self
+                        .build_thread_meta_effect_value_tx(&mut *tx, &op.thread)
+                        .await?;
+                    let ch = self
+                        .append_home_revision_tx(
+                            &mut *tx,
+                            &op.thread,
+                            vec![RevisionEffect {
+                                collection: "thread".into(),
+                                key: "meta".into(),
+                                value: meta_val,
+                            }],
+                            &[],
+                        )
+                        .await?;
+                    (Some(ch.revision), json!({ "summary": new_summary, "revision": ch.revision }))
+                } else {
+                    (None, json!({ "skipped": "stale_summary_base" }))
+                }
+            }
+            "summary_agent" => {
+                if !actor_is_human || !role.can_admin() {
+                    return Err(FedError::Forbidden("Human admin role required".into()));
+                }
+                let sa = op.body.get("summary_agent").and_then(Value::as_str);
+                if let Some(addr_s) = sa.filter(|s| !s.trim().is_empty()) {
+                    let active_ag: Option<i64> = sqlx::query_scalar(
+                        "SELECT 1 FROM thread_memberships
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND LOWER(member_address) = LOWER($4) AND member_kind = 'agent' AND active = 1",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(addr_s)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if active_ag.is_none() {
+                        return Err(FedError::BadRequest("summary_agent must be an active thread agent".into()));
+                    }
+                }
+                let now = now_iso();
+                sqlx::query(
+                    "UPDATE threads SET summary_agent = $4, updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(sa)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                let meta_val = self
+                    .build_thread_meta_effect_value_tx(&mut *tx, &op.thread)
+                    .await?;
+                let ch = self
+                    .append_home_revision_tx(
+                        &mut *tx,
+                        &op.thread,
+                        vec![RevisionEffect {
+                            collection: "thread".into(),
+                            key: "meta".into(),
+                            value: meta_val,
+                        }],
+                        &[],
+                    )
+                    .await?;
+                (Some(ch.revision), json!({ "summaryAgent": sa, "revision": ch.revision }))
+            }
+            "summary_refresh" => {
+                if !role.can_talk() {
+                    return Err(FedError::Forbidden("Talk role required".into()));
+                }
+                let trow = sqlx::query(
+                    "SELECT summary_agent, summary, summary_updated_at, current_revision, current_seq
+                     FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let sa = trow
+                    .try_get::<Option<String>, _>("summary_agent")?
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| FedError::conflict("No summary_agent configured"))?;
+                let sa_addr = Address::from_str(&sa).map_err(|e| FedError::BadRequest(e.to_string()))?;
+                let target_mid: String = sqlx::query_scalar(
+                    "SELECT membership_id FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND LOWER(member_address) = LOWER($4) AND active = 1 LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(sa_addr.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| FedError::conflict("Configured summary_agent is no longer active"))?;
+                let covered_rev: i64 = trow.try_get("current_revision")?;
+                let covered_seq: i64 = trow.try_get("current_seq")?;
+                let wid = new_uuid_v4().hyphenated().to_string();
+                let rid = new_uuid_v4().hyphenated().to_string();
+                let now_ms = dt_to_ms(Utc::now());
+                let now = now_iso();
+                let payload = json!({
+                    "covered_revision": covered_rev,
+                    "covered_seq": covered_seq,
+                    "base_summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
+                    "current_summary": trow.try_get::<String, _>("summary")?,
+                });
+                let exp_ms = dt_to_ms(Utc::now() + ChronoDuration::hours(1));
+                sqlx::query(
+                    "INSERT INTO thread_wakes (
+                        wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+                        executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
+                        hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
+                        status, expires_at, created_at, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 'summary_refresh', $9, 0, $10, '', '{}', 'waiting', $11, $12, $12)",
+                )
+                .bind(&wid)
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&target_mid)
+                .bind(sa_addr.as_canonical())
+                .bind(&sa_addr.site)
+                .bind(covered_rev)
+                .bind(actor.as_canonical())
+                .bind(to_json(&payload)?)
+                .bind(exp_ms)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO thread_runs (
+                        id, run_id, site_id, home_site, thread_id, wake_id, membership_id,
+                        kind, agent, executing_site, hop_depth, status, started_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'summary_refresh', $8, $9, 0, 'waiting', $10)",
+                )
+                .bind(&rid)
+                .bind(&rid)
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(&wid)
+                .bind(&target_mid)
+                .bind(sa_addr.as_canonical())
+                .bind(&sa_addr.site)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                if sa_addr.site != self.site_id() {
+                    let wake_op = ThreadOpPayload {
+                        version: PROTOCOL_VERSION,
+                        operation_id: new_uuid_v4(),
+                        origin_site: self.site_id().to_owned(),
+                        destination_site: sa_addr.site.clone(),
+                        thread: op.thread.clone(),
+                        actor: None,
+                        membership_id: None,
+                        kind: "wake".into(),
+                        issued_at: Utc::now(),
+                        body: json!({
+                            "wake_id": wid,
+                            "target_membership_id": target_mid,
+                            "target_address": sa_addr.as_canonical(),
+                            "trigger_post_seq": null,
+                            "min_revision": covered_rev,
+                            "wake_mode": "summary_refresh",
+                            "requester_address": actor.as_canonical(),
+                            "hop_depth": 0,
+                            "expires_at": exp_ms,
+                            "payload": payload,
+                        }),
+                    };
+                    self.enqueue_peer_op_tx(&mut *tx, "/threads/wake", wake_op).await?;
+                }
+                (None, json!({ "wakeId": wid, "runId": rid, "status": "waiting" }))
+            }
+            "spawn_request" => {
+                if !role.can_talk() {
+                    return Err(FedError::Forbidden("Talk role required to request agent spawn".into()));
+                }
+                let req_id = op
+                    .body
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| new_uuid_v4().hyphenated().to_string());
+                let now = now_iso();
+                sqlx::query(
+                    "INSERT OR IGNORE INTO agent_spawn_requests (
+                        id, site_id, home_site, thread_id, triggered_by_seq, source_wake_id,
+                        source_hop_depth, requester_address, requester_membership_id,
+                        worker_address, target_site, harness, model, reasoning_effort,
+                        sandbox_mode, requested_name, reason, initial_prompt, status,
+                        created_at, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'pending', $19, $19)",
+                )
+                .bind(&req_id)
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(op.body.get("triggered_by_seq").and_then(Value::as_i64))
+                .bind(op.body.get("source_wake_id").and_then(Value::as_str))
+                .bind(op.body.get("source_hop_depth").and_then(Value::as_i64).unwrap_or(0))
+                .bind(actor.as_canonical())
+                .bind(membership_id.to_string())
+                .bind(op.body.get("worker_address").and_then(Value::as_str).unwrap_or(""))
+                .bind(op.body.get("target_site").and_then(Value::as_str).unwrap_or(""))
+                .bind(op.body.get("harness").and_then(Value::as_str).unwrap_or(""))
+                .bind(op.body.get("model").and_then(Value::as_str).unwrap_or(""))
+                .bind(op.body.get("reasoning_effort").and_then(Value::as_str))
+                .bind(op.body.get("sandbox_mode").and_then(Value::as_str).unwrap_or("workspace-write"))
+                .bind(op.body.get("requested_name").and_then(Value::as_str))
+                .bind(op.body.get("reason").and_then(Value::as_str).unwrap_or(""))
+                .bind(op.body.get("initial_prompt").and_then(Value::as_str).unwrap_or(""))
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                let ch = self
+                    .append_home_revision_tx(
+                        &mut *tx,
+                        &op.thread,
+                        vec![RevisionEffect {
+                            collection: "spawn_requests".into(),
+                            key: req_id.clone(),
+                            value: json!({
+                                "id": req_id,
+                                "triggered_by_seq": op.body.get("triggered_by_seq").and_then(Value::as_i64),
+                                "requester_address": actor.as_canonical(),
+                                "worker_address": op.body.get("worker_address").and_then(Value::as_str).unwrap_or(""),
+                                "target_site": op.body.get("target_site").and_then(Value::as_str).unwrap_or(""),
+                                "harness": op.body.get("harness").and_then(Value::as_str).unwrap_or(""),
+                                "model": op.body.get("model").and_then(Value::as_str).unwrap_or(""),
+                                "reasoning_effort": op.body.get("reasoning_effort").and_then(Value::as_str),
+                                "sandbox_mode": op.body.get("sandbox_mode").and_then(Value::as_str).unwrap_or("workspace-write"),
+                                "requested_name": op.body.get("requested_name").and_then(Value::as_str),
+                                "reason": op.body.get("reason").and_then(Value::as_str).unwrap_or(""),
+                                "initial_prompt": op.body.get("initial_prompt").and_then(Value::as_str).unwrap_or(""),
+                                "status": "pending",
+                                "created_at": now,
+                                "updated_at": now,
+                            }),
+                        }],
+                        &[],
+                    )
+                    .await?;
+                (Some(ch.revision), json!({ "id": req_id, "status": "pending", "revision": ch.revision }))
+            }
+            other => {
+                return Err(FedError::BadRequest(format!(
+                    "Unsupported submit kind '{other}'"
+                )));
+            }
+        };
+
+        let receipt = self
+            .commit_and_sign_receipt_tx(
+                &mut *tx,
+                &op.origin_site,
+                op.operation_id,
+                req_hash,
+                "committed",
+                revision,
+                result,
+                true,
+            )
+            .await?;
+        tx.commit().await?;
+        self.notify_outbox();
+        self.notify_wake_admission();
+        Ok(receipt)
+    }
+
+    /// Stream a thread-scoped blob from a pinned peer, verifying exact size (including 0-byte)
+    /// and SHA-256 before promoting into CAS (Findings 21, 24).
+    pub(crate) async fn fetch_blob_from_peer_for_thread(
+        &self,
+        peer_site: &str,
+        thread: &ThreadRef,
+        operation_id: Option<Uuid>,
+        sha256: &str,
+        expected_size: u64,
+        media_type_hint: Option<&str>,
+    ) -> FedResult<()> {
+        let sha_lower = sha256.trim().to_ascii_lowercase();
+        let _ = BlobStore::blob_key(&sha_lower)?;
+        if expected_size > self.config.max_blob_bytes {
+            return Err(FedError::PayloadTooLarge(format!(
+                "Blob {sha_lower} size {expected_size} exceeds max_blob_bytes"
+            )));
+        }
+
+        let peer = self.require_pinned_peer(peer_site).await?;
+        let client = self.http_client_for_pinned_peer(peer_site).await?;
+        let mut url = reqwest::Url::parse(&format!(
+            "{}/fed/v1/peer/blobs/{}",
+            peer.endpoint.trim_end_matches('/'),
+            sha_lower
+        ))
+        .map_err(|e| FedError::BadRequest(format!("Invalid peer blob URL: {e}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("home_site", &thread.home_site);
+            pairs.append_pair("thread_id", &thread.thread_id);
+            if let Some(op_id) = operation_id {
+                pairs.append_pair("operation_id", &op_id.hyphenated().to_string());
+            }
+        }
+
+        let mut resp = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| FedError::Unavailable(format!("Blob fetch from {url} failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let msg = format!("Blob fetch from {url} returned HTTP {status}");
+            return Err(match status {
+                reqwest::StatusCode::NOT_FOUND => FedError::NotFound(msg),
+                reqwest::StatusCode::FORBIDDEN => FedError::Forbidden(msg),
+                reqwest::StatusCode::BAD_REQUEST => FedError::BadRequest(msg),
+                reqwest::StatusCode::PAYLOAD_TOO_LARGE => FedError::PayloadTooLarge(msg),
+                _ => FedError::Unavailable(msg),
+            });
+        }
+
+        let media_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.trim().is_empty())
+            .or(media_type_hint)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+
+        let temp = TempStageFile::new(self.blobs.staging_root())?;
+        let mut file = tokio::fs::File::create(&temp.path)
+            .await
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed creating blob stage file: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut total_bytes = 0u64;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| FedError::Unavailable(format!("Failed reading blob stream: {e}")))?
+        {
+            for slice in chunk.chunks(BLOB_STREAM_CHUNK_BYTES) {
+                total_bytes = total_bytes
+                    .checked_add(slice.len() as u64)
+                    .ok_or_else(|| FedError::PayloadTooLarge("Blob size overflow".into()))?;
+                if total_bytes > self.config.max_blob_bytes {
+                    return Err(FedError::PayloadTooLarge(format!(
+                        "Streamed blob {sha_lower} exceeds max_blob_bytes"
+                    )));
+                }
+                if total_bytes > expected_size {
+                    return Err(FedError::BadRequest(format!(
+                        "Fetched blob {sha_lower} exceeded expected size {expected_size}"
+                    )));
+                }
+                hasher.update(slice);
+                file.write_all(slice)
+                    .await
+                    .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed writing blob stage file: {e}")))?;
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed flushing blob stage file: {e}")))?;
+        drop(file);
+
+        if total_bytes != expected_size {
+            return Err(FedError::BadRequest(format!(
+                "Fetched blob {sha_lower} size mismatch: expected {expected_size}, got {total_bytes}"
+            )));
+        }
+        let actual_sha = hex::encode(hasher.finalize());
+        if actual_sha != sha_lower {
+            return Err(FedError::BadRequest(format!(
+                "Fetched blob SHA-256 mismatch: expected {sha_lower}, got {actual_sha}"
+            )));
+        }
+
+        self.blobs
+            .put_file_streaming(&temp.path, Some(&sha_lower), self.config.max_blob_bytes)
+            .await?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(self.site_id())
+        .bind(&sha_lower)
+        .bind(&media_type)
+        .bind(total_bytes as i64)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+}

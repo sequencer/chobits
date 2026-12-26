@@ -258,7 +258,7 @@ mod tests {
     use super::*;
     use crate::federation::types::{
         Address, CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn,
-        InputSnapshot, Payload, PermissionAuthorization, TurnSteerDirective,
+        InputSnapshot, Payload, PermissionAuthorization, ThreadRef, TurnSteerDirective,
     };
     use crate::worker::{WorkerClient, WorkerRunner};
     use axum::extract::{Path, State};
@@ -317,6 +317,7 @@ mod tests {
             vec![TurnSteerDirective {
                 steer_seq: 1,
                 id: Uuid::new_v4(),
+                post_seq: 2,
                 instruction: "check edge case".into(),
                 requested_by: "alice".into(),
                 created_at: Utc::now(),
@@ -349,31 +350,25 @@ mod tests {
             attempt_id: Uuid::new_v4(),
             conversation_address: bot.clone(),
             workspace_id: Uuid::parse_str("7c9e6679-7425-40de-944b-e07fc1f90ae7").unwrap(),
-            origin_site: "site-a".into(),
-            origin_message_id: "msg-1".into(),
+            thread: ThreadRef {
+                home_site: "site-a".into(),
+                thread_id: "01950000-0000-4000-8000-000000000002".into(),
+            },
+            wake_id: Uuid::new_v4(),
             input_snapshot: InputSnapshot {
-                request_id: Some(Uuid::new_v4()),
-                origin_site: "site-a".into(),
-                origin_message_id: "msg-1".into(),
-                from: alice.clone(),
-                target_address: bot.clone(),
-                conversation_address: bot,
                 revision: 1,
-                content_hash: "c".repeat(64),
+                from: alice.clone(),
+                participants: vec![alice.clone(), bot],
                 payload: Payload {
                     text: "Run check".into(),
                     model: None,
                     harness: Some("mock".into()),
-                    outcome: None,
-                    turn_id: None,
-                    request_message_id: None,
                     metadata: json!({}),
                 },
                 attachments: vec![],
-                correspondence: vec![],
                 thread_context: vec![],
                 omitted_thread_context_count: 0,
-                studio_collaboration_note: false,
+                unseen_agreement_seqs: vec![],
                 permission_auth: PermissionAuthorization {
                     requested_override: None,
                     authorized_perm: "workspace-write".into(),
@@ -384,8 +379,6 @@ mod tests {
                     agent_policy_version: 1,
                     worker_policy_version: 1,
                 },
-                included_delivery_seqs: vec![],
-                mailbox_cursor_after: 0,
                 session_recovery_count: 0,
             },
             harness_binding: HarnessBinding {
@@ -397,6 +390,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: now,
             account_slot_id: None,
+            secret_leases: Default::default(),
         }
     }
 

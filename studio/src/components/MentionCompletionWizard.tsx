@@ -168,8 +168,7 @@ export function useMentionCompletionWizard({
         if (id.originThreadId && id.originThreadId !== originThread.id) continue;
         const belongsToThread =
           attendeeKeys.has(normalizeAddrKey(id.address)) ||
-          id.originThreadId === originThread.id ||
-          Boolean(id.workingThreads?.some((wt) => wt.id === originThread.id));
+          id.originThreadId === originThread.id;
         if (belongsToThread) attIds.push(id);
         continue;
       }
@@ -426,7 +425,7 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
       right = arrow;
     } else if ((item.kind === 'human' || item.kind === 'agent') && item.identity) {
       const id = item.identity;
-      const refIid = originThread && (item.isThreadAttendee || id.originThreadId === originThread.id) ? originThread.iid : (id.originThreadIid ?? id.workingThreads?.[0]?.iid);
+      const refIid = originThread && (item.isThreadAttendee || id.originThreadId === originThread.id) ? originThread.iid : id.originThreadIid;
       const unready = item.kind === 'agent' && !isAgentReadyToMention(id);
       const statusSuffix = unready
         ? (id.readinessState === 'loading' ? ti('agentInfoLoading') : ti('agentUnavailableLabel'))

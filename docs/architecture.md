@@ -91,9 +91,11 @@ queues. These records carry protocol operations and never form a separate
 conversation. A personal activity view may list posts from several threads.
 Each entry must link back to its source thread.
 
-Legacy names may remain where migration or compatibility requires them.
-Keep them at that boundary. Do not extend legacy mail behavior or use it as
-a fallback when a peer lacks thread support.
+Chobits v3 is a clean-cut rewrite with no legacy mail schemas, fallback routes,
+or state migration importers. Existing incompatible v1/v2 state is rejected
+clearly at startup. Protocol identifiers explicitly required by the v3
+specifications (such as `/fed/v1` route prefixes, `chobits/pair/v2`,
+`chobits/site/v1`, and `chobits/id/v1`) remain part of the v3 contract.
 
 ## 3. Joining from another site
 

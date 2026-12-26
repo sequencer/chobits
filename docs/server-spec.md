@@ -883,15 +883,18 @@ paths to the worker. Apply the worker sandbox before launching a harness.
 - **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/chobits`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and `proxy_socket`'s parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).
 - **Config key cleanup:** Legacy `site.federation.{workspaces_dir,worker_token}`, `federation.{workspaces_dir,worker_token}`, `site.workers.token`, and server fallbacks to `worker.{state_dir,workspaces_dir}` are not supported; `worker.{state_dir,workspaces_dir,token}` remain solely for standalone worker processes.
 
-### 8.3 Compatibility during migration
+### 8.3 Clean-cut v3 baseline
 
-Check peer support for thread operations before inviting, provisioning, or
-submitting. An unsupported peer returns a visible incompatibility. Never fall
-back to sending the task as a private message. Match workers to the claim
-schema they implement. A v3 worker rejects a claim without a ThreadRef.
-Retain original authorship and post IDs when adopting an existing local
-thread under its local home. Never import private correspondence into a
-shared history automatically.
+Chobits v3 ships with a v3-only persisted state model and protocol surface.
+There are no v1/v2 state readers, importers, upgrade migrations, legacy mail
+handlers, aliases, or compatibility fallbacks. If startup encounters existing
+SQLite state from an incompatible schema version or containing retired legacy
+tables, refuse to open or modify it and return a clear diagnostic.
+
+Check peer support for v3 thread operations before inviting, provisioning, or
+submitting; return a visible incompatibility error if a peer does not support
+them. Never fall back to sending a task as a private message. Workers must
+implement the v3 claim schema and reject any claim without a `ThreadRef`.
 
 ## 9. Conformance scenarios
 

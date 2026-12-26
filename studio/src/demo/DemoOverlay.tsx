@@ -29,7 +29,7 @@ export interface DemoOverlayProps {
 }
 
 const SCENARIO_ROUTES: Record<DemoScenarioCopy['id'], Partial<StudioUrlState> & Pick<StudioUrlState, 'centerView'>> = {
-  'mail-gate': { centerView: 'thread', threadId: 'th-42', scrollPostSeq: 7 },
+  'execution-gate': { centerView: 'thread', threadId: 'th-42', scrollPostSeq: 7 },
   fanout: { centerView: 'thread', threadId: 'th-58', scrollPostSeq: 2 },
   'live-runs': { centerView: 'thread', threadId: 'th-42', rightPanelMode: 'runs' },
   'monaco-diff': { centerView: 'thread', threadId: 'th-42', rightPanelMode: 'editor', fileBrowserOpen: true, activeEditorFile: 'rtl/cache_ctrl.sv' },
@@ -162,10 +162,10 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
         server.setPersona('alice@laptop');
         if (typeof window !== 'undefined') { window.location.reload(); return; }
       }
-      if (scenarioId === 'mail-gate' || scenarioId === 'account-pool') server.setPersona('alice@laptop');
+      if (scenarioId === 'execution-gate' || scenarioId === 'account-pool') server.setPersona('alice@laptop');
       studioNav(SCENARIO_ROUTES[scenarioId]);
       setDirectoryTearsheetOpen(scenarioId === 'account-pool', scenarioId === 'account-pool');
-      if (scenarioId === 'mail-gate') scrollPendingHoldCardIntoView();
+      if (scenarioId === 'execution-gate') scrollPendingHoldCardIntoView();
     },
     [scenarios, server, snap.authMode.kind],
   );

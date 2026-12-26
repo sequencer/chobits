@@ -1,30 +1,37 @@
-//! Per-child loopback HTTP bridge backing the `chobits-agent` CLI.
+//! Per-child loopback HTTP bridge backing the `chobits-agent` v3 CLI.
 //!
-//! Each spawned harness child receives an unguessable `CHOBITS_AGENT_URL`
-//! (`http://127.0.0.1:<port>/agent/<child_token>`) in its environment. The worker
-//! swaps the active turn's `agent_token`, `thread_id`, `working_dir`, attachment
-//! manifest, and secret leases in memory on every claimed turn and clears them on
-//! turn completion so `agent_token` and secret lease tokens never appear in LLM
-//! prompts, transcripts, or child environment variables.
+//! Each spawned harness child receives a private `0700` directory bind-mounted
+//! read-only into its sandbox and `CHOBITS_AGENT_URL_FILE` pointing at `<dir>/url`.
+//! On every claimed turn the worker mints a fresh unguessable per-attempt token,
+//! atomically writes `http://127.0.0.1:<port>/agent/<attempt_token>` (`0600`) to
+//! the URL file, binds the turn's credentials in memory, and revokes the token and
+//! removes the file on turn completion via RAII guard so credentials never appear
+//! in prompts or child environment variables.
 
+use crate::artifacts::{
+    CHUNK_SIZE, DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES, Sha256Hasher,
+    extract_tar_zst_safe, format_blob_ref, package_directory_tar_zst, validate_rel_components,
+    validate_single_file, write_file_noreplace_in_workspace,
+};
 use crate::checkpoint::SteerSecretSink;
 use crate::config::realpath_best_effort;
 use crate::prompt::{
     ParticipantDirectory, extract_secret_lease_tokens, rewrite_blobs_for_cli,
-    rewrite_secrets_for_cli, unique_attachments,
+    rewrite_secrets_for_cli, unique_attachments, xml_escape, xml_escape_attr,
 };
 use crate::runtime::TurnContext;
-use crate::types::AttachmentManifest;
+use crate::types::{AttachmentManifest, ThreadRef};
 use regex::Regex;
-use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::blocking::{Body, Client};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -32,14 +39,17 @@ use std::time::Duration;
 use url::{Url, form_urlencoded};
 use uuid::Uuid;
 
-/// Environment variable carrying the per-child loopback agent bridge URL.
+/// Legacy environment variable carrying the per-child loopback agent bridge URL.
 pub const AGENT_BRIDGE_URL_ENV: &str = "CHOBITS_AGENT_URL";
+/// Environment variable pointing to the per-attempt loopback agent bridge URL file (`0600`).
+pub const AGENT_BRIDGE_URL_FILE_ENV: &str = "CHOBITS_AGENT_URL_FILE";
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BLOB_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
-const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IDEMPOTENT_RETRIES: usize = 3;
 
 static HTTP_BLOB_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:https?://[^\s<>"'`]+)?/fed/v1/blobs/([0-9a-f]{64})"#)
@@ -65,22 +75,6 @@ fn is_hex_prefix(s: &str) -> bool {
     s.len() >= 6 && s.len() <= 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn xml_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => {}
-            '\n' => out.push(' '),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 fn format_bytes_human(size: u64) -> String {
     if size < 1024 {
         format!("{size} B")
@@ -91,12 +85,12 @@ fn format_bytes_human(size: u64) -> String {
     }
 }
 
-/// Active turn credentials and context bound to an [`AgentSessionHandle`].
+/// Active turn credentials and thread binding scoped to one [`AgentSessionHandle`].
 #[derive(Debug, Clone)]
 pub struct ActiveAgentTurn {
     pub agent_token: String,
     pub conversation_address: String,
-    pub thread_id: Option<String>,
+    pub thread: ThreadRef,
     pub working_dir: PathBuf,
     pub read_only: bool,
     pub participants: Vec<(String, String)>,
@@ -105,37 +99,30 @@ pub struct ActiveAgentTurn {
 }
 
 impl ActiveAgentTurn {
-    /// Construct active turn state from a [`TurnContext`].
+    /// Construct active turn state strictly from a claimed v3 [`TurnContext`].
     pub fn from_turn_context(ctx: &TurnContext, read_only: bool) -> Self {
         let snap = &ctx.claimed.input_snapshot;
         let meta = snap.payload.metadata_map();
-        let thread_id = meta
-            .and_then(|m| m.get("studio_thread_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let participants_dir = ParticipantDirectory::from_snapshot(snap);
+        let participants_dir = ParticipantDirectory::from_claimed(&ctx.claimed);
         let attachments = unique_attachments(snap);
 
         let mut secret_leases = HashMap::new();
+        for (name, ref_or_lease) in &ctx.claimed.secret_leases {
+            let clean_name = name.trim();
+            if !clean_name.is_empty() {
+                secret_leases.insert(clean_name.to_owned(), ref_or_lease.clone());
+            }
+        }
         let mut scan_secrets = |text: &str| {
             for (name, token) in extract_secret_lease_tokens(text) {
                 secret_leases.entry(name).or_insert(token);
             }
         };
-        for c in &snap.correspondence {
-            scan_secrets(&c.payload.text);
-        }
         for p in &snap.thread_context {
             scan_secrets(&p.body);
         }
         scan_secrets(&snap.payload.text);
-        if let Some(q) = meta
-            .and_then(|m| m.get("btw_quote").or_else(|| m.get("quote")))
-            .and_then(Value::as_str)
-        {
+        if let Some(q) = meta.and_then(|m| m.get("quote")).and_then(Value::as_str) {
             scan_secrets(q);
         }
 
@@ -146,7 +133,7 @@ impl ActiveAgentTurn {
         Self {
             agent_token: ctx.agent_token.clone(),
             conversation_address: ctx.conversation_address.clone(),
-            thread_id,
+            thread: ctx.claimed.thread.clone(),
             working_dir: realpath_best_effort(&ctx.working_dir),
             read_only: effective_ro,
             participants: participants_dir.ordered().to_vec(),
@@ -172,6 +159,15 @@ impl ActiveAgentTurn {
                 && !att.media_type.is_empty()
             {
                 existing.media_type = att.media_type;
+            }
+            if existing.format.is_none() {
+                existing.format = att.format;
+            }
+            if existing.file_count.is_none() {
+                existing.file_count = att.file_count;
+            }
+            if existing.base_commit.is_none() {
+                existing.base_commit = att.base_commit;
             }
             return;
         }
@@ -208,14 +204,16 @@ impl ActiveAgentTurn {
     }
 }
 
-struct SessionState {
+struct AttemptSlot {
+    token: String,
     active_turn: Mutex<Option<ActiveAgentTurn>>,
 }
 
-impl SessionState {
-    fn new() -> Self {
+impl AttemptSlot {
+    fn new(token: String, turn: ActiveAgentTurn) -> Self {
         Self {
-            active_turn: Mutex::new(None),
+            token,
+            active_turn: Mutex::new(Some(turn)),
         }
     }
 }
@@ -223,20 +221,27 @@ impl SessionState {
 struct ServerInner {
     port: u16,
     server_url: String,
+    max_blob_bytes: u64,
     http: Client,
     stop: AtomicBool,
-    sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    sessions: Mutex<HashMap<String, Arc<AttemptSlot>>>,
 }
 
-/// Loopback HTTP/1.1 server (`127.0.0.1:0`) routing `/agent/<child_token>/*` per harness child.
+/// Loopback HTTP/1.1 server (`127.0.0.1:0`) routing `/agent/<attempt_token>/*` per active turn.
 pub struct AgentBridgeServer {
     inner: Arc<ServerInner>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AgentBridgeServer {
-    /// Bind an ephemeral loopback port and start the background accept loop.
     pub fn bind(server_url: impl Into<String>) -> io::Result<Arc<Self>> {
+        Self::bind_with_max_blob_bytes(server_url, DEFAULT_MAX_BLOB_BYTES)
+    }
+
+    pub fn bind_with_max_blob_bytes(
+        server_url: impl Into<String>,
+        max_blob_bytes: u64,
+    ) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let http = Client::builder()
@@ -247,6 +252,7 @@ impl AgentBridgeServer {
         let inner = Arc::new(ServerInner {
             port,
             server_url: server_url.into().trim_end_matches('/').to_owned(),
+            max_blob_bytes: max_blob_bytes.max(1),
             http,
             stop: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
@@ -281,17 +287,43 @@ impl AgentBridgeServer {
         self.inner.port
     }
 
-    /// Register a new random-token session route (`/agent/<token>`).
     pub fn register_session(self: &Arc<Self>) -> AgentSessionHandle {
-        let token = Uuid::new_v4().to_string();
-        let state = Arc::new(SessionState::new());
-        lock_unpoisoned(&self.inner.sessions).insert(token.clone(), Arc::clone(&state));
+        let url_dir = create_private_bridge_dir().unwrap_or_else(|e| {
+            panic!("Failed to create private agent bridge directory: {e}")
+        });
         AgentSessionHandle {
             server: Arc::clone(self),
-            token,
-            state,
+            url_dir,
+            current_slot: Arc::new(Mutex::new(None)),
         }
     }
+}
+
+fn create_private_bridge_dir() -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("chobits-bridge-{}", Uuid::new_v4()));
+    fs::create_dir(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+fn write_url_file_atomic(url_dir: &Path, url: &str) -> io::Result<PathBuf> {
+    let final_path = url_dir.join("url");
+    let tmp_path = url_dir.join(format!(".url.tmp-{}", Uuid::new_v4()));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(url.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.flush()?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(final_path)
 }
 
 impl Drop for AgentBridgeServer {
@@ -310,30 +342,30 @@ impl Drop for AgentBridgeServer {
 }
 
 /// Handle representing one registered child session on an [`AgentBridgeServer`].
-/// Automatically unregisters its token when dropped.
+///
+/// Owns a private `0700` directory containing a per-attempt `0600` `url` file.
+/// No static bearer URL is placed in child environment variables.
 pub struct AgentSessionHandle {
     server: Arc<AgentBridgeServer>,
-    token: String,
-    state: Arc<SessionState>,
+    url_dir: PathBuf,
+    current_slot: Arc<Mutex<Option<Arc<AttemptSlot>>>>,
 }
 
 impl AgentSessionHandle {
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn url_file_dir(&self) -> &Path {
+        &self.url_dir
     }
 
-    pub fn url(&self) -> String {
-        format!(
-            "http://127.0.0.1:{}/agent/{}",
-            self.server.port(),
-            self.token
-        )
+    pub fn url_file_path(&self) -> PathBuf {
+        self.url_dir.join("url")
     }
 
-    /// Inject `CHOBITS_AGENT_URL` and prepend the directory containing `chobits-agent` to `PATH`
-    /// when `chobits-agent` is located beside the worker binary or via `CHOBITS_AGENT_BIN`.
     pub fn apply_env(&self, env: &mut HashMap<String, String>) {
-        env.insert(AGENT_BRIDGE_URL_ENV.to_owned(), self.url());
+        env.remove(AGENT_BRIDGE_URL_ENV);
+        env.insert(
+            AGENT_BRIDGE_URL_FILE_ENV.to_owned(),
+            self.url_file_path().to_string_lossy().into_owned(),
+        );
         if let Some(bin_dir) = resolve_agent_cli_dir() {
             let dir_str = bin_dir.to_string_lossy().into_owned();
             let current_path = env.get("PATH").cloned().unwrap_or_default();
@@ -349,32 +381,54 @@ impl AgentSessionHandle {
         }
     }
 
-    /// Bind active turn state to this session until the returned [`ActiveTurnGuard`] is dropped.
     pub fn activate_turn(&self, turn: ActiveAgentTurn) -> ActiveTurnGuard {
-        *lock_unpoisoned(&self.state.active_turn) = Some(turn);
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let url = format!("http://127.0.0.1:{}/agent/{token}", self.server.port());
+        let slot = Arc::new(AttemptSlot::new(token.clone(), turn));
+        let prev = lock_unpoisoned(&self.current_slot).replace(Arc::clone(&slot));
+        {
+            let mut sessions = lock_unpoisoned(&self.server.inner.sessions);
+            if let Some(old) = prev {
+                *lock_unpoisoned(&old.active_turn) = None;
+                sessions.remove(&old.token);
+            }
+            sessions.insert(token, Arc::clone(&slot));
+        }
+        let url_file_path = write_url_file_atomic(&self.url_dir, &url).unwrap_or_else(|e| {
+            let mut sessions = lock_unpoisoned(&self.server.inner.sessions);
+            sessions.remove(&slot.token);
+            panic!("Failed to write per-attempt agent bridge URL file: {e}")
+        });
         ActiveTurnGuard {
-            state: Arc::clone(&self.state),
+            server: Arc::clone(&self.server),
+            slot,
+            current_slot: Arc::clone(&self.current_slot),
+            url_file_path,
         }
     }
 
-    /// Register newly delivered `(secret_name, lease_token)` pairs (e.g. from mid-turn steers).
     pub fn register_secret_leases(&self, leases: &[(String, String)]) {
         if leases.is_empty() {
             return;
         }
-        if let Some(active) = lock_unpoisoned(&self.state.active_turn).as_mut() {
+        let slot_opt = lock_unpoisoned(&self.current_slot).clone();
+        if let Some(slot) = slot_opt
+            && let Some(active) = lock_unpoisoned(&slot.active_turn).as_mut()
+        {
             active.register_secret_leases(leases);
         }
     }
 
-    /// Return a lightweight sink callback updating this session's active turn secret leases.
     pub fn secret_sink(&self) -> SteerSecretSink {
-        let state = Arc::clone(&self.state);
+        let current_slot = Arc::clone(&self.current_slot);
         Arc::new(move |leases: &[(String, String)]| {
             if leases.is_empty() {
                 return;
             }
-            if let Some(active) = lock_unpoisoned(&state.active_turn).as_mut() {
+            let slot_opt = lock_unpoisoned(&current_slot).clone();
+            if let Some(slot) = slot_opt
+                && let Some(active) = lock_unpoisoned(&slot.active_turn).as_mut()
+            {
                 active.register_secret_leases(leases);
             }
         })
@@ -383,19 +437,56 @@ impl AgentSessionHandle {
 
 impl Drop for AgentSessionHandle {
     fn drop(&mut self) {
-        *lock_unpoisoned(&self.state.active_turn) = None;
-        lock_unpoisoned(&self.server.inner.sessions).remove(&self.token);
+        if let Some(slot) = lock_unpoisoned(&self.current_slot).take() {
+            *lock_unpoisoned(&slot.active_turn) = None;
+            lock_unpoisoned(&self.server.inner.sessions).remove(&slot.token);
+        }
+        let _ = fs::remove_dir_all(&self.url_dir);
     }
 }
 
-/// RAII guard clearing `active_turn` when a turn finishes, cancels, or unwinds.
+/// RAII guard revoking the per-attempt token and removing the URL file when a turn ends.
 pub struct ActiveTurnGuard {
-    state: Arc<SessionState>,
+    server: Arc<AgentBridgeServer>,
+    slot: Arc<AttemptSlot>,
+    current_slot: Arc<Mutex<Option<Arc<AttemptSlot>>>>,
+    url_file_path: PathBuf,
+}
+
+impl ActiveTurnGuard {
+    pub fn url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/agent/{}",
+            self.server.port(),
+            self.slot.token
+        )
+    }
+
+    pub fn secret_sink(&self) -> SteerSecretSink {
+        let slot = Arc::clone(&self.slot);
+        Arc::new(move |leases: &[(String, String)]| {
+            if leases.is_empty() {
+                return;
+            }
+            if let Some(active) = lock_unpoisoned(&slot.active_turn).as_mut() {
+                active.register_secret_leases(leases);
+            }
+        })
+    }
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        *lock_unpoisoned(&self.state.active_turn) = None;
+        *lock_unpoisoned(&self.slot.active_turn) = None;
+        lock_unpoisoned(&self.server.inner.sessions).remove(&self.slot.token);
+        let mut cur = lock_unpoisoned(&self.current_slot);
+        if cur
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
+        {
+            *cur = None;
+            let _ = fs::remove_file(&self.url_file_path);
+        }
     }
 }
 
@@ -426,12 +517,30 @@ fn resolve_agent_cli_dir() -> Option<PathBuf> {
 // HTTP/1.1 framing & response helpers
 // ---------------------------------------------------------------------------
 
+enum BridgeBody {
+    Bytes(Vec<u8>),
+    File {
+        path: PathBuf,
+        _guard: TempFileGuard,
+        len: u64,
+    },
+}
+
+impl BridgeBody {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(b) => b.len() as u64,
+            Self::File { len, .. } => *len,
+        }
+    }
+}
+
 struct BridgeResponse {
     status: u16,
     reason: &'static str,
     content_type: String,
     extra_headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: BridgeBody,
 }
 
 impl BridgeResponse {
@@ -441,7 +550,7 @@ impl BridgeResponse {
             reason,
             content_type: "text/plain; charset=utf-8".to_owned(),
             extra_headers: Vec::new(),
-            body: body.into().into_bytes(),
+            body: BridgeBody::Bytes(body.into().into_bytes()),
         }
     }
 
@@ -451,7 +560,7 @@ impl BridgeResponse {
             reason: status_reason(status),
             content_type: "text/plain; charset=utf-8".to_owned(),
             extra_headers: Vec::new(),
-            body: body.into().into_bytes(),
+            body: BridgeBody::Bytes(body.into().into_bytes()),
         }
     }
 
@@ -462,12 +571,21 @@ impl BridgeResponse {
             reason: status_reason(status),
             content_type: "application/json; charset=utf-8".to_owned(),
             extra_headers: Vec::new(),
-            body: bytes,
+            body: BridgeBody::Bytes(bytes),
         }
     }
 
     fn err(status: u16, msg: impl Into<String>) -> Self {
         Self::text(status, status_reason(status), msg)
+    }
+
+    fn err_json_or_text(status: u16, code: &str, msg: impl Into<String>, as_json: bool) -> Self {
+        let message = msg.into();
+        if as_json {
+            Self::json(status, &json!({ "code": code, "message": message }))
+        } else {
+            Self::err(status, message)
+        }
     }
 }
 
@@ -551,12 +669,6 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
     let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
 
-    let max_body = if target.contains("/blob") && method == "POST" {
-        MAX_BLOB_UPLOAD_BYTES
-    } else {
-        MAX_JSON_BODY_BYTES
-    };
-
     let mut headers = HashMap::new();
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
@@ -583,7 +695,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
     let body_start = header_end + 4;
     let body = if is_chunked {
         while !buf[body_start..].windows(5).any(|w| w == b"0\r\n\r\n") {
-            if buf.len() >= max_body + MAX_HEADER_BYTES {
+            if buf.len() >= MAX_JSON_BODY_BYTES + MAX_HEADER_BYTES {
                 return None;
             }
             let n = stream.read(&mut tmp).ok()?;
@@ -592,10 +704,10 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        decode_chunked_body(&buf[body_start..], max_body)?
+        decode_chunked_body(&buf[body_start..], MAX_JSON_BODY_BYTES)?
     } else {
         let len = content_length.unwrap_or(0);
-        if len > max_body {
+        if len > MAX_JSON_BODY_BYTES {
             return None;
         }
         while buf.len() < body_start + len {
@@ -633,8 +745,27 @@ fn write_http_response(stream: &mut TcpStream, resp: &BridgeResponse) {
         head.push_str(&format!("{clean_k}: {clean_v}\r\n"));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&resp.body);
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    match &resp.body {
+        BridgeBody::Bytes(b) => {
+            let _ = stream.write_all(b);
+        }
+        BridgeBody::File { path, .. } => {
+            if let Ok(mut f) = File::open(path) {
+                let mut buf = vec![0u8; CHUNK_SIZE];
+                while let Ok(n) = f.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let _ = stream.flush();
 }
 
@@ -747,13 +878,7 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
             let seq_raw = p.trim_start_matches("/post/");
             handle_get_post(inner, &state, active, seq_raw, &query)
         }
-        ("POST", "/blob") => handle_post_blob(inner, &active, &query, &req.headers, req.body),
-        ("POST", "/send") => handle_post_send(inner, &active, &req.body),
-        ("GET", p) if p.starts_with("/status/") => {
-            let msg_id = p.trim_start_matches("/status/");
-            handle_get_status(inner, &active, msg_id, &query)
-        }
-        ("GET", "/mailbox") => handle_get_mailbox(inner, &state, active, &query),
+        ("POST", "/reply") => handle_post_reply(inner, &active, &req.body),
         ("GET", "/harnesses") => handle_get_harnesses(inner, &active, &query),
         ("POST", "/spawn") => handle_post_spawn(inner, &active, &req.body),
         ("GET", "/spawns") => handle_get_spawns(inner, &active, None, &query),
@@ -761,6 +886,8 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
             let req_id = p.trim_start_matches("/spawn/");
             handle_get_spawns(inner, &active, Some(req_id), &query)
         }
+        ("POST", "/upload") => handle_post_upload(inner, &state, &active, &req.body, &req.headers),
+        ("GET", "/download") => handle_get_download(inner, &active, &query),
         ("GET", p) if p.starts_with("/blob/") => {
             let target = p.trim_start_matches("/blob/");
             let decoded = percent_decode_path_segment(target);
@@ -774,7 +901,10 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
             let name = p.trim_start_matches("/secret/");
             handle_get_secret(inner, &active, name)
         }
-        _ => BridgeResponse::err(404, format!("Unknown agent bridge route: {} {sub_path}", req.method)),
+        _ => BridgeResponse::err(
+            404,
+            format!("Unknown agent bridge route: {} {sub_path}", req.method),
+        ),
     }
 }
 
@@ -782,45 +912,142 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
 // Upstream HTTP & content scrubbing helpers
 // ---------------------------------------------------------------------------
 
-fn upstream_error_response(status: u16, body: &[u8]) -> BridgeResponse {
-    if let Ok(val) = serde_json::from_slice::<Value>(body)
-        && let Some(msg) = val
+fn upstream_error_response(status: u16, body: &[u8], as_json: bool) -> BridgeResponse {
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        let message = val
             .get("error")
             .and_then(|e| e.get("message").or(Some(e)))
             .and_then(Value::as_str)
             .or_else(|| val.get("message").and_then(Value::as_str))
-    {
-        return BridgeResponse::err(status, msg);
+            .unwrap_or("Request failed")
+            .to_owned();
+        if as_json {
+            let mut out = Map::new();
+            let code = val
+                .pointer("/details/code")
+                .and_then(Value::as_str)
+                .unwrap_or(match status {
+                    400 => "bad_request",
+                    401 => "unauthorized",
+                    403 => "forbidden",
+                    404 => "not_found",
+                    409 => "conflict",
+                    413 => "payload_too_large",
+                    _ => "upstream_error",
+                });
+            out.insert("code".into(), Value::String(code.to_owned()));
+            out.insert("message".into(), Value::String(message));
+            if let Some(details) = val.get("details").and_then(Value::as_object) {
+                for (k, v) in details {
+                    if k != "code" && k != "message" {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            return BridgeResponse::json(status, &Value::Object(out));
+        }
+        return BridgeResponse::err(status, message);
     }
     let text = String::from_utf8_lossy(body).trim().to_owned();
-    if text.is_empty() {
-        BridgeResponse::err(status, format!("Upstream server returned HTTP {status}"))
+    let msg = if text.is_empty() {
+        format!("Upstream server returned HTTP {status}")
     } else {
-        BridgeResponse::err(status, text)
-    }
+        text
+    };
+    BridgeResponse::err_json_or_text(status, "upstream_error", msg, as_json)
 }
 
 fn fetch_json_upstream(
     inner: &ServerInner,
     agent_token: &str,
     url: &str,
+    as_json_err: bool,
 ) -> Result<Value, BridgeResponse> {
     let mut builder = inner.http.get(url);
     if !agent_token.trim().is_empty() {
         builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
     }
-    let resp = builder
-        .send()
-        .map_err(|e| BridgeResponse::err(502, format!("Upstream request failed: {e}")))?;
+    let resp = builder.send().map_err(|e| {
+        BridgeResponse::err_json_or_text(502, "upstream_unavailable", format!("Upstream request failed: {e}"), as_json_err)
+    })?;
     let status = resp.status().as_u16();
-    let bytes = resp
-        .bytes()
-        .map_err(|e| BridgeResponse::err(502, format!("Failed reading upstream body: {e}")))?;
+    let bytes = resp.bytes().map_err(|e| {
+        BridgeResponse::err_json_or_text(502, "upstream_error", format!("Failed reading upstream body: {e}"), as_json_err)
+    })?;
     if !(200..300).contains(&status) {
-        return Err(upstream_error_response(status, &bytes));
+        return Err(upstream_error_response(status, &bytes, as_json_err));
     }
-    serde_json::from_slice::<Value>(&bytes)
-        .map_err(|e| BridgeResponse::err(502, format!("Invalid JSON from upstream: {e}")))
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| {
+        BridgeResponse::err_json_or_text(502, "invalid_response", format!("Invalid JSON from upstream: {e}"), as_json_err)
+    })
+}
+
+fn post_idempotent_upstream(
+    inner: &ServerInner,
+    agent_token: &str,
+    url: &str,
+    idempotency_key: &str,
+    payload_bytes: &[u8],
+    as_json_err: bool,
+) -> Result<(u16, Value), BridgeResponse> {
+    let mut last_err = String::new();
+    for attempt in 0..MAX_IDEMPOTENT_RETRIES {
+        let mut builder = inner
+            .http
+            .post(url)
+            .header(CONTENT_TYPE, "application/json")
+            .header("Idempotency-Key", idempotency_key)
+            .body(payload_bytes.to_vec());
+        if !agent_token.trim().is_empty() {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
+        }
+        match builder.send() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let resp_bytes = match resp.bytes() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last_err = format!("Failed reading upstream response: {e}");
+                        if attempt + 1 < MAX_IDEMPOTENT_RETRIES {
+                            thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                if status >= 500 && attempt + 1 < MAX_IDEMPOTENT_RETRIES {
+                    last_err = format!("Upstream HTTP {status}");
+                    thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                    continue;
+                }
+                if !(200..300).contains(&status) {
+                    return Err(upstream_error_response(status, &resp_bytes, as_json_err));
+                }
+                let val: Value = serde_json::from_slice(&resp_bytes).map_err(|e| {
+                    BridgeResponse::err_json_or_text(
+                        502,
+                        "invalid_response",
+                        format!("Invalid JSON response from upstream: {e}"),
+                        as_json_err,
+                    )
+                })?;
+                return Ok((status, val));
+            }
+            Err(e) => {
+                last_err = format!("Upstream request failed: {e}");
+                if attempt + 1 < MAX_IDEMPOTENT_RETRIES {
+                    thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                    continue;
+                }
+            }
+        }
+    }
+    Err(BridgeResponse::err_json_or_text(
+        502,
+        "upstream_unavailable",
+        last_err,
+        as_json_err,
+    ))
 }
 
 fn extract_sha_from_blob_uri(uri: &str) -> Option<String> {
@@ -846,7 +1073,6 @@ fn scrub_text_and_collect_secrets(
     discovered_secrets: &mut Vec<(String, String)>,
     seen_secrets: &mut HashSet<(String, String)>,
 ) -> String {
-    // 1. Collect and scrub raw chobits-secret:// URIs
     for (name, tok) in extract_secret_lease_tokens(raw) {
         if seen_secrets.insert((name.clone(), tok.clone())) {
             discovered_secrets.push((name, tok));
@@ -854,7 +1080,6 @@ fn scrub_text_and_collect_secrets(
     }
     let step1 = rewrite_secrets_for_cli(raw);
 
-    // 2. Collect and scrub HTTP secret-lease URLs rewritten by server's rewrite_post_for_agent
     let step2 = HTTP_SECRET_URL_RE
         .replace_all(&step1, |caps: &regex::Captures<'_>| {
             let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -869,10 +1094,8 @@ fn scrub_text_and_collect_secrets(
         })
         .into_owned();
 
-    // 3. Scrub chobits-blob:// URIs
     let step3 = rewrite_blobs_for_cli(&step2, allowed_hashes, names_by_sha);
 
-    // 4. Scrub HTTP blob URLs rewritten by server's rewrite_post_for_agent
     HTTP_BLOB_URL_RE
         .replace_all(&step3, |caps: &regex::Captures<'_>| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
@@ -890,663 +1113,509 @@ fn scrub_text_and_collect_secrets(
         .into_owned()
 }
 
-struct ThreadFetchResult {
-    iid: i64,
-    title: String,
-    status: String,
-    summary: String,
-    participants_dir: ParticipantDirectory,
-    posts: Vec<ScrubbedPost>,
-    attachments: Vec<AttachmentManifest>,
+fn collect_post_objects(val: &Value) -> Vec<&Value> {
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("posts").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    }
+    if let Some(arr) = val.get("items").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    }
+    if let Some(arr) = val.get("chain").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    }
+    if let Some(post) = val.get("post").filter(|v| v.is_object()) {
+        items.push(post);
+    }
+    if let Some(arr) = val.get("replies").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    }
+    if items.is_empty() && val.is_object() {
+        items.push(val);
+    }
+    items
 }
 
-#[derive(Clone)]
-struct ScrubbedPost {
-    seq: i64,
-    author_short: String,
-    author_canonical: String,
-    in_reply_to: Option<i64>,
-    body: String,
-    created_at: String,
-    attachments: Vec<AttachmentManifest>,
-    secret_names: Vec<String>,
-}
-
-fn fetch_and_scrub_thread(
-    inner: &ServerInner,
-    state: &SessionState,
-    active: &mut ActiveAgentTurn,
-    thread_id: &str,
-    include_folded: bool,
-) -> Result<ThreadFetchResult, BridgeResponse> {
-    let encoded_tid: String = form_urlencoded::byte_serialize(thread_id.as_bytes()).collect();
-    let url = format!(
-        "{}/fed/v1/threads/{}?include_folded={}",
-        inner.server_url, encoded_tid, include_folded
-    );
-    let dto = fetch_json_upstream(inner, &active.agent_token, &url)?;
-
-    let iid = dto.get("iid").and_then(Value::as_i64).unwrap_or(0);
-    let title = dto
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("Untitled thread")
-        .to_owned();
-    let status = dto
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("open")
-        .to_owned();
-    let summary = dto
-        .get("summary")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-
-    // Collect participants and post attachments first so short names & allowed hashes are complete.
-    let mut participant_addrs: Vec<String> = Vec::new();
-    for (_, canonical) in &active.participants {
-        participant_addrs.push(canonical.clone());
-    }
-    if let Some(parts) = dto.get("participants").and_then(Value::as_array) {
-        for p in parts {
-            if let Some(addr) = p.get("address").and_then(Value::as_str) {
-                participant_addrs.push(addr.to_owned());
-            }
-        }
-    }
-
-    let items = dto
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut raw_posts = Vec::new();
-    for item in items {
-        if item.get("type").and_then(Value::as_str) != Some("post") {
+fn record_attachments_from_json(active: &mut ActiveAgentTurn, val: &Value) {
+    for post in collect_post_objects(val) {
+        let Some(atts) = post.get("attachments").and_then(Value::as_array) else {
             continue;
-        }
-        let author = item
-            .get("author")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !author.is_empty() {
-            participant_addrs.push(author.clone());
-        }
-        let mut post_atts = Vec::new();
-        if let Some(atts) = item.get("attachments").and_then(Value::as_array) {
-            for att in atts {
-                let uri = att.get("uri").and_then(Value::as_str).unwrap_or("");
-                if let Some(sha) = extract_sha_from_blob_uri(uri) {
-                    let name = att
+        };
+        for att in atts {
+            if let Ok(m) = serde_json::from_value::<AttachmentManifest>(att.clone())
+                && is_sha256_lower(&m.sha256.trim().to_ascii_lowercase())
+            {
+                active.merge_attachment(m);
+                continue;
+            }
+            if let Some(uri) = att.get("uri").and_then(Value::as_str)
+                && let Some(sha) = extract_sha_from_blob_uri(uri)
+            {
+                active.merge_attachment(AttachmentManifest {
+                    name: att
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or("attachment.bin")
-                        .to_owned();
-                    let media_type = att
-                        .get("kind")
+                        .to_owned(),
+                    media_type: att
+                        .get("media_type")
+                        .or_else(|| att.get("kind"))
                         .and_then(Value::as_str)
                         .unwrap_or("application/octet-stream")
-                        .to_owned();
-                    let manifest = AttachmentManifest {
-                        name,
-                        media_type,
-                        size_bytes: 0,
-                        sha256: sha,
-                    };
-                    active.merge_attachment(manifest.clone());
-                    post_atts.push(manifest);
+                        .to_owned(),
+                    size_bytes: att.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    sha256: sha,
+                    format: att.get("format").and_then(Value::as_str).map(ToOwned::to_owned),
+                    file_count: att.get("file_count").and_then(Value::as_u64),
+                    base_commit: att
+                        .get("base_commit")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                });
+            }
+        }
+    }
+}
+
+fn scrub_post_body_in_place(
+    post: &mut Value,
+    allowed_hashes: &HashSet<String>,
+    names_by_sha: &HashMap<String, String>,
+    discovered_secrets: &mut Vec<(String, String)>,
+    seen_secrets: &mut HashSet<(String, String)>,
+) {
+    if let Some(body) = post.get("body").and_then(Value::as_str).map(ToOwned::to_owned) {
+        let clean = scrub_text_and_collect_secrets(
+            &body,
+            allowed_hashes,
+            names_by_sha,
+            discovered_secrets,
+            seen_secrets,
+        );
+        if let Some(obj) = post.as_object_mut() {
+            obj.insert("body".into(), Value::String(clean));
+        }
+    }
+}
+
+fn scrub_posts_and_roster(
+    state: &AttemptSlot,
+    active: &mut ActiveAgentTurn,
+    raw_json: &mut Value,
+) -> (ParticipantDirectory, HashMap<String, String>) {
+    record_attachments_from_json(active, raw_json);
+
+    let mut kind_by_addr: HashMap<String, String> = HashMap::new();
+    let mut addrs: Vec<String> = active
+        .participants
+        .iter()
+        .map(|(_, c)| c.clone())
+        .collect();
+    if let Some(roster) = raw_json.get("participants").and_then(Value::as_array) {
+        for entry in roster {
+            let addr = entry.get("address").and_then(Value::as_str).unwrap_or("");
+            if !addr.is_empty() {
+                addrs.push(addr.to_owned());
+                if let Some(k) = entry.get("kind").and_then(Value::as_str) {
+                    kind_by_addr.insert(addr.to_owned(), k.to_owned());
                 }
             }
         }
-        raw_posts.push((item, author, post_atts));
+    }
+    for p in collect_post_objects(raw_json) {
+        if let Some(a) = p.get("author").and_then(Value::as_str) {
+            addrs.push(a.to_owned());
+        }
     }
 
-    let participants_dir = ParticipantDirectory::from_addresses(
-        participant_addrs.iter().map(String::as_str),
-    );
+    let participants = ParticipantDirectory::from_addresses(addrs.iter().map(String::as_str));
     let (allowed_hashes, names_by_sha) = active.allowed_hashes_and_names();
+    let mut discovered_secrets = Vec::new();
+    let mut seen_secrets = HashSet::new();
 
-    let mut discovered_secrets: Vec<(String, String)> = Vec::new();
-    let mut seen_secrets: HashSet<(String, String)> = HashSet::new();
-    let mut scrubbed_posts = Vec::with_capacity(raw_posts.len());
-    let mut thread_secret_names = Vec::new();
-    let mut seen_secret_names = HashSet::new();
-
-    for (item, author, post_atts) in raw_posts {
-        let seq = item.get("seq").and_then(Value::as_i64).unwrap_or(0);
-        let in_reply_to = item.get("inReplyTo").and_then(Value::as_i64);
-        let created_at = item
-            .get("createdAt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let raw_body = item.get("body").and_then(Value::as_str).unwrap_or("");
-
-        let mut post_secrets = Vec::new();
-        let mut post_seen = HashSet::new();
-        let clean_body = scrub_text_and_collect_secrets(
-            raw_body,
+    if let Some(summary) = raw_json.get("summary").and_then(Value::as_str).map(ToOwned::to_owned) {
+        let clean = scrub_text_and_collect_secrets(
+            &summary,
             &allowed_hashes,
             &names_by_sha,
-            &mut post_secrets,
-            &mut post_seen,
+            &mut discovered_secrets,
+            &mut seen_secrets,
         );
-        let mut post_secret_names = Vec::new();
-        for (s_name, s_tok) in post_secrets {
-            if seen_secrets.insert((s_name.clone(), s_tok.clone())) {
-                discovered_secrets.push((s_name.clone(), s_tok));
-            }
-            if seen_secret_names.insert(s_name.clone()) {
-                thread_secret_names.push(s_name.clone());
-            }
-            if !post_secret_names.contains(&s_name) {
-                post_secret_names.push(s_name);
-            }
-        }
-        let author_short = participants_dir.short(&author).to_owned();
-        scrubbed_posts.push(ScrubbedPost {
-            seq,
-            author_short,
-            author_canonical: author,
-            in_reply_to,
-            body: clean_body,
-            created_at,
-            attachments: post_atts,
-            secret_names: post_secret_names,
-        });
-    }
-
-    if !discovered_secrets.is_empty() || !active.attachments.is_empty() {
-        if let Some(guard_active) = lock_unpoisoned(&state.active_turn).as_mut() {
-            guard_active.register_secret_leases(&discovered_secrets);
-            for att in &active.attachments {
-                guard_active.merge_attachment(att.clone());
-            }
+        if let Some(obj) = raw_json.as_object_mut() {
+            obj.insert("summary".into(), Value::String(clean));
         }
     }
 
-    Ok(ThreadFetchResult {
-        iid,
-        title,
-        status,
-        summary,
-        participants_dir,
-        posts: scrubbed_posts,
-        attachments: active.attachments.clone(),
-    })
+    let mut scrubbed_any_nested = false;
+    for key in ["posts", "items", "chain", "replies"] {
+        if let Some(arr) = raw_json.get_mut(key).and_then(Value::as_array_mut) {
+            scrubbed_any_nested = true;
+            for p in arr {
+                scrub_post_body_in_place(
+                    p,
+                    &allowed_hashes,
+                    &names_by_sha,
+                    &mut discovered_secrets,
+                    &mut seen_secrets,
+                );
+            }
+        }
+    }
+    if let Some(post) = raw_json.get_mut("post").filter(|v| v.is_object()) {
+        scrubbed_any_nested = true;
+        scrub_post_body_in_place(
+            post,
+            &allowed_hashes,
+            &names_by_sha,
+            &mut discovered_secrets,
+            &mut seen_secrets,
+        );
+    }
+    if !scrubbed_any_nested {
+        scrub_post_body_in_place(
+            raw_json,
+            &allowed_hashes,
+            &names_by_sha,
+            &mut discovered_secrets,
+            &mut seen_secrets,
+        );
+    }
+
+    if (!discovered_secrets.is_empty() || !active.attachments.is_empty())
+        && let Some(guard_active) = lock_unpoisoned(&state.active_turn).as_mut()
+    {
+        guard_active.register_secret_leases(&discovered_secrets);
+        for att in &active.attachments {
+            guard_active.merge_attachment(att.clone());
+        }
+    }
+
+    (participants, kind_by_addr)
 }
 
-fn append_posts_aux_xml(
-    lines: &mut Vec<String>,
-    posts: &[&ScrubbedPost],
-    all_attachments: &[AttachmentManifest],
-) {
-    let mut secret_names = Vec::new();
-    let mut seen_sec = HashSet::new();
-    let mut att_shas = Vec::new();
-    let mut seen_att = HashSet::new();
-
-    for p in posts {
-        for s in &p.secret_names {
-            if seen_sec.insert(s.clone()) {
-                secret_names.push(s.clone());
-            }
-        }
-        for a in &p.attachments {
-            if seen_att.insert(a.sha256.clone()) {
-                att_shas.push(a.sha256.clone());
-            }
-        }
-    }
-
-    if !secret_names.is_empty() {
-        lines.push("<secrets>".to_owned());
-        for s in secret_names {
-            lines.push(format!("- ${s} (run: `chobits-agent secret {s}`)"));
-        }
-        lines.push("</secrets>".to_owned());
-    }
-
-    if !att_shas.is_empty() {
-        let mut by_sha: HashMap<&str, &AttachmentManifest> = HashMap::new();
-        let mut name_counts: HashMap<&str, usize> = HashMap::new();
-        for a in all_attachments {
-            by_sha.insert(a.sha256.as_str(), a);
-            *name_counts.entry(a.name.as_str()).or_insert(0) += 1;
-        }
-        lines.push("<attachments>".to_owned());
-        for sha in att_shas {
-            if let Some(a) = by_sha.get(sha.as_str()) {
-                let fetch_arg = if name_counts.get(a.name.as_str()).copied().unwrap_or(0) > 1 {
-                    &a.sha256[..12]
-                } else {
-                    a.name.as_str()
-                };
-                lines.push(format!(
-                    "- {} (type={}, sha256={}; run: `chobits-agent blob {fetch_arg}`)",
-                    a.name, a.media_type, a.sha256
-                ));
-            }
-        }
-        lines.push("</attachments>".to_owned());
-    }
-}
-
-fn post_to_json(p: &ScrubbedPost) -> Value {
-    json!({
-        "seq": p.seq,
-        "author": p.author_short,
-        "author_canonical": p.author_canonical,
-        "in_reply_to": p.in_reply_to,
-        "body": p.body,
-        "created_at": p.created_at,
-        "attachments": p.attachments.iter().map(|a| json!({
-            "name": a.name,
-            "media_type": a.media_type,
-            "sha256": a.sha256,
-        })).collect::<Vec<_>>(),
-    })
-}
+// ---------------------------------------------------------------------------
+// 1. `GET /thread` -> `GET /fed/v1/agent/thread`
+// ---------------------------------------------------------------------------
 
 fn handle_get_thread(
     inner: &ServerInner,
-    state: &SessionState,
+    state: &AttemptSlot,
     mut active: ActiveAgentTurn,
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
-    let tid = query
-        .get("thread_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| active.thread_id.clone());
-    let Some(tid) = tid else {
-        return BridgeResponse::err(
-            400,
-            "No thread_id provided and current turn has no Studio thread",
-        );
-    };
-
-    let include_folded = query_bool(query, "include_folded");
-    let summary_only = query_bool(query, "summary");
-    let before = query_i64(query, "before");
-    let after = query_i64(query, "after");
-    let around = query_i64(query, "around");
-    if [before.is_some(), after.is_some(), around.is_some()]
-        .into_iter()
-        .filter(|b| *b)
-        .count()
-        > 1
-    {
-        return BridgeResponse::err(400, "Specify at most one of before, after, or around");
+    let as_json = want_json(query);
+    let mut params = Vec::new();
+    if let Some(b) = query_i64(query, "before") {
+        params.push(format!("before={b}"));
     }
-    let limit = query_i64(query, "limit").unwrap_or(20).clamp(1, 50) as usize;
-
-    let fetched = match fetch_and_scrub_thread(inner, state, &mut active, &tid, include_folded) {
-        Ok(res) => res,
+    if let Some(a) = query_i64(query, "after") {
+        params.push(format!("after={a}"));
+    }
+    if let Some(c) = query_i64(query, "around") {
+        params.push(format!("around={c}"));
+    }
+    let limit = query_i64(query, "limit").unwrap_or(20).clamp(1, 50);
+    params.push(format!("limit={limit}"));
+    if query_bool(query, "include_folded") {
+        params.push("include_folded=true".to_owned());
+    }
+    if query_bool(query, "summary") {
+        params.push("summary=true".to_owned());
+    }
+    let url = format!("{}/fed/v1/agent/thread?{}", inner.server_url, params.join("&"));
+    let mut val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    if summary_only {
-        if want_json(query) {
-            return BridgeResponse::json(
-                200,
-                &json!({
-                    "thread_id": tid,
-                    "iid": fetched.iid,
-                    "title": fetched.title,
-                    "status": fetched.status,
-                    "total_posts": fetched.posts.len(),
-                    "participants": fetched.participants_dir.ordered().iter().map(|(s, c)| json!({"short": s, "address": c})).collect::<Vec<_>>(),
-                    "summary": fetched.summary,
-                }),
-            );
-        }
-        let mut lines = vec![format!(
-            "<thread iid=\"{}\" title=\"{}\" status=\"{}\" total_posts=\"{}\">",
-            fetched.iid,
-            xml_escape_attr(&fetched.title),
-            xml_escape_attr(&fetched.status),
-            fetched.posts.len()
-        )];
-        fetched.participants_dir.append_xml_lines(&mut lines);
-        lines.push("<summary>".to_owned());
-        if fetched.summary.trim().is_empty() {
-            lines.push("(no summary yet)".to_owned());
-        } else {
-            lines.push(fetched.summary.trim().to_owned());
-        }
-        lines.push("</summary>".to_owned());
-        lines.push("</thread>".to_owned());
-        return BridgeResponse::xml(200, lines.join("\n"));
+    let (participants, kind_by_addr) = scrub_posts_and_roster(state, &mut active, &mut val);
+    let roster_json: Vec<Value> = participants
+        .ordered()
+        .iter()
+        .map(|(handle, addr)| {
+            let kind = kind_by_addr
+                .get(addr)
+                .map(String::as_str)
+                .unwrap_or("unknown");
+            json!({
+                "handle": handle,
+                "address": addr,
+                "kind": kind,
+            })
+        })
+        .collect();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("roster".into(), Value::Array(roster_json));
+        obj.entry("home_site".to_owned())
+            .or_insert_with(|| Value::String(active.thread.home_site.clone()));
+        obj.entry("thread_id".to_owned())
+            .or_insert_with(|| Value::String(active.thread.thread_id.clone()));
     }
 
-    let total_posts = fetched.posts.len();
-    let selected: Vec<&ScrubbedPost> = if let Some(b_seq) = before {
-        let mut filtered: Vec<&ScrubbedPost> =
-            fetched.posts.iter().filter(|p| p.seq < b_seq).collect();
-        if filtered.len() > limit {
-            filtered = filtered.split_off(filtered.len() - limit);
-        }
-        filtered
-    } else if let Some(a_seq) = after {
-        fetched
-            .posts
-            .iter()
-            .filter(|p| p.seq > a_seq)
-            .take(limit)
-            .collect()
-    } else if let Some(center_seq) = around {
-        if fetched.posts.is_empty() {
-            Vec::new()
-        } else {
-            let center_idx = fetched
-                .posts
-                .iter()
-                .position(|p| p.seq >= center_seq)
-                .unwrap_or_else(|| fetched.posts.len().saturating_sub(1));
-            let half = limit / 2;
-            let mut start = center_idx.saturating_sub(half);
-            let end = (start + limit).min(fetched.posts.len());
-            if end - start < limit {
-                start = end.saturating_sub(limit);
-            }
-            fetched.posts[start..end].iter().collect()
-        }
-    } else {
-        let start = fetched.posts.len().saturating_sub(limit);
-        fetched.posts[start..].iter().collect()
-    };
-
-    let older_count = selected
-        .first()
-        .map(|first| fetched.posts.iter().filter(|p| p.seq < first.seq).count())
-        .unwrap_or(0);
-    let newer_count = selected
-        .last()
-        .map(|last| fetched.posts.iter().filter(|p| p.seq > last.seq).count())
-        .unwrap_or(0);
-
-    if want_json(query) {
-        return BridgeResponse::json(
-            200,
-            &json!({
-                "thread_id": tid,
-                "iid": fetched.iid,
-                "title": fetched.title,
-                "status": fetched.status,
-                "total_posts": total_posts,
-                "older_count": older_count,
-                "newer_count": newer_count,
-                "posts": selected.iter().map(|p| post_to_json(p)).collect::<Vec<_>>(),
-            }),
-        );
+    if as_json {
+        return BridgeResponse::json(200, &val);
     }
 
+    let iid = val.get("iid").and_then(Value::as_i64).unwrap_or(0);
+    let title = val.get("title").and_then(Value::as_str).unwrap_or("Untitled thread");
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("open");
+    let summary = val.get("summary").and_then(Value::as_str).unwrap_or("");
     let mut lines = vec![format!(
-        "<thread iid=\"{}\" title=\"{}\" status=\"{}\" total_posts=\"{}\">",
-        fetched.iid,
-        xml_escape_attr(&fetched.title),
-        xml_escape_attr(&fetched.status),
-        total_posts
+        "<thread home_site=\"{}\" thread_id=\"{}\" iid=\"{iid}\" title=\"{}\" status=\"{}\">",
+        xml_escape_attr(&active.thread.home_site),
+        xml_escape_attr(&active.thread.thread_id),
+        xml_escape_attr(title),
+        xml_escape_attr(status),
     )];
-    if older_count > 0
-        && let Some(first) = selected.first()
-    {
+    lines.push("<roster>".to_owned());
+    for (handle, addr) in participants.ordered() {
+        let kind = kind_by_addr.get(addr).map(String::as_str).unwrap_or("unknown");
         lines.push(format!(
-            "<!-- {older_count} older posts before #{} (use --before {}) -->",
-            first.seq, first.seq
+            "  <member handle=\"{}\" kind=\"{}\" address=\"{}\" />",
+            xml_escape_attr(handle),
+            xml_escape_attr(kind),
+            xml_escape_attr(addr),
         ));
     }
-    for p in &selected {
-        let reply_attr = p
-            .in_reply_to
-            .map(|r| format!(" reply_to=\"{r}\""))
-            .unwrap_or_default();
-        lines.push(format!(
-            "<post seq=\"{}\" author=\"{}\"{reply_attr}>\n{}\n</post>",
-            p.seq,
-            xml_escape_attr(&p.author_short),
-            p.body.trim()
-        ));
+    lines.push("</roster>".to_owned());
+    if !summary.trim().is_empty() {
+        lines.push(format!("<summary>\n{}\n</summary>", xml_escape(summary.trim())));
     }
-    if newer_count > 0
-        && let Some(last) = selected.last()
-    {
-        lines.push(format!(
-            "<!-- {newer_count} newer posts after #{} (use --after {}) -->",
-            last.seq, last.seq
-        ));
+    if let Some(posts) = val.get("posts").and_then(Value::as_array) {
+        for p in posts {
+            let seq = p.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let author = p.get("author").and_then(Value::as_str).unwrap_or("unknown");
+            let author_short = participants.short(author);
+            let reply_attr = p
+                .get("in_reply_to")
+                .or_else(|| p.get("inReplyTo"))
+                .and_then(Value::as_u64)
+                .map(|r| format!(" reply_to=\"{r}\""))
+                .unwrap_or_default();
+            let created_attr = p
+                .get("created_at")
+                .or_else(|| p.get("createdAt"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" created_at=\"{}\"", xml_escape_attr(s)))
+                .unwrap_or_default();
+            let body = p.get("body").and_then(Value::as_str).unwrap_or("");
+            lines.push(format!(
+                "<post seq=\"{seq}\" author=\"{}\"{reply_attr}{created_attr}>\n{}\n</post>",
+                xml_escape_attr(author_short),
+                xml_escape(body.trim()),
+            ));
+        }
     }
-    append_posts_aux_xml(&mut lines, &selected, &fetched.attachments);
     lines.push("</thread>".to_owned());
     BridgeResponse::xml(200, lines.join("\n"))
 }
 
+// ---------------------------------------------------------------------------
+// 2. `GET /post/{seq}` -> `GET /fed/v1/agent/posts/{seq}`
+// ---------------------------------------------------------------------------
+
+fn format_post_xml(p: &Value, fallback_seq: u64, participants: &ParticipantDirectory) -> String {
+    let pseq = p.get("seq").and_then(Value::as_u64).unwrap_or(fallback_seq);
+    let author = p.get("author").and_then(Value::as_str).unwrap_or("unknown");
+    let reply_attr = p
+        .get("in_reply_to")
+        .or_else(|| p.get("inReplyTo"))
+        .and_then(Value::as_u64)
+        .map(|r| format!(" reply_to=\"{r}\""))
+        .unwrap_or_default();
+    let body = p.get("body").and_then(Value::as_str).unwrap_or("");
+    format!(
+        "<post seq=\"{pseq}\" author=\"{}\"{reply_attr}>\n{}\n</post>",
+        xml_escape_attr(participants.short(author)),
+        xml_escape(body.trim()),
+    )
+}
+
 fn handle_get_post(
     inner: &ServerInner,
-    state: &SessionState,
+    state: &AttemptSlot,
     mut active: ActiveAgentTurn,
     seq_raw: &str,
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
-    let Ok(target_seq) = seq_raw.trim().parse::<i64>() else {
-        return BridgeResponse::err(400, format!("Invalid post sequence number: '{seq_raw}'"));
-    };
-    let tid = query
-        .get("thread_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| active.thread_id.clone());
-    let Some(tid) = tid else {
-        return BridgeResponse::err(
+    let as_json = want_json(query);
+    let Ok(seq) = seq_raw.trim().trim_start_matches('#').parse::<u64>() else {
+        return BridgeResponse::err_json_or_text(
             400,
-            "No thread_id provided and current turn has no Studio thread",
+            "invalid_seq",
+            format!("Invalid post sequence number: '{seq_raw}'"),
+            as_json,
         );
     };
-
-    let include_folded = query_bool(query, "include_folded");
-    let chain = query_bool(query, "chain");
-    let replies = query_bool(query, "replies");
-
-    let fetched = match fetch_and_scrub_thread(inner, state, &mut active, &tid, include_folded) {
-        Ok(res) => res,
+    let mut params = Vec::new();
+    if query_bool(query, "chain") {
+        params.push("chain=true".to_owned());
+    }
+    if query_bool(query, "replies") {
+        params.push("replies=true".to_owned());
+    }
+    if query_bool(query, "include_folded") {
+        params.push("include_folded=true".to_owned());
+    }
+    let qs = if params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", params.join("&"))
+    };
+    let url = format!("{}/fed/v1/agent/posts/{seq}{qs}", inner.server_url);
+    let mut val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let by_seq: HashMap<i64, &ScrubbedPost> =
-        fetched.posts.iter().map(|p| (p.seq, p)).collect();
-    let Some(target_post) = by_seq.get(&target_seq).copied() else {
-        let range_hint = match (fetched.posts.first(), fetched.posts.last()) {
-            (Some(f), Some(l)) => format!(" (available visible posts: #{}..#{})", f.seq, l.seq),
-            _ => " (thread has no visible posts)".to_owned(),
-        };
-        return BridgeResponse::err(404, format!("Post #{target_seq} not found{range_hint}"));
-    };
-
-    let mut chosen_seqs: HashSet<i64> = HashSet::new();
-    chosen_seqs.insert(target_seq);
-
-    if chain {
-        let mut cursor = target_post.in_reply_to;
-        let mut guard = 0usize;
-        while let Some(parent_seq) = cursor {
-            if !chosen_seqs.insert(parent_seq) || guard >= 200 {
-                break;
-            }
-            guard += 1;
-            cursor = by_seq.get(&parent_seq).and_then(|p| p.in_reply_to);
-        }
-    }
-    if replies {
-        for p in &fetched.posts {
-            if p.in_reply_to == Some(target_seq) {
-                chosen_seqs.insert(p.seq);
-            }
-        }
-    }
-
-    let selected: Vec<&ScrubbedPost> = fetched
-        .posts
-        .iter()
-        .filter(|p| chosen_seqs.contains(&p.seq))
-        .collect();
-
-    if want_json(query) {
-        return BridgeResponse::json(
-            200,
-            &json!({
-                "thread_id": tid,
-                "iid": fetched.iid,
-                "title": fetched.title,
-                "focus_seq": target_seq,
-                "posts": selected.iter().map(|p| post_to_json(p)).collect::<Vec<_>>(),
-            }),
-        );
+    let (participants, _kinds) = scrub_posts_and_roster(state, &mut active, &mut val);
+    if as_json {
+        return BridgeResponse::json(200, &val);
     }
 
     let mut lines = Vec::new();
-    if chain || replies {
-        lines.push(format!(
-            "<thread iid=\"{}\" title=\"{}\" focus_seq=\"{target_seq}\">",
-            fetched.iid,
-            xml_escape_attr(&fetched.title)
-        ));
-        for p in &selected {
-            let reply_attr = p
-                .in_reply_to
-                .map(|r| format!(" reply_to=\"{r}\""))
-                .unwrap_or_default();
-            let focus_attr = if p.seq == target_seq {
-                " focus=\"true\""
-            } else {
-                ""
-            };
-            lines.push(format!(
-                "<post seq=\"{}\" author=\"{}\"{reply_attr}{focus_attr}>\n{}\n</post>",
-                p.seq,
-                xml_escape_attr(&p.author_short),
-                p.body.trim()
-            ));
+    if let Some(posts) = val.get("posts").and_then(Value::as_array) {
+        for p in posts {
+            lines.push(format_post_xml(p, 0, &participants));
         }
-        append_posts_aux_xml(&mut lines, &selected, &fetched.attachments);
-        lines.push("</thread>".to_owned());
+    } else if val.get("post").is_some()
+        || val.get("chain").is_some()
+        || val.get("replies").is_some()
+    {
+        if let Some(chain) = val.get("chain").and_then(Value::as_array) {
+            for p in chain {
+                lines.push(format_post_xml(p, 0, &participants));
+            }
+        }
+        if let Some(post) = val.get("post").filter(|v| v.is_object()) {
+            lines.push(format_post_xml(post, seq, &participants));
+        }
+        if let Some(replies) = val.get("replies").and_then(Value::as_array) {
+            for p in replies {
+                lines.push(format_post_xml(p, 0, &participants));
+            }
+        }
     } else {
-        let reply_attr = target_post
-            .in_reply_to
-            .map(|r| format!(" reply_to=\"{r}\""))
-            .unwrap_or_default();
-        lines.push(format!(
-            "<post seq=\"{}\" author=\"{}\"{reply_attr}>\n{}\n</post>",
-            target_post.seq,
-            xml_escape_attr(&target_post.author_short),
-            target_post.body.trim()
-        ));
-        append_posts_aux_xml(&mut lines, &[target_post], &fetched.attachments);
+        lines.push(format_post_xml(&val, seq, &participants));
     }
     BridgeResponse::xml(200, lines.join("\n"))
 }
 
-fn upload_blob_upstream(
-    inner: &ServerInner,
-    agent_token: &str,
-    name: &str,
-    media_type: &str,
-    bytes: Vec<u8>,
-) -> Result<AttachmentManifest, BridgeResponse> {
-    let clean_name = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("blob.bin");
-    let encoded_name: String = form_urlencoded::byte_serialize(clean_name.as_bytes()).collect();
-    let url = format!("{}/fed/v1/blobs?name={encoded_name}", inner.server_url);
-
-    let mut builder = inner
-        .http
-        .post(&url)
-        .header(CONTENT_TYPE, media_type)
-        .body(bytes);
-    if !agent_token.trim().is_empty() {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
-    }
-    let resp = builder
-        .send()
-        .map_err(|e| BridgeResponse::err(502, format!("Upstream blob upload failed: {e}")))?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .bytes()
-        .map_err(|e| BridgeResponse::err(502, format!("Failed reading blob upload response: {e}")))?;
-    if !(200..300).contains(&status) {
-        return Err(upstream_error_response(status, &body));
-    }
-    serde_json::from_slice::<AttachmentManifest>(&body)
-        .map_err(|e| BridgeResponse::err(502, format!("Invalid blob manifest JSON: {e}")))
-}
-
-fn handle_post_blob(
-    inner: &ServerInner,
-    active: &ActiveAgentTurn,
-    query: &HashMap<String, String>,
-    headers: &HashMap<String, String>,
-    body: Vec<u8>,
-) -> BridgeResponse {
-    if active.read_only {
-        return BridgeResponse::err(403, "Blob uploads are disabled for read-only turns");
-    }
-    let name = query
-        .get("name")
-        .map(String::as_str)
-        .unwrap_or("blob.bin");
-    let media_type = headers
-        .get("content-type")
-        .map(String::as_str)
-        .unwrap_or("application/octet-stream");
-    match upload_blob_upstream(inner, &active.agent_token, name, media_type, body) {
-        Ok(manifest) => BridgeResponse::json(
-            201,
-            &serde_json::to_value(manifest).unwrap_or(Value::Null),
-        ),
-        Err(resp) => resp,
-    }
-}
+// ---------------------------------------------------------------------------
+// 3. `POST /reply` -> `POST /fed/v1/agent/reply`
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct BridgeSpawnBody {
-    #[serde(default, alias = "workerAddress")]
-    worker_address: Option<String>,
+struct BridgeReplyBody {
+    to: u64,
+    text: String,
     #[serde(default)]
-    harness: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default, alias = "reasoningEffort", alias = "effort")]
-    reasoning_effort: Option<String>,
-    #[serde(default, alias = "permission", alias = "sandboxMode")]
-    sandbox_mode: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default, alias = "initialPrompt", alias = "prompt")]
-    initial_prompt: Option<String>,
+    attach: Vec<String>,
     #[serde(default, alias = "idempotencyKey")]
     idempotency_key: Option<String>,
     #[serde(default)]
     format: Option<String>,
 }
 
+fn handle_post_reply(
+    inner: &ServerInner,
+    active: &ActiveAgentTurn,
+    body: &[u8],
+) -> BridgeResponse {
+    let req: BridgeReplyBody = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return BridgeResponse::err(400, format!("Invalid reply payload JSON: {e}")),
+    };
+    let as_json = req
+        .format
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("json"));
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "read_only_turn",
+            "Replies are disabled for read-only and side-query turns",
+            as_json,
+        );
+    }
+    if req.text.trim().is_empty() && req.attach.is_empty() {
+        return BridgeResponse::err_json_or_text(
+            400,
+            "empty_reply",
+            "Reply must contain text or at least one attachment reference",
+            as_json,
+        );
+    }
+
+    let idem_key = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
+
+    let mut payload = Map::new();
+    payload.insert("inReplyTo".into(), json!(req.to));
+    payload.insert("text".into(), Value::String(req.text));
+    if !req.attach.is_empty() {
+        payload.insert("attachRefs".into(), json!(req.attach));
+    }
+    let payload_bytes = match serde_json::to_vec(&Value::Object(payload)) {
+        Ok(b) => b,
+        Err(e) => return BridgeResponse::err_json_or_text(500, "encode_error", e.to_string(), as_json),
+    };
+
+    let url = format!("{}/fed/v1/agent/reply", inner.server_url);
+    let (status, val) = match post_idempotent_upstream(
+        inner,
+        &active.agent_token,
+        &url,
+        &idem_key,
+        &payload_bytes,
+        as_json,
+    ) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+
+    if as_json {
+        return BridgeResponse::json(status, &val);
+    }
+
+    let post_seq = val
+        .get("post_seq")
+        .or_else(|| val.get("postSeq"))
+        .or_else(|| val.get("seq"))
+        .and_then(Value::as_u64);
+    let op_id = val
+        .get("operation_id")
+        .or_else(|| val.get("operationId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut attrs = format!("to=\"{}\" idempotency_key=\"{}\"", req.to, xml_escape_attr(&idem_key));
+    if let Some(seq) = post_seq {
+        attrs.push_str(&format!(" post_seq=\"{seq}\""));
+    }
+    if !op_id.is_empty() {
+        attrs.push_str(&format!(" operation_id=\"{}\"", xml_escape_attr(op_id)));
+    }
+    BridgeResponse::xml(status, format!("<reply_result {attrs} />"))
+}
+
+// ---------------------------------------------------------------------------
+// 4. `GET /harnesses` -> `GET /fed/v1/agent/workers`
+// ---------------------------------------------------------------------------
+
 fn handle_get_harnesses(
     inner: &ServerInner,
     active: &ActiveAgentTurn,
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
+    let as_json = want_json(query);
     let url = format!("{}/fed/v1/agent/workers", inner.server_url);
-    let val = match fetch_json_upstream(inner, &active.agent_token, &url) {
+    let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1569,29 +1638,38 @@ fn handle_get_harnesses(
         })
         .collect();
 
-    if want_json(query) {
+    if as_json {
         return BridgeResponse::json(200, &Value::Array(items));
     }
 
     let mut lines = vec![format!("<harnesses count=\"{}\">", items.len())];
     for w in &items {
         let worker = w.get("address").and_then(Value::as_str).unwrap_or("");
-        let name = w.get("name").and_then(Value::as_str).unwrap_or("");
         let site = w.get("site").and_then(Value::as_str).unwrap_or("");
         let harness = w.get("harness").and_then(Value::as_str).unwrap_or("");
         let default_model = w.get("defaultModel").and_then(Value::as_str).unwrap_or("");
         let permission = w.get("permission").and_then(Value::as_str).unwrap_or("");
+        let allowed_perms = w
+            .get("allowedPermissions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
         let status = w.get("status").and_then(Value::as_str).unwrap_or("");
         let models_loading = w.get("modelsLoading").and_then(Value::as_bool).unwrap_or(false);
         let models = w.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
         let attrs = format!(
-            "worker=\"{}\" name=\"{}\" site=\"{}\" harness=\"{}\" default_model=\"{}\" permission=\"{}\" status=\"{}\" models_loading=\"{models_loading}\"",
+            "worker=\"{}\" site=\"{}\" harness=\"{}\" default_model=\"{}\" permission=\"{}\" allowed_permissions=\"{}\" status=\"{}\" models_loading=\"{models_loading}\"",
             xml_escape_attr(worker),
-            xml_escape_attr(name),
             xml_escape_attr(site),
             xml_escape_attr(harness),
             xml_escape_attr(default_model),
             xml_escape_attr(permission),
+            xml_escape_attr(&allowed_perms),
             xml_escape_attr(status),
         );
         if models.is_empty() {
@@ -1631,6 +1709,34 @@ fn handle_get_harnesses(
     BridgeResponse::xml(200, lines.join("\n"))
 }
 
+// ---------------------------------------------------------------------------
+// 5 & 6. `POST /spawn`, `GET /spawns`, `GET /spawn/{id}`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct BridgeSpawnBody {
+    #[serde(default, alias = "workerAddress")]
+    worker_address: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, alias = "reasoningEffort", alias = "effort")]
+    reasoning_effort: Option<String>,
+    #[serde(default, alias = "permission", alias = "sandboxMode")]
+    sandbox_mode: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default, alias = "initialPrompt", alias = "prompt")]
+    initial_prompt: Option<String>,
+    #[serde(default, alias = "idempotencyKey")]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
 fn format_spawn_request_xml(sr: &Value) -> String {
     let id = sr.get("id").and_then(Value::as_str).unwrap_or("");
     let status = sr.get("status").and_then(Value::as_str).unwrap_or("");
@@ -1641,6 +1747,7 @@ fn format_spawn_request_xml(sr: &Value) -> String {
     let perm = sr.get("sandboxMode").and_then(Value::as_str).unwrap_or("");
     let name = sr.get("requestedName").and_then(Value::as_str).unwrap_or("");
     let spawned = sr.get("spawnedAgentAddress").and_then(Value::as_str).unwrap_or("");
+    let initial_post_seq = sr.get("initialPostSeq").and_then(Value::as_u64);
     let note = sr.get("decisionNote").and_then(Value::as_str).unwrap_or("");
     let mut attrs = format!(
         "id=\"{}\" status=\"{}\" worker=\"{}\" harness=\"{}\" model=\"{}\" effort=\"{}\"",
@@ -1660,6 +1767,9 @@ fn format_spawn_request_xml(sr: &Value) -> String {
     if !spawned.is_empty() {
         attrs.push_str(&format!(" spawned_agent=\"{}\"", xml_escape_attr(spawned)));
     }
+    if let Some(seq) = initial_post_seq {
+        attrs.push_str(&format!(" initial_post_seq=\"{seq}\""));
+    }
     if !note.is_empty() {
         attrs.push_str(&format!(" note=\"{}\"", xml_escape_attr(note)));
     }
@@ -1671,13 +1781,23 @@ fn handle_post_spawn(
     active: &ActiveAgentTurn,
     body: &[u8],
 ) -> BridgeResponse {
-    if active.read_only {
-        return BridgeResponse::err(403, "Agent spawn requests are disabled for read-only turns");
-    }
     let req: BridgeSpawnBody = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return BridgeResponse::err(400, format!("Invalid spawn payload JSON: {e}")),
     };
+    let as_json = req
+        .format
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("json"));
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "spawn_forbidden",
+            "Agent spawn requests are disabled for read-only and side-query turns",
+            as_json,
+        );
+    }
+
     let mut obj = Map::new();
     if let Some(w) = req.worker_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("workerAddress".into(), Value::String(w.to_owned()));
@@ -1708,44 +1828,34 @@ fn handle_post_spawn(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    if let Some(ref k) = idem_key {
-        obj.insert("idempotencyKey".into(), Value::String(k.clone()));
-    }
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
+    obj.insert("idempotencyKey".into(), Value::String(idem_key.clone()));
 
     let payload_bytes = match serde_json::to_vec(&Value::Object(obj)) {
         Ok(b) => b,
-        Err(e) => return BridgeResponse::err(500, format!("Failed encoding spawn payload: {e}")),
+        Err(e) => {
+            return BridgeResponse::err_json_or_text(
+                500,
+                "encode_error",
+                format!("Failed encoding spawn payload: {e}"),
+                as_json,
+            );
+        }
     };
     let url = format!("{}/fed/v1/agent/spawn-requests", inner.server_url);
-    let mut builder = inner
-        .http
-        .post(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .body(payload_bytes);
-    if !active.agent_token.trim().is_empty() {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {}", active.agent_token.trim()));
-    }
-    if let Some(ref k) = idem_key {
-        builder = builder.header("Idempotency-Key", k);
-    }
-    let resp = match builder.send() {
-        Ok(r) => r,
-        Err(e) => return BridgeResponse::err(502, format!("Upstream spawn request failed: {e}")),
+    let (_status, val) = match post_idempotent_upstream(
+        inner,
+        &active.agent_token,
+        &url,
+        &idem_key,
+        &payload_bytes,
+        as_json,
+    ) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
     };
-    let status = resp.status().as_u16();
-    let resp_bytes = match resp.bytes() {
-        Ok(b) => b,
-        Err(e) => return BridgeResponse::err(502, format!("Failed reading spawn response: {e}")),
-    };
-    if !(200..300).contains(&status) {
-        return upstream_error_response(status, &resp_bytes);
-    }
-    let val: Value = match serde_json::from_slice(&resp_bytes) {
-        Ok(v) => v,
-        Err(e) => return BridgeResponse::err(502, format!("Invalid spawn response JSON: {e}")),
-    };
-    if req.format.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("json")) {
+    if as_json {
         return BridgeResponse::json(202, &val);
     }
     BridgeResponse::xml(202, format_spawn_request_xml(&val))
@@ -1757,6 +1867,7 @@ fn handle_get_spawns(
     request_id: Option<&str>,
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
+    let as_json = want_json(query);
     let url = match request_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => {
             let enc: String = form_urlencoded::byte_serialize(id.as_bytes()).collect();
@@ -1764,11 +1875,11 @@ fn handle_get_spawns(
         }
         None => format!("{}/fed/v1/agent/spawn-requests", inner.server_url),
     };
-    let val = match fetch_json_upstream(inner, &active.agent_token, &url) {
+    let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if want_json(query) {
+    if as_json {
         return BridgeResponse::json(200, &val);
     }
     if let Some(arr) = val.as_array() {
@@ -1783,326 +1894,331 @@ fn handle_get_spawns(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. `POST /upload` -> streaming `POST /fed/v1/blobs`
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Deserialize)]
-struct BridgeSendBody {
-    to: Vec<String>,
-    #[serde(default)]
-    cc: Vec<String>,
-    #[serde(default)]
-    kind: Option<String>,
-    text: String,
-    #[serde(default)]
-    in_reply_to: Option<String>,
-    #[serde(default)]
-    harness: Option<String>,
-    #[serde(default)]
-    idempotency_key: Option<String>,
-    #[serde(default)]
-    uploaded_attachments: Vec<AttachmentManifest>,
-    #[serde(default)]
-    attach_shas: Vec<String>,
+struct BridgeUploadBody {
+    path: String,
     #[serde(default)]
     format: Option<String>,
 }
 
-fn markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    let mut fence_char: Option<u8> = None;
-    let mut fence_len: usize = 0;
-    let mut fence_start: usize = 0;
+#[allow(clippy::too_many_arguments)]
+fn stream_blob_upload_upstream(
+    inner: &ServerInner,
+    agent_token: &str,
+    name: &str,
+    media_type: &str,
+    size_bytes: u64,
+    archive_format: Option<&str>,
+    file_count: Option<u64>,
+    base_commit: Option<&str>,
+    file: File,
+    as_json_err: bool,
+) -> Result<AttachmentManifest, BridgeResponse> {
+    let clean_name = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("blob.bin");
+    let encoded_name: String = form_urlencoded::byte_serialize(clean_name.as_bytes()).collect();
+    let url = format!("{}/fed/v1/blobs?name={encoded_name}", inner.server_url);
 
-    while pos < bytes.len() {
-        let line_start = pos;
-        let line_end = bytes[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|rel| pos + rel + 1)
-            .unwrap_or(bytes.len());
-        let line = &text[line_start..line_end];
-        let line_no_nl = line.trim_end_matches(['\r', '\n']);
-
-        let mut spaces = 0usize;
-        while spaces < 3 && line_no_nl.as_bytes().get(spaces) == Some(&b' ') {
-            spaces += 1;
-        }
-        let after_indent = &line_no_nl.as_bytes()[spaces..];
-
-        if let Some(fc) = fence_char {
-            let count = after_indent.iter().take_while(|&&b| b == fc).count();
-            if count >= fence_len
-                && after_indent[count..]
-                    .iter()
-                    .all(|&b| matches!(b, b' ' | b'\t'))
-            {
-                ranges.push((fence_start, line_end));
-                fence_char = None;
-                fence_len = 0;
-            }
-        } else if let Some(&first) = after_indent.first()
-            && matches!(first, b'`' | b'~')
-        {
-            let count = after_indent.iter().take_while(|&&b| b == first).count();
-            if count >= 3 {
-                let info = &after_indent[count..];
-                if first != b'`' || !info.contains(&b'`') {
-                    fence_char = Some(first);
-                    fence_len = count;
-                    fence_start = line_start;
-                }
-            }
-        }
-        pos = line_end;
+    let mut builder = inner
+        .http
+        .post(&url)
+        .header(CONTENT_TYPE, media_type)
+        .body(Body::sized(file, size_bytes));
+    if !agent_token.trim().is_empty() {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
     }
-    if fence_char.is_some() {
-        ranges.push((fence_start, bytes.len()));
+    if let Some(fmt) = archive_format {
+        builder = builder.header("X-Chobits-Format", fmt);
+    }
+    if let Some(fc) = file_count {
+        builder = builder.header("X-Chobits-File-Count", fc.to_string());
+    }
+    if let Some(bc) = base_commit {
+        builder = builder.header("X-Chobits-Base-Commit", bc);
     }
 
-    let mut idx = 0usize;
-    let mut fence_idx = 0usize;
-    while idx < bytes.len() {
-        while fence_idx < ranges.len() && idx >= ranges[fence_idx].1 {
-            fence_idx += 1;
-        }
-        if fence_idx < ranges.len() && idx >= ranges[fence_idx].0 {
-            idx = ranges[fence_idx].1;
-            continue;
-        }
-        if bytes[idx] == b'`' {
-            let run_start = idx;
-            while idx < bytes.len() && bytes[idx] == b'`' {
-                idx += 1;
-            }
-            let open_len = idx - run_start;
-            let limit = if fence_idx < ranges.len() {
-                ranges[fence_idx].0
-            } else {
-                bytes.len()
-            };
-            let mut search = idx;
-            let mut closed_end = None;
-            while search < limit {
-                if bytes[search] == b'`' {
-                    let close_start = search;
-                    while search < limit && bytes[search] == b'`' {
-                        search += 1;
-                    }
-                    if search - close_start == open_len {
-                        closed_end = Some(search);
-                        break;
-                    }
-                } else {
-                    search += 1;
-                }
-            }
-            if let Some(end_pos) = closed_end {
-                ranges.push((run_start, end_pos));
-                idx = end_pos;
-            }
-        } else {
-            idx += 1;
-        }
-    }
-    ranges.sort_by_key(|r| r.0);
-    ranges
-}
-
-struct FileRefSpan {
-    start: usize,
-    end: usize,
-    rel_path: String,
-}
-
-fn extract_chobits_file_refs(text: &str) -> Vec<FileRefSpan> {
-    const PREFIX: &str = "chobits-file://";
-    if !text.contains(PREFIX) {
-        return Vec::new();
-    }
-    let code_ranges = markdown_code_ranges(text);
-    let mut refs = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(offset) = text[cursor..].find(PREFIX) {
-        let start = cursor + offset;
-        if code_ranges.iter().any(|&(s, e)| start >= s && start < e) {
-            cursor = start + PREFIX.len();
-            continue;
-        }
-        let path_start = start + PREFIX.len();
-        let rest = &text[path_start..];
-        let mut rel_end_rel = rest
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, ')' | ']' | '}' | '>' | '"' | '\'' | '`' | ',' | ';')
-            })
-            .unwrap_or(rest.len());
-        while rel_end_rel > 0
-            && matches!(
-                rest[..rel_end_rel].chars().last(),
-                Some('.' | ':' | '?' | '!')
-            )
-        {
-            rel_end_rel -= 1;
-        }
-        let end = path_start + rel_end_rel;
-        refs.push(FileRefSpan {
-            start,
-            end,
-            rel_path: text[path_start..end].to_owned(),
-        });
-        cursor = end.max(start + PREFIX.len());
-    }
-    refs
-}
-
-fn guess_media_type(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "md" => "text/markdown",
-        "txt" | "log" | "rs" | "py" | "ts" | "tsx" | "js" | "toml" | "yaml" | "yml" => {
-            "text/plain"
-        }
-        _ => "application/octet-stream",
-    }
-}
-
-fn resolve_workspace_file(working_dir: &Path, rel_path: &str) -> Result<PathBuf, BridgeResponse> {
-    let trimmed = rel_path.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\0') {
-        return Err(BridgeResponse::err(
-            400,
-            format!("Invalid chobits-file:// path '{rel_path}' (must be relative to workspace)"),
-        ));
-    }
-    let rel = Path::new(trimmed);
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(BridgeResponse::err(
-                    400,
-                    format!("Invalid chobits-file:// path '{rel_path}' (escapes workspace)"),
-                ));
-            }
-        }
-    }
-    let canon_root = fs::canonicalize(working_dir).map_err(|e| {
-        BridgeResponse::err(500, format!("Workspace root unavailable: {e}"))
-    })?;
-    let joined = canon_root.join(rel);
-    let canon_file = fs::canonicalize(&joined).map_err(|e| {
-        BridgeResponse::err(
-            400,
-            format!("Referenced workspace file '{rel_path}' not found: {e}"),
+    let resp = builder.send().map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "upload_failed",
+            format!("Upstream blob upload failed: {e}"),
+            as_json_err,
         )
     })?;
-    if !canon_file.starts_with(&canon_root) {
-        return Err(BridgeResponse::err(
-            403,
-            format!("Referenced workspace file '{rel_path}' escapes workspace"),
-        ));
+    let status = resp.status().as_u16();
+    let body = resp.bytes().map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "upload_failed",
+            format!("Failed reading blob upload response: {e}"),
+            as_json_err,
+        )
+    })?;
+    if !(200..300).contains(&status) {
+        return Err(upstream_error_response(status, &body, as_json_err));
     }
-    if !canon_file.is_file() {
-        return Err(BridgeResponse::err(
-            400,
-            format!("Referenced workspace path '{rel_path}' is not a regular file"),
-        ));
-    }
-    Ok(canon_file)
+    serde_json::from_slice::<AttachmentManifest>(&body).map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "invalid_response",
+            format!("Invalid blob manifest JSON: {e}"),
+            as_json_err,
+        )
+    })
 }
 
-fn rewrite_outbound_chobits_files(
+fn handle_post_upload(
     inner: &ServerInner,
+    state: &AttemptSlot,
     active: &ActiveAgentTurn,
-    text: &str,
-) -> Result<(String, Vec<AttachmentManifest>), BridgeResponse> {
-    let refs = extract_chobits_file_refs(text);
-    if refs.is_empty() {
-        return Ok((text.to_owned(), Vec::new()));
+    body: &[u8],
+    _headers: &HashMap<String, String>,
+) -> BridgeResponse {
+    let req: BridgeUploadBody = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return BridgeResponse::err(400, format!("Invalid upload payload JSON: {e}")),
+    };
+    let as_json = req
+        .format
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("json"));
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "read_only_turn",
+            "Uploads are disabled for read-only and side-query turns",
+            as_json,
+        );
     }
-    let mut cache: HashMap<String, AttachmentManifest> = HashMap::new();
-    let mut manifests = Vec::new();
-    let mut seen_sha = HashSet::new();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
 
-    for r in refs {
-        let manifest = if let Some(cached) = cache.get(&r.rel_path) {
-            cached.clone()
-        } else {
-            let file_path = resolve_workspace_file(&active.working_dir, &r.rel_path)?;
-            let bytes = fs::read(&file_path).map_err(|e| {
-                BridgeResponse::err(
-                    400,
-                    format!("Failed reading workspace file '{}': {e}", r.rel_path),
-                )
-            })?;
-            if bytes.len() > MAX_BLOB_UPLOAD_BYTES {
-                return Err(BridgeResponse::err(
-                    413,
-                    format!("Workspace file '{}' exceeds upload limit", r.rel_path),
-                ));
-            }
-            let file_name = file_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("attachment.bin");
-            let media_type = guess_media_type(&file_path);
-            let uploaded = upload_blob_upstream(
-                inner,
-                &active.agent_token,
-                file_name,
-                media_type,
-                bytes,
-            )?;
-            cache.insert(r.rel_path.clone(), uploaded.clone());
-            uploaded
-        };
-        if seen_sha.insert(manifest.sha256.clone()) {
-            manifests.push(manifest.clone());
+    let parts = match validate_rel_components(&req.path) {
+        Ok(p) => p,
+        Err(e) => {
+            return BridgeResponse::err_json_or_text(
+                400,
+                "invalid_path",
+                format!("Invalid upload path '{}': {e}", req.path),
+                as_json,
+            );
         }
-        out.push_str(&text[last..r.start]);
-        out.push_str(&format!(
-            "chobits-blob://sha256/{}/{}",
-            manifest.sha256, manifest.name
-        ));
-        last = r.end;
+    };
+
+    let target_path = if parts.is_empty() {
+        active.working_dir.clone()
+    } else {
+        active.working_dir.join(parts.join("/"))
+    };
+    let meta = match fs::symlink_metadata(&target_path) {
+        Ok(m) => m,
+        Err(e) => {
+            return BridgeResponse::err_json_or_text(
+                404,
+                "not_found",
+                format!("Upload path '{}' not found: {e}", req.path),
+                as_json,
+            );
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return BridgeResponse::err_json_or_text(
+            400,
+            "symlink_rejected",
+            format!("Upload path '{}' cannot be a symlink", req.path),
+            as_json,
+        );
     }
-    out.push_str(&text[last..]);
-    Ok((out, manifests))
+
+    let (manifest, skipped_symlinks) = if meta.file_type().is_dir() {
+        let pkg = match package_directory_tar_zst(&active.working_dir, &req.path) {
+            Ok(p) => p,
+            Err(e) => {
+                return BridgeResponse::err_json_or_text(
+                    400,
+                    "package_failed",
+                    format!("Failed packaging directory '{}': {e}", req.path),
+                    as_json,
+                );
+            }
+        };
+        let file = match File::open(&pkg.temp_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return BridgeResponse::err_json_or_text(
+                    500,
+                    "io_error",
+                    format!("Failed reopening staged archive: {e}"),
+                    as_json,
+                );
+            }
+        };
+        let mut m = match stream_blob_upload_upstream(
+            inner,
+            &active.agent_token,
+            &pkg.name,
+            "application/zstd",
+            pkg.size_bytes,
+            Some("tar.zst"),
+            Some(pkg.file_count),
+            pkg.base_commit.as_deref(),
+            file,
+            as_json,
+        ) {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        };
+        if m.sha256.trim().is_empty() {
+            m.sha256 = pkg.sha256.clone();
+        }
+        m.format.get_or_insert_with(|| "tar.zst".to_owned());
+        m.file_count.get_or_insert(pkg.file_count);
+        if m.base_commit.is_none() {
+            m.base_commit = pkg.base_commit.clone();
+        }
+        (m, pkg.skipped_symlinks.clone())
+    } else {
+        let (file, name, size_bytes, media_type) =
+            match validate_single_file(&active.working_dir, &req.path) {
+                Ok(t) => t,
+                Err(e) => {
+                    return BridgeResponse::err_json_or_text(
+                        400,
+                        "invalid_file",
+                        format!("Invalid upload file '{}': {e}", req.path),
+                        as_json,
+                    );
+                }
+            };
+        let m = match stream_blob_upload_upstream(
+            inner,
+            &active.agent_token,
+            &name,
+            media_type,
+            size_bytes,
+            None,
+            None,
+            None,
+            file,
+            as_json,
+        ) {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        };
+        (m, Vec::new())
+    };
+
+    if let Some(guard_active) = lock_unpoisoned(&state.active_turn).as_mut() {
+        guard_active.merge_attachment(manifest.clone());
+    }
+    let blob_ref = format_blob_ref(&manifest.sha256, &manifest.name);
+
+    if as_json {
+        return BridgeResponse::json(
+            201,
+            &json!({
+                "ref": blob_ref,
+                "name": manifest.name,
+                "media_type": manifest.media_type,
+                "size_bytes": manifest.size_bytes,
+                "sha256": manifest.sha256,
+                "format": manifest.format,
+                "file_count": manifest.file_count,
+                "base_commit": manifest.base_commit,
+                "skipped_symlinks": skipped_symlinks,
+            }),
+        );
+    }
+
+    let mut attrs = format!(
+        "ref=\"{}\" name=\"{}\" size_bytes=\"{}\" sha256=\"{}\" media_type=\"{}\"",
+        xml_escape_attr(&blob_ref),
+        xml_escape_attr(&manifest.name),
+        manifest.size_bytes,
+        xml_escape_attr(&manifest.sha256),
+        xml_escape_attr(&manifest.media_type),
+    );
+    if let Some(ref fmt) = manifest.format {
+        attrs.push_str(&format!(" format=\"{}\"", xml_escape_attr(fmt)));
+    }
+    if let Some(fc) = manifest.file_count {
+        attrs.push_str(&format!(" file_count=\"{fc}\""));
+    }
+    if let Some(ref bc) = manifest.base_commit {
+        attrs.push_str(&format!(" base_commit=\"{}\"", xml_escape_attr(bc)));
+    }
+    if !skipped_symlinks.is_empty() {
+        attrs.push_str(&format!(
+            " skipped_symlinks=\"{}\"",
+            xml_escape_attr(&skipped_symlinks.join(","))
+        ));
+    }
+    BridgeResponse::xml(201, format!("<upload_result {attrs} />"))
 }
 
+// ---------------------------------------------------------------------------
+// 8 & 9. `GET /download` and `GET /blob`
+// ---------------------------------------------------------------------------
+
+/// Resolve an attachment identifier. Returns `(manifest, expected_size)`.
+/// `expected_size` is `Some(size)` (including `Some(0)`) when matched against a known
+/// turn attachment manifest, and `None` when synthesized from a bare hash/URI.
 fn resolve_attachment_ref(
     attachments: &[AttachmentManifest],
     query_str: &str,
-) -> Result<AttachmentManifest, BridgeResponse> {
+) -> Result<(AttachmentManifest, Option<u64>), BridgeResponse> {
     let trimmed = query_str.trim();
     if trimmed.is_empty() {
         return Err(BridgeResponse::err(400, "Attachment identifier cannot be empty"));
     }
+    // Accept full chobits-blob://sha256/<digest>/<name> reference directly
+    if let Some(rest) = trimmed.strip_prefix("chobits-blob://sha256/") {
+        let sha = rest.split('/').next().unwrap_or("").trim().to_ascii_lowercase();
+        if is_sha256_lower(&sha) {
+            if let Some(found) = attachments.iter().find(|a| a.sha256 == sha) {
+                return Ok((found.clone(), Some(found.size_bytes)));
+            }
+            let enc_name = rest.split('/').nth(1).unwrap_or("blob.bin");
+            let dec_name = percent_decode_path_segment(enc_name);
+            let safe_name = Path::new(&dec_name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .unwrap_or("blob.bin")
+                .to_owned();
+            return Ok((
+                AttachmentManifest {
+                    name: safe_name,
+                    media_type: "application/octet-stream".to_owned(),
+                    size_bytes: 0,
+                    sha256: sha,
+                    ..Default::default()
+                },
+                None,
+            ));
+        }
+    }
     let lower = trimmed.to_ascii_lowercase();
     if is_sha256_lower(&lower) {
         if let Some(found) = attachments.iter().find(|a| a.sha256 == lower) {
-            return Ok(found.clone());
+            return Ok((found.clone(), Some(found.size_bytes)));
         }
-        return Ok(AttachmentManifest {
-            name: format!("{}.bin", &lower[..12]),
-            media_type: "application/octet-stream".to_owned(),
-            size_bytes: 0,
-            sha256: lower,
-        });
+        return Ok((
+            AttachmentManifest {
+                name: format!("{}.bin", &lower[..12]),
+                media_type: "application/octet-stream".to_owned(),
+                size_bytes: 0,
+                sha256: lower,
+                ..Default::default()
+            },
+            None,
+        ));
     }
     if is_hex_prefix(&lower) {
         let matches: Vec<&AttachmentManifest> = attachments
@@ -2110,7 +2226,7 @@ fn resolve_attachment_ref(
             .filter(|a| a.sha256.starts_with(&lower))
             .collect();
         if matches.len() == 1 {
-            return Ok(matches[0].clone());
+            return Ok((matches[0].clone(), Some(matches[0].size_bytes)));
         }
         if matches.len() > 1 {
             let candidates = matches
@@ -2133,7 +2249,7 @@ fn resolve_attachment_ref(
             404,
             format!("Attachment '{trimmed}' not found in current turn"),
         )),
-        1 => Ok(name_matches[0].clone()),
+        1 => Ok((name_matches[0].clone(), Some(name_matches[0].size_bytes))),
         _ => {
             let candidates = name_matches
                 .iter()
@@ -2143,404 +2259,338 @@ fn resolve_attachment_ref(
             Err(BridgeResponse::err(
                 409,
                 format!(
-                    "Multiple attachments named '{trimmed}'; specify sha256 prefix instead: {candidates}"
+                    "Multiple attachments named '{trimmed}'; specify sha256 prefix or chobits-blob:// ref instead: {candidates}"
                 ),
             ))
         }
     }
 }
 
-fn handle_post_send(
+struct TempFileGuard(Option<PathBuf>);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn stream_blob_to_temp_file(
     inner: &ServerInner,
     active: &ActiveAgentTurn,
-    body: &[u8],
-) -> BridgeResponse {
-    if active.read_only {
-        return BridgeResponse::err(403, "Outbound messages are disabled for read-only turns");
-    }
-    let req: BridgeSendBody = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return BridgeResponse::err(400, format!("Invalid send payload JSON: {e}")),
-    };
-    let to: Vec<String> = req
-        .to
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if to.is_empty() {
-        return BridgeResponse::err(400, "'to' must specify at least one recipient address");
-    }
-    let cc: Vec<String> = req
-        .cc
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let kind = req
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("job_request")
-        .to_ascii_lowercase();
-    if !matches!(kind.as_str(), "job_request" | "message") {
-        return BridgeResponse::err(
-            400,
-            format!("Invalid kind '{kind}' (expected 'job_request' or 'message')"),
-        );
-    }
-    if req.text.trim().is_empty() {
-        return BridgeResponse::err(400, "Message text cannot be empty");
-    }
-
-    let (rewritten_text, inline_manifests) =
-        match rewrite_outbound_chobits_files(inner, active, &req.text) {
-            Ok(pair) => pair,
-            Err(resp) => return resp,
-        };
-
-    let mut attachment_refs: Vec<AttachmentManifest> = Vec::new();
-    let mut seen_sha: HashSet<String> = HashSet::new();
-    for m in req
-        .uploaded_attachments
-        .into_iter()
-        .chain(inline_manifests.into_iter())
+    manifest: &AttachmentManifest,
+    expected_size: Option<u64>,
+    as_json_err: bool,
+) -> Result<(PathBuf, TempFileGuard, String, u64, String), BridgeResponse> {
+    if let Some(exp) = expected_size
+        && exp > inner.max_blob_bytes
     {
-        if seen_sha.insert(m.sha256.clone()) {
-            attachment_refs.push(m);
-        }
-    }
-    for sha_query in &req.attach_shas {
-        match resolve_attachment_ref(&active.attachments, sha_query) {
-            Ok(m) => {
-                if seen_sha.insert(m.sha256.clone()) {
-                    attachment_refs.push(m);
-                }
-            }
-            Err(resp) => return resp,
-        }
+        return Err(BridgeResponse::err_json_or_text(
+            413,
+            "blob_too_large",
+            format!(
+                "Blob exceeds maximum allowed size ({} > {})",
+                exp, inner.max_blob_bytes
+            ),
+            as_json_err,
+        ));
     }
 
-    let mut payload = Map::new();
-    payload.insert("text".to_owned(), Value::String(rewritten_text));
-    if let Some(h) = req
-        .harness
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        payload.insert("harness".to_owned(), Value::String(h.to_owned()));
-    }
-
-    let mut submit_obj = Map::new();
-    submit_obj.insert("to".to_owned(), json!(to));
-    submit_obj.insert("cc".to_owned(), json!(cc));
-    if let Some(reply_to) = req
-        .in_reply_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        submit_obj.insert("in_reply_to".to_owned(), Value::String(reply_to.to_owned()));
-    }
-    submit_obj.insert("kind".to_owned(), Value::String(kind.clone()));
-    submit_obj.insert("payload".to_owned(), Value::Object(payload));
-    if !attachment_refs.is_empty() {
-        submit_obj.insert("attachment_refs".to_owned(), json!(attachment_refs));
-    }
-    let idem_key = req
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    if let Some(ref k) = idem_key {
-        submit_obj.insert("idempotency_key".to_owned(), Value::String(k.clone()));
-    }
-
-    let submit_bytes = match serde_json::to_vec(&Value::Object(submit_obj)) {
-        Ok(b) => b,
-        Err(e) => return BridgeResponse::err(500, format!("Failed encoding send payload: {e}")),
-    };
-
-    let url = format!("{}/fed/v1/messages", inner.server_url);
-    let mut builder = inner
-        .http
-        .post(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .body(submit_bytes);
+    let url = format!("{}/fed/v1/blobs/{}", inner.server_url, manifest.sha256);
+    let mut builder = inner.http.get(&url);
     if !active.agent_token.trim().is_empty() {
         builder = builder.header(AUTHORIZATION, format!("Bearer {}", active.agent_token.trim()));
     }
-    if let Some(ref k) = idem_key {
-        builder = builder.header("Idempotency-Key", k);
-    }
-
-    let resp = match builder.send() {
+    let mut resp = match builder.send() {
         Ok(r) => r,
-        Err(e) => return BridgeResponse::err(502, format!("Upstream send failed: {e}")),
+        Err(e) => {
+            return Err(BridgeResponse::err_json_or_text(
+                502,
+                "download_failed",
+                format!("Upstream blob fetch failed: {e}"),
+                as_json_err,
+            ));
+        }
     };
     let status = resp.status().as_u16();
-    let resp_bytes = match resp.bytes() {
-        Ok(b) => b,
-        Err(e) => return BridgeResponse::err(502, format!("Failed reading send response: {e}")),
-    };
     if !(200..300).contains(&status) {
-        return upstream_error_response(status, &resp_bytes);
+        let mut bytes = Vec::new();
+        let _ = resp.take(MAX_JSON_BODY_BYTES as u64).read_to_end(&mut bytes);
+        return Err(upstream_error_response(status, &bytes, as_json_err));
     }
-    let val: Value = match serde_json::from_slice(&resp_bytes) {
-        Ok(v) => v,
-        Err(e) => return BridgeResponse::err(502, format!("Invalid send response JSON: {e}")),
+    if let Some(cl) = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > inner.max_blob_bytes
+    {
+        return Err(BridgeResponse::err_json_or_text(
+            413,
+            "blob_too_large",
+            format!(
+                "Blob Content-Length exceeds maximum allowed size ({cl} > {})",
+                inner.max_blob_bytes
+            ),
+            as_json_err,
+        ));
+    }
+    let media_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&manifest.media_type)
+        .to_owned();
+
+    let tmp_path = std::env::temp_dir().join(format!("chobits-dl-{}.tmp", Uuid::new_v4()));
+    let mut tmp_file = match OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(BridgeResponse::err_json_or_text(
+                500,
+                "io_error",
+                format!("Failed creating download staging file: {e}"),
+                as_json_err,
+            ));
+        }
     };
-
-    let is_json = req
-        .format
-        .as_deref()
-        .map(|s| s.trim().eq_ignore_ascii_case("json"))
-        .unwrap_or(false);
-    if is_json {
-        return BridgeResponse::json(200, &val);
+    let tmp_guard = TempFileGuard(Some(tmp_path.clone()));
+    let mut hasher = Sha256Hasher::new();
+    let mut total_bytes = 0u64;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = match resp.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(BridgeResponse::err_json_or_text(
+                    502,
+                    "stream_error",
+                    format!("Failed reading blob stream: {e}"),
+                    as_json_err,
+                ));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        total_bytes = match total_bytes.checked_add(n as u64) {
+            Some(v) => v,
+            None => {
+                return Err(BridgeResponse::err_json_or_text(
+                    413,
+                    "blob_too_large",
+                    "Blob byte counter overflow",
+                    as_json_err,
+                ));
+            }
+        };
+        if total_bytes > inner.max_blob_bytes {
+            return Err(BridgeResponse::err_json_or_text(
+                413,
+                "blob_too_large",
+                format!(
+                    "Blob stream exceeded maximum allowed size ({})",
+                    inner.max_blob_bytes
+                ),
+                as_json_err,
+            ));
+        }
+        hasher.update(&buf[..n]);
+        if let Err(e) = tmp_file.write_all(&buf[..n]) {
+            return Err(BridgeResponse::err_json_or_text(
+                500,
+                "io_error",
+                format!("Failed writing staged blob: {e}"),
+                as_json_err,
+            ));
+        }
+    }
+    if let Err(e) = tmp_file.flush() {
+        return Err(BridgeResponse::err_json_or_text(
+            500,
+            "io_error",
+            e.to_string(),
+            as_json_err,
+        ));
+    }
+    let actual_sha = hasher.finalize_hex();
+    if actual_sha != manifest.sha256 {
+        return Err(BridgeResponse::err_json_or_text(
+            502,
+            "digest_mismatch",
+            format!(
+                "Downloaded blob SHA-256 mismatch (expected {}, got {actual_sha})",
+                manifest.sha256
+            ),
+            as_json_err,
+        ));
+    }
+    if let Some(exp) = expected_size
+        && total_bytes != exp
+    {
+        return Err(BridgeResponse::err_json_or_text(
+            502,
+            "length_mismatch",
+            format!("Downloaded blob length mismatch (expected {exp}, got {total_bytes})"),
+            as_json_err,
+        ));
     }
 
-    let msg_id = val.get("message_id").and_then(Value::as_str).unwrap_or("");
-    let mut lines = vec![format!(
-        "<send_result message_id=\"{}\" kind=\"{}\">",
-        xml_escape_attr(msg_id),
-        xml_escape_attr(&kind)
-    )];
-    append_deliveries_xml(&mut lines, val.get("deliveries").and_then(Value::as_array));
-    lines.push("</send_result>".to_owned());
-    BridgeResponse::xml(200, lines.join("\n"))
+    Ok((tmp_path, tmp_guard, actual_sha, total_bytes, media_type))
 }
 
-fn append_deliveries_xml(lines: &mut Vec<String>, deliveries: Option<&Vec<Value>>) {
-    let Some(deliveries) = deliveries else {
-        return;
-    };
-    for d in deliveries {
-        let recipient = d.get("recipient").and_then(Value::as_str).unwrap_or("");
-        let role = d.get("role").and_then(Value::as_str).unwrap_or("to");
-        let state = d.get("state").and_then(Value::as_str).unwrap_or("unknown");
-        let mut attrs = format!(
-            "to=\"{}\" role=\"{}\" state=\"{}\"",
-            xml_escape_attr(recipient),
-            xml_escape_attr(role),
-            xml_escape_attr(state)
-        );
-        if let Some(turn_id) = d.get("admitted_turn_id").and_then(Value::as_str) {
-            attrs.push_str(&format!(" turn_id=\"{}\"", xml_escape_attr(turn_id)));
-        }
-        if let Some(hold_id) = d.get("hold_id").and_then(Value::as_str) {
-            attrs.push_str(&format!(" hold_id=\"{}\"", xml_escape_attr(hold_id)));
-        }
-        if let Some(res_id) = d.get("result_message_id").and_then(Value::as_str) {
-            attrs.push_str(&format!(" result_message_id=\"{}\"", xml_escape_attr(res_id)));
-        }
-        lines.push(format!("<delivery {attrs} />"));
-    }
-}
-
-fn handle_get_status(
+fn handle_get_download(
     inner: &ServerInner,
     active: &ActiveAgentTurn,
-    message_id: &str,
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
-    let clean_id = message_id.trim();
-    if clean_id.is_empty() {
-        return BridgeResponse::err(400, "message_id is required");
-    }
-    let encoded_id: String = form_urlencoded::byte_serialize(clean_id.as_bytes()).collect();
-    let url = format!("{}/fed/v1/messages/{}", inner.server_url, encoded_id);
-    let val = match fetch_json_upstream(inner, &active.agent_token, &url) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    if want_json(query) {
-        return BridgeResponse::json(200, &val);
-    }
+    let as_json = want_json(query);
+    let target = query.get("ref").map(String::as_str).unwrap_or("");
+    let extract_dir = query
+        .get("extract")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
 
-    let msg_id = val.get("message_id").and_then(Value::as_str).unwrap_or(clean_id);
-    let from = val.get("from").and_then(Value::as_str).unwrap_or("");
-    let origin_site = val.get("origin_site").and_then(Value::as_str).unwrap_or("");
-    let mut lines = vec![format!(
-        "<message_status message_id=\"{}\" from=\"{}\" origin_site=\"{}\">",
-        xml_escape_attr(msg_id),
-        xml_escape_attr(from),
-        xml_escape_attr(origin_site)
-    )];
-    append_deliveries_xml(&mut lines, val.get("deliveries").and_then(Value::as_array));
-    lines.push("</message_status>".to_owned());
-    BridgeResponse::xml(200, lines.join("\n"))
-}
-
-fn handle_get_mailbox(
-    inner: &ServerInner,
-    state: &SessionState,
-    mut active: ActiveAgentTurn,
-    query: &HashMap<String, String>,
-) -> BridgeResponse {
-    let after_cursor = query_i64(query, "after").unwrap_or(0).max(0);
-    let limit = query_i64(query, "limit").unwrap_or(10).clamp(1, 50);
-    let url = format!(
-        "{}/fed/v1/mailbox?after_cursor={}&limit={}",
-        inner.server_url, after_cursor, limit
-    );
-    let val = match fetch_json_upstream(inner, &active.agent_token, &url) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-
-    let address = val
-        .get("address")
-        .and_then(Value::as_str)
-        .unwrap_or(&active.conversation_address)
-        .to_owned();
-    let cursor = val.get("cursor").and_then(Value::as_i64).unwrap_or(after_cursor);
-    let raw_entries = val
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut participant_addrs: Vec<String> = active
-        .participants
-        .iter()
-        .map(|(_, c)| c.clone())
-        .collect();
-    for entry in &raw_entries {
-        if let Some(f) = entry.get("from").and_then(Value::as_str) {
-            participant_addrs.push(f.to_owned());
+    let (manifest, expected_size) = match resolve_attachment_ref(&active.attachments, target) {
+        Ok(pair) => pair,
+        Err(resp) => {
+            let msg = match resp.body {
+                BridgeBody::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                BridgeBody::File { .. } => String::new(),
+            };
+            return BridgeResponse::err_json_or_text(resp.status, "resolve_failed", msg, as_json);
         }
-        if let Some(atts) = entry.get("attachments").and_then(Value::as_array) {
-            for att in atts {
-                if let Ok(m) = serde_json::from_value::<AttachmentManifest>(att.clone()) {
-                    active.merge_attachment(m);
-                }
+    };
+
+    let (tmp_path, tmp_guard, actual_sha, total_bytes, media_type) =
+        match stream_blob_to_temp_file(inner, active, &manifest, expected_size, as_json) {
+            Ok(tuple) => tuple,
+            Err(resp) => return resp,
+        };
+
+    if let Some(extract_rel) = extract_dir {
+        if active.read_only {
+            return BridgeResponse::err_json_or_text(
+                403,
+                "read_only_turn",
+                "Extracting archives into workspace is disabled for read-only turns",
+                as_json,
+            );
+        }
+        let read_file = match File::open(&tmp_path) {
+            Ok(f) => f,
+            Err(e) => return BridgeResponse::err_json_or_text(500, "io_error", e.to_string(), as_json),
+        };
+        let (file_count, extracted_bytes) = match extract_tar_zst_safe(
+            read_file,
+            &active.working_dir,
+            extract_rel,
+            DEFAULT_MAX_EXTRACT_BYTES,
+            DEFAULT_MAX_EXTRACT_ENTRIES,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return BridgeResponse::err_json_or_text(
+                    400,
+                    "extract_failed",
+                    format!("Safe extraction failed: {e}"),
+                    as_json,
+                );
             }
+        };
+        if as_json {
+            return BridgeResponse::json(
+                200,
+                &json!({
+                    "name": manifest.name,
+                    "sha256": actual_sha,
+                    "size_bytes": total_bytes,
+                    "media_type": media_type,
+                    "extracted_to": extract_rel,
+                    "file_count": file_count,
+                    "extracted_bytes": extracted_bytes,
+                }),
+            );
         }
-    }
-    let participants_dir = ParticipantDirectory::from_addresses(
-        participant_addrs.iter().map(String::as_str),
-    );
-    let (allowed_hashes, names_by_sha) = active.allowed_hashes_and_names();
-
-    let mut discovered_secrets: Vec<(String, String)> = Vec::new();
-    let mut seen_secrets: HashSet<(String, String)> = HashSet::new();
-    let mut scrubbed_entries = Vec::with_capacity(raw_entries.len());
-
-    for entry in raw_entries {
-        let seq = entry.get("seq").and_then(Value::as_i64).unwrap_or(0);
-        let kind = entry
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("message")
-            .to_owned();
-        let from_canon = entry
-            .get("from")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let from_short = participants_dir.short(&from_canon).to_owned();
-        let msg_id = entry
-            .get("message_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let in_reply_to = entry
-            .get("in_reply_to")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let issued_at = entry
-            .get("issued_at")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let outcome = entry
-            .pointer("/payload/outcome")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let raw_text = entry
-            .pointer("/payload/text")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let clean_text = scrub_text_and_collect_secrets(
-            raw_text,
-            &allowed_hashes,
-            &names_by_sha,
-            &mut discovered_secrets,
-            &mut seen_secrets,
+        return BridgeResponse::xml(
+            200,
+            format!(
+                "<download_extracted name=\"{}\" sha256=\"{actual_sha}\" extracted_to=\"{}\" file_count=\"{file_count}\" extracted_bytes=\"{extracted_bytes}\" />",
+                xml_escape_attr(&manifest.name),
+                xml_escape_attr(extract_rel),
+            ),
         );
-        let atts = entry
-            .get("attachments")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        scrubbed_entries.push(json!({
-            "seq": seq,
-            "kind": kind,
-            "from": from_short,
-            "from_canonical": from_canon,
-            "message_id": msg_id,
-            "in_reply_to": in_reply_to,
-            "outcome": outcome,
-            "issued_at": issued_at,
-            "text": clean_text,
-            "attachments": atts,
-        }));
     }
 
-    if !discovered_secrets.is_empty() || !active.attachments.is_empty() {
-        if let Some(guard_active) = lock_unpoisoned(&state.active_turn).as_mut() {
-            guard_active.register_secret_leases(&discovered_secrets);
-            for att in &active.attachments {
-                guard_active.merge_attachment(att.clone());
-            }
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "read_only_turn",
+            "Writing downloaded files to workspace is disabled for read-only turns (use `chobits-agent blob` to inspect)",
+            as_json,
+        );
+    }
+
+    let safe_name = Path::new(&manifest.name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("blob.bin")
+        .to_owned();
+    let dest_rel = match validate_rel_components(&safe_name) {
+        Ok(p) if !p.is_empty() => p.join("/"),
+        _ => {
+            return BridgeResponse::err_json_or_text(
+                400,
+                "invalid_filename",
+                format!("Invalid download filename '{safe_name}'"),
+                as_json,
+            );
         }
+    };
+    if let Err(e) = write_file_noreplace_in_workspace(&active.working_dir, &dest_rel, &tmp_path) {
+        let (status, code) = if e.kind() == io::ErrorKind::AlreadyExists {
+            (409, "already_exists")
+        } else {
+            (400, "write_failed")
+        };
+        return BridgeResponse::err_json_or_text(
+            status,
+            code,
+            format!("Refusing to write workspace path '{dest_rel}': {e}"),
+            as_json,
+        );
     }
+    drop(tmp_guard);
 
-    if want_json(query) {
+    if as_json {
         return BridgeResponse::json(
             200,
             &json!({
-                "address": address,
-                "cursor": cursor,
-                "entries": scrubbed_entries,
+                "name": manifest.name,
+                "sha256": actual_sha,
+                "size_bytes": total_bytes,
+                "media_type": media_type,
+                "path": dest_rel,
             }),
         );
     }
-
-    let mut lines = vec![format!(
-        "<mailbox address=\"{}\" cursor=\"{cursor}\" count=\"{}\">",
-        xml_escape_attr(&address),
-        scrubbed_entries.len()
-    )];
-    for e in &scrubbed_entries {
-        let seq = e["seq"].as_i64().unwrap_or(0);
-        let kind = e["kind"].as_str().unwrap_or("message");
-        let from = e["from"].as_str().unwrap_or("unknown");
-        let msg_id = e["message_id"].as_str().unwrap_or("");
-        let issued_at = e["issued_at"].as_str().unwrap_or("");
-        let mut attrs = format!(
-            "seq=\"{seq}\" kind=\"{}\" from=\"{}\" message_id=\"{}\" issued_at=\"{}\"",
-            xml_escape_attr(kind),
-            xml_escape_attr(from),
-            xml_escape_attr(msg_id),
-            xml_escape_attr(issued_at)
-        );
-        if let Some(reply) = e.get("in_reply_to").and_then(Value::as_str) {
-            attrs.push_str(&format!(" in_reply_to=\"{}\"", xml_escape_attr(reply)));
-        }
-        if let Some(outcome) = e.get("outcome").and_then(Value::as_str) {
-            attrs.push_str(&format!(" outcome=\"{}\"", xml_escape_attr(outcome)));
-        }
-        let text = e["text"].as_str().unwrap_or("").trim();
-        lines.push(format!("<entry {attrs}>\n{text}\n</entry>"));
-    }
-    lines.push("</mailbox>".to_owned());
-    BridgeResponse::xml(200, lines.join("\n"))
+    BridgeResponse::xml(
+        200,
+        format!(
+            "<download_saved name=\"{}\" sha256=\"{actual_sha}\" size_bytes=\"{total_bytes}\" media_type=\"{}\" path=\"{}\" />",
+            xml_escape_attr(&manifest.name),
+            xml_escape_attr(&media_type),
+            xml_escape_attr(&dest_rel),
+        ),
+    )
 }
 
 fn handle_get_blob(
@@ -2548,33 +2598,15 @@ fn handle_get_blob(
     active: &ActiveAgentTurn,
     name_or_sha: &str,
 ) -> BridgeResponse {
-    let manifest = match resolve_attachment_ref(&active.attachments, name_or_sha) {
-        Ok(m) => m,
+    let (manifest, expected_size) = match resolve_attachment_ref(&active.attachments, name_or_sha) {
+        Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let url = format!("{}/fed/v1/blobs/{}", inner.server_url, manifest.sha256);
-    let mut builder = inner.http.get(&url);
-    if !active.agent_token.trim().is_empty() {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {}", active.agent_token.trim()));
-    }
-    let resp = match builder.send() {
-        Ok(r) => r,
-        Err(e) => return BridgeResponse::err(502, format!("Upstream blob fetch failed: {e}")),
-    };
-    let status = resp.status().as_u16();
-    let content_type = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&manifest.media_type)
-        .to_owned();
-    let bytes = match resp.bytes() {
-        Ok(b) => b,
-        Err(e) => return BridgeResponse::err(502, format!("Failed reading blob bytes: {e}")),
-    };
-    if !(200..300).contains(&status) {
-        return upstream_error_response(status, &bytes);
-    }
+    let (tmp_path, tmp_guard, _actual_sha, total_bytes, content_type) =
+        match stream_blob_to_temp_file(inner, active, &manifest, expected_size, false) {
+            Ok(tuple) => tuple,
+            Err(resp) => return resp,
+        };
 
     let safe_name = Path::new(&manifest.name)
         .file_name()
@@ -2593,12 +2625,20 @@ fn handle_get_blob(
             ("X-Chobits-Blob-Sha256".to_owned(), manifest.sha256),
             (
                 "X-Chobits-Blob-Size".to_owned(),
-                format_bytes_human(bytes.len() as u64),
+                format_bytes_human(total_bytes),
             ),
         ],
-        body: bytes.to_vec(),
+        body: BridgeBody::File {
+            path: tmp_path,
+            _guard: tmp_guard,
+            len: total_bytes,
+        },
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. `GET /secret/{name}` -> `GET /fed/v1/agent/secrets/{name}`
+// ---------------------------------------------------------------------------
 
 fn handle_get_secret(
     inner: &ServerInner,
@@ -2609,13 +2649,14 @@ fn handle_get_secret(
     if name.is_empty() {
         return BridgeResponse::err(400, "Secret name is required");
     }
-    let Some(lease_token) = active.secret_leases.get(name) else {
+    if !active.secret_leases.contains_key(name) {
         return BridgeResponse::err(
             404,
             format!("Secret '{name}' is not leased in the current turn"),
         );
-    };
-    let url = format!("{}/fed/v1/secret-leases/{lease_token}", inner.server_url);
+    }
+    let encoded_name: String = form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    let url = format!("{}/fed/v1/agent/secrets/{encoded_name}", inner.server_url);
     let mut builder = inner.http.get(&url);
     if !active.agent_token.trim().is_empty() {
         builder = builder.header(AUTHORIZATION, format!("Bearer {}", active.agent_token.trim()));
@@ -2630,14 +2671,14 @@ fn handle_get_secret(
         Err(e) => return BridgeResponse::err(502, format!("Failed reading secret body: {e}")),
     };
     if !(200..300).contains(&status) {
-        return upstream_error_response(status, &bytes);
+        return upstream_error_response(status, &bytes, false);
     }
     BridgeResponse {
         status: 200,
         reason: "OK",
         content_type: "text/plain; charset=utf-8".to_owned(),
         extra_headers: Vec::new(),
-        body: bytes.to_vec(),
+        body: BridgeBody::Bytes(bytes.to_vec()),
     }
 }
 
@@ -2649,13 +2690,13 @@ mod tests {
         addr: String,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
-        _requests: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        requests: Arc<Mutex<Vec<(String, String, HashMap<String, String>)>>>,
     }
 
     impl MockUpstream {
         fn start<F>(handler: F) -> Self
         where
-            F: Fn(&str, &str, &HashMap<String, String>, &[u8]) -> (u16, &'static str, Vec<u8>)
+            F: Fn(&str, &str, &HashMap<String, String>) -> (u16, &'static str, Vec<u8>)
                 + Send
                 + Sync
                 + 'static,
@@ -2684,10 +2725,10 @@ mod tests {
                         req_bg.lock().unwrap().push((
                             req.method.clone(),
                             req.target.clone(),
-                            req.body.clone(),
+                            req.headers.clone(),
                         ));
                         let (status, ct, body) =
-                            handler(&req.method, &req.target, &req.headers, &req.body);
+                            handler(&req.method, &req.target, &req.headers);
                         write_http_response(
                             &mut stream,
                             &BridgeResponse {
@@ -2695,7 +2736,7 @@ mod tests {
                                 reason: status_reason(status),
                                 content_type: ct.to_owned(),
                                 extra_headers: Vec::new(),
-                                body,
+                                body: BridgeBody::Bytes(body),
                             },
                         );
                     }
@@ -2706,7 +2747,7 @@ mod tests {
                 addr,
                 stop,
                 handle: Some(handle),
-                _requests: requests,
+                requests,
             }
         }
     }
@@ -2723,481 +2764,263 @@ mod tests {
     }
 
     #[test]
-    fn bridge_lifecycle_inactive_turn_returns_401_and_drop_unregisters() {
+    fn bridge_lifecycle_inactive_turn_and_retired_routes() {
         let bridge = AgentBridgeServer::bind("http://127.0.0.1:1").unwrap();
         let session = bridge.register_session();
         let client = Client::new();
 
-        // Inactive turn -> 401
-        let resp = client.get(format!("{}/mailbox", session.url())).send().unwrap();
-        assert_eq!(resp.status().as_u16(), 401);
+        // No active turn -> URL file does not exist and env does not contain static CHOBITS_AGENT_URL
+        let mut env = HashMap::new();
+        env.insert(AGENT_BRIDGE_URL_ENV.to_owned(), "http://stale".to_owned());
+        session.apply_env(&mut env);
+        assert!(!env.contains_key(AGENT_BRIDGE_URL_ENV));
+        assert_eq!(
+            env.get(AGENT_BRIDGE_URL_FILE_ENV).map(String::as_str),
+            Some(session.url_file_path().to_string_lossy().as_ref())
+        );
+        assert!(!session.url_file_path().exists());
 
         let dir = tempfile::tempdir().unwrap();
-        let active = ActiveAgentTurn {
+        let guard = session.activate_turn(ActiveAgentTurn {
             agent_token: "tok-1".to_owned(),
-            conversation_address: "coder@local~1111".to_owned(),
-            thread_id: Some("th-1".to_owned()),
+            conversation_address: "coder@local~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("home", "th-1"),
             working_dir: dir.path().to_path_buf(),
             read_only: false,
             participants: vec![],
             attachments: vec![],
             secret_leases: HashMap::new(),
-        };
-        let guard = session.activate_turn(active);
-        // Active turn with secret missing -> 404 (not 401)
-        let resp_active = client.get(format!("{}/secret/MISSING", session.url())).send().unwrap();
-        assert_eq!(resp_active.status().as_u16(), 404);
+        });
+        let url1 = guard.url();
+        assert_eq!(fs::read_to_string(session.url_file_path()).unwrap().trim(), url1);
+
+        // Retired mail routes return 404
+        assert_eq!(client.post(format!("{url1}/send")).send().unwrap().status().as_u16(), 404);
+        assert_eq!(client.get(format!("{url1}/mailbox")).send().unwrap().status().as_u16(), 404);
+        assert_eq!(client.get(format!("{url1}/status/msg-1")).send().unwrap().status().as_u16(), 404);
 
         drop(guard);
-        let resp_after = client.get(format!("{}/mailbox", session.url())).send().unwrap();
-        assert_eq!(resp_after.status().as_u16(), 401);
+        assert!(!session.url_file_path().exists());
+        assert_eq!(client.get(format!("{url1}/thread")).send().unwrap().status().as_u16(), 401);
 
-        let url = session.url();
-        drop(session);
-        let resp_dropped = client.get(format!("{url}/mailbox")).send().unwrap();
-        assert_eq!(resp_dropped.status().as_u16(), 401);
-    }
-
-    #[test]
-    fn bridge_thread_pagination_post_chain_secrets_blobs_and_send() {
-        let sha1 = "a".repeat(64);
-        let sha2 = "b".repeat(64);
-        let lease_tok = "LeaseToken_0123456789ABCDEF";
-        let sha1_clone = sha1.clone();
-        let sha2_clone = sha2.clone();
-
-        let upstream = MockUpstream::start(move |method, target, headers, body| {
-            let auth = headers.get("authorization").map(String::as_str).unwrap_or("");
-            if auth != "Bearer agent-tok-xyz" {
-                return (401, "text/plain", b"bad bearer".to_vec());
-            }
-            if method == "GET" && target.starts_with("/fed/v1/threads/th-1") {
-                let dto = json!({
-                    "id": "th-1",
-                    "iid": 12,
-                    "title": "Design CLI",
-                    "status": "open",
-                    "summary": "CLI summary here",
-                    "participants": [
-                        { "address": "alice@local~1111" },
-                        { "address": "coder@local~2222" }
-                    ],
-                    "items": [
-                        {
-                            "type": "post",
-                            "id": "p1",
-                            "seq": 1,
-                            "author": "alice@local~1111",
-                            "createdAt": "2026-01-01T00:00:00Z",
-                            "inReplyTo": null,
-                            "body": format!("Root post with $API_KEY (http://127.0.0.1/fed/v1/secret-leases/{lease_tok}) and http://127.0.0.1/fed/v1/blobs/{sha1_clone}"),
-                            "attachments": [{
-                                "name": "dup.txt",
-                                "uri": format!("http://127.0.0.1/fed/v1/blobs/{sha1_clone}"),
-                                "path": "dup.txt",
-                                "size": "10 B",
-                                "kind": "text/plain",
-                                "isText": true
-                            }]
-                        },
-                        {
-                            "type": "post",
-                            "id": "p2",
-                            "seq": 2,
-                            "author": "coder@local~2222",
-                            "createdAt": "2026-01-01T00:01:00Z",
-                            "inReplyTo": 1,
-                            "body": "Reply 2",
-                            "attachments": [{
-                                "name": "dup.txt",
-                                "uri": format!("http://127.0.0.1/fed/v1/blobs/{sha2_clone}"),
-                                "path": "dup.txt",
-                                "size": "20 B",
-                                "kind": "text/plain",
-                                "isText": true
-                            }]
-                        },
-                        {
-                            "type": "post",
-                            "id": "p3",
-                            "seq": 3,
-                            "author": "alice@local~1111",
-                            "createdAt": "2026-01-01T00:02:00Z",
-                            "inReplyTo": 2,
-                            "body": "Leaf 3",
-                            "attachments": []
-                        }
-                    ]
-                });
-                return (200, "application/json", serde_json::to_vec(&dto).unwrap());
-            }
-            if method == "GET" && target == format!("/fed/v1/secret-leases/{lease_tok}") {
-                return (200, "text/plain", b"super_secret_val".to_vec());
-            }
-            if method == "GET" && target == format!("/fed/v1/blobs/{sha1_clone}") {
-                return (200, "text/plain", b"blob-1-bytes".to_vec());
-            }
-            if method == "POST" && target.starts_with("/fed/v1/blobs?name=") {
-                let manifest = json!({
-                    "name": "out.txt",
-                    "media_type": "text/plain",
-                    "size_bytes": body.len(),
-                    "sha256": "c".repeat(64)
-                });
-                return (201, "application/json", serde_json::to_vec(&manifest).unwrap());
-            }
-            if method == "POST" && target == "/fed/v1/messages" {
-                let parsed: Value = serde_json::from_slice(body).unwrap();
-                assert!(parsed["payload"]["text"].as_str().unwrap().contains("chobits-blob://sha256/"));
-                let resp = json!({
-                    "message_id": "msg-99",
-                    "origin_site": "local",
-                    "from": "coder@local~2222",
-                    "content_hash": "deadbeef",
-                    "deliveries": [{
-                        "delivery_id": Uuid::new_v4().to_string(),
-                        "recipient": "reviewer@local~3333",
-                        "role": "to",
-                        "state": "queued",
-                        "raw_status": "queued",
-                        "admitted_turn_id": Uuid::new_v4().to_string()
-                    }]
-                });
-                return (202, "application/json", serde_json::to_vec(&resp).unwrap());
-            }
-            (404, "text/plain", b"not found".to_vec())
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("out.txt"), b"hello workspace").unwrap();
-
-        let bridge = AgentBridgeServer::bind(&upstream.addr).unwrap();
-        let session = bridge.register_session();
-        let _guard = session.activate_turn(ActiveAgentTurn {
-            agent_token: "agent-tok-xyz".to_owned(),
-            conversation_address: "coder@local~2222".to_owned(),
-            thread_id: Some("th-1".to_owned()),
+        // Next turn rotates to a brand new URL token
+        let guard2 = session.activate_turn(ActiveAgentTurn {
+            agent_token: "tok-2".to_owned(),
+            conversation_address: "coder@local~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("home", "th-1"),
             working_dir: dir.path().to_path_buf(),
             read_only: false,
             participants: vec![],
             attachments: vec![],
             secret_leases: HashMap::new(),
         });
-
-        let client = Client::new();
-        // 1. Thread pagination (--before 3 --limit 1 -> post #2, older_count=1, newer_count=1)
-        let th_xml = client
-            .get(format!("{}/thread?before=3&limit=1", session.url()))
-            .send()
-            .unwrap()
-            .text()
-            .unwrap();
-        assert!(th_xml.contains("<thread iid=\"12\" title=\"Design CLI\""), "{th_xml}");
-        assert!(th_xml.contains("<!-- 1 older posts before #2 (use --before 2) -->"), "{th_xml}");
-        assert!(th_xml.contains("<post seq=\"2\" author=\"coder\" reply_to=\"1\">\nReply 2\n</post>"), "{th_xml}");
-        assert!(th_xml.contains("<!-- 1 newer posts after #2 (use --after 2) -->"), "{th_xml}");
-
-        // 2. Post #1 scrubs URL + secret lease token and registers both in active turn
-        let p1_xml = client
-            .get(format!("{}/post/1", session.url()))
-            .send()
-            .unwrap()
-            .text()
-            .unwrap();
-        assert!(p1_xml.contains("$API_KEY"), "{p1_xml}");
-        assert!(p1_xml.contains("dup.txt (sha256:aaaaaaaaaaaa)"), "{p1_xml}");
-        assert!(!p1_xml.contains(lease_tok), "{p1_xml}");
-        assert!(!p1_xml.contains("/fed/v1/"), "{p1_xml}");
-
-        // 3. Post #2 with --chain --replies shows #1 -> #2 (focus) -> #3
-        let chain_xml = client
-            .get(format!("{}/post/2?chain=true&replies=true", session.url()))
-            .send()
-            .unwrap()
-            .text()
-            .unwrap();
-        assert!(chain_xml.contains("<post seq=\"1\" author=\"alice\">"), "{chain_xml}");
-        assert!(chain_xml.contains("<post seq=\"2\" author=\"coder\" reply_to=\"1\" focus=\"true\">"), "{chain_xml}");
-        assert!(chain_xml.contains("<post seq=\"3\" author=\"alice\" reply_to=\"2\">"), "{chain_xml}");
-
-        // 4. Secret redeemed using lease extracted from post #1
-        let sec = client
-            .get(format!("{}/secret/API_KEY", session.url()))
-            .send()
-            .unwrap()
-            .text()
-            .unwrap();
-        assert_eq!(sec, "super_secret_val");
-
-        // 5. Ambiguous filename returns 409; sha prefix resolves uniquely
-        let ambig = client
-            .get(format!("{}/blob/dup.txt", session.url()))
-            .send()
-            .unwrap();
-        assert_eq!(ambig.status().as_u16(), 409);
-
-        let ok_blob = client
-            .get(format!("{}/blob/aaaaaaaa", session.url()))
-            .send()
-            .unwrap();
-        assert_eq!(ok_blob.status().as_u16(), 200);
-        assert_eq!(ok_blob.text().unwrap(), "blob-1-bytes");
-
-        // 6. Send rejects traversal chobits-file://../escape
-        let bad_send = client
-            .post(format!("{}/send", session.url()))
-            .json_fallback(&json!({
-                "to": ["reviewer@local~3333"],
-                "text": "leak chobits-file://../etc/passwd"
-            }))
-            .send()
-            .unwrap();
-        assert_eq!(bad_send.status().as_u16(), 400);
-
-        // 7. Send uploads valid chobits-file://out.txt and formats XML
-        let ok_send = client
-            .post(format!("{}/send", session.url()))
-            .json_fallback(&json!({
-                "to": ["reviewer@local~3333"],
-                "text": "Here is chobits-file://out.txt."
-            }))
-            .send()
-            .unwrap();
-        assert_eq!(ok_send.status().as_u16(), 200);
-        let send_xml = ok_send.text().unwrap();
-        assert!(send_xml.contains("<send_result message_id=\"msg-99\" kind=\"job_request\">"), "{send_xml}");
-        assert!(send_xml.contains("state=\"queued\""), "{send_xml}");
+        assert_ne!(guard2.url(), url1);
+        assert_eq!(client.get(format!("{url1}/thread")).send().unwrap().status().as_u16(), 401);
+        drop(guard2);
     }
 
     #[test]
-    fn bridge_read_only_turn_forbids_send_and_blob_upload() {
-        let dir = tempfile::tempdir().unwrap();
-        let bridge = AgentBridgeServer::bind("http://127.0.0.1:1").unwrap();
-        let session = bridge.register_session();
-        let _guard = session.activate_turn(ActiveAgentTurn {
-            agent_token: "tok".to_owned(),
-            conversation_address: "coder@local~1".to_owned(),
-            thread_id: None,
-            working_dir: dir.path().to_path_buf(),
-            read_only: true,
-            participants: vec![],
-            attachments: vec![],
-            secret_leases: HashMap::new(),
-        });
-        let client = Client::new();
-        let resp_send = client
-            .post(format!("{}/send", session.url()))
-            .json_fallback(&json!({ "to": ["a@local~1"], "text": "hi" }))
-            .send()
-            .unwrap();
-        assert_eq!(resp_send.status().as_u16(), 403);
-
-        let resp_blob = client
-            .post(format!("{}/blob?name=a.txt", session.url()))
-            .body(b"abc".to_vec())
-            .send()
-            .unwrap();
-        assert_eq!(resp_blob.status().as_u16(), 403);
-    }
-
-    #[test]
-    fn bridge_harnesses_and_spawn_routes() {
-        let dir = tempfile::tempdir().unwrap();
-        let upstream = MockUpstream::start(|method, target, _headers, body| match (method, target) {
-            ("GET", "/fed/v1/agent/workers") => (
-                200,
-                "application/json",
-                serde_json::to_vec(&json!([
-                    {
-                        "id": "wrk-codex",
-                        "address": "codex@local",
-                        "name": "codex",
-                        "site": "local",
+    fn bridge_reply_idempotency_spawn_initial_post_seq_and_error_json() {
+        let up = MockUpstream::start(|method, target, headers| {
+            match (method, target) {
+                ("POST", "/fed/v1/agent/reply") => {
+                    assert!(headers.get("idempotency-key").is_some_and(|s| !s.is_empty()));
+                    (
+                        200,
+                        "application/json",
+                        br#"{"post_seq":19,"operation_id":"op-1"}"#.to_vec(),
+                    )
+                }
+                ("GET", "/fed/v1/agent/workers") => (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&json!([{
+                        "address": "codex@site-b",
+                        "site": "site-b",
                         "harness": "codex",
-                        "defaultModel": "gpt-5.4",
-                        "models": [
-                            { "id": "gpt-5.4", "displayName": "GPT-5.4", "reasoningEfforts": ["low", "medium", "high"], "defaultReasoningEffort": "medium" }
-                        ],
+                        "status": "online",
+                        "modelsLoading": false,
                         "permission": "workspace-write",
-                        "status": "online"
-                    }
-                ]))
-                .unwrap(),
-            ),
-            ("POST", "/fed/v1/agent/spawn-requests") => {
-                let parsed: Value = serde_json::from_slice(body).unwrap();
-                assert_eq!(parsed["harness"], "codex");
-                assert_eq!(parsed["model"], "gpt-5.4");
-                assert_eq!(parsed["reasoningEffort"], "high");
-                (
+                        "allowedPermissions": ["read-only", "workspace-write"],
+                        "defaultModel": "rev-1",
+                        "models": []
+                    }]))
+                    .unwrap(),
+                ),
+                ("POST", "/fed/v1/agent/spawn-requests") => (
                     202,
                     "application/json",
                     serde_json::to_vec(&json!({
-                        "id": "sr-1",
-                        "siteId": "local",
-                        "threadId": "th-1",
-                        "triggeredBySeq": 1,
-                        "requesterAddress": "coder@local~1",
+                        "id": "sr-7",
+                        "status": "approved",
+                        "workerAddress": "codex@site-b",
                         "harness": "codex",
-                        "model": "gpt-5.4",
+                        "model": "rev-1",
                         "reasoningEffort": "high",
-                        "sandboxMode": "workspace-write",
-                        "requestedName": "auditor",
-                        "reason": "Need security audit",
-                        "initialPrompt": "Review auth paths",
-                        "status": "pending",
-                        "createdAt": "2026-12-25T10:00:00Z",
-                        "updatedAt": "2026-12-25T10:00:00Z"
+                        "sandboxMode": "read-only",
+                        "requestedName": "reviewer",
+                        "spawnedAgentAddress": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+                        "initialPostSeq": 18,
+                        "decisionNote": null
                     }))
                     .unwrap(),
-                )
+                ),
+                ("GET", "/fed/v1/agent/secrets/API_KEY") => {
+                    assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer tok"));
+                    (200, "text/plain", b"super-secret".to_vec())
+                }
+                ("GET", "/fed/v1/agent/posts/5?chain=true&replies=true") => (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&json!({
+                        "chain": [{"seq": 1, "author": "alice@site-a", "body": "parent"}],
+                        "post": {"seq": 5, "author": "bob@site-a", "inReplyTo": 1, "body": "focus"},
+                        "replies": [{"seq": 6, "author": "carol@site-a", "inReplyTo": 5, "body": "child"}]
+                    }))
+                    .unwrap(),
+                ),
+                _ => (
+                    409,
+                    "application/json",
+                    serde_json::to_vec(&json!({
+                        "error": "ambiguous harness",
+                        "status": 409,
+                        "details": {
+                            "code": "ambiguous_worker",
+                            "alternatives": ["codex@site-a", "codex@site-b"]
+                        }
+                    }))
+                    .unwrap(),
+                ),
             }
-            ("GET", "/fed/v1/agent/spawn-requests") => (
-                200,
-                "application/json",
-                serde_json::to_vec(&json!([
-                    {
-                        "id": "sr-1",
-                        "siteId": "local",
-                        "threadId": "th-1",
-                        "requesterAddress": "coder@local~1",
-                        "harness": "codex",
-                        "model": "gpt-5.4",
-                        "status": "pending",
-                        "createdAt": "2026-12-25T10:00:00Z",
-                        "updatedAt": "2026-12-25T10:00:00Z"
-                    }
-                ]))
-                .unwrap(),
-            ),
-            ("GET", "/fed/v1/agent/spawn-requests/sr-1") => (
-                200,
-                "application/json",
-                serde_json::to_vec(&json!({
-                    "id": "sr-1",
-                    "siteId": "local",
-                    "threadId": "th-1",
-                    "requesterAddress": "coder@local~1",
-                    "harness": "codex",
-                    "status": "approved",
-                    "spawnedAgentAddress": "auditor@local~2",
-                    "createdAt": "2026-12-25T10:00:00Z",
-                    "updatedAt": "2026-12-25T10:01:00Z"
-                }))
-                .unwrap(),
-            ),
-            _ => (404, "text/plain", b"unhandled mock route".to_vec()),
         });
 
-        let bridge = AgentBridgeServer::bind(&upstream.addr).unwrap();
+        let bridge = AgentBridgeServer::bind(&up.addr).unwrap();
         let session = bridge.register_session();
+        let dir = tempfile::tempdir().unwrap();
+        let mut secrets = HashMap::new();
+        secrets.insert("API_KEY".to_owned(), "chobits-secret-ref://API_KEY".to_owned());
+        let guard = session.activate_turn(ActiveAgentTurn {
+            agent_token: "tok".to_owned(),
+            conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("site-a", "th-1"),
+            working_dir: dir.path().to_path_buf(),
+            read_only: false,
+            participants: vec![],
+            attachments: vec![],
+            secret_leases: secrets,
+        });
+
         let client = Client::new();
+        // Reply assigns stable Idempotency-Key
+        let reply = client
+            .post(format!("{}/reply", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"to": 12, "text": "@deepseek go"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(reply.status().as_u16(), 200);
+        let reply_xml = reply.text().unwrap();
+        assert!(reply_xml.contains("post_seq=\"19\""));
 
-        // Writable turn: harnesses + spawn + spawns + spawn/{id}
-        {
-            let _guard = session.activate_turn(ActiveAgentTurn {
-                agent_token: "tok-write".to_owned(),
-                conversation_address: "coder@local~1".to_owned(),
-                thread_id: Some("th-1".to_owned()),
-                working_dir: dir.path().to_path_buf(),
-                read_only: false,
-                participants: vec![],
-                attachments: vec![],
-                secret_leases: HashMap::new(),
-            });
+        // Bound secret redemption calls /fed/v1/agent/secrets/API_KEY
+        let sec = client.get(format!("{}/secret/API_KEY", guard.url())).send().unwrap();
+        assert_eq!(sec.status().as_u16(), 200);
+        assert_eq!(sec.text().unwrap(), "super-secret");
 
-            let h_xml = client
-                .get(format!("{}/harnesses", session.url()))
-                .send()
-                .unwrap()
-                .text()
-                .unwrap();
-            assert!(h_xml.contains("<harnesses "), "{h_xml}");
-            assert!(h_xml.contains("gpt-5.4"), "{h_xml}");
-            assert!(h_xml.contains("high"), "{h_xml}");
+        // Post detail handles {chain, post, replies}
+        let post_xml = client
+            .get(format!("{}/post/5?chain=true&replies=true", guard.url()))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert!(post_xml.contains("seq=\"1\"") && post_xml.contains("seq=\"5\"") && post_xml.contains("seq=\"6\""));
 
-            let h_json_text = client
-                .get(format!("{}/harnesses?format=json", session.url()))
-                .send()
-                .unwrap()
-                .text()
-                .unwrap();
-            let h_json: Value = serde_json::from_str(&h_json_text).unwrap();
-            assert_eq!(h_json[0]["harness"], "codex");
+        // Harnesses XML includes allowed_permissions
+        let h_xml = client.get(format!("{}/harnesses", guard.url())).send().unwrap().text().unwrap();
+        assert!(h_xml.contains("allowed_permissions=\"read-only,workspace-write\""));
 
-            let sp = client
-                .post(format!("{}/spawn", session.url()))
-                .json_fallback(&json!({
-                    "harness": "codex",
-                    "model": "gpt-5.4",
-                    "effort": "high",
-                    "name": "auditor",
-                    "permission": "workspace-write",
-                    "reason": "Need security audit",
-                    "initialPrompt": "Review auth paths"
-                }))
-                .send()
-                .unwrap();
-            assert_eq!(sp.status().as_u16(), 202);
-            let sp_xml = sp.text().unwrap();
-            assert!(sp_xml.contains("spawn_request id=\"sr-1\""), "{sp_xml}");
-            assert!(sp_xml.contains("status=\"pending\""), "{sp_xml}");
+        // Spawn XML includes initial_post_seq
+        let s_xml = client
+            .post(format!("{}/spawn", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"worker_address": "codex@site-b"})).unwrap())
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert!(s_xml.contains("initial_post_seq=\"18\""));
 
-            let list_xml = client
-                .get(format!("{}/spawns", session.url()))
-                .send()
-                .unwrap()
-                .text()
-                .unwrap();
-            assert!(list_xml.contains("<spawn_requests "), "{list_xml}");
-            assert!(list_xml.contains("sr-1"), "{list_xml}");
-
-            let one_xml = client
-                .get(format!("{}/spawn/sr-1", session.url()))
-                .send()
-                .unwrap()
-                .text()
-                .unwrap();
-            assert!(one_xml.contains("status=\"approved\""), "{one_xml}");
-            assert!(one_xml.contains("auditor@local~2"), "{one_xml}");
-        }
-
-        // Read-only turn: allows GET /harnesses & /spawn/{id}, forbids POST /spawn with 403
-        {
-            let _guard = session.activate_turn(ActiveAgentTurn {
-                agent_token: "tok-ro".to_owned(),
-                conversation_address: "coder@local~1".to_owned(),
-                thread_id: Some("th-1".to_owned()),
-                working_dir: dir.path().to_path_buf(),
-                read_only: true,
-                participants: vec![],
-                attachments: vec![],
-                secret_leases: HashMap::new(),
-            });
-
-            let h_resp = client
-                .get(format!("{}/harnesses", session.url()))
-                .send()
-                .unwrap();
-            assert_eq!(h_resp.status().as_u16(), 200);
-
-            let ro_spawn = client
-                .post(format!("{}/spawn", session.url()))
-                .json_fallback(&json!({ "harness": "codex" }))
-                .send()
-                .unwrap();
-            assert_eq!(ro_spawn.status().as_u16(), 403);
-        }
+        // Upstream JSON error envelope mapped to {code, message, ...}
+        let err_resp = upstream_error_response(
+            409,
+            br#"{"error":"ambiguous","status":409,"details":{"code":"ambiguous_worker","alternatives":["codex@site-a","codex@site-b"]}}"#,
+            true,
+        );
+        let err_val: Value = match err_resp.body {
+            BridgeBody::Bytes(b) => serde_json::from_slice(&b).unwrap(),
+            BridgeBody::File { .. } => panic!("expected bytes"),
+        };
+        assert_eq!(err_val["code"], "ambiguous_worker");
+        assert_eq!(err_val["alternatives"][0], "codex@site-a");
+        assert!(!up.requests.lock().unwrap().is_empty());
     }
 
-    trait RequestJsonExt {
-        fn json_fallback(self, v: &Value) -> Self;
-    }
+    #[test]
+    fn bridge_enforces_blob_size_limit_and_zero_byte_exact_length() {
+        let mut h = Sha256Hasher::new();
+        h.update(b"hello world");
+        let sha_big = h.finalize_hex();
+        let sha_empty = Sha256Hasher::new().finalize_hex();
+        let sha_big_resp = sha_big.clone();
+        let sha_empty_resp = sha_empty.clone();
 
-    impl RequestJsonExt for reqwest::blocking::RequestBuilder {
-        fn json_fallback(self, v: &Value) -> Self {
-            self.header(CONTENT_TYPE, "application/json")
-                .body(serde_json::to_vec(v).unwrap())
-        }
+        let up = MockUpstream::start(move |method, target, _headers| {
+            if method == "GET" && target == format!("/fed/v1/blobs/{sha_big_resp}") {
+                (200, "text/plain", b"hello world".to_vec())
+            } else if method == "GET" && target == format!("/fed/v1/blobs/{sha_empty_resp}") {
+                (200, "text/plain", b"abc".to_vec())
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        });
+
+        let bridge = AgentBridgeServer::bind_with_max_blob_bytes(&up.addr, 5).unwrap();
+        let session = bridge.register_session();
+        let dir = tempfile::tempdir().unwrap();
+        let guard = session.activate_turn(ActiveAgentTurn {
+            agent_token: "tok".to_owned(),
+            conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("site-a", "th-1"),
+            working_dir: dir.path().to_path_buf(),
+            read_only: false,
+            participants: vec![],
+            attachments: vec![
+                AttachmentManifest {
+                    name: "big.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 11,
+                    sha256: sha_big.clone(),
+                    ..Default::default()
+                },
+                AttachmentManifest {
+                    name: "empty.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 0,
+                    sha256: sha_empty.clone(),
+                    ..Default::default()
+                },
+            ],
+            secret_leases: HashMap::new(),
+        });
+
+        let client = Client::new();
+        let resp_big = client.get(format!("{}/blob/{sha_big}", guard.url())).send().unwrap();
+        assert_eq!(resp_big.status().as_u16(), 413);
+
+        // Zero-byte attachment receiving non-empty payload must fail mismatch check
+        let resp_empty = client.get(format!("{}/blob/{sha_empty}", guard.url())).send().unwrap();
+        assert_eq!(resp_empty.status().as_u16(), 502);
     }
 }

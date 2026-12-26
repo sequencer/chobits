@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   python3,
+  zstd,
 }:
 
 rustPlatform.buildRustPackage {
@@ -20,7 +21,10 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../../workers/Cargo.lock;
 
   doCheck = true;
-  nativeCheckInputs = [ python3 ];
+  nativeCheckInputs = [
+    python3
+    zstd
+  ];
 
   meta = {
     description = "Rust worker adapters for Chobits";

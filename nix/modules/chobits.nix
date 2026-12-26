@@ -74,7 +74,7 @@ in
     };
 
     workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
-      extraDescription = "Must provide `codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan` (plus default harness CLIs unless overridden via `harnessPackages`) when `site.workers.entries` is used.";
+      extraDescription = "Must provide `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, `chobits-agent`, and `zstd` (plus default harness CLIs unless overridden via `harnessPackages`) when `site.workers.entries` is used.";
     };
 
     harnessPackages = lib.mkOption {
@@ -251,7 +251,7 @@ in
       type = lib.types.str;
       default = "${cfg.stateDir}/workspaces";
       defaultText = lib.literalExpression ''"''${config.services.chobits.stateDir}/workspaces"'';
-      description = "Shared per-thread/conversation workspaces root directory (`site.workspaces_dir`).";
+      description = "Shared per-ThreadRef workspaces root directory (`site.workspaces_dir`, `<workspaces_dir>/<workspace_id>`).";
     };
 
     workingDirectory = lib.mkOption {
@@ -304,25 +304,11 @@ in
       description = "Additional environment variables passed to `chobits.service`.";
     };
 
-    autoCompact = {
-      maxTurns = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.positive;
-        default = null;
-        description = "Optional automatic compaction threshold by uncompacted completed turns (`site.compaction.max_turns`).";
-      };
-
-      maxChars = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.positive;
-        default = null;
-        description = "Optional automatic compaction threshold by uncompacted canonical history characters (`site.compaction.max_chars`).";
-      };
-    };
-
     spiffe = spiffeOptions // {
       requireForPeers = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/fed/v1/inbox` and `/fed/v1/peer/*`.";
+        description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/fed/v1/peer/threads/*` and other `/fed/v1/peer/*` routes.";
       };
 
       directorySpiffePath = lib.mkOption {
@@ -484,15 +470,6 @@ in
           }
           // lib.optionalAttrs (cfg.studioDist != null) {
             studio_dist = lib.mkDefault (toString cfg.studioDist);
-          }
-          // lib.optionalAttrs (cfg.autoCompact.maxTurns != null || cfg.autoCompact.maxChars != null) {
-            compaction =
-              lib.optionalAttrs (cfg.autoCompact.maxTurns != null) {
-                max_turns = lib.mkDefault cfg.autoCompact.maxTurns;
-              }
-              // lib.optionalAttrs (cfg.autoCompact.maxChars != null) {
-                max_chars = lib.mkDefault cfg.autoCompact.maxChars;
-              };
           }
           // lib.optionalAttrs cfg.spiffe.enable {
             require_spiffe_peers = lib.mkDefault cfg.spiffe.requireForPeers;

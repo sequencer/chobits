@@ -985,14 +985,6 @@ pub fn run_configure(
     if let Some(dir_url) = directory_url_opt {
         site_obj.insert("directory_url".into(), Value::String(dir_url));
     }
-    if let Some(existing) = existing_site.as_ref()
-        && !existing.outbound_approvers.is_empty()
-    {
-        site_obj.insert(
-            "outbound_approvers".into(),
-            serde_json::to_value(&existing.outbound_approvers)?,
-        );
-    }
     let mut workers_obj = Map::new();
     workers_obj.insert("entries".into(), serde_json::to_value(&entries)?);
     if let Some(existing) = existing_site.as_ref()

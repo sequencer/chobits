@@ -10,6 +10,7 @@ import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { fuzzyQueryScore } from '../../lib/fuzzy';
+import { isRemoteThread } from '../../lib/studioRouter';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, type Project, type Thread } from '../../types/models';
 
@@ -202,6 +203,9 @@ export const LeftSidebar = memo(function LeftSidebar({
               <span className="mono cb-flex-1-truncate">
                 #{thread.iid} · {t(postCount === 1 ? 'messageCountOne' : 'messageCountMany', { count: postCount })}{!access.canTalk ? ` · ${tc('permRead')}` : ''}
               </span>
+              {isRemoteThread(thread) && <Tag size="sm" type="blue">{thread.hostSite}</Tag>}
+              {thread.syncStatus === 'stale' && <Tag size="sm" type="warm-gray">stale</Tag>}
+              {(thread.pendingSubmissions?.length ?? 0) > 0 && <Tag size="sm" type="purple">{thread.pendingSubmissions!.length}</Tag>}
             </div>
           )}
         </button>

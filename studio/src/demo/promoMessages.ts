@@ -115,7 +115,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
     heroSpecs: [
       { label: '支持工具', value: 'Codex · Claude · OMP · Antigravity' },
       { label: '运行底座', value: 'Rust · SQLite · OpenDAL' },
-      { label: '站点互联', value: 'SPIFFE mTLS · Mail Gate' },
+      { label: '站点互联', value: 'SPIFFE mTLS · Execution Gate' },
       { label: '开源许可', value: 'AGPL-3.0 · Studio Apache-2.0' },
     ],
 
@@ -215,7 +215,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
     heroSpecs: [
       { label: 'HARNESSES', value: 'Codex · Claude · OMP · Antigravity' },
       { label: 'RUNTIME', value: 'Rust · SQLite · OpenDAL' },
-      { label: 'FEDERATION', value: 'SPIFFE mTLS · Mail Gate' },
+      { label: 'FEDERATION', value: 'SPIFFE mTLS · Execution Gate' },
       { label: 'LICENSE', value: 'AGPL-3.0 · Studio Apache-2.0' },
     ],
 

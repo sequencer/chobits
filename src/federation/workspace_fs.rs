@@ -153,7 +153,9 @@ pub fn sanitize_rel_path(raw: &str) -> FedResult<String> {
     let mut parts = Vec::new();
     for segment in trimmed.split('/') {
         if segment.is_empty() {
-            continue;
+            return Err(FedError::BadRequest(format!(
+                "Workspace path '{trimmed}' must not contain empty path segments"
+            )));
         }
         if segment == "." || segment == ".." {
             return Err(FedError::BadRequest(format!(
@@ -1797,8 +1799,9 @@ mod tests {
         }
 
         assert_eq!(sanitize_rel_path("NOTES.md").unwrap(), "NOTES.md");
+        assert!(sanitize_rel_path("rtl//cache_ctrl.sv/").is_err());
         assert_eq!(
-            sanitize_rel_path("rtl//cache_ctrl.sv/").unwrap(),
+            sanitize_rel_path("rtl/cache_ctrl.sv").unwrap(),
             "rtl/cache_ctrl.sv"
         );
         assert_eq!(
@@ -2093,4 +2096,174 @@ mod tests {
         let head_plain = read_workspace_git_head_file(root, tid, "notes-dir/note.txt").await.unwrap();
         assert!(!head_plain.exists);
     }
+}
+
+/// Ensure a local random UUIDv4 workspace mapping exists for `thread` in `thread_workspaces` (`server-spec.md` §7.1).
+pub async fn ensure_thread_workspace_tx(
+    tx: &mut sqlx::SqliteConnection,
+    site_id: &str,
+    thread: &crate::federation::types::ThreadRef,
+) -> FedResult<uuid::Uuid> {
+    if let Some(existing) = sqlx::query_scalar::<_, String>(
+        "SELECT workspace_id FROM thread_workspaces
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+    )
+    .bind(site_id)
+    .bind(&thread.home_site)
+    .bind(&thread.thread_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        return uuid::Uuid::parse_str(&existing)
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Corrupt workspace_id '{existing}': {e}")));
+    }
+
+    let ws_id = crate::federation::types::new_uuid_v4();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO thread_workspaces (site_id, home_site, thread_id, workspace_id, initialized, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 0, $5, $5)",
+    )
+    .bind(site_id)
+    .bind(&thread.home_site)
+    .bind(&thread.thread_id)
+    .bind(ws_id.hyphenated().to_string())
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+    Ok(ws_id)
+}
+
+/// Resolve `<workspaces_dir>/<workspace_id>` validating `workspace_id` is a canonical lowercase UUIDv4.
+pub fn thread_workspace_dir_by_uuid(workspaces_dir: &Path, workspace_id: uuid::Uuid) -> PathBuf {
+    workspaces_dir.join(workspace_id.hyphenated().to_string())
+}
+
+/// Ensure `<workspaces_dir>/<workspace_id>` exists with mode `0700`.
+pub fn ensure_workspace_uuid_dir_on_disk(workspaces_dir: &Path, workspace_id: uuid::Uuid) -> FedResult<PathBuf> {
+    let dir = thread_workspace_dir_by_uuid(workspaces_dir, workspace_id);
+    ensure_dir_0700(&dir)?;
+    Ok(dir)
+}
+
+/// Validate a remote Git repository URL for thread workspace checkout (`server-spec.md` §7.1).
+/// Allows HTTPS, SSH, and SCP-style Git addresses only; rejects local paths, option injection,
+/// embedded credentials, and executable URL helpers.
+pub fn validate_git_repo_url(raw: &str) -> FedResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FedError::BadRequest("Repository URL must not be empty".into()));
+    }
+    if trimmed.starts_with('-') {
+        return Err(FedError::BadRequest("Repository URL must not start with '-'".into()));
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_whitespace) {
+        return Err(FedError::BadRequest("Repository URL contains invalid characters".into()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://")
+        || lower.starts_with("ext::")
+        || lower.starts_with('/')
+        || lower.starts_with('.')
+        || lower.starts_with("git::")
+    {
+        return Err(FedError::BadRequest(format!(
+            "Forbidden repository URL scheme/path: '{trimmed}'"
+        )));
+    }
+    if trimmed.contains("://") {
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| FedError::BadRequest(format!("Invalid repository URL: {e}")))?;
+        let scheme = parsed.scheme();
+        if !matches!(scheme, "https" | "ssh") {
+            return Err(FedError::BadRequest(format!(
+                "Unsupported Git URL scheme '{scheme}' (allowed: https, ssh)"
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            if scheme == "https" || parsed.password().is_some() {
+                return Err(FedError::BadRequest(
+                    "Embedded credentials in repository URL are forbidden".into(),
+                ));
+            }
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if let Some((left, right)) = trimmed.split_once(':') {
+        if left.is_empty() || right.is_empty() || right.starts_with('/') || left.contains('/') {
+            return Err(FedError::BadRequest(format!(
+                "Invalid SCP-style Git URL: '{trimmed}'"
+            )));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    Err(FedError::BadRequest(format!(
+        "Repository URL must be HTTPS, SSH, or SCP-style address: '{trimmed}'"
+    )))
+}
+
+/// Initialize a thread workspace from a safe remote Git URL with hooks, prompts, and ext protocols disabled.
+pub async fn init_thread_workspace_git(
+    workspaces_dir: &Path,
+    workspace_id: uuid::Uuid,
+    repo_url: &str,
+    base_ref: Option<&str>,
+) -> FedResult<(String, Option<String>)> {
+    let url = validate_git_repo_url(repo_url)?;
+    let target_dir = ensure_workspace_uuid_dir_on_disk(workspaces_dir, workspace_id)?;
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .args([
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "protocol.ext.allow=never",
+            "-c", "protocol.file.allow=never",
+            "clone", "--depth", "1",
+        ]);
+    if let Some(r) = base_ref.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')) {
+        cmd.args(["--branch", r]);
+    }
+    cmd.arg("--").arg(&url).arg(&target_dir);
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| FedError::Unavailable("Git clone timed out".into()))?
+        .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed spawning git clone: {e}")))?;
+    if !out.status.success() {
+        // Clean up any partial checkout directory contents on clone failure (Finding 23).
+        let _ = std::fs::remove_dir_all(&target_dir);
+        let _ = ensure_workspace_uuid_dir_on_disk(workspaces_dir, workspace_id);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(FedError::BadRequest(format!("Git clone failed: {}", stderr.trim())));
+    }
+
+    let head = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Command::new("git")
+            .current_dir(&target_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["rev-parse", "HEAD"])
+            .output(),
+    )
+    .await
+    .map_err(|_| FedError::Unavailable("git rev-parse timed out".into()))?
+    .map_err(|e| FedError::Internal(e.into()))?;
+    if !head.status.success() {
+        let stderr = String::from_utf8_lossy(&head.stderr);
+        return Err(FedError::BadRequest(format!(
+            "git rev-parse HEAD failed: {}",
+            stderr.trim()
+        )));
+    }
+    let commit = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    if commit.is_empty() {
+        return Err(FedError::BadRequest(
+            "git rev-parse HEAD returned empty commit".into(),
+        ));
+    }
+    Ok((commit, base_ref.map(ToOwned::to_owned)))
 }

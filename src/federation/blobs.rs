@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use opendal::{ErrorKind, Operator, layers::RetryLayer, services};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -906,14 +906,18 @@ pub async fn publish_staged_blobs(
             media_type: file.media_type.clone(),
             size_bytes: size,
             sha256: sha,
+            format: None,
+            file_count: None,
+            base_commit: None,
         });
     }
     stage.mark_promoted();
     Ok(manifests)
 }
 
-/// Verify that `sha256` exists in `CommittedBlobs` (`fed_attachments`) AND is referenced by an
-/// active or queued outbound attachment manifest addressed to `peer_site` (`GET /fed/v1/peer/blobs/{sha256}`, §6).
+/// Verify that `sha256` exists in `blobs` AND is authorized for `peer_site` via either:
+/// 1. An active operation-scoped `blob_transfer_grants` row (unexpired), OR
+/// 2. A published `blob_post_refs` row for a thread where `peer_site` currently has an active member.
 pub async fn is_blob_authorized_for_peer(
     pool: &SqlitePool,
     site_id: &str,
@@ -924,7 +928,7 @@ pub async fn is_blob_authorized_for_peer(
     let _ = BlobStore::blob_key(&normalized)?;
 
     let committed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
+        "SELECT COUNT(*) FROM blobs WHERE site_id = $1 AND sha256 = $2",
     )
     .bind(site_id)
     .bind(&normalized)
@@ -934,81 +938,106 @@ pub async fn is_blob_authorized_for_peer(
         return Ok(false);
     }
 
-    // 1. Check queued/pending outbound items in `fed_outbox` for `peer_site`
-    let outbox_rows = sqlx::query(
-        "SELECT payload_json FROM fed_outbox
-         WHERE site_id = $1 AND target_site = $2 AND status = 'pending'
-           AND kind IN ('envelope', 'control')",
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // 1. Check active pending transfer grant scoped to (peer_site, sha256)
+    let granted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM blob_transfer_grants
+         WHERE site_id = $1 AND peer_site_id = $2 AND sha256 = $3 AND expires_at > $4",
     )
     .bind(site_id)
     .bind(peer_site)
-    .fetch_all(pool)
+    .bind(&normalized)
+    .bind(now_ms)
+    .fetch_one(pool)
     .await?;
-
-    for row in outbox_rows {
-        let payload_str: String = row.get(0);
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload_str) {
-            if json_contains_attachment_sha256(&val, &normalized) {
-                return Ok(true);
-            }
-        }
+    if granted > 0 {
+        return Ok(true);
     }
 
-    // 2. Check active outbound deliveries (`fed_origin_deliveries` + `fed_envelopes`) for `peer_site`
-    let env_rows = sqlx::query(
-        "SELECT e.envelope_json
-         FROM fed_origin_deliveries d
-         JOIN fed_envelopes e
-           ON e.site_id = d.site_id AND e.origin_site = d.site_id AND e.message_id = d.message_id
-         WHERE d.site_id = $1
-           AND d.recipient_site = $2
-           AND d.status NOT IN ('withdrawn', 'expired', 'rejected')",
+    // 2. Check published post references for any thread with an active member at `peer_site`
+    let member_ref: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM blob_post_refs r
+         JOIN thread_memberships m
+           ON m.site_id = r.site_id AND m.home_site = r.home_site AND m.thread_id = r.thread_id
+         WHERE r.site_id = $1 AND r.sha256 = $2
+           AND m.member_site = $3 AND m.active = 1",
     )
     .bind(site_id)
+    .bind(&normalized)
     .bind(peer_site)
-    .fetch_all(pool)
+    .fetch_one(pool)
     .await?;
 
-    for row in env_rows {
-        let env_str: String = row.get(0);
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&env_str) {
-            if json_contains_attachment_sha256(&val, &normalized) {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
+    Ok(member_ref > 0)
 }
 
-fn json_contains_attachment_sha256(val: &serde_json::Value, target_sha: &str) -> bool {
-    let check_arr = |arr: &Vec<serde_json::Value>| {
-        arr.iter().any(|item| {
-            item.get("sha256")
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(target_sha))
-        })
+/// Strictly thread- and operation-scoped peer blob authorization check (Finding 21).
+pub async fn is_blob_authorized_for_peer_in_thread(
+    pool: &SqlitePool,
+    site_id: &str,
+    peer_site: &str,
+    home_site: &str,
+    thread_id: &str,
+    operation_id: Option<&str>,
+    sha256: &str,
+) -> FedResult<bool> {
+    let normalized = sha256.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // 1. Check active pending transfer grant scoped to (peer_site, home_site, thread_id, sha256[, operation_id]).
+    let granted: i64 = if let Some(op_id) = operation_id {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_transfer_grants
+             WHERE site_id = $1 AND peer_site_id = $2 AND home_site = $3 AND thread_id = $4
+               AND operation_id = $5 AND sha256 = $6 AND expires_at > $7",
+        )
+        .bind(site_id)
+        .bind(peer_site)
+        .bind(home_site)
+        .bind(thread_id)
+        .bind(op_id)
+        .bind(&normalized)
+        .bind(now_ms)
+        .fetch_one(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blob_transfer_grants
+             WHERE site_id = $1 AND peer_site_id = $2 AND home_site = $3 AND thread_id = $4
+               AND sha256 = $5 AND expires_at > $6",
+        )
+        .bind(site_id)
+        .bind(peer_site)
+        .bind(home_site)
+        .bind(thread_id)
+        .bind(&normalized)
+        .bind(now_ms)
+        .fetch_one(pool)
+        .await?
     };
-    if let Some(arr) = val.get("attachments").and_then(|v| v.as_array())
-        && check_arr(arr)
-    {
-        return true;
+    if granted > 0 {
+        return Ok(true);
     }
-    if let Some(arr) = val
-        .pointer("/signed_envelope/envelope/attachments")
-        .and_then(|v| v.as_array())
-        && check_arr(arr)
-    {
-        return true;
-    }
-    if let Some(arr) = val
-        .pointer("/control/attachments")
-        .and_then(|v| v.as_array())
-        && check_arr(arr)
-    {
-        return true;
-    }
-    false
+
+    // 2. Check published post reference in this exact ThreadRef with an active member at `peer_site`.
+    let member_ref: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM blob_post_refs r
+         JOIN thread_memberships m
+           ON m.site_id = r.site_id AND m.home_site = r.home_site AND m.thread_id = r.thread_id
+         WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3 AND r.sha256 = $4
+           AND m.member_site = $5 AND m.active = 1",
+    )
+    .bind(site_id)
+    .bind(home_site)
+    .bind(thread_id)
+    .bind(&normalized)
+    .bind(peer_site)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(member_ref > 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1596,49 +1625,54 @@ mod tests {
             .unwrap();
         let sha_a = sha256_hex(b"blob-a");
         let sha_b = sha256_hex(b"blob-b");
+        let sha_c = sha256_hex(b"blob-c");
 
         sqlx::query(
-            "INSERT INTO fed_attachments (site_id, sha256, media_type, size_bytes) VALUES ('site-a', $1, 'text/plain', 6), ('site-a', $2, 'text/plain', 6)",
+            "INSERT INTO blobs (site_id, sha256, media_type, size_bytes) VALUES
+             ('site-a', $1, 'text/plain', 6),
+             ('site-a', $2, 'text/plain', 6),
+             ('site-a', $3, 'text/plain', 6)",
         )
         .bind(&sha_a)
         .bind(&sha_b)
+        .bind(&sha_c)
         .execute(db.pool())
         .await
         .unwrap();
 
-        let outbox_payload = serde_json::json!({
-            "signed_envelope": {
-                "envelope": {
-                    "attachments": [{ "name": "a.txt", "media_type": "text/plain", "size_bytes": 6, "sha256": sha_a }]
-                }
-            }
-        });
         sqlx::query(
-            "INSERT INTO fed_outbox (id, site_id, kind, target_site, target_recipient, message_id, payload_json, status)
-             VALUES ('o1', 'site-a', 'envelope', 'site-b', 'r@site-b~11111111-1111-4111-8111-111111111111', 'm1', $1, 'pending')",
+            "INSERT INTO thread_memberships (membership_id, site_id, home_site, thread_id, member_address, member_site, member_account_id, member_kind, role, trigger_policy, active, created_at, updated_at)
+             VALUES ('m1', 'site-a', 'site-a', 'th-1', 'bo@site-b~11111111-1111-4111-8111-111111111111', 'site-b', '11111111-1111-4111-8111-111111111111', 'human', 'read', 'mention', 1, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
         )
-        .bind(outbox_payload.to_string())
         .execute(db.pool())
         .await
         .unwrap();
 
-        assert!(
-            is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_a)
-                .await
-                .unwrap()
-        );
-        // Cross-tenant site-c MUST NOT see site-b's blob
-        assert!(
-            !is_blob_authorized_for_peer(db.pool(), "site-a", "site-c", &sha_a)
-                .await
-                .unwrap()
-        );
-        // Unreferenced blob sha_b MUST NOT be served
-        assert!(
-            !is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_b)
-                .await
-                .unwrap()
-        );
+        sqlx::query(
+            "INSERT INTO blob_post_refs (site_id, home_site, thread_id, post_seq, sha256)
+             VALUES ('site-a', 'site-a', 'th-1', 1, $1)",
+        )
+        .bind(&sha_a)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let expires = chrono::Utc::now().timestamp_millis() + 60_000;
+        sqlx::query(
+            "INSERT INTO blob_transfer_grants (id, site_id, peer_site_id, home_site, thread_id, operation_id, sha256, expires_at)
+             VALUES ('g1', 'site-a', 'site-b', 'site-a', 'th-1', 'op-1', $1, $2)",
+        )
+        .bind(&sha_c)
+        .bind(expires)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        assert!(is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_a).await.unwrap());
+        assert!(is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_c).await.unwrap());
+        assert!(!is_blob_authorized_for_peer(db.pool(), "site-a", "site-c", &sha_a).await.unwrap());
+        assert!(!is_blob_authorized_for_peer(db.pool(), "site-a", "site-c", &sha_c).await.unwrap());
+        assert!(!is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_b).await.unwrap());
     }
 
     #[tokio::test]

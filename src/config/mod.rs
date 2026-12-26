@@ -398,6 +398,7 @@ pub fn detect_site_features(harnesses: Vec<String>) -> crate::federation::types:
         cpu_cores: std::thread::available_parallelism().ok().map(|n| n.get()),
         memory_gb,
         harnesses: clean_harnesses,
+        protocol_version: Some(crate::federation::types::PROTOCOL_VERSION),
     }
 }
 
@@ -420,8 +421,7 @@ mod tests {
         let file = json!({
             "site": {
                 "id": "from-file", "database_url": "dbname=test",
-                "http": {"listen_addr": "127.0.0.1:0", "max_body_bytes": 512},
-                "compaction": {"max_turns": 8}
+                "http": {"listen_addr": "127.0.0.1:0", "max_body_bytes": 512}
             },
             "directory": {"require_spiffe_read": false},
             "worker": {"token": "from-file"}
@@ -446,7 +446,6 @@ mod tests {
         assert_eq!(site.endpoint, "http://127.0.0.1:54321");
         assert_eq!(site.database_url, "dbname=test");
         assert_eq!(site.worker_token.as_deref(), Some(""));
-        assert_eq!(site.auto_compact_max_turns, Some(8));
         assert!(!settings.directory().unwrap().require_read);
     }
 

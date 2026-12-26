@@ -16,7 +16,7 @@ import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { CronjobsPage } from '../features/cronjobs/CronjobsPage';
 import { I18nProvider } from '../i18n';
 import App from '../App';
-import { InboxDashboard } from '../features/dashboard/InboxDashboard';
+import { ActivityDashboard } from '../features/dashboard/ActivityDashboard';
 import { ProjectDashboard } from '../features/projects/ProjectDashboard';
 import { GlobalWikiDashboard } from '../features/projects/GlobalWikiDashboard';
 import { ProjectWikiPage } from '../features/projects/ProjectWikiPage';
@@ -36,7 +36,7 @@ import { LeftSidebar } from '../features/sidebar/LeftSidebar';
 import { UNCATEGORIZED_PROJECT_ID } from '../types/models';
 import {
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
   INITIAL_SITES,
   INITIAL_THREADS,
@@ -51,7 +51,7 @@ const FULL_BOOTSTRAP = {
   workerResources: INITIAL_WORKER_RESOURCES,
   projects: INITIAL_PROJECTS,
   threads: INITIAL_THREADS,
-  mailHolds: INITIAL_MAIL_HOLDS,
+  executionHolds: INITIAL_EXECUTION_HOLDS,
 };
 
 describe('Carbon UI full-stack SSR smoke suite', () => {
@@ -88,7 +88,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
       <StudioFeatureFlags>
         <I18nProvider>
           <StudioProvider initialBootstrap={FULL_BOOTSTRAP}>
-            <InboxDashboard />
+            <ActivityDashboard />
             <ProjectDashboard />
             <GlobalWikiDashboard />
             <ProjectWikiPage />
@@ -325,12 +325,12 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(dirHtml).toContain('陈艾丽');
     expect(dirHtml).not.toContain('智能体（模型-Harness 身份）');
 
-    // 2. InboxDashboard shows only running agents (codex-5.3), omits non-running (gemini-pro) & '+' spawn button, and lists pending spawn requests
+    // 2. ActivityDashboard shows only running agents (codex-5.3), omits non-running (gemini-pro) & '+' spawn button, and directs spawn review into thread (no 1-click approve bypass)
     const dashHtml = renderToStaticMarkup(
       <StudioFeatureFlags>
         <I18nProvider>
           <StudioProvider initialBootstrap={customBootstrap}>
-            <InboxDashboard />
+            <ActivityDashboard />
           </StudioProvider>
         </I18nProvider>
       </StudioFeatureFlags>,
@@ -341,7 +341,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(agentsPane).not.toContain('Gemini Pro');
     expect(agentsPane).not.toContain('Claude Opus');
     expect(dashHtml).toContain('创建请求');
-    expect(dashHtml).toContain('批准并创建');
+    expect(dashHtml).toContain('前往话题审阅');
 
     // 3. AgentSpawnRequestCard pending + decided rendering
     const reqCardsHtml = renderToStaticMarkup(

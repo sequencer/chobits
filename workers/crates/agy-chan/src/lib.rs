@@ -14,7 +14,7 @@ use chobits_core::{
     TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     agy_pty_flags_for_permission, build_auth_expired_balance_report,
     build_exhausted_balance_report, build_logged_out_balance_report,
-    build_sandboxed_command_for_slot, build_unavailable_balance_report, ensure_slot_home_dir,
+    build_sandboxed_command_for_slot_with_bridge, build_unavailable_balance_report, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
     parse_agy_usage_json, realpath_best_effort, resolve_accounts_root, resolve_hook_relay_command,
@@ -1883,7 +1883,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn supports_steer(&self) -> bool {
-        true
+        resolve_agy_transport(&self.cfg) != "pipe"
     }
 
     fn supports_per_attempt_abort(&self) -> bool {
@@ -2123,7 +2123,8 @@ impl HarnessAdapter for AgyWorkerAdapter {
         let ws_root = resolve_workspaces_root(&ctx.config);
         let accounts_root = resolve_accounts_root(&ctx.config);
         let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
-        let sandboxed_cmd = match build_sandboxed_command_for_slot(
+        let agent_session = self.agent_bridge.register_session();
+        let sandboxed_cmd = match build_sandboxed_command_for_slot_with_bridge(
             &raw_cmd,
             "read-only",
             &ctx.working_dir,
@@ -2131,6 +2132,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             state_dir,
             Some(&accounts_root),
             active_slot_home.as_deref(),
+            Some(agent_session.url_file_dir()),
             ctx.config.bwrap_bin.as_deref(),
             &ctx.config.sandbox_mask_paths,
             &ctx.config.harness_state_dirs,
@@ -2139,7 +2141,6 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Ok(cmd) => cmd,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
         };
-        let agent_session = self.agent_bridge.register_session();
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
@@ -2159,9 +2160,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
         let agent_turn_guard =
             agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
+        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -2640,12 +2641,6 @@ impl AgyWorkerAdapter {
             raw_cmd.push(effort.clone());
         }
 
-        let sandboxed_cmd =
-            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
-                Ok(cmd) => cmd,
-                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-            };
-
         let prompt = ctx.build_prompt();
 
         // 2. Register per-attempt abort handler before seq=0 barrier
@@ -2709,6 +2704,11 @@ impl AgyWorkerAdapter {
                     was_fresh_spawn.store(true, Ordering::Release);
                     let hook_session = self.hook_bridge.register_session();
                     let agent_session = self.agent_bridge.register_session();
+                    let sandboxed_cmd = ctx.build_sandboxed_command_for_slot_with_bridge(
+                        &raw_cmd,
+                        active_slot_home.as_deref(),
+                        Some(agent_session.url_file_dir()),
+                    )?;
                     let mut spawn_env = child_env.clone();
                     spawn_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_session.url());
                     agent_session.apply_env(&mut spawn_env);
@@ -2747,11 +2747,11 @@ impl AgyWorkerAdapter {
 
         *lock_unpoisoned(&active_warm) = Some(warm.clone());
         cleanup.warm = Some(warm.clone());
-        ctx.set_steer_secret_sink(Some(warm.agent_session.secret_sink()));
-        cleanup._agent_turn_guard = Some(
-            warm.agent_session
-                .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false)),
-        );
+        let agent_turn_guard = warm
+            .agent_session
+            .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
+        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
+        cleanup._agent_turn_guard = Some(agent_turn_guard);
 
         if aborted.load(Ordering::Acquire) {
             let reason = lock_unpoisoned(&abort_reason)
@@ -3538,12 +3538,15 @@ impl AgyWorkerAdapter {
             raw_cmd.push(effort);
         }
 
-        let sandboxed_cmd =
-            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
-                Ok(cmd) => cmd,
-                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-            };
         let agent_session = self.agent_bridge.register_session();
+        let sandboxed_cmd = match ctx.build_sandboxed_command_for_slot_with_bridge(
+            &raw_cmd,
+            active_slot_home.as_deref(),
+            Some(agent_session.url_file_dir()),
+        ) {
+            Ok(cmd) => cmd,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+        };
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
@@ -3564,9 +3567,9 @@ impl AgyWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
         let agent_turn_guard =
             agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
+        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -4076,29 +4079,39 @@ mod tests {
         metadata: Value,
         text: &str,
     ) -> ClaimedTurn {
+        let mut meta_obj = metadata.as_object().cloned().unwrap_or_default();
+        let perm = meta_obj
+            .get("permission")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default" && *s != "inherit")
+            .unwrap_or(if permission.trim().is_empty() {
+                "full-access"
+            } else {
+                permission
+            })
+            .to_owned();
+        meta_obj.insert("permission".to_owned(), json!(perm));
         ClaimedTurn {
             turn_id: turn_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
             conversation_address: conv_addr.to_owned(),
             workspace_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
-            origin_site: "laptop".to_owned(),
-            origin_message_id: "msg-1".to_owned(),
+            thread: chobits_core::ThreadRef::new("laptop", "th-agy"),
+            wake_id: "42140c51-9d1a-4bb7-b834-71240f670259".to_owned(),
             input_snapshot: InputSnapshot {
-                request_id: Some("req-1".to_owned()),
-                origin_site: "laptop".to_owned(),
-                origin_message_id: "msg-1".to_owned(),
                 from: "alice@laptop~11111111-2222-4333-8444-555555555555".to_owned(),
-                target_address: conv_addr.to_owned(),
-                conversation_address: conv_addr.to_owned(),
                 revision: 1,
-                content_hash: "a".repeat(64),
                 payload: Payload {
                     text: text.to_owned(),
                     model: model.map(ToOwned::to_owned),
                     harness: Some("agy".to_owned()),
-                    metadata,
-                    ..Default::default()
+                    metadata: Value::Object(meta_obj),
                 },
+                permission_auth: Some(chobits_core::PermissionAuthorization {
+                    authorized_perm: perm,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             harness_binding: HarnessBinding {
@@ -4110,6 +4123,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
             account_slot_id: None,
+            secret_leases: Default::default(),
         }
     }
 
@@ -4216,11 +4230,24 @@ mod tests {
         }
     }
 
+    fn make_passthrough_bwrap(root: &Path) -> String {
+        let path = root.join("fake-bwrap-passthrough");
+        if !path.exists() {
+            fs::write(
+                &path,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
     fn make_cfg(root: &Path, bwrap_bin: Option<&str>) -> WorkerConfig {
         let ws_root = root.join("workspaces");
         let state_dir = root.join("site-state");
         let agy_state_dir = root.join("agy-state");
-        fs::create_dir_all(&ws_root).unwrap();
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         fs::create_dir_all(&agy_state_dir).unwrap();
         let mut cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
@@ -4230,7 +4257,11 @@ mod tests {
         cfg.default_permission = "full-access".to_owned();
         cfg.heartbeat_interval_ms = 200;
         cfg.poll_interval_ms = 50;
-        cfg.bwrap_bin = bwrap_bin.map(ToOwned::to_owned);
+        cfg.bwrap_bin = Some(
+            bwrap_bin
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| make_passthrough_bwrap(root)),
+        );
         cfg.harness_state_dirs = vec![agy_state_dir.to_string_lossy().into_owned()];
         cfg
     }
@@ -4312,6 +4343,14 @@ mod tests {
         let adapter = AgyWorkerAdapter::new(cfg, "agy");
         assert!(adapter.supports_steer());
         assert!(adapter.supports_per_attempt_abort());
+
+        let mut pipe_cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        pipe_cfg.file_cfg = json!({ "worker": { "agy": { "transport": "pipe" } } })
+            .as_object()
+            .unwrap()
+            .clone();
+        let pipe_adapter = AgyWorkerAdapter::new(pipe_cfg, "agy");
+        assert!(!pipe_adapter.supports_steer());
     }
 
     #[test]
@@ -4468,7 +4507,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                 "",
                 "",
                 Some("gemini-2.5-pro"),
-                json!({"permission": tier, "studio_thread_id": format!("th-{tier}")}),
+                json!({"permission": tier}),
                 &format!("Secret prompt body for {tier}"),
             );
             let res = execute_claimed_attempt(
@@ -4902,7 +4941,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         let claimed = default_turn(
             "a-bwrap",
             "",
-            json!({"permission": "workspace-write", "studio_thread_id": "th-bwrap", "effort": "max"}),
+            json!({"permission": "workspace-write", "effort": "max"}),
         );
         let turn_dir = resolve_turn_workspace(&cfg, &claimed).unwrap();
         let api = MockWorkerApi::new();
@@ -5469,9 +5508,9 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
         )));
 
         for (label, meta, text) in [
-            ("summary", json!({"studio_wake_mode": "summary_refresh"}), ""),
-            ("next_prompt", json!({"studio_wake_mode": "next_prompt"}), ""),
-            ("quote_ask", json!({"btw_quote": "deadlock here"}), "@coder /btw Why?"),
+            ("summary", json!({"wake_mode": "summary_refresh"}), ""),
+            ("next_prompt", json!({"wake_mode": "next_prompt"}), ""),
+            ("quote_ask", json!({"wake_mode": "quote_ask", "quote": "deadlock here"}), "Why?"),
         ] {
             api.clear();
             let _ = fs::remove_file(&log_path);
@@ -6092,6 +6131,7 @@ sys.exit(1)
                 TurnSteerDirective {
                     steer_seq: 7,
                     id: "steer-7".to_owned(),
+                    post_seq: 7,
                     instruction: "Please also run unit tests".to_owned(),
                     requested_by: "tester".to_owned(),
                     created_at: "2026-12-24T00:00:00Z".to_owned(),
@@ -6850,7 +6890,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let expected_ws = realpath_best_effort(
             &root
                 .join("workspaces")
-                .join("conv-laptop-7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+                .join("7c9e6679-7425-40de-944b-e07fc1f90ae7"),
         )
         .to_string_lossy()
         .into_owned();

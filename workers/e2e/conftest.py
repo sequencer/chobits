@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -188,7 +189,7 @@ class LiveSite:
     server_log: Path
     _worker_procs: list[tuple[str, subprocess.Popen[str], Path]] = field(default_factory=list)
 
-    def api(
+    def raw_api(
         self,
         method: str,
         path: str,
@@ -196,12 +197,15 @@ class LiveSite:
         *,
         issuer: str = DEFAULT_ISSUER,
         subject: str = DEFAULT_SUBJECT,
-    ) -> Any:
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, Any]:
         headers = {
             "Accept": "application/json",
             "x-auth-issuer": issuer,
             "x-auth-subject": subject,
         }
+        if extra_headers:
+            headers.update(extra_headers)
         payload: bytes | None = None
         if body is not None:
             payload = json.dumps(body).encode("utf-8")
@@ -215,9 +219,253 @@ class LiveSite:
         finally:
             conn.close()
 
+        parsed = json.loads(raw) if raw.strip() else None
+        return resp.status, parsed
+
+    def api(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
+        status, parsed = self.raw_api(
+            method,
+            path,
+            body,
+            issuer=issuer,
+            subject=subject,
+            extra_headers=extra_headers,
+        )
+        if not (200 <= status < 300):
+            raise RuntimeError(f"{method} {path} failed with HTTP {status}: {json.dumps(parsed)}")
+        return parsed
+
+    def worker_raw_api(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        token: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, Any]:
+        parsed_url = urllib.parse.urlparse(self.worker_url)
+        conn = http.client.HTTPConnection(
+            parsed_url.hostname or "127.0.0.1",
+            parsed_url.port or 8787,
+            timeout=10.0,
+        )
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token if token is not None else self.worker_token}",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        payload: bytes | None = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+        finally:
+            conn.close()
+        if not raw.strip():
+            return resp.status, None
+        ctype = resp.headers.get("Content-Type", "")
+        if "json" in ctype or raw.lstrip().startswith(("{", "[")):
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError:
+                return resp.status, raw
+        return resp.status, raw
+
+    def worker_api(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        token: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
+        status, parsed = self.worker_raw_api(
+            method,
+            path,
+            body,
+            token=token,
+            extra_headers=extra_headers,
+        )
+        if not (200 <= status < 300):
+            raise RuntimeError(f"{method} {path} failed with HTTP {status}: {parsed}")
+        return parsed
+
+    def upload_blob(
+        self,
+        name: str,
+        data: bytes,
+        *,
+        thread_id: str | None = None,
+        media_type: str = "application/octet-stream",
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        qs = f"?thread_id={urllib.parse.quote(thread_id, safe='')}" if thread_id else ""
+        conn = _UnixHTTPConnection(self.proxy_socket)
+        try:
+            conn.request(
+                "POST",
+                f"/fed/v1/blobs{qs}",
+                body=data,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": media_type,
+                    "x-auth-issuer": issuer,
+                    "x-auth-subject": subject,
+                    "x-chobits-filename": name,
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+        finally:
+            conn.close()
         if not (200 <= resp.status < 300):
-            raise RuntimeError(f"{method} {path} failed with HTTP {resp.status}: {raw}")
-        return json.loads(raw) if raw.strip() else None
+            raise RuntimeError(f"POST /fed/v1/blobs failed with HTTP {resp.status}: {raw}")
+        return dict(json.loads(raw))
+
+    def upload_blob_agent(
+        self,
+        agent_token: str,
+        name: str,
+        data: bytes,
+        *,
+        media_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        parsed_url = urllib.parse.urlparse(self.worker_url)
+        conn = http.client.HTTPConnection(
+            parsed_url.hostname or "127.0.0.1",
+            parsed_url.port or 8787,
+            timeout=10.0,
+        )
+        try:
+            conn.request(
+                "POST",
+                "/fed/v1/blobs",
+                body=data,
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {agent_token}",
+                    "Content-Type": media_type,
+                    "x-chobits-filename": name,
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+        finally:
+            conn.close()
+        if not (200 <= resp.status < 300):
+            raise RuntimeError(f"POST /fed/v1/blobs (agent) failed with HTTP {resp.status}: {raw}")
+        return dict(json.loads(raw))
+
+    def create_thread(
+        self,
+        title: str,
+        prompt: str = "",
+        *,
+        project_id: str | None = None,
+        summary_agent: str | None = None,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"title": title}
+        if prompt:
+            payload["prompt"] = prompt
+        if project_id is not None:
+            payload["projectId"] = project_id
+        if summary_agent is not None:
+            payload["summaryAgent"] = summary_agent
+        return dict(self.api("POST", "/fed/v1/threads", payload, issuer=issuer, subject=subject))
+
+    def get_thread(
+        self,
+        thread_id: str,
+        *,
+        include_folded: bool = False,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        qs = "?include_folded=true" if include_folded else ""
+        return dict(self.api("GET", f"/fed/v1/threads/{thread_id}{qs}", issuer=issuer, subject=subject))
+
+    def create_post(
+        self,
+        thread_id: str,
+        body: str,
+        *,
+        in_reply_to: int | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        attach_refs: list[str] | None = None,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"body": body}
+        if in_reply_to is not None:
+            payload["inReplyTo"] = in_reply_to
+        if attachments:
+            payload["attachments"] = attachments
+        if attach_refs:
+            payload["attachRefs"] = attach_refs
+        return dict(
+            self.api(
+                "POST",
+                f"/fed/v1/threads/{thread_id}/posts",
+                payload,
+                issuer=issuer,
+                subject=subject,
+            )
+        )
+
+    def invite(
+        self,
+        thread_id: str,
+        invitee: str,
+        *,
+        role: str = "talk",
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        return dict(
+            self.api(
+                "POST",
+                f"/fed/v1/threads/{thread_id}/invitations",
+                {"invitee": invitee, "role": role},
+                issuer=issuer,
+                subject=subject,
+            )
+        )
+
+    def decide_invitation(
+        self,
+        invitation_id: str,
+        decision: str,
+        *,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        return dict(
+            self.api(
+                "POST",
+                f"/fed/v1/invitations/{invitation_id}/decide",
+                {"decision": decision},
+                issuer=issuer,
+                subject=subject,
+            )
+        )
 
     def spawn_worker(
         self,
@@ -247,6 +495,7 @@ class LiveSite:
         env.update(
             {
                 "HOME": str(worker_home),
+                "CHOBITS_BWRAP_BIN": shutil.which("bwrap") or "auto",
                 "CHOBITS_SERVER_URL": self.worker_url,
                 "CHOBITS_WORKER_TOKEN": self.worker_token,
                 "CHOBITS_WORKER_ID": worker_id,
@@ -395,7 +644,7 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         mapped = site.api(
             "POST",
             "/fed/v1/users/map",
-            {"local_name": "owner", "display_name": "Owner"},
+            {"name": "owner", "displayName": "Owner"},
         )
         site.owner_address = mapped["address"]
         subprocess.run(

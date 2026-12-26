@@ -1,46 +1,102 @@
-//! v2 Worker Execution Protocol, Admission, Fencing, Checkpointing, JIT Expiry & Startup Recovery
-//! (`docs/server-spec.md` §1.5.6, §3.4, §4.2, §4.3, §5, §7.3, §8).
+//! Chobits v3 Worker Execution Protocol, Admission, Fencing, Checkpointing,
+//! Bounded `session_lost` Recovery & Startup Recovery (`docs/server-spec.md` §6, §8.2; `docs/worker-spec.md` §3).
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::{
-    CHOBITS_FILE_PREFIX, publish_staged_blobs, purge_staging_dir, stage_workspace_files_privately,
+    CHOBITS_BLOB_PREFIX, publish_staged_blobs, purge_staging_dir, stage_workspace_files_privately,
 };
 use crate::federation::crypto::{checkpoint_hash, sha256_hex};
-use crate::federation::db::{dt_to_ms, ms_to_dt, parse_uuid, to_json};
-use crate::federation::gate::{RevalidateMetadataResult, StudioWakeContext};
-use crate::federation::mail::{inline_uploads_within_threshold, store_attachments_tx};
-use crate::federation::studio_store::{
-    RunToolEventDto, RunUsageMetricsDto, StudioRunUpdate, derive_stream_preview,
-    merge_status_events, merge_worker_usage,
-};
-pub use crate::federation::types::{
-    CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, CorrespondenceItem,
-    HarnessBinding, InputSnapshot, PermissionAuthorization, ThreadContextPost, TurnSteerDirective,
-    WorkerRunUsage, WorkerStatusEvent,
-};
+use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid, to_json};
+use crate::federation::gate::{resolve_authorized_permission, resolve_configured_permission};
 use crate::federation::types::{
-    Actor, Address, AgentAccessDecision, AttachmentManifest, AttachmentUpload, ENVELOPE_VERSION,
-    Envelope, FedError, FedResult, MessageKind, Payload, TurnOutcome, deleted_sentinel_address,
+    Address, AgentAccessDecision, AttachmentManifest, CheckpointRequest, CheckpointResponse,
+    ClaimTurnRequest, ClaimedTurn, FedError, FedResult, HarnessBinding, InputSnapshot,
+    PERM_READ_ONLY, PROTOCOL_VERSION, Payload, PermissionAuthorization, RevisionEffect,
+    ThreadContextPost, ThreadOpPayload, ThreadRef, TurnOutcome, TurnSteerDirective, min_perm,
     new_uuid_v4,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use crate::federation::workspace_fs::{ensure_thread_workspace_tx, ensure_workspace_uuid_dir_on_disk};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{Row, SqliteConnection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use uuid::Uuid;
 
-pub const CLAIM_HOLD_MARGIN_SECS: i64 = 15;
 pub const MAX_UNSTARTED_REQUEUES: i64 = 5;
 pub const MAX_THREAD_CONTEXT_POSTS: usize = 50;
 pub const MAX_THREAD_CONTEXT_BYTES: usize = 65_536;
 pub const MAX_CHECKPOINT_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const EXECUTION_HOLD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn is_ephemeral_wake_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim(),
+        "summary_refresh" | "fuse_draft" | "next_prompt" | "quote_ask"
+    )
+}
+
+fn truncate_valid_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn generate_ephemeral_agent_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn extract_chobits_blob_shas(text: &str) -> Vec<String> {
+    let mut shas = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(off) = text[cursor..].find(CHOBITS_BLOB_PREFIX) {
+        let start = cursor + off + CHOBITS_BLOB_PREFIX.len();
+        let rest = &text[start..];
+        let sha_end = rest.find('/').unwrap_or(rest.len());
+        let sha = &rest[..sha_end];
+        if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let lower = sha.to_ascii_lowercase();
+            if !shas.contains(&lower) {
+                shas.push(lower);
+            }
+        }
+        cursor = start;
+    }
+    shas
+}
+
+fn compute_wake_input_hash(
+    wake_id: &str,
+    trigger_seq: Option<i64>,
+    trigger_from: &Address,
+    trigger_text: &str,
+    trigger_attachments: &[AttachmentManifest],
+) -> FedResult<String> {
+    Ok(sha256_hex(
+        format!(
+            "{wake_id}|{}|{}|{}|{}",
+            trigger_seq.unwrap_or(0),
+            trigger_from.as_canonical(),
+            trigger_text,
+            to_json(&trigger_attachments)?
+        )
+        .as_bytes(),
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub enum ExpiryScope {
     All,
-    Conversation(Address),
     Harness(String),
 }
 
@@ -49,12 +105,15 @@ pub struct AttemptTokenContext {
     pub attempt_id: Uuid,
     pub turn_id: Uuid,
     pub conversation_address: Address,
+    pub membership_id: String,
+    pub thread: ThreadRef,
+    pub wake_id: Uuid,
     pub worker_id: String,
     pub harness: String,
     pub lease_expires_at: DateTime<Utc>,
     pub read_only: bool,
-    pub thread_id: Option<String>,
     pub post_seq: Option<i64>,
+    pub hop_depth: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,7 +132,9 @@ pub struct CancelTurnResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerTurnRequest {
-    pub instruction: String,
+    pub post_seq: u64,
+    #[serde(default)]
+    pub instruction: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,2656 +166,2051 @@ pub struct TurnFramesResponse {
     pub frames: Vec<TurnFrameDto>,
 }
 
-#[derive(Default)]
-struct PostCommitEffects {
-    notify_outbox: bool,
-    notify_turns_all: bool,
-    notify_harnesses: Vec<String>,
-    refresh_deadline: bool,
-    studio_events: Vec<(String, Option<String>, Option<String>, Value)>,
-}
-
-impl PostCommitEffects {
-    fn notify_harness(&mut self, harness: &str) {
-        let h = harness.trim();
-        if !h.is_empty() && !self.notify_harnesses.iter().any(|x| x.eq_ignore_ascii_case(h)) {
-            self.notify_harnesses.push(h.to_owned());
-        }
-    }
-
-    fn push_run_update(&mut self, upd: StudioRunUpdate) {
-        let kind = upd
-            .event_kind
-            .unwrap_or_else(|| "run_updated".to_owned());
-        self.studio_events.push((
-            kind,
-            Some(upd.thread_id),
-            upd.project_id,
-            upd.payload,
-        ));
-    }
-
-    fn apply(self, engine: &FederationEngine) {
-        for (kind, tid, pid, payload) in self.studio_events {
-            engine.publish_studio_event(&kind, tid.as_deref(), pid.as_deref(), &payload);
-        }
-        if self.notify_outbox {
-            engine.notify_outbox();
-        }
-        if self.notify_turns_all {
-            engine.notify_turn_queued();
-        } else {
-            for harness in &self.notify_harnesses {
-                engine.notify_turn_queued_for_harness(harness);
-            }
-        }
-        if self.refresh_deadline {
-            engine.refresh_deadline_timer();
-        }
-    }
-}
-
-#[derive(Clone)]
-struct AgentRecord {
-    address: Address,
-    name: String,
-    display_name: String,
-    worker_address: Address,
-    harness: String,
-    workspace_id: Uuid,
-    model: String,
-    reasoning_effort: String,
-    sandbox_mode: String,
-    permission_policy_version: i64,
-    permission_updated_at: i64,
-    creator_address: String,
-    account_slot_id: String,
-    origin_thread_id: Option<String>,
-    hold_inbound: bool,
-    mailbox_cursor: i64,
-    harness_binding: HarnessBinding,
-}
-
-fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
-    s.map(str::trim).filter(|v| !v.is_empty())
-}
-
-fn studio_thread_id_from_snapshot(snap: &InputSnapshot) -> Option<String> {
-    snap.payload
-        .metadata
-        .get("studio_thread_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn studio_post_seq_from_snapshot(snap: &InputSnapshot) -> Option<i64> {
-    snap.payload
-        .metadata
-        .get("studio_post_seq")
-        .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
-}
-
-fn studio_wake_mode_from_snapshot(snap: &InputSnapshot) -> String {
-    snap.payload
-        .metadata
-        .get("studio_wake_mode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("thread_wake")
-        .to_owned()
-}
-
-fn is_studio_turn(snap: &InputSnapshot) -> bool {
-    studio_thread_id_from_snapshot(snap).is_some()
-}
-
-fn is_ephemeral_btw_wake_mode(mode: &str) -> bool {
-    matches!(
-        mode.trim(),
-        "summary_refresh" | "fuse_draft" | "btw" | "next_prompt" | "quote_ask"
-    )
-}
-
-fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
-    if is_ephemeral_btw_wake_mode(&studio_wake_mode_from_snapshot(snap)) {
-        return true;
-    }
-    let meta = &snap.payload.metadata;
-    if meta.get("btw").and_then(Value::as_bool) == Some(true)
-        || meta.get("ephemeral").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-    if meta
-        .get("turn_mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().eq_ignore_ascii_case("btw"))
-        == Some(true)
-    {
-        return true;
-    }
-    for key in ["permission", "sandbox_mode"] {
-        if meta
-            .get(key)
-            .and_then(Value::as_str)
-            .map(|s| s.trim().eq_ignore_ascii_case("read-only"))
-            == Some(true)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn truncate_valid_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
-}
-
-fn generate_ephemeral_agent_token() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-}
-
-async fn load_active_agent_by_identity_tx(
-    tx: &mut SqliteConnection,
-    site_id: &str,
-    addr: &Address,
-) -> FedResult<Option<AgentRecord>> {
-    let row = if let Some(id) = addr.discriminator_id() {
-        sqlx::query(
-            "SELECT sa.address, sa.name, sa.display_name, sa.worker_address, sa.harness,
-                    sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
-                    sa.permission_policy_version, sa.permission_updated_at,
-                    sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
-             FROM studio_agents sa
-             JOIN fed_correspondents fc
-               ON fc.site_id = sa.site_id AND fc.address = sa.address
-             WHERE sa.site_id = $1 AND (sa.agent_id = $2 OR sa.address = $3)
-               AND sa.archived = 0 AND fc.archived = 0",
-        )
-        .bind(site_id)
-        .bind(id)
-        .bind(addr.as_canonical())
-        .fetch_optional(&mut *tx)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT sa.address, sa.name, sa.display_name, sa.worker_address, sa.harness,
-                    sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
-                    sa.permission_policy_version, sa.permission_updated_at,
-                    sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
-             FROM studio_agents sa
-             JOIN fed_correspondents fc
-               ON fc.site_id = sa.site_id AND fc.address = sa.address
-             WHERE sa.site_id = $1 AND sa.address = $2
-               AND sa.archived = 0 AND fc.archived = 0",
-        )
-        .bind(site_id)
-        .bind(addr.as_canonical())
-        .fetch_optional(&mut *tx)
-        .await?
-    };
-    let Some(r) = row else {
-        return Ok(None);
-    };
-    parse_agent_record_row(r).map(Some)
-}
-
-async fn load_agent_by_identity_any_status_tx(
-    tx: &mut SqliteConnection,
-    site_id: &str,
-    addr: &Address,
-) -> FedResult<Option<AgentRecord>> {
-    let row = if let Some(id) = addr.discriminator_id() {
-        sqlx::query(
-            "SELECT sa.address, sa.name, sa.display_name, sa.worker_address, sa.harness,
-                    sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
-                    sa.permission_policy_version, sa.permission_updated_at,
-                    sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
-             FROM studio_agents sa
-             JOIN fed_correspondents fc
-               ON fc.site_id = sa.site_id AND fc.address = sa.address
-             WHERE sa.site_id = $1 AND (sa.agent_id = $2 OR sa.address = $3)",
-        )
-        .bind(site_id)
-        .bind(id)
-        .bind(addr.as_canonical())
-        .fetch_optional(&mut *tx)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT sa.address, sa.name, sa.display_name, sa.worker_address, sa.harness,
-                    sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
-                    sa.permission_policy_version, sa.permission_updated_at,
-                    sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
-             FROM studio_agents sa
-             JOIN fed_correspondents fc
-               ON fc.site_id = sa.site_id AND fc.address = sa.address
-             WHERE sa.site_id = $1 AND sa.address = $2",
-        )
-        .bind(site_id)
-        .bind(addr.as_canonical())
-        .fetch_optional(&mut *tx)
-        .await?
-    };
-    let Some(r) = row else {
-        return Ok(None);
-    };
-    parse_agent_record_row(r).map(Some)
-}
-
-fn parse_agent_record_row(r: sqlx::sqlite::SqliteRow) -> FedResult<AgentRecord> {
-    let address = Address::from_str(r.get::<&str, _>(0))?;
-    let worker_address = Address::from_str(r.get::<&str, _>(3))?;
-    let harness: String = r.get(4);
-    let ws_raw: String = r.get(5);
-    let workspace_id = if ws_raw.trim().is_empty() {
-        address.id_uuid().unwrap_or_else(new_uuid_v4)
-    } else {
-        parse_uuid(&ws_raw)?
-    };
-    let binding_raw: String = r.get(15);
-    let mut harness_binding: HarnessBinding =
-        serde_json::from_str(&binding_raw).unwrap_or_default();
-    if harness_binding.harness.is_empty() {
-        harness_binding.harness = harness.clone();
-    }
-    Ok(AgentRecord {
-        address,
-        name: r.get(1),
-        display_name: r.get(2),
-        worker_address,
-        harness,
-        workspace_id,
-        model: r.get(6),
-        reasoning_effort: r.get(7),
-        sandbox_mode: r.get(8),
-        permission_policy_version: r.get(9),
-        permission_updated_at: r.get(10),
-        creator_address: r.get(11),
-        account_slot_id: r.get::<String, _>(16).trim().to_owned(),
-        origin_thread_id: r.get(12),
-        hold_inbound: r.get::<i64, _>(13) != 0,
-        mailbox_cursor: r.get(14),
-        harness_binding,
-    })
-}
-
 impl FederationEngine {
-    /// Authenticate an attempt-scoped `agent_token` in `federation` mode (§2.1).
-    pub async fn authenticate_agent_token(&self, token: &str) -> FedResult<Actor> {
-        Ok(self.authenticate_agent_token_context(token).await?.0)
-    }
-
-    /// Authenticate an attempt-scoped `agent_token`, returning both the conversation `Actor`
-    /// and the verified `(attempt_id, turn_id, worker_id, harness)` execution context.
-    pub async fn authenticate_agent_token_context(
-        &self,
-        token: &str,
-    ) -> FedResult<(Actor, AttemptTokenContext)> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return Err(FedError::Unauthorized("Empty bearer token".into()));
-        }
-        let ctx = self
-            .resolve_agent_token_attempt(trimmed, Utc::now())
-            .await?
-            .ok_or_else(|| {
-                FedError::Unauthorized("Invalid or expired agent attempt token".into())
-            })?;
-        let actor = Actor {
-            address: ctx.conversation_address.clone(),
-            is_human: false,
-            user_id: None,
-        };
-        Ok((actor, ctx))
-    }
-
-    pub async fn resolve_agent_token_attempt(
-        &self,
-        token: &str,
-        now: DateTime<Utc>,
-    ) -> FedResult<Option<AttemptTokenContext>> {
-        let token_hash = sha256_hex(token.as_bytes());
-        let now_ms = dt_to_ms(now);
-        let row = sqlx::query(
-            "SELECT a.id, a.turn_id, a.status, a.lease_expires_at,
-                    t.current_attempt_id, t.status, t.conversation_address,
-                    a.worker_id, a.harness, t.input_snapshot
-             FROM fed_turn_attempts a
-             JOIN fed_turns t ON t.id = a.turn_id
-             WHERE a.site_id = $1 AND a.agent_token_hash = $2",
-        )
-        .bind(self.site_id())
-        .bind(&token_hash)
-        .fetch_optional(self.db.pool())
-        .await?;
-
-        let Some(r) = row else {
-            return Ok(None);
-        };
-        let attempt_id = parse_uuid(r.get::<&str, _>(0))?;
-        let turn_id = parse_uuid(r.get::<&str, _>(1))?;
-        let att_status: String = r.get(2);
-        let lease_expires_ms: i64 = r.get(3);
-        let cur_att = r
-            .get::<Option<String>, _>(4)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let turn_status: String = r.get(5);
-        let conv_addr = Address::from_str(r.get::<&str, _>(6))?;
-        let worker_id: String = r.get(7);
-        let harness: String = r.get(8);
-        let input_snapshot_raw: String = r.get(9);
-        let parsed_snap = serde_json::from_str::<InputSnapshot>(&input_snapshot_raw).ok();
-        let read_only = parsed_snap
-            .as_ref()
-            .map(is_snapshot_read_only)
-            .unwrap_or(false);
-        let thread_id = parsed_snap
-            .as_ref()
-            .and_then(studio_thread_id_from_snapshot);
-        let post_seq = parsed_snap
-            .as_ref()
-            .and_then(studio_post_seq_from_snapshot);
-
-        if cur_att != Some(attempt_id)
-            || !matches!(turn_status.as_str(), "claimed" | "running")
-            || !matches!(att_status.as_str(), "claimed" | "running")
-            || now_ms >= lease_expires_ms
-        {
-            return Ok(None);
-        }
-
-        Ok(Some(AttemptTokenContext {
-            attempt_id,
-            turn_id,
-            conversation_address: conv_addr,
-            worker_id,
-            harness,
-            lease_expires_at: ms_to_dt(lease_expires_ms),
-            read_only,
-            thread_id,
-            post_seq,
-        }))
-    }
-
-    // -----------------------------------------------------------------------
-    // Startup Recovery & Managed Worker Dead-Claim Cleanup (§8)
-    // -----------------------------------------------------------------------
-
-    /// Run v2 startup recovery (§8).
-    pub async fn recover_on_startup(&self) -> FedResult<()> {
-        purge_staging_dir(self.blobs.staging_root())
-            .map_err(|e| FedError::Internal(e))?;
-
-        let now = Utc::now();
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-
-        self.reconcile_all_worker_policy_states_tx(&mut *tx, now)
-            .await?;
-        for entry in &self.config.worker_entries {
-            if entry.enabled == Some(false) {
-                continue;
-            }
-            let harness = entry.harness.as_deref().unwrap_or(&entry.name);
-            self.clear_dead_managed_worker_claims_tx(&mut *tx, Some(harness), now, &mut effects)
-                .await?;
-        }
-        self.materialize_expired_state_with_effects_tx(
-            &mut *tx,
-            ExpiryScope::All,
-            now,
-            &mut effects,
-        )
-        .await?;
-        self.reconcile_orphaned_thread_runs_tx(&mut *tx, now)
-            .await?;
-        self.recover_cronjobs_on_startup_tx(&mut *tx, now)
-            .await?;
-
-        let conv_addrs: Vec<String> = sqlx::query_scalar(
-            "SELECT fc.address
-             FROM fed_correspondents fc
-             WHERE fc.site_id = $1 AND fc.kind = 'conversation' AND fc.archived = 0
-             ORDER BY fc.created_at ASC",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for addr_str in conv_addrs {
-            if let Ok(addr) = Address::from_str(&addr_str)
-                && self
-                    .admit_next_turn_with_effects_tx(&mut *tx, &addr, now, &mut effects)
-                    .await?
-                    .is_some()
-            {
-                effects.notify_turns_all = true;
-                effects.notify_outbox = true;
-                effects.refresh_deadline = true;
-            }
-        }
-
-        tx.commit().await?;
-        effects.refresh_deadline = true;
-        effects.apply(self);
-        Ok(())
-    }
-
-    async fn reconcile_all_worker_policy_states_tx(
+    /// Materialize due lease and hold expirations inside an existing write transaction.
+    pub(crate) async fn materialize_due_expirations_tx(
         &self,
         tx: &mut SqliteConnection,
-        now: DateTime<Utc>,
-    ) -> FedResult<()> {
-        let worker_addrs: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM fed_correspondents
-             WHERE site_id = $1 AND kind = 'service' AND archived = 0",
+        scope: ExpiryScope,
+        now_ms: i64,
+    ) -> FedResult<(usize, Vec<String>)> {
+        let now_str = ms_to_dt(now_ms).to_rfc3339_opts(SecondsFormat::Micros, true);
+        let mut count = 0usize;
+        let mut notify_harnesses: Vec<String> = Vec::new();
+
+        // 0. Remove expired harness worker leases so dead owners never block takeover.
+        match &scope {
+            ExpiryScope::All => {
+                sqlx::query(
+                    "DELETE FROM harness_worker_leases WHERE site_id = $1 AND lease_expires_at <= $2",
+                )
+                .bind(self.site_id())
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+            ExpiryScope::Harness(h) => {
+                sqlx::query(
+                    "DELETE FROM harness_worker_leases
+                     WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND lease_expires_at <= $3",
+                )
+                .bind(self.site_id())
+                .bind(h)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        // 1. Expire due pending execution holds.
+        let expired_holds = sqlx::query(
+            "SELECT id, home_site, thread_id, wake_id FROM execution_holds
+             WHERE site_id = $1 AND status = 'pending' AND expires_at IS NOT NULL AND expires_at <= $2",
         )
         .bind(self.site_id())
+        .bind(now_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        for h in expired_holds {
+            let hid: String = h.try_get("id")?;
+            let hs: String = h.try_get("home_site")?;
+            let tid: String = h.try_get("thread_id")?;
+            let wid: String = h.try_get("wake_id")?;
+            sqlx::query(
+                "UPDATE execution_holds SET status = 'expired', decided_at = $2 WHERE id = $1",
+            )
+            .bind(&hid)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE thread_wakes SET status = 'expired', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND wake_id = $4 AND status = 'held'",
+            )
+            .bind(self.site_id())
+            .bind(&hs)
+            .bind(&tid)
+            .bind(&wid)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE thread_runs SET status = 'expired', finished_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND wake_id = $4 AND status = 'held'",
+            )
+            .bind(self.site_id())
+            .bind(&hs)
+            .bind(&tid)
+            .bind(&wid)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+            count += 1;
+        }
+
+        // 2. Expire due waiting/held wakes.
+        let expired_wakes = sqlx::query(
+            "SELECT home_site, thread_id, wake_id FROM thread_wakes
+             WHERE site_id = $1 AND status IN ('held', 'waiting')
+               AND expires_at IS NOT NULL AND expires_at <= $2",
+        )
+        .bind(self.site_id())
+        .bind(now_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        for w in expired_wakes {
+            let hs: String = w.try_get("home_site")?;
+            let tid: String = w.try_get("thread_id")?;
+            let wid: String = w.try_get("wake_id")?;
+            sqlx::query(
+                "UPDATE thread_wakes SET status = 'expired', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&hs)
+            .bind(&tid)
+            .bind(&wid)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE thread_runs SET status = 'expired', finished_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND wake_id = $4 AND status IN ('held', 'waiting')",
+            )
+            .bind(self.site_id())
+            .bind(&hs)
+            .bind(&tid)
+            .bind(&wid)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+            count += 1;
+        }
+
+        // 3. Expire due turn attempts.
+        let rows = match &scope {
+            ExpiryScope::All => {
+                sqlx::query(
+                    "SELECT a.id, a.turn_id, a.harness, a.status,
+                            t.home_site, t.thread_id, t.wake_id,
+                            t.unstarted_requeue_count, t.cancel_requested_at
+                     FROM turn_attempts a
+                     JOIN turns t ON t.id = a.turn_id
+                     WHERE a.site_id = $1 AND t.current_attempt_id = a.id
+                       AND a.status IN ('claimed', 'running') AND a.lease_expires_at <= $2",
+                )
+                .bind(self.site_id())
+                .bind(now_ms)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            ExpiryScope::Harness(harness) => {
+                sqlx::query(
+                    "SELECT a.id, a.turn_id, a.harness, a.status,
+                            t.home_site, t.thread_id, t.wake_id,
+                            t.unstarted_requeue_count, t.cancel_requested_at
+                     FROM turn_attempts a
+                     JOIN turns t ON t.id = a.turn_id
+                     WHERE a.site_id = $1 AND t.current_attempt_id = a.id
+                       AND LOWER(a.harness) = LOWER($3)
+                       AND a.status IN ('claimed', 'running') AND a.lease_expires_at <= $2",
+                )
+                .bind(self.site_id())
+                .bind(now_ms)
+                .bind(harness)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+
+        for r in rows {
+            let att_id: String = r.try_get("id")?;
+            let turn_id: String = r.try_get("turn_id")?;
+            let harness: String = r.try_get("harness")?;
+            let status: String = r.try_get("status")?;
+            let hs: String = r.try_get("home_site")?;
+            let tid: String = r.try_get("thread_id")?;
+            let wake_id: String = r.try_get("wake_id")?;
+            let requeues: i64 = r.try_get("unstarted_requeue_count")?;
+            let cancel_requested: bool = r.try_get::<Option<i64>, _>("cancel_requested_at")?.is_some();
+
+            if status == "claimed" {
+                if cancel_requested {
+                    // Never requeue a cancelled claimed turn.
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'cancelled', agent_token_hash = NULL, finished_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&att_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'cancelled', finished_at = $2, updated_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&turn_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hs)
+                    .bind(&tid)
+                    .bind(&wake_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = 'cancelled', finished_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hs)
+                    .bind(&tid)
+                    .bind(&wake_id)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                } else if requeues < MAX_UNSTARTED_REQUEUES {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'expired_requeued', agent_token_hash = NULL, finished_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&att_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'queued', current_attempt_id = NULL,
+                             unstarted_requeue_count = unstarted_requeue_count + 1, updated_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&turn_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    notify_harnesses.push(harness);
+                } else {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'failed', agent_token_hash = NULL, finished_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&att_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'failed', outcome_summary = 'Exceeded max unstarted requeues',
+                             finished_at = $2, updated_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&turn_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'failed', final_summary = 'Exceeded max unstarted requeues',
+                             updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hs)
+                    .bind(&tid)
+                    .bind(&wake_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = 'failed', summary = 'Exceeded max unstarted requeues',
+                             finished_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hs)
+                    .bind(&tid)
+                    .bind(&wake_id)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                // Running expiry: never auto-repeat possible side effects.
+                sqlx::query(
+                    "UPDATE turn_attempts SET status = 'expired_reconciling', agent_token_hash = NULL, finished_at = $2
+                     WHERE id = $1",
+                )
+                .bind(&att_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE turns SET status = 'reconciling', updated_at = $2 WHERE id = $1",
+                )
+                .bind(&turn_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE thread_runs SET status = 'reconciling'
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&hs)
+                .bind(&tid)
+                .bind(&wake_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            count += 1;
+        }
+
+        Ok((count, notify_harnesses))
+    }
+
+    /// Materialize due lease and hold expirations before serving or committing state changes.
+    pub async fn materialize_due_expirations(&self, scope: ExpiryScope) -> FedResult<usize> {
+        let now_ms = dt_to_ms(Utc::now());
+        let mut tx = self.db.begin_write().await?;
+        let (count, notify_harnesses) = self
+            .materialize_due_expirations_tx(&mut *tx, scope, now_ms)
+            .await?;
+        tx.commit().await?;
+        for h in notify_harnesses {
+            self.notify_turn_queued_for_harness(&h);
+        }
+        if count > 0 {
+            self.refresh_deadline_timer();
+        }
+        Ok(count)
+    }
+
+    /// Fence any active attempts belonging to superseded `worker_instance_id` on harness takeover.
+    async fn fence_superseded_harness_attempts_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        harness: &str,
+        live_instance_id: &str,
+        now_ms: i64,
+    ) -> FedResult<Vec<String>> {
+        let mut notify_harnesses = Vec::new();
+        let rows = sqlx::query(
+            "SELECT a.id, a.turn_id, a.harness, a.status,
+                    t.home_site, t.thread_id, t.wake_id,
+                    t.unstarted_requeue_count, t.cancel_requested_at
+             FROM turn_attempts a
+             JOIN turns t ON t.id = a.turn_id
+             WHERE a.site_id = $1 AND LOWER(a.harness) = LOWER($2)
+               AND a.worker_instance_id != $3
+               AND t.current_attempt_id = a.id
+               AND a.status IN ('claimed', 'running')",
+        )
+        .bind(self.site_id())
+        .bind(harness)
+        .bind(live_instance_id)
         .fetch_all(&mut *tx)
         .await?;
 
-        for raw in worker_addrs {
-            if let Ok(addr) = Address::from_str(&raw) {
-                self.sync_worker_policy_state_tx(&mut *tx, &addr, now)
+        let now_str = ms_to_dt(now_ms).to_rfc3339_opts(SecondsFormat::Micros, true);
+        for r in rows {
+            let att_id: String = r.try_get("id")?;
+            let turn_id: String = r.try_get("turn_id")?;
+            let h: String = r.try_get("harness")?;
+            let st: String = r.try_get("status")?;
+            let hs: String = r.try_get("home_site")?;
+            let tid: String = r.try_get("thread_id")?;
+            let wid: String = r.try_get("wake_id")?;
+            let requeues: i64 = r.try_get("unstarted_requeue_count")?;
+            let cancel_requested = r.try_get::<Option<i64>, _>("cancel_requested_at")?.is_some();
+
+            if st == "claimed" {
+                if cancel_requested {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'cancelled', agent_token_hash = NULL, finished_at = $2 WHERE id = $1",
+                    )
+                    .bind(&att_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
                     .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'cancelled', finished_at = $2, updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(&turn_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hs)
+                    .bind(&tid)
+                    .bind(&wid)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = 'cancelled', finished_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hs)
+                    .bind(&tid)
+                    .bind(&wid)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                } else if requeues < MAX_UNSTARTED_REQUEUES {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'expired_requeued', agent_token_hash = NULL, finished_at = $2 WHERE id = $1",
+                    )
+                    .bind(&att_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'queued', current_attempt_id = NULL,
+                             unstarted_requeue_count = unstarted_requeue_count + 1, updated_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(&turn_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    notify_harnesses.push(h);
+                } else {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'failed', agent_token_hash = NULL, finished_at = $2 WHERE id = $1",
+                    )
+                    .bind(&att_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'failed', outcome_summary = 'Exceeded max unstarted requeues',
+                             finished_at = $2, updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(&turn_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                sqlx::query(
+                    "UPDATE turn_attempts SET status = 'expired_reconciling', agent_token_hash = NULL, finished_at = $2 WHERE id = $1",
+                )
+                .bind(&att_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE turns SET status = 'reconciling', updated_at = $2 WHERE id = $1",
+                )
+                .bind(&turn_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE thread_runs SET status = 'reconciling'
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&hs)
+                .bind(&tid)
+                .bind(&wid)
+                .execute(&mut *tx)
+                .await?;
             }
         }
-        Ok(())
+        Ok(notify_harnesses)
     }
 
-    /// Clear dead managed worker leases immediately when a managed worker exits (`waitpid`)
-    /// or on startup (§8).
+    /// Release harness leases and expire unstarted claims when a managed worker exits (`supervisor.rs`).
     pub async fn clear_dead_managed_worker_claims(
         &self,
         harness: Option<&str>,
         now: DateTime<Utc>,
-    ) -> FedResult<()> {
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-        self.clear_dead_managed_worker_claims_tx(&mut *tx, harness, now, &mut effects)
-            .await?;
-        tx.commit().await?;
-        effects.apply(self);
-        Ok(())
-    }
-
-    async fn is_live_managed_worker_for_harness(&self, harness: &str) -> bool {
-        let Some(snap) = self.worker_supervisor_snapshot().await else {
-            return false;
-        };
-        if !snap.managed {
-            return false;
-        }
-        snap.workers.iter().any(|w| {
-            w.harness.eq_ignore_ascii_case(harness) && w.state == "running" && w.pid.is_some()
-        })
-    }
-
-    async fn clear_dead_managed_worker_claims_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        harness_filter: Option<&str>,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<()> {
+    ) -> FedResult<usize> {
         let now_ms = dt_to_ms(now);
-        let leases = if let Some(h) = harness_filter {
+        let mut tx = self.db.begin_write().await?;
+        let mut affected = 0usize;
+        if let Some(h) = harness {
             sqlx::query(
-                "SELECT harness, worker_instance_id
-                 FROM fed_harness_worker_leases
-                 WHERE site_id = $1 AND harness = $2",
+                "DELETE FROM harness_worker_leases WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
             )
             .bind(self.site_id())
             .bind(h)
-            .fetch_all(&mut *tx)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT harness, worker_instance_id
-                 FROM fed_harness_worker_leases
-                 WHERE site_id = $1",
-            )
-            .bind(self.site_id())
-            .fetch_all(&mut *tx)
-            .await?
-        };
-
-        for row in leases {
-            let harness: String = row.get(0);
-            let instance_id: String = row.get(1);
-            if self.is_live_managed_worker_for_harness(&harness).await {
-                continue;
-            }
-            sqlx::query(
-                "DELETE FROM fed_harness_worker_leases WHERE site_id = $1 AND harness = $2",
-            )
-            .bind(self.site_id())
-            .bind(&harness)
             .execute(&mut *tx)
             .await?;
-
-            // Force immediate expiry transition for unstarted claimed attempts owned by the dead managed worker.
-            sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET lease_expires_at = $4
-                 WHERE site_id = $1
-                   AND worker_instance_id = $2
-                   AND harness = $3
-                   AND status = 'claimed'
-                   AND last_checkpoint_seq = 0
-                   AND id IN (SELECT current_attempt_id FROM fed_turns WHERE site_id = $1 AND current_attempt_id IS NOT NULL)",
+            let r = sqlx::query(
+                "UPDATE turn_attempts SET lease_expires_at = $3
+                 WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND status = 'claimed'",
             )
             .bind(self.site_id())
-            .bind(&instance_id)
-            .bind(&harness)
+            .bind(h)
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
-
-            self.materialize_expired_state_with_effects_tx(
-                &mut *tx,
-                ExpiryScope::Harness(harness),
-                now,
-                effects,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Admission-Time Thread Context & JIT Expiry Materialization (§4.3, §5.3, §7.3)
-    // -----------------------------------------------------------------------
-
-    pub(crate) async fn evaluate_unseen_post_for_agent_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        thread_id: &str,
-        conv_addr: &Address,
-        post_seq: i64,
-        post_author: &Address,
-        hold_inbound_opt: Option<bool>,
-        now: DateTime<Utc>,
-    ) -> FedResult<&'static str> {
-        if post_author.same_account_id(conv_addr) {
-            return Ok("finalized_non_admitted");
-        }
-        let conv_str = conv_addr.as_canonical();
-
-        let hold_statuses: Vec<String> = sqlx::query_scalar(
-            "SELECT status FROM fed_holds
-             WHERE site_id = $1 AND thread_id = $2 AND thread_post_seq = $3
-               AND target_address = $4 AND direction = 'inbound'",
-        )
-        .bind(self.site_id())
-        .bind(thread_id)
-        .bind(post_seq)
-        .bind(&conv_str)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let pr_statuses: Vec<String> = sqlx::query_scalar(
-            "SELECT status FROM fed_pending_requests
-             WHERE site_id = $1
-               AND COALESCE(conversation_address, target_address) = $2
-               AND local_studio_ctx IS NOT NULL
-               AND json_extract(local_studio_ctx, '$.thread_id') = $3
-               AND CAST(json_extract(local_studio_ctx, '$.post_seq') AS INTEGER) = $4",
-        )
-        .bind(self.site_id())
-        .bind(&conv_str)
-        .bind(thread_id)
-        .bind(post_seq)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let all_states: Vec<&str> = hold_statuses
-            .iter()
-            .chain(pr_statuses.iter())
-            .map(String::as_str)
-            .collect();
-
-        if all_states.iter().any(|s| matches!(*s, "pending" | "held")) {
-            return Ok("held");
-        }
-        if all_states
-            .iter()
-            .any(|s| matches!(*s, "rejected" | "invalidated" | "withdrawn" | "expired"))
-        {
-            return Ok("finalized_non_admitted");
-        }
-        if all_states
-            .iter()
-            .any(|s| matches!(*s, "released" | "waiting" | "admitted"))
-        {
-            return Ok("eligible");
-        }
-
-        // Unseen post without an existing wake/hold for conv_addr: enforce full inbound access policy,
-        // `has_active_local_gate_share_tx`, and `conv.hold_inbound` (§3.3, §7.3).
-        let hold_inbound = match hold_inbound_opt {
-            Some(h) => h,
-            None => sqlx::query_scalar::<_, i64>(
-                "SELECT COALESCE(hold_inbound, 0) FROM fed_correspondents
-                 WHERE site_id = $1 AND address = $2",
+            affected += r.rows_affected() as usize;
+        } else {
+            sqlx::query("DELETE FROM harness_worker_leases WHERE site_id = $1")
+                .bind(self.site_id())
+                .execute(&mut *tx)
+                .await?;
+            let r = sqlx::query(
+                "UPDATE turn_attempts SET lease_expires_at = $2
+                 WHERE site_id = $1 AND status = 'claimed'",
             )
             .bind(self.site_id())
-            .bind(&conv_str)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some_and(|v| v != 0),
-        };
-        let decision = self
-            .evaluate_inbound_access_tx(&mut *tx, conv_addr, post_author, None, None, now)
-            .await?;
-        if matches!(decision, AgentAccessDecision::Reject { .. }) {
-            return Ok("finalized_non_admitted");
-        }
-        let routine_hold = matches!(decision, AgentAccessDecision::Hold { .. }) || hold_inbound;
-        if routine_hold {
-            let local_gate_share_active = (post_author.site == self.site_id())
-                && self
-                    .has_active_local_gate_share_tx(&mut *tx, conv_addr, post_author, now)
-                    .await?;
-            if local_gate_share_active {
-                return Ok("eligible");
-            }
-            let _ = self
-                .create_lazy_context_hold_tx(
-                    &mut *tx,
-                    thread_id,
-                    post_seq,
-                    conv_addr,
-                    post_author,
-                    now,
-                )
-                .await?;
-            return Ok("held");
-        }
-        Ok("eligible")
-    }
-
-    pub(crate) async fn advance_contiguous_thread_seen_cursor_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        thread_id: &str,
-        conv_addr: &Address,
-        now: DateTime<Utc>,
-    ) -> FedResult<i64> {
-        let conv_str = conv_addr.as_canonical();
-        let Some(part_row) = sqlx::query(
-            "SELECT last_seen_post_seq, consumed_post_seqs
-             FROM studio_thread_participants
-             WHERE thread_id = $1 AND address = $2",
-        )
-        .bind(thread_id)
-        .bind(&conv_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(0);
-        };
-
-        let mut cursor: i64 = part_row.get(0);
-        let mut consumed: BTreeSet<i64> =
-            serde_json::from_str::<Vec<i64>>(part_row.get::<&str, _>(1))
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-
-        let post_rows = sqlx::query(
-            "SELECT seq, author, fused_into_seq FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq > $2
-             ORDER BY seq ASC",
-        )
-        .bind(thread_id)
-        .bind(cursor)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let hold_inbound = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(hold_inbound, 0) FROM fed_correspondents
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&conv_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some_and(|v| v != 0);
-
-        for row in post_rows {
-            let seq: i64 = row.get(0);
-            let fused_into_seq: Option<i64> = row.get(2);
-            if fused_into_seq.is_some() || consumed.contains(&seq) {
-                cursor = seq;
-                continue;
-            }
-            let author_raw: String = row.get(1);
-            let Ok(author) = Address::from_str(&author_raw) else {
-                cursor = seq;
-                continue;
-            };
-            let state = self
-                .evaluate_unseen_post_for_agent_tx(
-                    &mut *tx,
-                    thread_id,
-                    conv_addr,
-                    seq,
-                    &author,
-                    Some(hold_inbound),
-                    now,
-                )
-                .await?;
-            if state == "finalized_non_admitted" {
-                cursor = seq;
-                continue;
-            }
-            break;
-        }
-
-        consumed.retain(|&s| s > cursor);
-        let consumed_vec: Vec<i64> = consumed.into_iter().collect();
-        let consumed_json = to_json(&consumed_vec)?;
-        sqlx::query(
-            "UPDATE studio_thread_participants
-             SET last_seen_post_seq = $3,
-                 consumed_post_seqs = $4,
-                 updated_at = $5
-             WHERE thread_id = $1 AND address = $2",
-        )
-        .bind(thread_id)
-        .bind(&conv_str)
-        .bind(cursor)
-        .bind(&consumed_json)
-        .bind(dt_to_ms(now))
-        .execute(&mut *tx)
-        .await?;
-
-        Ok(cursor)
-    }
-
-    async fn select_and_consume_thread_context_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        conv_addr: &Address,
-        hold_inbound: bool,
-        ctx: &StudioWakeContext,
-        now: DateTime<Utc>,
-    ) -> FedResult<Result<(Vec<ThreadContextPost>, u64, bool), ()>> {
-        let conv_str = conv_addr.as_canonical();
-        let Some(part_row) = sqlx::query(
-            "SELECT last_seen_post_seq, consumed_post_seqs
-             FROM studio_thread_participants
-             WHERE thread_id = $1 AND address = $2",
-        )
-        .bind(&ctx.thread_id)
-        .bind(&conv_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(Err(()));
-        };
-
-        if ctx.wake_mode == "fuse_draft" {
-            return Ok(Ok((Vec::new(), 0, false)));
-        }
-
-        let last_seen: i64 = part_row.get(0);
-        let mut consumed: BTreeSet<i64> =
-            serde_json::from_str::<Vec<i64>>(part_row.get::<&str, _>(1))
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-
-        let is_ephemeral_btw = is_ephemeral_btw_wake_mode(&ctx.wake_mode);
-        let post_rows = if is_ephemeral_btw {
-            sqlx::query(
-                "SELECT seq, author, in_reply_to, body, attachments_json, created_at
-                 FROM studio_thread_posts
-                 WHERE thread_id = $1 AND seq > $2 AND fused_into_seq IS NULL
-                 ORDER BY seq ASC",
-            )
-            .bind(&ctx.thread_id)
-            .bind(last_seen)
-            .fetch_all(&mut *tx)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT seq, author, in_reply_to, body, attachments_json, created_at
-                 FROM studio_thread_posts
-                 WHERE thread_id = $1 AND seq > $2 AND seq <> $3 AND fused_into_seq IS NULL
-                 ORDER BY seq ASC",
-            )
-            .bind(&ctx.thread_id)
-            .bind(last_seen)
-            .bind(ctx.post_seq)
-            .fetch_all(&mut *tx)
-            .await?
-        };
-
-        let mut all_eligible: Vec<ThreadContextPost> = Vec::new();
-        for row in post_rows {
-            let seq: i64 = row.get(0);
-            if consumed.contains(&seq) {
-                continue;
-            }
-            let author_raw: String = row.get(1);
-            let Ok(author) = Address::from_str(&author_raw) else {
-                continue;
-            };
-            if self
-                .evaluate_unseen_post_for_agent_tx(
-                    &mut *tx,
-                    &ctx.thread_id,
-                    conv_addr,
-                    seq,
-                    &author,
-                    Some(hold_inbound),
-                    now,
-                )
-                .await?
-                != "eligible"
-            {
-                continue;
-            }
-            let in_reply_to: Option<u64> = row.get::<Option<i64>, _>(2).map(|v| v as u64);
-            let body: String = row.get(3);
-            let atts_raw: String = row.get(4);
-            let attachments =
-                parse_studio_post_attachments_tx(&mut *tx, self.site_id(), &atts_raw, false).await;
-            let created_str: String = row.get(5);
-            let created_at = DateTime::parse_from_rfc3339(&created_str)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or(now);
-            all_eligible.push(ThreadContextPost {
-                seq: seq as u64,
-                author,
-                in_reply_to,
-                body,
-                attachments,
-                created_at,
-            });
-        }
-
-        if !is_ephemeral_btw {
-            for p in &all_eligible {
-                consumed.insert(p.seq as i64);
-            }
-            consumed.insert(ctx.post_seq);
-            let consumed_vec: Vec<i64> = consumed.into_iter().collect();
-            let consumed_json = to_json(&consumed_vec)?;
-            sqlx::query(
-                "UPDATE studio_thread_participants
-                 SET consumed_post_seqs = $3, updated_at = $4
-                 WHERE thread_id = $1 AND address = $2",
-            )
-            .bind(&ctx.thread_id)
-            .bind(&conv_str)
-            .bind(&consumed_json)
-            .bind(dt_to_ms(now))
+            .bind(now_ms)
             .execute(&mut *tx)
             .await?;
-
-            let _ = self
-                .advance_contiguous_thread_seen_cursor_tx(&mut *tx, &ctx.thread_id, conv_addr, now)
-                .await?;
+            affected += r.rows_affected() as usize;
         }
-
-        let total_eligible = all_eligible.len();
-        let mut kept_rev = Vec::new();
-        let mut total_bytes = 0usize;
-        for p in all_eligible.into_iter().rev() {
-            let p_bytes = p.body.len();
-            if kept_rev.len() >= MAX_THREAD_CONTEXT_POSTS
-                || (!kept_rev.is_empty() && total_bytes + p_bytes > MAX_THREAD_CONTEXT_BYTES)
-            {
-                break;
-            }
-            total_bytes += p_bytes;
-            kept_rev.push(p);
-        }
-        kept_rev.reverse();
-        let omitted_count = (total_eligible - kept_rev.len()) as u64;
-        let collab_note = (!ctx.trigger_is_mention) || ctx.triggered_by_agent;
-        Ok(Ok((kept_rev, omitted_count, collab_note)))
-    }
-
-    /// Roll back ONLY passive bundled correspondence and `thread_context` when a Turn terminates
-    /// before `checkpoint_seq = 0` commits `claimed -> running` (§4.2).
-    async fn rollback_unstarted_turn_context_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-        snap: &InputSnapshot,
-        conv_addr: &Address,
-        now: DateTime<Utc>,
-        mark_result_wake_failed: bool,
-    ) -> FedResult<()> {
-        let turn_id_str = turn_id.to_string();
-        let conv_str = conv_addr.as_canonical();
-
-        if !snap.included_delivery_seqs.is_empty() {
-            let mut min_seq: Option<i64> = None;
-            for &seq_u64 in &snap.included_delivery_seqs {
-                let seq = seq_u64 as i64;
-                min_seq = Some(min_seq.map_or(seq, |m| m.min(seq)));
-                let row = sqlx::query(
-                    "SELECT included_in_turn_id, kind, delivery_role
-                     FROM fed_mailbox_deliveries WHERE seq = $1",
-                )
-                .bind(seq)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some(r) = row {
-                    let incl: Option<String> = r.get(0);
-                    let kind: String = r.get(1);
-                    let role: String = r.get(2);
-                    if incl.as_deref() == Some(turn_id_str.as_str()) {
-                        if mark_result_wake_failed
-                            && snap.request_id.is_none()
-                            && kind == "result"
-                            && role == "to"
-                        {
-                            sqlx::query(
-                                "UPDATE fed_mailbox_deliveries SET wake_attempted = 1 WHERE seq = $1",
-                            )
-                            .bind(seq)
-                            .execute(&mut *tx)
-                            .await?;
-                        } else {
-                            sqlx::query(
-                                "UPDATE fed_mailbox_deliveries SET included_in_turn_id = NULL WHERE seq = $1",
-                            )
-                            .bind(seq)
-                            .execute(&mut *tx)
-                            .await?;
-                        }
-                    }
-                }
-            }
-            if let Some(mseq) = min_seq {
-                sqlx::query(
-                    "UPDATE fed_correspondents
-                     SET mailbox_cursor = MIN(mailbox_cursor, $3)
-                     WHERE site_id = $1 AND address = $2",
-                )
-                .bind(self.site_id())
-                .bind(&conv_str)
-                .bind((mseq - 1).max(0))
-                .execute(&mut *tx)
-                .await?;
-                let new_cursor = self
-                    .advance_contiguous_mailbox_cursor_tx(&mut *tx, conv_addr, now)
-                    .await?;
-                sqlx::query(
-                    "UPDATE fed_correspondents
-                     SET mailbox_cursor = $3
-                     WHERE site_id = $1 AND address = $2",
-                )
-                .bind(self.site_id())
-                .bind(&conv_str)
-                .bind(new_cursor)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
-        if let Some(thread_id) = studio_thread_id_from_snapshot(snap)
-            && !is_ephemeral_btw_wake_mode(&studio_wake_mode_from_snapshot(snap))
-            && !snap.thread_context.is_empty()
-            && let Some(part_row) = sqlx::query(
-                "SELECT last_seen_post_seq, consumed_post_seqs
-                 FROM studio_thread_participants
-                 WHERE thread_id = $1 AND address = $2",
-            )
-            .bind(&thread_id)
-            .bind(&conv_str)
-            .fetch_optional(&mut *tx)
-            .await?
-        {
-            let cur_last_seen: i64 = part_row.get(0);
-            let mut consumed: BTreeSet<i64> =
-                serde_json::from_str::<Vec<i64>>(part_row.get::<&str, _>(1))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-            let mut min_ctx_seq: Option<i64> = None;
-            for p in &snap.thread_context {
-                let s = p.seq as i64;
-                consumed.remove(&s);
-                min_ctx_seq = Some(min_ctx_seq.map_or(s, |m| m.min(s)));
-            }
-            if let Some(mctx) = min_ctx_seq {
-                let rolled_cursor = cur_last_seen.min((mctx - 1).max(0));
-                let consumed_vec: Vec<i64> = consumed.into_iter().collect();
-                let consumed_json = to_json(&consumed_vec)?;
-                sqlx::query(
-                    "UPDATE studio_thread_participants
-                     SET last_seen_post_seq = $3, consumed_post_seqs = $4, updated_at = $5
-                     WHERE thread_id = $1 AND address = $2",
-                )
-                .bind(&thread_id)
-                .bind(&conv_str)
-                .bind(rolled_cursor)
-                .bind(&consumed_json)
-                .bind(dt_to_ms(now))
-                .execute(&mut *tx)
-                .await?;
-                let _ = self
-                    .advance_contiguous_thread_seen_cursor_tx(&mut *tx, &thread_id, conv_addr, now)
-                    .await?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// **THE ONE ADMISSION OPERATION** (§4.3).
-    pub async fn admit_next_turn(
-        &self,
-        conv_address: &Address,
-        now: DateTime<Utc>,
-    ) -> FedResult<Option<Uuid>> {
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-        let admitted = self
-            .admit_next_turn_with_effects_tx(&mut *tx, conv_address, now, &mut effects)
-            .await?;
         tx.commit().await?;
-        effects.apply(self);
-        Ok(admitted)
+        let scope = match harness {
+            Some(h) => ExpiryScope::Harness(h.to_owned()),
+            None => ExpiryScope::All,
+        };
+        let _ = self.materialize_due_expirations(scope).await?;
+        Ok(affected)
     }
 
-    pub(crate) async fn admit_next_turn_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        conv_address: &Address,
-        now: DateTime<Utc>,
-    ) -> FedResult<Option<Uuid>> {
-        let mut effects = PostCommitEffects::default();
-        let admitted = self
-            .admit_next_turn_with_effects_tx(&mut *tx, conv_address, now, &mut effects)
+    /// Startup recovery (`server-spec.md` §8.2).
+    pub async fn recover_on_startup(&self) -> FedResult<()> {
+        let _ = purge_staging_dir(self.blobs.staging_root());
+        let _ = self
+            .clear_dead_managed_worker_claims(None, Utc::now())
             .await?;
-        if admitted.is_some() {
-            for h in &effects.notify_harnesses {
-                self.notify_turn_queued_for_harness(h);
+        let _ = self.materialize_due_expirations(ExpiryScope::All).await?;
+
+        // Reconcile policy versions for all configured local workers.
+        let mut tx = self.db.begin_write().await?;
+        for entry in &self.config.worker_entries {
+            let eff_h = entry
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.name.trim());
+            if let Ok(addr) = Address::new(eff_h, self.site_id()) {
+                let _ = self.ensure_worker_policy_version_tx(&mut *tx, &addr).await;
             }
-            if effects.notify_turns_all {
-                self.notify_turn_queued();
-            }
-            self.refresh_deadline_timer();
         }
-        if effects.notify_outbox {
-            self.notify_outbox();
-        }
-        Ok(admitted)
+        tx.commit().await?;
+
+        self.notify_outbox();
+        self.notify_wake_admission();
+        self.notify_sync_catchup();
+        self.refresh_deadline_timer();
+        Ok(())
     }
 
-    async fn admit_next_turn_with_effects_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        conv_address: &Address,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<Option<Uuid>> {
-        loop {
-            let Some(conv) = load_active_agent_by_identity_tx(tx, self.site_id(), conv_address).await? else {
-                return Ok(None);
+    /// Background wake admission sweep for all threads with waiting wakes on this site.
+    /// Returns `true` if any remote thread still awaits sync catch-up before admission.
+    pub async fn admit_all_waiting_wakes(&self) -> FedResult<bool> {
+        let rows = sqlx::query(
+            "SELECT w.home_site, w.thread_id, MAX(w.min_revision) AS max_min_rev,
+                    t.sync_state, t.current_revision
+             FROM thread_wakes w
+             LEFT JOIN threads t
+               ON t.site_id = w.site_id AND t.home_site = w.home_site AND t.thread_id = w.thread_id
+             WHERE w.site_id = $1 AND w.executing_site = $1 AND w.status = 'waiting'
+             GROUP BY w.home_site, w.thread_id, t.sync_state, t.current_revision",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut needs_retry = false;
+        for r in rows {
+            let home_site: String = r.try_get("home_site")?;
+            let thread_id: String = r.try_get("thread_id")?;
+            let max_min_rev: i64 = r.try_get("max_min_rev")?;
+            let sync_state: Option<String> = r.try_get("sync_state")?;
+            let cur_rev: Option<i64> = r.try_get("current_revision")?;
+            let tref = ThreadRef {
+                home_site: home_site.clone(),
+                thread_id,
             };
-            let conv_str = conv.address.as_canonical();
-
-            let active_exists: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS (
-                    SELECT 1 FROM fed_turns
-                    WHERE site_id = $1 AND conversation_address = $2
-                      AND status IN ('queued', 'claimed', 'running', 'reconciling')
-                )",
-            )
-            .bind(self.site_id())
-            .bind(&conv_str)
-            .fetch_one(&mut *tx)
-            .await?
-                != 0;
-            if active_exists {
-                return Ok(None);
-            }
-
-            let now_ms = dt_to_ms(now);
-            let candidate_rows = sqlx::query(
-                "SELECT pr.id, pr.delivery_seq, pr.origin_site, pr.message_id,
-                        pr.original_from, pr.target_address, pr.local_studio_ctx,
-                        pr.current_revision, pr.effective_payload, pr.effective_attachments,
-                        pr.authorized_content_hash, pr.permission_auth
-                 FROM fed_pending_requests pr
-                 WHERE pr.site_id = $1
-                   AND COALESCE(pr.conversation_address, pr.target_address) = $2
-                   AND pr.status = 'waiting'
-                   AND (pr.expires_at IS NULL OR pr.expires_at > $3)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM fed_holds h
-                       WHERE h.site_id = pr.site_id
-                         AND h.pending_request_id = pr.id
-                         AND h.status = 'pending'
-                   )
-                 ORDER BY pr.created_at ASC, pr.delivery_seq ASC",
-            )
-            .bind(self.site_id())
-            .bind(&conv_str)
-            .bind(now_ms)
-            .fetch_all(&mut *tx)
-            .await?;
-
-            let mut chosen = None;
-            for row in candidate_rows {
-                let pr_id = parse_uuid(row.get::<&str, _>(0))?;
-                if self
-                    .pending_causal_ancestors_for_request_tx(&mut *tx, pr_id, &conv.address)
-                    .await?
-                {
-                    continue;
-                }
-                chosen = Some(row);
-                break;
-            }
-
-            let Some(pr_row) = chosen else {
-                return self
-                    .try_admit_result_wake_tx(&mut *tx, &conv, now, effects)
-                    .await;
-            };
-
-            let pr_id_str: String = pr_row.get(0);
-            let pr_id = parse_uuid(&pr_id_str)?;
-            let delivery_seq: i64 = pr_row.get(1);
-            let origin_site: String = pr_row.get(2);
-            let origin_message_id: String = pr_row.get(3);
-            let original_from = Address::from_str(pr_row.get::<&str, _>(4))?;
-            let target_address = Address::from_str(pr_row.get::<&str, _>(5))?;
-            let local_studio_ctx_raw: Option<String> = pr_row.get(6);
-            let current_revision: i64 = pr_row.get(7);
-            let effective_payload: Payload =
-                serde_json::from_str(pr_row.get::<&str, _>(8)).map_err(anyhow::Error::from)?;
-            let effective_attachments: Vec<AttachmentManifest> =
-                serde_json::from_str(pr_row.get::<&str, _>(9)).map_err(anyhow::Error::from)?;
-            let authorized_content_hash: String = pr_row.get(10);
-            let permission_auth: PermissionAuthorization =
-                serde_json::from_str(pr_row.get::<&str, _>(11)).map_err(anyhow::Error::from)?;
-
-            let studio_ctx: Option<StudioWakeContext> = match local_studio_ctx_raw.as_deref() {
-                Some(raw) if !raw.trim().is_empty() && raw.trim() != "null" => {
-                    Some(serde_json::from_str(raw).map_err(anyhow::Error::from)?)
-                }
-                _ => None,
-            };
-
-            let (thread_context, omitted_count, studio_collab_note) = if let Some(ref sctx) = studio_ctx {
-                match self
-                    .select_and_consume_thread_context_tx(
-                        &mut *tx,
-                        &conv.address,
-                        conv.hold_inbound,
-                        sctx,
-                        now,
-                    )
-                    .await?
-                {
-                    Ok(res) => res,
-                    Err(()) => {
-                        sqlx::query(
-                            "UPDATE fed_pending_requests
-                             SET status = 'withdrawn', updated_at = $2
-                             WHERE id = $1",
-                        )
-                        .bind(&pr_id_str)
-                        .bind(now_ms)
-                        .execute(&mut *tx)
-                        .await?;
-                        self.invalidate_open_holds_tx(&mut *tx, pr_id, now).await?;
-                        if let Some(upd) = self
-                            .finalize_pre_admission_thread_run_tx(
-                                &mut *tx,
-                                pr_id,
-                                "cancelled",
-                                "Participant removed from Thread",
-                                now,
-                            )
-                            .await?
-                        {
-                            effects.push_run_update(upd);
-                        }
-                        if self
-                            .sync_origin_delivery_and_optional_peer_receipt_tx(
-                                &mut *tx, pr_id, true, None, now,
-                            )
-                            .await?
-                        {
-                            effects.notify_outbox = true;
-                        }
+            if home_site != self.site_id() {
+                let is_synced = sync_state.as_deref() == Some("synced");
+                let behind = cur_rev.unwrap_or(0) < max_min_rev;
+                if !is_synced || behind {
+                    if let Err(err) = self.sync_remote_thread(&tref).await {
+                        tracing::debug!(thread = %tref, error = %err, "Sync before wake admission deferred");
+                        needs_retry = true;
                         continue;
                     }
                 }
-            } else {
-                (Vec::new(), 0u64, false)
-            };
+            }
+            if let Err(err) = self.admit_waiting_wakes_for_thread(&tref).await {
+                tracing::warn!(thread = %tref, error = %err, "Wake admission failed for thread");
+                needs_retry = true;
+            }
+        }
+        Ok(needs_retry)
+    }
 
-            let correspondence = self
-                .collect_eligible_correspondence_tx(&mut *tx, &conv.address, conv.mailbox_cursor, Some(delivery_seq), now)
-                .await?;
-            let included_seqs: Vec<u64> = correspondence.iter().map(|c| c.seq).collect();
+    /// Admit eligible waiting wakes for a thread in durable arrival order (`server-spec.md` §6.2).
+    pub async fn admit_waiting_wakes_for_thread(&self, thread: &ThreadRef) -> FedResult<usize> {
+        let mut admitted = 0usize;
+        let now_ms = dt_to_ms(Utc::now());
+        let now_str = now_iso();
+        let mut tx = self.db.begin_write().await?;
 
-            let turn_id = new_uuid_v4();
-            let turn_id_str = turn_id.hyphenated().to_string();
-
-            sqlx::query(
-                "UPDATE fed_mailbox_deliveries SET included_in_turn_id = $1 WHERE seq = $2",
-            )
-            .bind(&turn_id_str)
-            .bind(delivery_seq)
-            .execute(&mut *tx)
+        let (_, mut notify_harnesses) = self
+            .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
             .await?;
-            for c in &correspondence {
+
+        let trow = sqlx::query(
+            "SELECT iid, title, status, current_revision, sync_state, summary, summary_updated_at
+             FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(trow) = trow else {
+            tx.commit().await?;
+            return Ok(0);
+        };
+        let thread_iid: i64 = trow.try_get("iid")?;
+        let thread_title: String = trow.try_get("title")?;
+        let thread_status: String = trow.try_get("status")?;
+        let current_rev: i64 = trow.try_get("current_revision")?;
+        let sync_state: String = trow.try_get("sync_state")?;
+        let thread_summary: String = trow.try_get("summary")?;
+        let thread_summary_updated_at: Option<String> = trow.try_get("summary_updated_at")?;
+
+        // Remote threads must be synced before admitting wakes.
+        if thread.home_site != self.site_id() && sync_state != "synced" {
+            tx.commit().await?;
+            return Ok(0);
+        }
+
+        let wakes = sqlx::query(
+            "SELECT wake_id, target_membership_id, target_address, trigger_post_seq,
+                    min_revision, wake_mode, requester_address, hop_depth,
+                    request_payload_json, authorized_input_hash, permission_auth_json,
+                    session_recovery_count, expires_at
+             FROM thread_wakes
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND executing_site = $1 AND status = 'waiting'
+               AND min_revision <= $4
+             ORDER BY created_at ASC, wake_id ASC",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(current_rev)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for w in wakes {
+            let wake_id: String = w.try_get("wake_id")?;
+            let target_mid: String = w.try_get("target_membership_id")?;
+            let target_addr_str: String = w.try_get("target_address")?;
+            let trigger_seq: Option<i64> = w.try_get("trigger_post_seq")?;
+            let wake_mode: String = w.try_get("wake_mode")?;
+            let requester_str: String = w.try_get("requester_address")?;
+            let wake_hop_depth: i64 = w.try_get("hop_depth")?;
+            let req_payload_str: String = w.try_get("request_payload_json")?;
+            let session_recovery_count: i64 = w.try_get("session_recovery_count")?;
+            let expires_at: Option<i64> = w.try_get("expires_at")?;
+
+            if expires_at.is_some_and(|exp| exp <= now_ms) {
                 sqlx::query(
-                    "UPDATE fed_mailbox_deliveries SET included_in_turn_id = $1 WHERE seq = $2",
+                    "UPDATE thread_wakes SET status = 'expired', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                 )
-                .bind(&turn_id_str)
-                .bind(c.seq as i64)
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id)
+                .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
+                sqlx::query(
+                    "UPDATE thread_runs SET status = 'expired', finished_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+                continue;
             }
 
-            let cursor_after = self
-                .advance_contiguous_mailbox_cursor_tx(&mut *tx, &conv.address, now)
+            // If thread closed, cancel waiting ordinary wakes.
+            if thread_status != "open" && wake_mode == "thread_wake" {
+                sqlx::query(
+                    "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
                 .await?;
-            sqlx::query(
-                "UPDATE fed_correspondents
-                 SET mailbox_cursor = $3, updated_at = $4
-                 WHERE site_id = $1 AND address = $2",
-            )
-            .bind(self.site_id())
-            .bind(&conv_str)
-            .bind(cursor_after)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
+                continue;
+            }
 
-            let raw_snapshot = InputSnapshot {
-                request_id: Some(pr_id),
-                origin_site: origin_site.clone(),
-                origin_message_id: origin_message_id.clone(),
-                from: original_from,
-                target_address,
-                conversation_address: conv.address.clone(),
-                revision: current_revision as u64,
-                content_hash: authorized_content_hash,
-                payload: effective_payload,
-                attachments: effective_attachments,
-                correspondence,
-                thread_context,
-                omitted_thread_context_count: omitted_count,
-                studio_collaboration_note: studio_collab_note,
-                permission_auth,
-                included_delivery_seqs: included_seqs.clone(),
-                mailbox_cursor_after: cursor_after as u64,
-                session_recovery_count: 0,
-            };
-
-            let snapshot = match self
-                .revalidate_turn_execution_metadata_tx(&mut *tx, &raw_snapshot, &conv.address, now)
-                .await?
-            {
-                RevalidateMetadataResult::Ok(s) => s,
-                RevalidateMetadataResult::ParticipantEvicted(_) => {
-                    self.rollback_unstarted_turn_context_tx(
-                        &mut *tx,
-                        turn_id,
-                        &raw_snapshot,
-                        &conv.address,
-                        now,
-                        false,
-                    )
-                    .await?;
+            // Target address MUST belong to this site.
+            let target_addr = match Address::from_str(&target_addr_str) {
+                Ok(a) if a.site == self.site_id() => a,
+                _ => {
                     sqlx::query(
-                        "UPDATE fed_pending_requests
-                         SET status = 'withdrawn', updated_at = $2
-                         WHERE id = $1",
+                        "UPDATE thread_wakes SET status = 'cancelled', final_summary = 'Invalid target site', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                     )
-                    .bind(&pr_id_str)
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
-                    self.invalidate_open_holds_tx(&mut *tx, pr_id, now).await?;
-                    if let Some(upd) = self
-                        .finalize_pre_admission_thread_run_tx(
-                            &mut *tx,
-                            pr_id,
-                            "cancelled",
-                            "Participant removed from Thread",
-                            now,
-                        )
-                        .await?
-                    {
-                        effects.push_run_update(upd);
-                    }
-                    if self
-                        .sync_origin_delivery_and_optional_peer_receipt_tx(
-                            &mut *tx, pr_id, true, None, now,
-                        )
-                        .await?
-                    {
-                        effects.notify_outbox = true;
-                    }
                     continue;
                 }
             };
 
-            let snapshot_str = to_json(&snapshot)?;
-            let included_seqs_str = to_json(&included_seqs)?;
-
-            sqlx::query(
-                "INSERT INTO fed_turns
-                    (id, site_id, conversation_address, request_id, origin_site, origin_message_id,
-                     input_snapshot, included_delivery_seqs, mailbox_cursor_after, status, unstarted_requeue_count)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', 0)",
+            // Skip if target agent already has an active nonterminal turn.
+            let busy: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM turns
+                 WHERE site_id = $1 AND conversation_address = $2
+                   AND status IN ('queued', 'claimed', 'running', 'reconciling')",
             )
-            .bind(&turn_id_str)
             .bind(self.site_id())
-            .bind(&conv_str)
-            .bind(&pr_id_str)
-            .bind(&origin_site)
-            .bind(&origin_message_id)
-            .bind(&snapshot_str)
-            .bind(&included_seqs_str)
-            .bind(cursor_after)
-            .execute(&mut *tx)
+            .bind(target_addr.as_canonical())
+            .fetch_one(&mut *tx)
             .await?;
-
-            sqlx::query(
-                "UPDATE fed_pending_requests
-                 SET status = 'admitted', conversation_address = $2, admitted_turn_id = $3,
-                     updated_at = $4
-                 WHERE id = $1",
-            )
-            .bind(&pr_id_str)
-            .bind(&conv_str)
-            .bind(&turn_id_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-
-            if studio_ctx.is_some() {
-                sqlx::query(
-                    "UPDATE studio_thread_runs
-                     SET turn_id = $2
-                     WHERE pending_request_id = $1 AND status = 'running'",
-                )
-                .bind(&pr_id_str)
-                .bind(&turn_id_str)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(
-                    "UPDATE studio_thread_fuse_drafts
-                     SET turn_id = $2
-                     WHERE pending_request_id = $1 AND status = 'drafting'",
-                )
-                .bind(&pr_id_str)
-                .bind(&turn_id_str)
-                .execute(&mut *tx)
-                .await?;
+            if busy > 0 {
+                continue;
             }
 
-            if self
-                .sync_origin_delivery_and_optional_peer_receipt_tx(
-                    &mut *tx, pr_id, true, None, now,
+            // Load target active agent bound to THIS ThreadRef.
+            let agent_row = sqlx::query(
+                "SELECT address, home_site, thread_id, worker_address, harness, model, reasoning_effort,
+                        sandbox_mode, permission_policy_version, context_cursor_seq,
+                        context_consumed_seqs_json, archived, retired
+                 FROM agents
+                 WHERE site_id = $1 AND (address = $2 OR agent_id = $3)",
+            )
+            .bind(self.site_id())
+            .bind(target_addr.as_canonical())
+            .bind(target_addr.discriminator_id().unwrap_or(""))
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(ar) = agent_row else {
+                continue;
+            };
+            let agent_home_site: String = ar.try_get("home_site")?;
+            let agent_thread_id: String = ar.try_get("thread_id")?;
+            if ar.get::<i64, _>("archived") != 0
+                || ar.get::<i64, _>("retired") != 0
+                || agent_home_site != thread.home_site
+                || agent_thread_id != thread.thread_id
+            {
+                sqlx::query(
+                    "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                 )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                continue;
+            }
+
+            // Verify membership is still active and scoped to THIS ThreadRef.
+            let mem_active: i64 = if wake_mode == "summary_refresh" && target_mid == "summary" {
+                sqlx::query_scalar(
+                    "SELECT active FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND LOWER(member_address) = LOWER($4) AND active = 1
+                     LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(target_addr.as_canonical())
+                .fetch_optional(&mut *tx)
                 .await?
-            {
-                effects.notify_outbox = true;
-            }
-            effects.notify_harness(&conv.harness);
-            return Ok(Some(turn_id));
-        }
-    }
-
-    async fn try_admit_result_wake_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        conv: &AgentRecord,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<Option<Uuid>> {
-        if !self.config.auto_wake_on_result {
-            return Ok(None);
-        }
-        let conv_str = conv.address.as_canonical();
-        let suffix_like = conv
-            .address
-            .id
-            .as_deref()
-            .map(|id| format!("%@{}~{}", conv.address.site, id));
-        let candidate_rows = sqlx::query(
-            "SELECT seq, COALESCE(bound_child_address, local_recipient)
-             FROM fed_mailbox_deliveries
-             WHERE site_id = $1
-               AND (COALESCE(bound_child_address, local_recipient) = $2
-                    OR ($3 IS NOT NULL AND LOWER(COALESCE(bound_child_address, local_recipient)) LIKE LOWER($3)))
-               AND seq > $4
-               AND kind = 'result'
-               AND delivery_role = 'to'
-               AND wake_attempted = 0
-             ORDER BY seq ASC",
-        )
-        .bind(self.site_id())
-        .bind(&conv_str)
-        .bind(suffix_like.as_deref())
-        .bind(conv.mailbox_cursor)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut has_eligible_result = false;
-        for row in candidate_rows {
-            let seq: i64 = row.get(0);
-            let eff_addr_str: String = row.get(1);
-            if Address::from_str(&eff_addr_str)
-                .ok()
-                .is_none_or(|a| !a.same_account_id(&conv.address))
-            {
-                continue;
-            }
-            if self.is_eligible_correspondence_tx(&mut *tx, seq, now).await? {
-                has_eligible_result = true;
-                break;
-            }
-        }
-        if !has_eligible_result {
-            return Ok(None);
-        }
-
-        let correspondence = self
-            .collect_eligible_correspondence_tx(&mut *tx, &conv.address, conv.mailbox_cursor, None, now)
-            .await?;
-        if correspondence.is_empty() {
-            return Ok(None);
-        }
-        let included_seqs: Vec<u64> = correspondence.iter().map(|c| c.seq).collect();
-
-        let turn_id = new_uuid_v4();
-        let turn_id_str = turn_id.hyphenated().to_string();
-        for c in &correspondence {
-            sqlx::query(
-                "UPDATE fed_mailbox_deliveries SET included_in_turn_id = $1 WHERE seq = $2",
-            )
-            .bind(&turn_id_str)
-            .bind(c.seq as i64)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        let cursor_after = self
-            .advance_contiguous_mailbox_cursor_tx(&mut *tx, &conv.address, now)
-            .await?;
-        let now_ms = dt_to_ms(now);
-        sqlx::query(
-            "UPDATE fed_correspondents
-             SET mailbox_cursor = $3, updated_at = $4
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&conv_str)
-        .bind(cursor_after)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-
-        let worker_policy = self
-            .sync_worker_policy_state_tx(&mut *tx, &conv.worker_address, now)
-            .await?;
-        let configured_perm = self
-            .resolve_configured_permission_tx(&mut *tx, &conv.address, now)
-            .await?;
-        let default_perm_auth = PermissionAuthorization {
-            requested_override: None,
-            authorized_perm: configured_perm.to_owned(),
-            gate_approved: false,
-            escalation_authorized: false,
-            requester: conv.address.clone(),
-            authorized_at: now,
-            agent_policy_version: conv.permission_policy_version as u64,
-            worker_policy_version: worker_policy.permission_policy_version,
-        };
-
-        let raw_snapshot = InputSnapshot {
-            request_id: None,
-            origin_site: self.site_id().to_owned(),
-            origin_message_id: String::new(),
-            from: conv.address.clone(),
-            target_address: conv.address.clone(),
-            conversation_address: conv.address.clone(),
-            revision: 0,
-            content_hash: String::new(),
-            payload: Payload {
-                text: String::new(),
-                model: if conv.model.trim().is_empty() {
-                    None
-                } else {
-                    Some(conv.model.clone())
-                },
-                harness: Some(conv.harness.clone()),
-                outcome: None,
-                turn_id: None,
-                request_message_id: None,
-                metadata: Value::Object(Map::new()),
-            },
-            attachments: Vec::new(),
-            correspondence,
-            thread_context: Vec::new(),
-            omitted_thread_context_count: 0,
-            studio_collaboration_note: false,
-            permission_auth: default_perm_auth,
-            included_delivery_seqs: included_seqs.clone(),
-            mailbox_cursor_after: cursor_after as u64,
-            session_recovery_count: 0,
-        };
-
-        let snapshot = match self
-            .revalidate_turn_execution_metadata_tx(&mut *tx, &raw_snapshot, &conv.address, now)
-            .await?
-        {
-            RevalidateMetadataResult::Ok(s) => s,
-            RevalidateMetadataResult::ParticipantEvicted(_) => raw_snapshot,
-        };
-
-        let snapshot_str = to_json(&snapshot)?;
-        let included_seqs_str = to_json(&included_seqs)?;
-        sqlx::query(
-            "INSERT INTO fed_turns
-                (id, site_id, conversation_address, request_id, origin_site, origin_message_id,
-                 input_snapshot, included_delivery_seqs, mailbox_cursor_after, status, unstarted_requeue_count)
-             VALUES ($1, $2, $3, NULL, $4, '', $5, $6, $7, 'queued', 0)",
-        )
-        .bind(&turn_id_str)
-        .bind(self.site_id())
-        .bind(&conv_str)
-        .bind(self.site_id())
-        .bind(&snapshot_str)
-        .bind(&included_seqs_str)
-        .bind(cursor_after)
-        .execute(&mut *tx)
-        .await?;
-
-        effects.notify_harness(&conv.harness);
-        Ok(Some(turn_id))
-    }
-
-    async fn collect_eligible_correspondence_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        conv_addr: &Address,
-        mailbox_cursor: i64,
-        exclude_seq: Option<i64>,
-        now: DateTime<Utc>,
-    ) -> FedResult<Vec<CorrespondenceItem>> {
-        let conv_str = conv_addr.as_canonical();
-        let suffix_like = conv_addr
-            .id
-            .as_deref()
-            .map(|id| format!("%@{}~{}", conv_addr.site, id));
-        let rows = sqlx::query(
-            "SELECT md.seq, md.origin_site, md.message_id, md.from_address,
-                    md.delivery_role, md.kind, e.envelope_json, md.received_at,
-                    COALESCE(md.bound_child_address, md.local_recipient) AS eff_addr,
-                    md.effective_payload, md.effective_attachments
-             FROM fed_mailbox_deliveries md
-             JOIN fed_envelopes e
-               ON e.site_id = md.site_id
-              AND e.origin_site = md.origin_site
-              AND e.message_id = md.message_id
-             WHERE md.site_id = $1
-               AND (COALESCE(md.bound_child_address, md.local_recipient) = $2
-                    OR ($3 IS NOT NULL AND LOWER(COALESCE(md.bound_child_address, md.local_recipient)) LIKE LOWER($3)))
-               AND md.seq > $4
-               AND ($5 IS NULL OR md.seq <> $5)
-             ORDER BY md.seq ASC",
-        )
-        .bind(self.site_id())
-        .bind(&conv_str)
-        .bind(suffix_like.as_deref())
-        .bind(mailbox_cursor)
-        .bind(exclude_seq)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut items = Vec::new();
-        for row in rows {
-            let eff_addr_str: String = row.get(8);
-            if Address::from_str(&eff_addr_str)
-                .ok()
-                .is_none_or(|a| !a.same_account_id(conv_addr))
-            {
-                continue;
-            }
-            let seq: i64 = row.get(0);
-            if !self.is_eligible_correspondence_tx(&mut *tx, seq, now).await? {
-                continue;
-            }
-            let origin_site: String = row.get(1);
-            let message_id: String = row.get(2);
-            let from = Address::from_str(row.get::<&str, _>(3))?;
-            let delivery_role: String = row.get(4);
-            let kind = MessageKind::from_str(row.get::<&str, _>(5))?;
-            let env: Envelope =
-                serde_json::from_str(row.get::<&str, _>(6)).map_err(anyhow::Error::from)?;
-            let received_at = ms_to_dt(row.get(7));
-            let payload = match row.get::<Option<String>, _>(9) {
-                Some(raw) => serde_json::from_str(&raw).map_err(anyhow::Error::from)?,
-                None => env.payload,
-            };
-            let attachments = match row.get::<Option<String>, _>(10) {
-                Some(raw) => serde_json::from_str(&raw).map_err(anyhow::Error::from)?,
-                None => env.attachments,
-            };
-            items.push(CorrespondenceItem {
-                seq: seq as u64,
-                origin_site,
-                message_id,
-                from,
-                delivery_role,
-                kind,
-                payload,
-                attachments,
-                issued_at: env.issued_at,
-                received_at,
-            });
-        }
-        Ok(items)
-    }
-
-    pub async fn materialize_expired_state(
-        &self,
-        scope: ExpiryScope,
-        now: DateTime<Utc>,
-    ) -> FedResult<()> {
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-        self.materialize_expired_state_with_effects_tx(&mut *tx, scope, now, &mut effects)
-            .await?;
-        tx.commit().await?;
-        effects.apply(self);
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn materialize_expired_state_conv_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        scope_conv: Option<&str>,
-        now_ms: i64,
-    ) -> FedResult<()> {
-        let scope = match scope_conv {
-            Some(raw) => ExpiryScope::Conversation(Address::from_str(raw)?),
-            None => ExpiryScope::All,
-        };
-        self.materialize_expired_state_tx(&mut *tx, scope, ms_to_dt(now_ms))
-            .await
-    }
-
-    pub(crate) async fn materialize_expired_state_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        scope: ExpiryScope,
-        now: DateTime<Utc>,
-    ) -> FedResult<()> {
-        let mut effects = PostCommitEffects::default();
-        self.materialize_expired_state_with_effects_tx(&mut *tx, scope, now, &mut effects)
-            .await?;
-        effects.apply(self);
-        Ok(())
-    }
-
-    async fn materialize_expired_state_with_effects_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        scope: ExpiryScope,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<()> {
-        let now_ms = dt_to_ms(now);
-        let (scope_conv, scope_harness) = match &scope {
-            ExpiryScope::All => (None, None),
-            ExpiryScope::Conversation(addr) => (Some(addr.as_canonical()), None),
-            ExpiryScope::Harness(h) => (None, Some(h.as_str())),
-        };
-
-        // 1. Expired unstarted 'claimed' Attempts (current_attempt_id == att.id and status == 'claimed' and lease_expires_at <= now):
-        let unstarted_rows = sqlx::query(
-            "SELECT a.id, a.turn_id, a.harness,
-                    t.conversation_address, t.request_id, t.input_snapshot,
-                    t.unstarted_requeue_count, t.cancel_requested_at, t.cancel_reason
-             FROM fed_turn_attempts a
-             JOIN fed_turns t ON t.current_attempt_id = a.id
-             WHERE a.site_id = $1
-               AND a.status = 'claimed'
-               AND a.lease_expires_at <= $2
-               AND ($3 IS NULL OR t.conversation_address = $3)
-               AND ($4 IS NULL OR a.harness = $4)",
-        )
-        .bind(self.site_id())
-        .bind(now_ms)
-        .bind(&scope_conv)
-        .bind(scope_harness)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for row in unstarted_rows {
-            let att_id_str: String = row.get(0);
-            let turn_id_str: String = row.get(1);
-            let turn_id = parse_uuid(&turn_id_str)?;
-            let harness: String = row.get(2);
-            let conv_addr = Address::from_str(row.get::<&str, _>(3))?;
-            let request_id = row
-                .get::<Option<String>, _>(4)
-                .as_deref()
-                .map(parse_uuid)
-                .transpose()?;
-            let snap: InputSnapshot =
-                serde_json::from_str(row.get::<&str, _>(5)).map_err(anyhow::Error::from)?;
-            let requeue_count: i64 = row.get(6);
-            let cancel_requested = row.get::<Option<i64>, _>(7).is_some();
-            let cancel_reason: Option<String> = row.get(8);
-
-            sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET status = 'expired_requeued', finished_at = $2, agent_token_hash = NULL
-                 WHERE id = $1",
-            )
-            .bind(&att_id_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-
-            if cancel_requested {
-                let reason = cancel_reason
-                    .as_deref()
-                    .unwrap_or("Cancelled before execution");
-                sqlx::query(
-                    "UPDATE fed_turns
-                     SET status = 'cancelled', current_attempt_id = NULL,
-                         outcome_summary = $2, finished_at = $3, updated_at = $3
-                     WHERE id = $1",
-                )
-                .bind(&turn_id_str)
-                .bind(reason)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?;
-                self.rollback_unstarted_turn_context_tx(
-                    &mut *tx, turn_id, &snap, &conv_addr, now, false,
-                )
-                .await?;
-                if let Some(upd) = self
-                    .finalize_active_thread_run_tx(&mut *tx, turn_id, "cancelled", reason, None, now)
-                    .await?
-                {
-                    effects.push_run_update(upd);
-                }
-                if request_id.is_some() && !is_studio_turn(&snap) {
-                    self.emit_result_status_envelope_tx(
-                        &mut *tx,
-                        turn_id,
-                        TurnOutcome::Cancelled,
-                        "",
-                        &[],
-                        now,
-                        effects,
-                    )
-                    .await?;
-                }
-                let _ = self
-                    .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, effects)
-                    .await?;
-            } else if requeue_count + 1 > MAX_UNSTARTED_REQUEUES {
-                let summary = "Exceeded maximum unstarted claim requeues";
-                sqlx::query(
-                    "UPDATE fed_turns
-                     SET status = 'failed', current_attempt_id = NULL,
-                         outcome_summary = $2, finished_at = $3, updated_at = $3
-                     WHERE id = $1",
-                )
-                .bind(&turn_id_str)
-                .bind(summary)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?;
-                self.rollback_unstarted_turn_context_tx(
-                    &mut *tx, turn_id, &snap, &conv_addr, now, true,
-                )
-                .await?;
-                if let Some(upd) = self
-                    .finalize_active_thread_run_tx(&mut *tx, turn_id, "failed", summary, None, now)
-                    .await?
-                {
-                    effects.push_run_update(upd);
-                }
-                if request_id.is_some() && !is_studio_turn(&snap) {
-                    self.emit_result_status_envelope_tx(
-                        &mut *tx,
-                        turn_id,
-                        TurnOutcome::Failed,
-                        "",
-                        &[],
-                        now,
-                        effects,
-                    )
-                    .await?;
-                }
-                let _ = self
-                    .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, effects)
-                    .await?;
+                .unwrap_or(0)
             } else {
-                sqlx::query(
-                    "UPDATE fed_turns
-                     SET status = 'queued', current_attempt_id = NULL,
-                         unstarted_requeue_count = unstarted_requeue_count + 1,
-                         updated_at = $2
-                     WHERE id = $1",
+                sqlx::query_scalar(
+                    "SELECT active FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND membership_id = $4 AND LOWER(member_address) = LOWER($5)",
                 )
-                .bind(&turn_id_str)
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&target_mid)
+                .bind(target_addr.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(0)
+            };
+            if mem_active == 0 {
+                sqlx::query(
+                    "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id)
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
-                if let Some(upd) = self.load_run_update_for_turn_tx(&mut *tx, turn_id).await? {
-                    effects.push_run_update(upd);
+                continue;
+            }
+
+            // Derive trigger strictly from committed thread_posts for ordinary wakes (Finding 7).
+            let mut trigger_text: String;
+            let mut trigger_in_reply_to: Option<i64> = None;
+            let mut trigger_attachments: Vec<AttachmentManifest> = Vec::new();
+            let mut trigger_from =
+                Address::from_str(&requester_str).unwrap_or_else(|_| target_addr.clone());
+            let mut trigger_hop_depth = wake_hop_depth;
+            let req_payload_val = parse_json(&req_payload_str).unwrap_or_else(|_| json!({}));
+
+            if wake_mode == "thread_wake" {
+                let Some(tseq) = trigger_seq else {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'cancelled', final_summary = 'Missing trigger post_seq', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
+                };
+                let prow = sqlx::query(
+                    "SELECT author, in_reply_to, body, attachments_json, hop_depth, fused_into_seq
+                     FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(tseq)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(pr) = prow else {
+                    continue;
+                };
+                if pr.try_get::<Option<i64>, _>("fused_into_seq")?.is_some() {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'cancelled', final_summary = 'Trigger superseded by agreement',
+                             updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
                 }
-                effects.notify_harness(&harness);
+                trigger_text = pr.try_get("body")?;
+                trigger_in_reply_to = pr.try_get("in_reply_to")?;
+                trigger_hop_depth = pr.try_get("hop_depth")?;
+                trigger_attachments =
+                    serde_json::from_str(&pr.try_get::<String, _>("attachments_json")?)
+                        .unwrap_or_default();
+                if let Ok(a) = Address::from_str(&pr.try_get::<String, _>("author")?) {
+                    trigger_from = a;
+                }
+            } else {
+                trigger_text = req_payload_val
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
             }
-            effects.refresh_deadline = true;
-        }
 
-        // 2. Expired started 'running' Attempts -> 'expired_reconciling' / Turn 'reconciling'
-        let started_rows = sqlx::query(
-            "SELECT a.id, a.turn_id
-             FROM fed_turn_attempts a
-             JOIN fed_turns t ON t.current_attempt_id = a.id
-             WHERE a.site_id = $1
-               AND a.status = 'running'
-               AND a.lease_expires_at <= $2
-               AND ($3 IS NULL OR t.conversation_address = $3)
-               AND ($4 IS NULL OR a.harness = $4)",
-        )
-        .bind(self.site_id())
-        .bind(now_ms)
-        .bind(&scope_conv)
-        .bind(scope_harness)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for row in started_rows {
-            let att_id_str: String = row.get(0);
-            let turn_id_str: String = row.get(1);
-            let turn_id = parse_uuid(&turn_id_str)?;
-            sqlx::query("UPDATE fed_turn_attempts SET status = 'expired_reconciling' WHERE id = $1")
-                .bind(&att_id_str)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "UPDATE fed_turns SET status = 'reconciling', updated_at = $2 WHERE id = $1",
-            )
-            .bind(&turn_id_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            if let Some(upd) = self.load_run_update_for_turn_tx(&mut *tx, turn_id).await? {
-                effects.push_run_update(upd);
-            }
-            effects.refresh_deadline = true;
-        }
-
-        // 3. Expired pending requests (status in {'held', 'waiting'} and expires_at <= now):
-        let expired_prs = sqlx::query(
-            "SELECT pr.id, COALESCE(pr.conversation_address, pr.target_address)
-             FROM fed_pending_requests pr
-             WHERE pr.site_id = $1
-               AND pr.status IN ('held', 'waiting')
-               AND pr.expires_at IS NOT NULL
-               AND pr.expires_at <= $2
-               AND ($3 IS NULL OR COALESCE(pr.conversation_address, pr.target_address) = $3)
-               AND ($4 IS NULL OR EXISTS (
-                   SELECT 1 FROM studio_agents sa
-                   WHERE sa.site_id = pr.site_id
-                     AND sa.address = COALESCE(pr.conversation_address, pr.target_address)
-                     AND sa.harness = $4
-               ))",
-        )
-        .bind(self.site_id())
-        .bind(now_ms)
-        .bind(&scope_conv)
-        .bind(scope_harness)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for row in expired_prs {
-            let pr_id = parse_uuid(row.get::<&str, _>(0))?;
-            let conv_addr = Address::from_str(row.get::<&str, _>(1))?;
-            sqlx::query(
-                "UPDATE fed_pending_requests SET status = 'expired', updated_at = $2 WHERE id = $1",
-            )
-            .bind(pr_id.hyphenated().to_string())
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            self.invalidate_open_holds_tx(&mut *tx, pr_id, now).await?;
-            if let Some(upd) = self
-                .finalize_pre_admission_thread_run_tx(
-                    &mut *tx,
-                    pr_id,
-                    "expired",
-                    "Request expired before admission",
-                    now,
-                )
-                .await?
-            {
-                effects.push_run_update(upd);
-            }
-            if self
-                .sync_origin_delivery_and_optional_peer_receipt_tx(&mut *tx, pr_id, true, None, now)
-                .await?
-            {
-                effects.notify_outbox = true;
-            }
-            let new_cursor = self
-                .advance_contiguous_mailbox_cursor_tx(&mut *tx, &conv_addr, now)
-                .await?;
-            sqlx::query(
-                "UPDATE fed_correspondents SET mailbox_cursor = $3 WHERE site_id = $1 AND address = $2",
-            )
-            .bind(self.site_id())
-            .bind(conv_addr.as_canonical())
-            .bind(new_cursor)
-            .execute(&mut *tx)
-            .await?;
-            effects.refresh_deadline = true;
-        }
-
-        // 4. Expired standalone passive GateHolds (pending_request_id IS NULL and expires_at <= now):
-        let expired_holds = sqlx::query(
-            "SELECT h.id, h.target_address
-             FROM fed_holds h
-             WHERE h.site_id = $1
-               AND h.status = 'pending'
-               AND h.pending_request_id IS NULL
-               AND h.expires_at IS NOT NULL
-               AND h.expires_at <= $2
-               AND ($3 IS NULL OR h.target_address = $3)
-               AND ($4 IS NULL OR EXISTS (
-                   SELECT 1 FROM studio_agents sa
-                   WHERE sa.site_id = h.site_id AND sa.address = h.target_address AND sa.harness = $4
-               ))",
-        )
-        .bind(self.site_id())
-        .bind(now_ms)
-        .bind(&scope_conv)
-        .bind(scope_harness)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for row in expired_holds {
-            let hold_id_str: String = row.get(0);
-            let conv_addr = Address::from_str(row.get::<&str, _>(1))?;
-            sqlx::query(
-                "UPDATE fed_holds SET status = 'invalidated', decided_at = $2 WHERE id = $1",
-            )
-            .bind(&hold_id_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            let new_cursor = self
-                .advance_contiguous_mailbox_cursor_tx(&mut *tx, &conv_addr, now)
-                .await?;
-            sqlx::query(
-                "UPDATE fed_correspondents SET mailbox_cursor = $3 WHERE site_id = $1 AND address = $2",
-            )
-            .bind(self.site_id())
-            .bind(conv_addr.as_canonical())
-            .bind(new_cursor)
-            .execute(&mut *tx)
-            .await?;
+            let worker_addr_str: String = ar.try_get("worker_address")?;
+            let worker_addr = Address::from_str(&worker_addr_str)
+                .unwrap_or_else(|_| Address::new("codex", self.site_id()).unwrap());
+            let harness: String = ar.try_get("harness")?;
+            let agent_model: String = ar.try_get("model")?;
+            let agent_effort: String = ar.try_get("reasoning_effort")?;
+            let agent_sandbox: String = ar.try_get("sandbox_mode")?;
+            let _agent_pol_ver: i64 = ar.try_get("permission_policy_version")?;
+            let (worker_perm_opt, _) = self.load_worker_permission_and_owners(&worker_addr);
             let _ = self
-                .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, effects)
+                .ensure_worker_policy_version_tx(&mut *tx, &worker_addr)
                 .await?;
-            effects.refresh_deadline = true;
-        }
 
-        Ok(())
-    }
+            let configured_perm = resolve_configured_permission(
+                &agent_sandbox,
+                worker_perm_opt.as_deref(),
+                self.config.default_worker_permission.as_deref(),
+            );
+            let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
+            let input_hash = compute_wake_input_hash(
+                &wake_id,
+                trigger_seq,
+                &trigger_from,
+                &trigger_text,
+                &trigger_attachments,
+            )?;
 
-    // -----------------------------------------------------------------------
-    // Claim & Persistent HarnessWorkerLease (§5.1)
-    // -----------------------------------------------------------------------
+            // Evaluate Execution Gate independently per resource (Finding 6).
+            let eval = self
+                .evaluate_wake_gate_detailed_tx(&mut *tx, &target_addr, &worker_addr, &trigger_from)
+                .await?;
 
-    pub async fn claim_turn_wait(&self, req: ClaimTurnRequest) -> FedResult<Option<ClaimedTurn>> {
-        let wait_ms = req.wait_ms.min(25_000);
-        if req.worker_id.trim().is_empty() || req.harness.trim().is_empty() {
-            return Err(FedError::BadRequest(
-                "worker_id and harness must be non-empty".into(),
-            ));
-        }
-        let wait_secs = (wait_ms + 999) / 1000;
-        let lease_secs = req.lease_seconds.clamp(1, 3600);
+            let mut gate_approved = false;
+            let mut effective_perm = if is_ephemeral {
+                PERM_READ_ONLY
+            } else {
+                configured_perm
+            };
 
-        // 1. Pre-wait fencing + immediate claim attempt.
-        let now = Utc::now();
-        let hold_until = now + ChronoDuration::seconds(wait_secs as i64 + CLAIM_HOLD_MARGIN_SECS);
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-        self.materialize_expired_state_with_effects_tx(
-            &mut *tx,
-            ExpiryScope::Harness(req.harness.clone()),
-            now,
-            &mut effects,
-        )
-        .await?;
-        self.check_and_acquire_harness_lease_tx(
-            &mut *tx,
-            &req.harness,
-            req.worker_instance_id,
-            &req.worker_id,
-            hold_until,
-            now,
-            &mut effects,
-        )
-        .await?;
-        let immediate = self
-            .try_claim_queued_turn_in_tx(&mut *tx, &req, lease_secs, now, &mut effects)
-            .await?;
-        tx.commit().await?;
-        effects.apply(self);
-        if let Some(claimed) = immediate {
-            return Ok(Some(claimed));
-        }
-
-        if wait_ms == 0 {
-            return Ok(None);
-        }
-
-        // 2. Bounded single long-poll wait. Dropping this future on client disconnect aborts
-        //    before phase 2 runs, so no post-wait lease extension is issued.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-        let harness_notify = self.turn_notify_for_harness(&req.harness);
-        loop {
-            let notified = harness_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let after_wait = Utc::now();
-            let post_hold_until = after_wait + ChronoDuration::seconds(CLAIM_HOLD_MARGIN_SECS);
-            let mut effects2 = PostCommitEffects::default();
-            let mut tx2 = self.db.begin_write().await?;
-            self.materialize_expired_state_with_effects_tx(
-                &mut *tx2,
-                ExpiryScope::Harness(req.harness.clone()),
-                after_wait,
-                &mut effects2,
-            )
-            .await?;
-            self.check_and_acquire_harness_lease_tx(
-                &mut *tx2,
-                &req.harness,
-                req.worker_instance_id,
-                &req.worker_id,
-                post_hold_until,
-                after_wait,
-                &mut effects2,
-            )
-            .await?;
-            if let Some(claimed) = self
-                .try_claim_queued_turn_in_tx(&mut *tx2, &req, lease_secs, after_wait, &mut effects2)
-                .await?
-            {
-                tx2.commit().await?;
-                effects2.apply(self);
-                return Ok(Some(claimed));
-            }
-
-            if tokio::time::Instant::now() >= deadline {
-                self.extend_harness_worker_lease_if_owned_tx(
-                    &mut *tx2,
-                    &req.harness,
-                    req.worker_instance_id,
-                    Some(&req.worker_id),
-                    post_hold_until,
-                    after_wait,
+            if wake_mode == "thread_wake" {
+                let hold_rows = sqlx::query(
+                    "SELECT id, resource_address, resource_kind, policy_version,
+                            authorized_input_hash, permission_ceiling, status
+                     FROM execution_holds
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                 )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id)
+                .fetch_all(&mut *tx)
                 .await?;
-                tx2.commit().await?;
-                effects2.apply(self);
-                return Ok(None);
-            }
-            tx2.commit().await?;
-            effects2.apply(self);
 
-            tokio::select! {
-                _ = &mut notified => continue,
-                _ = tokio::time::sleep_until(deadline) => {
-                    let final_now = Utc::now();
-                    let final_hold = final_now + ChronoDuration::seconds(CLAIM_HOLD_MARGIN_SECS);
-                    let mut effects3 = PostCommitEffects::default();
-                    let mut tx3 = self.db.begin_write().await?;
-                    self.materialize_expired_state_with_effects_tx(
-                        &mut *tx3,
-                        ExpiryScope::Harness(req.harness.clone()),
-                        final_now,
-                        &mut effects3,
+                // Any rejected/expired/invalidated hold blocks execution permanently.
+                let mut blocked_reason: Option<(&str, &str)> = None;
+                let mut has_pending = false;
+                let mut released_ceiling = configured_perm;
+                let mut released_count = 0usize;
+                let mut released_agent_ok = false;
+                let mut released_worker_ok = false;
+
+                for hr in &hold_rows {
+                    let st: String = hr.try_get("status")?;
+                    match st.as_str() {
+                        "rejected" => {
+                            blocked_reason = Some(("rejected", "Execution hold rejected"));
+                            break;
+                        }
+                        "expired" => {
+                            blocked_reason = Some(("expired", "Execution hold expired"));
+                            break;
+                        }
+                        "invalidated" => {
+                            blocked_reason = Some(("cancelled", "Execution hold invalidated"));
+                            break;
+                        }
+                        "pending" => {
+                            has_pending = true;
+                        }
+                        "released" => {
+                            let h_hash: String = hr.try_get("authorized_input_hash")?;
+                            let h_pver: i64 = hr.try_get("policy_version")?;
+                            let h_kind: String = hr.try_get("resource_kind")?;
+                            let h_res: String = hr.try_get("resource_address")?;
+                            let h_ceil: String = hr.try_get("permission_ceiling")?;
+                            if h_hash != input_hash {
+                                blocked_reason = Some(("cancelled", "Hold input hash mismatch"));
+                                break;
+                            }
+                            if h_kind == "agent" {
+                                if h_res.eq_ignore_ascii_case(&eval.agent_address.as_canonical())
+                                    && h_pver as u64 == eval.agent_policy_version
+                                {
+                                    released_agent_ok = true;
+                                }
+                            } else if h_kind == "worker"
+                                && h_res.eq_ignore_ascii_case(&eval.worker_address.as_canonical())
+                                && h_pver as u64 == eval.worker_policy_version
+                            {
+                                released_worker_ok = true;
+                            }
+                            let norm_ceil = crate::federation::types::normalize_permission_strict(&h_ceil)
+                                .unwrap_or(PERM_READ_ONLY);
+                            released_ceiling = min_perm(released_ceiling, norm_ceil);
+                            released_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((wst, msg)) = blocked_reason {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = $5, final_summary = $6, updated_at = $7
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                     )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(wst)
+                    .bind(msg)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
                     .await?;
-                    self.check_and_acquire_harness_lease_tx(
-                        &mut *tx3,
-                        &req.harness,
-                        req.worker_instance_id,
-                        &req.worker_id,
-                        final_hold,
-                        final_now,
-                        &mut effects3,
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = $5, summary = $6, finished_at = $7
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                     )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(if wst == "expired" { "expired" } else { "cancelled" })
+                    .bind(msg)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
                     .await?;
-                    let res = self
-                        .try_claim_queued_turn_in_tx(&mut *tx3, &req, lease_secs, final_now, &mut effects3)
-                        .await?;
-                    if res.is_none() {
-                        self.extend_harness_worker_lease_if_owned_tx(
-                            &mut *tx3,
-                            &req.harness,
-                            req.worker_instance_id,
-                            Some(&req.worker_id),
-                            final_hold,
-                            final_now,
+                    continue;
+                }
+                if has_pending {
+                    continue;
+                }
+
+                // Rejection beats hold.
+                let reject_reason = match (&eval.agent_decision, &eval.worker_decision) {
+                    (AgentAccessDecision::Reject { reason }, _) => Some(reason.clone()),
+                    (_, AgentAccessDecision::Reject { reason }) => Some(reason.clone()),
+                    _ => None,
+                };
+                if let Some(reason) = reject_reason {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'rejected', final_summary = $5, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(&reason)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = 'cancelled', summary = $5, finished_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(&reason)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
+                }
+
+                let mut new_holds: Vec<(&str, &Address, u64, String, Vec<String>)> = Vec::new();
+                if let AgentAccessDecision::Hold { reason, approvers } = &eval.agent_decision {
+                    if !released_agent_ok {
+                        new_holds.push((
+                            "agent",
+                            &eval.agent_address,
+                            eval.agent_policy_version,
+                            reason.clone(),
+                            approvers.clone(),
+                        ));
+                    }
+                }
+                if let AgentAccessDecision::Hold { reason, approvers } = &eval.worker_decision {
+                    if !released_worker_ok {
+                        new_holds.push((
+                            "worker",
+                            &eval.worker_address,
+                            eval.worker_policy_version,
+                            reason.clone(),
+                            approvers.clone(),
+                        ));
+                    }
+                }
+
+                if !new_holds.is_empty() {
+                    let hold_exp = now_ms + EXECUTION_HOLD_TTL_MS;
+                    for (rkind, raddr, rpver, reason, approvers) in new_holds {
+                        let hold_id = new_uuid_v4().hyphenated().to_string();
+                        sqlx::query(
+                            "INSERT INTO execution_holds (
+                                id, site_id, wake_id, home_site, thread_id, trigger_post_seq,
+                                target_membership_id, target_address, resource_address, resource_kind,
+                                policy_version, requester_address, authorized_input_hash,
+                                permission_ceiling, approvers_json, reason, payload_preview,
+                                attachments_json, status, expires_at, created_at
+                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'pending', $19, $20)",
                         )
+                        .bind(&hold_id)
+                        .bind(self.site_id())
+                        .bind(&wake_id)
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(trigger_seq)
+                        .bind(&target_mid)
+                        .bind(target_addr.as_canonical())
+                        .bind(raddr.as_canonical())
+                        .bind(rkind)
+                        .bind(rpver as i64)
+                        .bind(trigger_from.as_canonical())
+                        .bind(&input_hash)
+                        .bind(configured_perm)
+                        .bind(to_json(&approvers)?)
+                        .bind(&reason)
+                        .bind(truncate_valid_utf8(&trigger_text, 280))
+                        .bind(to_json(&trigger_attachments)?)
+                        .bind(hold_exp)
+                        .bind(now_ms)
+                        .execute(&mut *tx)
                         .await?;
                     }
-                    tx3.commit().await?;
-                    effects3.apply(self);
-                    return Ok(res);
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'held', authorized_input_hash = $5, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .bind(&input_hash)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = 'held'
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
+                }
+
+                if released_count > 0 {
+                    gate_approved = true;
+                    effective_perm = released_ceiling;
                 }
             }
+
+            let perm_auth = PermissionAuthorization {
+                requested_override: None,
+                authorized_perm: effective_perm.to_owned(),
+                gate_approved,
+                escalation_authorized: false,
+                requester: trigger_from.clone(),
+                authorized_at: Utc::now(),
+                agent_policy_version: eval.agent_policy_version,
+                worker_policy_version: eval.worker_policy_version,
+            };
+
+            // Build active participant roster.
+            let part_rows: Vec<String> = sqlx::query_scalar(
+                "SELECT member_address FROM thread_memberships
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND active = 1
+                 ORDER BY created_at ASC",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let participants: Vec<Address> = part_rows
+                .into_iter()
+                .filter_map(|s| Address::from_str(&s).ok())
+                .collect();
+
+            // Build bounded unseen thread context (Finding 26: bounded SQL, no cursor advance at admission).
+            let cursor_seq: i64 = ar.try_get("context_cursor_seq")?;
+            let consumed_set: BTreeSet<i64> = serde_json::from_str::<Vec<i64>>(
+                &ar.try_get::<String, _>("context_consumed_seqs_json")?,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+            let mut thread_context: Vec<ThreadContextPost> = Vec::new();
+            let mut omitted_count: u64 = 0;
+            let mut unseen_agreement_seqs: Vec<u64> = Vec::new();
+            let mut cursor_after = cursor_seq;
+
+            if !is_ephemeral {
+                let total_unseen: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND seq > $4 AND fused_into_seq IS NULL
+                       AND seq != COALESCE($5, -1)",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(cursor_seq)
+                .bind(trigger_seq)
+                .fetch_one(&mut *tx)
+                .await?;
+
+                let prows = sqlx::query(
+                    "SELECT seq, author, in_reply_to, body, attachments_json,
+                            fused_source_seqs_json, is_agreement, created_at
+                     FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND seq > $4 AND fused_into_seq IS NULL
+                       AND seq != COALESCE($5, -1)
+                     ORDER BY seq DESC
+                     LIMIT 51",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(cursor_seq)
+                .bind(trigger_seq)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                let mut total_bytes = 0usize;
+                let mut kept = Vec::new();
+                for pr in prows {
+                    let seq: i64 = pr.try_get("seq")?;
+                    if consumed_set.contains(&seq) {
+                        continue;
+                    }
+                    let is_agreement = pr.try_get::<i64, _>("is_agreement")? != 0;
+                    if is_agreement {
+                        unseen_agreement_seqs.push(seq as u64);
+                    }
+                    if seq > cursor_after {
+                        cursor_after = seq;
+                    }
+                    let body: String = pr.try_get("body")?;
+                    if kept.len() >= MAX_THREAD_CONTEXT_POSTS
+                        || total_bytes + body.len() > MAX_THREAD_CONTEXT_BYTES
+                    {
+                        omitted_count += 1;
+                        continue;
+                    }
+                    total_bytes += body.len();
+                    let author = Address::from_str(&pr.try_get::<String, _>("author")?)
+                        .unwrap_or_else(|_| target_addr.clone());
+                    let fused_sources: Vec<u64> =
+                        serde_json::from_str(&pr.try_get::<String, _>("fused_source_seqs_json")?)
+                            .unwrap_or_default();
+                    let atts: Vec<AttachmentManifest> =
+                        serde_json::from_str(&pr.try_get::<String, _>("attachments_json")?)
+                            .unwrap_or_default();
+                    let created_at =
+                        DateTime::parse_from_rfc3339(&pr.try_get::<String, _>("created_at")?)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now());
+                    kept.push(ThreadContextPost {
+                        seq: seq as u64,
+                        author,
+                        in_reply_to: pr.try_get::<Option<i64>, _>("in_reply_to")?.map(|x| x as u64),
+                        body,
+                        fused_source_seqs: fused_sources,
+                        attachments: atts,
+                        created_at,
+                    });
+                }
+                if total_unseen > (kept.len() as i64) {
+                    omitted_count = omitted_count.max((total_unseen as u64) - (kept.len() as u64));
+                }
+                // Populate unseen_agreement_seqs even when >50 unseen posts exist.
+                if total_unseen > 50 {
+                    let ag_rows: Vec<i64> = sqlx::query_scalar(
+                        "SELECT seq FROM thread_posts
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND seq > $4 AND fused_into_seq IS NULL AND is_agreement = 1
+                           AND seq != COALESCE($5, -1)
+                         ORDER BY seq DESC
+                         LIMIT 50",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(cursor_seq)
+                    .bind(trigger_seq)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    unseen_agreement_seqs = ag_rows
+                        .into_iter()
+                        .filter(|s| !consumed_set.contains(s))
+                        .map(|s| s as u64)
+                        .collect();
+                }
+                kept.reverse();
+                unseen_agreement_seqs.reverse();
+                thread_context = kept;
+                if let Some(tseq) = trigger_seq {
+                    cursor_after = cursor_after.max(tseq);
+                }
+            } else if wake_mode == "summary_refresh" {
+                let mut parts = Vec::new();
+                if let Some(cur_sum) = req_payload_val
+                    .get("current_summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!thread_summary.is_empty()).then_some(thread_summary.as_str()))
+                {
+                    parts.push(format!("Current summary:\n{cur_sum}"));
+                }
+                let prows = sqlx::query(
+                    "SELECT seq, author, in_reply_to, body, attachments_json, fused_source_seqs_json, created_at
+                     FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND fused_into_seq IS NULL
+                     ORDER BY seq DESC LIMIT 50",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                let mut total_bytes = 0usize;
+                for pr in prows.into_iter().rev() {
+                    let body: String = pr.try_get("body")?;
+                    if total_bytes + body.len() > MAX_THREAD_CONTEXT_BYTES {
+                        omitted_count += 1;
+                        continue;
+                    }
+                    total_bytes += body.len();
+                    let seq: i64 = pr.try_get("seq")?;
+                    let author = Address::from_str(&pr.try_get::<String, _>("author")?)
+                        .unwrap_or_else(|_| target_addr.clone());
+                    let fused_sources: Vec<u64> =
+                        serde_json::from_str(&pr.try_get::<String, _>("fused_source_seqs_json")?)
+                            .unwrap_or_default();
+                    let atts: Vec<AttachmentManifest> =
+                        serde_json::from_str(&pr.try_get::<String, _>("attachments_json")?)
+                            .unwrap_or_default();
+                    let created_at =
+                        DateTime::parse_from_rfc3339(&pr.try_get::<String, _>("created_at")?)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now());
+                    thread_context.push(ThreadContextPost {
+                        seq: seq as u64,
+                        author,
+                        in_reply_to: pr.try_get::<Option<i64>, _>("in_reply_to")?.map(|x| x as u64),
+                        body,
+                        fused_source_seqs: fused_sources,
+                        attachments: atts,
+                        created_at,
+                    });
+                }
+                if trigger_text.trim().is_empty() {
+                    trigger_text = "Refresh the thread summary concisely from the thread context.".into();
+                }
+                if !parts.is_empty() {
+                    trigger_text = format!("{trigger_text}\n\n{}", parts.join("\n\n"));
+                }
+            } else if wake_mode == "fuse_draft" {
+                let source_seqs: Vec<i64> = req_payload_val
+                    .get("source_seqs")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                let mut total_bytes = 0usize;
+                for s in source_seqs {
+                    if let Some(pr) = sqlx::query(
+                        "SELECT seq, author, in_reply_to, body, attachments_json, fused_source_seqs_json, created_at
+                         FROM thread_posts
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(s)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    {
+                        let body: String = pr.try_get("body")?;
+                        if total_bytes + body.len() > MAX_THREAD_CONTEXT_BYTES {
+                            omitted_count += 1;
+                            continue;
+                        }
+                        total_bytes += body.len();
+                        let author = Address::from_str(&pr.try_get::<String, _>("author")?)
+                            .unwrap_or_else(|_| target_addr.clone());
+                        let fused_sources: Vec<u64> =
+                            serde_json::from_str(&pr.try_get::<String, _>("fused_source_seqs_json")?)
+                                .unwrap_or_default();
+                        let atts: Vec<AttachmentManifest> =
+                            serde_json::from_str(&pr.try_get::<String, _>("attachments_json")?)
+                                .unwrap_or_default();
+                        let created_at =
+                            DateTime::parse_from_rfc3339(&pr.try_get::<String, _>("created_at")?)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or_else(|_| Utc::now());
+                        thread_context.push(ThreadContextPost {
+                            seq: s as u64,
+                            author,
+                            in_reply_to: pr.try_get::<Option<i64>, _>("in_reply_to")?.map(|x| x as u64),
+                            body,
+                            fused_source_seqs: fused_sources,
+                            attachments: atts,
+                            created_at,
+                        });
+                    }
+                }
+            }
+
+            let mut meta = Map::new();
+            meta.insert("thread_iid".into(), json!(thread_iid));
+            meta.insert("thread_title".into(), json!(thread_title));
+            meta.insert("post_seq".into(), json!(trigger_seq));
+            meta.insert("in_reply_to".into(), json!(trigger_in_reply_to));
+            meta.insert("wake_mode".into(), json!(wake_mode));
+            meta.insert("hop_depth".into(), json!(trigger_hop_depth));
+            meta.insert(
+                "reasoning_effort".into(),
+                if agent_effort.trim().is_empty() {
+                    Value::Null
+                } else {
+                    json!(agent_effort)
+                },
+            );
+            meta.insert("permission".into(), json!(effective_perm));
+            if wake_mode == "summary_refresh" {
+                meta.insert(
+                    "base_summary_updated_at".into(),
+                    req_payload_val
+                        .get("base_summary_updated_at")
+                        .cloned()
+                        .unwrap_or_else(|| json!(thread_summary_updated_at)),
+                );
+            }
+            if wake_mode == "fuse_draft" {
+                if let Some(did) = req_payload_val.get("draft_id") {
+                    meta.insert("draft_id".into(), did.clone());
+                }
+                if let Some(dv) = req_payload_val.get("draft_version") {
+                    meta.insert("draft_version".into(), dv.clone());
+                }
+            }
+
+            let snapshot = InputSnapshot {
+                revision: current_rev as u64,
+                from: trigger_from,
+                participants,
+                payload: Payload {
+                    text: trigger_text,
+                    model: if agent_model.trim().is_empty() {
+                        None
+                    } else {
+                        Some(agent_model)
+                    },
+                    harness: Some(harness.clone()),
+                    metadata: Value::Object(meta),
+                },
+                attachments: trigger_attachments,
+                thread_context,
+                omitted_thread_context_count: omitted_count,
+                unseen_agreement_seqs,
+                permission_auth: perm_auth,
+                session_recovery_count: session_recovery_count as u32,
+            };
+
+            let turn_id = new_uuid_v4();
+            sqlx::query(
+                "INSERT INTO turns (
+                    id, site_id, home_site, thread_id, wake_id, membership_id,
+                    conversation_address, snapshot_revision, context_cursor_after,
+                    input_snapshot, status, created_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued', $11, $11)",
+            )
+            .bind(turn_id.hyphenated().to_string())
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&wake_id)
+            .bind(&target_mid)
+            .bind(target_addr.as_canonical())
+            .bind(current_rev)
+            .bind(if is_ephemeral { cursor_seq } else { cursor_after })
+            .bind(to_json(&snapshot)?)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE thread_wakes SET status = 'admitted', admitted_turn_id = $5,
+                     authorized_input_hash = $6, updated_at = $7
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&wake_id)
+            .bind(turn_id.hyphenated().to_string())
+            .bind(&input_hash)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE thread_runs SET turn_id = $5, status = 'waiting'
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&wake_id)
+            .bind(turn_id.hyphenated().to_string())
+            .execute(&mut *tx)
+            .await?;
+
+            notify_harnesses.push(harness);
+            admitted += 1;
+        }
+
+        tx.commit().await?;
+        for h in notify_harnesses {
+            self.notify_turn_queued_for_harness(&h);
+        }
+        Ok(admitted)
+    }
+
+    /// Worker claim with 1-process-per-harness ownership lease and long-poll wakeup (`worker-spec.md` §3.1).
+    pub async fn claim_turn(&self, req: ClaimTurnRequest) -> FedResult<Option<ClaimedTurn>> {
+        let harness = req.harness.trim();
+        if harness.is_empty() {
+            return Err(FedError::BadRequest("harness must not be empty".into()));
+        }
+        let lease_secs = req.lease_seconds.clamp(1, 3600);
+        let wait_ms = req.wait_ms.min(25_000);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let notifier = self.turn_notify_for_harness(harness);
+
+        loop {
+            if let Some(claimed) = self.try_claim_once(&req, lease_secs).await? {
+                return Ok(Some(claimed));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(remaining, notifier.notified()).await;
         }
     }
 
-    pub async fn claim_turn(&self, mut req: ClaimTurnRequest) -> FedResult<Option<ClaimedTurn>> {
-        req.wait_ms = 0;
-        self.claim_turn_wait(req).await
-    }
-
-    async fn check_and_acquire_harness_lease_tx(
+    async fn try_claim_once(
         &self,
-        tx: &mut SqliteConnection,
-        harness: &str,
-        worker_instance_id: Uuid,
-        worker_id: &str,
-        hold_until: DateTime<Utc>,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<()> {
+        req: &ClaimTurnRequest,
+        lease_secs: i64,
+    ) -> FedResult<Option<ClaimedTurn>> {
+        let now = Utc::now();
         let now_ms = dt_to_ms(now);
-        let hold_ms = dt_to_ms(hold_until);
-        let inst_str = worker_instance_id.hyphenated().to_string();
+        let expires_at = now + ChronoDuration::seconds(lease_secs);
+        let expires_ms = dt_to_ms(expires_at);
+        let harness = req.harness.trim();
+        let inst_id_str = req.worker_instance_id.hyphenated().to_string();
 
-        let existing = sqlx::query(
-            "SELECT worker_instance_id, lease_expires_at
-             FROM fed_harness_worker_leases
-             WHERE site_id = $1 AND harness = $2",
+        let mut tx = self.db.begin_write().await?;
+        let (_, mut notify_harnesses) = self
+            .materialize_due_expirations_tx(&mut *tx, ExpiryScope::Harness(harness.to_owned()), now_ms)
+            .await?;
+
+        // Enforce 1 live worker process per harness.
+        let lease_row = sqlx::query(
+            "SELECT worker_instance_id, lease_expires_at FROM harness_worker_leases
+             WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
         )
         .bind(self.site_id())
         .bind(harness)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let newly_online = existing
-            .as_ref()
-            .is_none_or(|row| row.get::<i64, _>(1) <= now_ms);
-
-        let mut existing_until = now_ms;
-        if let Some(ref row) = existing {
-            let reg_inst: String = row.get(0);
-            let reg_exp: i64 = row.get(1);
-            if reg_inst != inst_str && reg_exp > now_ms {
+        let mut takeover = false;
+        if let Some(lr) = lease_row {
+            let owner_str: String = lr.try_get("worker_instance_id")?;
+            let owner_exp: i64 = lr.try_get("lease_expires_at")?;
+            if owner_exp > now_ms && owner_str != inst_id_str {
                 return Err(FedError::conflict(format!(
-                    "Another live worker owns harness '{harness}'"
+                    "Another live worker process owns harness '{harness}'"
                 )));
             }
-            if reg_inst == inst_str {
-                existing_until = reg_exp;
+            if owner_str != inst_id_str {
+                takeover = true;
             }
+        } else {
+            takeover = true;
         }
 
-        let rival_att: bool = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS (
-                SELECT 1 FROM fed_turn_attempts
-                WHERE site_id = $1 AND harness = $2
-                  AND status IN ('claimed', 'running')
-                  AND lease_expires_at > $3
-                  AND worker_instance_id <> $4
-            )",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .bind(now_ms)
-        .bind(&inst_str)
-        .fetch_one(&mut *tx)
-        .await?
-            != 0;
-        if rival_att {
-            return Err(FedError::conflict(format!(
-                "Another live worker owns active attempts on harness '{harness}'"
-            )));
+        // Fence any superseded worker_instance_id attempts on takeover (Finding 8).
+        if takeover {
+            let fenced = self
+                .fence_superseded_harness_attempts_tx(&mut *tx, harness, &inst_id_str, now_ms)
+                .await?;
+            notify_harnesses.extend(fenced);
         }
 
-        let max_att_lease: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(lease_expires_at)
-             FROM fed_turn_attempts
-             WHERE site_id = $1 AND harness = $2
-               AND status IN ('claimed', 'running')
-               AND worker_instance_id = $3",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .bind(&inst_str)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let new_lease_until = existing_until
-            .max(max_att_lease.unwrap_or(now_ms))
-            .max(hold_ms);
-
+        // Update/acquire harness ownership lease (never shorten an existing lease for same instance).
         sqlx::query(
-            "INSERT INTO fed_harness_worker_leases
-                (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
+            "INSERT INTO harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (site_id, harness) DO UPDATE SET
                 worker_instance_id = excluded.worker_instance_id,
                 worker_id = excluded.worker_id,
-                lease_expires_at = excluded.lease_expires_at,
+                lease_expires_at = CASE
+                    WHEN harness_worker_leases.worker_instance_id = excluded.worker_instance_id
+                         AND harness_worker_leases.lease_expires_at > excluded.lease_expires_at
+                    THEN harness_worker_leases.lease_expires_at
+                    ELSE excluded.lease_expires_at
+                END,
                 updated_at = excluded.updated_at",
         )
         .bind(self.site_id())
         .bind(harness)
-        .bind(&inst_str)
-        .bind(worker_id)
-        .bind(new_lease_until)
+        .bind(&inst_id_str)
+        .bind(&req.worker_id)
+        .bind(expires_ms)
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
-        if newly_online {
-            let in_managed_entries = self.config.worker_entries.iter().any(|e| {
-                let h = e.harness.as_deref().unwrap_or(&e.name);
-                h.eq_ignore_ascii_case(harness) || e.name.eq_ignore_ascii_case(harness)
-            });
-            let expected_addr = format!("{}@{}", harness.to_ascii_lowercase(), self.site_id());
-            let in_correspondents: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS (
-                    SELECT 1 FROM fed_correspondents
-                    WHERE site_id = $1
-                      AND parent_service_address IS NULL
-                      AND kind = 'service'
-                      AND archived = 0
-                      AND (LOWER(address) = $2 OR LOWER(COALESCE(last_harness, '')) = LOWER($3))
-                )",
+
+        // Pick oldest eligible queued turn matching this harness.
+        let candidates = sqlx::query(
+            "SELECT t.id, t.home_site, t.thread_id, t.wake_id, t.membership_id,
+                    t.conversation_address, t.input_snapshot,
+                    a.harness_binding_json, a.account_slot_id, a.sandbox_mode,
+                    a.worker_address, a.permission_policy_version, a.home_site AS agent_home_site,
+                    a.thread_id AS agent_thread_id
+             FROM turns t
+             JOIN agents a ON a.site_id = t.site_id AND a.address = t.conversation_address
+             WHERE t.site_id = $1 AND t.status = 'queued'
+               AND LOWER(a.harness) = LOWER($2)
+               AND a.archived = 0 AND a.retired = 0
+             ORDER BY t.created_at ASC, t.id ASC",
+        )
+        .bind(self.site_id())
+        .bind(harness)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for trow in candidates {
+            let turn_id = parse_uuid(&trow.try_get::<String, _>("id")?)?;
+            let thread = ThreadRef {
+                home_site: trow.try_get("home_site")?,
+                thread_id: trow.try_get("thread_id")?,
+            };
+            let agent_hs: String = trow.try_get("agent_home_site")?;
+            let agent_tid: String = trow.try_get("agent_thread_id")?;
+            let wake_id = parse_uuid(&trow.try_get::<String, _>("wake_id")?)?;
+            let wake_id_str = wake_id.hyphenated().to_string();
+            let target_mid: String = trow.try_get("membership_id")?;
+            let conv_addr = Address::from_str(&trow.try_get::<String, _>("conversation_address")?)?;
+            let mut snapshot: InputSnapshot =
+                serde_json::from_str(&trow.try_get::<String, _>("input_snapshot")?)
+                    .map_err(|e| FedError::Internal(anyhow::anyhow!("Corrupt input_snapshot: {e}")))?;
+
+            let wake_mode = snapshot
+                .payload
+                .metadata
+                .get("wake_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("thread_wake")
+                .to_owned();
+            let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
+
+            // Revalidate agent binding, thread status, and active membership before issuing attempt.
+            let thread_status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
-            .bind(&expected_addr)
-            .bind(harness)
-            .fetch_one(&mut *tx)
-            .await?
-                != 0;
-            if !in_managed_entries && !in_correspondents {
-                effects.studio_events.push((
-                    "worker_resources_updated".to_owned(),
-                    None,
-                    None,
-                    json!({ "harness": harness }),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    async fn extend_harness_worker_lease_if_owned_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        harness: &str,
-        worker_instance_id: Uuid,
-        worker_id: Option<&str>,
-        candidate_until: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> FedResult<()> {
-        let now_ms = dt_to_ms(now);
-        let cand_ms = dt_to_ms(candidate_until);
-        let inst_str = worker_instance_id.hyphenated().to_string();
-
-        let existing = sqlx::query(
-            "SELECT worker_instance_id, worker_id, lease_expires_at
-             FROM fed_harness_worker_leases
-             WHERE site_id = $1 AND harness = $2",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let mut existing_until = now_ms;
-        let mut eff_worker_id = worker_id.unwrap_or("").to_owned();
-        if let Some(ref row) = existing {
-            let reg_inst: String = row.get(0);
-            if reg_inst != inst_str {
-                return Ok(());
-            }
-            if eff_worker_id.is_empty() {
-                eff_worker_id = row.get(1);
-            }
-            existing_until = row.get(2);
-        }
-
-        let max_att_lease: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(lease_expires_at)
-             FROM fed_turn_attempts
-             WHERE site_id = $1 AND harness = $2
-               AND status IN ('claimed', 'running')
-               AND worker_instance_id = $3",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .bind(&inst_str)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let monotonic_until = existing_until
-            .max(max_att_lease.unwrap_or(now_ms))
-            .max(cand_ms);
-
-        sqlx::query(
-            "INSERT INTO fed_harness_worker_leases
-                (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (site_id, harness) DO UPDATE SET
-                worker_id = excluded.worker_id,
-                lease_expires_at = excluded.lease_expires_at,
-                updated_at = excluded.updated_at",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .bind(&inst_str)
-        .bind(&eff_worker_id)
-        .bind(monotonic_until)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-        Ok(())
-    }
-
-    async fn try_claim_queued_turn_in_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        req: &ClaimTurnRequest,
-        lease_secs: i64,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<Option<ClaimedTurn>> {
-        let now_ms = dt_to_ms(now);
-        loop {
-            let turn_row = sqlx::query(
-                "SELECT t.id, t.conversation_address, t.origin_site, t.origin_message_id,
-                        t.input_snapshot, t.request_id
-                 FROM fed_turns t
-                 JOIN studio_agents sa
-                   ON sa.site_id = t.site_id AND sa.address = t.conversation_address
-                 JOIN fed_correspondents fc
-                   ON fc.site_id = t.site_id AND fc.address = t.conversation_address
-                 WHERE t.site_id = $1
-                   AND t.status = 'queued'
-                   AND sa.harness = $2
-                   AND sa.archived = 0
-                   AND fc.archived = 0
-                 ORDER BY t.created_at ASC, t.id ASC
-                 LIMIT 1",
-            )
-            .bind(self.site_id())
-            .bind(&req.harness)
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
             .fetch_optional(&mut *tx)
             .await?;
-
-            let Some(row) = turn_row else {
-                return Ok(None);
+            let mem_active: i64 = if wake_mode == "summary_refresh" && target_mid == "summary" {
+                sqlx::query_scalar(
+                    "SELECT active FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND LOWER(member_address) = LOWER($4) AND active = 1 LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(conv_addr.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(0)
+            } else {
+                sqlx::query_scalar(
+                    "SELECT active FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND membership_id = $4 AND LOWER(member_address) = LOWER($5)",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&target_mid)
+                .bind(conv_addr.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(0)
             };
 
-            let turn_id_str: String = row.get(0);
-            let turn_id = parse_uuid(&turn_id_str)?;
-            let conv_addr = Address::from_str(row.get::<&str, _>(1))?;
-            let origin_site: String = row.get(2);
-            let origin_message_id: String = row.get(3);
-            let snap: InputSnapshot =
-                serde_json::from_str(row.get::<&str, _>(4)).map_err(anyhow::Error::from)?;
-            let request_id = row
-                .get::<Option<String>, _>(5)
-                .as_deref()
-                .map(parse_uuid)
-                .transpose()?;
-
-            let Some(conv) = load_active_agent_by_identity_tx(&mut *tx, self.site_id(), &conv_addr).await? else {
-                continue;
+            let trigger_ok = if wake_mode == "thread_wake" {
+                let trig_seq = snapshot
+                    .payload
+                    .metadata
+                    .get("post_seq")
+                    .and_then(Value::as_i64);
+                match trig_seq {
+                    Some(tseq) => {
+                        let fused: Option<Option<i64>> = sqlx::query_scalar(
+                            "SELECT fused_into_seq FROM thread_posts
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(tseq)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        matches!(fused, Some(None))
+                    }
+                    None => false,
+                }
+            } else {
+                true
             };
-            // Verify conversation.harness_binding.harness matches strictly.
-            if conv.harness_binding.harness != req.harness {
+            let binding_ok = agent_hs == thread.home_site
+                && agent_tid == thread.thread_id
+                && mem_active != 0
+                && trigger_ok
+                && (!matches!(wake_mode.as_str(), "thread_wake") || thread_status.as_deref() == Some("open"));
+            if !binding_ok {
+                sqlx::query(
+                    "UPDATE turns SET status = 'cancelled', outcome_summary = 'Stale binding/membership at claim',
+                         finished_at = $2, updated_at = $2 WHERE id = $1",
+                )
+                .bind(turn_id.hyphenated().to_string())
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id_str)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
                 continue;
             }
 
-            let authorized_snapshot = match self
-                .revalidate_turn_execution_metadata_tx(&mut *tx, &snap, &conv.address, now)
-                .await?
-            {
-                RevalidateMetadataResult::Ok(s) => s,
-                RevalidateMetadataResult::ParticipantEvicted(_) => {
-                    let cancel_reason = "Participant removed from Thread";
-                    sqlx::query(
-                        "UPDATE fed_turns
-                         SET status = 'cancelled', finished_at = $2, cancel_reason = $3,
-                             outcome_summary = $3, updated_at = $2
-                         WHERE id = $1",
+            // Revalidate gate & policy versions & released hold ceilings at claim (Finding 6).
+            let worker_addr = Address::from_str(&trow.try_get::<String, _>("worker_address")?)
+                .unwrap_or_else(|_| Address::new(harness, self.site_id()).unwrap());
+            let (worker_perm_opt, _) = self.load_worker_permission_and_owners(&worker_addr);
+            let worker_pol_ver = self
+                .ensure_worker_policy_version_tx(&mut *tx, &worker_addr)
+                .await?;
+            let agent_pol_ver = trow.try_get::<i64, _>("permission_policy_version")? as u64;
+            let configured_perm = resolve_configured_permission(
+                &trow.try_get::<String, _>("sandbox_mode")?,
+                worker_perm_opt.as_deref(),
+                self.config.default_worker_permission.as_deref(),
+            );
+
+            let eff_perm = if is_ephemeral {
+                PERM_READ_ONLY
+            } else {
+                let eval = self
+                    .evaluate_wake_gate_detailed_tx(
+                        &mut *tx,
+                        &conv_addr,
+                        &worker_addr,
+                        &snapshot.permission_auth.requester,
                     )
-                    .bind(&turn_id_str)
+                    .await?;
+                if matches!(eval.agent_decision, AgentAccessDecision::Reject { .. })
+                    || matches!(eval.worker_decision, AgentAccessDecision::Reject { .. })
+                {
+                    sqlx::query(
+                        "UPDATE turns SET status = 'cancelled', outcome_summary = 'Policy rejected before claim',
+                             finished_at = $2, updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(turn_id.hyphenated().to_string())
                     .bind(now_ms)
-                    .bind(cancel_reason)
                     .execute(&mut *tx)
                     .await?;
-                    self.rollback_unstarted_turn_context_tx(
-                        &mut *tx,
-                        turn_id,
-                        &snap,
-                        &conv.address,
-                        now,
-                        false,
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'rejected', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                     )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id_str)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
                     .await?;
-                    if let Some(upd) = self
-                        .finalize_active_thread_run_tx(
-                            &mut *tx,
-                            turn_id,
-                            "cancelled",
-                            cancel_reason,
-                            None,
-                            now,
-                        )
-                        .await?
-                    {
-                        effects.push_run_update(upd);
-                    }
-                    if request_id.is_some() && !is_studio_turn(&snap) {
-                        self.emit_result_status_envelope_tx(
-                            &mut *tx,
-                            turn_id,
-                            TurnOutcome::Cancelled,
-                            "",
-                            &[],
-                            now,
-                            effects,
-                        )
-                        .await?;
-                    }
-                    let _ = self
-                        .admit_next_turn_with_effects_tx(&mut *tx, &conv.address, now, effects)
-                        .await?;
                     continue;
                 }
+
+                let mut hold_ceiling = configured_perm;
+                let mut released_agent = false;
+                let mut released_worker = false;
+                let hold_rows = sqlx::query(
+                    "SELECT resource_address, resource_kind, policy_version, permission_ceiling, status
+                     FROM execution_holds
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id_str)
+                .fetch_all(&mut *tx)
+                .await?;
+                let mut bad_hold = false;
+                for hr in hold_rows {
+                    let st: String = hr.try_get("status")?;
+                    if st != "released" {
+                        bad_hold = true;
+                        break;
+                    }
+                    let rk: String = hr.try_get("resource_kind")?;
+                    let ra: String = hr.try_get("resource_address")?;
+                    let pv: i64 = hr.try_get("policy_version")?;
+                    let ceil: String = hr.try_get("permission_ceiling")?;
+                    if rk == "agent" && ra.eq_ignore_ascii_case(&conv_addr.as_canonical()) && pv as u64 == agent_pol_ver {
+                        released_agent = true;
+                    } else if rk == "worker" && ra.eq_ignore_ascii_case(&worker_addr.as_canonical()) && pv as u64 == worker_pol_ver {
+                        released_worker = true;
+                    }
+                    hold_ceiling = min_perm(
+                        hold_ceiling,
+                        crate::federation::types::normalize_permission_strict(&ceil)
+                            .unwrap_or(PERM_READ_ONLY),
+                    );
+                }
+                let still_held = (matches!(eval.agent_decision, AgentAccessDecision::Hold { .. }) && !released_agent)
+                    || (matches!(eval.worker_decision, AgentAccessDecision::Hold { .. }) && !released_worker);
+                if bad_hold || still_held {
+                    // Return wake to waiting so admission re-evaluates holds cleanly.
+                    sqlx::query(
+                        "UPDATE turns SET status = 'cancelled', outcome_summary = 'Policy changed before claim',
+                             finished_at = $2, updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(turn_id.hyphenated().to_string())
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'waiting', admitted_turn_id = NULL, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id_str)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    continue;
+                }
+                min_perm(
+                    resolve_authorized_permission(
+                        configured_perm,
+                        agent_pol_ver,
+                        worker_pol_ver,
+                        &snapshot.permission_auth,
+                        false,
+                    ),
+                    hold_ceiling,
+                )
             };
+
+            snapshot.permission_auth.authorized_perm = eff_perm.to_owned();
+            if let Some(obj) = snapshot.payload.metadata.as_object_mut() {
+                obj.insert("permission".into(), json!(eff_perm));
+            }
+
+            // Populate active bound secret leases for this attempt (Finding 5).
+            let mut secret_leases = BTreeMap::new();
+            let lease_rows = sqlx::query(
+                "SELECT id, secret_name FROM secret_leases
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND LOWER(target_agent_address) = LOWER($4)
+                   AND (wake_id IS NULL OR wake_id = $5)
+                   AND revoked = 0 AND expires_at_ms > $6
+                   AND used_count < max_uses
+                 ORDER BY created_at DESC",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(conv_addr.as_canonical())
+            .bind(&wake_id_str)
+            .bind(now_ms)
+            .fetch_all(&mut *tx)
+            .await?;
+            for sr in lease_rows {
+                let sname: String = sr.try_get("secret_name")?;
+                let lid: String = sr.try_get("id")?;
+                secret_leases.entry(sname).or_insert(lid);
+            }
+
+            // Allocate/ensure local UUIDv4 thread workspace on disk.
+            let workspace_id = ensure_thread_workspace_tx(&mut *tx, self.site_id(), &thread).await?;
+            let _ = ensure_workspace_uuid_dir_on_disk(&self.config.effective_workspaces_dir(), workspace_id)?;
+
+            let mut binding: HarnessBinding =
+                serde_json::from_str(&trow.try_get::<String, _>("harness_binding_json")?)
+                    .unwrap_or_default();
+            if binding.harness.is_empty() {
+                binding.harness = harness.to_owned();
+            }
+            let account_slot_id: Option<String> = trow
+                .try_get::<String, _>("account_slot_id")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
 
             let attempt_id = new_uuid_v4();
-            let attempt_id_str = attempt_id.hyphenated().to_string();
-            let lease_until = now + ChronoDuration::seconds(lease_secs);
-            let lease_until_ms = dt_to_ms(lease_until);
-            let (agent_token, agent_token_hash) = {
-                let tok = generate_ephemeral_agent_token();
-                let hash = sha256_hex(tok.as_bytes());
-                (tok, Some(hash))
-            };
+            let agent_token = generate_ephemeral_agent_token();
+            let token_hash = sha256_hex(agent_token.as_bytes());
 
             sqlx::query(
-                "INSERT INTO fed_turn_attempts
-                    (id, turn_id, site_id, worker_id, worker_instance_id, harness, supports_steer,
-                     status, lease_expires_at, last_checkpoint_seq, last_checkpoint_hash,
-                     claimed_session_id, session_id, agent_token_hash)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'claimed', $8, 0, '', $9, $9, $10)",
+                "INSERT INTO turn_attempts (
+                    id, turn_id, site_id, worker_id, worker_instance_id, harness,
+                    supports_steer, status, lease_expires_at, last_checkpoint_seq,
+                    last_checkpoint_hash, claimed_session_id, session_id, agent_token_hash, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'claimed', $8, 0, '', $9, $9, $10, $11)",
             )
-            .bind(&attempt_id_str)
-            .bind(&turn_id_str)
+            .bind(attempt_id.hyphenated().to_string())
+            .bind(turn_id.hyphenated().to_string())
             .bind(self.site_id())
             .bind(&req.worker_id)
-            .bind(req.worker_instance_id.hyphenated().to_string())
-            .bind(&conv.harness_binding.harness)
-            .bind(req.supports_steer)
-            .bind(lease_until_ms)
-            .bind(&conv.harness_binding.session_id)
-            .bind(&agent_token_hash)
-            .execute(&mut *tx)
-            .await?;
-
-            let hold_until = lease_until.max(now + ChronoDuration::seconds(CLAIM_HOLD_MARGIN_SECS));
-            self.extend_harness_worker_lease_if_owned_tx(
-                &mut *tx,
-                &conv.harness_binding.harness,
-                req.worker_instance_id,
-                Some(&req.worker_id),
-                hold_until,
-                now,
-            )
-            .await?;
-
-            let snapshot_str = to_json(&authorized_snapshot)?;
-            sqlx::query(
-                "UPDATE fed_turns
-                 SET status = 'claimed', current_attempt_id = $2, input_snapshot = $3, updated_at = $4
-                 WHERE id = $1",
-            )
-            .bind(&turn_id_str)
-            .bind(&attempt_id_str)
-            .bind(&snapshot_str)
+            .bind(&inst_id_str)
+            .bind(harness)
+            .bind(if req.supports_steer { 1 } else { 0 })
+            .bind(expires_ms)
+            .bind(&binding.session_id)
+            .bind(&token_hash)
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
 
-            effects.refresh_deadline = true;
-            if let Some(upd) = self
-                .load_run_update_for_turn_tx(&mut *tx, turn_id)
-                .await?
-            {
-                effects.push_run_update(upd);
+            sqlx::query(
+                "UPDATE turns SET status = 'claimed', current_attempt_id = $2, updated_at = $3
+                 WHERE id = $1",
+            )
+            .bind(turn_id.hyphenated().to_string())
+            .bind(attempt_id.hyphenated().to_string())
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE thread_runs SET status = 'running', supports_steer = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&wake_id_str)
+            .bind(if req.supports_steer { 1 } else { 0 })
+            .execute(&mut *tx)
+            .await?;
+
+            let mut notify_outbox_claim = false;
+            if thread.home_site == self.site_id() {
+                if self
+                    .record_home_run_update_tx(&mut *tx, &thread, &wake_id_str)
+                    .await?
+                    .is_some()
+                {
+                    notify_outbox_claim = true;
+                }
             }
 
-            let account_slot_id = (!conv.account_slot_id.is_empty()).then_some(conv.account_slot_id);
+            tx.commit().await?;
+            if notify_outbox_claim {
+                self.notify_outbox();
+            }
+            for h in notify_harnesses {
+                self.notify_turn_queued_for_harness(&h);
+            }
+            self.refresh_deadline_timer();
+
             return Ok(Some(ClaimedTurn {
                 turn_id,
                 attempt_id,
-                conversation_address: conv.address,
-                workspace_id: conv.workspace_id,
-                origin_site,
-                origin_message_id,
-                input_snapshot: authorized_snapshot,
-                harness_binding: conv.harness_binding,
+                conversation_address: conv_addr,
+                workspace_id,
+                thread,
+                wake_id,
+                input_snapshot: snapshot,
+                harness_binding: binding,
                 agent_token,
-                lease_expires_at: lease_until,
+                lease_expires_at: expires_at,
                 account_slot_id,
+                secret_leases,
             }));
         }
+
+        tx.commit().await?;
+        for h in notify_harnesses {
+            self.notify_turn_queued_for_harness(&h);
+        }
+        Ok(None)
     }
 
-    // -----------------------------------------------------------------------
-    // Unified `/checkpoint` Persistence (§5.2 & §1.5.6)
-    // -----------------------------------------------------------------------
-
-    pub async fn checkpoint(
+    /// Stage workspace/blob attachments from a completed checkpoint outside any DB write lock (Finding 20, 25).
+    async fn prepare_completed_attachments(
         &self,
         attempt_id: Uuid,
-        req: CheckpointRequest,
-    ) -> FedResult<CheckpointResponse> {
-        let raw_hash = checkpoint_hash(&req);
-        let attempt_id_str = attempt_id.hyphenated().to_string();
+        thread: &ThreadRef,
+        final_text: &str,
+    ) -> FedResult<(String, Vec<AttachmentManifest>)> {
+        let mut published_text = final_text.to_owned();
+        let mut published_attachments: Vec<AttachmentManifest> = Vec::new();
+        let mut seen_shas: BTreeSet<String> = BTreeSet::new();
 
-        // Pre-lock private staging for eligible "completed" commits (§5.2, §6).
-        let mut staged_artifacts = None;
-        if let CheckpointRequest::Completed {
-            checkpoint_seq,
-            final_text,
-            ..
-        } = &req
-            && final_text.contains(CHOBITS_FILE_PREFIX)
-        {
-            let peek = sqlx::query(
-                "SELECT a.status, a.last_checkpoint_seq,
-                        t.current_attempt_id, t.status, t.cancel_requested_at,
-                        t.conversation_address, t.input_snapshot, sa.workspace_id
-                 FROM fed_turn_attempts a
-                 JOIN fed_turns t ON t.id = a.turn_id
-                 JOIN studio_agents sa
-                   ON sa.site_id = t.site_id AND sa.address = t.conversation_address
-                 WHERE a.site_id = $1 AND a.id = $2",
+        if final_text.contains("chobits-file://") || final_text.contains("![") {
+            let ws_key: Option<String> = sqlx::query_scalar(
+                "SELECT workspace_id FROM thread_workspaces
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
-            .bind(&attempt_id_str)
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
             .fetch_optional(self.db.pool())
-            .await?
-            .ok_or_else(|| FedError::NotFound(format!("Attempt {attempt_id} not found")))?;
-
-            let att_status: String = peek.get(0);
-            let last_seq: i64 = peek.get(1);
-            let cur_att: Option<String> = peek.get(2);
-            let turn_status: String = peek.get(3);
-            let cancel_req: Option<i64> = peek.get(4);
-            let _conv_addr_str: String = peek.get(5);
-            let snap: InputSnapshot =
-                serde_json::from_str(peek.get::<&str, _>(6)).map_err(anyhow::Error::from)?;
-            let ws_id: String = peek.get(7);
-
-            if cur_att.as_deref() == Some(attempt_id_str.as_str())
-                && cancel_req.is_none()
-                && matches!(att_status.as_str(), "running" | "expired_reconciling")
-                && matches!(turn_status.as_str(), "running" | "reconciling")
-                && *checkpoint_seq == (last_seq as u64) + 1
-            {
-                let ws_key = studio_thread_id_from_snapshot(&snap)
-                    .unwrap_or_else(|| format!("conv-{}-{}", self.site_id(), ws_id));
-                let staged = stage_workspace_files_privately(
+            .await?;
+            if let Some(ws_key) = ws_key {
+                let mut staged = stage_workspace_files_privately(
                     self.blobs.staging_root(),
                     &self.config.effective_workspaces_dir(),
                     &ws_key,
@@ -2763,716 +2219,460 @@ impl FederationEngine {
                     self.config.max_blob_bytes,
                 )
                 .await?;
-                staged_artifacts = Some(staged);
+                let atts = publish_staged_blobs(
+                    &self.blobs,
+                    &mut staged.stage,
+                    self.config.max_blob_bytes,
+                )
+                .await?;
+                published_text = staged.rewritten_text;
+                for att in atts {
+                    seen_shas.insert(att.sha256.to_ascii_lowercase());
+                    published_attachments.push(att);
+                }
             }
         }
 
-        let now = Utc::now();
-        let now_ms = dt_to_ms(now);
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-
-        let att_row = sqlx::query(
-            "SELECT a.turn_id, a.worker_id, a.worker_instance_id, a.harness, a.status,
-                    a.lease_expires_at, a.last_checkpoint_seq, a.last_checkpoint_hash,
-                    a.claimed_session_id, a.session_id,
-                    t.current_attempt_id, t.status, t.conversation_address, t.request_id,
-                    t.origin_site, t.origin_message_id, t.input_snapshot,
-                    t.cancel_requested_at, t.cancel_reason
-             FROM fed_turn_attempts a
-             JOIN fed_turns t ON t.id = a.turn_id
-             WHERE a.site_id = $1 AND a.id = $2",
-        )
-        .bind(self.site_id())
-        .bind(&attempt_id_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Attempt {attempt_id} not found")))?;
-
-        let turn_id = parse_uuid(att_row.get::<&str, _>(0))?;
-        let turn_id_str = turn_id.hyphenated().to_string();
-        let att_status: String = att_row.get(4);
-        let att_last_seq = att_row.get::<i64, _>(6) as u64;
-        let att_last_hash: String = att_row.get(7);
-        let att_lease_ms: i64 = att_row.get(5);
-        let cancel_requested_at: Option<i64> = att_row.get(17);
-        let cancel_reason: Option<String> = att_row.get(18);
-
-        // 1. Terminal idempotent replay (including checkpoints previously coerced to "cancelled").
-        if matches!(
-            att_status.as_str(),
-            "completed" | "failed" | "cancelled" | "session_lost"
-        ) {
-            let state_matches = req.state_str() == att_status
-                || (att_status == "cancelled"
-                    && cancel_requested_at.is_some()
-                    && matches!(
-                        req.state_str(),
-                        "completed" | "failed" | "cancelled" | "session_lost"
-                    ));
-            if state_matches
-                && req.checkpoint_seq() == att_last_seq
-                && raw_hash == att_last_hash
+        // Resolve already-uploaded chobits-blob:// references scoped to THIS thread only.
+        let now_ms = dt_to_ms(Utc::now());
+        for sha in extract_chobits_blob_shas(&published_text) {
+            if seen_shas.contains(&sha) {
+                continue;
+            }
+            let allowed_in_thread: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM blob_post_refs
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4
+                 UNION ALL
+                 SELECT 1 FROM blob_stages
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4
+                   AND expires_at > $5
+                 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&sha)
+            .bind(now_ms)
+            .fetch_optional(self.db.pool())
+            .await?;
+            if allowed_in_thread.is_none() {
+                continue;
+            }
+            if let Some(row) = sqlx::query(
+                "SELECT media_type, size_bytes FROM blobs WHERE site_id = $1 AND sha256 = $2",
+            )
+            .bind(self.site_id())
+            .bind(&sha)
+            .fetch_optional(self.db.pool())
+            .await?
             {
-                tx.commit().await?;
-                return Ok(CheckpointResponse {
-                    attempt_id,
-                    turn_id,
-                    state: att_status,
-                    last_checkpoint_seq: att_last_seq,
-                    lease_expires_at: ms_to_dt(att_lease_ms),
-                    cancel_requested: cancel_requested_at.is_some(),
-                    cancel_reason,
-                    steers: Vec::new(),
+                let media_type: String = row.try_get("media_type")?;
+                let size_bytes: i64 = row.try_get("size_bytes")?;
+                seen_shas.insert(sha.clone());
+                published_attachments.push(AttachmentManifest {
+                    name: format!("blob-{}", &sha[..12]),
+                    media_type,
+                    size_bytes: size_bytes.max(0) as u64,
+                    sha256: sha,
+                    format: None,
+                    file_count: None,
+                    base_commit: None,
                 });
             }
-            return Err(FedError::conflict(
-                "Attempt already terminated with a different checkpoint payload or sequence",
-            ));
         }
 
-        // 2. JIT expiry pre-effect + strict sole-owner fencing.
-        let conv_addr_pre = Address::from_str(att_row.get::<&str, _>(12))?;
-        self.materialize_expired_state_with_effects_tx(
-            &mut *tx,
-            ExpiryScope::Conversation(conv_addr_pre),
-            now,
-            &mut effects,
-        )
-        .await?;
+        Ok((published_text, published_attachments))
+    }
 
-        let att_row = sqlx::query(
-            "SELECT a.turn_id, a.worker_id, a.worker_instance_id, a.harness, a.status,
-                    a.lease_expires_at, a.last_checkpoint_seq, a.last_checkpoint_hash,
-                    a.claimed_session_id, a.session_id,
-                    t.current_attempt_id, t.status, t.conversation_address, t.request_id,
-                    t.origin_site, t.origin_message_id, t.input_snapshot,
-                    t.cancel_requested_at, t.cancel_reason
-             FROM fed_turn_attempts a
-             JOIN fed_turns t ON t.id = a.turn_id
+    /// Process a worker checkpoint with strict sequence ordering, sealed-batch replay dedup,
+    /// `session_lost` bounded recovery, and atomic publication/outbox commit (`worker-spec.md` §3.2).
+    pub async fn process_checkpoint(
+        &self,
+        attempt_id: Uuid,
+        req: CheckpointRequest,
+    ) -> FedResult<CheckpointResponse> {
+        let now = Utc::now();
+        let now_ms = dt_to_ms(now);
+        let now_str = now_iso();
+        let req_hash = checkpoint_hash(&req);
+        let seq = req.checkpoint_seq();
+        let acked_steer_seq = req.acked_steer_seq();
+
+        // Pre-stage blobs outside DB write transaction when this is a completed checkpoint (Finding 20, 25).
+        let prepared_atts = if let CheckpointRequest::Completed { final_text, .. } = &req {
+            let trimmed = final_text.trim();
+            if !trimmed.is_empty()
+                && trimmed != "[NO_REPLY]"
+                && (final_text.contains("chobits-file://")
+                    || final_text.contains("![")
+                    || final_text.contains(CHOBITS_BLOB_PREFIX))
+            {
+                let meta_row = sqlx::query(
+                    "SELECT t.home_site, t.thread_id, t.input_snapshot
+                     FROM turn_attempts a
+                     JOIN turns t ON t.id = a.turn_id
+                     WHERE a.site_id = $1 AND a.id = $2",
+                )
+                .bind(self.site_id())
+                .bind(attempt_id.hyphenated().to_string())
+                .fetch_optional(self.db.pool())
+                .await?;
+                if let Some(mr) = meta_row {
+                    let snap: InputSnapshot =
+                        serde_json::from_str(&mr.try_get::<String, _>("input_snapshot")?)
+                            .map_err(|e| FedError::Internal(e.into()))?;
+                    let is_eph = snap
+                        .payload
+                        .metadata
+                        .get("wake_mode")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_ephemeral_wake_mode);
+                    if !is_eph {
+                        let tref = ThreadRef {
+                            home_site: mr.try_get("home_site")?,
+                            thread_id: mr.try_get("thread_id")?,
+                        };
+                        Some(
+                            self.prepare_completed_attachments(attempt_id, &tref, final_text)
+                                .await?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut wake_to_admit: Option<ThreadRef> = None;
+        let mut notify_outbox = false;
+        let mut remote_summary_submit: Option<(ThreadRef, String, String, Option<String>)> = None;
+
+        let mut tx = self.db.begin_write().await?;
+        let (_, expired_harnesses) = self
+            .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
+            .await?;
+
+        let arow = sqlx::query(
+            "SELECT a.turn_id, a.worker_instance_id, a.harness, a.status, a.lease_expires_at,
+                    a.last_checkpoint_seq, a.last_checkpoint_hash, a.claimed_session_id, a.session_id,
+                    t.home_site, t.thread_id, t.wake_id, t.membership_id, t.conversation_address,
+                    t.current_attempt_id, t.cancel_requested_at, t.cancel_reason, t.input_snapshot,
+                    t.context_cursor_after, t.snapshot_revision
+             FROM turn_attempts a
+             JOIN turns t ON t.id = a.turn_id
              WHERE a.site_id = $1 AND a.id = $2",
         )
         .bind(self.site_id())
-        .bind(&attempt_id_str)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let att_worker_id: String = att_row.get(1);
-        let att_worker_instance = parse_uuid(att_row.get::<&str, _>(2))?;
-        let att_harness: String = att_row.get(3);
-        let att_status: String = att_row.get(4);
-        let mut att_lease_ms: i64 = att_row.get(5);
-        let att_last_seq = att_row.get::<i64, _>(6) as u64;
-        let att_last_hash: String = att_row.get(7);
-        let att_claimed_sid: String = att_row.get(8);
-        let mut att_sid: String = att_row.get(9);
-        let current_attempt_id = att_row
-            .get::<Option<String>, _>(10)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let turn_status: String = att_row.get(11);
-        let conv_addr = Address::from_str(att_row.get::<&str, _>(12))?;
-        let request_id = att_row
-            .get::<Option<String>, _>(13)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let origin_site: String = att_row.get(14);
-        let origin_message_id: String = att_row.get(15);
-        let snap: InputSnapshot =
-            serde_json::from_str(att_row.get::<&str, _>(16)).map_err(anyhow::Error::from)?;
-        let cancel_requested_at: Option<i64> = att_row.get(17);
-        let cancel_reason: Option<String> = att_row.get(18);
-
-        if current_attempt_id != Some(attempt_id) {
-            return Err(FedError::conflict(
-                "Attempt is fenced: no longer the active attempt for this turn",
-            ));
-        }
-
-        // Sole-owner HarnessWorkerLease check (deliberately omits lease_expires_at > now so sole owner can self-heal).
-        if let Some(reg_inst) = sqlx::query_scalar::<_, String>(
-            "SELECT worker_instance_id FROM fed_harness_worker_leases WHERE site_id = $1 AND harness = $2",
-        )
-        .bind(self.site_id())
-        .bind(&att_harness)
+        .bind(attempt_id.hyphenated().to_string())
         .fetch_optional(&mut *tx)
         .await?
-            && reg_inst != att_worker_instance.hyphenated().to_string()
-        {
-            return Err(FedError::conflict(
-                "Attempt fenced: another worker instance owns this harness",
-            ));
+        .ok_or_else(|| FedError::NotFound(format!("Attempt '{attempt_id}' not found")))?;
+
+        let turn_id = parse_uuid(&arow.try_get::<String, _>("turn_id")?)?;
+        let cur_att_id: Option<String> = arow.try_get("current_attempt_id")?;
+        if cur_att_id.as_deref() != Some(&attempt_id.hyphenated().to_string()) {
+            return Err(FedError::conflict("Attempt has been superseded"));
         }
 
-        let conv = load_agent_by_identity_any_status_tx(&mut *tx, self.site_id(), &conv_addr)
-            .await?
-            .ok_or_else(|| FedError::conflict("Agent account no longer exists"))?;
+        let att_worker_inst: String = arow.try_get("worker_instance_id")?;
+        let att_status: String = arow.try_get("status")?;
+        let last_seq: i64 = arow.try_get("last_checkpoint_seq")?;
+        let last_hash: String = arow.try_get("last_checkpoint_hash")?;
+        let claimed_sid: String = arow.try_get("claimed_session_id")?;
+        let cur_sid: String = arow.try_get("session_id")?;
+        let lease_exp = ms_to_dt(arow.try_get("lease_expires_at")?);
+        let cancel_requested = arow.try_get::<Option<i64>, _>("cancel_requested_at")?.is_some();
+        let cancel_reason: Option<String> = arow.try_get("cancel_reason")?;
+        let thread = ThreadRef {
+            home_site: arow.try_get("home_site")?,
+            thread_id: arow.try_get("thread_id")?,
+        };
+        let wake_id = parse_uuid(&arow.try_get::<String, _>("wake_id")?)?;
+        let wake_id_str = wake_id.hyphenated().to_string();
+        let target_mid: String = arow.try_get("membership_id")?;
+        let conv_addr_str: String = arow.try_get("conversation_address")?;
+        let harness: String = arow.try_get("harness")?;
+        let cursor_after: i64 = arow.try_get("context_cursor_after")?;
+        let snapshot_rev: i64 = arow.try_get("snapshot_revision")?;
+        let snapshot: InputSnapshot =
+            serde_json::from_str(&arow.try_get::<String, _>("input_snapshot")?)
+                .map_err(|e| FedError::Internal(e.into()))?;
 
-        match &req {
-            CheckpointRequest::Running { checkpoint_seq, .. } => {
-                if *checkpoint_seq == 0 {
-                    if !matches!(att_status.as_str(), "claimed" | "running")
-                        || !matches!(turn_status.as_str(), "claimed" | "running")
-                        || now_ms >= att_lease_ms
-                    {
-                        return Err(FedError::conflict(
-                            "Claimed attempt expired or is not in claimable state for seq=0",
-                        ));
-                    }
-                } else if !matches!(att_status.as_str(), "running" | "expired_reconciling")
-                    || !matches!(turn_status.as_str(), "running" | "reconciling")
-                {
-                    return Err(FedError::conflict(
-                        "Attempt is not in running or reconciling state",
-                    ));
-                }
-            }
-            CheckpointRequest::SessionLost { .. } => {
-                if !matches!(att_status.as_str(), "claimed" | "running")
-                    || !matches!(turn_status.as_str(), "claimed" | "running")
-                    || now_ms >= att_lease_ms
-                    || att_last_seq != 0
-                {
-                    return Err(FedError::conflict(
-                        "session_lost requires an active un-checkpointed attempt",
-                    ));
-                }
-            }
-            CheckpointRequest::Completed { .. }
-            | CheckpointRequest::Failed { .. }
-            | CheckpointRequest::Cancelled { .. } => {
-                if att_status == "claimed" {
-                    if matches!(req, CheckpointRequest::Completed { .. })
-                        || turn_status != "claimed"
-                        || now_ms >= att_lease_ms
-                    {
-                        return Err(FedError::conflict(
-                            "Cannot commit completed or expired claimed attempt before running",
-                        ));
-                    }
-                } else if !(matches!(att_status.as_str(), "running" | "expired_reconciling")
-                    && matches!(turn_status.as_str(), "running" | "reconciling"))
-                {
-                    return Err(FedError::conflict(
-                        "Attempt is not in running or reconciling state for terminal commit",
-                    ));
-                }
-            }
-        }
-
-        // 3. Monotonic sequence check.
-        let req_seq = req.checkpoint_seq();
-        if req_seq < att_last_seq || req_seq > att_last_seq + 1 {
-            return Err(FedError::BadRequest(format!(
-                "Out-of-order checkpoint_seq {req_seq} (last_checkpoint_seq={att_last_seq})"
-            )));
-        }
-
-        // Branch A: Same-sequence replay, idle heartbeat, or initial seq=0 claimed -> running.
-        if req_seq == att_last_seq {
-            if let CheckpointRequest::Running {
-                lease_seconds,
-                acked_steer_seq,
-                session_id,
-                raw_frames,
-                status_events,
-                usage,
-                ..
-            } = &req
-            {
-                let is_dup_replay = att_last_seq >= 1 && raw_hash == att_last_hash;
-                let has_usage = usage.as_ref().is_some_and(|u| !u.is_empty());
-                let is_idle_or_start = raw_frames.is_empty()
-                    && status_events.is_empty()
-                    && !has_usage
-                    && session_id == &att_sid;
-                if is_dup_replay || is_idle_or_start {
-                    if matches!(att_status.as_str(), "claimed" | "expired_reconciling") {
-                        sqlx::query("UPDATE fed_turn_attempts SET status = 'running' WHERE id = $1")
-                            .bind(&attempt_id_str)
-                            .execute(&mut *tx)
-                            .await?;
-                        sqlx::query(
-                            "UPDATE fed_turns SET status = 'running', updated_at = $2 WHERE id = $1",
-                        )
-                        .bind(&turn_id_str)
-                        .bind(now_ms)
-                        .execute(&mut *tx)
-                        .await?;
-                        if let Some(upd) = self
-                            .load_run_update_for_turn_tx(&mut *tx, turn_id)
-                            .await?
-                        {
-                            effects.push_run_update(upd);
-                        }
-                    }
-                    let new_lease = now + ChronoDuration::seconds((*lease_seconds).clamp(1, 3600));
-                    att_lease_ms = dt_to_ms(new_lease);
-                    sqlx::query(
-                        "UPDATE fed_turn_attempts SET lease_expires_at = $2 WHERE id = $1",
-                    )
-                    .bind(&attempt_id_str)
-                    .bind(att_lease_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    let hold_until =
-                        new_lease.max(now + ChronoDuration::seconds(CLAIM_HOLD_MARGIN_SECS));
-                    self.extend_harness_worker_lease_if_owned_tx(
-                        &mut *tx,
-                        &att_harness,
-                        att_worker_instance,
-                        Some(&att_worker_id),
-                        hold_until,
-                        now,
-                    )
-                    .await?;
-                    let steers = self
-                        .acknowledge_and_fetch_steers_tx(
-                            &mut *tx,
-                            attempt_id,
-                            *acked_steer_seq,
-                            now,
-                        )
-                        .await?;
-                    effects.refresh_deadline = true;
-                    tx.commit().await?;
-                    effects.apply(self);
-                    return Ok(CheckpointResponse {
-                        attempt_id,
-                        turn_id,
-                        state: "running".into(),
-                        last_checkpoint_seq: att_last_seq,
-                        lease_expires_at: new_lease,
-                        cancel_requested: cancel_requested_at.is_some(),
-                        cancel_reason,
-                        steers,
-                    });
-                }
-            }
-            if att_last_seq == 0 {
-                return Err(FedError::BadRequest(
-                    "checkpoint_seq=0 is reserved strictly for claimed->running with raw_frames=[] and unchanged session_id".into(),
-                ));
-            }
-            return Err(FedError::conflict(
-                "Conflicting data or state reusing committed checkpoint_seq",
-            ));
-        }
-
-        // Branch B: New in-flight frame/session update (req_seq == att_last_seq + 1).
-        if let CheckpointRequest::Running {
-            checkpoint_seq,
-            lease_seconds,
-            acked_steer_seq,
-            session_id,
-            raw_frames,
-            status_events,
-            usage,
-        } = &req
-        {
-            let existing_sid = non_empty_trimmed(Some(att_sid.as_str()))
-                .or_else(|| non_empty_trimmed(Some(conv.harness_binding.session_id.as_str())));
-            let incoming_sid = session_id.trim();
-            let has_usage = usage.as_ref().is_some_and(|u| !u.is_empty());
-            if (raw_frames.is_empty()
-                && status_events.is_empty()
-                && !has_usage
-                && (incoming_sid.is_empty() || incoming_sid == att_sid))
-                || (existing_sid.is_some() && incoming_sid.is_empty())
-                || (existing_sid.is_some() && existing_sid != Some(incoming_sid))
-            {
-                return Err(FedError::BadRequest(
-                    "Invalid or conflicting session_id on running checkpoint".into(),
-                ));
-            }
-
-            if att_status == "expired_reconciling" {
-                sqlx::query("UPDATE fed_turn_attempts SET status = 'running' WHERE id = $1")
-                    .bind(&attempt_id_str)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("UPDATE fed_turns SET status = 'running', updated_at = $2 WHERE id = $1")
-                    .bind(&turn_id_str)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                if let Some(upd) = self
-                    .load_run_update_for_turn_tx(&mut *tx, turn_id)
-                    .await?
-                {
-                    effects.push_run_update(upd);
-                }
-            }
-
-            let new_lease = now + ChronoDuration::seconds((*lease_seconds).clamp(1, 3600));
-            let new_lease_ms = dt_to_ms(new_lease);
-            if !incoming_sid.is_empty() {
-                att_sid = incoming_sid.to_owned();
-                if conv.harness_binding.session_id.is_empty() {
-                    let mut updated_binding = conv.harness_binding.clone();
-                    updated_binding.session_id = incoming_sid.to_owned();
-                    let binding_json = to_json(&updated_binding)?;
-                    sqlx::query(
-                        "UPDATE fed_correspondents
-                         SET harness_binding = $3, updated_at = $4
-                         WHERE site_id = $1 AND address = $2",
-                    )
-                    .bind(self.site_id())
-                    .bind(conv.address.as_canonical())
-                    .bind(&binding_json)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-
+        // Mark acknowledged steers as delivered.
+        if acked_steer_seq > 0 {
             sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET lease_expires_at = $2, last_checkpoint_seq = $3,
-                     last_checkpoint_hash = $4, session_id = $5
-                 WHERE id = $1",
+                "UPDATE turn_steers SET delivered_at = COALESCE(delivered_at, $3)
+                 WHERE attempt_id = $1 AND steer_seq <= $2",
             )
-            .bind(&attempt_id_str)
-            .bind(new_lease_ms)
-            .bind(*checkpoint_seq as i64)
-            .bind(&raw_hash)
-            .bind(&att_sid)
+            .bind(attempt_id.hyphenated().to_string())
+            .bind(acked_steer_seq as i64)
+            .bind(now_ms)
             .execute(&mut *tx)
             .await?;
+        }
 
-            let hold_until = new_lease.max(now + ChronoDuration::seconds(CLAIM_HOLD_MARGIN_SECS));
-            self.extend_harness_worker_lease_if_owned_tx(
-                &mut *tx,
-                &att_harness,
-                att_worker_instance,
-                Some(&att_worker_id),
-                hold_until,
-                now,
-            )
-            .await?;
-
-            if !raw_frames.is_empty() {
-                let (first_seq, last_seq) = self
-                    .append_turn_frames_tx(&mut *tx, attempt_id, raw_frames, now_ms)
-                    .await?;
-                if let Some((thread_id, project_id, run_id)) = self
-                    .load_run_ids_for_turn_tx(&mut *tx, turn_id)
-                    .await?
-                {
-                    effects.studio_events.push((
-                        "run_frames".to_owned(),
-                        Some(thread_id),
-                        project_id,
-                        json!({
-                            "runId": run_id,
-                            "turnId": turn_id,
-                            "attemptId": attempt_id,
-                            "harness": att_harness,
-                            "firstFrameSeq": first_seq,
-                            "lastFrameSeq": last_seq,
-                            "rawFrames": raw_frames,
-                        }),
-                    ));
-                }
-            }
-
-            let effective_usage = usage
-                .as_ref()
-                .filter(|u| !u.is_empty())
-                .cloned()
-                .or_else(|| extract_usage_from_raw_frames(raw_frames));
-            let usage_upd = if let Some(ref u) = effective_usage {
-                self.apply_run_usage_tx(&mut *tx, turn_id, u, !status_events.is_empty())
-                    .await?
-            } else {
-                None
-            };
-
-            let status_upd = if !status_events.is_empty() {
-                self.apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, status_events, now, false)
-                    .await?
-            } else {
-                None
-            };
-            if let Some(upd) = status_upd.or(usage_upd) {
-                effects.push_run_update(upd);
-            }
-
+        // Exact replay check BEFORE terminal/lease checks (handles retries after response loss).
+        if seq == (last_seq as u64) && !last_hash.is_empty() && req_hash == last_hash {
             let steers = self
-                .acknowledge_and_fetch_steers_tx(&mut *tx, attempt_id, *acked_steer_seq, now)
+                .load_unacked_steers_tx(&mut *tx, attempt_id, acked_steer_seq)
                 .await?;
-            effects.refresh_deadline = true;
             tx.commit().await?;
-            effects.apply(self);
+            for h in expired_harnesses {
+                self.notify_turn_queued_for_harness(&h);
+            }
             return Ok(CheckpointResponse {
                 attempt_id,
                 turn_id,
-                state: "running".into(),
-                last_checkpoint_seq: *checkpoint_seq,
-                lease_expires_at: new_lease,
-                cancel_requested: cancel_requested_at.is_some(),
+                state: att_status,
+                last_checkpoint_seq: last_seq as u64,
+                lease_expires_at: lease_exp,
+                cancel_requested,
                 cancel_reason,
                 steers,
             });
         }
 
-        // Branch C: Terminal commit ("completed" | "failed" | "cancelled") at seq == last_checkpoint_seq + 1.
-        let is_completed_req = matches!(req, CheckpointRequest::Completed { .. });
-        let req_state_str = req.state_str();
-        match req {
-            CheckpointRequest::Completed {
-                checkpoint_seq,
-                acked_steer_seq,
-                harness_binding,
-                raw_frames,
-                status_events,
-                usage,
-                final_text,
-                summary,
-            }
-            | CheckpointRequest::Failed {
-                checkpoint_seq,
-                acked_steer_seq,
-                harness_binding,
-                raw_frames,
-                status_events,
-                usage,
-                final_text,
-                summary,
-            }
-            | CheckpointRequest::Cancelled {
-                checkpoint_seq,
-                acked_steer_seq,
-                harness_binding,
-                raw_frames,
-                status_events,
-                usage,
-                final_text,
-                summary,
-            } => {
-                if harness_binding.harness != conv.harness_binding.harness {
-                    return Err(FedError::BadRequest(format!(
-                        "Harness mismatch: expected '{}', got '{}'",
-                        conv.harness_binding.harness, harness_binding.harness
-                    )));
-                }
-                let existing_sid = non_empty_trimmed(Some(att_sid.as_str()))
-                    .or_else(|| non_empty_trimmed(Some(conv.harness_binding.session_id.as_str())));
-                let incoming_sid = harness_binding.session_id.trim();
-                if is_completed_req && incoming_sid.is_empty() {
-                    return Err(FedError::BadRequest(
-                        "Completed turn MUST bind a non-empty native session_id".into(),
-                    ));
-                }
-                if let Some(ex) = existing_sid
-                    && !incoming_sid.is_empty()
-                    && incoming_sid != ex
-                {
-                    return Err(FedError::BadRequest(
-                        "Cannot silently rebind existing session_id; use session_lost".into(),
-                    ));
-                }
-                let final_sid = if !incoming_sid.is_empty() {
-                    incoming_sid.to_owned()
-                } else {
-                    existing_sid.unwrap_or("").to_owned()
-                };
-                let final_binding = HarnessBinding {
-                    session_id: final_sid.clone(),
-                    harness: conv.harness_binding.harness.clone(),
-                    worker_id: harness_binding.worker_id.clone(),
-                    permission: harness_binding.permission.clone(),
-                };
+        // Reject writes to already-terminal attempts.
+        if matches!(
+            att_status.as_str(),
+            "completed" | "failed" | "cancelled" | "session_lost" | "uncertain" | "expired_requeued"
+        ) {
+            return Err(FedError::conflict(format!(
+                "Attempt '{attempt_id}' is already terminal ('{att_status}')"
+            )));
+        }
 
-                let was_unstarted = att_status == "claimed" && att_last_seq == 0;
-                if !raw_frames.is_empty() {
-                    let (first_seq, last_seq) = self
-                        .append_turn_frames_tx(&mut *tx, attempt_id, &raw_frames, now_ms)
-                        .await?;
-                    if let Some((thread_id, project_id, run_id)) = self
-                        .load_run_ids_for_turn_tx(&mut *tx, turn_id)
-                        .await?
-                    {
-                        effects.studio_events.push((
-                            "run_frames".to_owned(),
-                            Some(thread_id),
-                            project_id,
-                            json!({
-                                "runId": run_id,
-                                "turnId": turn_id,
-                                "attemptId": attempt_id,
-                                "harness": att_harness,
-                                "firstFrameSeq": first_seq,
-                                "lastFrameSeq": last_seq,
-                                "rawFrames": raw_frames,
-                            }),
+        // Enforce live harness_worker_leases owner (including expired_reconciling recovery at seq >= 1).
+        let owner_row = sqlx::query(
+            "SELECT worker_instance_id, lease_expires_at FROM harness_worker_leases
+             WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
+        )
+        .bind(self.site_id())
+        .bind(&harness)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let owner_ok = match owner_row {
+            Some(ref r) => {
+                let owner_inst: String = r.try_get("worker_instance_id")?;
+                let owner_exp: i64 = r.try_get("lease_expires_at")?;
+                owner_inst == att_worker_inst && owner_exp > now_ms
+            }
+            None => false,
+        };
+        if !owner_ok && !(att_status == "expired_reconciling" && seq >= 1) {
+            return Err(FedError::conflict(
+                "Worker instance no longer owns harness lease",
+            ));
+        }
+
+        let wake_mode = snapshot
+            .payload
+            .metadata
+            .get("wake_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("thread_wake")
+            .to_owned();
+        let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
+
+        // Enforce immutable harness binding on non-ephemeral checkpoints.
+        if let CheckpointRequest::Completed { harness_binding, .. }
+        | CheckpointRequest::Failed { harness_binding, .. }
+        | CheckpointRequest::Cancelled { harness_binding, .. } = &req
+        {
+            if !harness_binding.harness.is_empty()
+                && !harness_binding.harness.eq_ignore_ascii_case(&harness)
+            {
+                return Err(FedError::conflict("Cannot change bound harness"));
+            }
+            if !is_ephemeral
+                && !cur_sid.is_empty()
+                && !harness_binding.session_id.trim().is_empty()
+                && harness_binding.session_id.trim() != cur_sid
+            {
+                return Err(FedError::conflict(
+                    "Cannot change already-bound native session_id",
+                ));
+            }
+        }
+
+        let raw_outcome = req.state_str();
+        let (resp_state, resp_seq, resp_exp) = match req {
+            CheckpointRequest::Running {
+                checkpoint_seq,
+                lease_seconds,
+                session_id,
+                raw_frames,
+                status_events,
+                ..
+            } => {
+                let new_exp = now + ChronoDuration::seconds(lease_seconds.clamp(1, 3600));
+                let final_exp = if new_exp > lease_exp { new_exp } else { lease_exp };
+                let final_exp_ms = dt_to_ms(final_exp);
+
+                // Seq=0 start barrier moves claimed -> running and advances agent context cursor (Finding 8, 26).
+                if checkpoint_seq == 0 && att_status == "claimed" {
+                    if !raw_frames.is_empty() {
+                        return Err(FedError::BadRequest(
+                            "seq=0 start barrier must not contain raw_frames".into(),
                         ));
                     }
-                }
-
-                let effective_state = if cancel_requested_at.is_some() {
-                    "cancelled"
-                } else {
-                    req_state_str
-                };
-                let binding_json = to_json(&final_binding)?;
-                sqlx::query(
-                    "UPDATE fed_correspondents
-                     SET harness_binding = $3, last_harness = $4, updated_at = $5
-                     WHERE site_id = $1 AND address = $2",
-                )
-                .bind(self.site_id())
-                .bind(conv.address.as_canonical())
-                .bind(&binding_json)
-                .bind(&conv.harness_binding.harness)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?;
-
-                let _ = self
-                    .acknowledge_and_fetch_steers_tx(&mut *tx, attempt_id, acked_steer_seq, now)
-                    .await?;
-
-                sqlx::query(
-                    "UPDATE fed_turn_attempts
-                     SET status = $2, last_checkpoint_seq = $3, last_checkpoint_hash = $4,
-                         session_id = $5, agent_token_hash = NULL, finished_at = $6
-                     WHERE id = $1",
-                )
-                .bind(&attempt_id_str)
-                .bind(effective_state)
-                .bind(checkpoint_seq as i64)
-                .bind(&raw_hash)
-                .bind(&final_sid)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?;
-
-                let summary_text = if !summary.trim().is_empty() {
-                    summary.clone()
-                } else if effective_state == "cancelled" {
-                    cancel_reason
-                        .clone()
-                        .unwrap_or_else(|| "Cancelled".to_owned())
-                } else {
-                    truncate_valid_utf8(&final_text, 16 * 1024)
-                };
-
-                sqlx::query(
-                    "UPDATE fed_turns
-                     SET status = $2, current_attempt_id = NULL,
-                         outcome_summary = $3, finished_at = $4, updated_at = $4
-                     WHERE id = $1",
-                )
-                .bind(&turn_id_str)
-                .bind(effective_state)
-                .bind(&summary_text)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?;
-
-                if !status_events.is_empty() {
-                    let _ = self
-                        .apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, &status_events, now, true)
-                        .await?;
-                }
-
-                let effective_usage = usage
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| extract_usage_from_raw_frames(&raw_frames));
-                if let Some(ref u) = effective_usage {
-                    let _ = self.apply_run_usage_tx(&mut *tx, turn_id, u, true).await?;
-                }
-
-                if effective_state == "completed" {
-                    let (candidate_text, imported_blobs, staging_warnings) =
-                        if let Some(mut staged) = staged_artifacts.take() {
-                            let imported = publish_staged_blobs(
-                                &self.blobs,
-                                &mut staged.stage,
-                                self.config.max_blob_bytes,
-                            )
-                            .await?;
-                            store_attachments_tx(&mut *tx, self.site_id(), &imported).await?;
-                            (staged.rewritten_text, imported, staged.warnings)
-                        } else {
-                            (final_text.clone(), Vec::new(), Vec::new())
-                        };
-
-                    self.publish_completed_turn_outputs_tx(
-                        &mut *tx,
-                        turn_id,
-                        &conv,
-                        &snap,
-                        request_id,
-                        &origin_site,
-                        &origin_message_id,
-                        &candidate_text,
-                        &imported_blobs,
-                        &staging_warnings,
-                        now,
-                        &mut effects,
-                    )
-                    .await?;
-                } else {
-                    if was_unstarted {
-                        self.rollback_unstarted_turn_context_tx(
-                            &mut *tx,
-                            turn_id,
-                            &snap,
-                            &conv.address,
-                            now,
-                            effective_state == "failed",
-                        )
-                        .await?;
-                    }
-                    if let Some(upd) = self
-                        .finalize_active_thread_run_tx(
-                            &mut *tx,
-                            turn_id,
-                            effective_state,
-                            &summary_text,
-                            None,
-                            now,
-                        )
-                        .await?
+                    if !cur_sid.is_empty()
+                        && !session_id.trim().is_empty()
+                        && session_id.trim() != cur_sid
                     {
-                        effects.push_run_update(upd);
+                        return Err(FedError::conflict(
+                            "seq=0 session_id conflicts with bound session_id",
+                        ));
                     }
-                    if request_id.is_some() && !is_studio_turn(&snap) {
-                        let outcome = TurnOutcome::from_str(effective_state)
-                            .unwrap_or(TurnOutcome::Failed);
-                        self.emit_result_status_envelope_tx(
-                            &mut *tx,
-                            turn_id,
-                            outcome,
-                            "",
-                            &[],
-                            now,
-                            &mut effects,
+                    sqlx::query(
+                        "UPDATE turn_attempts
+                         SET status = 'running', lease_expires_at = $2, last_checkpoint_seq = 0, last_checkpoint_hash = $3
+                         WHERE id = $1",
+                    )
+                    .bind(attempt_id.hyphenated().to_string())
+                    .bind(final_exp_ms)
+                    .bind(&req_hash)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE harness_worker_leases
+                         SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
+                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
+                    )
+                    .bind(self.site_id())
+                    .bind(&harness)
+                    .bind(final_exp_ms)
+                    .bind(now_ms)
+                    .bind(&att_worker_inst)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'running', updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(turn_id.hyphenated().to_string())
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    if !is_ephemeral {
+                        sqlx::query(
+                            "UPDATE agents SET context_cursor_seq = MAX(context_cursor_seq, $2),
+                                 context_cursor_revision = MAX(context_cursor_revision, $3)
+                             WHERE site_id = $1 AND address = $4",
                         )
+                        .bind(self.site_id())
+                        .bind(cursor_after)
+                        .bind(snapshot_rev)
+                        .bind(&conv_addr_str)
+                        .execute(&mut *tx)
                         .await?;
                     }
-                }
-
-                let _ = self
-                    .admit_next_turn_with_effects_tx(&mut *tx, &conv.address, now, &mut effects)
+                    ("running".to_owned(), 0u64, final_exp)
+                } else if checkpoint_seq == (last_seq as u64)
+                    && raw_frames.is_empty()
+                    && status_events.is_empty()
+                    && (session_id.is_empty() || session_id == cur_sid)
+                {
+                    // Empty heartbeat extends BOTH attempt and harness lease monotonically.
+                    sqlx::query(
+                        "UPDATE turn_attempts SET lease_expires_at = $2 WHERE id = $1",
+                    )
+                    .bind(attempt_id.hyphenated().to_string())
+                    .bind(final_exp_ms)
+                    .execute(&mut *tx)
                     .await?;
-                effects.refresh_deadline = true;
-                tx.commit().await?;
-                effects.apply(self);
-                return Ok(CheckpointResponse {
-                    attempt_id,
-                    turn_id,
-                    state: effective_state.to_owned(),
-                    last_checkpoint_seq: checkpoint_seq,
-                    lease_expires_at: ms_to_dt(att_lease_ms),
-                    cancel_requested: cancel_requested_at.is_some(),
-                    cancel_reason,
-                    steers: Vec::new(),
-                });
+                    sqlx::query(
+                        "UPDATE harness_worker_leases
+                         SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
+                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
+                    )
+                    .bind(self.site_id())
+                    .bind(&harness)
+                    .bind(final_exp_ms)
+                    .bind(now_ms)
+                    .bind(&att_worker_inst)
+                    .execute(&mut *tx)
+                    .await?;
+                    (att_status.clone(), last_seq as u64, final_exp)
+                } else if checkpoint_seq == (last_seq as u64) + 1 {
+                    let bound_sid = if !session_id.trim().is_empty() && !is_ephemeral {
+                        if !cur_sid.is_empty() && cur_sid != session_id.trim() {
+                            return Err(FedError::conflict(
+                                "Cannot change already-bound native session_id",
+                            ));
+                        }
+                        session_id.trim().to_owned()
+                    } else {
+                        cur_sid.clone()
+                    };
+                    self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
+                        .await?;
+                    self.store_status_events_tx(&mut *tx, attempt_id, &status_events)
+                        .await?;
+                    sqlx::query(
+                        "UPDATE turn_attempts
+                         SET status = 'running', lease_expires_at = $2,
+                             last_checkpoint_seq = $3, last_checkpoint_hash = $4, session_id = $5
+                         WHERE id = $1",
+                    )
+                    .bind(attempt_id.hyphenated().to_string())
+                    .bind(final_exp_ms)
+                    .bind(checkpoint_seq as i64)
+                    .bind(&req_hash)
+                    .bind(&bound_sid)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE harness_worker_leases
+                         SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
+                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
+                    )
+                    .bind(self.site_id())
+                    .bind(&harness)
+                    .bind(final_exp_ms)
+                    .bind(now_ms)
+                    .bind(&att_worker_inst)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'running', updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(turn_id.hyphenated().to_string())
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    if !is_ephemeral && !bound_sid.is_empty() {
+                        let b = HarnessBinding {
+                            session_id: bound_sid,
+                            harness: harness.clone(),
+                            worker_id: String::new(),
+                            permission: snapshot.permission_auth.authorized_perm.clone(),
+                        };
+                        sqlx::query(
+                            "UPDATE agents SET harness_binding_json = $2 WHERE site_id = $1 AND address = $3",
+                        )
+                        .bind(self.site_id())
+                        .bind(to_json(&b)?)
+                        .bind(&conv_addr_str)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    ("running".to_owned(), checkpoint_seq, final_exp)
+                } else if checkpoint_seq == (last_seq as u64) {
+                    return Err(FedError::conflict(
+                        "Conflicting checkpoint payload at current sequence",
+                    ));
+                } else {
+                    return Err(FedError::BadRequest(format!(
+                        "Checkpoint sequence gap: got {checkpoint_seq}, expected {}",
+                        last_seq + 1
+                    )));
+                }
             }
             CheckpointRequest::SessionLost {
                 checkpoint_seq,
@@ -3480,1890 +2680,1401 @@ impl FederationEngine {
                 summary,
                 ..
             } => {
-                if att_claimed_sid.is_empty() || lost_session_id != att_claimed_sid {
-                    return Err(FedError::BadRequest(
-                        "session_lost requires matching non-empty claimed_session_id".into(),
+                // Strictly seq=1, unexpired, no prior data checkpoint, matching claimed nonempty session_id, <= 1 recovery.
+                if checkpoint_seq != 1
+                    || last_seq != 0
+                    || claimed_sid.is_empty()
+                    || lost_session_id.trim() != claimed_sid
+                    || snapshot.session_recovery_count >= 1
+                    || is_ephemeral
+                    || lease_exp <= now
+                {
+                    return Err(FedError::conflict(
+                        "session_lost not eligible for this attempt",
                     ));
                 }
-                let resp = self
-                    .recover_lost_session_tx(
-                        &mut *tx,
-                        attempt_id,
-                        turn_id,
-                        &conv,
-                        &snap,
-                        request_id,
-                        checkpoint_seq,
-                        &raw_hash,
-                        &summary,
-                        cancel_requested_at,
-                        cancel_reason.as_deref(),
-                        att_lease_ms,
-                        now,
-                        &mut effects,
+                if cancel_requested {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'cancelled', agent_token_hash = NULL,
+                             last_checkpoint_seq = 1, last_checkpoint_hash = $2, finished_at = $3
+                         WHERE id = $1",
                     )
+                    .bind(attempt_id.hyphenated().to_string())
+                    .bind(&req_hash)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
                     .await?;
-                tx.commit().await?;
-                effects.apply(self);
-                return Ok(resp);
-            }
-            CheckpointRequest::Running { .. } => unreachable!(),
-        }
-    }
+                    sqlx::query(
+                        "UPDATE turns SET status = 'cancelled', finished_at = $2, updated_at = $2 WHERE id = $1",
+                    )
+                    .bind(turn_id.hyphenated().to_string())
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    ("cancelled".to_owned(), 1u64, lease_exp)
+                } else {
+                    sqlx::query(
+                        "UPDATE turn_attempts SET status = 'session_lost', agent_token_hash = NULL,
+                             last_checkpoint_seq = 1, last_checkpoint_hash = $2, finished_at = $3
+                         WHERE id = $1",
+                    )
+                    .bind(attempt_id.hyphenated().to_string())
+                    .bind(&req_hash)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE turns SET status = 'session_lost', outcome_summary = $2,
+                             finished_at = $3, updated_at = $3 WHERE id = $1",
+                    )
+                    .bind(turn_id.hyphenated().to_string())
+                    .bind(&summary)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
 
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_lost_session_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        attempt_id: Uuid,
-        turn_id: Uuid,
-        old_agent: &AgentRecord,
-        snap: &InputSnapshot,
-        request_id: Option<Uuid>,
-        checkpoint_seq: u64,
-        raw_hash: &str,
-        summary: &str,
-        cancel_requested_at: Option<i64>,
-        cancel_reason: Option<&str>,
-        att_lease_ms: i64,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<CheckpointResponse> {
-        let now_ms = dt_to_ms(now);
-        let now_iso = now.to_rfc3339();
-        let attempt_id_str = attempt_id.hyphenated().to_string();
-        let turn_id_str = turn_id.hyphenated().to_string();
+                    let old_agent = sqlx::query(
+                        "SELECT name, display_name, worker_address, harness, model,
+                                reasoning_effort, sandbox_mode, permission_policy_version,
+                                creator_address, account_slot_id
+                         FROM agents WHERE site_id = $1 AND address = $2",
+                    )
+                    .bind(self.site_id())
+                    .bind(&conv_addr_str)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let Some(oa) = old_agent else {
+                        return Err(FedError::conflict(
+                            "Agent record missing for session_lost recovery",
+                        ));
+                    };
+                    let oa_name: String = oa.try_get("name")?;
+                    let oa_display: String = oa.try_get("display_name")?;
+                    let oa_worker: String = oa.try_get("worker_address")?;
+                    let oa_harness: String = oa.try_get("harness")?;
+                    let oa_model: String = oa.try_get("model")?;
+                    let oa_effort: String = oa.try_get("reasoning_effort")?;
+                    let oa_sandbox: String = oa.try_get("sandbox_mode")?;
+                    let oa_pver: i64 = oa.try_get("permission_policy_version")?;
+                    let oa_creator: String = oa.try_get("creator_address")?;
+                    let oa_slot: String = oa.try_get("account_slot_id")?;
 
-        if cancel_requested_at.is_some() {
-            sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET status = 'cancelled', last_checkpoint_seq = $2, last_checkpoint_hash = $3,
-                     agent_token_hash = NULL, finished_at = $4
-                 WHERE id = $1",
-            )
-            .bind(&attempt_id_str)
-            .bind(checkpoint_seq as i64)
-            .bind(raw_hash)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
+                    sqlx::query(
+                        "UPDATE agents SET archived = 1, retired = 1, archived_at = $3, updated_at = $3
+                         WHERE site_id = $1 AND address = $2",
+                    )
+                    .bind(self.site_id())
+                    .bind(&conv_addr_str)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
 
-            let reason = cancel_reason.unwrap_or("Cancelled");
-            sqlx::query(
-                "UPDATE fed_turns
-                 SET status = 'cancelled', current_attempt_id = NULL,
-                     outcome_summary = $2, finished_at = $3, updated_at = $3
-                 WHERE id = $1",
-            )
-            .bind(&turn_id_str)
-            .bind(reason)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
+                    let new_agent_id = new_uuid_v4();
+                    let new_addr = Address::with_id(&oa_name, &new_agent_id, self.site_id())
+                        .map_err(FedError::Internal)?;
+                    let empty_binding = HarnessBinding {
+                        session_id: String::new(),
+                        harness: oa_harness.clone(),
+                        worker_id: String::new(),
+                        permission: snapshot.permission_auth.authorized_perm.clone(),
+                    };
+                    sqlx::query(
+                        "INSERT INTO agents (
+                            address, site_id, agent_id, name, display_name, home_site, thread_id,
+                            worker_address, harness, model, reasoning_effort, sandbox_mode,
+                            permission_policy_version, permission_updated_at, creator_address,
+                            account_slot_id, harness_binding_json, context_cursor_seq,
+                            context_consumed_seqs_json, context_cursor_revision,
+                            archived, retired, created_at, updated_at
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 0, '[]', 0, 0, 0, $18, $18)",
+                    )
+                    .bind(new_addr.as_canonical())
+                    .bind(self.site_id())
+                    .bind(new_agent_id.hyphenated().to_string())
+                    .bind(&oa_name)
+                    .bind(&oa_display)
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&oa_worker)
+                    .bind(&oa_harness)
+                    .bind(&oa_model)
+                    .bind(&oa_effort)
+                    .bind(&oa_sandbox)
+                    .bind(oa_pver)
+                    .bind(now_ms)
+                    .bind(&oa_creator)
+                    .bind(&oa_slot)
+                    .bind(to_json(&empty_binding)?)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
 
-            self.rollback_unstarted_turn_context_tx(
-                &mut *tx,
-                turn_id,
-                snap,
-                &old_agent.address,
-                now,
-                false,
-            )
-            .await?;
-            if let Some(upd) = self
-                .finalize_active_thread_run_tx(&mut *tx, turn_id, "cancelled", reason, None, now)
-                .await?
-            {
-                effects.push_run_update(upd);
-            }
-            if request_id.is_some() && !is_studio_turn(snap) {
-                self.emit_result_status_envelope_tx(
-                    &mut *tx,
-                    turn_id,
-                    TurnOutcome::Cancelled,
-                    "",
-                    &[],
-                    now,
-                    effects,
-                )
-                .await?;
-            }
-            let _ = self
-                .admit_next_turn_with_effects_tx(&mut *tx, &old_agent.address, now, effects)
-                .await?;
-            effects.refresh_deadline = true;
-            return Ok(CheckpointResponse {
-                attempt_id,
-                turn_id,
-                state: "cancelled".into(),
-                last_checkpoint_seq: checkpoint_seq,
-                lease_expires_at: ms_to_dt(att_lease_ms),
-                cancel_requested: true,
-                cancel_reason: cancel_reason.map(ToOwned::to_owned),
-                steers: Vec::new(),
-            });
-        }
+                    // Copy active standing resource_shares granted to old agent.
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO resource_shares (
+                            id, site_id, resource_address, grantor_address, grantee_address,
+                            policy, expires_at, last_requested_at, request_count, created_at, updated_at
+                         )
+                         SELECT lower(hex(randomblob(16))), site_id, resource_address, grantor_address, $3,
+                                policy, expires_at, last_requested_at, request_count, $4, $4
+                         FROM resource_shares
+                         WHERE site_id = $1 AND LOWER(grantee_address) = LOWER($2)",
+                    )
+                    .bind(self.site_id())
+                    .bind(&conv_addr_str)
+                    .bind(new_addr.as_canonical())
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
 
-        if snap.session_recovery_count >= 1 {
-            sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET status = 'session_lost', last_checkpoint_seq = $2, last_checkpoint_hash = $3,
-                     agent_token_hash = NULL, finished_at = $4
-                 WHERE id = $1",
-            )
-            .bind(&attempt_id_str)
-            .bind(checkpoint_seq as i64)
-            .bind(raw_hash)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
+                    if thread.home_site == self.site_id() {
+                        let old_m = sqlx::query(
+                            "SELECT role, trigger_policy, active FROM thread_memberships
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&target_mid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if let Some(om) = old_m
+                            && om.try_get::<i64, _>("active")? != 0
+                        {
+                            let role_s: String = om.try_get("role")?;
+                            let tpol: String = om.try_get("trigger_policy")?;
+                            let new_mid = new_uuid_v4().to_string();
+                            sqlx::query(
+                                "UPDATE thread_memberships SET active = 0, updated_at = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&target_mid)
+                            .bind(&now_str)
+                            .execute(&mut *tx)
+                            .await?;
+                            sqlx::query(
+                                "INSERT INTO thread_memberships (
+                                    membership_id, site_id, home_site, thread_id, member_address,
+                                    member_site, member_account_id, member_kind, role, trigger_policy,
+                                    active, admitted_revision, created_at, updated_at
+                                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent', $8, $9, 1, 0, $10, $10)",
+                            )
+                            .bind(&new_mid)
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(new_addr.as_canonical())
+                            .bind(&new_addr.site)
+                            .bind(new_agent_id.hyphenated().to_string())
+                            .bind(&role_s)
+                            .bind(&tpol)
+                            .bind(&now_str)
+                            .execute(&mut *tx)
+                            .await?;
 
-            sqlx::query(
-                "UPDATE fed_turns
-                 SET status = 'failed', current_attempt_id = NULL,
-                     outcome_summary = $2, finished_at = $3, updated_at = $3
-                 WHERE id = $1",
-            )
-            .bind(&turn_id_str)
-            .bind(summary)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
+                            // Charge session_recovery_count ONLY to the affected wake (Finding 19).
+                            sqlx::query(
+                                "UPDATE thread_wakes
+                                 SET target_membership_id = $5, target_address = $6,
+                                     status = 'waiting', admitted_turn_id = NULL,
+                                     session_recovery_count = session_recovery_count + 1, updated_at = $7
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&wake_id_str)
+                            .bind(&new_mid)
+                            .bind(new_addr.as_canonical())
+                            .bind(now_ms)
+                            .execute(&mut *tx)
+                            .await?;
 
-            self.rollback_unstarted_turn_context_tx(
-                &mut *tx,
-                turn_id,
-                snap,
-                &old_agent.address,
-                now,
-                true,
-            )
-            .await?;
-            if let Some(upd) = self
-                .finalize_active_thread_run_tx(&mut *tx, turn_id, "failed", summary, None, now)
-                .await?
-            {
-                effects.push_run_update(upd);
-            }
-            if request_id.is_some() && !is_studio_turn(snap) {
-                self.emit_result_status_envelope_tx(
-                    &mut *tx,
-                    turn_id,
-                    TurnOutcome::Failed,
-                    "",
-                    &[],
-                    now,
-                    effects,
-                )
-                .await?;
-            }
-            let _ = self
-                .admit_next_turn_with_effects_tx(&mut *tx, &old_agent.address, now, effects)
-                .await?;
-            effects.refresh_deadline = true;
-            return Ok(CheckpointResponse {
-                attempt_id,
-                turn_id,
-                state: "session_lost".into(),
-                last_checkpoint_seq: checkpoint_seq,
-                lease_expires_at: ms_to_dt(att_lease_ms),
-                cancel_requested: false,
-                cancel_reason: None,
-                steers: Vec::new(),
-            });
-        }
+                            // Transfer other pending wakes WITHOUT incrementing recovery count.
+                            sqlx::query(
+                                "UPDATE thread_wakes
+                                 SET target_membership_id = $5, target_address = $6, updated_at = $7
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                                   AND target_membership_id = $4 AND wake_id != $8
+                                   AND status IN ('held', 'waiting')",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&target_mid)
+                            .bind(&new_mid)
+                            .bind(new_addr.as_canonical())
+                            .bind(now_ms)
+                            .bind(&wake_id_str)
+                            .execute(&mut *tx)
+                            .await?;
 
-        // Recovery-Only Inherit Policy (§1.5.6):
-        // Inserts new_addr BEFORE rekeying children and deleting old_addr.
-        let old_addr_str = old_agent.address.as_canonical();
-        let old_id = old_agent
-            .address
-            .discriminator_id()
-            .unwrap_or_default()
-            .to_owned();
-        let new_id = new_uuid_v4();
-        let new_id_str = new_id.hyphenated().to_string();
-        let new_addr = Address::with_id(&old_agent.name, &new_id, self.site_id())?;
-        let new_addr_str = new_addr.as_canonical();
-        let deleted_addr =
-            deleted_sentinel_address(self.site_id(), &self.public_key_b64())?.as_canonical();
+                            sqlx::query(
+                                "UPDATE threads SET summary_agent = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND summary_agent = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&conv_addr_str)
+                            .bind(new_addr.as_canonical())
+                            .execute(&mut *tx)
+                            .await?;
 
-        // 1. Retire interrupted attempt/turn and re-attribute finished historical records.
-        sqlx::query(
-            "UPDATE fed_turn_attempts
-             SET status = 'session_lost', last_checkpoint_seq = $2, last_checkpoint_hash = $3,
-                 agent_token_hash = NULL, finished_at = $4
-             WHERE id = $1",
-        )
-        .bind(&attempt_id_str)
-        .bind(checkpoint_seq as i64)
-        .bind(raw_hash)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "UPDATE fed_turns
-             SET status = 'session_lost', current_attempt_id = NULL,
-                 outcome_summary = $2, finished_at = $3, updated_at = $3
-             WHERE id = $1",
-        )
-        .bind(&turn_id_str)
-        .bind(summary)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query("UPDATE studio_thread_posts SET author = $2 WHERE author = $1")
-            .bind(&old_addr_str)
-            .bind(&deleted_addr)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE studio_thread_events SET actor = $2 WHERE actor = $1")
-            .bind(&old_addr_str)
-            .bind(&deleted_addr)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "UPDATE studio_approval_history SET approver_address = $2
-             WHERE site_id = $1 AND approver_address = $3",
-        )
-        .bind(self.site_id())
-        .bind(&deleted_addr)
-        .bind(&old_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE fed_turns
-             SET conversation_address = $3
-             WHERE site_id = $1 AND conversation_address = $2
-               AND status IN ('completed', 'failed', 'cancelled', 'session_lost', 'uncertain')",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&deleted_addr)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_thread_runs
-             SET agent = $2
-             WHERE agent = $1
-               AND status IN ('completed', 'failed', 'cancelled', 'session_lost', 'uncertain', 'expired')",
-        )
-        .bind(&old_addr_str)
-        .bind(&deleted_addr)
-        .execute(&mut *tx)
-        .await?;
-
-        // 2. Spawn replacement same-<name> account inheriting workspace_id, policy versions, shares, memberships.
-        let fresh_binding = HarnessBinding {
-            session_id: String::new(),
-            harness: old_agent.harness.clone(),
-            worker_id: String::new(),
-            permission: old_agent.sandbox_mode.clone(),
-        };
-        let fresh_binding_json = to_json(&fresh_binding)?;
-        let ws_id_str = old_agent.workspace_id.hyphenated().to_string();
-
-        sqlx::query(
-            "INSERT INTO fed_correspondents
-                (id, site_id, address, kind, description, capabilities, published,
-                 mailbox_cursor, harness_binding, last_harness, hold_inbound, archived, created_at, updated_at)
-             SELECT $3, site_id, $2, kind, description, capabilities, published,
-                    $4, $5, last_harness, hold_inbound, 0, $6, $6
-             FROM fed_correspondents
-             WHERE site_id = $1 AND address = $7",
-        )
-        .bind(self.site_id())
-        .bind(&new_addr_str)
-        .bind(&new_id_str)
-        .bind(old_agent.mailbox_cursor)
-        .bind(&fresh_binding_json)
-        .bind(now_ms)
-        .bind(&old_addr_str)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO studio_agents
-                (address, site_id, agent_id, name, display_name, worker_address, harness,
-                 workspace_id, model, reasoning_effort, sandbox_mode,
-                 permission_policy_version, permission_updated_at,
-                 creator_address, account_slot_id, origin_thread_id, archived, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 0, $17, $17)",
-        )
-        .bind(&new_addr_str)
-        .bind(self.site_id())
-        .bind(&new_id_str)
-        .bind(&old_agent.name)
-        .bind(&old_agent.display_name)
-        .bind(old_agent.worker_address.as_canonical())
-        .bind(&old_agent.harness)
-        .bind(&ws_id_str)
-        .bind(&old_agent.model)
-        .bind(&old_agent.reasoning_effort)
-        .bind(&old_agent.sandbox_mode)
-        .bind(old_agent.permission_policy_version)
-        .bind(old_agent.permission_updated_at)
-        .bind(&old_agent.creator_address)
-        .bind(&old_agent.account_slot_id)
-        .bind(&old_agent.origin_thread_id)
-        .bind(&now_iso)
-        .execute(&mut *tx)
-        .await?;
-
-        if !old_id.is_empty() {
-            sqlx::query(
-                "INSERT INTO fed_retired_session_aliases (site_id, old_id, target_id)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (site_id, old_id) DO UPDATE SET target_id = excluded.target_id",
-            )
-            .bind(self.site_id())
-            .bind(&old_id)
-            .bind(&new_id_str)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "UPDATE fed_retired_session_aliases
-                 SET target_id = $3
-                 WHERE site_id = $1 AND target_id = $2",
-            )
-            .bind(self.site_id())
-            .bind(&old_id)
-            .bind(&new_id_str)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Rekey AgentPolicy (address + local allow/hold/approvers refs).
-        sqlx::query(
-            "UPDATE studio_cronjobs SET agent_address = $3
-             WHERE site_id = $1 AND agent_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE fed_agent_policies SET agent_address = $3
-             WHERE site_id = $1 AND agent_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-
-        let pol_rows = sqlx::query(
-            "SELECT agent_address, allow_json, hold_json, approvers_json
-             FROM fed_agent_policies WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *tx)
-        .await?;
-        for pr in pol_rows {
-            let pol_addr: String = pr.get(0);
-            let mut allow: Vec<String> = serde_json::from_str(pr.get::<&str, _>(1)).unwrap_or_default();
-            let mut hold: Vec<String> = serde_json::from_str(pr.get::<&str, _>(2)).unwrap_or_default();
-            let mut approvers: Vec<String> = serde_json::from_str(pr.get::<&str, _>(3)).unwrap_or_default();
-            let mut changed = false;
-            for list in [&mut allow, &mut hold, &mut approvers] {
-                for item in list.iter_mut() {
-                    if let Ok(a) = Address::from_str(item)
-                        && a.same_account_id(&old_agent.address)
-                    {
-                        *item = new_addr_str.clone();
-                        changed = true;
+                            let ch = self
+                                .append_home_revision_tx(
+                                    &mut *tx,
+                                    &thread,
+                                    vec![
+                                        RevisionEffect {
+                                            collection: "memberships".into(),
+                                            key: target_mid.clone(),
+                                            value: Value::Null,
+                                        },
+                                        RevisionEffect {
+                                            collection: "memberships".into(),
+                                            key: new_mid.clone(),
+                                            value: json!({
+                                                "membership_id": new_mid,
+                                                "member_address": new_addr.as_canonical(),
+                                                "member_site": new_addr.site,
+                                                "member_account_id": new_agent_id.hyphenated().to_string(),
+                                                "member_kind": "agent",
+                                                "role": role_s,
+                                                "trigger_policy": tpol,
+                                                "active": true,
+                                                "admitted_revision": 0,
+                                                "revoked_revision": null,
+                                                "created_at": now_str,
+                                                "updated_at": now_str,
+                                            }),
+                                        },
+                                    ],
+                                    &[],
+                                )
+                                .await?;
+                            sqlx::query(
+                                "UPDATE thread_memberships SET admitted_revision = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&new_mid)
+                            .bind(ch.revision as i64)
+                            .execute(&mut *tx)
+                            .await?;
+                            sqlx::query(
+                                "UPDATE thread_memberships SET revoked_revision = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&target_mid)
+                            .bind(ch.revision as i64)
+                            .execute(&mut *tx)
+                            .await?;
+                            notify_outbox = true;
+                            wake_to_admit = Some(thread.clone());
+                        } else {
+                            sqlx::query(
+                                "UPDATE thread_wakes SET status = 'failed', final_summary = 'Membership revoked during session_lost recovery', updated_at = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&wake_id_str)
+                            .bind(now_ms)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    } else {
+                        // Remote executing site: persist pending_replacement_json and enqueue /threads/run (Finding 19).
+                        let pending_rep = json!({
+                            "old_address": conv_addr_str,
+                            "old_membership_id": target_mid,
+                            "replacement_address": new_addr.as_canonical(),
+                        });
+                        let run_seq: i64 = sqlx::query_scalar(
+                            "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1,
+                                 pending_replacement_json = $5, updated_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                             RETURNING last_run_seq",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&wake_id_str)
+                        .bind(to_json(&pending_rep)?)
+                        .bind(now_ms)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        let op = ThreadOpPayload {
+                            version: PROTOCOL_VERSION,
+                            operation_id: new_uuid_v4(),
+                            origin_site: self.site_id().to_owned(),
+                            destination_site: thread.home_site.clone(),
+                            thread: thread.clone(),
+                            actor: None,
+                            membership_id: Uuid::parse_str(&target_mid).ok(),
+                            kind: "run".into(),
+                            issued_at: now,
+                            body: json!({
+                                "wake_id": wake_id_str,
+                                "run_seq": run_seq,
+                                "final": false,
+                                "status": "session_lost",
+                                "summary": summary,
+                                "replace_agent_request": {
+                                    "replacement_address": new_addr.as_canonical(),
+                                    "old_address": conv_addr_str,
+                                }
+                            }),
+                        };
+                        self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
+                        notify_outbox = true;
                     }
+                    ("session_lost".to_owned(), 1u64, lease_exp)
                 }
             }
-            if changed {
+            CheckpointRequest::Completed {
+                checkpoint_seq,
+                harness_binding,
+                raw_frames,
+                status_events,
+                final_text,
+                summary,
+                ..
+            }
+            | CheckpointRequest::Failed {
+                checkpoint_seq,
+                harness_binding,
+                raw_frames,
+                status_events,
+                final_text,
+                summary,
+                ..
+            }
+            | CheckpointRequest::Cancelled {
+                checkpoint_seq,
+                harness_binding,
+                raw_frames,
+                status_events,
+                final_text,
+                summary,
+                ..
+            } => {
+                if checkpoint_seq != (last_seq as u64) + 1 {
+                    return Err(FedError::BadRequest(format!(
+                        "Terminal checkpoint sequence mismatch: got {checkpoint_seq}, expected {}",
+                        last_seq + 1
+                    )));
+                }
+                // Reject Completed straight from claimed without seq=0 start barrier (Finding 8).
+                if raw_outcome == "completed" && att_status == "claimed" {
+                    return Err(FedError::conflict(
+                        "Cannot complete attempt before seq=0 start barrier",
+                    ));
+                }
+                let final_state = if cancel_requested {
+                    "cancelled"
+                } else {
+                    raw_outcome
+                };
+
+                self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
+                    .await?;
+                self.store_status_events_tx(&mut *tx, attempt_id, &status_events)
+                    .await?;
                 sqlx::query(
-                    "UPDATE fed_agent_policies
-                     SET allow_json = $3, hold_json = $4, approvers_json = $5
-                     WHERE site_id = $1 AND agent_address = $2",
+                    "UPDATE turn_attempts
+                     SET status = $2, agent_token_hash = NULL, last_checkpoint_seq = $3,
+                         last_checkpoint_hash = $4, session_id = CASE WHEN $5 != '' THEN $5 ELSE session_id END,
+                         finished_at = $6
+                     WHERE id = $1",
                 )
-                .bind(self.site_id())
-                .bind(&pol_addr)
-                .bind(to_json(&allow)?)
-                .bind(to_json(&hold)?)
-                .bind(to_json(&approvers)?)
+                .bind(attempt_id.hyphenated().to_string())
+                .bind(final_state)
+                .bind(checkpoint_seq as i64)
+                .bind(&req_hash)
+                .bind(&harness_binding.session_id)
+                .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
-            }
-        }
-
-        // Rekey shares, directory, thread participants, summary agents, receipts.
-        sqlx::query(
-            "UPDATE fed_resource_shares SET resource_address = $3
-             WHERE site_id = $1 AND resource_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE fed_resource_shares SET grantee_address = $3
-             WHERE site_id = $1 AND grantee_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE fed_directory_resources SET address = $3
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_thread_participants
-             SET address = $2, last_seen_post_seq = 0, consumed_post_seqs = '[]'
-             WHERE address = $1",
-        )
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_threads SET summary_agent = $3
-             WHERE site_id = $1 AND summary_agent = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_user_thread_drafts SET summary_agent = $3
-             WHERE site_id = $1 AND summary_agent = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_thread_post_receipts SET viewer_address = $2 WHERE viewer_address = $1",
-        )
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-
-        // Preserve held/waiting PendingRequests without withdrawal.
-        let live_prs: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM fed_pending_requests
-             WHERE site_id = $1
-               AND status IN ('held', 'waiting')
-               AND COALESCE(conversation_address, target_address) = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .fetch_all(&mut *tx)
-        .await?;
-        for pr_str in live_prs {
-            let pr_id = parse_uuid(&pr_str)?;
-            sqlx::query(
-                "UPDATE fed_pending_requests SET conversation_address = $2, updated_at = $3 WHERE id = $1",
-            )
-            .bind(&pr_str)
-            .bind(&new_addr_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            if self
-                .sync_origin_delivery_and_optional_peer_receipt_tx(
-                    &mut *tx,
-                    pr_id,
-                    true,
-                    Some(&new_addr),
-                    now,
+                sqlx::query(
+                    "UPDATE turns SET status = $2, outcome_summary = $3, finished_at = $4, updated_at = $4
+                     WHERE id = $1",
                 )
-                .await?
-            {
-                effects.notify_outbox = true;
+                .bind(turn_id.hyphenated().to_string())
+                .bind(final_state)
+                .bind(&summary)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+
+                if !is_ephemeral && !harness_binding.session_id.trim().is_empty() {
+                    sqlx::query(
+                        "UPDATE agents SET harness_binding_json = $2 WHERE site_id = $1 AND address = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(to_json(&harness_binding)?)
+                    .bind(&conv_addr_str)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                let is_home = thread.home_site == self.site_id();
+                let mut pub_status = "rejected";
+                let mut produced_seq: Option<i64> = None;
+
+                if final_state == "completed" && !is_ephemeral {
+                    let trimmed = final_text.trim();
+                    let silent = trimmed.is_empty() || trimmed == "[NO_REPLY]";
+                    let (published_text, published_attachments) = if silent {
+                        (String::new(), Vec::new())
+                    } else if let Some((pt, pa)) = prepared_atts {
+                        for att in &pa {
+                            sqlx::query(
+                                "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
+                                 VALUES ($1, $2, $3, $4)",
+                            )
+                            .bind(self.site_id())
+                            .bind(&att.sha256)
+                            .bind(&att.media_type)
+                            .bind(att.size_bytes as i64)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        (pt, pa)
+                    } else {
+                        (final_text.clone(), Vec::new())
+                    };
+
+                    if silent && published_attachments.is_empty() {
+                        pub_status = "silent";
+                        if !is_home {
+                            // Always report silent success to home (Finding 19).
+                            let run_seq: i64 = sqlx::query_scalar(
+                                "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1, updated_at = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                                 RETURNING last_run_seq",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&wake_id_str)
+                            .bind(now_ms)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            let op = ThreadOpPayload {
+                                version: PROTOCOL_VERSION,
+                                operation_id: new_uuid_v4(),
+                                origin_site: self.site_id().to_owned(),
+                                destination_site: thread.home_site.clone(),
+                                thread: thread.clone(),
+                                actor: None,
+                                membership_id: Uuid::parse_str(&target_mid).ok(),
+                                kind: "run".into(),
+                                issued_at: now,
+                                body: json!({
+                                    "wake_id": wake_id_str,
+                                    "run_seq": run_seq,
+                                    "final": true,
+                                    "status": "completed",
+                                    "final_text": "",
+                                    "summary": summary,
+                                    "attachments": [],
+                                }),
+                            };
+                            self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
+                            notify_outbox = true;
+                        }
+                    } else if is_home {
+                        let author = Address::from_str(&conv_addr_str)?;
+                        let trigger_seq = snapshot
+                            .payload
+                            .metadata
+                            .get("post_seq")
+                            .and_then(Value::as_i64);
+                        let hop_depth: i64 = sqlx::query_scalar(
+                            "SELECT hop_depth FROM thread_wakes
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&wake_id_str)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .unwrap_or(0);
+                        match self
+                            .commit_home_post_tx(
+                                &mut *tx,
+                                &thread,
+                                &author,
+                                trigger_seq,
+                                &published_text,
+                                &published_attachments,
+                                Some(&wake_id_str),
+                                (hop_depth + 1) as u32,
+                                false,
+                                None,
+                                vec![],
+                            )
+                            .await
+                        {
+                            Ok((pseq, _rev, _wakes)) => {
+                                produced_seq = Some(pseq);
+                                pub_status = "committed";
+                                notify_outbox = true;
+                            }
+                            Err(_) => {
+                                pub_status = "rejected";
+                            }
+                        }
+                    } else {
+                        pub_status = "pending";
+                        let op_id = new_uuid_v4();
+                        let grant_exp = dt_to_ms(now + ChronoDuration::hours(24));
+                        for att in &published_attachments {
+                            sqlx::query(
+                                "INSERT INTO blob_transfer_grants
+                                 (id, site_id, peer_site_id, home_site, thread_id, operation_id, sha256, expires_at)
+                                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                            )
+                            .bind(new_uuid_v4().hyphenated().to_string())
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(op_id.hyphenated().to_string())
+                            .bind(&att.sha256)
+                            .bind(grant_exp)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        let run_seq: i64 = sqlx::query_scalar(
+                            "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1, updated_at = $5
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                             RETURNING last_run_seq",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&wake_id_str)
+                        .bind(now_ms)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        let op = ThreadOpPayload {
+                            version: PROTOCOL_VERSION,
+                            operation_id: op_id,
+                            origin_site: self.site_id().to_owned(),
+                            destination_site: thread.home_site.clone(),
+                            thread: thread.clone(),
+                            actor: None,
+                            membership_id: Uuid::parse_str(&target_mid).ok(),
+                            kind: "run".into(),
+                            issued_at: now,
+                            body: json!({
+                                "wake_id": wake_id_str,
+                                "run_seq": run_seq,
+                                "final": true,
+                                "status": "completed",
+                                "final_text": published_text,
+                                "summary": summary,
+                                "attachments": published_attachments,
+                            }),
+                        };
+                        self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
+                        notify_outbox = true;
+                    }
+                } else if !is_home && !is_ephemeral {
+                    let run_seq: i64 = sqlx::query_scalar(
+                        "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1, updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                         RETURNING last_run_seq",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id_str)
+                    .bind(now_ms)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let op = ThreadOpPayload {
+                        version: PROTOCOL_VERSION,
+                        operation_id: new_uuid_v4(),
+                        origin_site: self.site_id().to_owned(),
+                        destination_site: thread.home_site.clone(),
+                        thread: thread.clone(),
+                        actor: None,
+                        membership_id: Uuid::parse_str(&target_mid).ok(),
+                        kind: "run".into(),
+                        issued_at: now,
+                        body: json!({
+                            "wake_id": wake_id_str,
+                            "run_seq": run_seq,
+                            "final": true,
+                            "status": final_state,
+                            "final_text": "",
+                            "summary": summary,
+                            "attachments": [],
+                        }),
+                    };
+                    self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
+                    notify_outbox = true;
+                }
+
+                sqlx::query(
+                    "UPDATE thread_wakes
+                     SET status = $5, final_publication_status = $6, final_post_seq = COALESCE($7, final_post_seq),
+                         final_summary = $8, updated_at = $9
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id_str)
+                .bind(final_state)
+                .bind(pub_status)
+                .bind(produced_seq)
+                .bind(&summary)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "UPDATE thread_runs
+                     SET status = $5, publication_status = $6, produced_post_seq = COALESCE($7, produced_post_seq),
+                         summary = CASE WHEN $8 != '' THEN $8 ELSE summary END, finished_at = $9
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id_str)
+                .bind(final_state)
+                .bind(pub_status)
+                .bind(produced_seq)
+                .bind(&summary)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+
+                if is_home {
+                    let _ = self
+                        .record_home_run_update_tx(&mut *tx, &thread, &wake_id_str)
+                        .await;
+                    notify_outbox = true;
+                }
+
+                // Ephemeral summary_refresh & fuse_draft conditional updates (Finding 22).
+                if final_state == "completed" && is_ephemeral {
+                    if wake_mode == "summary_refresh" && !final_text.trim().is_empty() {
+                        let base_ts = snapshot
+                            .payload
+                            .metadata
+                            .get("base_summary_updated_at")
+                            .and_then(Value::as_str);
+                        if is_home {
+                            let updated = sqlx::query(
+                                "UPDATE threads SET summary = $4, summary_updated_at = $5,
+                                     summary_revision = current_revision, summary_post_seq = current_seq
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                                   AND (summary_updated_at IS $6 OR ($6 IS NULL AND summary_updated_at IS NULL))",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(final_text.trim())
+                            .bind(&now_str)
+                            .bind(base_ts)
+                            .execute(&mut *tx)
+                            .await?;
+                            if updated.rows_affected() > 0 {
+                                let meta_val = self
+                                    .build_thread_meta_effect_value_tx(&mut *tx, &thread)
+                                    .await?;
+                                let _ = self
+                                    .append_home_revision_tx(
+                                        &mut *tx,
+                                        &thread,
+                                        vec![RevisionEffect {
+                                            collection: "thread".into(),
+                                            key: "meta".into(),
+                                            value: meta_val,
+                                        }],
+                                        &[],
+                                    )
+                                    .await?;
+                                notify_outbox = true;
+                            }
+                        } else {
+                            remote_summary_submit = Some((
+                                thread.clone(),
+                                target_mid.clone(),
+                                final_text.trim().to_owned(),
+                                base_ts.map(ToOwned::to_owned),
+                            ));
+                        }
+                    } else if wake_mode == "fuse_draft" {
+                        if let (Some(draft_id), Some(draft_ver)) = (
+                            snapshot.payload.metadata.get("draft_id").and_then(Value::as_str),
+                            snapshot.payload.metadata.get("draft_version").and_then(Value::as_i64),
+                        ) {
+                            sqlx::query(
+                                "UPDATE thread_fuse_drafts
+                                 SET draft_markdown = $6, status = 'reviewing', updated_at = $7
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                                   AND id = $4 AND version = $5 AND status = 'drafting'",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(draft_id)
+                            .bind(draft_ver)
+                            .bind(final_text.trim())
+                            .bind(&now_str)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                } else if is_ephemeral && wake_mode == "fuse_draft" && final_state != "completed" {
+                    if let (Some(draft_id), Some(draft_ver)) = (
+                        snapshot.payload.metadata.get("draft_id").and_then(Value::as_str),
+                        snapshot.payload.metadata.get("draft_version").and_then(Value::as_i64),
+                    ) {
+                        sqlx::query(
+                            "UPDATE thread_fuse_drafts
+                             SET status = 'reviewing', error_message = $6, updated_at = $7
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND id = $4 AND version = $5 AND status = 'drafting'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(draft_id)
+                        .bind(draft_ver)
+                        .bind(&summary)
+                        .bind(&now_str)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+
+                wake_to_admit = Some(thread.clone());
+                (final_state.to_owned(), checkpoint_seq, lease_exp)
             }
-        }
-
-        sqlx::query(
-            "UPDATE fed_holds SET target_address = $3
-             WHERE site_id = $1 AND status = 'pending' AND target_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_hold_meta SET recipient = $2
-             WHERE recipient = $1
-               AND hold_id IN (SELECT id FROM fed_holds WHERE site_id = $3 AND status = 'pending')",
-        )
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .bind(self.site_id())
-        .execute(&mut *tx)
-        .await?;
-
-        // Rebind future deliveries (> mailbox_cursor) and deliveries bundled into the interrupted Turn.
-        sqlx::query(
-            "UPDATE fed_mailbox_deliveries
-             SET bound_child_address = $3
-             WHERE site_id = $1
-               AND COALESCE(bound_child_address, local_recipient) = $2
-               AND (seq > $4 OR included_in_turn_id = $5)",
-        )
-        .bind(self.site_id())
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .bind(old_agent.mailbox_cursor)
-        .bind(&turn_id_str)
-        .execute(&mut *tx)
-        .await?;
-
-        // Rebind ALL non-terminal ThreadRuns for old_addr (including pre-admission turn_id == NULL).
-        sqlx::query(
-            "UPDATE studio_thread_runs SET agent = $2
-             WHERE agent = $1 AND status = 'running'",
-        )
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_thread_fuse_drafts SET agent_address = $2
-             WHERE agent_address = $1 AND status IN ('drafting', 'reviewing')",
-        )
-        .bind(&old_addr_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-
-        // Remove retired account rows strictly after all child rekeys complete.
-        sqlx::query("DELETE FROM studio_agents WHERE site_id = $1 AND address = $2")
-            .bind(self.site_id())
-            .bind(&old_addr_str)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM fed_correspondents WHERE site_id = $1 AND address = $2")
-            .bind(self.site_id())
-            .bind(&old_addr_str)
-            .execute(&mut *tx)
-            .await?;
-
-        // 3. Replicate interrupted Turn and re-bind request/receipt/Studio run links.
-        let new_turn_id = new_uuid_v4();
-        let new_turn_id_str = new_turn_id.hyphenated().to_string();
-        let mut new_snapshot = match self
-            .revalidate_turn_execution_metadata_tx(&mut *tx, snap, &new_addr, now)
-            .await?
-        {
-            RevalidateMetadataResult::Ok(s) => s,
-            RevalidateMetadataResult::ParticipantEvicted(_) => snap.clone(),
         };
-        new_snapshot.conversation_address = new_addr.clone();
-        new_snapshot.session_recovery_count = snap.session_recovery_count.saturating_add(1);
-        if let Some(pr_id) = request_id
-            && let Some(raw_ctx) = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT local_studio_ctx FROM fed_pending_requests WHERE id = $1",
-            )
-            .bind(pr_id.hyphenated().to_string())
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten()
-            && let Ok(studio_ctx) = serde_json::from_str::<StudioWakeContext>(&raw_ctx)
-        {
-            let hold_inbound = self
-                .load_agent_config_tx(&mut *tx, &new_addr)
-                .await?
-                .map(|c| c.hold_inbound)
-                .unwrap_or(false);
-            if let Ok((ctx_posts, omitted, collab_note)) = self
-                .select_and_consume_thread_context_tx(
-                    &mut *tx,
-                    &new_addr,
-                    hold_inbound,
-                    &studio_ctx,
-                    now,
-                )
-                .await?
-            {
-                new_snapshot.thread_context = ctx_posts;
-                new_snapshot.omitted_thread_context_count = omitted;
-                new_snapshot.studio_collaboration_note = collab_note;
-            }
-        }
-        let new_snapshot_str = to_json(&new_snapshot)?;
-        let included_seqs_str = to_json(&new_snapshot.included_delivery_seqs)?;
 
-        sqlx::query(
-            "INSERT INTO fed_turns
-                (id, site_id, conversation_address, request_id, origin_site, origin_message_id,
-                 input_snapshot, included_delivery_seqs, mailbox_cursor_after, status, unstarted_requeue_count)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', 0)",
-        )
-        .bind(&new_turn_id_str)
-        .bind(self.site_id())
-        .bind(&new_addr_str)
-        .bind(request_id.map(|u| u.hyphenated().to_string()))
-        .bind(&snap.origin_site)
-        .bind(&snap.origin_message_id)
-        .bind(&new_snapshot_str)
-        .bind(&included_seqs_str)
-        .bind(new_snapshot.mailbox_cursor_after as i64)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "UPDATE fed_mailbox_deliveries
-             SET included_in_turn_id = $2
-             WHERE site_id = $1 AND included_in_turn_id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&new_turn_id_str)
-        .bind(&turn_id_str)
-        .execute(&mut *tx)
-        .await?;
-
-        if let Some(pr_id) = request_id {
-            let pr_str = pr_id.hyphenated().to_string();
-            sqlx::query(
-                "UPDATE fed_pending_requests
-                 SET conversation_address = $2, admitted_turn_id = $3, updated_at = $4
-                 WHERE id = $1",
-            )
-            .bind(&pr_str)
-            .bind(&new_addr_str)
-            .bind(&new_turn_id_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
+        let steers = self
+            .load_unacked_steers_tx(&mut *tx, attempt_id, acked_steer_seq)
             .await?;
-            sqlx::query(
-                "UPDATE fed_mailbox_deliveries
-                 SET bound_child_address = $2
-                 WHERE seq = (SELECT delivery_seq FROM fed_pending_requests WHERE id = $1)",
-            )
-            .bind(&pr_str)
-            .bind(&new_addr_str)
-            .execute(&mut *tx)
-            .await?;
-            if self
-                .sync_origin_delivery_and_optional_peer_receipt_tx(
-                    &mut *tx,
-                    pr_id,
-                    true,
-                    Some(&new_addr),
-                    now,
-                )
-                .await?
-            {
-                effects.notify_outbox = true;
-            }
+
+        if let Some((tref, mid, new_summary, base_ts)) = remote_summary_submit {
+            let op = ThreadOpPayload {
+                version: PROTOCOL_VERSION,
+                operation_id: new_uuid_v4(),
+                origin_site: self.site_id().to_owned(),
+                destination_site: tref.home_site.clone(),
+                thread: tref,
+                actor: Address::from_str(&conv_addr_str).ok(),
+                membership_id: Uuid::parse_str(&mid).ok(),
+                kind: "summary_update".into(),
+                issued_at: now,
+                body: json!({
+                    "summary": new_summary,
+                    "base_summary_updated_at": base_ts,
+                }),
+            };
+            self.enqueue_peer_op_tx(&mut *tx, "/threads/submit", op).await?;
+            notify_outbox = true;
         }
 
-        sqlx::query(
-            "UPDATE studio_thread_runs
-             SET turn_id = $2, agent = $3
-             WHERE turn_id = $1 AND status = 'running'",
-        )
-        .bind(&turn_id_str)
-        .bind(&new_turn_id_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE studio_thread_fuse_drafts
-             SET turn_id = $2, agent_address = $3
-             WHERE turn_id = $1 AND status = 'drafting'",
-        )
-        .bind(&turn_id_str)
-        .bind(&new_turn_id_str)
-        .bind(&new_addr_str)
-        .execute(&mut *tx)
-        .await?;
+        tx.commit().await?;
 
-        if let Some(thread_id) = studio_thread_id_from_snapshot(&new_snapshot) {
-            self.append_thread_event_tx(
-                &mut *tx,
-                &thread_id,
-                &new_addr_str,
-                &format!(
-                    "Recovered lost native session ({old_addr_str} -> {new_addr_str})"
-                ),
-                Some(summary),
-                now,
-            )
-            .await?;
-            if let Some(upd) = self
-                .load_run_update_for_turn_tx(&mut *tx, new_turn_id)
-                .await?
-            {
-                effects.push_run_update(upd);
-            }
+        for h in expired_harnesses {
+            self.notify_turn_queued_for_harness(&h);
         }
+        if notify_outbox {
+            self.notify_outbox();
+        }
+        if wake_to_admit.is_some() {
+            self.notify_wake_admission();
+        }
+        if let Some(tref) = wake_to_admit {
+            let _ = self.admit_waiting_wakes_for_thread(&tref).await;
+        }
+        self.refresh_deadline_timer();
 
-        effects.notify_harness(&old_agent.harness);
-        effects.refresh_deadline = true;
         Ok(CheckpointResponse {
             attempt_id,
             turn_id,
-            state: "session_lost".into(),
-            last_checkpoint_seq: checkpoint_seq,
-            lease_expires_at: ms_to_dt(att_lease_ms),
-            cancel_requested: false,
-            cancel_reason: None,
-            steers: Vec::new(),
+            state: resp_state,
+            last_checkpoint_seq: resp_seq,
+            lease_expires_at: resp_exp,
+            cancel_requested,
+            cancel_reason,
+            steers,
         })
     }
 
-    async fn append_turn_frames_tx(
+    pub(crate) async fn build_thread_meta_effect_value_tx(
         &self,
         tx: &mut SqliteConnection,
-        attempt_id: Uuid,
-        raw_frames: &[String],
-        now_ms: i64,
-    ) -> FedResult<(u64, u64)> {
-        let att_str = attempt_id.hyphenated().to_string();
-        let current_max: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(frame_seq), 0) FROM fed_turn_frames WHERE attempt_id = $1",
+        thread: &ThreadRef,
+    ) -> FedResult<Value> {
+        let trow = sqlx::query(
+            "SELECT iid, title, status, creator, labels_json, current_seq, current_revision,
+                    summary_agent, summary, summary_updated_at, summary_revision, summary_post_seq,
+                    created_at, updated_at
+             FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
-        .bind(&att_str)
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
         .fetch_one(&mut *tx)
         .await?;
-
-        let first_seq = (current_max + 1) as u64;
-        // Keep each statement below even SQLite's older 999-bind limit. Normal
-        // worker batches (up to 64 frames) take a single insert.
-        let mut seq = current_max;
-        for frames in raw_frames.chunks(200) {
-            let mut insert = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO fed_turn_frames (attempt_id, frame_seq, raw_json, created_at) ",
-            );
-            insert.push_values(frames, |mut row, frame| {
-                seq += 1;
-                row.push_bind(&att_str)
-                    .push_bind(seq)
-                    .push_bind(frame)
-                    .push_bind(now_ms);
-            });
-            insert.build().execute(&mut *tx).await?;
-        }
-        Ok((first_seq, seq as u64))
+        Ok(json!({
+            "home_site": thread.home_site,
+            "thread_id": thread.thread_id,
+            "iid": trow.try_get::<i64, _>("iid")?,
+            "title": trow.try_get::<String, _>("title")?,
+            "status": trow.try_get::<String, _>("status")?,
+            "creator": trow.try_get::<String, _>("creator")?,
+            "labels": parse_json(&trow.try_get::<String, _>("labels_json")?)?,
+            "current_seq": trow.try_get::<i64, _>("current_seq")?,
+            "current_revision": trow.try_get::<i64, _>("current_revision")?,
+            "summary_agent": trow.try_get::<Option<String>, _>("summary_agent")?,
+            "summary": trow.try_get::<String, _>("summary")?,
+            "summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
+            "summary_revision": trow.try_get::<i64, _>("summary_revision")?,
+            "summary_post_seq": trow.try_get::<i64, _>("summary_post_seq")?,
+            "created_at": trow.try_get::<String, _>("created_at")?,
+            "updated_at": trow.try_get::<String, _>("updated_at")?,
+        }))
     }
 
-    async fn apply_run_status_events_tx(
+    async fn store_status_events_tx(
         &self,
         tx: &mut SqliteConnection,
-        turn_id: Uuid,
         attempt_id: Uuid,
-        status_events: &[WorkerStatusEvent],
-        now: DateTime<Utc>,
-        is_terminal: bool,
-    ) -> FedResult<Option<StudioRunUpdate>> {
-        if status_events.is_empty() {
-            return Ok(None);
+        events: &[crate::federation::types::WorkerStatusEvent],
+    ) -> FedResult<()> {
+        if events.is_empty() {
+            return Ok(());
         }
-        let turn_id_str = turn_id.to_string();
-        let row = sqlx::query(
-            "SELECT run_id, events_json
-             FROM studio_thread_runs
-             WHERE turn_id = $1
-             LIMIT 1",
+        let aid = attempt_id.hyphenated().to_string();
+        let mut next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(activity_seq), 0) + 1 FROM run_activities WHERE attempt_id = $1",
         )
-        .bind(&turn_id_str)
-        .fetch_optional(&mut *tx)
+        .bind(&aid)
+        .fetch_one(&mut *tx)
         .await?;
-        let Some(r) = row else {
-            return Ok(None);
-        };
-        let run_id: String = r.get(0);
-        let mut events: Vec<RunToolEventDto> =
-            serde_json::from_str(r.get::<&str, _>(1)).unwrap_or_default();
-        let fallback_time = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        let transitions = merge_status_events(&mut events, status_events, &fallback_time);
-        if transitions.is_empty() {
-            return Ok(None);
-        }
-        // Append this sealed batch exactly once, in the same transaction as
-        // the checkpoint cursor. The uncorrelated MAX is evaluated once.
-        sqlx::query(
-            "INSERT INTO studio_run_activities (attempt_id, activity_seq, event_json)
-             SELECT $1, (SELECT COALESCE(MAX(activity_seq), 0)
-                         FROM studio_run_activities WHERE attempt_id = $1) + j.key + 1,
-                    j.value
-             FROM json_each($2) j",
-        )
-        .bind(attempt_id.to_string())
-        .bind(to_json(&transitions)?)
-        .execute(&mut *tx)
-        .await?;
-        let events_json = to_json(&events)?;
-        let stream_preview = if is_terminal {
-            None
-        } else {
-            derive_stream_preview(&events)
-        };
-        sqlx::query(
-            "UPDATE studio_thread_runs
-             SET events_json = $2, stream_preview = $3
-             WHERE run_id = $1",
-        )
-        .bind(&run_id)
-        .bind(&events_json)
-        .bind(&stream_preview)
-        .execute(&mut *tx)
-        .await?;
-
-        if is_terminal {
-            Ok(None)
-        } else {
-            self.load_run_update_for_turn_tx(tx, turn_id).await
-        }
-    }
-
-    async fn apply_run_usage_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-        usage: &WorkerRunUsage,
-        skip_emit: bool,
-    ) -> FedResult<Option<StudioRunUpdate>> {
-        if usage.is_empty() {
-            return Ok(None);
-        }
-        let turn_id_str = turn_id.to_string();
-        let row = sqlx::query(
-            "SELECT run_id, usage_json
-             FROM studio_thread_runs
-             WHERE turn_id = $1
-             LIMIT 1",
-        )
-        .bind(&turn_id_str)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(r) = row else {
-            return Ok(None);
-        };
-        let run_id: String = r.get(0);
-        let existing: Option<RunUsageMetricsDto> = r
-            .get::<Option<String>, _>(1)
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
-        let merged = merge_worker_usage(existing, usage);
-        let usage_json = to_json(&merged)?;
-        sqlx::query("UPDATE studio_thread_runs SET usage_json = $2 WHERE run_id = $1")
-            .bind(&run_id)
-            .bind(&usage_json)
+        for ev in events {
+            sqlx::query(
+                "INSERT INTO run_activities (attempt_id, activity_seq, event_json)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(&aid)
+            .bind(next_seq)
+            .bind(to_json(ev)?)
             .execute(&mut *tx)
             .await?;
-
-        if skip_emit {
-            Ok(None)
-        } else {
-            self.load_run_update_for_turn_tx(tx, turn_id).await
+            next_seq += 1;
         }
+        Ok(())
     }
 
-    async fn acknowledge_and_fetch_steers_tx(
+    async fn store_frames_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        attempt_id: Uuid,
+        frames: &[String],
+    ) -> FedResult<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(frame_seq), 0) + 1 FROM turn_frames WHERE attempt_id = $1",
+        )
+        .bind(attempt_id.hyphenated().to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let now_ms = dt_to_ms(Utc::now());
+        for raw in frames {
+            sqlx::query(
+                "INSERT INTO turn_frames (attempt_id, frame_seq, raw_json, created_at)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(attempt_id.hyphenated().to_string())
+            .bind(next_seq)
+            .bind(raw)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            next_seq += 1;
+        }
+        Ok(())
+    }
+
+    async fn load_unacked_steers_tx(
         &self,
         tx: &mut SqliteConnection,
         attempt_id: Uuid,
         acked_steer_seq: u64,
-        now: DateTime<Utc>,
     ) -> FedResult<Vec<TurnSteerDirective>> {
-        let att_str = attempt_id.hyphenated().to_string();
-        let now_ms = dt_to_ms(now);
-        sqlx::query(
-            "UPDATE fed_turn_steers
-             SET delivered_at = COALESCE(delivered_at, $3)
-             WHERE attempt_id = $1 AND steer_seq <= $2 AND delivered_at IS NULL",
-        )
-        .bind(&att_str)
-        .bind(acked_steer_seq as i64)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-
         let rows = sqlx::query(
-            "SELECT steer_seq, id, instruction, requested_by, created_at
-             FROM fed_turn_steers
+            "SELECT steer_seq, id, post_seq, instruction, requested_by, created_at
+             FROM turn_steers
              WHERE attempt_id = $1 AND steer_seq > $2
              ORDER BY steer_seq ASC",
         )
-        .bind(&att_str)
+        .bind(attempt_id.hyphenated().to_string())
         .bind(acked_steer_seq as i64)
         .fetch_all(&mut *tx)
         .await?;
-
-        let mut steers = Vec::with_capacity(rows.len());
+        let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            steers.push(TurnSteerDirective {
-                steer_seq: r.get::<i64, _>(0) as u64,
-                id: parse_uuid(r.get::<&str, _>(1))?,
-                instruction: r.get(2),
-                requested_by: r.get(3),
-                created_at: ms_to_dt(r.get(4)),
+            out.push(TurnSteerDirective {
+                steer_seq: r.try_get::<i64, _>("steer_seq")? as u64,
+                id: parse_uuid(&r.try_get::<String, _>("id")?)?,
+                post_seq: r.try_get::<i64, _>("post_seq")? as u64,
+                instruction: r.try_get("instruction")?,
+                requested_by: r.try_get("requested_by")?,
+                created_at: ms_to_dt(r.try_get("created_at")?),
             });
         }
-        Ok(steers)
+        Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn publish_completed_turn_outputs_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-        conv: &AgentRecord,
-        snap: &InputSnapshot,
-        request_id: Option<Uuid>,
-        _origin_site: &str,
-        _origin_message_id: &str,
-        final_text: &str,
-        imported_blobs: &[AttachmentManifest],
-        staging_warnings: &[String],
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<()> {
-        if let Some(thread_id) = studio_thread_id_from_snapshot(snap) {
-            for w in staging_warnings {
-                self.append_thread_event_tx(
-                    &mut *tx,
-                    &thread_id,
-                    &conv.address.as_canonical(),
-                    "Attachment warning",
-                    Some(w),
-                    now,
-                )
-                .await?;
-            }
-            let triggered_by_seq = studio_post_seq_from_snapshot(snap);
-            let wake_mode = studio_wake_mode_from_snapshot(snap);
-            let pub_res = self
-                .publish_studio_turn_post_and_wakes_tx(
-                    &mut *tx,
-                    turn_id,
-                    &conv.address,
-                    &thread_id,
-                    triggered_by_seq,
-                    &wake_mode,
-                    final_text,
-                    imported_blobs,
-                    now,
-                )
-                .await?;
-            for h in pub_res.affected_harnesses {
-                effects.notify_harness(&h);
-            }
-            for ev in pub_res.sse_events {
-                effects.studio_events.push(ev);
-            }
-            return Ok(());
-        }
-
-        if request_id.is_some() {
-            self.emit_result_status_envelope_tx(
-                &mut *tx,
-                turn_id,
-                TurnOutcome::Completed,
-                final_text,
-                imported_blobs,
-                now,
-                effects,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn emit_result_status_envelope_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-        outcome: TurnOutcome,
-        final_text: &str,
-        attachments: &[AttachmentManifest],
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<()> {
-        let turn_id_str = turn_id.hyphenated().to_string();
+    /// Resolve a live attempt bearer token for the `chobits-agent` bridge (Finding 8).
+    pub async fn resolve_attempt_token(&self, bearer: &str) -> FedResult<AttemptTokenContext> {
+        let token_hash = sha256_hex(bearer.trim().as_bytes());
+        let now_ms = dt_to_ms(Utc::now());
         let row = sqlx::query(
-            "SELECT conversation_address, origin_site, origin_message_id, input_snapshot
-             FROM fed_turns WHERE id = $1",
-        )
-        .bind(&turn_id_str)
-        .fetch_one(&mut *tx)
-        .await?;
-        let conv_addr = Address::from_str(row.get::<&str, _>(0))?;
-        let origin_site: String = row.get(1);
-        let origin_message_id: String = row.get(2);
-        let snap: InputSnapshot =
-            serde_json::from_str(row.get::<&str, _>(3)).map_err(anyhow::Error::from)?;
-
-        let Some(orig_env_str) = sqlx::query_scalar::<_, String>(
-            "SELECT envelope_json FROM fed_envelopes
-             WHERE site_id = $1 AND origin_site = $2 AND message_id = $3",
+            "SELECT a.id, a.turn_id, a.worker_id, a.worker_instance_id, a.harness,
+                    a.lease_expires_at, a.status,
+                    t.home_site, t.thread_id, t.wake_id, t.membership_id,
+                    t.conversation_address, t.current_attempt_id, t.input_snapshot,
+                    t.status AS turn_status, t.cancel_requested_at,
+                    w.hop_depth,
+                    hl.worker_instance_id AS lease_owner_inst,
+                    hl.lease_expires_at AS harness_lease_exp,
+                    ag.archived AS agent_archived, ag.retired AS agent_retired,
+                    tm.active AS mem_active
+             FROM turn_attempts a
+             JOIN turns t ON t.id = a.turn_id
+             JOIN thread_wakes w
+               ON w.site_id = t.site_id AND w.home_site = t.home_site
+              AND w.thread_id = t.thread_id AND w.wake_id = t.wake_id
+             LEFT JOIN harness_worker_leases hl
+               ON hl.site_id = a.site_id AND LOWER(hl.harness) = LOWER(a.harness)
+             LEFT JOIN agents ag
+               ON ag.site_id = t.site_id AND ag.address = t.conversation_address
+             LEFT JOIN thread_memberships tm
+               ON tm.site_id = t.site_id AND tm.home_site = t.home_site
+              AND tm.thread_id = t.thread_id AND tm.membership_id = t.membership_id
+             WHERE a.site_id = $1 AND a.agent_token_hash = $2",
         )
         .bind(self.site_id())
-        .bind(&origin_site)
-        .bind(&origin_message_id)
-        .fetch_optional(&mut *tx)
+        .bind(&token_hash)
+        .fetch_optional(self.db.pool())
         .await?
-        else {
-            return Ok(());
-        };
-        let orig_env: Envelope =
-            serde_json::from_str(&orig_env_str).map_err(anyhow::Error::from)?;
+        .ok_or_else(|| FedError::Unauthorized("Invalid or expired attempt token".into()))?;
 
-        let (result_to, result_cc) =
-            orig_env.reply_all_recipients(&conv_addr, Some(&snap.target_address));
-        if result_to.is_empty() {
-            return Ok(());
+        let att_id_str: String = row.try_get("id")?;
+        let cur_att_id: Option<String> = row.try_get("current_attempt_id")?;
+        if cur_att_id.as_deref() != Some(&att_id_str) {
+            return Err(FedError::Unauthorized("Attempt has been superseded".into()));
         }
-
-        let res_msg_id = new_uuid_v4().hyphenated().to_string();
-        let mut refs = orig_env.references.clone();
-        if !refs.contains(&orig_env.message_id) {
-            refs.push(orig_env.message_id.clone());
-        }
-
-        let result_envelope = Envelope {
-            version: ENVELOPE_VERSION,
-            origin_site: self.site_id().to_owned(),
-            message_id: res_msg_id.clone(),
-            from: conv_addr.clone(),
-            to: result_to.clone(),
-            cc: result_cc.clone(),
-            in_reply_to: Some(orig_env.message_id.clone()),
-            references: refs,
-            issued_at: now,
-            expires_at: None,
-            kind: MessageKind::Result,
-            payload: Payload {
-                text: final_text.to_owned(),
-                model: snap.payload.model.clone(),
-                harness: snap.payload.harness.clone(),
-                outcome: Some(outcome),
-                turn_id: Some(turn_id),
-                request_message_id: Some(orig_env.message_id.clone()),
-                metadata: Value::Object(Map::new()),
-            },
-            attachments: attachments.to_vec(),
-            sponsored_by: None,
-            invoked_by: None,
-        };
-
-        let signed_result = self
-            .identity
-            .sign_envelope(result_envelope)
-            .map_err(FedError::Internal)?;
-        let res_env_str = to_json(&signed_result.envelope)?;
-        let refs_json = to_json(&signed_result.envelope.references)?;
-
-        sqlx::query(
-            "INSERT INTO fed_envelopes
-                (site_id, origin_site, message_id, content_hash, envelope_json, signature_b64,
-                 from_address, kind, in_reply_to, references_json, issued_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'result', $8, $9, $10, NULL)",
-        )
-        .bind(self.site_id())
-        .bind(&signed_result.envelope.origin_site)
-        .bind(&signed_result.envelope.message_id)
-        .bind(&signed_result.content_hash)
-        .bind(&res_env_str)
-        .bind(&signed_result.signature_b64)
-        .bind(signed_result.envelope.from.as_canonical())
-        .bind(&signed_result.envelope.in_reply_to)
-        .bind(&refs_json)
-        .bind(dt_to_ms(signed_result.envelope.issued_at))
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "UPDATE fed_turns SET result_message_id = $2 WHERE id = $1",
-        )
-        .bind(&turn_id_str)
-        .bind(&res_msg_id)
-        .execute(&mut *tx)
-        .await?;
-
-        let mut seen = BTreeSet::new();
-        let mut targets = Vec::new();
-        for addr in &result_to {
-            if seen.insert(addr.clone()) {
-                targets.push((addr.clone(), "to"));
-            }
-        }
-        for addr in &result_cc {
-            if seen.insert(addr.clone()) {
-                targets.push((addr.clone(), "cc"));
-            }
-        }
-
-        for (recipient, role) in targets {
-            let delivery_id = new_uuid_v4().hyphenated().to_string();
-            let recip_str = recipient.as_canonical();
-            let initial_status = if recipient.site == self.site_id() {
-                "delivering_local"
-            } else {
-                "pending_delivery"
-            };
-            sqlx::query(
-                "INSERT INTO fed_origin_deliveries
-                    (id, site_id, message_id, recipient_address, recipient_site, role, status)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(&delivery_id)
-            .bind(self.site_id())
-            .bind(&res_msg_id)
-            .bind(&recip_str)
-            .bind(&recipient.site)
-            .bind(role)
-            .bind(initial_status)
-            .execute(&mut *tx)
-            .await?;
-
-            if recipient.site == self.site_id() {
-                if let Ok(receipt) = self
-                    .record_delivery_tx(&mut *tx, &signed_result, &recipient, role)
-                    .await
-                {
-                    if receipt.admitted_turn_id.is_some() {
-                        if let Ok(Some(conv_rec)) = self.load_agent_config_tx(&mut *tx, &recipient).await {
-                            effects.notify_harness(&conv_rec.harness);
-                        } else {
-                            effects.notify_turns_all = true;
-                        }
-                    }
-                    self.apply_receipt_to_origin_delivery_tx(
-                        &mut *tx,
-                        self.site_id(),
-                        &res_msg_id,
-                        &recip_str,
-                        &receipt,
-                    )
-                    .await?;
-                }
-            } else {
-                let mut uploads = Vec::new();
-                for att in attachments {
-                    if att.size_bytes <= crate::federation::blobs::INLINE_ATTACHMENT_THRESHOLD_BYTES
-                        && let Ok(Some((_, bytes))) = self.get_blob(&att.sha256).await
-                    {
-                        use base64::{Engine, engine::general_purpose::STANDARD};
-                        uploads.push(AttachmentUpload {
-                            name: att.name.clone(),
-                            media_type: att.media_type.clone(),
-                            sha256: att.sha256.clone(),
-                            content_b64: STANDARD.encode(&bytes),
-                        });
-                    }
-                }
-                let inbox_payload = crate::federation::types::PeerInboxPayload {
-                    signed_envelope: signed_result.clone(),
-                    target_recipient: recipient.clone(),
-                    delivery_role: role.to_owned(),
-                    attachments: inline_uploads_within_threshold(&uploads, attachments),
-                };
-                let payload_json = to_json(&inbox_payload)?;
-                let outbox_id = new_uuid_v4().hyphenated().to_string();
-                sqlx::query(
-                    "INSERT INTO fed_outbox
-                        (id, site_id, kind, target_site, target_recipient, message_id, payload_json)
-                     VALUES ($1, $2, 'envelope', $3, $4, $5, $6)",
-                )
-                .bind(&outbox_id)
-                .bind(self.site_id())
-                .bind(&recipient.site)
-                .bind(&recip_str)
-                .bind(&res_msg_id)
-                .bind(&payload_json)
-                .execute(&mut *tx)
-                .await?;
-                effects.notify_outbox = true;
-            }
-        }
-
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Turn Control & Frame History Queries (§4.2, §5.2, §5.3, §7.1)
-    // -----------------------------------------------------------------------
-
-    async fn authorize_turn_control_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        actor: &Actor,
-        conv_addr: &Address,
-        snap: &InputSnapshot,
-    ) -> FedResult<()> {
-        if let Some(thread_id) = studio_thread_id_from_snapshot(snap) {
-            return self.authorize_thread_control_for_actor(actor, &thread_id).await;
-        }
-        if actor.address.same_account_id(&snap.from) {
-            return Ok(());
-        }
-        if let Some(conv) = load_agent_by_identity_any_status_tx(&mut *tx, self.site_id(), conv_addr).await? {
-            if let Ok(creator) = Address::from_str(&conv.creator_address)
-                && actor.address.same_account_id(&creator)
-            {
-                return Ok(());
-            }
-            if self
-                .is_worker_owner_or_admin_tx(&mut *tx, &actor.address, &conv.worker_address)
-                .await?
-            {
-                return Ok(());
-            }
-        } else if self.is_site_admin_tx(&mut *tx, actor).await? {
-            return Ok(());
-        }
-        Err(FedError::Forbidden(
-            "Actor lacks permission to control this turn".into(),
-        ))
-    }
-
-    pub async fn steer_turn(
-        &self,
-        actor: &Actor,
-        turn_id: Uuid,
-        req: SteerTurnRequest,
-    ) -> FedResult<TurnSteerDirective> {
-        let instruction = req.instruction.trim();
-        if instruction.is_empty() {
-            return Err(FedError::BadRequest(
-                "Steer instruction cannot be empty".into(),
-            ));
-        }
-        let now = Utc::now();
-        let now_ms = dt_to_ms(now);
-        let turn_id_str = turn_id.hyphenated().to_string();
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-
-        let pre = sqlx::query(
-            "SELECT conversation_address, input_snapshot FROM fed_turns WHERE site_id = $1 AND id = $2",
-        )
-        .bind(self.site_id())
-        .bind(&turn_id_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Turn {turn_id} not found")))?;
-
-        let conv_addr = Address::from_str(pre.get::<&str, _>(0))?;
-        let snap: InputSnapshot =
-            serde_json::from_str(pre.get::<&str, _>(1)).map_err(anyhow::Error::from)?;
-        self.authorize_turn_control_tx(&mut *tx, actor, &conv_addr, &snap)
-            .await?;
-        self.materialize_expired_state_with_effects_tx(
-            &mut *tx,
-            ExpiryScope::Conversation(conv_addr),
-            now,
-            &mut effects,
-        )
-        .await?;
-
-        let row = sqlx::query(
-            "SELECT t.status, t.current_attempt_id, t.cancel_requested_at,
-                    a.supports_steer, a.lease_expires_at
-             FROM fed_turns t
-             LEFT JOIN fed_turn_attempts a ON a.id = t.current_attempt_id
-             WHERE t.site_id = $1 AND t.id = $2",
-        )
-        .bind(self.site_id())
-        .bind(&turn_id_str)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let status: String = row.get(0);
-        let attempt_id = row
-            .get::<Option<String>, _>(1)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let cancel_requested = row.get::<Option<i64>, _>(2).is_some();
-        let supports_steer = row.get::<Option<i64>, _>(3).map(|v| v != 0);
-        let lease_expires_ms: Option<i64> = row.get(4);
-
-        if status != "running"
-            || cancel_requested
-            || supports_steer != Some(true)
-            || lease_expires_ms.is_none_or(|exp| now_ms >= exp)
+        let status: String = row.try_get("status")?;
+        let turn_status: String = row.try_get("turn_status")?;
+        if !matches!(status.as_str(), "claimed" | "running")
+            || !matches!(turn_status.as_str(), "claimed" | "running")
         {
-            return Err(FedError::conflict(format!(
-                "Cannot steer turn {turn_id} (status={status}, cancel_requested={cancel_requested})"
-            )));
+            return Err(FedError::Unauthorized("Attempt is no longer active".into()));
         }
-        let attempt_id =
-            attempt_id.ok_or_else(|| FedError::conflict("Target turn has no active attempt"))?;
-        let attempt_id_str = attempt_id.hyphenated().to_string();
+        if row.try_get::<Option<i64>, _>("cancel_requested_at")?.is_some() {
+            return Err(FedError::Unauthorized("Turn has been cancelled".into()));
+        }
+        let exp_ms: i64 = row.try_get("lease_expires_at")?;
+        if exp_ms <= now_ms {
+            return Err(FedError::Unauthorized("Attempt lease expired".into()));
+        }
+        let att_inst: String = row.try_get("worker_instance_id")?;
+        let lease_owner: Option<String> = row.try_get("lease_owner_inst")?;
+        let harness_exp: Option<i64> = row.try_get("harness_lease_exp")?;
+        if lease_owner.as_deref() != Some(&att_inst) || harness_exp.unwrap_or(0) <= now_ms {
+            return Err(FedError::Unauthorized("Harness worker lease expired or superseded".into()));
+        }
+        let archived: Option<i64> = row.try_get("agent_archived")?;
+        let retired: Option<i64> = row.try_get("agent_retired")?;
+        if archived != Some(0) || retired != Some(0) {
+            return Err(FedError::Unauthorized("Agent is archived or retired".into()));
+        }
+        let mem_active: Option<i64> = row.try_get("mem_active")?;
+        let target_mid: String = row.try_get("membership_id")?;
+        let snapshot: InputSnapshot =
+            serde_json::from_str(&row.try_get::<String, _>("input_snapshot")?)
+                .map_err(|e| FedError::Internal(e.into()))?;
+        let wake_mode = snapshot
+            .payload
+            .metadata
+            .get("wake_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("thread_wake");
+        if !(wake_mode == "summary_refresh" && target_mid == "summary") && mem_active != Some(1) {
+            return Err(FedError::Unauthorized("Thread membership is inactive".into()));
+        }
 
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(steer_seq), 0) + 1
-             FROM fed_turn_steers WHERE attempt_id = $1",
-        )
-        .bind(&attempt_id_str)
-        .fetch_one(&mut *tx)
-        .await?;
+        let read_only = is_ephemeral_wake_mode(wake_mode)
+            || snapshot.permission_auth.authorized_perm == PERM_READ_ONLY;
+        let post_seq = snapshot
+            .payload
+            .metadata
+            .get("post_seq")
+            .and_then(Value::as_i64);
 
-        let steer_id = new_uuid_v4();
-        let steer_id_str = steer_id.hyphenated().to_string();
-        let requested_by = actor.address.as_canonical();
-        sqlx::query(
-            "INSERT INTO fed_turn_steers
-                (id, site_id, turn_id, attempt_id, steer_seq, instruction, requested_by, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(&steer_id_str)
-        .bind(self.site_id())
-        .bind(&turn_id_str)
-        .bind(&attempt_id_str)
-        .bind(next_seq)
-        .bind(instruction)
-        .bind(&requested_by)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        effects.apply(self);
-        Ok(TurnSteerDirective {
-            steer_seq: next_seq as u64,
-            id: steer_id,
-            instruction: instruction.to_owned(),
-            requested_by,
-            created_at: now,
+        Ok(AttemptTokenContext {
+            attempt_id: parse_uuid(&att_id_str)?,
+            turn_id: parse_uuid(&row.try_get::<String, _>("turn_id")?)?,
+            conversation_address: Address::from_str(&row.try_get::<String, _>("conversation_address")?)?,
+            membership_id: target_mid,
+            thread: ThreadRef {
+                home_site: row.try_get("home_site")?,
+                thread_id: row.try_get("thread_id")?,
+            },
+            wake_id: parse_uuid(&row.try_get::<String, _>("wake_id")?)?,
+            worker_id: row.try_get("worker_id")?,
+            harness: row.try_get("harness")?,
+            lease_expires_at: ms_to_dt(exp_ms),
+            read_only,
+            post_seq,
+            hop_depth: row.try_get::<i64, _>("hop_depth")? as u32,
         })
     }
 
     pub async fn cancel_turn(
         &self,
-        actor: &Actor,
         turn_id: Uuid,
-        req: CancelTurnRequest,
+        requested_by: &str,
+        reason: Option<&str>,
     ) -> FedResult<CancelTurnResponse> {
         let now = Utc::now();
-        let mut effects = PostCommitEffects::default();
-        let mut tx = self.db.begin_write().await?;
-        let resp = self
-            .cancel_turn_core_tx(
-                &mut *tx,
-                actor,
-                turn_id,
-                req.reason.as_deref(),
-                false,
-                now,
-                &mut effects,
-            )
-            .await?;
-        tx.commit().await?;
-        effects.apply(self);
-        Ok(resp)
-    }
-
-    /// Internal-only force cancellation (for Account `Archive`/`DELETE` and `ThreadParticipant` eviction).
-    pub(crate) async fn force_cancel_turn_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-        actor_addr: &Address,
-        reason: &str,
-        now_ms: i64,
-    ) -> FedResult<()> {
-        let actor = Actor {
-            address: actor_addr.clone(),
-            is_human: true,
-            user_id: None,
-        };
-        let mut effects = PostCommitEffects::default();
-        let _ = self
-            .cancel_turn_core_tx(
-                &mut *tx,
-                &actor,
-                turn_id,
-                Some(reason),
-                true,
-                ms_to_dt(now_ms),
-                &mut effects,
-            )
-            .await?;
-        effects.apply(self);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn cancel_turn_core_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        actor: &Actor,
-        turn_id: Uuid,
-        reason: Option<&str>,
-        internal_force: bool,
-        now: DateTime<Utc>,
-        effects: &mut PostCommitEffects,
-    ) -> FedResult<CancelTurnResponse> {
         let now_ms = dt_to_ms(now);
-        let turn_id_str = turn_id.hyphenated().to_string();
-
-        let pre = sqlx::query(
-            "SELECT conversation_address, input_snapshot FROM fed_turns WHERE site_id = $1 AND id = $2",
-        )
-        .bind(self.site_id())
-        .bind(&turn_id_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Turn {turn_id} not found")))?;
-        let conv_addr = Address::from_str(pre.get::<&str, _>(0))?;
-        let snap: InputSnapshot =
-            serde_json::from_str(pre.get::<&str, _>(1)).map_err(anyhow::Error::from)?;
-
-        if !internal_force {
-            self.authorize_turn_control_tx(&mut *tx, actor, &conv_addr, &snap)
-                .await?;
-        }
-        self.materialize_expired_state_with_effects_tx(
-            &mut *tx,
-            ExpiryScope::Conversation(conv_addr.clone()),
-            now,
-            effects,
-        )
-        .await?;
+        let mut tx = self.db.begin_write().await?;
+        let (_, expired_harnesses) = self
+            .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
+            .await?;
 
         let row = sqlx::query(
-            "SELECT status, current_attempt_id, request_id, cancel_requested_at, cancel_reason
-             FROM fed_turns WHERE site_id = $1 AND id = $2",
+            "SELECT home_site, thread_id, status, cancel_requested_at, wake_id
+             FROM turns WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
-        .bind(&turn_id_str)
-        .fetch_one(&mut *tx)
-        .await?;
+        .bind(turn_id.hyphenated().to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Turn '{turn_id}' not found")))?;
+        let hs: String = row.try_get("home_site")?;
+        let tid: String = row.try_get("thread_id")?;
+        let status: String = row.try_get("status")?;
+        let existing_cancel: Option<i64> = row.try_get("cancel_requested_at")?;
+        let wake_id: String = row.try_get("wake_id")?;
 
-        let status: String = row.get(0);
-        let current_attempt_id = row
-            .get::<Option<String>, _>(1)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let request_id = row
-            .get::<Option<String>, _>(2)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let existing_cancel_at: Option<i64> = row.get(3);
-        let existing_reason: Option<String> = row.get(4);
-
-        if status == "cancelled" {
+        if matches!(
+            status.as_str(),
+            "completed" | "failed" | "cancelled" | "session_lost" | "uncertain"
+        ) {
+            tx.commit().await?;
+            for h in expired_harnesses {
+                self.notify_turn_queued_for_harness(&h);
+            }
             return Ok(CancelTurnResponse {
                 turn_id,
                 status,
                 idempotent: true,
-                cancel_requested_at: existing_cancel_at.map(ms_to_dt),
+                cancel_requested_at: existing_cancel.map(ms_to_dt),
             });
         }
-        if matches!(
-            status.as_str(),
-            "completed" | "failed" | "session_lost" | "uncertain"
-        ) {
-            return Err(FedError::conflict(format!(
-                "Turn {turn_id} already reached terminal status '{status}'"
-            )));
-        }
 
-        let reason_text = reason
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or(existing_reason)
-            .unwrap_or_else(|| "Cancelled by request".to_owned());
-        let cancel_at_ms = existing_cancel_at.unwrap_or(now_ms);
-        let actor_str = actor.address.as_canonical();
+        let new_status = if matches!(status.as_str(), "queued" | "reconciling") {
+            "cancelled"
+        } else {
+            &status
+        };
+        sqlx::query(
+            "UPDATE turns
+             SET status = $2, cancel_requested_at = COALESCE(cancel_requested_at, $3),
+                 cancel_reason = COALESCE($4, cancel_reason),
+                 cancel_requested_by = COALESCE(cancel_requested_by, $5),
+                 finished_at = CASE WHEN $2 = 'cancelled' THEN $3 ELSE finished_at END,
+                 updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(turn_id.hyphenated().to_string())
+        .bind(new_status)
+        .bind(now_ms)
+        .bind(reason)
+        .bind(requested_by)
+        .execute(&mut *tx)
+        .await?;
 
-        if matches!(status.as_str(), "queued" | "reconciling") || internal_force {
-            let mut was_unstarted = status == "queued";
-            if let Some(att_id) = current_attempt_id {
-                let att_str = att_id.hyphenated().to_string();
-                let att_row = sqlx::query(
-                    "SELECT status, last_checkpoint_seq FROM fed_turn_attempts WHERE id = $1",
-                )
-                .bind(&att_str)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some(ar) = att_row {
-                    let a_stat: String = ar.get(0);
-                    let a_seq: i64 = ar.get(1);
-                    if a_stat == "claimed" && a_seq == 0 {
-                        was_unstarted = true;
-                    }
-                    sqlx::query(
-                        "UPDATE fed_turn_attempts
-                         SET status = 'cancelled', agent_token_hash = NULL, finished_at = $2
-                         WHERE id = $1",
-                    )
-                    .bind(&att_str)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-
+        if new_status == "cancelled" {
             sqlx::query(
-                "UPDATE fed_turns
-                 SET status = 'cancelled', current_attempt_id = NULL,
-                     cancel_requested_at = $2, cancel_reason = $3, cancel_requested_by = $4,
-                     outcome_summary = $3, finished_at = $5, updated_at = $5
-                 WHERE id = $1",
+                "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
             )
-            .bind(&turn_id_str)
-            .bind(cancel_at_ms)
-            .bind(&reason_text)
-            .bind(&actor_str)
+            .bind(self.site_id())
+            .bind(&hs)
+            .bind(&tid)
+            .bind(&wake_id)
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
-
-            if was_unstarted {
-                self.rollback_unstarted_turn_context_tx(
-                    &mut *tx, turn_id, &snap, &conv_addr, now, false,
-                )
-                .await?;
-            }
-            if let Some(upd) = self
-                .finalize_active_thread_run_tx(
-                    &mut *tx,
-                    turn_id,
-                    "cancelled",
-                    &reason_text,
-                    None,
-                    now,
-                )
-                .await?
-            {
-                effects.push_run_update(upd);
-            }
-            if request_id.is_some() && !is_studio_turn(&snap) {
-                self.emit_result_status_envelope_tx(
-                    &mut *tx,
-                    turn_id,
-                    TurnOutcome::Cancelled,
-                    "",
-                    &[],
-                    now,
-                    effects,
-                )
-                .await?;
-            }
-            let _ = self
-                .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, effects)
-                .await?;
-            effects.refresh_deadline = true;
-            return Ok(CancelTurnResponse {
-                turn_id,
-                status: "cancelled".into(),
-                idempotent: false,
-                cancel_requested_at: Some(ms_to_dt(cancel_at_ms)),
-            });
+            sqlx::query(
+                "UPDATE thread_runs SET status = 'cancelled', finished_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&hs)
+            .bind(&tid)
+            .bind(&wake_id)
+            .bind(now_iso())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        for h in expired_harnesses {
+            self.notify_turn_queued_for_harness(&h);
         }
 
-        // status in {"claimed", "running"} and not internal_force: cooperative fence
-        sqlx::query(
-            "UPDATE fed_turns
-             SET cancel_requested_at = $2, cancel_reason = $3, cancel_requested_by = $4, updated_at = $5
-             WHERE id = $1",
+        Ok(CancelTurnResponse {
+            turn_id,
+            status: new_status.to_owned(),
+            idempotent: existing_cancel.is_some(),
+            cancel_requested_at: Some(existing_cancel.map(ms_to_dt).unwrap_or(now)),
+        })
+    }
+
+    pub async fn steer_turn(
+        &self,
+        turn_id: Uuid,
+        requested_by: &str,
+        req: SteerTurnRequest,
+    ) -> FedResult<TurnSteerDirective> {
+        let now = Utc::now();
+        let now_ms = dt_to_ms(now);
+        let mut tx = self.db.begin_write().await?;
+        let trow = sqlx::query(
+            "SELECT current_attempt_id, home_site, thread_id, membership_id, status
+             FROM turns WHERE site_id = $1 AND id = $2",
         )
-        .bind(&turn_id_str)
-        .bind(cancel_at_ms)
-        .bind(&reason_text)
-        .bind(&actor_str)
+        .bind(self.site_id())
+        .bind(turn_id.hyphenated().to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Turn '{turn_id}' not found")))?;
+        let status: String = trow.try_get("status")?;
+        if !matches!(status.as_str(), "claimed" | "running") {
+            return Err(FedError::conflict(format!(
+                "Cannot steer turn in status '{status}'"
+            )));
+        }
+        let att_id_str = trow
+            .try_get::<Option<String>, _>("current_attempt_id")?
+            .ok_or_else(|| FedError::conflict("Turn has no active attempt"))?;
+        let home_site: String = trow.try_get("home_site")?;
+        let thread_id: String = trow.try_get("thread_id")?;
+        let target_mid: String = trow.try_get("membership_id")?;
+
+        let supports_steer: i64 = sqlx::query_scalar(
+            "SELECT supports_steer FROM turn_attempts WHERE id = $1",
+        )
+        .bind(&att_id_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(0);
+        if supports_steer == 0 {
+            return Err(FedError::conflict(
+                "Active worker attempt does not support mid-turn steering",
+            ));
+        }
+
+        // Load exact text from committed post in the same thread (`server-spec.md` §6.3).
+        let post_body: String = sqlx::query_scalar(
+            "SELECT body FROM thread_posts
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+        )
+        .bind(self.site_id())
+        .bind(&home_site)
+        .bind(&thread_id)
+        .bind(req.post_seq as i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            FedError::BadRequest(format!(
+                "Steer must reference an existing committed post #{}",
+                req.post_seq
+            ))
+        })?;
+
+        let dup: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM turn_steers WHERE attempt_id = $1 AND post_seq = $2 LIMIT 1",
+        )
+        .bind(&att_id_str)
+        .bind(req.post_seq as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if dup.is_some() {
+            return Err(FedError::conflict(format!(
+                "Steer directive for post #{} already queued on attempt",
+                req.post_seq
+            )));
+        }
+
+        let steer_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(steer_seq), 0) + 1 FROM turn_steers WHERE attempt_id = $1",
+        )
+        .bind(&att_id_str)
+        .fetch_one(&mut *tx)
+        .await?;
+        let id = new_uuid_v4();
+        sqlx::query(
+            "INSERT INTO turn_steers (id, site_id, turn_id, attempt_id, steer_seq, post_seq, instruction, requested_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(id.hyphenated().to_string())
+        .bind(self.site_id())
+        .bind(turn_id.hyphenated().to_string())
+        .bind(&att_id_str)
+        .bind(steer_seq)
+        .bind(req.post_seq as i64)
+        .bind(&post_body)
+        .bind(requested_by)
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
 
-        if let Some(upd) = self.load_run_update_for_turn_tx(&mut *tx, turn_id).await? {
-            effects.push_run_update(upd);
-        }
-        Ok(CancelTurnResponse {
-            turn_id,
-            status,
-            idempotent: false,
-            cancel_requested_at: Some(ms_to_dt(cancel_at_ms)),
+        // Suppress any ordinary waiting wake for the same (ThreadRef, post_seq, target_membership_id) (Finding 28).
+        sqlx::query(
+            "UPDATE thread_wakes SET status = 'cancelled', final_summary = 'Delivered via mid-turn steer', updated_at = $6
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND trigger_post_seq = $4 AND target_membership_id = $5
+               AND wake_mode = 'thread_wake' AND status IN ('held', 'waiting')",
+        )
+        .bind(self.site_id())
+        .bind(&home_site)
+        .bind(&thread_id)
+        .bind(req.post_seq as i64)
+        .bind(&target_mid)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(TurnSteerDirective {
+            steer_seq: steer_seq as u64,
+            id,
+            post_seq: req.post_seq,
+            instruction: post_body,
+            requested_by: requested_by.to_owned(),
+            created_at: now,
         })
     }
 
     pub async fn reconcile_turn(
         &self,
-        actor: &Actor,
         turn_id: Uuid,
         req: ReconcileTurnRequest,
     ) -> FedResult<ReconcileTurnResponse> {
-        let now = Utc::now();
-        let now_ms = dt_to_ms(now);
-        let turn_id_str = turn_id.hyphenated().to_string();
-        let mut effects = PostCommitEffects::default();
+        let now_ms = dt_to_ms(Utc::now());
         let mut tx = self.db.begin_write().await?;
+        let (_, expired_harnesses) = self
+            .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
+            .await?;
 
-        let pre = sqlx::query(
-            "SELECT conversation_address, input_snapshot FROM fed_turns WHERE site_id = $1 AND id = $2",
+        let trow = sqlx::query(
+            "SELECT home_site, thread_id, status, current_attempt_id, wake_id
+             FROM turns WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
-        .bind(&turn_id_str)
+        .bind(turn_id.hyphenated().to_string())
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| FedError::NotFound(format!("Turn {turn_id} not found")))?;
-        let conv_addr = Address::from_str(pre.get::<&str, _>(0))?;
-        let snap: InputSnapshot =
-            serde_json::from_str(pre.get::<&str, _>(1)).map_err(anyhow::Error::from)?;
-
-        self.authorize_turn_control_tx(&mut *tx, actor, &conv_addr, &snap)
-            .await?;
-        self.materialize_expired_state_with_effects_tx(
-            &mut *tx,
-            ExpiryScope::Conversation(conv_addr.clone()),
-            now,
-            &mut effects,
-        )
-        .await?;
-
-        let row = sqlx::query(
-            "SELECT status, current_attempt_id, request_id, cancel_requested_at
-             FROM fed_turns WHERE site_id = $1 AND id = $2",
-        )
-        .bind(self.site_id())
-        .bind(&turn_id_str)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let status: String = row.get(0);
+        .ok_or_else(|| FedError::NotFound(format!("Turn '{turn_id}' not found")))?;
+        let hs: String = trow.try_get("home_site")?;
+        let tid: String = trow.try_get("thread_id")?;
+        let status: String = trow.try_get("status")?;
         if status != "reconciling" {
             return Err(FedError::conflict(format!(
-                "Turn {turn_id} is not in 'reconciling' state (status: {status})"
+                "Turn '{turn_id}' is in status '{status}', not 'reconciling'"
             )));
         }
-        let att_id_str: Option<String> = row.get(1);
-        let request_id = row
-            .get::<Option<String>, _>(2)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let cancel_requested = row.get::<Option<i64>, _>(3).is_some();
-        let effective_outcome = if cancel_requested {
-            TurnOutcome::Cancelled
-        } else {
-            req.outcome
-        };
-        let eff_str = effective_outcome.as_str();
-        let summary_text = req
-            .summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Reconciled by operator");
-
-        if let Some(att_str) = att_id_str {
+        let outcome = req.outcome.as_str();
+        sqlx::query(
+            "UPDATE turns SET status = $2, outcome_summary = COALESCE($3, outcome_summary),
+                 finished_at = $4, updated_at = $4
+             WHERE id = $1",
+        )
+        .bind(turn_id.hyphenated().to_string())
+        .bind(outcome)
+        .bind(req.summary.as_deref())
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(att_id) = trow.try_get::<Option<String>, _>("current_attempt_id")? {
             sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET status = $2, agent_token_hash = NULL, finished_at = $3
+                "UPDATE turn_attempts SET status = $2, agent_token_hash = NULL, finished_at = $3
                  WHERE id = $1",
             )
-            .bind(&att_str)
-            .bind(eff_str)
+            .bind(&att_id)
+            .bind(outcome)
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
         }
-
+        let wake_id: String = trow.try_get("wake_id")?;
         sqlx::query(
-            "UPDATE fed_turns
-             SET status = $2, current_attempt_id = NULL, outcome_summary = $3,
-                 finished_at = $4, updated_at = $4
-             WHERE id = $1",
+            "UPDATE thread_runs SET status = $5, finished_at = $6
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
         )
-        .bind(&turn_id_str)
-        .bind(eff_str)
-        .bind(summary_text)
-        .bind(now_ms)
+        .bind(self.site_id())
+        .bind(&hs)
+        .bind(&tid)
+        .bind(&wake_id)
+        .bind(outcome)
+        .bind(now_iso())
         .execute(&mut *tx)
         .await?;
-
-        if let Some(upd) = self
-            .finalize_active_thread_run_tx(&mut *tx, turn_id, eff_str, summary_text, None, now)
-            .await?
-        {
-            effects.push_run_update(upd);
-        }
-        if request_id.is_some() && !is_studio_turn(&snap) {
-            self.emit_result_status_envelope_tx(
-                &mut *tx,
-                turn_id,
-                effective_outcome,
-                "",
-                &[],
-                now,
-                &mut effects,
-            )
-            .await?;
-        }
-        let _ = self
-            .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, &mut effects)
-            .await?;
-
-        effects.refresh_deadline = true;
         tx.commit().await?;
-        effects.apply(self);
+        for h in expired_harnesses {
+            self.notify_turn_queued_for_harness(&h);
+        }
+
         Ok(ReconcileTurnResponse {
             turn_id,
-            status: eff_str.to_owned(),
+            status: outcome.to_owned(),
         })
     }
 
-    async fn authorized_history_attempt(
-        &self,
-        actor: &Actor,
-        turn_id: Uuid,
-        attempt_id: Option<Uuid>,
-    ) -> FedResult<Option<Uuid>> {
-        let turn_id_str = turn_id.to_string();
-        let row = sqlx::query(
-            "SELECT conversation_address, current_attempt_id, input_snapshot
-             FROM fed_turns WHERE site_id = $1 AND id = $2",
+    pub async fn get_turn_frames(&self, turn_id: Uuid, after_seq: u64) -> FedResult<TurnFramesResponse> {
+        let att_id: Option<String> = sqlx::query_scalar(
+            "SELECT current_attempt_id FROM turns WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
-        .bind(&turn_id_str)
+        .bind(turn_id.hyphenated().to_string())
         .fetch_optional(self.db.pool())
         .await?
-        .ok_or_else(|| FedError::NotFound(format!("Turn {turn_id} not found")))?;
-
-        let conv_addr = Address::from_str(row.get::<&str, _>(0))?;
-        let current_attempt = row
-            .get::<Option<String>, _>(1)
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?;
-        let snap: InputSnapshot =
-            serde_json::from_str(row.get::<&str, _>(2)).map_err(anyhow::Error::from)?;
-
-        // Authorize viewer ACL (§5.2).
-        if let Some(thread_id) = studio_thread_id_from_snapshot(&snap) {
-            self.authorize_thread_read_for_actor(actor, &thread_id)
-                .await?;
-        } else {
-            let mut allowed = actor.address.same_account_id(&snap.from)
-                || self.is_site_admin_async(actor).await?;
-            if !allowed {
-                let mut conn = self.db.pool().acquire().await?;
-                if let Some(conv) =
-                    load_agent_by_identity_any_status_tx(&mut conn, self.site_id(), &conv_addr).await?
-                {
-                    if let Ok(creator) = Address::from_str(&conv.creator_address)
-                        && actor.address.same_account_id(&creator)
-                    {
-                        allowed = true;
-                    } else if self
-                        .is_worker_owner_or_admin_tx(&mut conn, &actor.address, &conv.worker_address)
-                        .await?
-                    {
-                        allowed = true;
-                    }
-                }
-            }
-            if !allowed {
-                return Err(FedError::Forbidden(
-                    "Actor lacks permission to inspect history for this turn".into(),
-                ));
-            }
-        }
-
-        let selected_attempt = if let Some(req_att) = attempt_id {
-            let exists: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS (
-                    SELECT 1 FROM fed_turn_attempts
-                    WHERE site_id = $1 AND id = $2 AND turn_id = $3
-                )",
-            )
-            .bind(self.site_id())
-            .bind(req_att.hyphenated().to_string())
-            .bind(&turn_id_str)
-            .fetch_one(self.db.pool())
-            .await?
-                != 0;
-            if !exists {
-                return Err(FedError::NotFound(format!(
-                    "Attempt {req_att} not found for turn {turn_id}"
-                )));
-            }
-            Some(req_att)
-        } else if let Some(cur) = current_attempt {
-            Some(cur)
-        } else {
-            sqlx::query_scalar::<_, String>(
-                "SELECT id FROM fed_turn_attempts
-                 WHERE site_id = $1 AND turn_id = $2
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            )
-            .bind(self.site_id())
-            .bind(&turn_id_str)
-            .fetch_optional(self.db.pool())
-            .await?
-            .as_deref()
-            .map(parse_uuid)
-            .transpose()?
-        };
-
-        Ok(selected_attempt)
-    }
-
-    pub async fn get_turn_activities(
-        &self,
-        actor: &Actor,
-        turn_id: Uuid,
-        attempt_id: Option<Uuid>,
-        after_seq: u64,
-    ) -> FedResult<Value> {
-        const PAGE_SIZE: usize = 100;
-        let attempt_id = self.authorized_history_attempt(actor, turn_id, attempt_id).await?;
-        let mut activities = Vec::new();
-        if let Some(id) = attempt_id {
-            let rows = sqlx::query(
-                "SELECT activity_seq, event_json FROM studio_run_activities
-                 WHERE attempt_id = $1 AND activity_seq > $2 ORDER BY activity_seq LIMIT $3",
-            )
-            .bind(id.to_string())
-            .bind(i64::try_from(after_seq).unwrap_or(i64::MAX))
-            .bind((PAGE_SIZE + 1) as i64)
-            .fetch_all(self.db.pool())
-            .await?;
-            for row in rows {
-                let event = crate::federation::db::parse_json(row.get(1))?;
-                activities.push(json!({ "activity_seq": row.get::<i64, _>(0), "event": event }));
-            }
-        }
-        let has_more = activities.len() > PAGE_SIZE;
-        activities.truncate(PAGE_SIZE);
-        Ok(json!({
-            "turn_id": turn_id,
-            "attempt_id": attempt_id,
-            "activities": activities,
-            "has_more": has_more,
-        }))
-    }
-
-    pub async fn get_turn_frames(
-        &self,
-        actor: &Actor,
-        turn_id: Uuid,
-        attempt_id: Option<Uuid>,
-        after_seq: u64,
-    ) -> FedResult<TurnFramesResponse> {
-        let selected_attempt = self.authorized_history_attempt(actor, turn_id, attempt_id).await?;
-        let Some(att_id) = selected_attempt else {
+        .flatten();
+        let Some(att_id_str) = att_id else {
             return Ok(TurnFramesResponse {
                 turn_id,
                 attempt_id: None,
@@ -5371,467 +4082,55 @@ impl FederationEngine {
                 frames: Vec::new(),
             });
         };
-
-        let att_str = att_id.hyphenated().to_string();
-        let last_frame_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(frame_seq), 0) FROM fed_turn_frames WHERE attempt_id = $1",
-        )
-        .bind(&att_str)
-        .fetch_one(self.db.pool())
-        .await?;
-
-        let frame_rows = sqlx::query(
-            "SELECT frame_seq, raw_json, created_at
-             FROM fed_turn_frames
+        let rows = sqlx::query(
+            "SELECT frame_seq, raw_json, created_at FROM turn_frames
              WHERE attempt_id = $1 AND frame_seq > $2
              ORDER BY frame_seq ASC",
         )
-        .bind(&att_str)
-        .bind(i64::try_from(after_seq).unwrap_or(i64::MAX))
+        .bind(&att_id_str)
+        .bind(after_seq as i64)
         .fetch_all(self.db.pool())
         .await?;
-
-        let mut frames = Vec::with_capacity(frame_rows.len());
-        for r in frame_rows {
-            let created_ms: i64 = r.get(2);
+        let mut last = after_seq;
+        let mut frames = Vec::with_capacity(rows.len());
+        for r in rows {
+            let fseq = r.try_get::<i64, _>("frame_seq")? as u64;
+            last = fseq;
             frames.push(TurnFrameDto {
-                frame_seq: r.get::<i64, _>(0) as u64,
-                raw_json: r.get(1),
-                created_at: Some(
-                    ms_to_dt(created_ms).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-                ),
+                frame_seq: fseq,
+                raw_json: r.try_get("raw_json")?,
+                created_at: Some(ms_to_dt(r.try_get("created_at")?).to_rfc3339()),
             });
         }
-
         Ok(TurnFramesResponse {
             turn_id,
-            attempt_id: Some(att_id),
-            last_frame_seq: last_frame_seq as u64,
+            attempt_id: Uuid::parse_str(&att_id_str).ok(),
+            last_frame_seq: last,
             frames,
         })
     }
 
-    /// List turns for a conversation (pure read with inline expiry projection, §5.3 & §7.1).
-    pub async fn list_conversation_turns(
-        &self,
-        actor: &Actor,
-        addr: &Address,
-    ) -> FedResult<Vec<Value>> {
-        let mut conn = self.db.pool().acquire().await?;
-        let conv = load_agent_by_identity_any_status_tx(&mut conn, self.site_id(), addr)
-            .await?
-            .ok_or_else(|| FedError::NotFound(format!("Conversation {addr} not found")))?;
-
-        let mut allowed = actor.address.same_account_id(&conv.address)
-            || self.is_site_admin_tx(&mut *conn, actor).await?;
-        if !allowed
-            && let Ok(creator) = Address::from_str(&conv.creator_address)
-            && actor.address.same_account_id(&creator)
-        {
-            allowed = true;
-        }
-        if !allowed {
-            allowed = self
-                .is_worker_owner_or_admin_tx(&mut conn, &actor.address, &conv.worker_address)
-                .await?;
-        }
-        if !allowed {
-            return Err(FedError::Forbidden(format!(
-                "Actor lacks permission to inspect turns for {}",
-                conv.address
-            )));
-        }
-        drop(conn);
-
-        let now_ms = dt_to_ms(Utc::now());
-        let rows = sqlx::query(
-            "SELECT t.id, t.status, t.request_id, t.origin_site, t.origin_message_id,
-                    t.current_attempt_id, t.unstarted_requeue_count, t.outcome_summary,
-                    t.result_message_id, t.cancel_requested_at, t.cancel_reason,
-                    t.created_at, t.updated_at, t.finished_at,
-                    a.status, a.lease_expires_at, a.last_checkpoint_seq, a.session_id
-             FROM fed_turns t
-             LEFT JOIN fed_turn_attempts a ON a.id = t.current_attempt_id
-             WHERE t.site_id = $1 AND t.conversation_address = $2
-             ORDER BY t.created_at DESC",
+    pub async fn get_turn_activities(&self, turn_id: Uuid) -> FedResult<Vec<Value>> {
+        let att_id: Option<String> = sqlx::query_scalar(
+            "SELECT current_attempt_id FROM turns WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
-        .bind(conv.address.as_canonical())
+        .bind(turn_id.hyphenated().to_string())
+        .fetch_optional(self.db.pool())
+        .await?
+        .flatten();
+        let Some(att_id_str) = att_id else {
+            return Ok(Vec::new());
+        };
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT event_json FROM run_activities WHERE attempt_id = $1 ORDER BY activity_seq ASC",
+        )
+        .bind(&att_id_str)
         .fetch_all(self.db.pool())
         .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let db_status: String = r.get(1);
-            let cancel_req_at: Option<i64> = r.get(9);
-            let att_lease_ms: Option<i64> = r.get(15);
-            let projected_status = match (db_status.as_str(), att_lease_ms) {
-                ("claimed", Some(exp)) if now_ms >= exp => {
-                    if cancel_req_at.is_some() {
-                        "cancelled"
-                    } else {
-                        "queued"
-                    }
-                }
-                ("running", Some(exp)) if now_ms >= exp => "reconciling",
-                _ => db_status.as_str(),
-            };
-            out.push(json!({
-                "turn_id": r.get::<String, _>(0),
-                "conversation_address": conv.address,
-                "status": projected_status,
-                "request_id": r.get::<Option<String>, _>(2),
-                "origin_site": r.get::<String, _>(3),
-                "origin_message_id": r.get::<String, _>(4),
-                "current_attempt_id": r.get::<Option<String>, _>(5),
-                "unstarted_requeue_count": r.get::<i64, _>(6),
-                "outcome_summary": r.get::<Option<String>, _>(7),
-                "result_message_id": r.get::<Option<String>, _>(8),
-                "cancel_requested_at": cancel_req_at.map(ms_to_dt),
-                "cancel_reason": r.get::<Option<String>, _>(10),
-                "created_at": ms_to_dt(r.get(11)),
-                "updated_at": ms_to_dt(r.get(12)),
-                "finished_at": r.get::<Option<i64>, _>(13).map(ms_to_dt),
-                "attempt_status": r.get::<Option<String>, _>(14),
-                "lease_expires_at": att_lease_ms.map(ms_to_dt),
-                "last_checkpoint_seq": r.get::<Option<i64>, _>(16),
-                "session_id": r.get::<Option<String>, _>(17),
-            }));
-        }
-        Ok(out)
-    }
-
-    async fn load_run_ids_for_turn_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-    ) -> FedResult<Option<(String, Option<String>, String)>> {
-        let row = sqlx::query(
-            "SELECT r.thread_id, th.project_id, r.run_id
-             FROM studio_thread_runs r
-             JOIN studio_threads th ON th.id = r.thread_id
-             WHERE r.turn_id = $1 AND r.status = 'running'
-             LIMIT 1",
-        )
-        .bind(turn_id.hyphenated().to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-        Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
-    }
-
-    async fn load_run_update_for_turn_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        turn_id: Uuid,
-    ) -> FedResult<Option<StudioRunUpdate>> {
-        let Some((thread_id, project_id, run_id)) = self.load_run_ids_for_turn_tx(tx, turn_id).await? else {
-            return Ok(None);
-        };
-        let row = sqlx::query(
-            "SELECT r.id, r.run_id, r.agent, r.triggered_by_seq, r.status, r.started_at,
-                    r.duration, r.summary, r.stream_preview, r.events_json, r.produced_post_seq,
-                    t.status, a.status, a.lease_expires_at, t.cancel_requested_at,
-                    r.turn_id, a.id, a.worker_id, a.harness, a.session_id,
-                    a.last_checkpoint_seq, a.created_at, r.finished_at, t.finished_at,
-                    (SELECT MAX(frame_seq) FROM fed_turn_frames ff WHERE ff.attempt_id = a.id),
-                    r.usage_json
-             FROM studio_thread_runs r
-             LEFT JOIN fed_turns t ON t.id = r.turn_id
-             LEFT JOIN fed_turn_attempts a
-               ON a.id = COALESCE(
-                    t.current_attempt_id,
-                    (SELECT a2.id FROM fed_turn_attempts a2
-                     WHERE a2.turn_id = t.id
-                     ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1)
-                  )
-             WHERE r.run_id = $1",
-        )
-        .bind(&run_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(r) = row else {
-            return Ok(None);
-        };
-        let run_status: String = r.get(4);
-        let turn_status: Option<String> = r.get(11);
-        let att_status: Option<String> = r.get(12);
-        let att_lease: Option<i64> = r.get(13);
-        let cancel_req: Option<i64> = r.get(14);
-        let turn_id_val: Option<String> = r.get(15);
-        let attempt_id_val: Option<String> = r.get(16);
-        let worker_id: Option<String> = r.get(17);
-        let harness: Option<String> = r.get(18);
-        let session_id: Option<String> = r
-            .get::<Option<String>, _>(19)
-            .filter(|s| !s.trim().is_empty());
-        let last_checkpoint_seq: Option<i64> = r.get(20);
-        let claimed_at = r.get::<Option<i64>, _>(21).map(ms_to_dt);
-        let row_finished = r
-            .get::<Option<String>, _>(22)
-            .filter(|s| !s.trim().is_empty());
-        let t_finished = r
-            .get::<Option<i64>, _>(23)
-            .map(|ms| ms_to_dt(ms).to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
-        let finished_at = row_finished.or(t_finished);
-        let last_frame_seq: Option<i64> = r.get(24);
-        let usage_dto: Option<RunUsageMetricsDto> = r
-            .get::<Option<String>, _>(25)
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
-        let now_ms = dt_to_ms(Utc::now());
-        let delivery_stage = if run_status != "running" {
-            None
-        } else {
-            match turn_status.as_deref() {
-                Some("completed" | "failed" | "cancelled" | "session_lost" | "uncertain") => None,
-                Some("claimed") if att_lease.is_some_and(|e| now_ms >= e) && cancel_req.is_some() => None,
-                Some("reconciling") => Some("reconciling"),
-                Some("running") if att_lease.is_some_and(|e| now_ms >= e) => Some("reconciling"),
-                Some("running") => Some("running"),
-                Some("claimed") if att_lease.is_some_and(|e| now_ms < e) => Some("claimed"),
-                Some("queued") | Some("claimed") => Some("queued"),
-                _ => None,
-            }
-        };
-        let events_val: Value =
-            serde_json::from_str(r.get::<&str, _>(9)).unwrap_or_else(|_| json!([]));
-        let mut payload = json!({
-            "id": r.get::<String, _>(0),
-            "runId": run_id,
-            "turnId": turn_id_val,
-            "attemptId": attempt_id_val,
-            "agent": r.get::<String, _>(2),
-            "triggeredBySeq": r.get::<Option<i64>, _>(3).unwrap_or(0),
-            "status": run_status,
-            "deliveryStage": delivery_stage,
-            "turnStatus": turn_status,
-            "attemptStatus": att_status,
-            "workerId": worker_id,
-            "harness": harness,
-            "sessionId": session_id,
-            "lastCheckpointSeq": last_checkpoint_seq,
-            "lastFrameSeq": last_frame_seq,
-            "startedAt": r.get::<String, _>(5),
-            "claimedAt": claimed_at,
-            "finishedAt": finished_at,
-            "leaseExpiresAt": att_lease.map(ms_to_dt),
-            "cancelRequestedAt": cancel_req.map(ms_to_dt),
-            "duration": r.get::<String, _>(6),
-            "summary": r.get::<String, _>(7),
-            "streamPreview": r.get::<Option<String>, _>(8),
-            "events": events_val,
-            "producedPostSeq": r.get::<Option<i64>, _>(10),
-        });
-        if let Some(u) = usage_dto {
-            payload["usage"] = serde_json::to_value(u).unwrap_or(Value::Null);
-        }
-        Ok(Some(StudioRunUpdate {
-            event_kind: None,
-            thread_id,
-            project_id,
-            run_id,
-            payload,
-        }))
-    }
-}
-
-pub(crate) async fn parse_studio_post_attachments_tx(
-    tx: &mut SqliteConnection,
-    site_id: &str,
-    atts_raw: &str,
-    include_non_blob_descriptors: bool,
-) -> Vec<AttachmentManifest> {
-    let Ok(val) = serde_json::from_str::<Value>(atts_raw) else {
-        return Vec::new();
-    };
-    if let Ok(manifests) = serde_json::from_value::<Vec<AttachmentManifest>>(val.clone()) {
-        return manifests;
-    }
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("attachment.bin")
-            .to_owned();
-        let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
-        let blob_sha = uri
-            .strip_prefix("chobits-blob://sha256/")
-            .and_then(|rest| rest.split_once('/').map(|(sha, _)| sha))
-            .or_else(|| {
-                uri.strip_prefix("/fed/v1/blobs/")
-                    .map(|rest| rest.split(['/', '?']).next().unwrap_or(rest))
-            })
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        if let Some(sha) = blob_sha
-            && let Ok(Some((media_type, size_bytes))) = sqlx::query_as::<_, (String, i64)>(
-                "SELECT media_type, size_bytes FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
-            )
-            .bind(site_id)
-            .bind(sha.to_ascii_lowercase())
-            .fetch_optional(&mut *tx)
-            .await
-        {
-            out.push(AttachmentManifest {
-                name,
-                media_type,
-                size_bytes: size_bytes.max(0) as u64,
-                sha256: sha.to_ascii_lowercase(),
-            });
-        } else if include_non_blob_descriptors {
-            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
-            let size_str = item.get("size").and_then(Value::as_str).unwrap_or("");
-            let kind = item
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-            let size_bytes = item
-                .get("size")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| size_str.trim().parse::<u64>().unwrap_or(0));
-            if let Ok(digest) = crate::federation::crypto::canonical_hash(&json!({
-                "kind": kind,
-                "name": name,
-                "path": path,
-                "size": size_str,
-                "uri": uri,
-            })) {
-                out.push(AttachmentManifest {
-                    name,
-                    media_type: kind,
-                    size_bytes,
-                    sha256: digest,
-                });
-            }
-        }
-    }
-    out
-}
-
-/// Lightweight fallback extractor for older workers that emit usage inside raw JSON frames
-/// without populating `CheckpointRequest::usage`. Never fabricates missing fields.
-fn extract_usage_from_raw_frames(raw_frames: &[String]) -> Option<WorkerRunUsage> {
-    fn u64_of(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
-        for k in keys {
-            if let Some(v) = obj.get(*k)
-                && let Some(n) = v.as_u64()
-            {
-                return Some(n);
-            }
-        }
-        None
-    }
-    fn cached_of(obj: &Map<String, Value>) -> Option<u64> {
-        if let Some(d) = u64_of(
-            obj,
-            &["cached_input_tokens", "cachedInputTokens", "cache_read_tokens"],
-        ) {
-            return Some(d);
-        }
-        let r = u64_of(obj, &["cache_read_input_tokens", "cacheRead"]);
-        let w = u64_of(obj, &["cache_creation_input_tokens", "cacheWrite"]);
-        match (r, w) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-    fn cost_micros_of(val: Option<&Value>) -> Option<u64> {
-        let f = val?.as_f64()?;
-        (f.is_finite() && f >= 0.0).then(|| (f * 1_000_000.0).round() as u64)
-    }
-
-    let mut out = WorkerRunUsage::default();
-    for line in raw_frames {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let mut parsed = WorkerRunUsage::default();
-        if obj.get("type").and_then(Value::as_str) == Some("result") {
-            if let Some(u) = obj.get("usage").and_then(Value::as_object) {
-                parsed.input_tokens = u64_of(u, &["input_tokens", "inputTokens"]);
-                parsed.cached_input_tokens = cached_of(u);
-                parsed.output_tokens = u64_of(u, &["output_tokens", "outputTokens"]);
-                parsed.reasoning_tokens =
-                    u64_of(u, &["reasoning_tokens", "reasoningTokens", "thinking_tokens"]);
-            }
-            parsed.cost_micros_usd = cost_micros_of(obj.get("total_cost_usd"));
-            if let Some(models) = obj.get("modelUsage").and_then(Value::as_object) {
-                parsed.context_limit_tokens = models
-                    .values()
-                    .filter_map(Value::as_object)
-                    .filter_map(|m| u64_of(m, &["contextWindow", "context_window"]))
-                    .max();
-            }
-        } else if obj.get("method").and_then(Value::as_str) == Some("thread/tokenUsage/updated")
-            && let Some(tu) = obj
-                .get("params")
-                .and_then(|p| p.get("tokenUsage"))
-                .and_then(Value::as_object)
-        {
-            if let Some(total) = tu.get("total").and_then(Value::as_object) {
-                parsed.input_tokens = u64_of(total, &["inputTokens", "input_tokens"]);
-                parsed.cached_input_tokens = cached_of(total);
-                parsed.output_tokens = u64_of(total, &["outputTokens", "output_tokens"]);
-                parsed.reasoning_tokens =
-                    u64_of(total, &["reasoningOutputTokens", "reasoning_output_tokens"]);
-            }
-            if let Some(last) = tu.get("last").and_then(Value::as_object) {
-                parsed.context_used_tokens = u64_of(last, &["totalTokens", "total_tokens"]);
-            }
-            parsed.context_limit_tokens =
-                u64_of(tu, &["modelContextWindow", "model_context_window"]);
-        } else if let Some(u) = obj
-            .get("step_update")
-            .and_then(|su| su.get("usage"))
-            .or_else(|| obj.get("result").and_then(|r| r.get("usage")))
-            .and_then(Value::as_object)
-        {
-            parsed.input_tokens = u64_of(u, &["input_tokens", "inputTokens"]);
-            parsed.cached_input_tokens = cached_of(u);
-            parsed.output_tokens = u64_of(u, &["output_tokens", "outputTokens"]);
-            parsed.reasoning_tokens =
-                u64_of(u, &["reasoning_tokens", "reasoningTokens", "thinking_tokens"]);
-            parsed.context_used_tokens = u64_of(u, &["context_used_tokens", "contextUsedTokens"]);
-            parsed.context_limit_tokens =
-                u64_of(u, &["context_limit_tokens", "contextLimitTokens", "context_window"]);
-            parsed.cost_micros_usd = cost_micros_of(u.get("total_cost_usd").or_else(|| u.get("cost_usd")));
-        }
-        if !parsed.is_empty() {
-            out.merge_from(&parsed);
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-#[cfg(test)]
-mod usage_tests {
-    use super::*;
-
-    #[test]
-    fn fallback_frame_usage_extractor_reads_real_frames_and_ignores_others() {
-        let frames = vec![
-            r#"{"event":"init","conversation_id":"s1"}"#.to_owned(),
-            r#"{"event":"step_update","step_update":{"step_type":"agent_response","usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":150,"cost_usd":0.0125}}}"#.to_owned(),
-        ];
-        let u = extract_usage_from_raw_frames(&frames).unwrap();
-        assert_eq!(u.input_tokens, Some(1200));
-        assert_eq!(u.cached_input_tokens, Some(800));
-        assert_eq!(u.output_tokens, Some(150));
-        assert_eq!(u.cost_micros_usd, Some(12_500));
-
-        let empty = vec![r#"{"event":"init"}"#.to_owned()];
-        assert!(extract_usage_from_raw_frames(&empty).is_none());
+        Ok(rows
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+            .collect())
     }
 }

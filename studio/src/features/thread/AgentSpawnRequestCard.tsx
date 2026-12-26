@@ -12,6 +12,7 @@ import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../mod
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { extractMentions } from '../../api/wakePlan';
 import { formatVisibleAddress, formatVisibleName } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { AgentPermission, AgentSpawnRequest, DecideSpawnRequestInput, Thread } from '../../types/models';
@@ -27,9 +28,11 @@ export interface AgentSpawnRequestCardProps {
 
 const STATUS_META = {
   pending: { kind: 'pending', key: 'spawnReqStatusPending' },
+  provisioning: { kind: 'in-progress', key: 'spawnStatusProvisioning' },
   approved: { kind: 'succeeded', key: 'spawnReqStatusApproved' },
   rejected: { kind: 'failed', key: 'spawnReqStatusRejected' },
   cancelled: { kind: 'unknown', key: 'spawnReqStatusCancelled' },
+  failed: { kind: 'failed', key: 'spawnStatusFailed' },
 } as const;
 
 const SANDBOX_MODES: readonly [AgentPermission, keyof (typeof SHELL_MESSAGES)['en']][] = [
@@ -48,11 +51,12 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   const { tc } = useI18n();
   const ts = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
-  const { allowedToDecide, workerResources, workerAccounts } = useStudioSelector(
+  const { allowedToDecide, workerResources, workerAccounts, identities } = useStudioSelector(
     (s) => ({
       allowedToDecide: canDecide && s.canDecideSpawnRequest(request),
       workerResources: s.workerResources,
       workerAccounts: s.workerAccounts,
+      identities: s.identities,
     }),
     shallowEqual,
   );
@@ -99,6 +103,30 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   }, [request.id, request.status, defaultWorkerAddr, request.requestedName, request.model, request.reasoningEffort, request.sandboxMode]);
 
   const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
+  const isWorkerOffline = selectedWorker?.status === 'offline';
+  const isModelsLoading = Boolean(selectedWorker?.modelsLoading);
+  const approvalBlockedReason = isWorkerOffline
+    ? tt('spawnWorkerOfflineHint')
+    : isModelsLoading
+      ? tt('spawnModelsLoadingHint')
+      : null;
+
+  const allowedSandboxModes = useMemo(() => {
+    const allowed = selectedWorker?.allowedPermissions;
+    if (!allowed || allowed.length === 0) return SANDBOX_MODES;
+    const filtered = SANDBOX_MODES.filter(([perm]) => allowed.includes(perm));
+    return filtered.length > 0 ? filtered : SANDBOX_MODES;
+  }, [selectedWorker?.allowedPermissions]);
+
+  const promptMentions = useMemo(() => {
+    if (!request.initialPrompt?.trim()) return [];
+    const matched = extractMentions(request.initialPrompt, identities);
+    if (matched.length > 0) return matched;
+    const rawMatches = request.initialPrompt.match(/(?<![A-Za-z0-9._~-])@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?)?/g) ?? [];
+    return Array.from(new Set(rawMatches.map((m) => m.slice(1))));
+  }, [identities, request.initialPrompt]);
+
+  const targetSiteDisplay = request.targetSite || selectedWorker?.site || (request.workerAddress?.includes('@') ? request.workerAddress.split('@')[1] : request.siteId);
   const matchingSlots = useMemo(
     () => getMatchingWorkerAccountSlots(workerAccounts, workerAddress, workerResources),
     [workerAccounts, workerAddress, workerResources],
@@ -183,6 +211,8 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
         <IdentityBadge address={request.requesterAddress} />
         <span className="cb-hold-verb">{tt('spawnReqBannerTitle')}</span>
         <Tag type="purple" size="sm">{configSummary || request.harness}</Tag>
+        <Tag type="cool-gray" size="sm">{`${tt('spawnTargetSiteLabel')}: ${targetSiteDisplay}`}</Tag>
+        {request.workerAddress && <Tag type="gray" size="sm">{request.workerAddress}</Tag>}
         {request.spawnedAgentAddress && <IdentityBadge address={request.spawnedAgentAddress} />}
       </div>
       {!isCollapsed && (
@@ -194,6 +224,23 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
               <span>{request.initialPrompt}</span>
             </div>
           )}
+          {request.status === 'pending' && promptMentions.length > 0 && (
+            <InlineNotification
+              kind="warning"
+              lowContrast
+              hideCloseButton
+              title={tt('spawnMentionsWarningTitle')}
+              subtitle={promptMentions.map((m) => `@${formatVisibleAddress(m)}`).join(', ')}
+            />
+          )}
+          {request.status === 'pending' && approvalBlockedReason && (
+            <InlineNotification
+              kind="warning"
+              lowContrast
+              hideCloseButton
+              title={approvalBlockedReason}
+            />
+          )}
           {request.decisionNote && (
             <div className="cb-spawn-req-note">
               <span className="cb-spawn-req-label">{tt('spawnReqNoteLabel')}:</span>{' '}
@@ -203,6 +250,15 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
           <div className="cb-hold-meta">
             <time className="cb-hold-time mono">{createdAtLabel}</time>
             {request.triggeredBySeq != null && <span className="mono">{tt('spawnReqTriggerLabel', { seq: request.triggeredBySeq })}</span>}
+            {request.initialPostSeq != null && (
+              <Button
+                kind="ghost"
+                size="sm"
+                onClick={stop(() => actions.openThread(request.threadId, request.initialPostSeq!))}
+              >
+                {tt('spawnInitialPostLink', { seq: request.initialPostSeq })}
+              </Button>
+            )}
             {isDashboard && thread && <Tag type="cool-gray" size="sm">#{thread.iid} {thread.title}</Tag>}
           </div>
         </>
@@ -248,7 +304,7 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
                   <Button kind="danger--tertiary" size="sm" disabled={submitting} onClick={stop(() => setConfirmReject(true))}>
                     {tt('spawnReqRejectBtn')}
                   </Button>
-                  <Button kind="primary" size="sm" disabled={submitting} onClick={stop(() => void submitDecision('approve'))}>
+                  <Button kind="primary" size="sm" disabled={submitting || Boolean(approvalBlockedReason)} onClick={stop(() => void submitDecision('approve'))}>
                     {tt('spawnReqApproveBtn')}
                   </Button>
                 </div>
@@ -378,7 +434,7 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
                 onChange={(e) => setSandboxMode(e.target.value)}
               >
                 <SelectItem value="" text={tt('spawnReqDefaultPermOption')} />
-                {SANDBOX_MODES.map(([val, key]) => (
+                {allowedSandboxModes.map(([val, key]) => (
                   <SelectItem key={val} value={val} text={ts(key)} />
                 ))}
               </Select>

@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
   INITIAL_THREADS,
 } from '../../__tests__/fixtures';
@@ -27,7 +27,7 @@ const TEST_BOOTSTRAP = {
   identities: INITIAL_IDENTITIES,
   projects: INITIAL_PROJECTS,
   threads: INITIAL_THREADS,
-  mailHolds: INITIAL_MAIL_HOLDS,
+  executionHolds: INITIAL_EXECUTION_HOLDS,
 };
 
 describe('ThreadTimeline & Composer Carbon UX', () => {

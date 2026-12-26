@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
 } from '../../__tests__/fixtures';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -153,7 +153,7 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
               identities: INITIAL_IDENTITIES,
               projects: INITIAL_PROJECTS,
               threads: [thread],
-              mailHolds: INITIAL_MAIL_HOLDS,
+              executionHolds: INITIAL_EXECUTION_HOLDS,
             }}
           >
             <FuseHarness threadId={thread.id} />
@@ -237,7 +237,7 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
               identities: INITIAL_IDENTITIES,
               projects: INITIAL_PROJECTS,
               threads: [thread],
-              mailHolds: INITIAL_MAIL_HOLDS,
+              executionHolds: INITIAL_EXECUTION_HOLDS,
             }}
           >
             <FuseHarness threadId={thread.id} />

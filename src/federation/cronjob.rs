@@ -10,7 +10,7 @@
 use crate::federation::FederationEngine;
 use crate::federation::crypto::sha256_hex;
 use crate::federation::db::{dt_to_ms, ms_to_dt, to_json};
-use crate::federation::studio_store::{CreateThreadReq, SubmitPostReq, ThreadTimelineItemDto};
+use crate::federation::studio_store::{CreateThreadReq, SubmitPostReq};
 use crate::federation::types::{Actor, Address, FedError, FedResult, same_account_id};
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Local, LocalResult, NaiveDate,
@@ -1292,7 +1292,7 @@ impl FederationEngine {
         now: DateTime<Utc>,
     ) -> FedResult<()> {
         sqlx::query(
-            "UPDATE studio_cronjobs
+            "UPDATE cronjobs
              SET running = 0, running_since = NULL
              WHERE site_id = $1 AND running <> 0",
         )
@@ -1302,7 +1302,7 @@ impl FederationEngine {
 
         let rows = sqlx::query(
             "SELECT id, trigger_kind, cron_expr, timezone, interval_secs, next_run_at
-             FROM studio_cronjobs
+             FROM cronjobs
              WHERE site_id = $1 AND enabled = 1",
         )
         .bind(self.site_id())
@@ -1327,7 +1327,7 @@ impl FederationEngine {
                     now,
                 ) {
                     sqlx::query(
-                        "UPDATE studio_cronjobs SET next_run_at = $2 WHERE site_id = $1 AND id = $3",
+                        "UPDATE cronjobs SET next_run_at = $2 WHERE site_id = $1 AND id = $3",
                     )
                     .bind(self.site_id())
                     .bind(next_ms)
@@ -1343,7 +1343,7 @@ impl FederationEngine {
     pub(crate) async fn next_cronjob_due_ms(&self) -> FedResult<Option<i64>> {
         let next: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(next_run_at)
-             FROM studio_cronjobs
+             FROM cronjobs
              WHERE site_id = $1 AND enabled = 1 AND running = 0 AND next_run_at IS NOT NULL",
         )
         .bind(self.site_id())
@@ -1363,7 +1363,7 @@ impl FederationEngine {
         // Reclaim any abnormally stuck in-flight marker older than 10 minutes.
         let stale_cutoff = now_ms - 10 * 60 * 1000;
         sqlx::query(
-            "UPDATE studio_cronjobs
+            "UPDATE cronjobs
              SET running = 0, running_since = NULL
              WHERE site_id = $1 AND running = 1 AND running_since IS NOT NULL AND running_since < $2",
         )
@@ -1374,7 +1374,7 @@ impl FederationEngine {
 
         let due_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id
-             FROM studio_cronjobs
+             FROM cronjobs
              WHERE site_id = $1 AND enabled = 1 AND running = 0
                AND next_run_at IS NOT NULL AND next_run_at <= $2
              ORDER BY next_run_at ASC
@@ -1388,7 +1388,7 @@ impl FederationEngine {
         let mut claimed = Vec::with_capacity(due_ids.len());
         for job_id in due_ids {
             let res = sqlx::query(
-                "UPDATE studio_cronjobs
+                "UPDATE cronjobs
                  SET running = 1, running_since = $3
                  WHERE site_id = $1 AND id = $2 AND enabled = 1 AND running = 0",
             )
@@ -1416,7 +1416,7 @@ impl FederationEngine {
 
     async fn load_cronjob_record(&self, job_id: &str) -> FedResult<CronjobRecord> {
         let row = sqlx::query(
-            "SELECT * FROM studio_cronjobs WHERE site_id = $1 AND id = $2",
+            "SELECT * FROM cronjobs WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
         .bind(job_id)
@@ -1446,7 +1446,7 @@ impl FederationEngine {
         }
         let is_admin = self.is_site_admin_async(viewer).await?;
         let rows = sqlx::query(
-            "SELECT * FROM studio_cronjobs WHERE site_id = $1 ORDER BY created_at DESC",
+            "SELECT * FROM cronjobs WHERE site_id = $1 ORDER BY created_at DESC",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
@@ -1486,7 +1486,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT id, job_id, trigger_source, outcome, started_at, finished_at, duration_ms,
                     thread_id, post_seq, http_status, response_sha256, response_preview, detail
-             FROM studio_cronjob_runs
+             FROM cronjob_runs
              WHERE site_id = $1 AND job_id = $2
              ORDER BY started_at DESC
              LIMIT 50",
@@ -1591,12 +1591,32 @@ impl FederationEngine {
                     "threadId is required when targetMode is 'existing_thread'".into(),
                 )
             })?;
-            self.authorize_cronjob_existing_thread(owner, tid).await?;
+            let (_lid, tref) = self.resolve_thread_ref(tid).await?;
+            let mut conn = self.db.pool().acquire().await?;
+            let role = self.get_actor_thread_role_tx(&mut conn, &tref, owner).await?;
+            match role {
+                Some((_, r)) if r.can_talk() => {}
+                _ => {
+                    return Err(FedError::Forbidden(
+                        "Cronjob owner lacks active talk permission on target thread".into(),
+                    ));
+                }
+            }
             project_id = None;
         } else {
             thread_id = None;
             if let Some(ref pid) = project_id {
-                self.authorize_cronjob_project_talk(owner, pid).await?;
+                let mut conn = self.db.pool().acquire().await?;
+                let proj_exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM projects WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(pid)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if proj_exists.is_none() {
+                    return Err(FedError::NotFound(format!("Project '{pid}' not found")));
+                }
             }
         }
 
@@ -1725,7 +1745,7 @@ impl FederationEngine {
         let headers_json = to_json(&spec.poll_headers)?;
 
         sqlx::query(
-            "INSERT INTO studio_cronjobs (
+            "INSERT INTO cronjobs (
                 id, site_id, owner_address, name, description, enabled,
                 trigger_kind, cron_expr, timezone, interval_secs,
                 target_mode, thread_id, project_id, thread_title_template,
@@ -1775,11 +1795,12 @@ impl FederationEngine {
 
         self.notify_cronjobs();
         let dto = self.load_cronjob_record(&id).await?.into_dto();
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "cronjob_updated",
             dto.thread_id.as_deref(),
             dto.project_id.as_deref(),
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
+            crate::federation::EventAudience::users_or_admin(vec![dto.owner_address.clone()]),
         );
         Ok(dto)
     }
@@ -1866,7 +1887,7 @@ impl FederationEngine {
         let headers_json = to_json(&spec.poll_headers)?;
 
         sqlx::query(
-            "UPDATE studio_cronjobs
+            "UPDATE cronjobs
              SET name = $3,
                  description = $4,
                  enabled = $5,
@@ -1928,11 +1949,12 @@ impl FederationEngine {
 
         self.notify_cronjobs();
         let dto = self.load_cronjob_record(job_id).await?.into_dto();
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "cronjob_updated",
             dto.thread_id.as_deref(),
             dto.project_id.as_deref(),
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
+            crate::federation::EventAudience::users_or_admin(vec![dto.owner_address.clone()]),
         );
         Ok(dto)
     }
@@ -1945,14 +1967,14 @@ impl FederationEngine {
             ));
         }
 
-        sqlx::query("DELETE FROM studio_cronjobs WHERE site_id = $1 AND id = $2")
+        sqlx::query("DELETE FROM cronjobs WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(job_id)
             .execute(self.db.pool())
             .await?;
 
         self.notify_cronjobs();
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "cronjob_deleted",
             existing.thread_id.as_deref(),
             existing.project_id.as_deref(),
@@ -1960,6 +1982,7 @@ impl FederationEngine {
                 "id": job_id,
                 "ownerAddress": existing.owner_address,
             }),
+            crate::federation::EventAudience::users_or_admin(vec![existing.owner_address.clone()]),
         );
         Ok(json!({ "deleted": true, "id": job_id }))
     }
@@ -1980,7 +2003,7 @@ impl FederationEngine {
         let now_ms = dt_to_ms(Utc::now());
         let mut tx = self.db.begin_write().await?;
         let res = sqlx::query(
-            "UPDATE studio_cronjobs
+            "UPDATE cronjobs
              SET running = 1, running_since = $3
              WHERE site_id = $1 AND id = $2 AND running = 0",
         )
@@ -2018,7 +2041,7 @@ impl FederationEngine {
             Ok(j) => j,
             Err(err) => {
                 let _ = sqlx::query(
-                    "UPDATE studio_cronjobs SET running = 0, running_since = NULL WHERE site_id = $1 AND id = $2",
+                    "UPDATE cronjobs SET running = 0, running_since = NULL WHERE site_id = $1 AND id = $2",
                 )
                 .bind(self.site_id())
                 .bind(job_id)
@@ -2028,15 +2051,46 @@ impl FederationEngine {
             }
         };
 
+        // Persist a durable occurrence_id BEFORE dispatching so retries reuse the same idempotency key (Finding 14).
+        let existing_occ: Option<String> = sqlx::query_scalar(
+            "SELECT active_occurrence_id FROM cronjobs WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(job_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+        let occurrence_id = existing_occ
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("occ-{job_id}-{}", Uuid::new_v4().simple()));
+        let _ = sqlx::query(
+            "UPDATE cronjobs SET active_occurrence_id = $3 WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(job_id)
+        .bind(&occurrence_id)
+        .execute(self.db.pool())
+        .await;
+
         let outcome_res = self
-            .evaluate_and_dispatch_cronjob(&job, started_dt, force_prompt)
+            .evaluate_and_dispatch_cronjob(&job, started_dt, force_prompt, &occurrence_id)
             .await;
+
+        let _ = sqlx::query(
+            "UPDATE cronjobs SET active_occurrence_id = NULL WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(job_id)
+        .execute(self.db.pool())
+        .await;
 
         let finished_dt = Utc::now();
         let finished_ms = dt_to_ms(finished_dt);
         let finished_iso = dt_to_iso(finished_dt);
         let duration_ms = started_inst.elapsed().as_millis() as i64;
-        let run_id = format!("cjr-{}", Uuid::new_v4().simple());
+        let run_id = occurrence_id.clone();
 
         let (
             outcome,
@@ -2139,7 +2193,7 @@ impl FederationEngine {
 
         let mut tx = self.db.begin_write().await?;
         sqlx::query(
-            "UPDATE studio_cronjobs
+            "UPDATE cronjobs
              SET enabled = $3,
                  running = 0,
                  running_since = NULL,
@@ -2180,13 +2234,13 @@ impl FederationEngine {
         .await?;
 
         sqlx::query(
-            "INSERT INTO studio_cronjob_runs (
-                id, job_id, site_id, trigger_source, outcome,
+            "INSERT INTO cronjob_runs (
+                id, occurrence_id, job_id, site_id, trigger_source, outcome,
                 started_at, finished_at, duration_ms,
                 thread_id, post_seq, http_status,
                 response_sha256, response_preview, detail
              ) VALUES (
-                $1, $2, $3, $4, $5,
+                $1, $1, $2, $3, $4, $5,
                 $6, $7, $8,
                 $9, $10, $11,
                 $12, $13, $14
@@ -2211,10 +2265,10 @@ impl FederationEngine {
 
         // Retain bounded run history per job.
         sqlx::query(
-            "DELETE FROM studio_cronjob_runs
+            "DELETE FROM cronjob_runs
              WHERE site_id = $1 AND job_id = $2
                AND id NOT IN (
-                   SELECT id FROM studio_cronjob_runs
+                   SELECT id FROM cronjob_runs
                    WHERE site_id = $1 AND job_id = $2
                    ORDER BY started_at DESC
                    LIMIT $3
@@ -2245,11 +2299,12 @@ impl FederationEngine {
             detail,
         };
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "cronjob_updated",
             updated_dto.thread_id.as_deref(),
             updated_dto.project_id.as_deref(),
             &serde_json::to_value(&updated_dto).unwrap_or(Value::Null),
+            crate::federation::EventAudience::users_or_admin(vec![updated_dto.owner_address.clone()]),
         );
 
         Ok(CronjobRunNowResponse {
@@ -2263,6 +2318,7 @@ impl FederationEngine {
         job: &CronjobRecord,
         started_dt: DateTime<Utc>,
         force_prompt: bool,
+        occurrence_id: &str,
     ) -> Result<CronjobExecutionResult, (String, bool, Option<u16>, Option<String>)> {
         let owner_actor = self
             .load_active_human_actor(&job.owner_address)
@@ -2300,8 +2356,8 @@ impl FederationEngine {
                 response_body: &poll.prompt_body,
                 matched_value: &poll.matched_value,
             };
-            let (tid, seq) = self
-                .dispatch_cronjob_prompt(&owner_actor, job, &vars)
+            let (tid, seq_opt) = self
+                .dispatch_cronjob_prompt(&owner_actor, job, &vars, occurrence_id)
                 .await
                 .map_err(|e| {
                     (
@@ -2312,11 +2368,15 @@ impl FederationEngine {
                     )
                 })?;
 
+            let detail_msg = match seq_opt {
+                Some(seq) => format!("{} -> posted to {tid} (#{seq})", poll.reason),
+                None => format!("{} -> queued pending submission to {tid}", poll.reason),
+            };
             Ok(CronjobExecutionResult {
                 outcome: "triggered".to_owned(),
-                detail: format!("{} -> posted to {tid} (#{seq})", poll.reason),
+                detail: detail_msg,
                 thread_id: Some(tid),
-                post_seq: Some(seq),
+                post_seq: seq_opt,
                 http_status: Some(poll.status_code),
                 etag: poll.etag,
                 last_modified: poll.last_modified,
@@ -2333,16 +2393,20 @@ impl FederationEngine {
                 response_body: "",
                 matched_value: "",
             };
-            let (tid, seq) = self
-                .dispatch_cronjob_prompt(&owner_actor, job, &vars)
+            let (tid, seq_opt) = self
+                .dispatch_cronjob_prompt(&owner_actor, job, &vars, occurrence_id)
                 .await
                 .map_err(|e| (format!("Prompt dispatch failed: {e}"), false, None, None))?;
 
+            let detail_msg = match seq_opt {
+                Some(seq) => format!("Scheduled prompt posted to {tid} (#{seq})"),
+                None => format!("Scheduled prompt queued pending submission to {tid}"),
+            };
             Ok(CronjobExecutionResult {
                 outcome: "triggered".to_owned(),
-                detail: format!("Scheduled prompt posted to {tid} (#{seq})"),
+                detail: detail_msg,
                 thread_id: Some(tid),
-                post_seq: Some(seq),
+                post_seq: seq_opt,
                 http_status: None,
                 etag: None,
                 last_modified: None,
@@ -2599,7 +2663,8 @@ impl FederationEngine {
         owner: &Actor,
         job: &CronjobRecord,
         vars: &PromptTemplateVars<'_>,
-    ) -> FedResult<(String, i64)> {
+        occurrence_id: &str,
+    ) -> FedResult<(String, Option<i64>)> {
         let mut body = build_rendered_prompt(&job.prompt_template, &job.trigger_kind, vars);
         if let Some(ref raw_agent) = job.agent_address {
             let resolved_agent = self.resolve_local_active_agent_address(raw_agent).await?;
@@ -2616,59 +2681,70 @@ impl FederationEngine {
             }
         }
 
-        let thread_dto = if job.target_mode == "existing_thread" {
+        let (result_thread_id, post_seq) = if job.target_mode == "existing_thread" {
             let tid = job.thread_id.as_deref().ok_or_else(|| {
                 FedError::BadRequest("Cronjob has no target threadId configured".into())
             })?;
-            self.submit_studio_post(
-                owner,
-                tid,
-                SubmitPostReq {
-                    body,
-                    in_reply_to: None,
-                    attachments: Vec::new(),
-                    skipped_agents: Vec::new(),
-                    skipped_humans: Vec::new(),
-                    skipped_targets: Vec::new(),
-                },
-            )
-            .await?
+            let resp = self
+                .submit_studio_post_idempotent(
+                    owner,
+                    tid,
+                    SubmitPostReq {
+                        body: Some(body),
+                        text: None,
+                        in_reply_to: None,
+                        attachments: Vec::new(),
+                        attach_refs: Vec::new(),
+                        secret_lease_ids: Vec::new(),
+                    },
+                    None,
+                    0,
+                    Some(occurrence_id),
+                )
+                .await?;
+            // Do NOT invent provisional canonical seq 1 on pending remote submissions (Finding 14).
+            let seq = resp
+                .get("seq")
+                .or_else(|| resp.get("postSeq"))
+                .and_then(Value::as_i64);
+            (tid.to_owned(), seq)
         } else {
             let title = if job.thread_title_template.trim().is_empty() {
                 String::new()
             } else {
                 render_template_str(&job.thread_title_template, vars)
             };
-            self.create_studio_thread(
-                owner,
-                CreateThreadReq {
-                    title,
-                    prompt: body,
-                    project_id: job.project_id.clone(),
-                    summary_agent: None,
-                    spawn_agent: None,
-                },
-            )
-            .await?
+            let resp = self
+                .create_studio_thread(
+                    owner,
+                    CreateThreadReq {
+                        title,
+                        prompt: Some(body),
+                        project_id: job.project_id.clone(),
+                        summary_agent: None,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let tid = resp
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let seq = resp
+                .get("posts")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().filter_map(|p| p.get("seq").and_then(Value::as_i64)).max());
+            (tid, seq)
         };
 
-        let post_seq = thread_dto
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                ThreadTimelineItemDto::Post(p) => Some(p.seq),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(1);
-
-        Ok((thread_dto.id, post_seq))
+        Ok((result_thread_id, post_seq))
     }
 
     async fn load_active_human_actor(&self, raw_addr: &str) -> FedResult<Actor> {
         let parsed = Address::from_str(raw_addr)?;
         let rows = sqlx::query(
-            "SELECT id, address, archived FROM fed_users WHERE site_id = $1",
+            "SELECT id, address, archived FROM users WHERE site_id = $1",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
@@ -2704,8 +2780,8 @@ impl FederationEngine {
         thread_id: Option<&str>,
     ) -> FedResult<()> {
         let origin_tid: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT NULLIF(TRIM(origin_thread_id), '')
-             FROM studio_agents
+            "SELECT NULLIF(TRIM(thread_id), '')
+             FROM agents
              WHERE site_id = $1 AND address = $2",
         )
         .bind(self.site_id())
@@ -2743,7 +2819,7 @@ impl FederationEngine {
             }
             if let Some(id) = parsed.discriminator_id() {
                 if let Some(row) = sqlx::query(
-                    "SELECT address, archived FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+                    "SELECT address, archived FROM agents WHERE site_id = $1 AND agent_id = $2",
                 )
                 .bind(self.site_id())
                 .bind(id)
@@ -2763,7 +2839,7 @@ impl FederationEngine {
         }
         let short_name = trimmed.split('@').next().unwrap_or(trimmed);
         if let Some(row) = sqlx::query(
-            "SELECT address, archived FROM studio_agents WHERE site_id = $1 AND LOWER(name) = LOWER($2)",
+            "SELECT address, archived FROM agents WHERE site_id = $1 AND LOWER(name) = LOWER($2)",
         )
         .bind(self.site_id())
         .bind(short_name)

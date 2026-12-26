@@ -396,7 +396,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     setUploadingFiles(true);
     try {
       for (const file of Array.from(fileList)) {
-        const uploaded = await apiUploadBlob(file);
+        const uploaded = await apiUploadBlob(file, thread.id);
         actions.addComposerAttachment(thread.id, uploaded);
       }
     } catch (err) {

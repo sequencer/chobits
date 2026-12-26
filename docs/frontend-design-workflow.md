@@ -56,10 +56,10 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
    ```
 
    For v3 design reviews, use the [cross-site example](architecture.md#example-of-a-cross-site-code-review)
-   to check the participant list, shared post, and local artifact actions. Show
+   to check the participant list, shared post, remote invitations, and local artifact actions. Show
    the executing site and selected model on each spawn request. Keep the
    approval decision separate from the initial task and its execution status.
-   The current demo does not exercise the full v3 protocol.
+   The v3 demo exercises thread collaboration, remote invitations, Execution Gate holds, and artifact handoff.
 
 ---
 
@@ -107,9 +107,9 @@ When `studio/package-lock.json` changes, update `npmDepsHash` in [`pkgs/studio/p
 | `01 · Foundation & Atoms` | `CarbonCharts` (`CarbonQuotaMeter`, `CarbonProportionalMeter`, `CarbonDonutBreakdown`, `CarbonSimpleBarChart`, `CarbonStackedBarChart`), `Avatar`, `IdentityBadge`, `GfmMarkdown`, `PanelResizeHandle` | `studio/src/components/` |
 | `02 · Shell & Navigation` | `Topbar` (`g100` Carbon `Header`), `App` (`GlobalTheme` + `Content`) | `studio/src/features/shell/Topbar.tsx`, `studio/src/App.tsx` |
 | `02 · Shell & Navigation` | `LeftSidebar`, `WikiLeftSidebar`, `RightRailSwitcher` | `studio/src/features/sidebar/`, `studio/src/features/right-panel/RightRailSwitcher.tsx` |
-| `03 · Thread collaboration` | `ThreadHeader`, `ThreadSummaryBox`, `ThreadTimeline` (`SidePanel` / `ComposedModal` chain viewer), `AgentSpawnRequestCard`, `FuseReviewModal`, `MailGateHoldCard` (current execution hold component), `Composer` + `thread.scss` | `studio/src/features/thread/` |
+| `03 · Thread collaboration` | `ThreadHeader`, `ThreadSummaryBox`, `ThreadTimeline` (`SidePanel` / `ComposedModal` chain viewer), `AgentSpawnRequestCard`, `FuseReviewModal`, `ExecutionGateHoldCard`, `Composer` + `thread.scss` | `studio/src/features/thread/` |
 | `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `ProjectMembersSidebar`, `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
 | `04 · Right Workbench & Editor` | `StudioEditorPane`, `MonacoSurface` (`IBM Plex Mono`), `FileBrowser`, `FileTree`, `GitBranchPopover`, `LanguagePicker`, `LineCounts` + `editor.scss` | `studio/src/features/editor/` |
 | `05 · Tearsheets & Modals` | `NewThreadModal` (`Tearsheet`), `SpawnAgentModal` (`TearsheetNarrow`), `NewProjectModal` (`Modal`) + `modals.scss` | `studio/src/features/modals/` |
 | `05 · Tearsheets & Modals` | `DirectoryModal` (`Tearsheet` + `Tabs`), `WorkerAccountsSection` (`CarbonQuotaMeter`), `TeamsSection`, `WebCliLoginModal` (`ComposedModal` PTY), `ArchivedThreadsModal`, `IdentityPopover` (3D Superformula) | `studio/src/components/` |
-| `06 · Screens & Dashboards` | `InboxDashboard`, `ProjectDashboard`, `ProjectWikiPage`, `GlobalWikiDashboard`, `UserSettingsPage` + `dashboard.scss` | `studio/src/features/{dashboard,projects,settings}/` |
+| `06 · Screens & Dashboards` | `ActivityDashboard`, `ProjectDashboard`, `ProjectWikiPage`, `GlobalWikiDashboard`, `UserSettingsPage` + `dashboard.scss` | `studio/src/features/{dashboard,projects,settings}/` |

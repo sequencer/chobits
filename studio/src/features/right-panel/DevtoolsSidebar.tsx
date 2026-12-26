@@ -140,11 +140,11 @@ function DevtoolsDetailPane({
 export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHeight, onDetailHeightChange }: DevtoolsSidebarProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const {
-    theme, viewer, peeringEnabled, backendConnected, identities, mailHolds,
+    theme, viewer, peeringEnabled, backendConnected, identities, executionHolds,
     workerResources, threadFilesCount, threadGitBranch,
   } = useStudioSelector((s) => ({
     theme: s.theme, viewer: s.viewer, peeringEnabled: s.peeringEnabled, backendConnected: s.backendConnected,
-    identities: s.identities, mailHolds: s.mailHolds, workerResources: s.workerResources,
+    identities: s.identities, executionHolds: s.executionHolds, workerResources: s.workerResources,
     threadFilesCount: (s.filesByThread[thread.id] ?? []).length,
     threadGitBranch: (() => {
       const repo = s.gitByThread[thread.id];
@@ -197,8 +197,8 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
   }, [backendConnected, hydrateRunFrames, thread.id, threadRuns]);
 
   const rawRows = useMemo(
-    () => (presentation === 'session-log' ? buildSessionLogRows(thread, mailHolds) : buildChatNodeRows(thread, mailHolds)),
-    [presentation, thread, mailHolds],
+    () => (presentation === 'session-log' ? buildSessionLogRows(thread, executionHolds) : buildChatNodeRows(thread, executionHolds)),
+    [presentation, thread, executionHolds],
   );
   const rawByKey = useMemo(() => new Map(rawRows.map((r) => [r.key, r])), [rawRows]);
   const filteredResult = useMemo(() => filterInspectorRows(rawRows, typeFilter), [rawRows, typeFilter]);
@@ -237,7 +237,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
     const root = chatRootRef.current;
     if (!root) return;
     const sel = target.runId ? `[data-devtools-run-id="${CSS.escape(target.runId)}"]`
-      : target.holdId ? `[data-mail-hold-id="${CSS.escape(target.holdId)}"]`
+      : target.holdId ? `[data-execution-hold-id="${CSS.escape(target.holdId)}"]`
       : target.eventId ? `[data-devtools-event-id="${CSS.escape(target.eventId)}"]`
       : target.postSeq !== undefined ? `[data-post-seq="${target.postSeq}"]` : null;
     const el = sel ? root.querySelector<HTMLElement>(sel) : null;
@@ -274,8 +274,8 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
         if (!(node instanceof HTMLElement) || !chatRoot.contains(node)) continue;
         const runEl = node.closest<HTMLElement>('[data-devtools-run-id]');
         if (runEl?.dataset.devtoolsRunId && chatRoot.contains(runEl)) return { el: runEl, target: { runId: runEl.dataset.devtoolsRunId } };
-        const holdEl = node.closest<HTMLElement>('[data-mail-hold-id]');
-        if (holdEl?.dataset.mailHoldId && chatRoot.contains(holdEl)) return { el: holdEl, target: { holdId: holdEl.dataset.mailHoldId } };
+        const holdEl = node.closest<HTMLElement>('[data-execution-hold-id]');
+        if (holdEl?.dataset.executionHoldId && chatRoot.contains(holdEl)) return { el: holdEl, target: { holdId: holdEl.dataset.executionHoldId } };
         const evEl = node.closest<HTMLElement>('[data-devtools-event-id]');
         if (evEl?.dataset.devtoolsEventId && chatRoot.contains(evEl)) return { el: evEl, target: { eventId: evEl.dataset.devtoolsEventId } };
         const postEl = node.closest<HTMLElement>('[data-post-seq]');
@@ -324,8 +324,8 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
   }, [chatRootRef, picking, rawRows, scrollContainerRef, selectAndExpandAncestors, t]);
 
   const profiler = useMemo(
-    () => buildProfilerSnapshot(thread, identities, mailHolds),
-    [thread, identities, mailHolds],
+    () => buildProfilerSnapshot(thread, identities, executionHolds),
+    [thread, identities, executionHolds],
   );
   const effectiveChartMetric: 'latency' | 'tokens' = profiler.tokens.hasUsage ? profilerChartMetric : 'latency';
 
@@ -381,12 +381,12 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
       id: thread.id, iid: thread.iid, hostSite: thread.hostSite, status: thread.status,
       participantsCount: thread.participants.length, itemsCount: thread.items.length,
     },
-    pendingMailHolds: mailHolds.filter((h) => h.threadId === thread.id && h.status === 'pending').length,
+    pendingExecutionHolds: executionHolds.filter((h) => h.threadId === thread.id && h.status === 'pending').length,
     workers: workerResources,
     runs: threadRuns.map((r) => ({ ...buildRunMeta(r), agent: r.agent, loadedFrames: r.rawFrames?.length ?? 0 })),
     workspace: { filesCount: threadFilesCount, branch: threadGitBranch },
     capture: { paused: capture.paused, liveCount: capture.entries.length, totalRecorded: capture.totalRecorded },
-  }), [peeringEnabled, backendConnected, viewer, thread, threadRuns, workerResources, mailHolds, threadFilesCount, threadGitBranch, capture]);
+  }), [peeringEnabled, backendConnected, viewer, thread, threadRuns, workerResources, executionHolds, threadFilesCount, threadGitBranch, capture]);
 
   const copyPayload = useCallback((id: string, payload: unknown) => {
     void navigator.clipboard?.writeText(safeJsonStringify(payload)).catch(() => {});

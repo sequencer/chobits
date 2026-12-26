@@ -688,7 +688,47 @@ pub fn discover_workers(
     discover_workers_with_env(site, server_url, extra_wrapper_dirs, path_var.as_deref())
 }
 
-fn append_mask_path(existing: Option<&str>, state_dir: &str) -> String {
+fn is_broad_shared_root(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if matches!(
+        trimmed,
+        "" | "/" | "/run" | "/run/user" | "/tmp" | "/home" | "/var" | "/var/lib" | "/etc"
+    ) {
+        return true;
+    }
+    for key in ["HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+        if let Some(val) = std::env::var_os(key) {
+            let vp = PathBuf::from(val);
+            if path == vp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn safe_runtime_masks(runtime_dir: &Path, proxy_socket: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push("/run/chobits".to_owned());
+    if is_broad_shared_root(runtime_dir) {
+        let proxy_sub = runtime_dir.join("proxy");
+        if !is_broad_shared_root(&proxy_sub) {
+            out.push(proxy_sub.to_string_lossy().into_owned());
+        }
+    } else {
+        out.push(runtime_dir.to_string_lossy().into_owned());
+    }
+    if let Some(parent) = proxy_socket.parent()
+        && !parent.as_os_str().is_empty()
+        && !is_broad_shared_root(parent)
+    {
+        out.push(parent.to_string_lossy().into_owned());
+    }
+    out
+}
+
+fn append_mask_path(existing: Option<&str>, extra_paths: &[String]) -> String {
     let mut parts: Vec<String> = existing
         .unwrap_or("/run/spire:/run/openbao")
         .split(':')
@@ -700,8 +740,11 @@ fn append_mask_path(existing: Option<&str>, state_dir: &str) -> String {
         parts.push("/run/spire".into());
         parts.push("/run/openbao".into());
     }
-    if !parts.iter().any(|p| p == state_dir) {
-        parts.push(state_dir.to_owned());
+    for p in extra_paths {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|x| x == trimmed) {
+            parts.push(trimmed.to_owned());
+        }
     }
     parts.join(":")
 }
@@ -815,7 +858,9 @@ fn build_worker_env(
         (None, false) => Some(config_masks.join(":")),
         (None, true) => None,
     };
-    let merged_masks = append_mask_path(combined_base.as_deref(), &state_dir_str);
+    let mut extra_masks = vec![state_dir_str];
+    extra_masks.extend(safe_runtime_masks(&abs_runtime_dir, &abs_proxy_socket));
+    let merged_masks = append_mask_path(combined_base.as_deref(), &extra_masks);
     env.insert("CHOBITS_SANDBOX_MASK_PATHS".into(), merged_masks);
     env
 }

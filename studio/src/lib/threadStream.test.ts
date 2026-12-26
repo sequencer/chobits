@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
+import { INITIAL_EXECUTION_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
 import type { Thread, ThreadPostItem } from '../types/models';
 import {
   buildStreamUnits,
@@ -221,7 +221,7 @@ describe('threadStream helpers', () => {
     const th58 = INITIAL_THREADS.find((t) => t.id === 'th-58');
     expect(th58).toBeDefined();
 
-    const stream = buildThreadStreamData(th58!, INITIAL_MAIL_HOLDS);
+    const stream = buildThreadStreamData(th58!, INITIAL_EXECUTION_HOLDS);
     expect(stream.entries).toHaveLength(24);
 
     // #2 is a 4-way fan-out hub; #17 is a visible-tail 3-way fan-out hub

@@ -114,7 +114,7 @@ impl UserPredictRuntime {
     }
 
     /// Observe a newly committed prompt/reply only if `user_key` is already hydrated in RAM.
-    /// (If not yet hydrated, future cold-hydration from `studio_thread_posts` will include it
+    /// (If not yet hydrated, future cold-hydration from `thread_posts` will include it
     /// without double-counting.)
     pub fn observe_if_hydrated(&self, user_key: &str, prompt: &str) {
         if prompt.trim().is_empty() {

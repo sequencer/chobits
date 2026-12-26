@@ -15,7 +15,8 @@ use crate::config::{
 use crate::prompt::{BtwRequest, build_btw_prompt, build_turn_prompt, parse_btw_request};
 use crate::pty::{PtySession, ScreenSnapshot};
 use crate::sandbox::{
-    ProcessSpawner, build_sandboxed_command_for_slot, get_default_spawner, scrub_child_environment,
+    ProcessSpawner, build_sandboxed_command_for_slot_with_bridge, get_default_spawner,
+    scrub_child_environment,
 };
 use crate::types::{
     BatchBalanceReportRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent,
@@ -259,12 +260,7 @@ impl TurnContext {
                 }
             }
         }
-        payload
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        None
     }
 
     pub fn poll_control(&self, timeout: Option<Duration>) -> Option<ControlEvent> {
@@ -327,6 +323,15 @@ impl TurnContext {
         cmd: &[String],
         active_slot_home: Option<&Path>,
     ) -> Result<Vec<String>, WorkerError> {
+        self.build_sandboxed_command_for_slot_with_bridge(cmd, active_slot_home, None)
+    }
+
+    pub fn build_sandboxed_command_for_slot_with_bridge(
+        &self,
+        cmd: &[String],
+        active_slot_home: Option<&Path>,
+        agent_bridge_dir: Option<&Path>,
+    ) -> Result<Vec<String>, WorkerError> {
         let perm = if self.is_btw_fallback {
             "read-only"
         } else {
@@ -335,7 +340,7 @@ impl TurnContext {
         let ws_root = resolve_workspaces_root(&self.config);
         let accounts_root = resolve_accounts_root(&self.config);
         let state_dir = self.config.state_dir.as_deref().map(Path::new);
-        build_sandboxed_command_for_slot(
+        build_sandboxed_command_for_slot_with_bridge(
             cmd,
             perm,
             &self.working_dir,
@@ -343,6 +348,7 @@ impl TurnContext {
             state_dir,
             Some(&accounts_root),
             active_slot_home,
+            agent_bridge_dir,
             self.config.bwrap_bin.as_deref(),
             &self.config.sandbox_mask_paths,
             &self.config.harness_state_dirs,
@@ -683,11 +689,7 @@ where
 
     let btw_req = parse_btw_request(&claimed);
     let is_btw = btw_req.is_some();
-    let effective_perm = if is_btw {
-        "read-only".to_owned()
-    } else {
-        resolve_effective_permission(config, &claimed)?
-    };
+    let effective_perm = resolve_effective_permission(config, &claimed)?;
     let working_dir = resolve_turn_workspace(config, &claimed)?;
     let claimed_sid = claimed.harness_binding.session_id.clone();
     let claimed_harness = claimed.harness_binding.harness.clone();
@@ -1352,18 +1354,39 @@ mod tests {
         }
     }
 
+    const TEST_WS_ID: &str = "b243f03a-79a2-482b-8f88-93a5ecbfec81";
+
+    fn ensure_test_ws(dir: &Path) {
+        std::fs::create_dir_all(dir.join("workspaces").join(TEST_WS_ID)).unwrap();
+    }
+
     fn make_turn(attempt_id: &str, addr: &str, session_id: &str, text: &str, meta: Value) -> ClaimedTurn {
+        let mut meta_obj = meta.as_object().cloned().unwrap_or_default();
+        meta_obj
+            .entry("permission".to_owned())
+            .or_insert_with(|| json!("workspace-write"));
+        let perm = meta_obj
+            .get("permission")
+            .and_then(Value::as_str)
+            .unwrap_or("workspace-write")
+            .to_owned();
         ClaimedTurn {
             turn_id: format!("turn-{attempt_id}"),
             attempt_id: attempt_id.to_owned(),
             conversation_address: addr.to_owned(),
-            workspace_id: "ws-1".to_owned(),
+            workspace_id: TEST_WS_ID.to_owned(),
+            thread: crate::types::ThreadRef::new("local", "th-test"),
+            wake_id: "42140c51-9d1a-4bb7-b834-71240f670259".to_owned(),
             input_snapshot: InputSnapshot {
                 payload: Payload {
                     text: text.to_owned(),
-                    metadata: meta,
+                    metadata: Value::Object(meta_obj),
                     ..Default::default()
                 },
+                permission_auth: Some(crate::types::PermissionAuthorization {
+                    authorized_perm: perm,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             harness_binding: HarnessBinding {
@@ -1430,8 +1453,8 @@ mod tests {
             "att-btw",
             "alice@local~1",
             "sess-main",
-            "/btw quick question?",
-            json!({ "studio_wake_mode": "btw" }),
+            "quick question?",
+            json!({ "wake_mode": "quote_ask" }),
         );
         let api = FakeApi::new(vec![]);
         let cp = Arc::new(AttemptCheckpointer::new(
@@ -1525,6 +1548,7 @@ mod tests {
     #[test]
     fn claim_loop_fences_same_identity_and_handles_204() {
         let dir = tempfile::tempdir().unwrap();
+        ensure_test_ws(dir.path());
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().to_string_lossy().into_owned());
         cfg.max_concurrency = 2;
@@ -1584,6 +1608,7 @@ mod tests {
     #[test]
     fn claim_loop_clean_shutdown_aborts_running_attempt() {
         let dir = tempfile::tempdir().unwrap();
+        ensure_test_ws(dir.path());
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().to_string_lossy().into_owned());
 
@@ -1670,9 +1695,8 @@ mod tests {
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().to_string_lossy().into_owned());
 
-        let make_ctx = |meta: Value, payload_effort: Option<&str>| {
-            let mut claimed = make_turn("att-re", "alice@local~1", "", "hi", meta);
-            claimed.input_snapshot.payload.reasoning_effort = payload_effort.map(ToOwned::to_owned);
+        let make_ctx = |meta: Value| {
+            let claimed = make_turn("att-re", "alice@local~1", "", "hi", meta);
             let api = FakeApi::new(vec![]);
             let cp = Arc::new(AttemptCheckpointer::new(
                 cfg.clone(),
@@ -1697,58 +1721,40 @@ mod tests {
         };
 
         assert_eq!(
-            make_ctx(
-                json!({ "reasoning_effort": " high ", "effort": "low" }),
-                Some("medium")
-            )
-            .reasoning_effort_hint()
-            .as_deref(),
-            Some("high")
-        );
-        assert_eq!(
-            make_ctx(
-                json!({ "reasoning_effort": null, "effort": " low " }),
-                Some("medium")
-            )
-            .reasoning_effort_hint()
-            .as_deref(),
-            Some("low")
-        );
-        assert_eq!(
-            make_ctx(
-                json!({ "reasoning_effort": "   ", "effort": "low" }),
-                Some("medium")
-            )
-            .reasoning_effort_hint()
-            .as_deref(),
-            Some("low")
-        );
-        assert_eq!(
-            make_ctx(
-                json!({ "reasoning_effort": 42, "effort": "xhigh" }),
-                Some("medium")
-            )
-            .reasoning_effort_hint()
-            .as_deref(),
-            Some("xhigh")
-        );
-        assert_eq!(
-            make_ctx(
-                json!({ "reasoning_effort": "", "effort": null }),
-                Some(" medium ")
-            )
-            .reasoning_effort_hint()
-            .as_deref(),
-            Some("medium")
-        );
-        assert_eq!(
-            make_ctx(Value::Null, Some("high"))
+            make_ctx(json!({ "reasoning_effort": " high ", "effort": "low" }))
                 .reasoning_effort_hint()
                 .as_deref(),
             Some("high")
         );
         assert_eq!(
-            make_ctx(json!({ "reasoning_effort": " ", "effort": "" }), Some("  "))
+            make_ctx(json!({ "reasoning_effort": null, "effort": " low " }))
+                .reasoning_effort_hint()
+                .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            make_ctx(json!({ "reasoning_effort": "   ", "effort": "low" }))
+                .reasoning_effort_hint()
+                .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            make_ctx(json!({ "reasoning_effort": 42, "effort": "xhigh" }))
+                .reasoning_effort_hint()
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            make_ctx(json!({ "reasoning_effort": "", "effort": null }))
+                .reasoning_effort_hint(),
+            None
+        );
+        assert_eq!(
+            make_ctx(Value::Null).reasoning_effort_hint(),
+            None
+        );
+        assert_eq!(
+            make_ctx(json!({ "reasoning_effort": " ", "effort": "" }))
                 .reasoning_effort_hint(),
             None
         );
@@ -1805,6 +1811,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
+        ensure_test_ws(dir.path());
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().to_string_lossy().into_owned());
         cfg.max_concurrency = 1;

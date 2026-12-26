@@ -1,15 +1,16 @@
 import type { StudioBootstrapResponse } from '../api/httpClient';
 import { parseIdentityAddress } from '../api/wakePlan';
 import {
-  INITIAL_APPROVAL_HISTORY, INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_IDENTITIES,
-  INITIAL_MAIL_GATE_POLICY, INITIAL_MAIL_HOLDS, INITIAL_PROJECTS, INITIAL_RESOURCE_SHARES,
-  INITIAL_SITES, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
-  INITIAL_WIKI_BY_PROJECT, INITIAL_WORKER_RESOURCES,
+  INITIAL_APPROVAL_HISTORY, INITIAL_EXECUTION_GATE_POLICY, INITIAL_EXECUTION_HOLDS,
+  INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_IDENTITIES,
+  INITIAL_INVITATIONS, INITIAL_PROJECTS, INITIAL_RESOURCE_SHARES,
+  INITIAL_SITES, INITIAL_SPAWN_REQUESTS, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
+  INITIAL_WIKI_BY_PROJECT, INITIAL_WORKER_RESOURCES, REMOTE_JOINED_THREAD_SEED,
 } from '../__tests__/fixtures';
 import type {
-  AgentSpawnRequest, ApprovalHistoryItem, Cronjob, CronjobRun, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
+  AgentSpawnRequest, ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
   Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretLease, SiteInfo, StudioTeam, Thread,
-  ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
+  ThreadInvitation, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
   WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
@@ -34,9 +35,10 @@ export interface DemoWorldState {
   projects: Project[];
   threads: Thread[];
   wikiByProject: Record<string, ProjectWikiPage[]>;
-  mailHolds: MailGateHold[];
+  executionHolds: ExecutionGateHold[];
+  invitations?: ThreadInvitation[];
   spawnRequests?: AgentSpawnRequest[];
-  mailGatePolicy: MailGatePolicy;
+  executionGatePolicy: ExecutionGatePolicy;
   userPinnedByViewer: Record<string, string[]>;
   userArchivedByViewer: Record<string, string[]>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
@@ -166,7 +168,7 @@ const DEMO_INITIAL_TEAMS: StudioTeam[] = [
     [['alice@laptop', 'admin', '2026-12-20T09:00:00Z'], ['bob@laptop', 'member', '2026-12-20T09:05:00Z']],
     true, '2026-12-20T09:00:00Z', '2026-12-22T14:20:00Z'),
   mkTeam('team-fed-sec', 'laptop', 'SPIFFE 联邦与 OpenBao 核心组',
-    '跨站点 Envelope v2 验签、mTLS 轮换与 OpenBao 门禁联调团队。', 'bob@laptop',
+    '跨站点纯 ML-DSA-44 验签、mTLS 轮换与 OpenBao 门禁联调团队。', 'bob@laptop',
     [['bob@laptop', 'admin', '2026-12-19T11:00:00Z'], ['alice@laptop', 'admin', '2026-12-19T11:02:00Z']],
     true, '2026-12-19T11:00:00Z', '2026-12-21T18:10:00Z'),
   mkTeam('team-idc-ops', 'idc', 'IDC 核心机房基础设施组',
@@ -200,7 +202,7 @@ const DEMO_INITIAL_WORKER_ACCOUNTS: WorkerAccountSlot[] = [
     'allow', true, true, '2026-12-15T09:30:00Z', '2026-12-23T11:40:00Z', { boundAgentCount: 0 }),
   mkSlot('slot-opencode-bob-pool', 'opencode-runner:slot-bob-pool@laptop', 'laptop', 'opencode-runner@laptop',
     'opencode', 'bob@laptop', 'Qwen3-Coder 480B · Testbench 借用槽', 'ready', 67, '2026-12-24T00:00:00Z',
-    '今日额度剩余 67% · allow_borrow（触发 Mail Gate 审批借用）', 'allow_borrow', 'borrowable', false, false,
+    '今日额度剩余 67% · allow_borrow（触发 Execution Gate 审批借用）', 'allow_borrow', 'borrowable', false, false,
     '2026-12-19T13:20:00Z', '2026-12-23T16:15:00Z', { activeTurnCount: 1 }),
   mkSlot('slot-claude-idc-delegated', 'claude-cluster:slot-idc-verilator@idc', 'idc', 'claude-cluster@idc',
     'claude', 'carol@idc', 'Claude Max · 北京机房 64 核 Verilator 委托槽', 'ready', 76, '2026-12-23T22:00:00Z',
@@ -263,12 +265,13 @@ export function createInitialDemoWorldState(): DemoWorldState {
   );
   const filesByThread = structuredClone(INITIAL_FILES_BY_THREAD);
   return structuredClone({
-    bootId: 'demo-boot-v2', currentSeq: 100, authMode: { kind: 'ok' as const }, viewer: 'alice@laptop', peeringEnabled: true,
+    bootId: 'demo-boot-v3', currentSeq: 100, authMode: { kind: 'ok' as const }, viewer: 'alice@laptop', peeringEnabled: true,
     sites: INITIAL_SITES, identities, workerResources: INITIAL_WORKER_RESOURCES,
     workerAccounts: DEMO_INITIAL_WORKER_ACCOUNTS, teams: DEMO_INITIAL_TEAMS,
     cronjobs: [], cronjobRunsByJob: {}, secrets: [], secretLeasesBySecret: {}, secretAccessesBySecret: {},
-    projects: INITIAL_PROJECTS, threads: enrichSeedThreads(structuredClone(INITIAL_THREADS), identities),
-    wikiByProject: INITIAL_WIKI_BY_PROJECT, mailHolds: INITIAL_MAIL_HOLDS, spawnRequests: [], mailGatePolicy: INITIAL_MAIL_GATE_POLICY,
+    projects: INITIAL_PROJECTS, threads: [...enrichSeedThreads(structuredClone(INITIAL_THREADS), identities), structuredClone(REMOTE_JOINED_THREAD_SEED)],
+    wikiByProject: INITIAL_WIKI_BY_PROJECT, executionHolds: INITIAL_EXECUTION_HOLDS, invitations: INITIAL_INVITATIONS,
+    spawnRequests: INITIAL_SPAWN_REQUESTS, executionGatePolicy: INITIAL_EXECUTION_GATE_POLICY,
     userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userArchivedByViewer: {}, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
     resourceShares: INITIAL_RESOURCE_SHARES, approvalHistory: INITIAL_APPROVAL_HISTORY,
     preferencesByViewer: { 'alice@laptop': { ...DEFAULT_PREFS } },
@@ -285,7 +288,7 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
     sites: state.sites, identities: state.identities, workerResources: state.workerResources,
     workerAccounts: state.workerAccounts.map((s) => computeAccountSlotForViewer(s, viewer, teams, isSiteAdmin)),
     teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,
-    mailHolds: state.mailHolds, spawnRequests: state.spawnRequests ?? [], mailGatePolicy: state.mailGatePolicy,
+    executionHolds: state.executionHolds, invitations: state.invitations ?? [], spawnRequests: state.spawnRequests ?? [], executionGatePolicy: state.executionGatePolicy,
     userPinnedThreads: state.userPinnedByViewer[viewer] ?? [], userPinnedByViewer: state.userPinnedByViewer,
     userArchivedThreads: state.userArchivedByViewer[viewer] ?? [], userArchivedByViewer: state.userArchivedByViewer,
     userThreadDrafts: state.userThreadDraftsByViewer[viewer] ?? [], userThreadDraftsByViewer: state.userThreadDraftsByViewer,

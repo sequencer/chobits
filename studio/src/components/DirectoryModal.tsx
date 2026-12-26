@@ -53,13 +53,13 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   const actions = useStudioActions();
   const {
     isSiteAdmin, sites, identities, workerAccountCount, teamCount, activeThread,
-    centerView, mailGatePolicy, getThreadAccess,
+    centerView, executionGatePolicy, getThreadAccess,
   } = useStudioSelector(
     (s) => ({
       isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities,
       workerAccountCount: s.workerAccounts.length, teamCount: s.teams.length,
       activeThread: s.threads.find((th) => th.id === s.activeThreadId) ?? null,
-      centerView: s.centerView, mailGatePolicy: s.mailGatePolicy,
+      centerView: s.centerView, executionGatePolicy: s.executionGatePolicy,
       getThreadAccess: s.getThreadAccess,
     }),
     shallowEqual,
@@ -172,13 +172,13 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
               {isSiteAdmin && (
                 <div className="cb-dir-gate-policy">
                   <Toggle
-                    id="cb-dir-gate-cross-site"
+                    id="cb-dir-gate-cross-harness"
                     size="sm"
                     labelText={t('gateCrossSiteLabel')}
                     labelA={tc('statusClosed')}
                     labelB={tc('enabled')}
-                    toggled={mailGatePolicy.gateCrossSite !== false}
-                    onToggle={(checked) => actions.setGateCrossSite(checked)}
+                    toggled={executionGatePolicy.gateCrossHarness !== false}
+                    onToggle={(checked) => actions.updateExecutionGatePolicy({ gateCrossHarness: checked })}
                   />
                   <div className="cb-modal-helper">{t('gateCrossSiteDesc')}</div>
                 </div>

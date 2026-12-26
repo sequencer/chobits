@@ -1,4 +1,4 @@
-import type { AgentSpawnRequest, MailGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
+import type { AgentSpawnRequest, ExecutionGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
 import { formatVisibleAddress, prettifyPlainTextMentions } from './identityPrettifier';
 
 export const DEFAULT_VISIBLE_TAIL_TURNS = 8;
@@ -9,16 +9,18 @@ export interface ExtractedPostQuotes { stackedQuotes: ParsedQuoteRef[]; allQuote
 export interface PostReferenceRow { seq: number; author: string; snippet: string; isExplicitQuote: boolean; isOriginCollapsed: boolean; }
 
 export interface StreamPostEntry {
-  post: ThreadPostItem; index: number; runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: MailGateHold[];
+  post: ThreadPostItem; index: number; runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: ExecutionGateHold[];
   spawnRequests: AgentSpawnRequest[];
   extracted: ExtractedPostQuotes; causalParentSeqs: number[]; causalChildSeqs: number[]; nonAdjacentChildSeqs: number[];
   foldedPosts: ThreadPostItem[];
+  foldedParentLinkSeq?: number | null;
 }
 
 export interface ThreadStreamData {
   entries: StreamPostEntry[]; entryBySeq: Map<number, StreamPostEntry>; postsBySeq: Map<number, ThreadPostItem>;
-  leadingEvents: ThreadEventItem[]; orphanRuns: ThreadRunItem[]; orphanHolds: MailGateHold[];
+  leadingEvents: ThreadEventItem[]; orphanRuns: ThreadRunItem[]; orphanHolds: ExecutionGateHold[];
   orphanSpawnRequests: AgentSpawnRequest[]; maxSeq: number;
+  resolvedAgreementBySeq: Map<number, number>;
 }
 
 export type StreamTimelineUnit =
@@ -32,6 +34,7 @@ export type StreamTimelineUnit =
 export interface BuildStreamUnitsOptions {
   viewer?: string; tailKeepCount?: number; expandAll?: boolean;
   pinnedSeqs?: ReadonlySet<number>; includeAllActivity?: boolean; coalesceSameSpeaker?: boolean;
+  includeFolded?: boolean;
 }
 
 const QUOTE_HEADER_LINE_RE = /^@([^\s()]+)\s*\(#(\d+)\)(?:\s*(?:写道|wrote))?\s*[:：]\s*(.*)$/i;
@@ -123,19 +126,79 @@ export function extractPostQuotes(body: string): ExtractedPostQuotes {
     : { stackedQuotes: [], allQuotedSeqs, displayBody: normalized };
 }
 
+/** Resolves nested folds transitively to the latest active agreement post seq. */
+export function resolveLatestAgreementSeq(
+  seq: number,
+  postsBySeq: ReadonlyMap<number, ThreadPostItem>,
+): number | null {
+  const start = postsBySeq.get(seq);
+  if (!start || start.fusedIntoSeq == null) return null;
+  const visited = new Set<number>([seq]);
+  let cur: number | undefined = start.fusedIntoSeq;
+  let last = cur;
+  while (cur != null && !visited.has(cur)) {
+    visited.add(cur);
+    last = cur;
+    const nextPost = postsBySeq.get(cur);
+    if (!nextPost || nextPost.fusedIntoSeq == null) break;
+    cur = nextPost.fusedIntoSeq;
+  }
+  return last ?? null;
+}
+
+/** Validates whether selectedSeqs (>=2) form a single contiguous or ordered reply chain with no sibling branches. */
+export function isValidFuseReplyChain(
+  selectedSeqs: readonly number[],
+  postsBySeq: ReadonlyMap<number, ThreadPostItem>,
+): { valid: boolean; orderedSeqs: number[]; rootParentSeq: number | null; reason?: string } {
+  const unique = Array.from(new Set(selectedSeqs)).sort((a, b) => a - b);
+  if (unique.length < 2) {
+    return { valid: false, orderedSeqs: unique, rootParentSeq: null, reason: 'min_two' };
+  }
+  for (const seq of unique) {
+    const p = postsBySeq.get(seq);
+    if (!p) return { valid: false, orderedSeqs: unique, rootParentSeq: null, reason: 'missing_post' };
+    if (p.fusedIntoSeq != null) return { valid: false, orderedSeqs: unique, rootParentSeq: null, reason: 'already_folded' };
+  }
+  const selectedSet = new Set(unique);
+  const isAncestorInThread = (ancestorSeq: number, descendantSeq: number): boolean => {
+    const visited = new Set<number>([descendantSeq]);
+    let cur = postsBySeq.get(descendantSeq)?.inReplyTo ?? null;
+    while (cur != null && !visited.has(cur)) {
+      if (cur === ancestorSeq) return true;
+      visited.add(cur);
+      cur = postsBySeq.get(cur)?.inReplyTo ?? null;
+    }
+    return false;
+  };
+  for (let i = 1; i < unique.length; i++) {
+    const prev = unique[i - 1]!;
+    const curr = unique[i]!;
+    if (!isAncestorInThread(prev, curr)) {
+      return { valid: false, orderedSeqs: unique, rootParentSeq: null, reason: 'branch_conflict' };
+    }
+  }
+  const firstPost = postsBySeq.get(unique[0]!);
+  const rootParent = firstPost?.inReplyTo ?? null;
+  // Ensure no two selected posts are siblings (already guaranteed by strict ancestor chain above)
+  void selectedSet;
+  return { valid: true, orderedSeqs: unique, rootParentSeq: rootParent };
+}
+
 export function buildThreadStreamData(
   thread: Thread,
-  holds: readonly MailGateHold[] = [],
+  holds: readonly ExecutionGateHold[] = [],
   spawnRequests: readonly AgentSpawnRequest[] = [],
+  options?: { includeFolded?: boolean },
 ): ThreadStreamData {
   const allPosts: ThreadPostItem[] = [];
   const runsBySeq = new Map<number, ThreadRunItem[]>();
   const eventsBySeq = new Map<number, ThreadEventItem[]>();
-  const holdsBySeq = new Map<number, MailGateHold[]>();
+  const holdsBySeq = new Map<number, ExecutionGateHold[]>();
   const spawnReqsBySeq = new Map<number, AgentSpawnRequest[]>();
   const leadingEvents: ThreadEventItem[] = [];
   const orphanRuns: ThreadRunItem[] = [];
-  const orphanHolds: MailGateHold[] = [];
+  const orphanHolds: ExecutionGateHold[] = [];
   const orphanSpawnRequests: AgentSpawnRequest[] = [];
 
   let lastPostSeq: number | null = null;
@@ -155,7 +218,12 @@ export function buildThreadStreamData(
     maxSeq = Math.max(maxSeq, p.seq);
     if (p.fusedIntoSeq != null) foldedSeqSet.add(p.seq);
   }
-  const posts = allPosts.filter((p) => p.fusedIntoSeq == null);
+  const resolvedAgreementBySeq = new Map<number, number>();
+  for (const seq of foldedSeqSet) {
+    const resolved = resolveLatestAgreementSeq(seq, postsBySeq);
+    if (resolved != null) resolvedAgreementBySeq.set(seq, resolved);
+  }
+  const posts = options?.includeFolded ? allPosts : allPosts.filter((p) => p.fusedIntoSeq == null);
   const activeSeqSet = new Set(posts.map((p) => p.seq));
   for (const [seq, runs] of runsBySeq) {
     if (activeSeqSet.has(seq)) continue;
@@ -167,8 +235,8 @@ export function buildThreadStreamData(
   }
   for (const hold of holds) {
     if (hold.threadId !== thread.id) continue;
-    if (activeSeqSet.has(hold.triggeredBySeq)) pushToMap(holdsBySeq, hold.triggeredBySeq, hold);
-    else if (!foldedSeqSet.has(hold.triggeredBySeq) || hold.status === 'pending') orphanHolds.push(hold);
+    if (activeSeqSet.has(hold.triggerPostSeq)) pushToMap(holdsBySeq, hold.triggerPostSeq, hold);
+    else if (!foldedSeqSet.has(hold.triggerPostSeq) || hold.status === 'pending') orphanHolds.push(hold);
   }
   for (const req of spawnRequests) {
     if (req.threadId !== thread.id) continue;
@@ -181,8 +249,28 @@ export function buildThreadStreamData(
   posts.forEach((post, index) => {
     const extracted = extractPostQuotes(post.body);
     const parentSet = new Set<number>();
-    if (typeof post.inReplyTo === 'number' && post.inReplyTo < post.seq && activeSeqSet.has(post.inReplyTo)) parentSet.add(post.inReplyTo);
-    for (const qSeq of extracted.allQuotedSeqs) if (qSeq < post.seq && activeSeqSet.has(qSeq)) parentSet.add(qSeq);
+    let foldedParentLinkSeq: number | null = null;
+    if (typeof post.inReplyTo === 'number' && post.inReplyTo < post.seq) {
+      if (activeSeqSet.has(post.inReplyTo)) {
+        parentSet.add(post.inReplyTo);
+      } else if (foldedSeqSet.has(post.inReplyTo)) {
+        // Preserve parent link while attaching under the active agreement that supersedes it.
+        foldedParentLinkSeq = post.inReplyTo;
+        const resolved = resolvedAgreementBySeq.get(post.inReplyTo);
+        if (resolved != null && activeSeqSet.has(resolved) && resolved !== post.seq) {
+          parentSet.add(resolved);
+        }
+      }
+    }
+    for (const qSeq of extracted.allQuotedSeqs) {
+      if (qSeq < post.seq) {
+        if (activeSeqSet.has(qSeq)) parentSet.add(qSeq);
+        else if (foldedSeqSet.has(qSeq)) {
+          const resolved = resolvedAgreementBySeq.get(qSeq);
+          if (resolved != null && activeSeqSet.has(resolved) && resolved !== post.seq) parentSet.add(resolved);
+        }
+      }
+    }
     const foldedPosts = (post.fusedSourceSeqs ?? [])
       .map((s) => postsBySeq.get(s))
       .filter((p): p is ThreadPostItem => Boolean(p))
@@ -191,6 +279,7 @@ export function buildThreadStreamData(
       post, index, runs: runsBySeq.get(post.seq) ?? [], events: eventsBySeq.get(post.seq) ?? [],
       holds: holdsBySeq.get(post.seq) ?? [], spawnRequests: spawnReqsBySeq.get(post.seq) ?? [], extracted,
       causalParentSeqs: Array.from(parentSet), causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
+      ...(foldedParentLinkSeq != null ? { foldedParentLinkSeq } : {}),
     };
     entries.push(entry);
     entryBySeq.set(post.seq, entry);
@@ -205,7 +294,17 @@ export function buildThreadStreamData(
     }
   }
 
-  return { entries, entryBySeq, postsBySeq, leadingEvents, orphanRuns, orphanHolds, orphanSpawnRequests, maxSeq };
+  return {
+    entries,
+    entryBySeq,
+    postsBySeq,
+    leadingEvents,
+    orphanRuns,
+    orphanHolds,
+    orphanSpawnRequests,
+    maxSeq,
+    resolvedAgreementBySeq,
+  };
 }
 
 export function computeIsolatedChainEntries(data: ThreadStreamData, seedSeq: number): StreamPostEntry[] {

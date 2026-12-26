@@ -2,10 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { ReactNode } from 'react';
 import type {
   AgentSpawnRequest, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem, Cronjob, CronjobModalState,
-  DecideSpawnRequestInput, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy, MultiQuoteMode,
-  NewThreadDraft, Project, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
+  DecideSpawnRequestInput, ExecutionGateHold, ExecutionGatePolicy, Identity, IdentityPopoverState, MultiQuoteMode,
+  NewThreadDraft, PendingThreadSubmission, Project, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   RightPanelMode, SettingsSection, SiteInfo, StudioTeam, ThemeMode, Thread, ThreadEventItem,
-  ThreadFuseDraft, ThreadPostItem, ThreadRunItem, TimelineFilter, UpdateAgentInput, UserSecret,
+  ThreadFuseDraft, ThreadInvitation, ThreadPostItem, ThreadRunItem, TimelineFilter, UpdateAgentInput, UserSecret,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId } from '../types/models';
@@ -19,10 +19,10 @@ import {
   formatMentionHandle, prettifyComposerText, replaceAgentMentionHandles,
 } from '../lib/identityPrettifier';
 import { recordMintedSecretLeases } from '../lib/secretLeaseTokens';
-import { parseStudioLocation } from '../lib/studioRouter';
+import { isRemoteThread, parseStudioLocation } from '../lib/studioRouter';
 import { StudioContext, StudioStoreContext } from './studioContext';
 import type {
-  MailGateDecisionResult, StudioApi, StudioContextValue, StudioSelectorStore,
+  ExecutionGateDecisionResult, StudioApi, StudioContextValue, StudioSelectorStore,
 } from './studioContext';
 import { StudioDomProvider } from './studioDomContext';
 import { computeWakePlan, extractMentions } from './wakePlan';
@@ -36,10 +36,10 @@ import {
   type ProjectRoleInfo,
 } from './studioPermissions';
 import {
-  EMPTY_MAIL_GATE_POLICY, buildCreatePostWirePayloadHelper, buildCreateThreadWirePayloadHelper,
+  EMPTY_EXECUTION_GATE_POLICY, buildCreatePostWirePayloadHelper, buildCreateThreadWirePayloadHelper,
   computeExpiryIso, defaultRightPanelOpen, deleteProjectFromStateHelper, deleteThreadDraftHelper,
   deriveThreadTitle, errMessage, getMaxSeq, getThreadWorkspaceSlugHelper,
-  isAncestorHoldWarningDetails, isThreadUserPinnedHelper, makeEventItem, markPostsReadForViewer,
+  isRelatedHoldWarningDetails, isThreadUserPinnedHelper, makeEventItem, markPostsReadForViewer,
   mergeThreadPreservingLiveRuns, normalizeThreadParticipants, nowTime, reconcileInitialRouteState,
   resolveSelectedRunHelper, shortHex, toggleProjectFolderCollapsedHelper, toggleUserPinnedListHelper,
   updateProjectStyleHelper, upsertById, upsertThreadDraftHelper, validateAgentName,
@@ -271,9 +271,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     }
     return clamped;
   });
-  const [mailHolds, setMailHolds] = useState<MailGateHold[]>(() => seedBootstrap.mailHolds ?? []);
+  const [executionHolds, setExecutionHolds] = useState<ExecutionGateHold[]>(() => seedBootstrap.executionHolds ?? []);
+  const [invitations, setInvitations] = useState<ThreadInvitation[]>(() => seedBootstrap.invitations ?? []);
   const [spawnRequests, setSpawnRequests] = useState<AgentSpawnRequest[]>(() => seedBootstrap.spawnRequests ?? []);
-  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(() => seedBootstrap.mailGatePolicy ?? EMPTY_MAIL_GATE_POLICY);
+  const [executionGatePolicy, setExecutionGatePolicy] = useState<ExecutionGatePolicy>(() => seedBootstrap.executionGatePolicy ?? EMPTY_EXECUTION_GATE_POLICY);
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState(false);
   const [newThreadModalOpen, setNewThreadModalOpen] = useState(false);
@@ -301,8 +302,9 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     identities,
     projects,
     threads,
-    mailHolds,
+    executionHolds,
     spawnRequests,
+    invitations,
     viewer,
     isSiteAdmin,
     userPinnedByViewer,
@@ -324,8 +326,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     canPinThread,
     isThreadUserPinned,
     isThreadUserArchived,
-    getPendingMailHoldsForThread,
-    getVisiblePendingMailHolds,
+    getPendingExecutionHoldsForThread,
+    getVisiblePendingExecutionHolds,
+    getPendingInvitationsForThread,
+    getPendingInvitationsForViewer,
     getPendingSpawnRequestsForThread,
     getVisiblePendingSpawnRequests,
     getVisibleProjects,
@@ -340,7 +344,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
 
   const latestState = {
     bootstrapSettled, isSiteAdmin, viewer, identities, workerResources, projects, threads,
-    projectsById, threadsById, mailHolds, spawnRequests, resourceShares, centerView, activeProjectId, activeThreadId,
+    projectsById, threadsById, executionHolds, invitations, spawnRequests, resourceShares, centerView, activeProjectId, activeThreadId,
     rightPanelOpen, rightPanelMode, openTabsByThread, previewTabByThread, activeFileByThread,
     filesByThread, gitByThread, composerDraftByThread, composerAttachmentsByThread,
     replyTargetByThread, composerQuotesByThread, composerQuoteModeByThread, skippedWakeByThread,
@@ -392,9 +396,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       });
     }
     if (data.wikiByProject) setWikiByProject(data.wikiByProject);
-    if (data.mailHolds) setMailHolds(data.mailHolds);
+    if (data.executionHolds) setExecutionHolds(data.executionHolds);
+    if (Array.isArray(data.invitations)) setInvitations(data.invitations);
     if (Array.isArray(data.spawnRequests)) setSpawnRequests(data.spawnRequests);
-    if (data.mailGatePolicy) setMailGatePolicy(data.mailGatePolicy);
+    if (data.executionGatePolicy) setExecutionGatePolicy(data.executionGatePolicy);
     if (data.resourceShares) setResourceShares(data.resourceShares);
     if (Array.isArray(data.approvalHistory)) setApprovalHistory(data.approvalHistory);
     if (data.filesByThread) setFilesByThread((prev) => ({ ...prev, ...data.filesByThread }));
@@ -496,8 +501,9 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     setWorkerResources,
     setWorkerAccounts,
     setTeams,
-    setMailGatePolicy,
-    setMailHolds,
+    setExecutionGatePolicy,
+    setExecutionHolds,
+    setInvitations,
     setSpawnRequests,
     setResourceShares,
     setApprovalHistory,
@@ -549,6 +555,29 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     if (typeof document !== 'undefined') document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  const inFlightDetailRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!isLiveSession || centerView !== 'thread' || !activeThreadId) return;
+    const thread = latestRef.current.threadsById.get(activeThreadId);
+    if (!thread || thread.detailLoaded !== false) return;
+    if (inFlightDetailRef.current.has(activeThreadId)) return;
+    inFlightDetailRef.current.add(activeThreadId);
+    void api.apiGetThread(activeThreadId)
+      .then((detail) => {
+        if (detail?.id) {
+          setThreads((prev) =>
+            prev.map((t) => (t.id === detail.id ? mergeThreadPreservingLiveRuns(t, detail) : t)),
+          );
+        }
+      })
+      .catch((err) => {
+        console.warn('Failed to load thread detail:', err);
+      })
+      .finally(() => {
+        inFlightDetailRef.current.delete(activeThreadId);
+      });
+  }, [isLiveSession, centerView, activeThreadId, threads, latestRef]);
+
   const actions = useMemo<StudioApi>(() => {
     const loc = () => i18nRef.current?.locale ?? 'zh-CN';
     const syncThread = (threadId: string, srv: Thread | undefined) => {
@@ -567,6 +596,11 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       const cur = latestRef.current;
       const t = cur.threadsById.get(threadId);
       return t && cur.getThreadAccess(t).canTalk ? t : null;
+    };
+    const withCanAdmin = (threadId: string) => {
+      const cur = latestRef.current;
+      const t = cur.threadsById.get(threadId);
+      return t && cur.getThreadAccess(t).canAdmin ? t : null;
     };
     const withCanManageProject = (projectId: string) => {
       const cur = latestRef.current;
@@ -1050,10 +1084,11 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       },
       moveThreadToProject(threadId, projectId) {
         const cur = latestRef.current;
-        const thread = withCanTalk(threadId);
-        if (!thread || thread.projectId === projectId) return;
+        const thread = cur.threadsById.get(threadId);
+        if (!thread || thread.projectId === projectId || isRemoteThread(thread)) return;
+        const sourceProj = cur.getProject(thread.projectId);
         const nextProj = cur.getProject(projectId);
-        if (projectId !== null && (!nextProj || !canTalkInProjectHelper(nextProj, cur.viewer, cur.isSiteAdmin))) return;
+        if (!canMoveThreadToProjectHelper(thread, sourceProj, nextProj, projectId, cur.viewer, cur.isSiteAdmin)) return;
         setCollapsedProjectsByViewer((prev) => {
           const key = projectId ?? UNCATEGORIZED_PROJECT_ID;
           const map = prev[cur.viewer] ?? {};
@@ -1093,12 +1128,12 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         const mentions = extractMentions(body, cur.identities);
         const participants = [...baseThread.participants];
         const notifiedHumans: string[] = [];
+        // Never auto-enroll mentioned nonmembers locally; only notify existing project/thread members.
         for (const h of plan.humans) {
-          if (h.skipped || (targetProject && !canViewProjectHelper(targetProject, h.address, false))) continue;
+          if (h.skipped || !targetProject || !canViewProjectHelper(targetProject, h.address, false)) continue;
           notifiedHumans.push(h.address);
-          if (!participants.some((p) => p.address === h.address)) participants.push({ address: h.address, subscribed: true });
+          if (!participants.some((p) => p.address === h.address)) participants.push({ address: h.address, subscribed: true, role: 'talk' });
         }
-        for (const a of plan.agents) if (!a.skipped && !participants.some((p) => p.address === a.address)) participants.push({ address: a.address, subscribed: true, triggerPolicy: 'mention' });
         const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body, mentions, attachments: [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
         setThreads((p) => [{ ...baseThread, participants, items: [post1] }, ...p]);
         userNavigatedRef.current = true; setActiveThreadId(id); setCenterView('thread'); setNewThreadModalOpen(false);
@@ -1169,7 +1204,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       },
       setArchivedThreadsOpen(open) { setArchivedThreadsOpenState(open); if (open) setIdentityPopoverState(null); },
       toggleThreadStatus(threadId) {
-        const thread = withCanTalk(threadId);
+        const thread = withCanAdmin(threadId);
         if (!thread) return;
         const nextStatus = thread.status === 'open' ? 'closed' : 'open';
         mapThread(threadId, (t) => ({
@@ -1183,7 +1218,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         }
       },
       setThreadSummaryAgent(threadId, agentAddress) {
-        if (!withCanTalk(threadId)) return;
+        if (!withCanAdmin(threadId)) return;
         mapThread(threadId, (t) => ({
           ...t, summaryAgent: agentAddress,
           items: [
@@ -1386,9 +1421,9 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         if (!withCanTalk(threadId)) return;
         mapThread(threadId, (t) => ({
           ...t,
-          participants: t.participants.some((p) => p.address === address)
-            ? t.participants.map((p) => (p.address !== address ? p : policy === 'unsub' ? { ...p, subscribed: false } : { ...p, subscribed: true, triggerPolicy: policy }))
-            : policy === 'unsub' ? t.participants : [...t.participants, { address, subscribed: true, triggerPolicy: policy }],
+          participants: t.participants.map((p) =>
+            p.address !== address ? p : policy === 'unsub' ? { ...p, subscribed: false } : { ...p, subscribed: true, triggerPolicy: policy },
+          ),
           items: [
             ...t.items,
             makeEventItem(
@@ -1404,13 +1439,143 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
             .catch((err) => handleMutationFailure(err));
         }
       },
+      async setParticipantRole(threadId, address, role) {
+        const thread = withCanAdmin(threadId);
+        if (!thread) return { error: 'Admin role required' };
+        const existing = thread.participants.find((p) => sameIdentity(p.address, address));
+        if (!existing) return { error: 'Participant not found' };
+        mapThread(threadId, (t) => ({
+          ...t,
+          participants: t.participants.map((p) => (sameIdentity(p.address, address) ? { ...p, role } : p)),
+        }));
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const srv = await api.apiUpsertThreadParticipant(threadId, address, {
+              subscribed: existing.subscribed,
+              ...(existing.triggerPolicy ? { triggerPolicy: existing.triggerPolicy } : {}),
+              role,
+            });
+            syncThread(threadId, srv);
+            return {};
+          });
+        }
+        return {};
+      },
+      async leaveThread(threadId) {
+        const cur = latestRef.current;
+        const thread = cur.threadsById.get(threadId);
+        if (!thread) return { error: 'Thread not found' };
+        if (sameIdentity(thread.starter, cur.viewer)) return { error: 'Creator cannot leave without transferring ownership' };
+        if (backendConnectedRef.current) {
+          const res = await runCatch(async () => {
+            await api.apiRemoveThreadParticipant(threadId, cur.viewer);
+            return {};
+          });
+          if ('error' in res && res.error) return res;
+        }
+        setThreads((prev) => prev.filter((t) => t.id !== threadId));
+        if (cur.activeThreadId === threadId) {
+          userNavigatedRef.current = true;
+          setCenterView('dashboard');
+          setActiveProjectId(null);
+        }
+        return {};
+      },
+      async inviteParticipant(threadId, input) {
+        const thread = withCanAdmin(threadId);
+        if (!thread) return { error: 'Admin role required to invite participants' };
+        if (!input.confirmFullHistoryDisclosure) {
+          return { error: 'Explicit full-history and attachments disclosure confirmation is required' };
+        }
+        const cur = latestRef.current;
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const res = await api.apiCreateThreadInvitation(threadId, input);
+            if (res.invitation?.id) setInvitations((prev) => upsertById(prev, res.invitation, true));
+            if (res.thread?.id) syncThread(threadId, res.thread);
+            return { invitation: res.invitation };
+          });
+        }
+        const createdAt = nowTime();
+        const invitation: ThreadInvitation = {
+          id: `inv-${shortHex(8)}`,
+          homeSite: thread.hostSite,
+          threadId: thread.id,
+          threadTitle: thread.title,
+          inviterAddress: cur.viewer,
+          inviteeAddress: input.inviteeAddress,
+          role: input.role,
+          status: 'pending',
+          createdAt,
+          updatedAt: createdAt,
+        };
+        setInvitations((prev) => [invitation, ...prev]);
+        mapThread(threadId, (t) => ({
+          ...t,
+          items: [...t.items, makeEventItem(cur.viewer, `Invited ${formatMentionHandle(input.inviteeAddress)} (${input.role})`)],
+        }));
+        return { invitation };
+      },
+      async decideInvitation(threadId, invitationId, decision) {
+        const cur = latestRef.current;
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const res = await api.apiDecideThreadInvitation(threadId, invitationId, decision);
+            if (res.invitation?.id) setInvitations((prev) => upsertById(prev, res.invitation));
+            if (res.thread?.id) {
+              setThreads((prev) =>
+                prev.some((t) => t.id === res.thread!.id)
+                  ? prev.map((t) => (t.id === res.thread!.id ? mergeThreadPreservingLiveRuns(t, res.thread!) : t))
+                  : [res.thread!, ...prev],
+              );
+            }
+            return { invitation: res.invitation };
+          });
+        }
+        let updated: ThreadInvitation | undefined;
+        setInvitations((prev) =>
+          prev.map((inv) => {
+            if (inv.id !== invitationId) return inv;
+            updated = { ...inv, status: decision === 'accept' ? 'accepted' : 'declined', updatedAt: nowTime() };
+            return updated;
+          }),
+        );
+        if (decision === 'accept' && updated) {
+          const accepted = updated;
+          mapThread(threadId, (t) => ({
+            ...t,
+            syncStatus: t.syncStatus ?? 'synced',
+            participants: t.participants.some((p) => sameIdentity(p.address, cur.viewer))
+              ? t.participants
+              : [...t.participants, { address: cur.viewer, subscribed: true, role: accepted.role, membershipId: `mem-${shortHex(8)}` }],
+          }));
+        }
+        return { invitation: updated };
+      },
+      async withdrawInvitation(threadId, invitationId) {
+        if (!withCanAdmin(threadId)) return { error: 'Admin role required' };
+        if (backendConnectedRef.current) {
+          const res = await runCatch(async () => {
+            await api.apiWithdrawThreadInvitation(threadId, invitationId);
+            return {};
+          });
+          if ('error' in res && res.error) return res;
+        }
+        setInvitations((prev) =>
+          prev.map((inv) => (inv.id === invitationId ? { ...inv, status: 'withdrawn', updatedAt: nowTime() } : inv)),
+        );
+        return {};
+      },
       unsubscribeParticipant(threadId, address) {
         const cur = latestRef.current;
         const thread = cur.threadsById.get(threadId);
-        if (!thread || (address === cur.viewer ? !cur.getThreadAccess(thread).canRead : !cur.getThreadAccess(thread).canTalk)) return;
+        const isSelf = sameIdentity(address, cur.viewer);
+        if (!thread || (isSelf ? !cur.getThreadAccess(thread).canRead : !cur.getThreadAccess(thread).canAdmin)) return;
         mapThread(threadId, (t) => ({
           ...t,
-          participants: t.participants.map((p) => (p.address === address ? { ...p, subscribed: false } : p)),
+          participants: isSelf
+            ? t.participants.map((p) => (sameIdentity(p.address, address) ? { ...p, subscribed: false } : p))
+            : t.participants.filter((p) => !sameIdentity(p.address, address)),
           items: [...t.items, makeEventItem(cur.viewer, tStore(loc(), 'evUnsubscribedTarget', { target: formatMentionHandle(address) }))],
         }));
         if (backendConnectedRef.current) {
@@ -1507,45 +1672,104 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         const plan = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
         const mentions = extractMentions(rawDraft, cur.identities);
         const resolvedInReplyTo = isDirect ? (override.inReplyTo ?? null) : replyTarget ? replyTarget.seq : pendingQuotes[0]?.seq ?? null;
-        const nextSeq = getMaxSeq(thread.items) + 1;
+        const remote = isRemoteThread(thread);
         const createdAt = nowTime();
-        const activeHumans = forceSilent ? [] : plan.humans.filter((h) => !h.skipped);
-        const activeAgents = forceSilent ? [] : plan.agents.filter((a) => !a.skipped);
         const skippedAll = Array.from(new Set([
           ...(forceSilent ? [...plan.agents, ...plan.humans].map((e) => e.address) : [...plan.agents, ...plan.humans].filter((e) => e.skipped).map((e) => e.address)),
           ...Object.entries(effectiveSkipped).filter(([, s]) => s).map(([a]) => a),
         ]));
+
+        // Remote threads: NEVER assign a provisional canonical seq; track pending submission cleanly.
+        if (remote) {
+          const pendingOp: PendingThreadSubmission = {
+            id: `pend-${shortHex(8)}`,
+            operationId: `op-${shortHex(12)}`,
+            kind: 'post',
+            author: cur.viewer,
+            inReplyTo: resolvedInReplyTo,
+            body: rawDraft,
+            createdAt,
+            status: 'pending',
+          };
+          mapThread(threadId, (t) => ({
+            ...t,
+            updatedAt: createdAt,
+            pendingSubmissions: [...(t.pendingSubmissions ?? []), pendingOp],
+          }));
+          if (!isDirect) {
+            setComposerDraftByThread((p) => ({ ...p, [threadId]: '' })); setComposerAttachmentsByThread((p) => ({ ...p, [threadId]: [] }));
+            setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
+            setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
+          }
+          void api.apiCreatePost(threadId, buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll }, cur.identities)).then((res) => {
+            const durableOpId = res?.operationId ?? pendingOp.operationId;
+            if (res?.thread?.id) {
+              setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+            } else if (res?.status === 'rejected') {
+              mapThread(threadId, (t) => ({
+                ...t,
+                pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
+                  s.id === pendingOp.id
+                    ? { ...s, operationId: durableOpId, status: 'rejected', error: res.error ?? 'Rejected by home site' }
+                    : s,
+                ),
+              }));
+            } else if (res?.status === 'pending' || res?.pending) {
+              mapThread(threadId, (t) => ({
+                ...t,
+                pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
+                  s.id === pendingOp.id ? { ...s, operationId: durableOpId, status: 'pending' } : s,
+                ),
+              }));
+            } else {
+              mapThread(threadId, (t) => ({
+                ...t,
+                pendingSubmissions: (t.pendingSubmissions ?? []).filter((s) => s.id !== pendingOp.id && s.operationId !== durableOpId),
+              }));
+              void api.apiGetThread(threadId)
+                .then((detail) => {
+                  if (detail?.id) {
+                    setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, detail) : t)));
+                  }
+                })
+                .catch(() => {});
+            }
+            if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
+          }).catch((err) => {
+            mapThread(threadId, (t) => ({
+              ...t,
+              pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
+                s.id === pendingOp.id ? { ...s, status: 'rejected', error: errMessage(err) } : s,
+              ),
+            }));
+            handleMutationFailure(err);
+          });
+          return true;
+        }
+
+        const nextSeq = getMaxSeq(thread.items) + 1;
+        const activeHumans = forceSilent ? [] : plan.humans.filter((h) => !h.skipped);
         const unreadFor: string[] = [];
         const unhandledMentionFor: string[] = [];
         const extraEvents: ThreadEventItem[] = [];
         const nextParticipants = [...thread.participants];
-        const ensureHumanSub = (addr: string) => {
-          const idx = nextParticipants.findIndex((p) => p.address === addr);
-          if (idx === -1) { nextParticipants.push({ address: addr, subscribed: true }); return true; }
-          if (!nextParticipants[idx]!.subscribed) { nextParticipants[idx] = { ...nextParticipants[idx]!, subscribed: true }; return true; }
-          return false;
-        };
-        if (ensureHumanSub(cur.viewer)) extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evJoinedSubscribed')));
+        const viewerIdx = nextParticipants.findIndex((p) => sameIdentity(p.address, cur.viewer));
+        if (viewerIdx === -1) {
+          nextParticipants.push({ address: cur.viewer, subscribed: true, role: access.role ?? 'talk' });
+          extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evJoinedSubscribed')));
+        } else if (!nextParticipants[viewerIdx]!.subscribed) {
+          nextParticipants[viewerIdx] = { ...nextParticipants[viewerIdx]!, subscribed: true };
+          extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evJoinedSubscribed')));
+        }
+        // Never auto-enroll mentioned nonmembers locally.
         for (const h of activeHumans) {
-          if (access.project && !canViewProjectHelper(access.project, h.address, false)) {
+          const isMember = nextParticipants.some((p) => sameIdentity(p.address, h.address)) || (access.project ? canViewProjectHelper(access.project, h.address, false) : false);
+          if (!isMember) {
             if (h.reason === 'mention') extraEvents.push(makeEventItem('system', tStore(currentLoc, 'evCannotNotifyNonMember', { target: formatMentionHandle(h.address) })));
             continue;
           }
           unreadFor.push(h.address);
-          if (h.reason === 'mention') {
-            unhandledMentionFor.push(h.address);
-            if (ensureHumanSub(h.address)) extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evMentionedSubscribed', { target: formatMentionHandle(h.address) })));
-          }
-        }
-        for (const a of activeAgents) {
-          if (a.reason !== 'mention') continue;
-          const idx = nextParticipants.findIndex((p) => p.address === a.address);
-          if (idx === -1) {
-            nextParticipants.push({ address: a.address, subscribed: true, triggerPolicy: 'mention' });
-            extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evAutoSubscribedAgent', { target: formatMentionHandle(a.address) })));
-          } else if (!nextParticipants[idx]!.subscribed) {
-            nextParticipants[idx] = { ...nextParticipants[idx]!, subscribed: true, triggerPolicy: nextParticipants[idx]!.triggerPolicy ?? 'mention' };
-          }
+          if (h.reason === 'mention') unhandledMentionFor.push(h.address);
         }
         if (skippedAll.length > 0) {
           extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evSkippedWake', { seq: nextSeq, targets: skippedAll.map(formatMentionHandle).join(', ') })));
@@ -1562,11 +1786,11 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         }
         void api.apiCreatePost(threadId, buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll }, cur.identities)).then((res) => {
           if (res?.thread?.id) setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
-          if (res?.holds?.length) setMailHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
+          if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
         }).catch((err) => handleMutationFailure(err));
         return true;
       },
-      steerAgentRun(threadId, runId, instruction) {
+      steerAgentRun(threadId, runId, instruction, options) {
         const trimmed = instruction.trim();
         if (!trimmed || !withCanTalk(threadId)) return;
         const v = latestRef.current.viewer;
@@ -1578,13 +1802,13 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
               ? {
                   ...item,
                   streamPreview: tStore(currentLoc, 'evSteerPreview', { actor: formatMentionHandle(v), instruction: trimmed }),
-                  events: [...item.events, { time: nowTime(), kind: 'mail', label: 'steer_directive', detail: `${formatMentionHandle(v)}: ${trimmed}` }],
+                  events: [...item.events, { time: nowTime(), kind: 'response', label: 'steer_directive', detail: `${formatMentionHandle(v)}: ${trimmed}` }],
                 }
               : item
           )),
         }));
         if (backendConnectedRef.current) {
-          void api.apiSteerStudioRun(threadId, runId, trimmed).catch((err) => handleMutationFailure(err));
+          void api.apiSteerStudioRun(threadId, runId, trimmed, options).catch((err) => handleMutationFailure(err));
         }
       },
       cancelAgentRun(threadId, runId) {
@@ -1625,44 +1849,48 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         });
       },
 
-      canDecideMailHold(hold, viewerAddr) {
+      canDecideExecutionHold(hold, viewerAddr) {
         const cur = latestRef.current;
         const target = viewerAddr ?? cur.viewer;
         if (hold.status !== 'pending') return false;
         if (cur.isSiteAdmin && sameIdentity(target, cur.viewer)) return true;
         if (hold.approvers?.length) return hold.approvers.some((a) => sameIdentity(a, target));
         const thread = hold.threadId ? cur.threadsById.get(hold.threadId) : undefined;
-        return Boolean(thread && cur.getThreadAccess(thread, target).canTalk);
+        return Boolean(thread && cur.getThreadAccess(thread, target).canAdmin);
       },
-      async decideMailGateHold(holdId, action, grantPolicy, options): Promise<MailGateDecisionResult> {
+      async decideExecutionHold(holdId, action, grantPolicy, options): Promise<ExecutionGateDecisionResult> {
         const cur = latestRef.current;
-        const hold = cur.mailHolds.find((h) => h.id === holdId);
-        if (!hold || !apiObj.canDecideMailHold(hold, cur.viewer)) return { ok: false, error: 'Unauthorized or hold not found' };
+        const hold = cur.executionHolds.find((h) => h.id === holdId);
+        if (!hold || !apiObj.canDecideExecutionHold(hold, cur.viewer)) return { ok: false, error: 'Unauthorized or hold not found' };
         if (!hold.threadId || !cur.threadsById.has(hold.threadId)) return { ok: false, error: 'Thread not found' };
         try {
-          const res = await api.apiDecideStudioHold(holdId, {
-            action, revision: hold.revision, content_hash: hold.contentHash, recipients_hash: hold.recipientsHash, attachments_hash: hold.attachmentsHash,
-            grant_policy: grantPolicy ?? null, confirm_ancestor_approval: options?.confirmAncestorApproval ?? false,
-            confirmed_ancestor_holds: options?.confirmedAncestorHolds ?? [], confirm_rejected_ancestors: options?.confirmRejectedAncestors ?? false,
+          const res = await api.apiDecideExecutionHold(holdId, {
+            action,
+            revision: hold.revision,
+            authorized_input_hash: hold.authorizedInputHash,
+            grant_policy: grantPolicy ?? null,
+            confirm_related_approval: options?.confirmRelatedApproval ?? false,
+            confirmed_related_holds: options?.confirmedRelatedHolds ?? [],
+            confirm_rejected_related: options?.confirmRejectedRelated ?? false,
           });
-          if (res?.hold?.id) setMailHolds((p) => p.map((h) => (h.id === holdId ? res.hold! : h)));
+          if (res?.hold?.id) setExecutionHolds((p) => p.map((h) => (h.id === holdId ? res.hold! : h)));
           if (res?.thread?.id) syncThread(res.thread.id, res.thread);
           void refreshBootstrapFromBackend();
           return { ok: true };
         } catch (err) {
-          if (err instanceof api.ApiError && err.status === 409 && isAncestorHoldWarningDetails(err.details)) return { ok: false, conflict: err.details };
+          if (err instanceof api.ApiError && err.status === 409 && isRelatedHoldWarningDetails(err.details)) return { ok: false, conflict: err.details };
           return { ok: false, error: errMessage(err, 'Hold decision failed') };
         }
       },
       canDecideSpawnRequest(req, viewerAddr) {
         const cur = latestRef.current, target = viewerAddr ?? cur.viewer, thread = req.threadId ? cur.threadsById.get(req.threadId) : undefined;
-        return Boolean(thread && cur.getThreadAccess(thread, target).canTalk);
+        return Boolean(thread && cur.getThreadAccess(thread, target).canAdmin);
       },
       async decideSpawnRequest(requestId, input: DecideSpawnRequestInput) {
         const cur = latestRef.current;
         const req = cur.spawnRequests.find((r) => r.id === requestId);
         if (!req || !apiObj.canDecideSpawnRequest(req, cur.viewer)) {
-          return { ok: false, error: 'Unauthorized or spawn request not found' };
+          return { ok: false, error: 'Admin role required to approve or reject spawn requests' };
         }
         try {
           const res = await api.apiDecideSpawnRequest(requestId, input);
@@ -1683,25 +1911,11 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
           return { ok: false, error: errMessage(err, 'Spawn request decision failed') };
         }
       },
-      setSenderPaused(agentAddress, paused, reason) {
-        const resolvedReason = reason ?? tStore(loc(), 'defaultPauseReason');
-        setMailGatePolicy((prev) => ({ ...prev, pausedSenders: { ...prev.pausedSenders, [agentAddress]: { paused, reason: resolvedReason } } }));
+      updateExecutionGatePolicy(patch) {
+        setExecutionGatePolicy((prev) => ({ ...prev, ...patch }));
         if (backendConnectedRef.current) {
-          void (paused ? api.apiPauseGateSender(agentAddress, resolvedReason) : api.apiResumeGateSender(agentAddress))
-            .catch((err) => handleMutationFailure(err));
-        }
-      },
-      setTargetInboundHold(agentAddress, holdInbound) {
-        setMailGatePolicy((prev) => ({ ...prev, inboundHoldTargets: { ...prev.inboundHoldTargets, [agentAddress]: holdInbound } }));
-        if (backendConnectedRef.current) {
-          void api.apiSetInboundGatePolicy(agentAddress, holdInbound).catch((err) => handleMutationFailure(err));
-        }
-      },
-      setGateCrossSite(enabled) {
-        setMailGatePolicy((prev) => ({ ...prev, gateCrossSite: enabled }));
-        if (backendConnectedRef.current) {
-          void api.apiUpdateGatePolicy({ gateCrossSite: enabled })
-            .then((srv) => setMailGatePolicy(srv))
+          void api.apiUpdateGatePolicy(patch)
+            .then((srv) => setExecutionGatePolicy(srv))
             .catch((err) => handleMutationFailure(err));
         }
       },
@@ -1796,11 +2010,35 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       saveWorkspaceFile(threadId, filePath) {
         if (!withCanTalk(threadId)) return;
         const target = (latestRef.current.filesByThread[threadId] ?? []).find((f) => f.path === filePath);
+        if (!target) return;
+        const previousSaved = target.savedContent;
         setFilesByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).map((f) => (f.path === filePath ? { ...f, savedContent: f.content, updatedAt: nowTime() } : f)) }));
-        if (backendConnectedRef.current && target) {
-          void api.apiPutWorkspaceFile(threadId, filePath, target.content)
-            .then(() => loadThreadWorkspace(threadId, true))
-            .catch((err) => handleMutationFailure(err));
+        if (backendConnectedRef.current) {
+          void api.apiPutWorkspaceFile(threadId, filePath, target.content, target.etag ? { ifMatch: target.etag, expectedVersion: target.etag } : undefined)
+            .then((srv) => {
+              if (srv?.etag) {
+                setFilesByThread((prev) => ({
+                  ...prev,
+                  [threadId]: (prev[threadId] ?? []).map((f) => (f.path === filePath ? { ...f, etag: srv.etag } : f)),
+                }));
+              }
+              return loadThreadWorkspace(threadId, true);
+            })
+            .catch((err) => {
+              if (err instanceof api.ApiError && err.status === 409) {
+                setFilesByThread((prev) => ({
+                  ...prev,
+                  [threadId]: (prev[threadId] ?? []).map((f) => (f.path === filePath ? { ...f, savedContent: previousSaved } : f)),
+                }));
+                setActionError({
+                  id: ++actionErrorSeqRef.current,
+                  message: `Conflict saving ${filePath}: file was modified on disk (409). Reloaded latest version.`,
+                });
+                void loadThreadWorkspace(threadId, true);
+                return;
+              }
+              handleMutationFailure(err);
+            });
         }
       },
       createWorkspaceFile(threadId, filePath, initialContent) {
@@ -2007,12 +2245,13 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     composerQuoteModeByThread, skippedWakeByThread,
     wikiByProject, activeWikiSlugByProject, wikiDraftMode,
     wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer, userArchivedByViewer,
-    archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds, spawnRequests,
-    mailGatePolicy, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,
+    archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, executionHolds, spawnRequests,
+    executionGatePolicy, invitations, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,
     spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename, newProjectModalOpen,
     getIdentity, getProject, getThreadAccess, canViewProject, canTalkInProject, canManageProject, getProjectRole, canDeleteProject,
     canMoveThreadToProject, canPinThread, isThreadUserPinned, isThreadUserArchived,
-    getVisibleProjects, getVisibleThreads, getPendingMailHoldsForThread, getVisiblePendingMailHolds,
+    getVisibleProjects, getVisibleThreads, getPendingExecutionHoldsForThread, getVisiblePendingExecutionHolds,
+    getPendingInvitationsForThread, getPendingInvitationsForViewer,
     getPendingSpawnRequestsForThread, getVisiblePendingSpawnRequests,
     getUnreadCountForThread, getUnhandledMentionsForViewer, getSubscribedUpdatesForViewer,
     getDashboardActionableCount, computeThreadWakePlan, getThreadWorkspaceSlug,

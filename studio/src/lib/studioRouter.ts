@@ -19,6 +19,40 @@ const TRAILING_SLASH_RE = /\/+$/;
 const LEGACY_THREAD_HASH_RE = /^#thread-(\d+)(?:-post-(\d+))?$/;
 const DIGITS_ONLY_RE = /^\d+$/;
 const POST_HASH_RE = /^#post-(\d+)$/;
+const CHOBITS_THREAD_URI_RE = /^chobits-thread:\/\/([a-z0-9._-]{1,128})\/([^/#?\s]+)(?:#post-(\d+))?$/i;
+
+export interface ParsedChobitsThreadUri {
+  homeSite: string;
+  threadId: string;
+  postSeq?: number;
+}
+
+export function parseChobitsThreadUri(raw: string): ParsedChobitsThreadUri | null {
+  const trimmed = raw.trim();
+  const m = CHOBITS_THREAD_URI_RE.exec(trimmed);
+  if (!m?.[1] || !m[2]) return null;
+  let threadId = m[2];
+  try { threadId = decodeURIComponent(m[2]); } catch { /* keep raw segment */ }
+  const postSeq = m[3] ? Number.parseInt(m[3], 10) : undefined;
+  return {
+    homeSite: m[1].toLowerCase(),
+    threadId,
+    ...(postSeq !== undefined && Number.isSafeInteger(postSeq) && postSeq >= 1 ? { postSeq } : {}),
+  };
+}
+
+export function formatChobitsThreadUri(homeSite: string, threadId: string, postSeq?: number): string {
+  const base = `chobits-thread://${encodeURIComponent(homeSite.toLowerCase())}/${encodeURIComponent(threadId)}`;
+  return postSeq !== undefined && Number.isSafeInteger(postSeq) && postSeq >= 1 ? `${base}#post-${postSeq}` : base;
+}
+
+export function isRemoteThread(thread: Pick<Thread, 'hostSite' | 'localSiteId' | 'syncStatus'>): boolean {
+  if (thread.syncStatus === 'home') return false;
+  if (thread.syncStatus === 'synced' || thread.syncStatus === 'stale' || thread.syncStatus === 'syncing' || thread.syncStatus === 'revoked') {
+    return true;
+  }
+  return Boolean(thread.localSiteId && thread.hostSite && thread.localSiteId.toLowerCase() !== thread.hostSite.toLowerCase());
+}
 const SETTINGS_PATHS: Record<SettingsSection, string> = {
   general: '/settings', secrets: '/settings/secrets',
   resources: '/settings/resources', 'resources-history': '/settings/resources/history',
@@ -99,8 +133,25 @@ export function parseStudioLocation(
   return route('dashboard');
 }
 
-export const resolveThreadFromRef = (threads: readonly Thread[], threadRef: string | null | undefined): Thread | undefined =>
-  threadRef ? threads.find((t) => t.id === threadRef) ?? threads.find((t) => String(t.iid) === threadRef) : undefined;
+export function resolveThreadFromRef(threads: readonly Thread[], threadRef: string | null | undefined): Thread | undefined {
+  if (!threadRef) return undefined;
+  const parsedUri = parseChobitsThreadUri(threadRef);
+  if (parsedUri) {
+    // Strictly match (homeSite, threadId); never fall back to bare #iid for remote links.
+    return threads.find(
+      (t) =>
+        t.hostSite.toLowerCase() === parsedUri.homeSite &&
+        t.id === parsedUri.threadId,
+    );
+  }
+  const exact = threads.find((t) => t.id === threadRef);
+  if (exact) return exact;
+  // Only resolve bare numeric #iid against home-hosted threads.
+  if (DIGITS_ONLY_RE.test(threadRef)) {
+    return threads.find((t) => !isRemoteThread(t) && String(t.iid) === threadRef);
+  }
+  return undefined;
+}
 
 export function buildStudioUrl(input: StudioUrlState, options?: { basePath?: string }): string {
   const base = resolveBase(options);

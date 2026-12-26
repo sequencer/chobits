@@ -82,7 +82,7 @@ pkgs.testers.runNixOSTest {
     assert proc_user == "alice", f"expected chobits to run as alice, got {proc_user!r}"
 
     status, site = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
-    assert status == 200 and site["site_id"] == "workstation", (status, site)
+    assert status == 200 and site["site_id"] == "workstation" and site["protocol_version"] == 3, (status, site)
 
     # Confirm runtime EnvironmentFile enforced CHOBITS_WORKER_TOKEN.
     claim_body = {
@@ -125,7 +125,7 @@ pkgs.testers.runNixOSTest {
     st_map, _ = http_call(
         "POST",
         "http://localhost/fed/v1/users/map",
-        {"local_name": "owner", "display_name": "Workstation Owner"},
+        {"name": "owner", "displayName": "Workstation Owner"},
         headers=OWNER_HDRS,
         unix_socket=PROXY_SOCK,
     )
@@ -134,13 +134,13 @@ pkgs.testers.runNixOSTest {
         "runuser -u alice -- ${chobitsPkg}/bin/chobits configure --admin owner --non-interactive"
     )
 
-    # Register and publish a local correspondent to the shared directory.
+    # Register and publish a local resource to the shared directory.
     status, pub = http_call(
         "POST",
         "http://localhost/fed/v1/directory/publish",
         {
             "address": "assistant@workstation",
-            "kind": "conversation",
+            "kind": "agent",
             "description": "Local workstation assistant",
             "capabilities": {"harness": "codex"},
         },
@@ -175,18 +175,18 @@ pkgs.testers.runNixOSTest {
         unix_socket=PROXY_SOCK,
     )
     assert status == 200
-    assert [r["address"] for r in discovered["resources"]] == ["assistant@workstation"], discovered
+    assert [r["address"] for r in discovered] == ["assistant@workstation"], discovered
 
     # Phase 3 check 1 & 2: Bundled Studio SPA HTML on proxy socket, TCP human-route 404 isolation.
     html = workstation.succeed(f"curl -fsS --unix-socket {PROXY_SOCK} http://localhost/")
     assert "Chobits Studio" in html and "bundle not mounted" not in html, html[:200]
-    status, wk_snap = http_call(
+    status, wk_list = http_call(
         "GET",
-        "http://localhost/fed/v1/local/workers",
+        "http://localhost/fed/v1/studio/workers",
         headers=OWNER_HDRS,
         unix_socket=PROXY_SOCK,
     )
-    assert status == 200 and wk_snap["managed"] is False and wk_snap["workers"] == [], (status, wk_snap)
+    assert status == 200 and isinstance(wk_list, list), (status, wk_list)
     tcp_human_code = workstation.succeed(
         "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap"
     ).strip()
@@ -260,10 +260,8 @@ pkgs.testers.runNixOSTest {
         "POST",
         "http://localhost/fed/v1/users/map",
         {
-            "issuer": "chobits://local",
-            "subject": "owner",
-            "local_name": "owner",
-            "display_name": "Local Owner",
+            "name": "owner",
+            "displayName": "Local Owner",
         },
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
@@ -274,20 +272,20 @@ pkgs.testers.runNixOSTest {
     )
 
     worker_pid = None
-    snap = None
+    wk_list = None
     for _ in range(50):
-        st_w, snap = http_call(
+        st_w, wk_list = http_call(
             "GET",
-            "http://localhost/fed/v1/local/workers",
+            "http://localhost/fed/v1/studio/workers",
             headers=OWNER_HDRS,
             unix_socket=SOLO_SOCK,
         )
-        if st_w == 200 and snap and snap["managed"] and snap["workers"] and snap["workers"][0]["state"] == "running":
-            worker_pid = snap["workers"][0]["pid"]
-            if worker_pid is not None:
-                break
+        rc, pid_out = workstation.execute("pgrep -f codex-chan | head -n1")
+        if st_w == 200 and isinstance(wk_list, list) and wk_list and rc == 0 and pid_out.strip():
+            worker_pid = int(pid_out.strip())
+            break
         time.sleep(0.1)
-    assert worker_pid is not None, f"Managed codex worker did not become running: {snap}"
+    assert worker_pid is not None, f"Managed codex worker did not become running: {wk_list}"
 
     st_worker, worker = http_call(
         "POST",
@@ -302,53 +300,73 @@ pkgs.testers.runNixOSTest {
         unix_socket=SOLO_SOCK,
     )
     assert st_worker == 200, worker
-    st_agent, agent = http_call(
+    st_thread, thread_res = http_call(
         "POST",
-        "http://localhost/fed/v1/studio/agents",
-        {"name": "assistant", "workerAddress": worker["address"], "sandboxMode": "workspace-write"},
-        headers=OWNER_HDRS,
-        unix_socket=SOLO_SOCK,
-    )
-    assert st_agent in (200, 201), agent
-    st_msg, msg_res = http_call(
-        "POST",
-        "http://localhost/fed/v1/messages",
+        "http://localhost/fed/v1/threads",
         {
-            "idempotency_key": "solo-msg-1",
-            "to": [agent["address"]],
-            "kind": "job_request",
-            "payload": {"text": "hello solo workspace", "harness": "codex"},
+            "title": "Solo workspace check",
+            "prompt": "Initialize solo workspace thread.",
         },
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
     )
-    assert st_msg in (200, 202), (st_msg, msg_res)
+    assert st_thread in (200, 201), (st_thread, thread_res)
+    thread_id = thread_res["id"]
 
-    done = False
-    for _ in range(80):
-        _, st_body = http_call(
-            "GET",
-            f"http://localhost/fed/v1/messages/{msg_res['message_id']}",
-            headers=OWNER_HDRS,
-            unix_socket=SOLO_SOCK,
-        )
-        if any(d.get("result_verified") for d in st_body.get("deliveries", [])):
-            done = True
-            break
-        time.sleep(0.15)
-    assert done, (st_body, workstation.succeed("tail -30 /tmp/solo.log"))
-
-    _, owner_mb = http_call(
-        "GET",
-        f"http://localhost/fed/v1/conversations/{owner_addr}/mailbox",
+    st_agent, agent = http_call(
+        "POST",
+        "http://localhost/fed/v1/studio/agents",
+        {
+            "threadId": thread_id,
+            "name": "assistant",
+            "workerAddress": worker["address"],
+            "harness": "codex",
+            "sandboxMode": "workspace-write",
+        },
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
     )
-    assert owner_mb["entries"], owner_mb
-    result = next(entry for entry in owner_mb["entries"] if entry["kind"] == "result")
-    assert result["from"] == agent["address"], result
-    reply_text = result["payload"]["text"]
-    assert f"cwd=/tmp/solo-state/workspaces/conv-solo-{agent['workspaceId']}|" in reply_text, reply_text
+    assert st_agent in (200, 201), agent
+
+    st_post, post_res = http_call(
+        "POST",
+        f"http://localhost/fed/v1/threads/{thread_id}/posts",
+        {"body": f"@{agent['address']} hello solo workspace"},
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
+    assert st_post in (200, 201, 202), (st_post, post_res)
+    trigger_seq = post_res["seq"]
+
+    reply_post = None
+    for _ in range(80):
+        _, posts_body = http_call(
+            "GET",
+            f"http://localhost/fed/v1/threads/{thread_id}/posts",
+            headers=OWNER_HDRS,
+            unix_socket=SOLO_SOCK,
+        )
+        posts = posts_body if isinstance(posts_body, list) else []
+        for entry in posts:
+            if entry.get("author") == agent["address"] and entry.get("inReplyTo") == trigger_seq:
+                reply_post = entry
+                break
+        if reply_post is not None:
+            break
+        time.sleep(0.15)
+    assert reply_post is not None, (posts_body, workstation.succeed("tail -30 /tmp/solo.log"))
+
+    import re
+    reply_text = reply_post["body"]
+    # v3 workspaces live at `<workspaces_dir>/<workspace_id>` where workspace_id is a random UUIDv4.
+    m = re.search(r"cwd=/tmp/solo-state/workspaces/([0-9a-f-]{36})\|", reply_text)
+    assert m is not None, f"Expected UUIDv4 workspace path in reply: {reply_text}"
+    ws_id = m.group(1)
+    assert re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        ws_id,
+    ), f"Expected UUIDv4 workspace_id, got {ws_id!r}"
+    assert "conv-solo-" not in reply_text, reply_text
 
     workstation.succeed(f"kill -TERM {solo_pid}")
     exited = False

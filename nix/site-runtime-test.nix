@@ -136,7 +136,7 @@ pkgs.testers.runNixOSTest {
     site.succeed(f"rm -f {native}")
     write(base + "/other.json", json.dumps({
         "site": {
-            "domain": "runtime.example.com",
+            "id": "runtime.example.com",
             "state_dir": "/var/lib/chobits",
             "runtime_dir": "/run/chobits",
             "http": {"listen_addr": "127.0.0.1:18877"},

@@ -37,8 +37,10 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
             "CHOBITS_CONFIG_FILE"
                 | "CHOBITS_WORKER_TOKEN"
                 | "CHOBITS_WORKER_TOKEN_FILE"
+                | "CHOBITS_AGENT_TOKEN"
                 | "CHOBITS_AUTH_PROXY_TOKEN"
                 | "CHOBITS_AGENT_URL"
+                | "CHOBITS_AGENT_URL_FILE"
                 | "CREDENTIALS_DIRECTORY"
                 | "DATABASE_URL"
         )
@@ -187,6 +189,39 @@ pub fn build_sandboxed_command_for_slot(
     harness_state_dirs: &[String],
     process_cwd: Option<&Path>,
 ) -> Result<Vec<String>, WorkerError> {
+    build_sandboxed_command_for_slot_with_bridge(
+        cmd,
+        effective_permission,
+        turn_working_dir,
+        workspaces_root,
+        state_dir,
+        accounts_root,
+        active_slot_home,
+        None,
+        bwrap_bin,
+        configured_mask_paths,
+        harness_state_dirs,
+        process_cwd,
+    )
+}
+
+/// Like [`build_sandboxed_command_for_slot`], plus read-only bind-mount of the private
+/// per-session `CHOBITS_AGENT_URL_FILE` directory AFTER all `--tmpfs` masks (Finding 9).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sandboxed_command_for_slot_with_bridge(
+    cmd: &[String],
+    effective_permission: &str,
+    turn_working_dir: &Path,
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    accounts_root: Option<&Path>,
+    active_slot_home: Option<&Path>,
+    agent_bridge_dir: Option<&Path>,
+    bwrap_bin: Option<&str>,
+    configured_mask_paths: &[String],
+    harness_state_dirs: &[String],
+    process_cwd: Option<&Path>,
+) -> Result<Vec<String>, WorkerError> {
     build_sandboxed_command_with_env_and_slot(
         cmd,
         effective_permission,
@@ -195,6 +230,7 @@ pub fn build_sandboxed_command_for_slot(
         state_dir,
         accounts_root,
         active_slot_home,
+        agent_bridge_dir,
         bwrap_bin,
         configured_mask_paths,
         harness_state_dirs,
@@ -549,6 +585,7 @@ where
         state_dir,
         None,
         None,
+        None,
         bwrap_bin,
         configured_mask_paths,
         harness_state_dirs,
@@ -566,6 +603,7 @@ fn build_sandboxed_command_with_env_and_slot<F>(
     state_dir: Option<&Path>,
     accounts_root: Option<&Path>,
     active_slot_home: Option<&Path>,
+    agent_bridge_dir: Option<&Path>,
     bwrap_bin: Option<&str>,
     configured_mask_paths: &[String],
     harness_state_dirs: &[String],
@@ -581,6 +619,16 @@ where
         )));
     }
     let Some((bwrap, capability)) = resolve_effective_bwrap(bwrap_bin) else {
+        if matches!(effective_permission, "read-only" | "workspace-write") {
+            let has_outer_isolation = get_env("CHOBITS_OUTER_ISOLATION")
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            if !has_outer_isolation {
+                return Err(WorkerError::Preflight(format!(
+                    "bwrap is required to enforce '{effective_permission}' isolation (set CHOBITS_BWRAP_BIN or explicitly assert CHOBITS_OUTER_ISOLATION=1)"
+                )));
+            }
+        }
         return Ok(cmd.to_vec());
     };
 
@@ -664,13 +712,23 @@ where
         }
     }
 
-    // 5. Mount ONLY the active slot home (writable) and active turn's workspace LAST (after masks)
+    // 5. Mount ONLY the active slot home (writable), private agent bridge URL dir (read-only),
+    //    and active turn's workspace LAST (after masks).
     if let Some(slot_home) = active_slot_home {
         let canon_slot = realpath_best_effort(&abs_norm(slot_home));
         let slot_str = path_to_string(&canon_slot);
         wrapped.push("--bind".into());
         wrapped.push(slot_str.clone());
         wrapped.push(slot_str);
+    }
+    if let Some(bridge_dir) = agent_bridge_dir {
+        let canon_bridge = realpath_best_effort(&abs_norm(bridge_dir));
+        if canon_bridge.exists() {
+            let bstr = path_to_string(&canon_bridge);
+            wrapped.push("--ro-bind".into());
+            wrapped.push(bstr.clone());
+            wrapped.push(bstr);
+        }
     }
 
     let turn_str = path_to_string(&canon_turn_dir);
@@ -1105,6 +1163,7 @@ mod tests {
             ("CHOBITS_CONFIG_FILE", "/etc/chobits.json"),
             ("CHOBITS_WORKER_TOKEN", "wk-tok"),
             ("CHOBITS_WORKER_TOKEN_FILE", "/etc/chobits/worker-token"),
+            ("CHOBITS_AGENT_TOKEN", "agent-tok"),
             ("CHOBITS_AUTH_PROXY_TOKEN", "proxy-tok"),
             ("CREDENTIALS_DIRECTORY", "/run/credentials/chobits-worker@codex.service"),
             ("DATABASE_URL", "sqlite://db"),
@@ -1247,8 +1306,8 @@ mod tests {
         assert_eq!(&cmd_fa[..4], &["/usr/bin/bwrap", "--bind", "/", "/"]);
         assert!(!cmd_fa.contains(&canon_hs));
 
-        // 4. No bwrap_bin returns raw command; invalid permission returns Err
-        assert_eq!(
+        // 4. No bwrap_bin fails preflight for read-only/workspace-write unless CHOBITS_OUTER_ISOLATION=1; invalid permission returns Err
+        assert!(matches!(
             build_sandboxed_command_with_env(
                 &["codex".to_owned()],
                 "read-only",
@@ -1260,6 +1319,21 @@ mod tests {
                 &[],
                 Some(&cwd_dir),
                 |_| None,
+            ),
+            Err(WorkerError::Preflight(_))
+        ));
+        assert_eq!(
+            build_sandboxed_command_with_env(
+                &["codex".to_owned()],
+                "read-only",
+                &turn_dir,
+                &ws_root,
+                None,
+                None,
+                &[],
+                &[],
+                Some(&cwd_dir),
+                |k| (k == "CHOBITS_OUTER_ISOLATION").then(|| "1".to_owned()),
             )
             .unwrap(),
             vec!["codex"]
@@ -1586,6 +1660,7 @@ mod tests {
                 Some(&state_dir),
                 Some(&accounts_root),
                 Some(&slot_a),
+                None,
                 Some("/usr/bin/bwrap"),
                 &[],
                 &[path_to_string(&global_codex)],
@@ -1735,5 +1810,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd_fallback, raw_cmd);
+
+        // Missing/unavailable bwrap fails preflight for read-only and workspace-write unless CHOBITS_OUTER_ISOLATION=1
+        for tier in ["read-only", "workspace-write"] {
+            let err = build_sandboxed_command_with_env(
+                &raw_cmd,
+                tier,
+                &turn_dir,
+                &ws_root,
+                None,
+                None,
+                &[],
+                &[],
+                Some(root),
+                |_| None,
+            )
+            .unwrap_err();
+            assert!(matches!(err, WorkerError::Preflight(_)));
+
+            let ok = build_sandboxed_command_with_env(
+                &raw_cmd,
+                tier,
+                &turn_dir,
+                &ws_root,
+                None,
+                None,
+                &[],
+                &[],
+                Some(root),
+                |k| (k == "CHOBITS_OUTER_ISOLATION").then(|| "1".to_owned()),
+            )
+            .unwrap();
+            assert_eq!(ok, raw_cmd);
+        }
     }
 }

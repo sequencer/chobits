@@ -3,15 +3,17 @@ import type {
   AgentSpawnRequest,
   ApprovalHistoryItem,
   Cronjob,
+  ExecutionGateHold,
+  ExecutionGatePolicy,
   Identity,
-  MailGateHold,
-  MailGatePolicy,
   ResourceShare,
   StudioTeam,
   Thread,
   ThreadFuseDraft,
+  ThreadInvitation,
   ThreadRunFrame,
   ThreadRunItem,
+  ThreadSyncStatus,
   UserSecret,
   WorkerAccountSlot,
   WorkerLoginSession,
@@ -47,8 +49,9 @@ export interface UseStudioEventStreamInput {
   setWorkerResources: Dispatch<SetStateAction<WorkerResource[]>>;
   setWorkerAccounts: Dispatch<SetStateAction<WorkerAccountSlot[]>>;
   setTeams: Dispatch<SetStateAction<StudioTeam[]>>;
-  setMailGatePolicy: Dispatch<SetStateAction<MailGatePolicy>>;
-  setMailHolds: Dispatch<SetStateAction<MailGateHold[]>>;
+  setExecutionGatePolicy: Dispatch<SetStateAction<ExecutionGatePolicy>>;
+  setExecutionHolds: Dispatch<SetStateAction<ExecutionGateHold[]>>;
+  setInvitations: Dispatch<SetStateAction<ThreadInvitation[]>>;
   setSpawnRequests: Dispatch<SetStateAction<AgentSpawnRequest[]>>;
   setResourceShares: Dispatch<SetStateAction<ResourceShare[]>>;
   setApprovalHistory: Dispatch<SetStateAction<ApprovalHistoryItem[]>>;
@@ -72,8 +75,9 @@ export function useStudioEventStream({
   setWorkerResources,
   setWorkerAccounts,
   setTeams,
-  setMailGatePolicy,
-  setMailHolds,
+  setExecutionGatePolicy,
+  setExecutionHolds,
+  setInvitations,
   setSpawnRequests,
   setResourceShares,
   setApprovalHistory,
@@ -316,7 +320,47 @@ export function useStudioEventStream({
       }
 
       if (evt.type === 'gate_policy_updated' && innerPayload && typeof innerPayload === 'object') {
-        setMailGatePolicy(innerPayload as MailGatePolicy);
+        setExecutionGatePolicy(innerPayload as ExecutionGatePolicy);
+        return;
+      }
+
+      if ((evt.type === 'invitation_created' || evt.type === 'invitation_updated') && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as { invitation?: ThreadInvitation; thread?: Thread };
+        const inv = p.invitation ?? ('inviteeAddress' in innerPayload ? (innerPayload as ThreadInvitation) : undefined);
+        if (inv?.id) {
+          setInvitations((prev) => upsertById(prev, inv, evt.type === 'invitation_created'));
+        }
+        if (p.thread?.id) {
+          const u = p.thread;
+          setThreads((prev) =>
+            prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
+          );
+        }
+        return;
+      }
+
+      if (evt.type === 'thread_sync_updated' && innerPayload && typeof innerPayload === 'object') {
+        const p = innerPayload as {
+          threadId?: string;
+          syncStatus?: ThreadSyncStatus;
+          revision?: number;
+          pendingSubmissions?: Thread['pendingSubmissions'];
+        };
+        const tid = p.threadId ?? eventThreadId;
+        if (tid) {
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.id === tid
+                ? {
+                    ...t,
+                    ...(p.syncStatus !== undefined ? { syncStatus: p.syncStatus } : {}),
+                    ...(typeof p.revision === 'number' ? { revision: p.revision } : {}),
+                    ...(p.pendingSubmissions !== undefined ? { pendingSubmissions: p.pendingSubmissions } : {}),
+                  }
+                : t,
+            ),
+          );
+        }
         return;
       }
 
@@ -440,8 +484,9 @@ export function useStudioEventStream({
       if (innerPayload && typeof innerPayload === 'object') {
         const p = innerPayload as {
           thread?: Thread;
-          hold?: MailGateHold;
+          hold?: ExecutionGateHold;
           spawnRequest?: AgentSpawnRequest;
+          invitation?: ThreadInvitation;
           resourceShare?: ResourceShare;
           agent?: Identity;
           workerResources?: WorkerResource[];
@@ -469,7 +514,8 @@ export function useStudioEventStream({
             prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
           );
         }
-        if (p.hold?.id) setMailHolds((prev) => upsertById(prev, p.hold!));
+        if (p.hold?.id) setExecutionHolds((prev) => upsertById(prev, p.hold!));
+        if (p.invitation?.id) setInvitations((prev) => upsertById(prev, p.invitation!));
         if (p.spawnRequest?.id) setSpawnRequests((prev) => upsertById(prev, p.spawnRequest!));
         if (p.resourceShare?.id) setResourceShares((prev) => upsertById(prev, p.resourceShare!));
       }
@@ -496,8 +542,9 @@ export function useStudioEventStream({
     setApprovalHistory,
     setCronjobs,
     setIdentities,
-    setMailGatePolicy,
-    setMailHolds,
+    setExecutionGatePolicy,
+    setExecutionHolds,
+    setInvitations,
     setResourceShares,
     setSecrets,
     setSpawnRequests,

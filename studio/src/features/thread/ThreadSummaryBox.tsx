@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Layer, TextArea, Tile } from '@carbon/react';
-import { FastIconButton as IconButton } from '../../components/FastCarbon';
+import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { AiGenerate, Checkmark, ChevronDown, ChevronUp, Edit, Renew } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
@@ -23,15 +23,17 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const actions = useStudioActions();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
-  const { identities, canTalk, isTurnActive, refreshAnchorSeq, summaryMode, summaryAddr, effectiveName } =
+  const { identities, canTalk, canAdmin, isTurnActive, refreshAnchorSeq, summaryMode, summaryAddr, effectiveName } =
     useStudioSelector((s) => {
       const resolved = resolveEffectiveSummaryAgent(thread, s.identities);
       const info = resolved.address ? s.getIdentity(resolved.address) : null;
+      const access = s.getThreadAccess(thread);
       return {
         identities: s.identities,
-        canTalk: s.getThreadAccess(thread).canTalk,
-        isTurnActive: hasActiveThreadTurn(thread, s.mailHolds),
-        refreshAnchorSeq: computeSummaryRefreshAnchor(thread, s.identities, s.mailHolds),
+        canTalk: access.canTalk,
+        canAdmin: access.canAdmin,
+        isTurnActive: hasActiveThreadTurn(thread, s.executionHolds),
+        refreshAnchorSeq: computeSummaryRefreshAnchor(thread, s.identities, s.executionHolds),
         summaryMode: resolved.mode,
         summaryAddr: resolved.address,
         effectiveName: resolved.address ? info?.name || formatVisibleName(resolved.address) : '',
@@ -79,8 +81,12 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
 
   const isAuto = summaryMode === 'auto';
   const pillLabel = isAuto ? (effectiveName ? t('summaryAutoAgentPill', { agent: effectiveName }) : t('summaryAutoIdlePill')) : effectiveName;
-  const canConfigure = canTalk && localActiveAgents.length > 0;
+  const canConfigure = canAdmin && localActiveAgents.length > 0;
   const updatedLabel = thread.summaryUpdatedAt ? formatLocalDateTime(thread.summaryUpdatedAt) : '';
+  const summaryIsStale =
+    typeof thread.summaryRevision === 'number' &&
+    typeof thread.revision === 'number' &&
+    thread.revision > thread.summaryRevision;
 
   return (
     <Layer className="cb-summary-layer">
@@ -89,6 +95,12 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
           <div className="cb-summary-head-left">
             <strong className="cb-summary-heading">{t('summaryTitle')}</strong>
             <span className="cb-summary-badge">{isRefreshing ? t('summaryRefreshingBadge') : t('summaryAutoBadge')}</span>
+            {typeof thread.summaryRevision === 'number' && (
+              <Tag type="cool-gray" size="sm">{t('summaryRevisionLabel', { rev: thread.summaryRevision })}</Tag>
+            )}
+            {summaryIsStale && (
+              <Tag type="warm-gray" size="sm">{t('summaryStaleTag')}</Tag>
+            )}
             {updatedLabel && <span className="cb-summary-updated">{t('summaryUpdatedAt', { time: updatedLabel })}</span>}
           </div>
           <div className="cb-summary-head-actions">

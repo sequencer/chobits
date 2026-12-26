@@ -1,15 +1,15 @@
-import type { MailGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
+import type { ExecutionGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
 
 export interface RedditCommentNode {
   post: ThreadPostItem; depth: number; parentSeq: number | null; children: RedditCommentNode[];
-  runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: MailGateHold[];
+  runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: ExecutionGateHold[];
   descendantCount: number; subtreeMaxSeq: number;
   subtreeHasPendingHold: boolean; subtreeHasRunningRun: boolean; defaultCollapsed: boolean;
 }
 
 export interface RedditTreeData {
   roots: RedditCommentNode[]; leadingEvents: ThreadEventItem[];
-  orphanRuns: ThreadRunItem[]; orphanHolds: MailGateHold[];
+  orphanRuns: ThreadRunItem[]; orphanHolds: ExecutionGateHold[];
   postsBySeq: Map<number, ThreadPostItem>; parentBySeq: Map<number, number | null>;
   allBranchSeqs: number[]; maxSeq: number;
 }
@@ -46,13 +46,13 @@ function finalizeNode(node: RedditCommentNode, depth: number, siblingMaxSeq: num
   if (depth === 0 && totalPosts >= 10 && !hasPending && maxSeq < siblingMaxSeq) node.defaultCollapsed = true;
 }
 
-export function buildRedditCommentTree(thread: Thread, holds: MailGateHold[] = []): RedditTreeData {
+export function buildRedditCommentTree(thread: Thread, holds: ExecutionGateHold[] = []): RedditTreeData {
   const posts: ThreadPostItem[] = [];
   const runsBySeq = new Map<number, ThreadRunItem[]>();
   const eventsBySeq = new Map<number, ThreadEventItem[]>();
   const leadingEvents: ThreadEventItem[] = [];
   const orphanRuns: ThreadRunItem[] = [];
-  const orphanHolds: MailGateHold[] = [];
+  const orphanHolds: ExecutionGateHold[] = [];
 
   let lastPostSeq: number | null = null;
   for (const item of thread.items) {
@@ -86,7 +86,7 @@ export function buildRedditCommentTree(thread: Thread, holds: MailGateHold[] = [
   for (const [seq, runs] of runsBySeq) if (!nodesBySeq.has(seq)) orphanRuns.push(...runs);
   for (const hold of holds) {
     if (hold.threadId !== thread.id) continue;
-    const node = nodesBySeq.get(hold.triggeredBySeq);
+    const node = nodesBySeq.get(hold.triggerPostSeq);
     if (node) node.holds.push(hold); else orphanHolds.push(hold);
   }
 

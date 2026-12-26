@@ -9,10 +9,10 @@ import type {
   CronjobPatch,
   CronjobRun,
   DecideSpawnRequestInput,
+  ExecutionGateHold,
+  ExecutionGatePolicy,
   FuseReviewComment,
   Identity,
-  MailGateHold,
-  MailGatePolicy,
   MintSecretLeasesInput,
   MintedSecretLease,
   NewThreadDraft,
@@ -34,7 +34,9 @@ import type {
   StudioTeam,
   Thread,
   ThreadFuseDraft,
+  ThreadInvitation,
   ThreadPostItem,
+  ThreadRole,
   ThreadRunItem,
   UpdateAgentInput,
   UpdateUserSecretInput,
@@ -52,6 +54,18 @@ import {
   recordHttpSuccess,
   recordSseFrame,
 } from './devtoolsRecorder';
+import {
+  normalizeCreatePostResponse,
+  normalizeCreateProjectResponse,
+  normalizeCreateThreadResponse,
+  normalizeInvitationEnvelope,
+  normalizeListInvitationsResponse,
+  normalizeListPostsResponse,
+  normalizeStudioBootstrap,
+  normalizeThread,
+  toWireAttachments,
+  type NormalizedCreatePostResponse,
+} from './wireAdapters';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -108,8 +122,9 @@ export interface StudioBootstrapResponse {
   projects: Project[];
   threads: Thread[];
   wikiByProject?: Record<string, ProjectWikiPage[]>;
-  mailHolds?: MailGateHold[];
-  mailGatePolicy?: MailGatePolicy;
+  executionHolds?: ExecutionGateHold[];
+  executionGatePolicy?: ExecutionGatePolicy;
+  invitations?: ThreadInvitation[];
   userPinnedThreads?: string[];
   userPinnedByViewer?: Record<string, string[]>;
   userArchivedThreads?: string[];
@@ -136,9 +151,13 @@ const enc = encodeURIComponent;
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  const method = (init?.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (init?.body !== undefined) headers['Content-Type'] = 'application/json';
   if (init?.headers) new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
+  if (method !== 'GET' && method !== 'HEAD' && !Object.keys(headers).some((k) => k.toLowerCase() === 'idempotency-key')) {
+    headers['Idempotency-Key'] = createIdempotencyKey();
+  }
 
   let parsedReqBody: unknown;
   if (typeof init?.body === 'string' && init.body.trim()) {
@@ -204,20 +223,29 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return parsedRes;
 }
 
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 const send = <T>(method: string, path: string, body?: unknown, init?: RequestInit): Promise<T> =>
   requestJson<T>(path, { ...init, method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
 
 const get = <T>(path: string, init?: RequestInit) => requestJson<T>(path, init);
-const post = <T>(path: string, body?: unknown) => send<T>('POST', path, body);
-const put = <T>(path: string, body?: unknown) => send<T>('PUT', path, body);
-const patch = <T>(path: string, body?: unknown) => send<T>('PATCH', path, body);
-const del = <T>(path: string, body?: unknown) => send<T>('DELETE', path, body);
+const post = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('POST', path, body, init);
+const put = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('PUT', path, body, init);
+const patch = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('PATCH', path, body, init);
+const del = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('DELETE', path, body, init);
 
 const SSE_EVENTS = [
   'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
   'hold_created', 'hold_decided', 'gate_policy_updated',
   'spawn_request_created', 'spawn_request_decided',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
+  'thread_fuse_updated', 'thread_sync_updated',
+  'invitation_created', 'invitation_updated',
   'thread_read', 'participant_updated',
   'project_created', 'project_updated', 'project_deleted', 'project_member_updated',
   'wiki_updated', 'wiki_deleted',
@@ -229,7 +257,8 @@ const SSE_EVENTS = [
 ] as const;
 
 // Bootstrap, SSE & Preferences
-export const fetchStudioBootstrap = () => get<StudioBootstrapResponse>('/fed/v1/studio/bootstrap');
+export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> =>
+  normalizeStudioBootstrap(await get<unknown>('/fed/v1/studio/bootstrap'));
 
 export function openStudioEventStream(
   onEvent: (event: StudioStreamEvent) => void,
@@ -287,13 +316,13 @@ export const apiUpdatePreferences = (p: Partial<UserPreferences>) =>
   patch<UserPreferences>('/fed/v1/me/preferences', p);
 
 // Projects & Members
-export const apiCreateProject = (input: {
+export const apiCreateProject = async (input: {
   name: string;
   description: string;
   icon?: ProjectIconKey;
   color?: ProjectColorKey | null;
   initialMembers?: { address: string; permission: ProjectPermission }[];
-}) => post<{ project: Project; wiki?: ProjectWikiPage[] }>('/fed/v1/projects', input);
+}) => normalizeCreateProjectResponse(await post<unknown>('/fed/v1/projects', input));
 
 export const apiUpdateProject = (
   projectId: string,
@@ -339,41 +368,80 @@ export const apiDeleteWikiPage = (projectId: string, slug: string) =>
   del<void>(`/fed/v1/projects/${enc(projectId)}/wiki/${enc(slug)}`);
 
 // Threads, Posts, Agents & Runs
-export const apiCreateThread = (input: {
+export const apiCreateThread = async (input: {
   title: string;
   prompt: string;
   projectId: string | null;
   summaryAgent: string | null;
   spawnAgent?: SpawnAgentInput;
-}) => post<{ thread: Thread; files?: WorkspaceFile[]; git?: WorkspaceGitRepo }>('/fed/v1/threads', input);
+  attachments?: Attachment[];
+  secretLeaseIds?: string[];
+}) => {
+  const { attachRefs, attachments } = toWireAttachments(input.attachments);
+  const body = {
+    title: input.title,
+    prompt: input.prompt,
+    projectId: input.projectId,
+    summaryAgent: input.summaryAgent,
+    ...(input.spawnAgent ? { spawnAgent: input.spawnAgent } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(attachRefs.length > 0 ? { attachRefs } : {}),
+    ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
+  };
+  return normalizeCreateThreadResponse(await post<unknown>('/fed/v1/threads', body));
+};
 
-export const apiGetThread = (threadId: string) => get<Thread>(`/fed/v1/threads/${enc(threadId)}`);
+export const apiGetThread = async (threadId: string): Promise<Thread> =>
+  normalizeThread(await get<unknown>(`/fed/v1/threads/${enc(threadId)}`));
 
-export const apiUpdateThread = (
+export const apiUpdateThread = async (
   threadId: string,
   p: Partial<Pick<Thread, 'status' | 'projectId' | 'title'>>,
-) => patch<Thread>(`/fed/v1/threads/${enc(threadId)}`, p);
+): Promise<Thread> =>
+  normalizeThread(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}`, p));
 
-export const apiPinThread = (threadId: string) => put<Thread>(`/fed/v1/threads/${enc(threadId)}/pin`);
-export const apiUnpinThread = (threadId: string) => del<Thread>(`/fed/v1/threads/${enc(threadId)}/pin`);
+export const apiPinThread = async (threadId: string): Promise<Thread> =>
+  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/pin`));
+export const apiUnpinThread = async (threadId: string): Promise<Thread> =>
+  normalizeThread(await del<unknown>(`/fed/v1/threads/${enc(threadId)}/pin`));
 
-export const apiCreatePost = (
+export const apiListThreadPosts = async (threadId: string, options?: { includeFolded?: boolean }): Promise<{ posts: ThreadPostItem[] }> => {
+  const qs = options?.includeFolded ? '?include_folded=true' : '';
+  return normalizeListPostsResponse(await get<unknown>(`/fed/v1/threads/${enc(threadId)}/posts${qs}`));
+};
+
+export const apiCreatePost = async (
   threadId: string,
-  input: { body: string; inReplyTo: number | null; attachments?: Attachment[]; skippedTargets?: string[] },
-) =>
-  post<{ thread?: Thread; post?: ThreadPostItem; runs?: ThreadRunItem[]; holds?: MailGateHold[] }>(
-    `/fed/v1/threads/${enc(threadId)}/posts`,
-    input,
+  input: {
+    body: string;
+    inReplyTo: number | null;
+    attachments?: Attachment[];
+    skippedTargets?: string[];
+    secretLeaseIds?: string[];
+  },
+): Promise<NormalizedCreatePostResponse> => {
+  const { attachRefs, attachments } = toWireAttachments(input.attachments);
+  const payload = {
+    body: input.body,
+    inReplyTo: input.inReplyTo,
+    ...(attachRefs.length > 0 ? { attachRefs } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),
+    ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
+  };
+  return normalizeCreatePostResponse(
+    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/posts`, payload),
   );
+};
 
-export const apiSetThreadSummaryAgent = (threadId: string, agentAddress: string | null) =>
-  put<Thread>(`/fed/v1/threads/${enc(threadId)}/summary-agent`, { agentAddress });
+export const apiSetThreadSummaryAgent = async (threadId: string, agentAddress: string | null): Promise<Thread> =>
+  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary-agent`, { summaryAgent: agentAddress }));
 
-export const apiRefreshThreadSummary = (threadId: string) =>
-  post<Thread>(`/fed/v1/threads/${enc(threadId)}/summary/refresh`);
+export const apiRefreshThreadSummary = async (threadId: string): Promise<Thread> =>
+  normalizeThread(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/summary/refresh`));
 
-export const apiUpdateThreadSummary = (threadId: string, summary: string) =>
-  put<Thread>(`/fed/v1/threads/${enc(threadId)}/summary`, { summary });
+export const apiUpdateThreadSummary = async (threadId: string, summary: string): Promise<Thread> =>
+  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary`, { summary }));
 
 export const apiCreateFuseDraft = (
   threadId: string,
@@ -392,23 +460,55 @@ export const apiReviseFuseDraft = (
   input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null },
 ) => post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/revise`, input);
 
-export const apiCommitFuseDraft = (
+export const apiCommitFuseDraft = async (
   threadId: string,
   draftId: string,
   input?: { draftMarkdown?: string },
-) => post<Thread>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`, input ?? {});
+): Promise<Thread> =>
+  normalizeThread(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`, input ?? {}));
 
 export const apiDiscardFuseDraft = (threadId: string, draftId: string) =>
-  del<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`);
+  post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/discard`);
 
-export const apiUpsertThreadParticipant = (
+export const apiUpsertThreadParticipant = async (
   threadId: string,
   addr: string,
-  input: { subscribed: boolean; triggerPolicy?: AgentTriggerPolicy },
-) => put<Thread>(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`, input);
+  input: { subscribed: boolean; triggerPolicy?: AgentTriggerPolicy; role?: ThreadRole },
+): Promise<Thread> =>
+  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`, input));
 
-export const apiRemoveThreadParticipant = (threadId: string, addr: string) =>
-  del<Thread | void>(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`);
+export const apiRemoveThreadParticipant = async (threadId: string, addr: string): Promise<Thread | void> => {
+  const res = await del<unknown>(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`);
+  return res ? normalizeThread(res) : undefined;
+};
+
+// Thread Invitations
+export const apiListThreadInvitations = async (threadId: string): Promise<{ invitations: ThreadInvitation[] }> =>
+  normalizeListInvitationsResponse(await get<unknown>(`/fed/v1/threads/${enc(threadId)}/invitations`));
+
+export const apiCreateThreadInvitation = async (
+  threadId: string,
+  input: { inviteeAddress: string; role: ThreadRole; confirmFullHistoryDisclosure: boolean },
+): Promise<{ invitation: ThreadInvitation; thread?: Thread }> =>
+  normalizeInvitationEnvelope(
+    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/invitations`, {
+      invitee: input.inviteeAddress,
+      role: input.role,
+      discloseHistoryConfirmed: input.confirmFullHistoryDisclosure,
+    }),
+  );
+
+export const apiDecideThreadInvitation = async (
+  threadId: string,
+  invitationId: string,
+  decision: 'accept' | 'decline',
+): Promise<{ invitation: ThreadInvitation; thread?: Thread }> =>
+  normalizeInvitationEnvelope(
+    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}/decide`, { decision }),
+  );
+
+export const apiWithdrawThreadInvitation = (threadId: string, invitationId: string) =>
+  del<void>(`/fed/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}`);
 
 export const apiListWorkerResources = () => get<WorkerResource[]>('/fed/v1/studio/workers');
 export const apiSpawnStudioAgent = (input: SpawnAgentInput) => post<Identity>('/fed/v1/studio/agents', input);
@@ -477,8 +577,16 @@ export function apiGetTurnActivities(
   return get<ActivityPage>(`/fed/v1/turns/${enc(turnId)}/activities?${params}`, { signal });
 }
 
-export const apiSteerStudioRun = (threadId: string, runId: string, instruction: string) =>
-  post<unknown>(`/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/steer`, { instruction });
+export const apiSteerStudioRun = (
+  threadId: string,
+  runId: string,
+  instruction: string,
+  options?: { postSeq?: number },
+) =>
+  post<unknown>(`/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/steer`, {
+    instruction,
+    ...(typeof options?.postSeq === 'number' ? { postSeq: options.postSeq, post_seq: options.postSeq } : {}),
+  });
 
 export const apiCancelStudioRun = (threadId: string, runId: string, reason?: string) =>
   post<unknown>(
@@ -529,76 +637,61 @@ export const apiUpdateThreadDraft = (
 
 export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/fed/v1/me/thread-drafts/${enc(draftId)}`);
 
-// Gate Policy & Holds
-export const apiPauseGateSender = (addr: string, reason = '') =>
-  post<unknown>(`/fed/v1/gate/senders/${enc(addr)}/pause`, { reason });
-
-export const apiResumeGateSender = (addr: string) =>
-  post<unknown>(`/fed/v1/gate/senders/${enc(addr)}/resume`);
-
-export const apiSetInboundGatePolicy = (target: string, holdInbound: boolean) =>
-  post<unknown>('/fed/v1/gate/inbound-policy', { target, hold_inbound: holdInbound, holdInbound });
+// Execution Gate Policy & Holds
+export const apiListGateHolds = () =>
+  get<{ holds: ExecutionGateHold[] }>('/fed/v1/gate/holds');
 
 export interface HoldHashBinding {
   hold_id: string;
   revision: number;
-  content_hash: string;
-  recipients_hash: string;
-  attachments_hash: string;
+  authorized_input_hash: string;
 }
 
-export interface AncestorHoldSummary {
+export interface RelatedHoldSummary {
   hold_id: string;
-  direction: string;
-  origin_site: string;
-  message_id: string;
+  wake_id: string;
+  home_site: string;
   thread_id?: string | null;
-  triggered_by_seq?: number | null;
-  sender: string;
+  trigger_post_seq?: number | null;
+  requester_address: string;
+  target_address: string;
   revision: number;
-  content_hash: string;
-  recipients_hash: string;
-  attachments_hash: string;
+  authorized_input_hash: string;
   reason: string;
   payload_preview: string;
 }
 
-export interface AncestorHoldWarningDetails {
-  code: 'unapproved_ancestor_holds' | 'rejected_ancestor_holds';
+export interface RelatedHoldWarningDetails {
+  code: 'unapproved_related_holds' | 'rejected_related_holds';
   requires_confirmation: boolean;
   target_hold_id: string;
-  conversation_address: string;
-  ancestor_holds: AncestorHoldSummary[];
+  related_holds: RelatedHoldSummary[];
 }
 
 export interface HoldDecisionRequest {
   action: 'release' | 'reject';
   revision: number;
-  content_hash: string;
-  recipients_hash: string;
-  attachments_hash: string;
+  authorized_input_hash: string;
   grant_policy?: ResourceSharePolicy | null;
-  confirm_ancestor_approval?: boolean;
-  confirmed_ancestor_holds?: HoldHashBinding[];
-  confirm_rejected_ancestors?: boolean;
+  confirm_related_approval?: boolean;
+  confirmed_related_holds?: HoldHashBinding[];
+  confirm_rejected_related?: boolean;
 }
 
-export const apiDecideStudioHold = (holdId: string, req: HoldDecisionRequest) =>
-  post<{ hold?: MailGateHold; thread?: Thread }>(`/fed/v1/studio/holds/${enc(holdId)}/decision`, {
+export const apiDecideExecutionHold = (holdId: string, req: HoldDecisionRequest) =>
+  post<{ hold?: ExecutionGateHold; thread?: Thread }>(`/fed/v1/gate/holds/${enc(holdId)}/decision`, {
     action: req.action,
     revision: req.revision,
-    content_hash: req.content_hash,
-    recipients_hash: req.recipients_hash,
-    attachments_hash: req.attachments_hash,
+    authorized_input_hash: req.authorized_input_hash,
     ...(req.grant_policy !== undefined ? { grant_policy: req.grant_policy } : {}),
-    ...(req.confirm_ancestor_approval !== undefined
-      ? { confirm_ancestor_approval: req.confirm_ancestor_approval }
+    ...(req.confirm_related_approval !== undefined
+      ? { confirm_related_approval: req.confirm_related_approval }
       : {}),
-    ...(req.confirmed_ancestor_holds !== undefined
-      ? { confirmed_ancestor_holds: req.confirmed_ancestor_holds }
+    ...(req.confirmed_related_holds !== undefined
+      ? { confirmed_related_holds: req.confirmed_related_holds }
       : {}),
-    ...(req.confirm_rejected_ancestors !== undefined
-      ? { confirm_rejected_ancestors: req.confirm_rejected_ancestors }
+    ...(req.confirm_rejected_related !== undefined
+      ? { confirm_rejected_related: req.confirm_rejected_related }
       : {}),
   });
 
@@ -618,8 +711,20 @@ export const apiSetResourceSharePolicy = (input: {
 export const apiListWorkspaceFiles = (threadId: string) =>
   get<{ files: WorkspaceFile[]; folders?: string[] }>(`/fed/v1/threads/${enc(threadId)}/files`);
 
-export const apiPutWorkspaceFile = (threadId: string, filePath: string, content: string) =>
-  put<WorkspaceFile>(`/fed/v1/threads/${enc(threadId)}/files/${enc(filePath)}`, { content });
+export const apiPutWorkspaceFile = (
+  threadId: string,
+  filePath: string,
+  content: string,
+  options?: { ifMatch?: string; expectedVersion?: string },
+) =>
+  put<WorkspaceFile>(
+    `/fed/v1/threads/${enc(threadId)}/files/${enc(filePath)}`,
+    {
+      content,
+      ...(options?.expectedVersion ? { expected_version: options.expectedVersion } : {}),
+    },
+    options?.ifMatch ? { headers: { 'If-Match': options.ifMatch } } : undefined,
+  );
 
 export const apiCreateWorkspaceFolder = (threadId: string, folderPath: string) =>
   post<{ path: string }>(`/fed/v1/threads/${enc(threadId)}/folders`, { path: folderPath });
@@ -766,14 +871,17 @@ export const apiMintSecretLeases = async (input: MintSecretLeasesInput): Promise
 export const apiRevokeSecretLease = (leaseId: string) =>
   post<SecretLease>(`/fed/v1/me/secret-leases/${enc(leaseId)}/revoke`);
 
-export const apiUpdateGatePolicy = (p: { gateCrossSite?: boolean; gateCrossHarness?: boolean }) =>
-  patch<MailGatePolicy>('/fed/v1/gate/policy', p);
+export const apiUpdateGatePolicy = (p: { gateCrossHarness?: boolean; defaultUnmatchedAction?: 'allow' | 'hold' | 'deny' }) =>
+  patch<ExecutionGatePolicy>('/fed/v1/gate/policy', p);
 
 interface BlobUploadManifest {
   name: string;
   media_type: string;
   size_bytes: number;
   sha256: string;
+  format?: string;
+  file_count?: number;
+  base_commit?: string | null;
 }
 
 function formatUploadedSize(bytes: number): string {
@@ -792,12 +900,17 @@ function classifyUploadedBlob(name: string, mediaType: string): { kind: Attachme
   return { kind: 'binary', isText: false };
 }
 
-export async function apiUploadBlob(file: File): Promise<Attachment> {
-  const url = `/fed/v1/blobs?name=${enc(file.name || 'upload.bin')}`;
+export async function apiUploadBlob(file: File, threadId?: string): Promise<Attachment> {
+  const params = new URLSearchParams({ name: file.name || 'upload.bin' });
+  if (threadId) params.set('thread_id', threadId);
+  const url = `/fed/v1/blobs?${params.toString()}`;
   const res = await fetch(url, {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    headers: {
+      'Content-Type': file.type || 'application/octet-stream',
+      'Idempotency-Key': createIdempotencyKey(),
+    },
     body: file,
   });
   const text = await res.text();
@@ -819,5 +932,11 @@ export async function apiUploadBlob(file: File): Promise<Attachment> {
     size: formatUploadedSize(manifest.size_bytes),
     kind,
     isText,
+    sha256: manifest.sha256,
+    mediaType: manifest.media_type,
+    sizeBytes: manifest.size_bytes,
+    ...(manifest.format ? { format: manifest.format } : {}),
+    ...(typeof manifest.file_count === 'number' ? { fileCount: manifest.file_count } : {}),
+    ...(manifest.base_commit !== undefined ? { baseCommit: manifest.base_commit } : {}),
   };
 }

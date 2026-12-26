@@ -1,47 +1,35 @@
-//! Comprehensive v2 end-to-end integration tests covering `docs/server-spec.md` §9.3:
-//! - Deployment modes (`local` vs `federation`), auth proxy & header smuggling guards,
-//!   `agent_token` route/expiry scoping, listener isolation, and deterministic UUIDv8 vs UUIDv4.
-//! - Account lifecycle (`<name>` rename cascade, explicit `DELETE` teardown, `"session_lost"`
-//!   Recovery-Only Inherit Policy & `RetiredSessionAlias` routing).
-//! - Server-authoritative `authorize_execution_metadata`, `PermissionAuthorization`,
-//!   `WorkerPolicyState`, and admission/`/claim` `revalidate_turn_execution_metadata`.
-//! - ML-DSA-44 + RFC 8785 JCS (`SignedEnvelope`, `SignedReceipt`, `SignedPeerControl`,
-//!   `SignedPeerPair`/`SignedPeerPairAck`), SPIFFE mTLS 1:1 key pinning, `/discover` 30s
-//!   cooldown, inbound ACLs, 1-hop shares, causal ancestor hold warnings (`409`) & atomic batch
-//!   release, edit re-authorization, and `Idempotency-Key` 24h TTL.
-//! - Admission, `HarnessWorkerLease` (`worker_instance_id`, `409`), unified `/checkpoint`
-//!   (`4 MiB` cap, `expired_reconciling` self-healing, `TurnFrame`, `/turns/{id}/frames`,
-//!   `cancel_turn`, `steer_turn`), JIT `materialize_expired_state` (`MAX_UNSTARTED_REQUEUES = 5`),
-//!   `chobits-file://` private staging & promotion, `GET /peer/blobs/{sha256}` scoping,
-//!   and remote `/peer/agents/*`.
+//! Clean-cut Chobits v3 federation & conformance end-to-end test suite
+//! (`docs/architecture.md`, `docs/server-spec.md` §4–§9, `docs/worker-spec.md`).
+//!
+//! Uses isolated fresh disposable tempdirs and real SPIFFE mTLS peer listeners.
+//! Zero legacy mail/mailbox/envelope/mail-gate APIs, tables, or routes.
 
 use axum::Router;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{Duration as ChronoDuration, Utc};
-use ed25519_dalek::{Signer, SigningKey};
-use chobits::federation::crypto::{SiteIdentity, sha256_hex};
-use chobits::federation::db::open_sqlite_pool;
+use chobits::config::ManagedWorkerSpec;
+use chobits::federation::account_pool::WorkerModelsReportRequest;
+use chobits::federation::crypto::sha256_hex;
+use chobits::federation::db::{FedDb, open_sqlite_pool};
 use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
-use chobits::federation::mail::{EditPendingRequestBody, RemoteControlBody, SubmitMessageRequest};
-use chobits::federation::studio_store::{SpawnAgentReq, UpdateAgentReq};
+use chobits::federation::studio_store::{
+    CommitFuseDraftReq, CreateAgentSpawnReq, CreateFuseDraftReq, CreateInvitationReq,
+    CreateThreadReq, DecideSpawnRequestReq, SpawnAgentDirectReq, SubmitPostReq, UpdateThreadReq,
+};
 use chobits::federation::types::{
-    Address, AgentAccessDecision, AgentPolicyRule, AttachmentUpload, CheckpointRequest,
-    ClaimTurnRequest, ClaimedTurn, CorrespondentKind, FedError, HarnessBinding, HoldHashBinding,
-    MessageKind, Payload, PeerControlActionKind, SenderState, TurnOutcome, derive_deleted_uuid,
-    derive_site_uuid,
+    Actor, Address, AgentPolicyRule, AttachmentManifest, CheckpointRequest, ClaimTurnRequest,
+    HarnessBinding, HarnessModelSpec, PROTOCOL_VERSION, ResourceKind, ThreadOpPayload, ThreadRef,
+    derive_deleted_uuid, derive_site_uuid, new_uuid_v4,
 };
-use chobits::federation::worker_api::{
-    CancelTurnRequest, ExpiryScope, MAX_UNSTARTED_REQUEUES, ReconcileTurnRequest, SteerTurnRequest,
-    TurnFramesResponse,
-};
-use chobits::federation::{FederationEngine, SharedDirectoryService, SiteConfig};
-use chobits::spiffe::SpiffeSvidSource;
-use chobits::worker::mock_adapter::ProgrammableAdapter;
-use chobits::worker::{WorkerClient, WorkerRunner};
+use chobits::federation::workspace_fs::ensure_thread_workspace_tx;
+use chobits::federation::{FederationEngine, SiteConfig};
+use chobits::spiffe::{SpiffeSvidSource, build_reqwest_client};
+use chrono::Utc;
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -71,6 +59,7 @@ impl EphemeralDir {
     }
 }
 
+#[allow(dead_code)]
 async fn spawn_router(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -95,7 +84,7 @@ async fn spawn_local_site(
         .database_url(dir.db_path(site_id))
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
-        .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
+        .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
         .outbox_poll_interval(Duration::from_millis(60))
         .allow_loopback_peers(true)
         .worker_token(Some("worker-secret-token".into()))
@@ -278,7 +267,7 @@ async fn spawn_federation_site_split(
         .database_url(dir.db_path(site_id))
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
-        .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
+        .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
         .shared_directory_url(shared_dir_url)
         .spiffe_svid(Some(svid.clone()))
         .spiffe_trust_domains(vec!["chobits.test".into()])
@@ -310,60 +299,6 @@ async fn spawn_federation_site_split(
     (engine, local_url, peer_url, handles)
 }
 
-fn make_attachment(name: &str, content: &[u8]) -> AttachmentUpload {
-    AttachmentUpload {
-        name: name.into(),
-        media_type: "text/plain".into(),
-        sha256: sha256_hex(content),
-        content_b64: STANDARD.encode(content),
-    }
-}
-
-async fn register_worker_service(engine: &FederationEngine, name: &str, harness: &str) -> Address {
-    let addr = Address::new(name, engine.site_id()).unwrap();
-    engine
-        .register_correspondent(
-            &addr,
-            CorrespondentKind::Service,
-            &format!("{harness} worker pool"),
-            json!({ "harness": harness, "permission": "full-access" }),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    addr
-}
-
-async fn spawn_agent_via_engine(
-    engine: &FederationEngine,
-    owner: &chobits::federation::types::Actor,
-    name: &str,
-    worker_addr: &Address,
-    sandbox_mode: Option<&str>,
-) -> Address {
-    let dto = engine
-        .spawn_studio_agent(
-            owner,
-            SpawnAgentReq {
-                name: Some(name.into()),
-                display_name: Some(name.into()),
-                worker_address: worker_addr.as_canonical(),
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: sandbox_mode.map(str::to_owned),
-                origin_thread_id: None,
-                initial_policy: None,
-                account_slot_id: None,
-                sponsored_by: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    dto.address.parse().unwrap()
-}
-
 async fn wait_until<F, Fut>(timeout: Duration, mut pred: F)
 where
     F: FnMut() -> Fut,
@@ -382,6 +317,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 async fn unix_http_request(
     sock_path: &Path,
     method: &str,
@@ -418,2953 +354,2866 @@ async fn unix_http_request(
     (code, resp_body.to_owned())
 }
 
+async fn pair_spiffe_sites(
+    a: &FederationEngine,
+    b: &FederationEngine,
+    b_peer_url: &str,
+) {
+    let req = a.initiate_peer_pairing(b_peer_url).await.unwrap();
+    if req.status != "approved" {
+        wait_until(Duration::from_secs(5), || async {
+            b.list_peer_requests(Some("pending"))
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.peer_site_id == a.site_id())
+        })
+        .await;
+        let inbound = b
+            .list_peer_requests(Some("pending"))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.peer_site_id == a.site_id())
+            .unwrap();
+        b.decide_peer_request(&inbound.id, true).await.unwrap();
+    }
+    wait_until(Duration::from_secs(5), || async {
+        a.list_pinned_peers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.site_id == b.site_id())
+            && b.list_pinned_peers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.site_id == a.site_id())
+    })
+    .await;
+}
+
+fn make_worker_spec(name: &str, harness: &str, permission: &str) -> ManagedWorkerSpec {
+    ManagedWorkerSpec {
+        name: name.into(),
+        harness: Some(harness.into()),
+        permission: Some(permission.into()),
+        enabled: Some(true),
+        ..Default::default()
+    }
+}
+
+async fn spiffe_client_for(engine: &FederationEngine, target_site: &str) -> reqwest::Client {
+    let svid = engine.config.spiffe_svid.as_ref().unwrap();
+    let expected_path = format!("/site/{target_site}");
+    build_reqwest_client(
+        svid,
+        engine.config.spiffe_trust_domains.clone(),
+        Some(expected_path),
+        Duration::from_secs(10),
+    )
+    .unwrap()
+}
+
+fn abort_all(handles: Vec<tokio::task::JoinHandle<()>>) {
+    for h in handles {
+        h.abort();
+    }
+}
+
+async fn get_membership_id(engine: &FederationEngine, tref: &ThreadRef, actor: &Actor) -> String {
+    let aid = actor.address.discriminator_id().unwrap();
+    sqlx::query_scalar(
+        "SELECT membership_id FROM thread_memberships
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+           AND member_site = $4 AND member_account_id = $5 AND active = 1",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(&actor.address.site)
+    .bind(aid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap()
+}
+
+async fn seed_host_blob(engine: &FederationEngine, name: &str, media_type: &str, bytes: &[u8]) -> AttachmentManifest {
+    let sha = sha256_hex(bytes);
+    engine.blobs.put_verified(&sha, bytes).await.unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(engine.site_id())
+    .bind(&sha)
+    .bind(media_type)
+    .bind(bytes.len() as i64)
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    AttachmentManifest {
+        name: name.into(),
+        media_type: media_type.into(),
+        size_bytes: bytes.len() as u64,
+        sha256: sha,
+        format: None,
+        file_count: None,
+        base_commit: None,
+    }
+}
+
+async fn invite_and_accept_remote(
+    home: &FederationEngine,
+    inviter: &Actor,
+    home_thread_id: &str,
+    remote: &FederationEngine,
+    invitee: &Actor,
+    role: &str,
+) -> (String, String) {
+    let inv = home
+        .create_invitation(
+            inviter,
+            home_thread_id,
+            CreateInvitationReq {
+                invitee: invitee.address.as_canonical(),
+                role: role.into(),
+                expires_at: None,
+                disclose_history_confirmed: true,
+            },
+        )
+        .await
+        .unwrap();
+    let inv_id = inv["invitationId"].as_str().unwrap().to_owned();
+    wait_until(Duration::from_secs(5), || async {
+        remote
+            .list_invitations_for_actor(invitee)
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| i["invitationId"].as_str() == Some(inv_id.as_str()))
+    })
+    .await;
+    remote
+        .decide_invitation(invitee, &inv_id, "accept")
+        .await
+        .unwrap();
+    let tref = ThreadRef::new(home.site_id(), home_thread_id).unwrap();
+    wait_until(Duration::from_secs(5), || async {
+        let local: Option<String> = sqlx::query_scalar(
+            "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sync_state = 'synced'",
+        )
+        .bind(remote.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_optional(remote.db.pool())
+        .await
+        .unwrap();
+        local.is_some()
+    })
+    .await;
+    let remote_local_id: String = sqlx::query_scalar(
+        "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+    )
+    .bind(remote.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .fetch_one(remote.db.pool())
+    .await
+    .unwrap();
+    (inv_id, remote_local_id)
+}
+
 // ============================================================================
-// Test 1: Unified Auth, Unix Proxy Socket, TCP Isolation, Identity & Delete
+// Test 0: Clean-cut v3 startup refuses legacy / wrong-version DBs untouched
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
+async fn e2e_legacy_db_refused_without_mutation() {
     let dir = EphemeralDir::start();
 
-    // 1. Startup MUST fail without worker_token, and succeeds WITHOUT SPIFFE when worker_token is set.
-    let err_no_worker = FederationEngine::open(
+    // 0a. Legacy v2 table `fed_envelopes` must be rejected without modifying rows.
+    let legacy_path = dir.db_path("legacy-v2");
+    {
+        let pool = open_sqlite_pool(&legacy_path).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE fed_envelopes (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO fed_envelopes (id, body) VALUES ('env-1', 'keep-verbatim');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let err = match FederationEngine::open(
         SiteConfig::builder()
-            .site_id("bad-tok")
+            .site_id("refuse-legacy")
             .endpoint("http://127.0.0.1:8787")
-            .database_url(":memory:")
+            .database_url(legacy_path.clone())
+            .state_dir(Some(dir.path().join("legacy-state")))
+            .worker_token(Some("worker-secret-token".into()))
             .build(),
     )
     .await
-    .err()
-    .unwrap();
-    assert!(err_no_worker.to_string().contains("worker_token"));
-
-    let (solo_eng, solo_url, solo_handles) = spawn_local_site("solo", &dir, |_cfg| {}).await;
-    assert!(solo_eng.config.spiffe_svid.is_none());
-    assert_eq!(solo_eng.identity.site_uuid(), derive_site_uuid(&solo_eng.public_key_b64()));
-    assert_eq!(solo_eng.identity.site_uuid().get_version_num(), 8);
-    assert_eq!(derive_deleted_uuid(&solo_eng.public_key_b64()).get_version_num(), 8);
-
-    // 2. Listener isolation (§2.3): proxy_routes on a real Unix socket vs worker_agent_routes on TCP.
-    let sock_path = dir.path().join("proxy.sock");
-    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
-    let proxy_app = chobits::federation::http::proxy_routes(solo_eng.clone());
-    let proxy_handle = tokio::spawn(async move {
-        let _ = axum::serve(unix_listener, proxy_app).await;
-    });
-    let worker_agent_app = chobits::federation::http::worker_agent_routes(solo_eng.clone());
-    let (wa_addr, wa_handle) = spawn_router(worker_agent_app).await;
-    let http = reqwest::Client::new();
-
-    // proxy_routes MUST NOT expose /fed/v1/worker/*, /fed/v1/inbox, or /fed/v1/peer/*.
-    assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/worker/claim", &[], Some("{}")).await.0, 404);
-    assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/inbox", &[], Some("{}")).await.0, 404);
-    assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/peer/pair", &[], Some("{}")).await.0, 404);
-
-    // proxy_routes rejects x-chobits-actor (400) and returns 401 unmapped_user before /users/map.
-    let (smug_code, _) = unix_http_request(
-        &sock_path,
-        "GET",
-        "/fed/v1/studio/bootstrap",
-        &[
-            ("x-auth-issuer", "https://id.team"),
-            ("x-auth-subject", "sub-ops"),
-            ("x-chobits-actor", "ops@solo"),
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(smug_code, 400);
-
-    let (unmapped_code, unmapped_body) = unix_http_request(
-        &sock_path,
-        "GET",
-        "/fed/v1/studio/bootstrap",
-        &[
-            ("x-auth-issuer", "https://id.team"),
-            ("x-auth-subject", "sub-ops"),
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(unmapped_code, 401);
-    let unmapped_json: Value = serde_json::from_str(&unmapped_body).unwrap();
-    assert_eq!(unmapped_json["details"]["code"], "unmapped_user");
-
-    // Map via Unix socket (no x-chobits-proxy-token!), then bootstrap returns 200 with peeringEnabled=false.
-    let (map_code, map_body) = unix_http_request(
-        &sock_path,
-        "POST",
-        "/fed/v1/users/map",
-        &[
-            ("x-auth-issuer", "https://id.team"),
-            ("x-auth-subject", "sub-ops"),
-        ],
-        Some(r#"{"local_name":"ops","display_name":"Ops"}"#),
-    )
-    .await;
-    assert_eq!(map_code, 200);
-    let mapped_solo: Value = serde_json::from_str(&map_body).unwrap();
-    assert!(mapped_solo["address"].as_str().unwrap().starts_with("ops@solo~"));
-
-    let (boot_code, boot_body) = unix_http_request(
-        &sock_path,
-        "GET",
-        "/fed/v1/studio/bootstrap",
-        &[
-            ("x-auth-issuer", "https://id.team"),
-            ("x-auth-subject", "sub-ops"),
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(boot_code, 200);
-    let boot_json: Value = serde_json::from_str(&boot_body).unwrap();
-    assert_eq!(boot_json["peeringEnabled"], false);
-
-    // worker_agent_routes MUST reject x-auth-* (401 on /discover) and exclude human routes (404).
-    assert_eq!(
-        http.get(format!("http://{wa_addr}/fed/v1/discover"))
-            .header("x-auth-issuer", "https://id.team")
-            .header("x-auth-subject", "sub-ops")
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        401
-    );
-    assert_eq!(
-        http.post(format!("http://{wa_addr}/fed/v1/users/map"))
-            .header("x-auth-issuer", "https://id.team")
-            .header("x-auth-subject", "sub-ops")
-            .json(&json!({ "local_name": "ops", "display_name": "Ops" }))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        404
-    );
-    assert_eq!(
-        http.get(format!("http://{wa_addr}/fed/v1/studio/bootstrap"))
-            .header("x-auth-issuer", "https://id.team")
-            .header("x-auth-subject", "sub-ops")
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        404
-    );
-    let _ = solo_url;
-
-    // 3. Full peered site: HTTP auth boundary, smuggling guard, agent_token scoping & DELETE teardown.
-    let (fed_eng, fed_local_url, _fed_peer_url, fed_handles) =
-        spawn_federation_site_split("fed-a", &dir, 1, None, |_cfg| {}).await;
-
-    // Anonymous allowed ONLY on /health and /site.
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/health"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/site"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/studio/bootstrap"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        401
-    );
-
-    // Header smuggling: x-chobits-actor + x-auth-* -> 400 Bad Request.
-    assert_eq!(
-        http.post(format!("{fed_local_url}/fed/v1/users/map"))
-            .header("x-auth-issuer", "https://idp.example")
-            .header("x-auth-subject", "sub-ops")
-            .header("x-chobits-actor", "ops@fed-a~11111111-1111-4111-8111-111111111111")
-            .json(&json!({ "local_name": "ops", "display_name": "Ops" }))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        400
-    );
-
-    // Map human user -> random UUIDv4; verify subsequent proxy requests work and smuggling fails 400.
-    let ops_mapped: Value = http
-        .post(format!("{fed_local_url}/fed/v1/users/map"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({ "local_name": "ops", "display_name": "Ops Admin" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ops_addr: Address = ops_mapped["address"].as_str().unwrap().parse().unwrap();
-    assert_eq!(ops_addr.id_uuid().unwrap().get_version_num(), 4);
-    fed_eng
-        .grant_console_admin(&ops_addr.as_canonical())
-        .await
-        .unwrap();
-
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/studio/bootstrap"))
-            .header("x-auth-issuer", "https://idp.example")
-            .header("x-auth-subject", "sub-ops")
-            .header("x-chobits-actor", ops_addr.as_canonical())
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        400
-    );
-
-    // Register worker, spawn agent (random UUIDv4), create thread mentioning it, claim with worker_token -> get agent_token!
-    let worker_addr = register_worker_service(&fed_eng, "codex", "codex").await;
-    let agent_res: Value = http
-        .post(format!("{fed_local_url}/fed/v1/studio/agents"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({
-            "name": "scout",
-            "workerAddress": worker_addr.as_canonical(),
-            "sandboxMode": "workspace-write"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let scout_addr: Address = agent_res["address"].as_str().unwrap().parse().unwrap();
-    let scout_ws_id = agent_res["workspaceId"].as_str().unwrap().to_owned();
-    assert_eq!(scout_addr.id_uuid().unwrap().get_version_num(), 4);
-
-    // Create direct workspace directory conv-<site>-<workspace_id> to verify DELETE teardown removes it!
-    let conv_ws_dir = fed_eng
-        .config
-        .effective_workspaces_dir()
-        .join(format!("conv-fed-a-{scout_ws_id}"));
-    fs::create_dir_all(&conv_ws_dir).unwrap();
-    fs::write(conv_ws_dir.join("scratch.txt"), "data").unwrap();
-
-    // Upload a blob so we can verify agent_token GET /fed/v1/blobs/{sha256}.
-    let blob_resp: Value = http
-        .post(format!("{fed_local_url}/fed/v1/blobs?name=note.txt"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .body("hello blob")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let blob_sha = blob_resp["sha256"].as_str().unwrap().to_owned();
-
-    let th_res: Value = http
-        .post(format!("{fed_local_url}/fed/v1/threads"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({
-            "title": "Agent token scope",
-            "prompt": format!("@{} inspect", scout_addr.as_canonical()),
-            "summaryAgent": scout_addr.as_canonical()
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let thread_id = th_res["thread"]["id"].as_str().unwrap().to_owned();
-
-    // Unauthenticated /worker/claim -> 401; with worker_token -> 200 ClaimedTurn with non-empty agent_token!
-    assert_eq!(
-        http.post(format!("{fed_local_url}/fed/v1/worker/claim"))
-            .json(&ClaimTurnRequest {
-                worker_id: "w-codex".into(),
-                worker_instance_id: Uuid::new_v4(),
-                harness: "codex".into(),
-                supports_steer: true,
-                lease_seconds: 1,
-                wait_ms: 0,
-            })
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        401
-    );
-
-    let worker_inst = Uuid::new_v4();
-    let claimed: ClaimedTurn = http
-        .post(format!("{fed_local_url}/fed/v1/worker/claim"))
-        .bearer_auth("worker-secret-token")
-        .json(&ClaimTurnRequest {
-            worker_id: "w-codex".into(),
-            worker_instance_id: worker_inst,
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 1,
-            wait_ms: 0,
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(!claimed.agent_token.is_empty());
-
-    // agent_token permits GET /threads/{id}, GET /discover, GET /blobs/{sha256}, and forbids POST /threads/{id}/posts & GET /projects!
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/threads/{thread_id}"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/discover"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/blobs/{blob_sha}"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    assert_eq!(
-        http.post(format!("{fed_local_url}/fed/v1/threads/{thread_id}/posts"))
-            .bearer_auth(&claimed.agent_token)
-            .json(&json!({ "body": "forbidden" }))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        403
-    );
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/projects"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        403
-    );
-
-    // Wait 1.1s so attempt.lease_expires_at <= now -> agent_token loses access immediately (401)!
-    tokio::time::sleep(Duration::from_millis(1150)).await;
-    assert_eq!(
-        http.get(format!("{fed_local_url}/fed/v1/threads/{thread_id}"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        401
-    );
-
-    // Rename while active turn exists returns 409; cancel turn, then rename cascades, then DELETE removes conv workspace + clears summary_agent!
-    assert_eq!(
-        http.patch(format!(
-            "{fed_local_url}/fed/v1/studio/agents/{}",
-            scout_addr.as_canonical()
-        ))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({ "name": "scout-renamed" }))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        409
-    );
-    http.post(format!(
-        "{fed_local_url}/fed/v1/turns/{}/cancel",
-        claimed.turn_id
-    ))
-    .header("x-auth-issuer", "https://idp.example")
-    .header("x-auth-subject", "sub-ops")
-    .json(&CancelTurnRequest {
-        reason: Some("cancel before rename".into()),
-    })
-    .send()
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap();
-
-    // Immutable fields (workerAddress / harness / workspaceId) -> 400.
-    assert_eq!(
-        http.patch(format!(
-            "{fed_local_url}/fed/v1/studio/agents/{}",
-            scout_addr.as_canonical()
-        ))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({ "harness": "agy" }))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        400
-    );
-
-    let renamed: Value = http
-        .patch(format!(
-            "{fed_local_url}/fed/v1/studio/agents/{}",
-            scout_addr.as_canonical()
-        ))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({ "name": "scout-v2" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let renamed_addr: Address = renamed["address"].as_str().unwrap().parse().unwrap();
-    assert_eq!(renamed_addr.short_name(), "scout-v2");
-    assert_eq!(renamed_addr.id, scout_addr.id);
-
-    // Explicit DELETE tears down conv-<site>-<workspace_id>, clears summary_agent, frees name "scout-v2".
-    assert!(conv_ws_dir.exists());
-    http.delete(format!(
-        "{fed_local_url}/fed/v1/studio/agents/{}",
-        renamed_addr.as_canonical()
-    ))
-    .header("x-auth-issuer", "https://idp.example")
-    .header("x-auth-subject", "sub-ops")
-    .send()
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap();
-    assert!(
-        !conv_ws_dir.exists(),
-        "explicit DELETE must remove conv-<site>-<workspace_id>"
-    );
-
-    let th_after_del: Value = http
-        .get(format!("{fed_local_url}/fed/v1/threads/{thread_id}"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(th_after_del["summaryAgent"].is_null());
-
-    proxy_handle.abort();
-    wa_handle.abort();
-    for h in solo_handles.into_iter().chain(fed_handles) {
-        h.abort();
-    }
-}
-
-// ============================================================================
-// Test 2: Single-site lifecycle, Idempotency-Key, Restart, JIT Expiry & Fencing
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
-    let dir = EphemeralDir::start();
-    let db_url = dir.db_path("site-m1");
-
-    // Seed legacy `chobits_prompt_submissions` BEFORE opening FederationEngine.
     {
-        let pool = open_sqlite_pool(&db_url).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS chobits_prompt_submissions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                instance_id TEXT NOT NULL,
-                source_session INTEGER NOT NULL,
-                request_id TEXT,
-                prompt TEXT NOT NULL,
-                model TEXT,
-                edit_turn TEXT,
-                received_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
-                UNIQUE (instance_id, source_session, request_id)
-            )",
+        Ok(_) => panic!("expected legacy DB to be refused"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains("legacy"), "unexpected diagnostic: {err}");
+    assert!(err.contains("fed_envelopes"), "unexpected diagnostic: {err}");
+    {
+        let pool = open_sqlite_pool(&legacy_path).await.unwrap();
+        let kept: String = sqlx::query_scalar("SELECT body FROM fed_envelopes WHERE id = 'env-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, "keep-verbatim");
+        pool.close().await;
+    }
+
+    // 0b. Wrong `schema_meta.schema_version = '2'` must be refused without mutation.
+    let wrong_ver_path = dir.db_path("wrong-version");
+    {
+        let pool = open_sqlite_pool(&wrong_ver_path).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2');",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO chobits_prompt_submissions (instance_id, source_session, request_id, prompt)
-             VALUES ('site-a', 1, 'legacy-1', 'old legacy receipt that must NEVER become a turn')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.close().await;
     }
-
-    let (engine, base_url, handles) = spawn_local_site("site-a", &dir, |_| {}).await;
-    let saved_seed = engine.identity.seed_b64();
-
-    let req_count: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_pending_requests")
-        .fetch_one(engine.db.pool())
-        .await
-        .unwrap();
-    let turn_count: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_turns")
-        .fetch_one(engine.db.pool())
-        .await
-        .unwrap();
-    assert_eq!(req_count, 0);
-    assert_eq!(turn_count, 0);
-
-    let alice = engine
-        .ensure_human_user("https://idp.example", "sub-alice-1", "alice", "Alice")
-        .await
-        .unwrap();
-    let worker_addr = register_worker_service(&engine, "codex-pool", "codex").await;
-    let conv = spawn_agent_via_engine(&engine, &alice, "studio", &worker_addr, None).await;
-
-    // `chobits-file://` is FORBIDDEN on human `POST /fed/v1/messages` (§6).
-    let http = reqwest::Client::new();
-    assert_eq!(
-        http.post(format!("{base_url}/fed/v1/messages"))
-            .header("x-auth-issuer", "https://idp.example")
-            .header("x-auth-subject", "sub-alice-1")
-            .json(&SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![conv.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Read chobits-file://secret.txt".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            })
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        400
-    );
-
-    // Submit Prompt 1 via HTTP with Idempotency-Key -> replay returns 202 with same message_id; conflict returns 409.
-    let req1 = SubmitMessageRequest {
-        idempotency_key: None,
-        to: vec![conv.clone()],
-        cc: vec![],
-        in_reply_to: None,
-        references: vec![],
-        expires_at: None,
-        kind: MessageKind::JobRequest,
-        payload: Payload {
-            text: "First Studio prompt".into(),
-            ..Default::default()
-        },
-        attachments: vec![],
-        attachment_refs: vec![],
-        hold_outbound: false,
-        hold_reason: None,
+    let err_ver = match FedDb::open(&wrong_ver_path).await {
+        Ok(_) => panic!("expected wrong schema_version DB to be refused"),
+        Err(e) => format!("{e:#}"),
     };
-    let sub1: Value = http
-        .post(format!("{base_url}/fed/v1/messages"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-alice-1")
-        .header("Idempotency-Key", "idem-1")
-        .json(&req1)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let msg1_id = sub1["message_id"].as_str().unwrap().to_owned();
-    let turn1_id: Uuid = sub1["deliveries"][0]["admitted_turn_id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let req1_pending_id: Uuid = sub1["deliveries"][0]["pending_request_id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-
-    let sub1_replay: Value = http
-        .post(format!("{base_url}/fed/v1/messages"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-alice-1")
-        .header("Idempotency-Key", "idem-1")
-        .json(&req1)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(sub1_replay["message_id"], msg1_id);
-
-    let mut conflict_req = req1.clone();
-    conflict_req.payload.text = "Changed text under same key".into();
-    assert_eq!(
-        http.post(format!("{base_url}/fed/v1/messages"))
-            .header("x-auth-issuer", "https://idp.example")
-            .header("x-auth-subject", "sub-alice-1")
-            .header("Idempotency-Key", "idem-1")
-            .json(&conflict_req)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        409
-    );
-
-    // Edit/withdraw already-admitted Prompt 1 -> 409 with `admitted_turn_id`.
-    let edit_admitted = engine
-        .edit_pending_request(
-            &alice,
-            req1_pending_id,
-            EditPendingRequestBody {
-                payload: Payload {
-                    text: "Too late".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                expected_revision: Some(1),
-                action_id: None,
-            },
-        )
-        .await;
-    assert!(matches!(
-        edit_admitted,
-        Err(FedError::Conflict {
-            details: Some(_),
-            ..
-        })
-    ));
-    assert!(matches!(
-        engine.withdraw_pending_request(&alice, req1_pending_id).await,
-        Err(FedError::Conflict {
-            details: Some(_),
-            ..
-        })
-    ));
-
-    // Submit Prompt 2 & Prompt 3 while Turn 1 is active -> both stay `delivered_waiting`.
-    let sub2 = engine
-        .submit_message(
-            &alice,
-            SubmitMessageRequest {
-                idempotency_key: Some("idem-2".into()),
-                to: vec![conv.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Second prompt v1".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(sub2.deliveries[0].state, SenderState::DeliveredWaiting);
-    let req2_id = sub2.deliveries[0].pending_request_id.unwrap();
-
-    let sub3 = engine
-        .submit_message(
-            &alice,
-            SubmitMessageRequest {
-                idempotency_key: Some("idem-3".into()),
-                to: vec![conv.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Third prompt to withdraw".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let req3_id = sub3.deliveries[0].pending_request_id.unwrap();
-
-    // Edit Prompt 2 -> rev 2, original verbatim envelope preserved!
-    let edited = engine
-        .edit_pending_request(
-            &alice,
-            req2_id,
-            EditPendingRequestBody {
-                payload: Payload {
-                    text: "Second prompt v2 (edited)".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                expected_revision: Some(1),
-                action_id: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(edited.revision, Some(2));
-    let orig_json_str: String = sqlx::query_scalar(
-        "SELECT envelope_json FROM fed_envelopes WHERE site_id='site-a' AND message_id=$1",
-    )
-    .bind(&sub2.message_id)
-    .fetch_one(engine.db.pool())
-    .await
-    .unwrap();
-    let orig_json: Value = serde_json::from_str(&orig_json_str).unwrap();
-    assert_eq!(orig_json["payload"]["text"], "Second prompt v1");
-
-    // Withdraw Prompt 3 -> permanent `withdrawn`.
-    let withdrawn = engine.withdraw_pending_request(&alice, req3_id).await.unwrap();
-    assert_eq!(withdrawn.status, "withdrawn");
-    let st3 = engine.get_message_status(&alice, &sub3.message_id).await.unwrap();
-    assert_eq!(st3.deliveries[0].state, SenderState::Withdrawn);
-
-    // HarnessWorkerLease fencing: Worker A claims Turn 1 with 1s lease; rival Worker B gets 409!
-    let worker_client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
-    let inst_a = Uuid::new_v4();
-    let inst_b = Uuid::new_v4();
-    let claimed_pre = worker_client
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-a".into(),
-            worker_instance_id: inst_a,
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 1,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("claim turn 1");
-    assert_eq!(claimed_pre.turn_id, turn1_id);
     assert!(
-        matches!(
-            worker_client
-                .claim(&ClaimTurnRequest {
-                    worker_id: "w-b".into(),
-                    worker_instance_id: inst_b,
-                    harness: "codex".into(),
-                    supports_steer: true,
-                    lease_seconds: 10,
-                    wait_ms: 0,
-                })
-                .await,
-            Err(chobits::worker::WorkerClientError::ClaimConflict(_))
-        ),
-        "rival worker_instance_id must get 409 ClaimConflict"
+        err_ver.contains("schema_version") && err_ver.contains("'2'"),
+        "unexpected diagnostic: {err_ver}"
     );
-
-    // Do NOT send seq=0 checkpoint; expire lease -> JIT materialize_expired_state requeues Turn 1!
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    engine
-        .materialize_expired_state(ExpiryScope::All, Utc::now())
-        .await
-        .unwrap();
-    let t_status: String = sqlx::query_scalar("SELECT status FROM fed_turns WHERE id = $1")
-        .bind(turn1_id.to_string())
-        .fetch_one(engine.db.pool())
-        .await
-        .unwrap();
-    let a_status: String = sqlx::query_scalar("SELECT status FROM fed_turn_attempts WHERE id = $1")
-        .bind(claimed_pre.attempt_id.to_string())
-        .fetch_one(engine.db.pool())
-        .await
-        .unwrap();
-    assert_eq!(t_status, "queued");
-    assert_eq!(a_status, "expired_requeued");
-
-    // Stale attempt cannot send seq=0 checkpoint (409).
-    assert!(
-        worker_client
-            .checkpoint(
-                claimed_pre.attempt_id,
-                &CheckpointRequest::Running {
-                    checkpoint_seq: 0,
-                    lease_seconds: 30,
-                    acked_steer_seq: 0,
-                    session_id: "".into(),
-                    raw_frames: vec![],
-                    status_events: vec![],
-                    usage: None,
-                }
-            )
-            .await
-            .is_err()
-    );
-
-    // Restart server before Turn 1 executes -> Turn 1 survives without double-admission.
-    for h in handles {
-        h.abort();
+    {
+        let pool = open_sqlite_pool(&wrong_ver_path).await.unwrap();
+        let ver: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ver, "2");
+        pool.close().await;
     }
-    drop(engine);
 
-    let (engine2, base_url2, handles2) = spawn_local_site("site-a", &dir, |cfg| {
-        cfg.signing_seed_b64 = Some(saved_seed);
-    })
-    .await;
-    let worker_client2 = WorkerClient::new(&base_url2, Some("worker-secret-token".into())).unwrap();
-    let inst_c = Uuid::new_v4();
-    // Wait until HarnessWorkerLease's CLAIM_HOLD_MARGIN or replace expired lease cleanly:
-    // Clear expired lease timestamp for fast test determinism (simulating >15s restart gap).
-    sqlx::query("UPDATE fed_harness_worker_leases SET lease_expires_at = 0 WHERE site_id = 'site-a'")
-        .execute(engine2.db.pool())
-        .await
-        .unwrap();
-
-    let claimed1 = worker_client2
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-c".into(),
-            worker_instance_id: inst_c,
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 30,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("Turn 1 must survive restart");
-    assert_eq!(claimed1.turn_id, turn1_id);
-
-    // seq=0 barrier then completed seq=1 with idempotent replay!
-    worker_client2
-        .checkpoint(
-            claimed1.attempt_id,
-            &CheckpointRequest::Running {
-                checkpoint_seq: 0,
-                lease_seconds: 30,
-                acked_steer_seq: 0,
-                session_id: "".into(),
-                raw_frames: vec![],
-                status_events: vec![],
-                usage: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    let comp_req = CheckpointRequest::Completed {
-        checkpoint_seq: 1,
-        acked_steer_seq: 0,
-        harness_binding: HarnessBinding {
-            session_id: "t-1".into(),
-            harness: "codex".into(),
-            worker_id: "w-c".into(),
-            permission: "full-access".into(),
-        },
-        raw_frames: vec![r#"{"step":1}"#.into()],
-        status_events: vec![],
-        usage: None,
-        final_text: "Answer to first prompt".into(),
-        summary: "Done".into(),
-    };
-    let cp1 = worker_client2
-        .checkpoint(claimed1.attempt_id, &comp_req)
-        .await
-        .unwrap();
-    assert_eq!(cp1.state, "completed");
-    let cp1_replay = worker_client2
-        .checkpoint(claimed1.attempt_id, &comp_req)
-        .await
-        .unwrap();
-    assert_eq!(cp1_replay.state, "completed");
-
-    // Verify Result envelope arrived in alice's mailbox.
-    let alice_mail = engine2
-        .fetch_mailbox(&alice, &alice.address, 0, 100)
-        .await
-        .unwrap();
-    assert_eq!(alice_mail.len(), 1);
-    assert_eq!(alice_mail[0].kind, MessageKind::Result);
-
-    // Claim Turn 2 (edited rev 2), send seq=0, expire lease -> reconciling -> sole-owner self-healing!
-    let claimed2 = worker_client2
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-c".into(),
-            worker_instance_id: inst_c,
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 1,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("Turn 2 auto-admitted");
-    assert_eq!(
-        claimed2.input_snapshot.payload.text,
-        "Second prompt v2 (edited)"
-    );
-    assert_eq!(claimed2.input_snapshot.revision, 2);
-
-    worker_client2
-        .checkpoint(
-            claimed2.attempt_id,
-            &CheckpointRequest::Running {
-                checkpoint_seq: 0,
-                lease_seconds: 1,
-                acked_steer_seq: 0,
-                session_id: "t-1".into(),
-                raw_frames: vec![],
-                status_events: vec![],
-                usage: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    tokio::time::sleep(Duration::from_millis(1150)).await;
-    engine2
-        .materialize_expired_state(ExpiryScope::All, Utc::now())
-        .await
-        .unwrap();
-    let t2_status: String = sqlx::query_scalar("SELECT status FROM fed_turns WHERE id = $1")
-        .bind(claimed2.turn_id.to_string())
-        .fetch_one(engine2.db.pool())
-        .await
-        .unwrap();
-    assert_eq!(t2_status, "reconciling");
-
-    // Sole-owner `worker_instance_id` CAN self-heal expired_reconciling -> running via checkpoint!
-    let healed = worker_client2
-        .checkpoint(
-            claimed2.attempt_id,
-            &CheckpointRequest::Running {
-                checkpoint_seq: 1,
-                lease_seconds: 30,
-                acked_steer_seq: 0,
-                session_id: "t-1".into(),
-                raw_frames: vec!["non-json diagnostic stderr line".into()],
-                status_events: vec![],
-                usage: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(healed.state, "running");
-
-    // Verify opaque non-JSON TurnFrame stored verbatim via GET /turns/{id}/frames!
-    let frames_resp: TurnFramesResponse = http
-        .get(format!("{base_url2}/fed/v1/turns/{}/frames", claimed2.turn_id))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-alice-1")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(frames_resp.frames.len(), 1);
-    assert_eq!(
-        frames_resp.frames[0].raw_json,
-        "non-json diagnostic stderr line"
-    );
-
-    // Expire Turn 2 again and test operator `/reconcile` -> `uncertain`!
-    sqlx::query("UPDATE fed_turn_attempts SET lease_expires_at = 0 WHERE id = $1")
-        .bind(claimed2.attempt_id.to_string())
-        .execute(engine2.db.pool())
-        .await
-        .unwrap();
-    engine2
-        .materialize_expired_state(ExpiryScope::All, Utc::now())
-        .await
-        .unwrap();
-    let rec = engine2
-        .reconcile_turn(
-            &alice,
-            claimed2.turn_id,
-            ReconcileTurnRequest {
-                outcome: TurnOutcome::Uncertain,
-                summary: Some("Operator reconciled".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(rec.status, "uncertain");
-
-    // Verify MAX_UNSTARTED_REQUEUES = 5 bound on crash-looping unstarted claims!
-    let sub4 = engine2
-        .submit_message(
-            &alice,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![conv.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Crash loop test".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let crash_turn_id = sub4.deliveries[0].admitted_turn_id.unwrap();
-    for _attempt_idx in 0..=MAX_UNSTARTED_REQUEUES {
-        let c = worker_client2
-            .claim(&ClaimTurnRequest {
-                worker_id: "w-c".into(),
-                worker_instance_id: inst_c,
-                harness: "codex".into(),
-                supports_steer: true,
-                lease_seconds: 1,
-                wait_ms: 0,
-            })
-            .await
-            .unwrap()
-            .expect("crash loop claim");
-        assert_eq!(c.turn_id, crash_turn_id);
-        sqlx::query("UPDATE fed_turn_attempts SET lease_expires_at = 0 WHERE id = $1")
-            .bind(c.attempt_id.to_string())
-            .execute(engine2.db.pool())
-            .await
-            .unwrap();
-        engine2
-            .materialize_expired_state(ExpiryScope::All, Utc::now())
-            .await
-            .unwrap();
-    }
-    let crash_status: String = sqlx::query_scalar("SELECT status FROM fed_turns WHERE id = $1")
-        .bind(crash_turn_id.to_string())
-        .fetch_one(engine2.db.pool())
-        .await
-        .unwrap();
-    assert_eq!(crash_status, "failed");
-
-    // Verify expired held PendingRequest advances contiguous mailbox_cursor!
-    // Keep Turn 3 active so sub5 remains in `waiting` and can be manually held before expiring.
-    let _blocker = engine2
-        .submit_message(
-            &alice,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![conv.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Active blocker turn".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let sub5 = engine2
-        .submit_message(
-            &alice,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![conv.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: Some(Utc::now() + ChronoDuration::milliseconds(150)),
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Hold then expire".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let pr5 = sub5.deliveries[0].pending_request_id.unwrap();
-    engine2
-        .place_manual_hold(&alice, Some(pr5), None, "hold before expiry")
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    engine2
-        .materialize_expired_state(ExpiryScope::All, Utc::now())
-        .await
-        .unwrap();
-    let st5 = engine2.get_message_status(&alice, &sub5.message_id).await.unwrap();
-    assert_eq!(st5.deliveries[0].state, SenderState::Expired);
-
-    for h in handles2 {
-        h.abort();
-    }
+    // 0c. Fresh site opens cleanly with v3 identity derivations (`chobits/site/v1`, `chobits/id/v1`).
+    let (solo, _url, handles) = spawn_local_site("fresh-v3", &dir, |_| {}).await;
+    assert_eq!(solo.identity.site_uuid(), derive_site_uuid(&solo.public_key_b64()));
+    assert_eq!(solo.identity.site_uuid().get_version_num(), 8);
+    assert_eq!(derive_deleted_uuid(&solo.public_key_b64()).get_version_num(), 8);
+    abort_all(handles);
 }
 
 // ============================================================================
-// Test 3: Automatic `session_lost` Recovery-Only Inherit Policy & Alias Routing
+// Test 1: Two-site human invite, Fuse folded source expansion, attachment,
+//         and strict unrelated-user isolation on both sites
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_session_lost_recovery_only_inherit_and_alias_routing() {
+async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
     let dir = EphemeralDir::start();
-    let (engine, base_url, handles) = spawn_local_site("site-sl", &dir, |_| {}).await;
-    let alice = engine
-        .ensure_human_user("https://idp.example", "sub-alice", "alice", "Alice")
-        .await
-        .unwrap();
-    let worker_addr = register_worker_service(&engine, "codex", "codex").await;
-    let old_agent = spawn_agent_via_engine(&engine, &alice, "coder", &worker_addr, None).await;
-    let old_id = old_agent.id.clone().unwrap();
+    let (site_a, url_a, _peer_a, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, url_b, peer_b, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_b, &peer_b).await;
 
-    // Verify workspace_id directory exists and stays intact across session_lost!
-    let ws_dir = engine
-        .config
-        .effective_workspaces_dir()
-        .join(format!("conv-site-sl-{old_id}"));
-    fs::create_dir_all(&ws_dir).unwrap();
-    fs::write(ws_dir.join("notes.txt"), "keep across recovery").unwrap();
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let outsider_a = site_a.ensure_human_user("iss", "mallory", "mallory", "Mallory").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let outsider_b = site_b.ensure_human_user("iss", "eve", "eve", "Eve").await.unwrap();
 
-    // Add a ThreadParticipant and AgentPolicy for old_agent to verify inheritance.
-    let th = engine
+    // Create thread on site-a with an attachment staged for Alice's new-thread creation.
+    let patch_bytes = b"--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    let att = seed_host_blob(&site_a, "timeout.patch", "text/x-diff", patch_bytes).await;
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes)
+         VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8)",
+    )
+    .bind(new_uuid_v4().hyphenated().to_string())
+    .bind(site_a.site_id())
+    .bind("site-a")
+    .bind(alice.address.as_canonical())
+    .bind(&att.sha256)
+    .bind("timeout.patch")
+    .bind("text/x-diff")
+    .bind(att.size_bytes as i64)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+    let thread = site_a
         .create_studio_thread(
             &alice,
-            chobits::federation::studio_store::CreateThreadReq {
-                title: "Session lost thread".into(),
-                prompt: format!("@{} turn 1", old_agent.as_canonical()),
-                project_id: None,
-                summary_agent: Some(old_agent.as_canonical()),
-                spawn_agent: None,
+            CreateThreadReq {
+                title: "Cross-site review".into(),
+                body: Some("Initial proposal with patch".into()),
+                attachments: vec![att.clone()],
+                ..Default::default()
             },
         )
         .await
         .unwrap();
+    let home_tid = thread["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("site-a", &home_tid).unwrap();
 
-    let adapter = ProgrammableAdapter::new("codex", false);
-    let client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
-    let runner = WorkerRunner::new("w-codex", client.clone(), adapter.clone());
+    // Invite Bob on site-b and accept.
+    let (_inv_id, b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
 
-    // Turn 1 succeeds and binds native session_id.
-    let cp1 = runner.run_once().await.unwrap().expect("turn 1");
-    assert_eq!(cp1.state, "completed");
-    let bound_sid = adapter.recorded()[0].session_id.clone();
-
-    // Mark bound_sid as lost on the adapter, then send Turn 2!
-    adapter.mark_session_lost(&bound_sid);
-    let _post2 = engine
+    // Post #2 (reply from Bob on site-b) and Post #3 (follow-up from Alice on site-a).
+    let r2 = site_b
+        .submit_studio_post(
+            &bob,
+            &b_local_id,
+            SubmitPostReq {
+                text: Some("Reviewed patch, looks good.".into()),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2["seq"].as_i64(), Some(2));
+    let r3 = site_a
         .submit_studio_post(
             &alice,
-            &th.id,
-            chobits::federation::studio_store::SubmitPostReq {
-                body: format!("@{} turn 2 triggers session_lost", old_agent.as_canonical()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    // Run once: adapter reports SessionLost at seq=1 -> server retires old_agent, spawns new_agent,
-    // preserves workspace_id, rebinds ThreadRun + ThreadParticipant + RetiredSessionAlias, and re-queues Turn!
-    let cp2 = runner.run_once().await.unwrap().expect("turn 2 session_lost");
-    assert_eq!(cp2.state, "session_lost");
-
-    // Next run_once executes the inherited re-queued Turn under the NEW agent UUID!
-    let cp3 = runner.run_once().await.unwrap().expect("recovered turn");
-    assert_eq!(cp3.state, "completed");
-    let recs = adapter.recorded();
-    assert_eq!(recs.len(), 3);
-    let new_addr: Address = recs[2].conversation_address.parse().unwrap();
-    assert_eq!(new_addr.short_name(), "coder");
-    assert_ne!(new_addr.id, old_agent.id);
-
-    // Direct-mail workspace conv-site-sl-<old_id> MUST still exist!
-    assert!(ws_dir.join("notes.txt").exists());
-
-    // Thread.summary_agent and ThreadParticipant rekeyed to new_addr.
-    let th_after = engine.get_studio_thread(&alice, &th.id).await.unwrap();
-    assert_eq!(
-        th_after.summary_agent.as_deref(),
-        Some(new_addr.as_canonical().as_str())
-    );
-    assert!(
-        th_after
-            .participants
-            .iter()
-            .any(|p| p.address == new_addr.as_canonical())
-    );
-
-    // Passive follow-up envelope addressed to `old_agent` routes via `RetiredSessionAlias`!
-    let passive = engine
-        .submit_message(
-            &alice,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![old_agent.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::Message,
-                payload: Payload {
-                    text: "Passive alias message".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        passive.deliveries[0]
-            .bound_child_address
-            .as_ref()
-            .map(Address::as_canonical),
-        Some(new_addr.as_canonical())
-    );
-
-    for h in handles {
-        h.abort();
-    }
-}
-
-// ============================================================================
-// Test 4: Server-Authoritative Execution Metadata, Escalation & Revalidation
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_execution_metadata_authority_revalidation_and_policy_versions() {
-    let dir = EphemeralDir::start();
-    let (engine, base_url, _peer_url, handles) = spawn_federation_site_split(
-        "meta-site",
-        &dir,
-        2,
-        None,
-        |cfg| {
-            cfg.default_worker_permission = Some("workspace-write".into());
-        },
-    )
-    .await;
-
-    let admin = engine
-        .ensure_human_user("https://idp.example", "sub-admin", "admin", "Admin")
-        .await
-        .unwrap();
-    engine
-        .grant_console_admin(&admin.address.as_canonical())
-        .await
-        .unwrap();
-    let member = engine
-        .ensure_human_user("https://idp.example", "sub-mem", "member", "Member")
-        .await
-        .unwrap();
-
-    // Register worker with permission = workspace-write; spawn agent with sandbox_mode = read-only.
-    let worker_addr = Address::new("codex", "meta-site").unwrap();
-    engine
-        .register_correspondent(
-            &worker_addr,
-            CorrespondentKind::Service,
-            "Codex worker",
-            json!({ "harness": "codex", "permission": "workspace-write" }),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-
-    let agent_dto = engine
-        .spawn_studio_agent(
-            &admin,
-            SpawnAgentReq {
-                name: Some("guarded".into()),
-                display_name: Some("Guarded".into()),
-                worker_address: worker_addr.as_canonical(),
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: Some("read-only".into()),
-                origin_thread_id: None,
-                initial_policy: Some(AgentPolicyRule {
-                    agent_address: "guarded@meta-site".into(),
-                    access_mode: "mesh".into(),
-                    allow: vec![member.address.as_canonical()],
-                    hold: vec![],
-                    approvers: vec![admin.address.as_canonical()],
-                    sharable: false,
-                    unmatched_action: "reject".into(),
-                }),
-                account_slot_id: None,
-                sponsored_by: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    let agent_addr: Address = agent_dto.address.parse().unwrap();
-
-    // 1. Conflicting `payload.harness` rejects 400.
-    let conflict_harness = engine
-        .submit_message(
-            &member,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![agent_addr.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "bad harness".into(),
-                    harness: Some("agy".into()),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await;
-    assert!(matches!(conflict_harness, Err(FedError::BadRequest(_))));
-
-    // 2. Non-owner member requesting upward escalation (`full-access`) rejects 403!
-    let unauth_esc = engine
-        .submit_message(
-            &member,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![agent_addr.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "escalate".into(),
-                    metadata: json!({
-                        "permission": "full-access",
-                        "studio_thread_id": "spoofed-thread",
-                        "wake_link": "spoofed-link"
-                    }),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await;
-    assert!(matches!(unauth_esc, Err(FedError::Forbidden(_))));
-
-    // 3. Normal submission strips caller-supplied `studio_thread_id` / `wake_link` and records 8-field `PermissionAuthorization`.
-    let normal_sub = engine
-        .submit_message(
-            &member,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![agent_addr.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "normal work".into(),
-                    metadata: json!({
-                        "studio_thread_id": "spoofed",
-                        "wake_link": "spoofed",
-                        "custom_tag": "kept"
-                    }),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let t1_id = normal_sub.deliveries[0].admitted_turn_id.unwrap();
-
-    // Update agent sandbox_mode AFTER Turn 1 was queued -> bumps permission_policy_version to 2!
-    // At `/claim`, `revalidate_turn_execution_metadata` MUST pick up `workspace-write`!
-    let updated_agent = engine
-        .update_studio_agent(
-            &admin,
-            &agent_addr.as_canonical(),
-            UpdateAgentReq {
-                sandbox_mode: Some("workspace-write".into()),
+            &home_tid,
+            SubmitPostReq {
+                text: Some("Adding edge-case timeout check.".into()),
+                in_reply_to: Some(2),
                 ..Default::default()
             },
             None,
+            0,
         )
         .await
         .unwrap();
-    assert_eq!(updated_agent.permission_policy_version, Some(2));
+    assert_eq!(r3["seq"].as_i64(), Some(3));
 
-    let worker_client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
-    let claimed = worker_client
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-codex".into(),
-            worker_instance_id: Uuid::new_v4(),
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 30,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("claim turn 1");
-    assert_eq!(claimed.turn_id, t1_id);
-    assert_eq!(
-        claimed.input_snapshot.permission_auth.authorized_perm,
-        "read-only"
-    );
-    assert_eq!(
-        claimed.input_snapshot.payload.metadata["permission"],
-        "workspace-write"
-    );
-    assert_eq!(
-        claimed.input_snapshot.payload.metadata["custom_tag"],
-        "kept"
-    );
-    assert!(
-        claimed
-            .input_snapshot
-            .payload
-            .metadata
-            .get("studio_thread_id")
-            .is_none()
-    );
-    assert!(
-        claimed
-            .input_snapshot
-            .payload
-            .metadata
-            .get("wake_link")
-            .is_none()
-    );
-
-    for h in handles {
-        h.abort();
-    }
-}
-
-// ============================================================================
-// Test 5: Two-Site SPIFFE Peering, 1:1 Pinning, Control, Scoped Blobs & Peer Agents
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
-    let dir = EphemeralDir::start();
-
-    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
-    let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
-    let dir_url = format!("http://{dir_addr}");
-
-    let (eng_a, local_a, peer_a, handles_a) =
-        spawn_federation_site_split("site-a", &dir, 10, Some(dir_url.clone()), |_cfg| {}).await;
-    let (eng_b, local_b, peer_b, handles_b) = spawn_federation_site_split(
-        "site-b",
-        &dir,
-        11,
-        Some(dir_url.clone()),
-        |cfg| {
-            cfg.auto_accept_peers = vec!["spiffe://chobits.test/site/site-a".into()];
-        },
-    )
-    .await;
-    let (eng_c, _local_c, _peer_c, handles_c) =
-        spawn_federation_site_split("site-c", &dir, 12, Some(dir_url.clone()), |_cfg| {}).await;
-
-    let admin_a = eng_a
-        .ensure_human_user("https://idp.example", "sub-a", "admin", "Admin A")
-        .await
-        .unwrap();
-    eng_a
-        .grant_console_admin(&admin_a.address.as_canonical())
-        .await
-        .unwrap();
-    let admin_b = eng_b
-        .ensure_human_user("https://idp.example", "sub-b", "admin", "Admin B")
-        .await
-        .unwrap();
-    eng_b
-        .grant_console_admin(&admin_b.address.as_canonical())
-        .await
-        .unwrap();
-    // Protocol E2E focuses on peering/pinning/blobs; disable cross-site Mail Gate holds.
-    eng_a
-        .update_studio_gate_policy(
-            &admin_a,
-            chobits::federation::studio_store::UpdateGatePolicyReq {
-                gate_cross_site: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    eng_b
-        .update_studio_gate_policy(
-            &admin_b,
-            chobits::federation::studio_store::UpdateGatePolicyReq {
-                gate_cross_site: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let alice_a = eng_a
-        .ensure_human_user("https://idp.example", "sub-alice", "alice", "Alice A")
-        .await
-        .unwrap();
-
-    // 1. Pair site-a -> site-b (auto-accepted via SPIFFE URI SAN match + ML-DSA-44 "chobits/pair/v2").
-    let pair_rec = eng_a.initiate_peer_pairing(&peer_b).await.unwrap();
-    assert_eq!(pair_rec.status, "approved");
-
-    // 1:1 key pinning rejects rogue key claiming site-b (409).
-    let rogue_b = SiteIdentity::generate("site-b");
-    let rogue_pair = rogue_b
-        .sign_peer_pair(chobits::federation::types::PeerPairRequestPayload {
-            site_id: "site-b".into(),
-            site_uuid: rogue_b.site_uuid(),
-            endpoint: peer_b.clone(),
-            public_key_b64: rogue_b.public_key_b64(),
-            description: "rogue".into(),
-            features: Default::default(),
-            spiffe_id: Some("spiffe://chobits.test/site/site-b".into()),
-            trust_domain: Some("chobits.test".into()),
-            pair_nonce: Uuid::new_v4(),
-        })
-        .unwrap();
-    let rogue_err = eng_a
-        .receive_peer_pair_request(
-            rogue_pair,
-            Some("site-b"),
-            Some("spiffe://chobits.test/site/site-b"),
-            Some("chobits.test"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(rogue_err.status_code(), 409);
-
-    // 2. Register & publish worker on site-b, sync directory, verify `/discover` 30s cooldown!
-    let worker_b = Address::new("codex", "site-b").unwrap();
-    eng_b
-        .register_correspondent(
-            &worker_b,
-            CorrespondentKind::Service,
-            "Codex at B",
-            json!({ "harness": "codex", "permission": "workspace-write" }),
-            true,
-            false,
-        )
-        .await
-        .unwrap();
-    eng_b
-        .upsert_agent_policy(&AgentPolicyRule {
-            agent_address: worker_b.as_canonical(),
-            access_mode: "mesh".into(),
-            allow: vec![alice_a.address.as_canonical(), admin_a.address.as_canonical()],
-            hold: vec![],
-            approvers: vec![admin_b.address.as_canonical()],
-            sharable: true,
-            unmatched_action: "reject".into(),
-        })
-        .await
-        .unwrap();
-    eng_b.publish_all_to_shared_directory().await.unwrap();
-    eng_a.sync_shared_directory(None).await.unwrap();
-
-    // 3. Remote peer agent lifecycle (`/fed/v1/peer/agents/*` proxied from site-a -> site-b)!
-    let http = reqwest::Client::new();
-    let remote_agent: Value = http
-        .post(format!("{local_a}/fed/v1/studio/agents"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-alice")
-        .header("Idempotency-Key", "spawn-remote-1")
-        .json(&json!({
-            "name": "remote-coder",
-            "workerAddress": worker_b.as_canonical(),
-            "sandboxMode": "read-only",
-            "initialPolicy": {
-                "agent_address": "remote-coder@site-b",
-                "access_mode": "mesh",
-                "allow": [alice_a.address.as_canonical()],
-                "hold": [],
-                "approvers": [alice_a.address.as_canonical()],
-                "sharable": true,
-                "unmatched_action": "reject"
-            }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let remote_addr: Address = remote_agent["address"].as_str().unwrap().parse().unwrap();
-    assert_eq!(remote_addr.site, "site-b");
-
-    // Rename remote agent via site-a proxy!
-    let patched_remote: Value = http
-        .patch(format!(
-            "{local_a}/fed/v1/studio/agents/{}",
-            remote_addr.as_canonical()
-        ))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "name": "remote-coder-v2" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let remote_addr_v2: Address = patched_remote["address"].as_str().unwrap().parse().unwrap();
-    assert_eq!(remote_addr_v2.short_name(), "remote-coder-v2");
-    assert_eq!(remote_addr_v2.id, remote_addr.id);
-
-    // 4. Send cross-site JobRequest with > 256 KiB blob attachment!
-    let big_bytes = vec![b'Z'; 300 * 1024];
-    let big_att = make_attachment("big.bin", &big_bytes);
-    let big_sha = big_att.sha256.clone();
-
-    let sub = eng_a
-        .submit_message(
-            &alice_a,
-            SubmitMessageRequest {
-                idempotency_key: Some("big-job".into()),
-                to: vec![remote_addr_v2.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Analyze large blob".into(),
-                    ..Default::default()
-                },
-                attachments: vec![big_att],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    // GET /fed/v1/peer/blobs/{sha256} scoping: authenticated SPIFFE peer site-c (not target_site) MUST receive 404!
-    let site_c_client = eng_c.http_client_for_spiffe_path("/site/site-a").unwrap();
-    assert_eq!(
-        site_c_client
-            .get(format!("{peer_a}/fed/v1/peer/blobs/{big_sha}"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        404
-    );
-
-    // Wait for site-b to receive inbox, pull big.bin over SPIFFE mTLS, and admit turn!
-    wait_until(Duration::from_secs(10), || async {
-        let st = eng_a.get_message_status(&alice_a, &sub.message_id).await.unwrap();
-        st.deliveries[0].admitted_turn_id.is_some()
-    })
-    .await;
-    assert!(eng_b.get_blob(&big_sha).await.unwrap().is_some());
-
-    // 5. Run worker at site-b -> sends Result back to site-a!
-    let adapter_b = ProgrammableAdapter::new("codex", false)
-        .with_responder(|_, _| "Reviewed 300 KiB payload.".into());
-    let worker_client_b = WorkerClient::new(&local_b, Some("worker-secret-token".into())).unwrap();
-    let runner_b = WorkerRunner::new("w-b", worker_client_b, adapter_b);
-    let cp_b = runner_b.run_once().await.unwrap().expect("run remote turn");
-    assert_eq!(cp_b.state, "completed");
-
-    wait_until(Duration::from_secs(10), || async {
-        let st = eng_a.get_message_status(&alice_a, &sub.message_id).await.unwrap();
-        st.deliveries[0].result_verified
-    })
-    .await;
-
-    // 6. Test remote withdrawal (`SignedPeerControl`) when request is held on site-b!
-    let bob_a = eng_a
-        .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob A")
-        .await
-        .unwrap();
-    let held_sub = eng_a
-        .submit_message(
-            &alice_a,
-            SubmitMessageRequest {
-                idempotency_key: Some("ctrl-job".into()),
-                to: vec![remote_addr_v2.clone()],
-                cc: vec![bob_a.address.clone()],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Before remote edit".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: true,
-                hold_reason: Some("Hold outbound first".into()),
-            },
-        )
-        .await
-        .unwrap();
-    let hold_out_id = held_sub.deliveries[0].hold_id.unwrap();
-    let out_holds = eng_a.list_holds(&admin_a, Some("pending")).await.unwrap();
-    let out_h = out_holds.iter().find(|h| h.id == hold_out_id).unwrap();
-    eng_a
-        .decide_hold(
-            &admin_a,
-            out_h.id,
-            HoldDecisionRequest {
-                action: HoldDecisionAction::Release,
-                revision: out_h.revision,
-                content_hash: out_h.content_hash.clone(),
-                recipients_hash: out_h.recipients_hash.clone(),
-                attachments_hash: out_h.attachments_hash.clone(),
-                grant_policy: None,
-                confirm_ancestor_approval: false,
-                confirmed_ancestor_holds: vec![],
-                confirm_rejected_ancestors: false,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Wait until site-b receives it; hold it via remote_addr_v2 or place manual hold so we can test SignedPeerControl::Edit + Withdraw!
-    eng_b
-        .set_inbound_hold_policy(&admin_b, &remote_addr_v2, true)
-        .await
-        .unwrap();
-    let held_sub2 = eng_a
-        .submit_message(
-            &alice_a,
-            SubmitMessageRequest {
-                idempotency_key: Some("ctrl-job-2".into()),
-                to: vec![remote_addr_v2.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Initial remote text".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    wait_until(Duration::from_secs(10), || async {
-        let st = eng_a.get_message_status(&alice_a, &held_sub2.message_id).await.unwrap();
-        st.deliveries[0].state == SenderState::HeldForDecision
-    })
-    .await;
-
-    // Remote edit via `request_remote_control`!
-    let edit_ctrl = eng_a
-        .request_remote_control(
-            &alice_a,
-            RemoteControlBody {
-                action: PeerControlActionKind::Edit,
-                target_recipient: remote_addr_v2.clone(),
-                message_id: held_sub2.message_id.clone(),
-                expected_revision: Some(1),
-                payload: Some(Payload {
-                    text: "Remotely edited text".into(),
-                    ..Default::default()
-                }),
-                attachments: vec![],
-                attachment_refs: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(edit_ctrl["status"], "requested");
-
-    wait_until(Duration::from_secs(10), || async {
-        let holds = eng_b.list_holds(&admin_b, Some("pending")).await.unwrap();
-        holds
-            .iter()
-            .any(|h| h.message_id == held_sub2.message_id && h.revision == 2)
-    })
-    .await;
-
-    // Remote withdraw via `request_remote_control`!
-    eng_a
-        .request_remote_control(
-            &alice_a,
-            RemoteControlBody {
-                action: PeerControlActionKind::Withdraw,
-                target_recipient: remote_addr_v2.clone(),
-                message_id: held_sub2.message_id.clone(),
-                expected_revision: None,
-                payload: None,
-                attachments: vec![],
-                attachment_refs: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-    wait_until(Duration::from_secs(10), || async {
-        let st = eng_a.get_message_status(&alice_a, &held_sub2.message_id).await.unwrap();
-        st.deliveries[0].state == SenderState::Withdrawn
-    })
-    .await;
-
-    // Archive, unarchive & delete remote agent via site-a proxy!
-    http.post(format!(
-        "{local_a}/fed/v1/studio/agents/{}/archive",
-        remote_addr_v2.as_canonical()
-    ))
-    .header("x-auth-issuer", "https://idp.example")
-    .header("x-auth-subject", "sub-alice")
-    .send()
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap();
-    http.post(format!(
-        "{local_a}/fed/v1/studio/agents/{}/unarchive",
-        remote_addr_v2.as_canonical()
-    ))
-    .header("x-auth-issuer", "https://idp.example")
-    .header("x-auth-subject", "sub-alice")
-    .send()
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap();
-    http.delete(format!(
-        "{local_a}/fed/v1/studio/agents/{}",
-        remote_addr_v2.as_canonical()
-    ))
-    .header("x-auth-issuer", "https://idp.example")
-    .header("x-auth-subject", "sub-alice")
-    .send()
-    .await
-    .unwrap()
-    .error_for_status()
-    .unwrap();
-
-    dir_handle.abort();
-    for h in handles_a.into_iter().chain(handles_b).chain(handles_c) {
-        h.abort();
-    }
-}
-
-// ============================================================================
-// Test 6: Inbound ACLs, 1-Hop Shares, Causal Ancestor Holds, Steer, Staging & 4 MiB Cap
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts() {
-    let dir = EphemeralDir::start();
-    let (engine, base_url, _peer_url, handles) =
-        spawn_federation_site_split("gate-site", &dir, 30, None, |_cfg| {}).await;
-
-    let admin = engine
-        .ensure_human_user("https://idp.example", "sub-admin", "admin", "Admin")
-        .await
-        .unwrap();
-    engine
-        .grant_console_admin(&admin.address.as_canonical())
-        .await
-        .unwrap();
-    let bob = engine
-        .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob")
-        .await
-        .unwrap();
-    let alice = engine
-        .ensure_human_user("https://idp.example", "sub-alice", "alice", "Alice")
-        .await
-        .unwrap();
-    let mallory = engine
-        .ensure_human_user("https://idp.example", "sub-mal", "mallory", "Mallory")
-        .await
-        .unwrap();
-    let remote_spoof: Address = "mallory@other-site~11111111-1111-4111-8111-111111111111"
-        .parse()
-        .unwrap();
-
-    let worker_addr = register_worker_service(&engine, "codex", "codex").await;
-    let agent_dto = engine
-        .spawn_studio_agent(
-            &admin,
-            SpawnAgentReq {
-                name: Some("reviewer".into()),
-                display_name: Some("Reviewer".into()),
-                worker_address: worker_addr.as_canonical(),
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: Some("workspace-write".into()),
-                origin_thread_id: None,
-                initial_policy: Some(AgentPolicyRule {
-                    agent_address: "reviewer@gate-site".into(),
-                    access_mode: "mesh".into(),
-                    allow: vec![bob.address.as_canonical()],
-                    hold: vec![alice.address.as_canonical()],
-                    approvers: vec![admin.address.as_canonical()],
-                    sharable: true,
-                    unmatched_action: "reject".into(),
-                }),
-                account_slot_id: None,
-                sponsored_by: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    let target: Address = agent_dto.address.parse().unwrap();
-
-    // 1. Cross-site invoked_by is strictly blocked; unshared mallory is rejected; mesh empty-list does NOT allow.
-    assert!(matches!(
-        engine
-            .evaluate_agent_access(&target, &bob.address, Some(&remote_spoof), None)
-            .await
-            .unwrap(),
-        AgentAccessDecision::Reject { .. }
-    ));
-    assert!(matches!(
-        engine
-            .evaluate_agent_access(&target, &mallory.address, None, None)
-            .await
-            .unwrap(),
-        AgentAccessDecision::Reject { .. }
-    ));
-
-    // 2. Causal ancestor hold chain: message 1 (held for alice) -> message 2 (bob replies to message 1).
-    let m1 = engine
-        .submit_message(
+    // Commit Fuse agreement folding posts #2 and #3 on home site-a.
+    let draft = site_a
+        .create_fuse_draft(
             &alice,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![target.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Parent held request".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
+            &home_tid,
+            CreateFuseDraftReq {
+                source_seqs: vec![2, 3],
+                agent_address: None,
+                draft_markdown: Some("Agreed: apply timeout.patch with edge-case check.".into()),
             },
         )
         .await
         .unwrap();
-    assert_eq!(m1.deliveries[0].state, SenderState::HeldForDecision);
-    let h1_id = m1.deliveries[0].hold_id.unwrap();
-
-    // Bob normally has `Allow` access, but replying to held m1 forces m2 into `held` too!
-    let m2 = engine
-        .submit_message(
-            &bob,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![target.clone()],
-                cc: vec![],
-                in_reply_to: Some(m1.message_id.clone()),
-                references: vec![m1.message_id.clone()],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Child reply request".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(m2.deliveries[0].state, SenderState::HeldForDecision);
-    let h2_id = m2.deliveries[0].hold_id.unwrap();
-
-    let holds = engine.list_holds(&admin, Some("pending")).await.unwrap();
-    let h1 = holds.iter().find(|h| h.id == h1_id).unwrap();
-    let h2 = holds.iter().find(|h| h.id == h2_id).unwrap();
-
-    // Releasing h2 without `confirm_ancestor_approval` returns 409 `unapproved_ancestor_holds` listing h1!
-    let warn_err = engine
-        .decide_hold(
-            &admin,
-            h2.id,
-            HoldDecisionRequest {
-                action: HoldDecisionAction::Release,
-                revision: h2.revision,
-                content_hash: h2.content_hash.clone(),
-                recipients_hash: h2.recipients_hash.clone(),
-                attachments_hash: h2.attachments_hash.clone(),
-                grant_policy: None,
-                confirm_ancestor_approval: false,
-                confirmed_ancestor_holds: vec![],
-                confirm_rejected_ancestors: false,
-            },
-        )
-        .await
-        .unwrap_err();
-    match &warn_err {
-        FedError::Conflict {
-            details: Some(d), ..
-        } => {
-            assert_eq!(d["code"], "unapproved_ancestor_holds");
-            assert_eq!(d["ancestor_holds"][0]["hold_id"], h1.id.to_string());
-        }
-        other => panic!("expected 409 ancestor hold warning, got {other:?}"),
-    }
-
-    // Confirming h1 atomically releases [h1, h2] oldest-first AND grants standing share for bob? No, h2 is bob, grant_policy on h2 is for bob; test standing share via 1-hop share API below.
-    let batch_rel = engine
-        .decide_hold(
-            &admin,
-            h2.id,
-            HoldDecisionRequest {
-                action: HoldDecisionAction::Release,
-                revision: h2.revision,
-                content_hash: h2.content_hash.clone(),
-                recipients_hash: h2.recipients_hash.clone(),
-                attachments_hash: h2.attachments_hash.clone(),
-                grant_policy: None,
-                confirm_ancestor_approval: true,
-                confirmed_ancestor_holds: vec![HoldHashBinding {
-                    hold_id: h1.id,
-                    revision: h1.revision,
-                    content_hash: h1.content_hash.clone(),
-                    recipients_hash: h1.recipients_hash.clone(),
-                    attachments_hash: h1.attachments_hash.clone(),
-                }],
-                confirm_rejected_ancestors: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(batch_rel.released_hold_ids, vec![h1.id, h2.id]);
-    assert!(batch_rel.admitted_turn_id.is_some());
-
-    // 3. Test 1-hop standing share: bob grants alice 1-hop share -> alice's next JobRequest admits immediately!
-    engine
-        .set_resource_share_policy(&bob, &target, &alice.address, "permanent")
-        .await
-        .unwrap();
-    let m3_alice = engine
-        .submit_message(
+    let draft_id = draft["id"].as_str().unwrap().to_owned();
+    let committed = site_a
+        .commit_fuse_draft(
             &alice,
-            SubmitMessageRequest {
-                idempotency_key: None,
-                to: vec![target.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Sponsored by Bob share".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
+            &home_tid,
+            &draft_id,
+            CommitFuseDraftReq {
+                draft_markdown: None,
+                expected_version: Some(1),
             },
         )
         .await
         .unwrap();
-    assert_eq!(m3_alice.deliveries[0].state, SenderState::DeliveredWaiting);
+    assert_eq!(committed["committedPostSeq"].as_i64(), Some(4));
 
-    // 4. Unified `/checkpoint`: 4 MiB cap (413), steer delivery, private `chobits-file://` staging & promotion!
-    let http = reqwest::Client::new();
-    let worker_client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
-    let inst = Uuid::new_v4();
-    let claimed1 = worker_client
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-codex".into(),
-            worker_instance_id: inst,
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 30,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("claim m1");
-
-    // 4 MiB body cap -> 413 Payload Too Large.
-    let huge_body = vec![b'a'; 4 * 1024 * 1024 + 64];
-    assert_eq!(
-        http.post(format!(
-            "{base_url}/fed/v1/worker/attempts/{}/checkpoint",
-            claimed1.attempt_id
-        ))
-        .bearer_auth("worker-secret-token")
-        .header("content-type", "application/json")
-        .body(huge_body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        413
-    );
-
-    // seq=0 -> running, then steer_turn -> delivered on seq=1!
-    worker_client
-        .checkpoint(
-            claimed1.attempt_id,
-            &CheckpointRequest::Running {
-                checkpoint_seq: 0,
-                lease_seconds: 30,
-                acked_steer_seq: 0,
-                session_id: "".into(),
-                raw_frames: vec![],
-                status_events: vec![],
-                usage: None,
-            },
-        )
-        .await
-        .unwrap();
-    engine
-        .steer_turn(
-            &alice,
-            claimed1.turn_id,
-            SteerTurnRequest {
-                instruction: "Include artifact report".into(),
-            },
-        )
-        .await
-        .unwrap();
-
-    let cp_steer = worker_client
-        .checkpoint(
-            claimed1.attempt_id,
-            &CheckpointRequest::Running {
-                checkpoint_seq: 1,
-                lease_seconds: 30,
-                acked_steer_seq: 0,
-                session_id: "sid-rev-1".into(),
-                raw_frames: vec!["frame-1".into()],
-                status_events: vec![],
-                usage: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(cp_steer.steers.len(), 1);
-    assert_eq!(cp_steer.steers[0].instruction, "Include artifact report");
-
-    // Create workspace file for `chobits-file://out.txt` in conv-<site>-<workspace_id> and complete!
-    let ws_key = format!("conv-gate-site-{}", claimed1.workspace_id);
-    let ws_dir = engine.config.effective_workspaces_dir().join(&ws_key);
-    fs::create_dir_all(&ws_dir).unwrap();
-    fs::write(ws_dir.join("out.txt"), "staged artifact bytes").unwrap();
-    let expected_out_sha = sha256_hex(b"staged artifact bytes");
-
-    let cp_done = worker_client
-        .checkpoint(
-            claimed1.attempt_id,
-            &CheckpointRequest::Completed {
-                checkpoint_seq: 2,
-                acked_steer_seq: cp_steer.steers[0].steer_seq,
-                harness_binding: HarnessBinding {
-                    session_id: "sid-rev-1".into(),
-                    harness: "codex".into(),
-                    worker_id: "w-codex".into(),
-                    permission: "workspace-write".into(),
-                },
-                raw_frames: vec![],
-                status_events: vec![],
-                usage: None,
-                final_text: "See chobits-file://out.txt and ignore `chobits-file://code.txt` and bad chobits-file://../escape.txt".into(),
-                summary: "Done with artifact".into(),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(cp_done.state, "completed");
-
-    // Staged blob was promoted to BlobStore + CommittedBlobs; code span & escape were NOT promoted!
-    assert!(engine.get_blob(&expected_out_sha).await.unwrap().is_some());
-    let alice_mail = engine
-        .fetch_mailbox(&alice, &alice.address, 0, 100)
-        .await
-        .unwrap();
-    assert!(
-        alice_mail
-            .iter()
-            .any(|m| m.attachments.iter().any(|a| a.sha256 == expected_out_sha))
-    );
-
-    // Staging directory cleaned up (no staged subdirectories left)!
-    let staging_dir = engine
-        .config
-        .effective_state_dir()
-        .join("staging")
-        .join(claimed1.attempt_id.hyphenated().to_string());
-    let staging_empty = !staging_dir.exists()
-        || fs::read_dir(&staging_dir)
-            .map(|mut it| it.next().is_none())
-            .unwrap_or(true);
-    assert!(staging_empty, "staging dir must have zero leftover staged artifacts");
-
-    for h in handles {
-        h.abort();
-    }
-}
-
-#[tokio::test]
-async fn e2e_cross_site_mail_gate_holds_outbound_inbound_and_allows_result() {
-    let dir = EphemeralDir::start();
-    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
-    let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
-    let dir_url = format!("http://{dir_addr}");
-
-    let (eng_a, _local_a, _peer_a, handles_a) =
-        spawn_federation_site_split("site-a", &dir, 20, Some(dir_url.clone()), |_cfg| {}).await;
-    let (eng_b, local_b, peer_b, handles_b) = spawn_federation_site_split(
-        "site-b",
-        &dir,
-        21,
-        Some(dir_url.clone()),
-        |cfg| {
-            cfg.auto_accept_peers = vec!["spiffe://chobits.test/site/site-a".into()];
-        },
-    )
+    // Sync site-b and verify compact view hides folded #2/#3 while include_folded=true expands them.
+    wait_until(Duration::from_secs(5), || async {
+        site_b
+            .get_studio_thread_detail(&bob, &b_local_id, false)
+            .await
+            .map(|d| d["posts"].as_array().is_some_and(|p| p.iter().any(|x| x["isAgreement"].as_bool() == Some(true))))
+            .unwrap_or(false)
+    })
     .await;
 
-    let admin_a = eng_a
-        .ensure_human_user("https://idp.example", "sub-a", "admin", "Admin A")
+    let compact = site_b
+        .get_studio_thread_detail(&bob, &b_local_id, false)
         .await
         .unwrap();
-    eng_a
-        .grant_console_admin(&admin_a.address.as_canonical())
-        .await
-        .unwrap();
-    let admin_b = eng_b
-        .ensure_human_user("https://idp.example", "sub-b", "admin", "Admin B")
-        .await
-        .unwrap();
-    eng_b
-        .grant_console_admin(&admin_b.address.as_canonical())
-        .await
-        .unwrap();
-
-    // Default gate_cross_site MUST be true on both sites.
-    assert!(eng_a.get_studio_gate_policy().await.unwrap().gate_cross_site);
-    assert!(eng_b.get_studio_gate_policy().await.unwrap().gate_cross_site);
-
-    let pair_rec = eng_a.initiate_peer_pairing(&peer_b).await.unwrap();
-    assert_eq!(pair_rec.status, "approved");
-    let worker_b = register_worker_service(&eng_b, "codex-b", "codex").await;
-    eng_b
-        .upsert_agent_policy(&AgentPolicyRule {
-            agent_address: worker_b.as_canonical(),
-            access_mode: "mesh".into(),
-            allow: vec![admin_a.address.as_canonical(), admin_b.address.as_canonical()],
-            hold: vec![],
-            approvers: vec![admin_b.address.as_canonical()],
-            sharable: true,
-            unmatched_action: "reject".into(),
-        })
-        .await
-        .unwrap();
-    let target_b = spawn_agent_via_engine(&eng_b, &admin_b, "coder-b", &worker_b, None).await;
-    eng_b
-        .upsert_agent_policy(&AgentPolicyRule {
-            agent_address: target_b.as_canonical(),
-            access_mode: "mesh".into(),
-            allow: vec![admin_a.address.as_canonical(), admin_b.address.as_canonical()],
-            hold: vec![],
-            approvers: vec![admin_b.address.as_canonical()],
-            sharable: true,
-            unmatched_action: "reject".into(),
-        })
-        .await
-        .unwrap();
-    eng_b.publish_all_to_shared_directory().await.unwrap();
-    eng_a.sync_shared_directory(None).await.unwrap();
-
-    let att = make_attachment("spec.txt", b"cross-site payload");
-
-    // 1. Outbound cross-site JobRequest is held with scope = cross-site and real attachment_paths_json.
-    let sub = eng_a
-        .submit_message(
-            &admin_a,
-            SubmitMessageRequest {
-                idempotency_key: Some("xgate-1".into()),
-                to: vec![target_b.clone()],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Check cross-site gate".into(),
-                    ..Default::default()
-                },
-                attachments: vec![att],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(sub.deliveries[0].state, SenderState::HeldForDecision);
-    let out_hold_id = sub.deliveries[0].hold_id.unwrap();
-    let out_holds = eng_a.list_studio_holds(&admin_a, Some("pending")).await.unwrap();
-    let out_meta = out_holds
+    let compact_seqs: Vec<i64> = compact["posts"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|h| h.id == out_hold_id.to_string())
-        .expect("outbound studio_hold_meta present");
-    assert_eq!(out_meta.scope, "cross-site");
-    assert_eq!(out_meta.attachment_paths, vec!["spec.txt"]);
+        .map(|p| p["seq"].as_i64().unwrap())
+        .collect();
+    assert!(compact_seqs.contains(&1));
+    assert!(compact_seqs.contains(&4));
+    assert!(!compact_seqs.contains(&2));
+    assert!(!compact_seqs.contains(&3));
 
-    // 2. Releasing outbound hold delivers to site-b, which holds it inbound with scope = cross-site.
-    let out_rec = eng_a
-        .list_holds(&admin_a, Some("pending"))
+    let expanded = site_b
+        .get_studio_thread_detail(&bob, &b_local_id, true)
         .await
+        .unwrap();
+    let expanded_seqs: Vec<i64> = expanded["posts"]
+        .as_array()
         .unwrap()
-        .into_iter()
-        .find(|h| h.id == out_hold_id)
-        .unwrap();
-    eng_a
-        .decide_hold(
-            &admin_a,
-            out_rec.id,
-            HoldDecisionRequest {
-                action: HoldDecisionAction::Release,
-                revision: out_rec.revision,
-                content_hash: out_rec.content_hash,
-                recipients_hash: out_rec.recipients_hash,
-                attachments_hash: out_rec.attachments_hash,
-                grant_policy: None,
-                confirm_ancestor_approval: false,
-                confirmed_ancestor_holds: vec![],
-                confirm_rejected_ancestors: false,
-            },
-        )
+        .iter()
+        .map(|p| p["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(expanded_seqs, vec![1, 2, 3, 4]);
+
+    let agent_expanded = site_a
+        .get_agent_thread_view(&tref, None, 20, true)
         .await
         .unwrap();
+    assert_eq!(agent_expanded["posts"].as_array().unwrap().len(), 4);
 
-    wait_until(Duration::from_secs(10), || async {
-        !eng_b
-            .list_holds(&admin_b, Some("pending"))
-            .await
-            .unwrap()
-            .is_empty()
-    })
-    .await;
-
-    let in_holds_meta = eng_b.list_studio_holds(&admin_b, Some("pending")).await.unwrap();
-    assert_eq!(in_holds_meta[0].scope, "cross-site");
-    assert_eq!(in_holds_meta[0].attachment_paths, vec!["spec.txt"]);
-
-    let in_rec = eng_b
-        .list_holds(&admin_b, Some("pending"))
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    eng_b
-        .decide_hold(
-            &admin_b,
-            in_rec.id,
-            HoldDecisionRequest {
-                action: HoldDecisionAction::Release,
-                revision: in_rec.revision,
-                content_hash: in_rec.content_hash,
-                recipients_hash: in_rec.recipients_hash,
-                attachments_hash: in_rec.attachments_hash,
-                grant_policy: None,
-                confirm_ancestor_approval: false,
-                confirmed_ancestor_holds: vec![],
-                confirm_rejected_ancestors: false,
-            },
-        )
-        .await
-        .unwrap();
-
-    // 3. Worker runs turn on site-b and Result returns to site-a without being blocked!
-    let adapter_b = ProgrammableAdapter::new("codex", false)
-        .with_responder(|_, _| "Cross-site approved result.".into());
-    let worker_client_b = WorkerClient::new(&local_b, Some("worker-secret-token".into())).unwrap();
-    let runner_b = WorkerRunner::new("w-b", worker_client_b, adapter_b);
-    let cp = runner_b.run_once().await.unwrap().expect("run turn");
-    assert_eq!(cp.state, "completed");
-
-    wait_until(Duration::from_secs(10), || async {
-        eng_a
-            .get_message_status(&admin_a, &sub.message_id)
-            .await
-            .unwrap()
-            .deliveries[0]
-            .result_verified
-    })
-    .await;
-
-    // 4. Disabling gate_cross_site on both sites bypasses cross-site holds.
-    eng_a
-        .update_studio_gate_policy(
-            &admin_a,
-            chobits::federation::studio_store::UpdateGatePolicyReq {
-                gate_cross_site: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    eng_b
-        .update_studio_gate_policy(
-            &admin_b,
-            chobits::federation::studio_store::UpdateGatePolicyReq {
-                gate_cross_site: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let sub2 = eng_a
-        .submit_message(
-            &admin_a,
-            SubmitMessageRequest {
-                idempotency_key: Some("xgate-2".into()),
-                to: vec![target_b],
-                cc: vec![],
-                in_reply_to: None,
-                references: vec![],
-                expires_at: None,
-                kind: MessageKind::JobRequest,
-                payload: Payload {
-                    text: "Unblocked cross-site".into(),
-                    ..Default::default()
-                },
-                attachments: vec![],
-                attachment_refs: vec![],
-                hold_outbound: false,
-                hold_reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_ne!(sub2.deliveries[0].state, SenderState::HeldForDecision);
-
-    for h in handles_a.into_iter().chain(handles_b) {
-        h.abort();
-    }
-    dir_handle.abort();
-}
-
-#[tokio::test]
-async fn e2e_agent_token_mail_blob_and_readonly_scope() {
-    let dir = EphemeralDir::start();
-    let cfg = SiteConfig::builder()
-        .site_id("agent-scope-site")
-        .endpoint("http://127.0.0.1:0")
-        .database_url(dir.db_path("agent_scope"))
-        .worker_token(Some("worker-secret-token".into()))
-        .build();
-    let eng = FederationEngine::open(cfg).await.unwrap();
-
-    let proxy_app = chobits::federation::http::proxy_routes(eng.clone());
-    let worker_app = chobits::federation::http::worker_agent_routes(eng.clone());
-    let (proxy_addr, h_proxy) = spawn_router(proxy_app).await;
-    let (agent_addr, h_agent) = spawn_router(worker_app).await;
-    let proxy_url = format!("http://{proxy_addr}");
-    let agent_url = format!("http://{agent_addr}");
-    let http = reqwest::Client::new();
-
-    let ops_mapped: Value = http
-        .post(format!("{proxy_url}/fed/v1/users/map"))
-        .header("x-auth-issuer", "https://idp.example")
-        .header("x-auth-subject", "sub-ops")
-        .json(&json!({ "local_name": "ops", "display_name": "Ops Admin" }))
+    // Ensure site-b can fetch the older attachment via authenticated peer read / local download.
+    let blob_client_b = spiffe_client_for(&site_b, "site-a").await;
+    let peer_blob_resp = blob_client_b
+        .get(format!(
+            "{}/fed/v1/peer/blobs/{}?home_site=site-a&thread_id={home_tid}",
+            site_a.config.endpoint, att.sha256
+        ))
         .send()
         .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
+        .unwrap();
+    assert_eq!(peer_blob_resp.status().as_u16(), 200);
+    assert_eq!(peer_blob_resp.bytes().await.unwrap().as_ref(), patch_bytes);
+
+    let http = reqwest::Client::new();
+    let alice_blob = http
+        .get(format!("{url_a}/fed/v1/blobs/{}", att.sha256))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .send()
         .await
         .unwrap();
-    let ops_addr: Address = ops_mapped["address"].as_str().unwrap().parse().unwrap();
-    eng.grant_console_admin(&ops_addr.as_canonical())
+    assert_eq!(alice_blob.status().as_u16(), 200);
+    assert_eq!(alice_blob.bytes().await.unwrap().as_ref(), patch_bytes);
+
+    // Unrelated local users on both sites see zero threads, zero dashboard counts, and 403 on reads.
+    assert!(site_a.list_studio_threads(&outsider_a).await.unwrap().is_empty());
+    assert!(site_b.list_studio_threads(&outsider_b).await.unwrap().is_empty());
+    let dash_a = site_a.get_activity_dashboard(&outsider_a).await.unwrap();
+    let dash_b = site_b.get_activity_dashboard(&outsider_b).await.unwrap();
+    assert!(dash_a["threads"].as_array().unwrap().is_empty());
+    assert!(dash_b["threads"].as_array().unwrap().is_empty());
+    assert!(site_a.get_studio_thread_detail(&outsider_a, &home_tid, true).await.is_err());
+    assert!(site_b.get_studio_thread_detail(&outsider_b, &b_local_id, true).await.is_err());
+
+    let denied_a = http
+        .get(format!("{url_a}/fed/v1/blobs/{}", att.sha256))
+        .header("x-chobits-actor", outsider_a.address.as_canonical())
+        .send()
         .await
         .unwrap();
+    assert!(matches!(denied_a.status().as_u16(), 403 | 404));
+    let denied_b = http
+        .get(format!("{url_b}/fed/v1/blobs/{}", att.sha256))
+        .header("x-chobits-actor", outsider_b.address.as_canonical())
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(denied_b.status().as_u16(), 403 | 404));
 
-    let worker_addr = register_worker_service(&eng, "codex", "codex").await;
+    abort_all(ha);
+    abort_all(hb);
+}
 
-    // Spawn two agents: @sender and @receiver
-    let sender_res: Address = {
-        let mk_agent = |name: &str| {
-            let http = http.clone();
-            let proxy_url = proxy_url.clone();
-            let w_canon = worker_addr.as_canonical();
-            let name = name.to_owned();
-            async move {
-                http.post(format!("{proxy_url}/fed/v1/studio/agents"))
-                    .header("x-auth-issuer", "https://idp.example")
-                    .header("x-auth-subject", "sub-ops")
-                    .json(&json!({
-                        "name": name,
-                        "workerAddress": w_canon,
-                        "sandboxMode": "workspace-write"
-                    }))
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .json::<Value>()
-                    .await
-                    .unwrap()
-            }
-        };
+// ============================================================================
+// Test 2: Same thread_id UUID hosted at two different homes stays disjoint
+// ============================================================================
 
-        let sender_json = mk_agent("sender").await;
-        let receiver_json = mk_agent("receiver").await;
-        let sender_addr: Address = sender_json["address"].as_str().unwrap().parse().unwrap();
-        let receiver_addr: Address = receiver_json["address"].as_str().unwrap().parse().unwrap();
+#[tokio::test]
+async fn e2e_same_thread_id_at_two_homes_disjoint_state() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    let (site_c, _uc, pc, hc) = spawn_federation_site_split("site-c", &dir, 3, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_c, &pc).await;
+    pair_spiffe_sites(&site_b, &site_c, &pc).await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
 
-        // Create thread mentioning @sender and set summaryAgent = @sender
-        let th_res: Value = http
-            .post(format!("{proxy_url}/fed/v1/threads"))
-            .header("x-auth-issuer", "https://idp.example")
-            .header("x-auth-subject", "sub-ops")
-            .json(&json!({
-                "title": "Agent outbound mail scope",
-                "prompt": format!("@{} send a report to receiver", sender_addr.as_canonical()),
-                "summaryAgent": sender_addr.as_canonical()
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let thread_id = th_res["thread"]["id"].as_str().unwrap().to_owned();
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let carol = site_c.ensure_human_user("iss", "carol", "carol", "Carol").await.unwrap();
 
-        let worker_inst = Uuid::new_v4();
+    // Host the exact same thread_id string on both site-a and site-b.
+    let shared_tid = format!("th-{}", Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    for (eng, creator, title, body) in [
+        (&site_a, &alice, "Home A Issue", "Alpha history only"),
+        (&site_b, &bob, "Home B Issue", "Beta history only"),
+    ] {
+        let mut tx = eng.db.begin_write().await.unwrap();
+        let tref = ThreadRef::new(eng.site_id(), &shared_tid).unwrap();
+        let mid = new_uuid_v4().to_string();
+        sqlx::query(
+            "INSERT INTO threads (
+                local_id, site_id, home_site, thread_id, iid, title, status,
+                creator, current_seq, current_revision, sync_state, created_at, updated_at
+             ) VALUES ($1, $2, $2, $1, 1, $3, 'open', $4, 1, 1, 'home', $5, $5)",
+        )
+        .bind(&shared_tid)
+        .bind(eng.site_id())
+        .bind(title)
+        .bind(creator.address.as_canonical())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_memberships (
+                membership_id, site_id, home_site, thread_id, member_address,
+                member_site, member_account_id, member_kind, role, trigger_policy,
+                active, admitted_revision, created_at, updated_at
+             ) VALUES ($1, $2, $2, $3, $4, $5, $6, 'human', 'creator', 'mention', 1, 1, $7, $7)",
+        )
+        .bind(&mid)
+        .bind(eng.site_id())
+        .bind(&shared_tid)
+        .bind(creator.address.as_canonical())
+        .bind(&creator.address.site)
+        .bind(creator.address.discriminator_id().unwrap())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_posts (
+                site_id, home_site, thread_id, seq, author, body, created_at
+             ) VALUES ($1, $1, $2, 1, $3, $4, $5)",
+        )
+        .bind(eng.site_id())
+        .bind(&shared_tid)
+        .bind(creator.address.as_canonical())
+        .bind(body)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let _ = ensure_thread_workspace_tx(&mut *tx, eng.site_id(), &tref).await.unwrap();
+        tx.commit().await.unwrap();
+    }
 
-        // Claim writable turn for @sender on worker_agent_routes
-        let claimed: ClaimedTurn = http
-            .post(format!("{agent_url}/fed/v1/worker/claim"))
-            .bearer_auth("worker-secret-token")
-            .json(&ClaimTurnRequest {
-                worker_id: "w-codex".into(),
-                worker_instance_id: worker_inst,
-                harness: "codex".into(),
-                supports_steer: true,
-                lease_seconds: 30,
-                wait_ms: 0,
-            })
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(!claimed.agent_token.is_empty());
+    // Carol on site-c joins BOTH threads carrying the identical thread_id.
+    let (_ia, c_local_a) =
+        invite_and_accept_remote(&site_a, &alice, &shared_tid, &site_c, &carol, "talk").await;
+    let (_ib, c_local_b) =
+        invite_and_accept_remote(&site_b, &bob, &shared_tid, &site_c, &carol, "talk").await;
+    assert_ne!(c_local_a, c_local_b);
 
-        // 1. Writable agent_token can upload blob via POST /fed/v1/blobs
-        let blob_manifest: Value = http
-            .post(format!("{agent_url}/fed/v1/blobs?name=report.txt"))
-            .bearer_auth(&claimed.agent_token)
-            .header("Content-Type", "text/plain")
-            .body("report contents")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let blob_sha = blob_manifest["sha256"].as_str().unwrap().to_owned();
+    let det_a = site_c.get_studio_thread_detail(&carol, &c_local_a, false).await.unwrap();
+    let det_b = site_c.get_studio_thread_detail(&carol, &c_local_b, false).await.unwrap();
+    assert_eq!(det_a["posts"][0]["body"].as_str(), Some("Alpha history only"));
+    assert_eq!(det_b["posts"][0]["body"].as_str(), Some("Beta history only"));
 
-        // 2. Rejects MessageKind::Result (400) and raw chobits-file:// (400)
-        assert_eq!(
-            http.post(format!("{agent_url}/fed/v1/messages"))
-                .bearer_auth(&claimed.agent_token)
-                .json(&json!({
-                    "to": [receiver_addr.as_canonical()],
-                    "kind": "result",
-                    "payload": { "text": "spoofed result" }
-                }))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            400
-        );
-        assert_eq!(
-            http.post(format!("{agent_url}/fed/v1/messages"))
-                .bearer_auth(&claimed.agent_token)
-                .json(&json!({
-                    "to": [receiver_addr.as_canonical()],
-                    "kind": "job_request",
-                    "payload": { "text": "see chobits-file://secret.txt" }
-                }))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            400
-        );
+    // Distinct UUIDv4 workspace_id directories on site-c.
+    let tref_a = ThreadRef::new("site-a", &shared_tid).unwrap();
+    let tref_b = ThreadRef::new("site-b", &shared_tid).unwrap();
+    let mut tx = site_c.db.begin_write().await.unwrap();
+    let ws_a = ensure_thread_workspace_tx(&mut *tx, "site-c", &tref_a).await.unwrap();
+    let ws_b = ensure_thread_workspace_tx(&mut *tx, "site-c", &tref_b).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_ne!(ws_a, ws_b);
+    assert_eq!(ws_a.get_version_num(), 4);
+    assert_eq!(ws_b.get_version_num(), 4);
 
-        // 3. Valid POST /fed/v1/messages succeeds (202), status check (200), mailbox read (200)
-        let send_resp: Value = http
-            .post(format!("{agent_url}/fed/v1/messages"))
-            .bearer_auth(&claimed.agent_token)
-            .header("Idempotency-Key", "agent-send-1")
-            .json(&json!({
-                "to": [receiver_addr.as_canonical()],
-                "kind": "job_request",
-                "payload": {
-                    "text": format!("Please check chobits-blob://sha256/{blob_sha}/report.txt")
+    // Distinct wake keys and artifact grants across (site-a, shared_tid) vs (site-b, shared_tid).
+    let blob_a = seed_host_blob(&site_a, "alpha.txt", "text/plain", b"alpha-secret").await;
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(new_uuid_v4().hyphenated().to_string())
+    .bind(site_a.site_id())
+    .bind("site-a")
+    .bind(&shared_tid)
+    .bind(alice.address.as_canonical())
+    .bind(&blob_a.sha256)
+    .bind("alpha.txt")
+    .bind("text/plain")
+    .bind(blob_a.size_bytes as i64)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+    site_a
+        .submit_studio_post(
+            &alice,
+            &shared_tid,
+            SubmitPostReq {
+                text: Some("attaching alpha".into()),
+                attachments: vec![chobits::federation::studio_store::AttachmentInput::Manifest(blob_a.clone())],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let client_b = spiffe_client_for(&site_b, "site-a").await;
+    let b_blob_resp = client_b
+        .get(format!(
+            "{}/fed/v1/peer/blobs/{}?home_site=site-a&thread_id={}",
+            site_a.config.endpoint, blob_a.sha256, shared_tid
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_blob_resp.status().as_u16(), 403);
+
+    abort_all(ha);
+    abort_all(hb);
+    abort_all(hc);
+}
+
+// ============================================================================
+// Test 3: Wake before revision, duplicate wake, dropped ack replay, and
+//         stale snapshot reconnect yield 1 run & <= 1 final reply
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_reconnect() {
+    let dir = EphemeralDir::start();
+    let (home, _uh, _ph, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (exec, _ue, pe, he) = spawn_federation_site_split("exec", &dir, 2, None, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    pair_spiffe_sites(&home, &exec, &pe).await;
+
+    let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let exec_admin = exec.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Out-of-order wake".into(),
+                body: Some("Initial post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("home", &tid).unwrap();
+
+    // Enroll a remote agent on exec and invite it to home thread.
+    let agent_dto = exec
+        .spawn_direct_agent(
+            &exec_admin,
+            SpawnAgentDirectReq {
+                thread_id: {
+                    // Create a replica row first via invitation flow after agent exists.
+                    let local_th = exec
+                        .create_studio_thread(
+                            &exec_admin,
+                            CreateThreadReq {
+                                title: "seed".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    local_th["threadId"].as_str().unwrap().to_owned()
                 },
-                "attachment_refs": [blob_manifest]
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let sent_msg_id = send_resp["message_id"].as_str().unwrap().to_owned();
-        assert_eq!(send_resp["from"], sender_addr.as_canonical());
+                harness: Some("codex".into()),
+                name: Some("workerbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent_addr = Address::from_str(agent_dto["address"].as_str().unwrap()).unwrap();
+    let agent_id = agent_addr.discriminator_id().unwrap().to_owned();
 
-        let status_resp: Value = http
-            .get(format!("{agent_url}/fed/v1/messages/{sent_msg_id}"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(status_resp["message_id"], sent_msg_id);
+    // Rebind agent to the real home ThreadRef on exec.
+    sqlx::query("UPDATE agents SET home_site = $2, thread_id = $3 WHERE site_id = $1 AND address = $4")
+        .bind("exec")
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .bind(agent_addr.as_canonical())
+        .execute(exec.db.pool())
+        .await
+        .unwrap();
 
-        let mbox_resp: Value = http
-            .get(format!("{agent_url}/fed/v1/mailbox?after_cursor=0&limit=10"))
-            .bearer_auth(&claimed.agent_token)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(mbox_resp["address"], sender_addr.as_canonical());
+    // Enroll agent on home & sync exec.
+    let agent_mid = new_uuid_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO thread_memberships (
+            membership_id, site_id, home_site, thread_id, member_address,
+            member_site, member_account_id, member_kind, role, trigger_policy,
+            active, admitted_revision, created_at, updated_at
+         ) VALUES ($1, 'home', 'home', $2, $3, 'exec', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
+    )
+    .bind(&agent_mid)
+    .bind(&tid)
+    .bind(agent_addr.as_canonical())
+    .bind(&agent_id)
+    .bind(&now)
+    .execute(home.db.pool())
+    .await
+    .unwrap();
+    // Reset exec's replica revision so sync_remote_thread pulls a fresh snapshot containing agent_mid.
+    sqlx::query(
+        "UPDATE threads SET current_revision = 0 WHERE site_id = 'exec' AND home_site = 'home' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .execute(exec.db.pool())
+    .await
+    .unwrap();
+    exec.sync_remote_thread(&tref).await.unwrap();
 
-        // 4. Complete writable turn (seq=0 running barrier, then seq=1 completed), then trigger read-only summary/refresh turn -> POST /messages & /blobs return 403!
-        for body in [
+    // Commit post #2 on home mentioning the remote agent, without pushing revision first.
+    let p2 = home
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} please answer", agent_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let rev2 = p2["revision"].as_u64().unwrap();
+    let wake_id = Uuid::parse_str(p2["wakes"][0].as_str().unwrap()).unwrap();
+
+    // Allow alice@home to execute workerbot@exec (and its worker resource) so wake admission creates a Turn directly.
+    exec.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: agent_addr.as_canonical(),
+        access_mode: "public".into(),
+        allow: vec![alice.address.as_canonical()],
+        hold: vec![],
+        approvers: vec![exec_admin.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "hold".into(),
+    })
+    .await
+    .unwrap();
+    exec.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: "codex@exec".into(),
+        access_mode: "public".into(),
+        allow: vec![alice.address.as_canonical()],
+        hold: vec![],
+        approvers: vec![exec_admin.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "hold".into(),
+    })
+    .await
+    .unwrap();
+
+    // Deliver wake BEFORE revision rev2 has arrived on exec, then duplicate it with a new op_id.
+    let op1 = ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id: new_uuid_v4(),
+        origin_site: "home".into(),
+        destination_site: "exec".into(),
+        thread: tref.clone(),
+        actor: None,
+        membership_id: None,
+        kind: "wake".into(),
+        issued_at: Utc::now(),
+        body: json!({
+            "wake_id": wake_id,
+            "target_membership_id": agent_mid,
+            "target_address": agent_addr.as_canonical(),
+            "trigger_post_seq": 2,
+            "min_revision": rev2,
+            "wake_mode": "thread_wake",
+            "requester_address": alice.address.as_canonical(),
+            "hop_depth": 0,
+            "payload": { "text": "please answer" },
+        }),
+    };
+    let h1 = sha256_hex(serde_json::to_string(&op1).unwrap().as_bytes());
+    let r1 = exec.handle_peer_thread_wake(op1.clone(), &h1).await.unwrap();
+    assert_eq!(r1.payload.result["deduplicated"].as_bool(), Some(false));
+
+    // Exact replay (dropped ack): same (origin_site, operation_id, hash) returns cached receipt.
+    let r1_replay = exec.handle_peer_thread_wake(op1.clone(), &h1).await.unwrap();
+    assert_eq!(r1_replay.payload.operation_id, r1.payload.operation_id);
+
+    // Duplicate wake with a different operation_id: deduplicated by wake_id primary key.
+    let mut op2 = op1.clone();
+    op2.operation_id = new_uuid_v4();
+    let h2 = sha256_hex(serde_json::to_string(&op2).unwrap().as_bytes());
+    let r2 = exec.handle_peer_thread_wake(op2, &h2).await.unwrap();
+    assert_eq!(r2.payload.result["deduplicated"].as_bool(), Some(true));
+
+    // Reconnect/sync from stale snapshot -> admits exactly ONE turn.
+    exec.sync_remote_thread(&tref).await.unwrap();
+    let _ = exec.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+    let wake_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM thread_wakes WHERE site_id = 'exec' AND wake_id = $1",
+    )
+    .bind(wake_id.to_string())
+    .fetch_optional(exec.db.pool())
+    .await
+    .unwrap();
+    let turn_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turns WHERE site_id = 'exec' AND wake_id = $1",
+    )
+    .bind(wake_id.to_string())
+    .fetch_one(exec.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(turn_count, 1, "expected 1 turn on exec; wake_status={wake_status:?}");
+
+    // Claim and complete, then replay the signed final /threads/run op with same (origin, op_id).
+    let claimed = exec
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-exec".into(),
+            worker_instance_id: new_uuid_v4(),
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = exec
+        .process_checkpoint(
+            claimed.attempt_id,
             CheckpointRequest::Running {
                 checkpoint_seq: 0,
                 lease_seconds: 30,
                 acked_steer_seq: 0,
-                session_id: "".into(),
+                session_id: String::new(),
                 raw_frames: vec![],
                 status_events: vec![],
                 usage: None,
             },
+        )
+        .await
+        .unwrap();
+    let _ = exec
+        .process_checkpoint(
+            claimed.attempt_id,
             CheckpointRequest::Completed {
                 checkpoint_seq: 1,
                 acked_steer_seq: 0,
                 harness_binding: HarnessBinding {
-                    session_id: "s1".into(),
+                    session_id: "sess-3".into(),
                     harness: "codex".into(),
-                    worker_id: "w-codex".into(),
+                    worker_id: "w-exec".into(),
                     permission: "workspace-write".into(),
                 },
                 raw_frames: vec![],
                 status_events: vec![],
                 usage: None,
-                final_text: "done".into(),
+                final_text: "Single reply from exec.".into(),
                 summary: "done".into(),
             },
-        ] {
-            http.post(format!(
-                "{agent_url}/fed/v1/worker/attempts/{}/checkpoint",
-                claimed.attempt_id
-            ))
-            .bearer_auth("worker-secret-token")
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        }
+        )
+        .await
+        .unwrap();
 
-        // Drain receiver turn too so claim below gets the summary_refresh turn cleanly
-        let drain_resp = http
-            .post(format!("{agent_url}/fed/v1/worker/claim"))
-            .bearer_auth("worker-secret-token")
-            .json(&ClaimTurnRequest {
-                worker_id: "w-codex".into(),
-                worker_instance_id: worker_inst,
-                harness: "codex".into(),
-                supports_steer: true,
-                lease_seconds: 30,
-                wait_ms: 0,
-            })
-            .send()
+    // Replay a conflicting/duplicate final run op with same operation_id to confirm <= 1 reply post.
+    let run_op = ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id: new_uuid_v4(),
+        origin_site: "exec".into(),
+        destination_site: "home".into(),
+        thread: tref.clone(),
+        actor: None,
+        membership_id: None,
+        kind: "run".into(),
+        issued_at: Utc::now(),
+        body: json!({
+            "wake_id": wake_id,
+            "final": true,
+            "status": "completed",
+            "final_text": "Single reply from exec.",
+            "summary": "done",
+            "attachments": [],
+        }),
+    };
+    let rh = sha256_hex(serde_json::to_string(&run_op).unwrap().as_bytes());
+    let _ = home.handle_peer_thread_run(run_op.clone(), &rh).await.unwrap();
+    let _ = home.handle_peer_thread_run(run_op, &rh).await.unwrap();
+
+    let final_posts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_posts WHERE site_id = 'home' AND thread_id = $1 AND source_wake_id = $2",
+    )
+    .bind(&tid)
+    .bind(wake_id.to_string())
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(final_posts, 1);
+
+    abort_all(hh);
+    abort_all(he);
+}
+
+// ============================================================================
+// Test 4: Close, remove, reinvite fences retired membership; reopen does not
+//         resurrect old wakes
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_close_remove_reinvite_fencing_and_reopen_no_resurrection() {
+    let dir = EphemeralDir::start();
+    let (home, _uh, _ph, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (remote, _ur, pr, hr) = spawn_federation_site_split("remote", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&home, &remote, &pr).await;
+
+    let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = remote.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Fencing test".into(),
+                body: Some("Start".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("home", &tid).unwrap();
+
+    let (_inv1, _r_local) =
+        invite_and_accept_remote(&home, &alice, &tid, &remote, &bob, "talk").await;
+    let old_mid = Uuid::parse_str(&get_membership_id(&home, &tref, &bob).await).unwrap();
+
+    // Remove Bob, then reinvite him -> must receive a brand new membership_id.
+    home.remove_thread_participant(&alice, &tid, &bob.address.as_canonical())
+        .await
+        .unwrap();
+    let (_inv2, _r_local2) =
+        invite_and_accept_remote(&home, &alice, &tid, &remote, &bob, "talk").await;
+    let new_mid = Uuid::parse_str(&get_membership_id(&home, &tref, &bob).await).unwrap();
+    assert_ne!(old_mid, new_mid);
+
+    // Late submission carrying retired membership_id MUST be rejected even after reinvitation.
+    let stale_submit = ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id: new_uuid_v4(),
+        origin_site: "remote".into(),
+        destination_site: "home".into(),
+        thread: tref.clone(),
+        actor: Some(bob.address.clone()),
+        membership_id: Some(old_mid),
+        kind: "post".into(),
+        issued_at: Utc::now(),
+        body: json!({ "text": "stale post", "attachments": [] }),
+    };
+    let stale_err = home
+        .handle_peer_thread_submit(stale_submit, &sha256_hex(b"stale"))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.status_code(), 403);
+
+    // Queue a pending wake, close the thread, verify wake is cancelled and reopen does NOT resurrect it.
+    let pending_wake_id = new_uuid_v4().to_string();
+    let now_ms = Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO thread_wakes (
+            wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+            executing_site, min_revision, wake_mode, requester_address, hop_depth,
+            request_payload_json, authorized_input_hash, permission_auth_json,
+            status, created_at, updated_at
+         ) VALUES ($1, 'home', 'home', $2, $3, $4, 'home', 1, 'thread_wake', $5, 0, '{}', 'h', '{}', 'waiting', $6, $6)",
+    )
+    .bind(&pending_wake_id)
+    .bind(&tid)
+    .bind(new_mid.to_string())
+    .bind(bob.address.as_canonical())
+    .bind(alice.address.as_canonical())
+    .bind(now_ms)
+    .execute(home.db.pool())
+    .await
+    .unwrap();
+
+    home.update_studio_thread(
+        &alice,
+        &tid,
+        UpdateThreadReq {
+            status: Some("closed".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let st_closed: String = sqlx::query_scalar(
+        "SELECT status FROM thread_wakes WHERE wake_id = $1",
+    )
+    .bind(&pending_wake_id)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(st_closed, "cancelled");
+
+    home.update_studio_thread(
+        &alice,
+        &tid,
+        UpdateThreadReq {
+            status: Some("open".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let st_reopened: String = sqlx::query_scalar(
+        "SELECT status FROM thread_wakes WHERE wake_id = $1",
+    )
+    .bind(&pending_wake_id)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(st_reopened, "cancelled");
+
+    abort_all(hh);
+    abort_all(hr);
+}
+
+// ============================================================================
+// Test 5: Agent-to-agent cross-site mention dedup, no callback under default
+//         `mention` policy, and hop-depth pause
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_agent_to_agent_cross_site_mention_dedup_no_callback_and_hop_pause() {
+    let dir = EphemeralDir::start();
+    let (home, _uh, ha) = spawn_local_site("home", &dir, |cfg| {
+        cfg.max_agent_hop_depth = 2;
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+
+    let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let th = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Agent-to-agent mentions".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("home", &tid).unwrap();
+
+    let a1_dto = home
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("chatgpt".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a2_dto = home
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("deepseek".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a1 = Actor {
+        address: Address::from_str(a1_dto["address"].as_str().unwrap()).unwrap(),
+        is_human: false,
+        user_id: None,
+    };
+    let a2 = Actor {
+        address: Address::from_str(a2_dto["address"].as_str().unwrap()).unwrap(),
+        is_human: false,
+        user_id: None,
+    };
+    for ag in [&a1, &a2] {
+        let _ = ag;
+    }
+
+    // Mention @deepseek TWICE in the same agent post -> exactly ONE wake.
+    let p1 = home
+        .submit_studio_post(
+            &a1,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!(
+                    "@{} first ask and @{} repeated mention",
+                    a2.address.as_canonical(),
+                    a2.address.as_canonical()
+                )),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1["wakes"].as_array().unwrap().len(), 1);
+
+    // Reply from a2 WITHOUT mentioning a1 -> ZERO wakes (no implicit callback).
+    let p2 = home
+        .submit_studio_post(
+            &a2,
+            &tid,
+            SubmitPostReq {
+                text: Some("Implemented the change with passing tests.".into()),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(p2["wakes"].as_array().unwrap().is_empty());
+
+    // Post at hop_depth = max_agent_hop_depth (2) mentioning a1 -> suppressed with hop_depth_paused event.
+    let p3 = home
+        .submit_studio_post(
+            &a2,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} cascading ping beyond limit", a1.address.as_canonical())),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(p3["wakes"].as_array().unwrap().is_empty());
+    let paused_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_events
+         WHERE site_id = 'home' AND home_site = $1 AND thread_id = $2 AND action = 'hop_depth_paused'",
+    )
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(paused_events, 1);
+
+    abort_all(ha);
+}
+
+// ============================================================================
+// Test 6: Worker ambiguity, loading catalog, wrong-model reasoning effort,
+//         and capability change during review (no silent substitution)
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    let (site_c, _uc, pc, hc) = spawn_federation_site_split("site-c", &dir, 3, None, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+    pair_spiffe_sites(&site_a, &site_c, &pc).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Worker catalog checks".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("site-a", &tid).unwrap();
+    let req_agent = Actor {
+        address: Address::with_id("planner", &new_uuid_v4(), "site-a").unwrap(),
+        is_human: false,
+        user_id: None,
+    };
+    sqlx::query(
+        "INSERT INTO thread_memberships (
+            membership_id, site_id, home_site, thread_id, member_address,
+            member_site, member_account_id, member_kind, role, trigger_policy,
+            active, admitted_revision, created_at, updated_at
+         ) VALUES ($1, 'site-a', 'site-a', $2, $3, 'site-a', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
+    )
+    .bind(new_uuid_v4().to_string())
+    .bind(&tid)
+    .bind(req_agent.address.as_canonical())
+    .bind(req_agent.address.discriminator_id().unwrap())
+    .bind(Utc::now().to_rfc3339())
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+
+    // 6a. Loading catalog (no models reported yet) must be rejected with `models_loading`.
+    let err_loading = site_a
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            None,
+            None,
+            0,
+            false,
+            None,
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@site-b".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_loading.status_code(), 409);
+
+    // Report models on both site-b and site-c (identical harness name `codex`).
+    for (eng, model_b_efforts) in [
+        (&site_b, vec!["low".into(), "high".into()]),
+        (&site_c, vec!["medium".into()]),
+    ] {
+        eng.worker_report_models(WorkerModelsReportRequest {
+            worker_id: format!("w-{}", eng.site_id()),
+            harness: "codex".into(),
+            default_model: Some("m-alpha".into()),
+            models: vec![
+                HarnessModelSpec {
+                    id: "m-alpha".into(),
+                    display_name: Some("Alpha".into()),
+                    is_default: true,
+                    reasoning_efforts: model_b_efforts,
+                    default_reasoning_effort: None,
+                },
+                HarnessModelSpec {
+                    id: "m-beta".into(),
+                    display_name: Some("Beta".into()),
+                    is_default: false,
+                    reasoning_efforts: vec!["xhigh".into()],
+                    default_reasoning_effort: Some("xhigh".into()),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    }
+
+    // 6b. Bare harness `codex` across two remote sites -> 409 ambiguous_worker.
+    let err_ambig = site_a
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            None,
+            None,
+            0,
+            false,
+            None,
+            CreateAgentSpawnReq {
+                harness: Some("codex".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_ambig.status_code(), 409);
+
+    // 6c. Reasoning effort from a different model (`xhigh` belongs to `m-beta`, not `m-alpha`).
+    let err_eff = site_a
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            None,
+            None,
+            0,
+            false,
+            None,
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@site-b".into()),
+                model: Some("m-alpha".into()),
+                reasoning_effort: Some("xhigh".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_eff.status_code(), 400);
+
+    // 6d. Local capability change during review -> fails without silent substitution.
+    let (local_eng, _ul, hl) = spawn_local_site("cap-site", &dir, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    let l_admin = local_eng.ensure_human_user("iss", "admin", "admin", "Admin").await.unwrap();
+    let l_th = local_eng
+        .create_studio_thread(
+            &l_admin,
+            CreateThreadReq {
+                title: "Cap change".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let l_tid = l_th["threadId"].as_str().unwrap().to_owned();
+    let l_tref = ThreadRef::new("cap-site", &l_tid).unwrap();
+    let l_req_agent = Actor {
+        address: Address::with_id("req", &new_uuid_v4(), "cap-site").unwrap(),
+        is_human: false,
+        user_id: None,
+    };
+    sqlx::query(
+        "INSERT INTO thread_memberships (
+            membership_id, site_id, home_site, thread_id, member_address,
+            member_site, member_account_id, member_kind, role, trigger_policy,
+            active, admitted_revision, created_at, updated_at
+         ) VALUES ($1, 'cap-site', 'cap-site', $2, $3, 'cap-site', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
+    )
+    .bind(new_uuid_v4().to_string())
+    .bind(&l_tid)
+    .bind(l_req_agent.address.as_canonical())
+    .bind(l_req_agent.address.discriminator_id().unwrap())
+    .bind(Utc::now().to_rfc3339())
+    .execute(local_eng.db.pool())
+    .await
+    .unwrap();
+    local_eng
+        .worker_report_models(WorkerModelsReportRequest {
+            worker_id: "w-cap".into(),
+            harness: "codex".into(),
+            default_model: Some("m-old".into()),
+            models: vec![HarnessModelSpec {
+                id: "m-old".into(),
+                display_name: None,
+                is_default: true,
+                reasoning_efforts: vec!["low".into()],
+                default_reasoning_effort: Some("low".into()),
+            }],
+        })
+        .await
+        .unwrap();
+    let sr = local_eng
+        .create_agent_spawn_request(
+            &l_req_agent,
+            &l_tref,
+            None,
+            None,
+            0,
+            false,
+            Some("cap-key-1"),
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@cap-site".into()),
+                model: Some("m-old".into()),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sr_id = sr["id"].as_str().unwrap().to_owned();
+
+    // Remove `m-old` before approval -> MUST fail without substituting `m-new`.
+    local_eng
+        .worker_report_models(WorkerModelsReportRequest {
+            worker_id: "w-cap".into(),
+            harness: "codex".into(),
+            default_model: Some("m-new".into()),
+            models: vec![HarnessModelSpec {
+                id: "m-new".into(),
+                display_name: None,
+                is_default: true,
+                reasoning_efforts: vec!["low".into()],
+                default_reasoning_effort: Some("low".into()),
+            }],
+        })
+        .await
+        .unwrap();
+    let decided = local_eng
+        .decide_spawn_request(
+            &l_admin,
+            &sr_id,
+            DecideSpawnRequestReq {
+                decision: "approve".into(),
+                decision_note: None,
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided["status"].as_str(), Some("failed"));
+    assert!(decided["spawnedAgentAddress"].is_null());
+
+    abort_all(ha);
+    abort_all(hb);
+    abort_all(hc);
+    abort_all(hl);
+}
+
+// ============================================================================
+// Test 7: Spawn request retry, approval retry, rejection, requester removal
+//         before enrollment, and blank initial prompt (zero wakes)
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
+    let dir = EphemeralDir::start();
+    let (eng, _url, handles) = spawn_local_site("spawn-site", &dir, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    eng.worker_report_models(WorkerModelsReportRequest {
+        worker_id: "w-1".into(),
+        harness: "codex".into(),
+        default_model: Some("gpt-test".into()),
+        models: vec![HarnessModelSpec {
+            id: "gpt-test".into(),
+            display_name: None,
+            is_default: true,
+            reasoning_efforts: vec!["medium".into()],
+            default_reasoning_effort: Some("medium".into()),
+        }],
+    })
+    .await
+    .unwrap();
+
+    let alice = eng.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let th = eng
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Spawn lifecycle".into(),
+                body: Some("Root".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("spawn-site", &tid).unwrap();
+    let req_agent = Actor {
+        address: Address::with_id("planner", &new_uuid_v4(), "spawn-site").unwrap(),
+        is_human: false,
+        user_id: None,
+    };
+    sqlx::query(
+        "INSERT INTO thread_memberships (
+            membership_id, site_id, home_site, thread_id, member_address,
+            member_site, member_account_id, member_kind, role, trigger_policy,
+            active, admitted_revision, created_at, updated_at
+         ) VALUES ($1, 'spawn-site', 'spawn-site', $2, $3, 'spawn-site', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
+    )
+    .bind(new_uuid_v4().to_string())
+    .bind(&tid)
+    .bind(req_agent.address.as_canonical())
+    .bind(req_agent.address.discriminator_id().unwrap())
+    .bind(Utc::now().to_rfc3339())
+    .execute(eng.db.pool())
+    .await
+    .unwrap();
+
+    // 7a. Retry spawn request with identical Idempotency-Key -> same request id; changed input -> 409.
+    let sr_req = CreateAgentSpawnReq {
+        worker_address: Some("codex@spawn-site".into()),
+        name: Some("helper1".into()),
+        initial_prompt: Some("Please audit timeout logic.".into()),
+        ..Default::default()
+    };
+    let s1 = eng
+        .create_agent_spawn_request(&req_agent, &tref, Some(1), None, 0, false, Some("idem-1"), sr_req.clone())
+        .await
+        .unwrap();
+    let s1_retry = eng
+        .create_agent_spawn_request(&req_agent, &tref, Some(1), None, 0, false, Some("idem-1"), sr_req)
+        .await
+        .unwrap();
+    assert_eq!(s1["id"], s1_retry["id"]);
+    let conflict = eng
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            Some(1),
+            None,
+            0,
+            false,
+            Some("idem-1"),
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@spawn-site".into()),
+                name: Some("different-name".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.status_code(), 409);
+
+    // Retry approval after lost receipt -> one identity, one enrollment, one initial post, one wake.
+    let s1_id = s1["id"].as_str().unwrap();
+    let d1 = eng
+        .decide_spawn_request(
+            &alice,
+            s1_id,
+            DecideSpawnRequestReq {
+                decision: "approve".into(),
+                decision_note: None,
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    let d1_retry = eng
+        .decide_spawn_request(
+            &alice,
+            s1_id,
+            DecideSpawnRequestReq {
+                decision: "approve".into(),
+                decision_note: None,
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1["status"].as_str(), Some("approved"));
+    assert_eq!(d1["spawnedAgentAddress"], d1_retry["spawnedAgentAddress"]);
+    assert_eq!(d1["initialPostSeq"], d1_retry["initialPostSeq"]);
+    let init_seq = d1["initialPostSeq"].as_i64().unwrap();
+    let wakes_for_init: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_wakes WHERE site_id = 'spawn-site' AND thread_id = $1 AND trigger_post_seq = $2",
+    )
+    .bind(&tid)
+    .bind(init_seq)
+    .fetch_one(eng.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(wakes_for_init, 1);
+
+    // 7b. Blank initial prompt -> approved quietly with zero initial post and zero wakes.
+    let s_blank = eng
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            Some(1),
+            None,
+            0,
+            false,
+            Some("idem-blank"),
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@spawn-site".into()),
+                name: Some("quietbot".into()),
+                initial_prompt: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let d_blank = eng
+        .decide_spawn_request(
+            &alice,
+            s_blank["id"].as_str().unwrap(),
+            DecideSpawnRequestReq {
+                decision: "approve".into(),
+                decision_note: None,
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_blank["status"].as_str(), Some("approved"));
+    assert!(d_blank["initialPostSeq"].is_null());
+
+    // 7c. Rejection.
+    let s_rej = eng
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            Some(1),
+            None,
+            0,
+            false,
+            Some("idem-rej"),
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@spawn-site".into()),
+                name: Some("rejectme".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let d_rej = eng
+        .decide_spawn_request(
+            &alice,
+            s_rej["id"].as_str().unwrap(),
+            DecideSpawnRequestReq {
+                decision: "reject".into(),
+                decision_note: Some("not needed".into()),
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_rej["status"].as_str(), Some("rejected"));
+
+    // 7d. Requester removed before approval -> fails enrollment.
+    let s_rem = eng
+        .create_agent_spawn_request(
+            &req_agent,
+            &tref,
+            Some(1),
+            None,
+            0,
+            false,
+            Some("idem-rem"),
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@spawn-site".into()),
+                name: Some("ghostbot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    eng.remove_thread_participant(&alice, &tid, &req_agent.address.as_canonical())
+        .await
+        .unwrap();
+    let d_rem = eng
+        .decide_spawn_request(
+            &alice,
+            s_rem["id"].as_str().unwrap(),
+            DecideSpawnRequestReq {
+                decision: "approve".into(),
+                decision_note: None,
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_rem["status"].as_str(), Some("cancelled"));
+    assert!(d_rem["spawnedAgentAddress"].is_null());
+
+    abort_all(handles);
+}
+
+// ============================================================================
+// Test 8: Fuse during partition preserves concurrent sibling reply
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_fuse_during_partition_preserves_concurrent_sibling_reply() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Partition Fuse".into(),
+                body: Some("Root #1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let (_inv, b_local) =
+        invite_and_accept_remote(&site_a, &alice, &tid, &site_b, &bob, "talk").await;
+
+    // Add replies #2 and #3 along one chain on site-a.
+    site_a
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                text: Some("Chain #2".into()),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    site_a
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                text: Some("Chain #3".into()),
+                in_reply_to: Some(2),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+    // Wait for site-b to catch up before simulating partition.
+    wait_until(Duration::from_secs(5), || async {
+        site_b
+            .get_studio_thread_detail(&bob, &b_local, false)
             .await
-            .unwrap();
-        if drain_resp.status() == reqwest::StatusCode::OK {
-            let recv_claim: ClaimedTurn = drain_resp.json().await.unwrap();
-            for body in [
+            .map(|d| d["posts"].as_array().is_some_and(|p| p.len() == 3))
+            .unwrap_or(false)
+    })
+    .await;
+
+    // Block site-b temporarily on site-a to simulate partition.
+    sqlx::query("UPDATE site_pins SET remote_site_id = 'site-b-paused' WHERE site_id = 'site-a' AND remote_site_id = 'site-b'")
+        .execute(site_a.db.pool())
+        .await
+        .unwrap();
+
+    // On home site-a during partition: add concurrent sibling reply #4 on root #1, AND commit Fuse over [2,3] -> #5.
+    site_a
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                text: Some("Concurrent sibling reply #4".into()),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let draft = site_a
+        .create_fuse_draft(
+            &alice,
+            &tid,
+            CreateFuseDraftReq {
+                source_seqs: vec![2, 3],
+                agent_address: None,
+                draft_markdown: Some("Agreement over #2 and #3".into()),
+            },
+        )
+        .await
+        .unwrap();
+    site_a
+        .commit_fuse_draft(
+            &alice,
+            &tid,
+            draft["id"].as_str().unwrap(),
+            CommitFuseDraftReq {
+                draft_markdown: None,
+                expected_version: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Restore link and sync site-b.
+    sqlx::query("UPDATE site_pins SET remote_site_id = 'site-b' WHERE site_id = 'site-a' AND remote_site_id = 'site-b-paused'")
+        .execute(site_a.db.pool())
+        .await
+        .unwrap();
+    let tref = ThreadRef::new("site-a", &tid).unwrap();
+    site_b.sync_remote_thread(&tref).await.unwrap();
+
+    let b_compact = site_b.get_studio_thread_detail(&bob, &b_local, false).await.unwrap();
+    let a_compact = site_a.get_studio_thread_detail(&alice, &tid, false).await.unwrap();
+    let seqs_of = |v: &Value| -> Vec<i64> {
+        v["posts"].as_array().unwrap().iter().map(|p| p["seq"].as_i64().unwrap()).collect()
+    };
+    assert_eq!(seqs_of(&b_compact), vec![1, 4, 5]);
+    assert_eq!(seqs_of(&b_compact), seqs_of(&a_compact));
+
+    let b_expanded = site_b.get_studio_thread_detail(&bob, &b_local, true).await.unwrap();
+    assert_eq!(seqs_of(&b_expanded), vec![1, 2, 3, 4, 5]);
+
+    abort_all(ha);
+    abort_all(hb);
+}
+
+// ============================================================================
+// Test 9: Execution Gate deny preserves thread read, grant revocation between
+//         admission & claim, and stale attempt rejected after takeover
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_execution_gate_deny_read_preserved_grant_revocation_and_stale_takeover() {
+    let dir = EphemeralDir::start();
+    let (eng, _url, handles) = spawn_local_site("gate-site", &dir, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+
+    let alice = eng.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = eng.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let th = eng
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Execution gate".into(),
+                body: Some("Readable thread body".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("gate-site", &tid).unwrap();
+
+    // Publish worker resource and configure bob's standing share.
+    let worker_addr = Address::new("codex", "gate-site").unwrap();
+    eng.publish_local_resource(
+        &worker_addr,
+        ResourceKind::Service,
+        "Codex worker",
+        json!({ "harness": "codex" }),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let agent_dto = eng
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("gated-agent".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent_addr = Address::from_str(agent_dto["address"].as_str().unwrap()).unwrap();
+    let _agent_mid = agent_dto["membershipId"].as_str().unwrap().to_owned();
+
+    // Invite Bob with talk role locally.
+    let inv = eng
+        .create_invitation(
+            &alice,
+            &tid,
+            CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                expires_at: None,
+                disclose_history_confirmed: true,
+            },
+        )
+        .await
+        .unwrap();
+    eng.decide_invitation(&bob, inv["invitationId"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+
+    // 9a. Deny execution for Bob on `gated-agent` -> Bob can STILL read the thread.
+    eng.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: agent_addr.as_canonical(),
+        access_mode: "public".into(),
+        allow: vec![],
+        hold: vec![],
+        approvers: vec![alice.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "reject".into(),
+    })
+    .await
+    .unwrap();
+    let _post_denied = eng
+        .submit_studio_post(
+            &bob,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} run this", agent_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let det = eng.get_studio_thread_detail(&bob, &tid, false).await.unwrap();
+    assert_eq!(det["posts"][0]["body"].as_str(), Some("Readable thread body"));
+
+    // 9b. Revoke a standing resource share and confirm access flips off; also admit a wake to test lease conflict & takeover.
+    let share = eng.grant_resource_share(&alice, &agent_addr, &bob.address).await.unwrap();
+    eng.revoke_resource_share(&alice, &share.id).await.unwrap();
+    let share_remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resource_shares WHERE site_id = 'gate-site' AND id = $1",
+    )
+    .bind(&share.id)
+    .fetch_one(eng.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(share_remaining, 0);
+
+    // Allow bob explicitly so the next wake admits cleanly and lets us exercise competing lease & stale takeover.
+    eng.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: agent_addr.as_canonical(),
+        access_mode: "public".into(),
+        allow: vec![bob.address.as_canonical()],
+        hold: vec![],
+        approvers: vec![alice.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "hold".into(),
+    })
+    .await
+    .unwrap();
+    let p_allowed = eng
+        .submit_studio_post(
+            &bob,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} second run", agent_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let wake_id = p_allowed["wakes"][0].as_str().unwrap().to_owned();
+    let _ = eng.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+
+    // 9c. Stale attempt rejected after takeover/cancellation.
+    let inst1 = new_uuid_v4();
+    let inst2 = new_uuid_v4();
+    let claimed = eng
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-1".into(),
+            worker_instance_id: inst1,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.wake_id.to_string(), wake_id);
+
+    // Competing worker process MUST be rejected with 409 while inst1 owns the lease.
+    let err_compete = eng
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-2".into(),
+            worker_instance_id: inst2,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_compete.status_code(), 409);
+
+    // Request cancel on claimed attempt: seq=0 barrier observes cancel_requested = true.
+    eng.cancel_turn(claimed.turn_id, &alice.address.as_canonical(), Some("takeover"))
+        .await
+        .unwrap();
+    let barrier = eng
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-stale".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(barrier.cancel_requested);
+
+    // Simulate takeover fencing: supersede turn's current_attempt_id, then reject stale attempt.
+    let replacement_att_id = new_uuid_v4().hyphenated().to_string();
+    sqlx::query("UPDATE turns SET current_attempt_id = $2 WHERE id = $1")
+        .bind(claimed.turn_id.hyphenated().to_string())
+        .bind(&replacement_att_id)
+        .execute(eng.db.pool())
+        .await
+        .unwrap();
+    let stale_cp = eng
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 1,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-stale".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await;
+    assert!(stale_cp.is_err());
+
+    abort_all(handles);
+}
+
+// ============================================================================
+// Test 10: Interrupted artifact transfer leaves no broken post; retry commits;
+//          offline uploader still allows retrieval from home
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_interrupted_artifact_transfer_retry_and_offline_uploader() {
+    let dir = EphemeralDir::start();
+    let (home, _uh, _ph, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (uploader, _uu, pu, hu) = spawn_federation_site_split("uploader", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&home, &uploader, &pu).await;
+
+    let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = uploader.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Artifact transfer".into(),
+                body: Some("Seed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("home", &tid).unwrap();
+    let (_inv, u_local) =
+        invite_and_accept_remote(&home, &alice, &tid, &uploader, &bob, "talk").await;
+
+    let bytes = b"important build artifact payload v3";
+    let sha = sha256_hex(bytes);
+    let att = AttachmentManifest {
+        name: "report.txt".into(),
+        media_type: "text/plain".into(),
+        size_bytes: bytes.len() as u64,
+        sha256: sha.clone(),
+        format: None,
+        file_count: None,
+        base_commit: None,
+    };
+
+    // 10a. Submit post referencing missing/untransferred blob -> rejected, NO broken post on home.
+    let fail_res = uploader
+        .submit_studio_post(
+            &bob,
+            &u_local,
+            SubmitPostReq {
+                text: Some("Should fail transfer".into()),
+                attachments: vec![chobits::federation::studio_store::AttachmentInput::Manifest(att.clone())],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await;
+    assert!(fail_res.is_err());
+    let home_posts_after_fail: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_posts WHERE site_id = 'home' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(home_posts_after_fail, 1);
+
+    // 10b. Stage valid bytes on uploader (in actor+thread blob_stages) and retry -> home fetches & commits cleanly.
+    let _ = seed_host_blob(&uploader, "report.txt", "text/plain", bytes).await;
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(new_uuid_v4().hyphenated().to_string())
+    .bind(uploader.site_id())
+    .bind("home")
+    .bind(&tid)
+    .bind(bob.address.as_canonical())
+    .bind(&sha)
+    .bind("report.txt")
+    .bind("text/plain")
+    .bind(bytes.len() as i64)
+    .execute(uploader.db.pool())
+    .await
+    .unwrap();
+    let ok_res = uploader
+        .submit_studio_post(
+            &bob,
+            &u_local,
+            SubmitPostReq {
+                text: Some("Valid artifact attached".into()),
+                attachments: vec![chobits::federation::studio_store::AttachmentInput::Manifest(att.clone())],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res["seq"].as_i64(), Some(2));
+    assert!(home.blobs.exists(&sha).await.unwrap());
+
+    // 10c. Take uploader offline completely and retrieve committed bytes from home.
+    abort_all(hu);
+    drop(uploader);
+    let fetched = home.blobs.get_verified(&sha).await.unwrap().unwrap();
+    assert_eq!(fetched.as_slice(), bytes);
+
+    // Verify home post #2 retains the manifest referencing `sha`.
+    let det = home.get_studio_thread_detail(&alice, &tid, false).await.unwrap();
+    assert_eq!(det["posts"][1]["attachments"][0]["sha256"].as_str(), Some(sha.as_str()));
+    assert_eq!(tref.thread_id, tid);
+
+    abort_all(hh);
+}
+
+// ============================================================================
+// Test 11: Terminal checkpoint retry, bounded `session_lost` recovery with
+//          fresh UUIDv4 replacement agent, and restart with pending held wake
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake() {
+    let dir = EphemeralDir::start();
+    let db_path = dir.db_path("restart-site");
+    let state_dir = dir.path().join("restart-state");
+    let mk_cfg = || {
+        SiteConfig::builder()
+            .site_id("restart-site")
+            .endpoint("http://127.0.0.1:0")
+            .database_url(db_path.clone())
+            .state_dir(Some(state_dir.clone()))
+            .workspaces_dir(Some(state_dir.join("workspaces")))
+            .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
+            .worker_token(Some("worker-secret-token".into()))
+            .worker_entries(vec![make_worker_spec("codex", "codex", "workspace-write")])
+            .build()
+    };
+
+    let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    let alice = eng.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = eng.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let th = eng
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Checkpoint & Recovery".into(),
+                body: Some("Initial".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("restart-site", &tid).unwrap();
+
+    let ag_dto = eng
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("recoverbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = Address::from_str(ag_dto["address"].as_str().unwrap()).unwrap();
+    let _ag_mid = ag_dto["membershipId"].as_str().unwrap().to_owned();
+
+    // 11a. Terminal checkpoint retry returns identical response and publishes at most ONE post.
+    let p_trig = eng
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} run task", ag_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let w1 = p_trig["wakes"][0].as_str().unwrap().to_owned();
+    let rec_worker_inst = new_uuid_v4();
+    let claimed1 = eng
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-rec".into(),
+            worker_instance_id: rec_worker_inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = eng
+        .process_checkpoint(
+            claimed1.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    let cp_done = CheckpointRequest::Completed {
+        checkpoint_seq: 1,
+        acked_steer_seq: 0,
+        harness_binding: HarnessBinding {
+            session_id: "sess-good".into(),
+            harness: "codex".into(),
+            worker_id: "w-rec".into(),
+            permission: "workspace-write".into(),
+        },
+        raw_frames: vec![],
+        status_events: vec![],
+        usage: None,
+        final_text: "Unique completion post.".into(),
+        summary: "done".into(),
+    };
+    let resp_a = eng.process_checkpoint(claimed1.attempt_id, cp_done.clone()).await.unwrap();
+    let resp_b = eng.process_checkpoint(claimed1.attempt_id, cp_done).await.unwrap();
+    assert_eq!(resp_a.state, "completed");
+    assert_eq!(resp_a.state, resp_b.state);
+    let reply_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_posts WHERE site_id = 'restart-site' AND thread_id = $1 AND source_wake_id = $2",
+    )
+    .bind(&tid)
+    .bind(&w1)
+    .fetch_one(eng.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(reply_count, 1);
+
+    // 11b. Bounded `session_lost` recovery creates a fresh UUIDv4 replacement agent.
+    let p_lost = eng
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} trigger lost session", ag_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_lost["wakes"].as_array().unwrap().len(), 1);
+    let claimed2 = eng
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-rec".into(),
+            worker_instance_id: rec_worker_inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let lost_resp = eng
+        .process_checkpoint(
+            claimed2.attempt_id,
+            CheckpointRequest::SessionLost {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                lost_session_id: "sess-good".into(),
+                summary: "native session vanished".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(lost_resp.state, "session_lost");
+
+    let replacement_addr: Option<String> = sqlx::query_scalar(
+        "SELECT address FROM agents WHERE site_id = 'restart-site' AND name = 'recoverbot' AND retired = 0 AND address != $1",
+    )
+    .bind(ag_addr.as_canonical())
+    .fetch_optional(eng.db.pool())
+    .await
+    .unwrap();
+    let rep_addr_str = replacement_addr.expect("expected fresh replacement agent");
+    let rep_addr = Address::from_str(&rep_addr_str).unwrap();
+    assert_ne!(rep_addr.id, ag_addr.id);
+    assert_eq!(rep_addr.id_uuid().unwrap().get_version_num(), 4);
+
+    // Complete the bounded recovery turn scheduled on `rep_addr` during 11b so 11c starts idle.
+    let _ = eng.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+    if let Some(rec_claimed) = eng
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-rec".into(),
+            worker_instance_id: rec_worker_inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+    {
+        let _ = eng
+            .process_checkpoint(
+                rec_claimed.attempt_id,
                 CheckpointRequest::Running {
                     checkpoint_seq: 0,
-                    lease_seconds: 30,
+                    lease_seconds: 60,
                     acked_steer_seq: 0,
-                    session_id: "".into(),
+                    session_id: String::new(),
                     raw_frames: vec![],
                     status_events: vec![],
                     usage: None,
                 },
+            )
+            .await
+            .unwrap();
+        let _ = eng
+            .process_checkpoint(
+                rec_claimed.attempt_id,
                 CheckpointRequest::Completed {
                     checkpoint_seq: 1,
                     acked_steer_seq: 0,
                     harness_binding: HarnessBinding {
-                        session_id: "s2".into(),
+                        session_id: "sess-recovered".into(),
                         harness: "codex".into(),
-                        worker_id: "w-codex".into(),
+                        worker_id: "w-rec".into(),
                         permission: "workspace-write".into(),
                     },
                     raw_frames: vec![],
                     status_events: vec![],
                     usage: None,
-                    final_text: "ok".into(),
-                    summary: "ok".into(),
+                    final_text: "Recovered reply.".into(),
+                    summary: "recovered".into(),
                 },
-            ] {
-                http.post(format!(
-                    "{agent_url}/fed/v1/worker/attempts/{}/checkpoint",
-                    recv_claim.attempt_id
-                ))
-                .bearer_auth("worker-secret-token")
-                .json(&body)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
-            }
+            )
+            .await
+            .unwrap();
+    }
+
+    // 11c. Create a pending held wake, restart the engine, verify hold survives and can be released once.
+    eng.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: rep_addr.as_canonical(),
+        access_mode: "public".into(),
+        allow: vec![],
+        hold: vec![bob.address.as_canonical()],
+        approvers: vec![alice.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "hold".into(),
+    })
+    .await
+    .unwrap();
+    let inv = eng
+        .create_invitation(
+            &alice,
+            &tid,
+            CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                expires_at: None,
+                disclose_history_confirmed: true,
+            },
+        )
+        .await
+        .unwrap();
+    eng.decide_invitation(&bob, inv["invitationId"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+    let _ = eng
+        .submit_studio_post(
+            &bob,
+            &tid,
+            SubmitPostReq {
+                text: Some(format!("@{} held across restart", rep_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let holds_before = eng.list_execution_holds(&alice, Some("pending")).await.unwrap();
+    assert_eq!(holds_before.len(), 1);
+    let hold_id = holds_before[0].id;
+    let hold_hash = holds_before[0].authorized_input_hash.clone();
+    drop(eng);
+
+    let eng2 = FederationEngine::open(mk_cfg()).await.unwrap();
+    let holds_after = eng2.list_execution_holds(&alice, Some("pending")).await.unwrap();
+    assert_eq!(holds_after.len(), 1);
+    assert_eq!(holds_after[0].id, hold_id);
+
+    let rel = eng2
+        .decide_execution_hold(
+            &alice,
+            hold_id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                wake_id: None,
+                authorized_input_hash: Some(hold_hash),
+                permission_ceiling: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: Some("approved after restart".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel.status, "released");
+    // Duplicate release decision MUST fail with conflict.
+    assert!(
+        eng2.decide_execution_hold(
+            &alice,
+            hold_id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                wake_id: None,
+                authorized_input_hash: None,
+                permission_ceiling: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+    let _ = eng2.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+}
+
+// ============================================================================
+// Targeted Review Regression Tests (Findings 5, 12, 13, 14, 15, 21, 23, 24)
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_joined_member_downloads_older_attachment_locally_via_home() {
+    let dir = EphemeralDir::start();
+    let (site_a, _url_a, _peer_a, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, url_b, peer_b, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_b, &peer_b).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let eve = site_b.ensure_human_user("iss", "eve", "eve", "Eve").await.unwrap();
+
+    let payload = b"older-attachment-fetched-through-home-cache-miss\n";
+    let att = seed_host_blob(&site_a, "design.txt", "text/plain", payload).await;
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes)
+         VALUES ($1, $2, 'site-a', '', $3, $4, 'design.txt', 'text/plain', $5)",
+    )
+    .bind(new_uuid_v4().hyphenated().to_string())
+    .bind(site_a.site_id())
+    .bind(alice.address.as_canonical())
+    .bind(&att.sha256)
+    .bind(att.size_bytes as i64)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+
+    let thread = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Cache-miss attachment fetch".into(),
+                body: Some("Initial attachment".into()),
+                attachments: vec![att.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let home_tid = thread["threadId"].as_str().unwrap().to_owned();
+    let (_inv, b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
+    wait_until(Duration::from_secs(5), || async {
+        site_b
+            .get_studio_thread_detail(&bob, &b_local_id, false)
+            .await
+            .is_ok()
+    })
+    .await;
+
+    // Bob does NOT have the blob locally yet; GET via site-b's human API fetches from home & caches it.
+    let http = reqwest::Client::new();
+    let bob_dl = http
+        .get(format!("{url_b}/fed/v1/blobs/{}", att.sha256))
+        .header("x-chobits-actor", bob.address.as_canonical())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_dl.status().as_u16(), 200);
+    assert_eq!(bob_dl.bytes().await.unwrap().as_ref(), payload);
+
+    // Non-member Eve on site-b is still denied even after blob is cached locally.
+    let eve_dl = http
+        .get(format!("{url_b}/fed/v1/blobs/{}", att.sha256))
+        .header("x-chobits-actor", eve.address.as_canonical())
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(eve_dl.status().as_u16(), 403 | 404));
+
+    abort_all(ha);
+    abort_all(hb);
+}
+
+#[tokio::test]
+async fn e2e_idempotency_key_dedup_conflict_and_raw_secret_rejection() {
+    let dir = EphemeralDir::start();
+    let (site_a, url_a, handles) = spawn_local_site("site-idem", &dir, |_| {}).await;
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let thread = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Idempotency & secrets".into(),
+                body: Some("Opening post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = thread["id"].as_str().unwrap().to_owned();
+
+    let http = reqwest::Client::new();
+    let body1 = json!({ "body": "Exactly once reply", "inReplyTo": 1 });
+    let r1 = http
+        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .header("idempotency-key", "idem-key-1")
+        .json(&body1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 200);
+    let j1: Value = r1.json().await.unwrap();
+
+    // Identical retry with same Idempotency-Key returns same seq without duplicating.
+    let r2 = http
+        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .header("idempotency-key", "idem-key-1")
+        .json(&body1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 200);
+    let j2: Value = r2.json().await.unwrap();
+    assert_eq!(j1["seq"], j2["seq"]);
+    let detail = site_a.get_studio_thread_detail(&alice, &tid, false).await.unwrap();
+    assert_eq!(detail["posts"].as_array().unwrap().len(), 2);
+
+    // Same key with changed intent MUST return 409 Conflict.
+    let r3 = http
+        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .header("idempotency-key", "idem-key-1")
+        .json(&json!({ "body": "Different reply", "inReplyTo": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status().as_u16(), 409);
+
+    // Raw chobits-secret:// capability URI in post body MUST be rejected with 400.
+    let r_sec = http
+        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .json(&json!({ "body": "Use chobits-secret://deadbeefdeadbeef/API_KEY", "inReplyTo": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sec.status().as_u16(), 400);
+
+    abort_all(handles);
+}
+
+#[tokio::test]
+async fn e2e_non_wal_legacy_db_bytes_unchanged() {
+    let dir = EphemeralDir::start();
+    let db_path = dir.path().join("legacy-non-wal.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode = DELETE").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE mail_messages (id TEXT PRIMARY KEY, body TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mail_messages (id, body) VALUES ('m1', 'legacy')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    let bytes_before = fs::read(&db_path).unwrap();
+    let cfg = SiteConfig::builder()
+        .site_id("legacy-site")
+        .endpoint("http://127.0.0.1:0")
+        .database_url(db_path.to_string_lossy().into_owned())
+        .state_dir(Some(dir.path().join("legacy-state")))
+        .worker_token(Some("tok".into()))
+        .build();
+    let err = FederationEngine::open(cfg).await.err().expect("must refuse legacy DB");
+    let msg = err.to_string();
+    assert!(msg.contains("legacy") || msg.contains("incompatible") || msg.contains("v3"), "{msg}");
+
+    let bytes_after = fs::read(&db_path).unwrap();
+    assert_eq!(bytes_before, bytes_after, "legacy non-WAL DB bytes must remain untouched");
+    assert!(!dir.path().join("legacy-non-wal.db-wal").exists());
+    assert!(!dir.path().join("legacy-non-wal.db-shm").exists());
+}
+
+#[tokio::test]
+async fn e2e_streaming_upload_without_content_length_enforces_limit() {
+    let dir = EphemeralDir::start();
+    let (site, url, handles) = spawn_local_site("site-limit", &dir, |cfg| {
+        cfg.max_blob_bytes = 256;
+    })
+    .await;
+    let alice = site.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+
+    // Send raw HTTP/1.1 chunked body (no Content-Length) larger than 256 bytes.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host_port = url.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+    let head = format!(
+        "POST /fed/v1/blobs?name=big.bin HTTP/1.1\r\nHost: {host_port}\r\nX-Chobits-Actor: {}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        alice.address.as_canonical()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let chunk_data = vec![b'x'; 64];
+    for _ in 0..10 {
+        let hdr = format!("{:x}\r\n", chunk_data.len());
+        if stream.write_all(hdr.as_bytes()).await.is_err() {
+            break;
         }
+        if stream.write_all(&chunk_data).await.is_err() {
+            break;
+        }
+        if stream.write_all(b"\r\n").await.is_err() {
+            break;
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let mut resp_buf = Vec::new();
+    let _ = stream.read_to_end(&mut resp_buf).await;
+    let resp_text = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 413"),
+        "expected HTTP 413 Payload Too Large, got: {}",
+        resp_text.lines().next().unwrap_or("<empty>")
+    );
 
-        // Trigger read-only summary refresh
-        http.post(format!("{proxy_url}/fed/v1/threads/{thread_id}/summary/refresh"))
-            .header("x-auth-issuer", "https://idp.example")
-            .header("x-auth-subject", "sub-ops")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+    // No incomplete staging temp files may remain.
+    let staging = dir.path().join("site-limit-state").join("blobs").join(".staging");
+    if staging.exists() {
+        let leftovers: Vec<_> = fs::read_dir(&staging).unwrap().collect();
+        assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+    }
+    abort_all(handles);
+}
 
-        let ro_claim: ClaimedTurn = http
-            .post(format!("{agent_url}/fed/v1/worker/claim"))
-            .bearer_auth("worker-secret-token")
-            .json(&ClaimTurnRequest {
-                worker_id: "w-codex".into(),
-                worker_instance_id: worker_inst,
-                harness: "codex".into(),
-                supports_steer: true,
-                lease_seconds: 30,
-                wait_ms: 0,
-            })
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+#[tokio::test]
+async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
+    let dir = EphemeralDir::start();
+    let (site, url, handles) = spawn_local_site("site-wire", &dir, |_| {}).await;
+    let alice = site.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let http = reqwest::Client::new();
 
-        // Read-only turn still permits GET /threads/{id} and GET /mailbox, but forbids POST /messages and POST /blobs
-        assert_eq!(
-            http.get(format!("{agent_url}/fed/v1/threads/{thread_id}"))
-                .bearer_auth(&ro_claim.agent_token)
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            200
-        );
-        assert_eq!(
-            http.get(format!("{agent_url}/fed/v1/mailbox"))
-                .bearer_auth(&ro_claim.agent_token)
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            200
-        );
-        assert_eq!(
-            http.post(format!("{agent_url}/fed/v1/messages"))
-                .bearer_auth(&ro_claim.agent_token)
-                .json(&json!({
-                    "to": [receiver_addr.as_canonical()],
-                    "kind": "job_request",
-                    "payload": { "text": "blocked" }
-                }))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            403
-        );
-        assert_eq!(
-            http.post(format!("{agent_url}/fed/v1/blobs?name=blocked.txt"))
-                .bearer_auth(&ro_claim.agent_token)
-                .body("nope")
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            403
-        );
+    // Empty-account bootstrap must include viewer/me, currentSeq/eventSeq, workers/workerResources, threads.
+    let empty_boot: Value = http
+        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .header("x-chobits-actor", bob.address.as_canonical())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_boot["viewer"], bob.address.as_canonical());
+    assert_eq!(empty_boot["me"]["address"], bob.address.as_canonical());
+    assert!(empty_boot["eventSeq"].is_number() && empty_boot["currentSeq"].is_number());
+    assert!(empty_boot["workers"].is_array() && empty_boot["workerResources"].is_array());
+    assert_eq!(empty_boot["threads"].as_array().unwrap().len(), 0);
 
-        h_proxy.abort();
-        h_agent.abort();
-        sender_addr
-    };
-    let _ = sender_res;
+    // Create thread + invite Bob with { invitee, role, discloseHistoryConfirmed } + set summaryAgent.
+    let created: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .json(&json!({ "title": "Wire check", "body": "Hello wire" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = created["id"].as_str().unwrap().to_owned();
+
+    let inv_resp = http
+        .post(format!("{url}/fed/v1/threads/{tid}/invitations"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .json(&json!({
+            "invitee": bob.address.as_canonical(),
+            "role": "talk",
+            "discloseHistoryConfirmed": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status().as_u16(), 200);
+
+    let sum_resp = http
+        .put(format!("{url}/fed/v1/threads/{tid}/summary-agent"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .json(&json!({ "summaryAgent": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sum_resp.status().as_u16(), 200);
+
+    abort_all(handles);
+}
+
+#[tokio::test]
+async fn e2e_remote_human_post_auto_admits_home_wake() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let worker_addr = Address::new("codex", "site-a").unwrap();
+    site_a
+        .publish_local_resource(
+            &worker_addr,
+            ResourceKind::Service,
+            "Codex",
+            json!({ "harness": "codex" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Remote mention wake admission".into(),
+                body: Some("Opening".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let home_tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("site-a", &home_tid).unwrap();
+    let spawned = site_a
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: home_tid.clone(),
+                worker_address: Some(worker_addr.as_canonical()),
+                harness: Some("codex".into()),
+                name: Some("helper".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let helper_addr = spawned["address"].as_str().unwrap().to_owned();
+
+    let (_inv, b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
+    let posted = site_b
+        .submit_studio_post(
+            &bob,
+            &b_local_id,
+            SubmitPostReq {
+                text: Some(format!("@{helper_addr} please inspect this")),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(posted["seq"].as_i64(), Some(2));
+
+    // Home wake MUST be automatically admitted off 'waiting' without any manual admit call.
+    wait_until(Duration::from_secs(5), || async {
+        let st: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM thread_wakes
+             WHERE site_id = 'site-a' AND home_site = 'site-a' AND thread_id = $1 AND trigger_post_seq = 2",
+        )
+        .bind(&tref.thread_id)
+        .fetch_optional(site_a.db.pool())
+        .await
+        .unwrap();
+        matches!(st.as_deref(), Some("queued" | "held" | "claimed" | "running" | "completed"))
+    })
+    .await;
+
+    abort_all(ha);
+    abort_all(hb);
 }

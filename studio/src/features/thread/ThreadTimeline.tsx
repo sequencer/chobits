@@ -30,6 +30,7 @@ import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summariz
 import {
   DEFAULT_VISIBLE_TAIL_TURNS, REVEAL_MORE_STEP, buildStreamUnits, buildThreadStreamData,
   computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
+  isValidFuseReplyChain,
   type PostReferenceRow, type StreamPostEntry,
 } from '../../lib/threadStream';
 import type {
@@ -37,7 +38,7 @@ import type {
 } from '../../types/models';
 import { FuseReviewModal } from './FuseReviewModal';
 import { AgentSpawnRequestCard } from './AgentSpawnRequestCard';
-import { MailGateHoldCard } from './MailGateHoldCard';
+import { ExecutionGateHoldCard } from './ExecutionGateHoldCard';
 import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-tabs.scss';
 import './thread.scss';
@@ -325,18 +326,52 @@ const PostAttachments = memo(function PostAttachments({ post, displayBody, threa
       )}
       <div className="cb-att-list">
         {post.attachments.map((att) => {
-          const label = (<><span className="cb-att-name">{att.path}</span><span className="cb-att-size">{att.size}</span></>);
+          const blobUrl = resolveBlobHttpUrl(att.uri) ?? (att.sha256 ? `/fed/v1/blobs/${att.sha256}` : null);
+          const isSnapshot = Boolean(att.format || att.fileCount !== undefined || att.baseCommit);
+          const label = (
+            <>
+              <span className="cb-att-name">{att.path}</span>
+              <span className="cb-att-size">{att.size}</span>
+              {att.format && <Tag size="sm" type="cool-gray">{att.format}</Tag>}
+              {typeof att.fileCount === 'number' && <Tag size="sm" type="gray">{t('snapshotFileCountLabel', { count: att.fileCount })}</Tag>}
+              {att.baseCommit && <Tag size="sm" type="teal">{t('snapshotBaseCommitLabel', { commit: att.baseCommit.slice(0, 7) })}</Tag>}
+            </>
+          );
           if (att.isText) {
             return (
-              <button key={att.uri} type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
-                <Code size={14} aria-hidden="true" />{label}
-              </button>
+              <span key={att.uri} className="cb-inline-flex">
+                <button type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
+                  <Code size={14} aria-hidden="true" />{label}
+                </button>
+                {blobUrl && (
+                  <a
+                    href={blobUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    download={att.name}
+                    className="gl-att-chip"
+                    title={`${t('attachmentDownloadLabel')}: ${att.name}`}
+                    aria-label={`${t('attachmentDownloadLabel')} ${att.name}`}
+                    data-blob-download={att.sha256 ?? blobUrl}
+                  >
+                    <Download size={14} aria-hidden="true" />
+                  </a>
+                )}
+              </span>
             );
           }
-          const blobUrl = resolveBlobHttpUrl(att.uri);
           if (blobUrl) {
             return (
-              <a key={att.uri} href={blobUrl} target="_blank" rel="noreferrer" download={att.kind === 'image' ? undefined : att.name} className="gl-att-chip" title={att.name}>
+              <a
+                key={att.uri}
+                href={blobUrl}
+                target="_blank"
+                rel="noreferrer"
+                download={att.kind === 'image' ? undefined : att.name}
+                className="gl-att-chip"
+                title={isSnapshot ? `${att.name} (${att.format ?? 'archive'})` : att.name}
+                data-blob-download={att.sha256 ?? blobUrl}
+              >
                 {att.kind === 'image' ? <ImageIcon size={14} aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}{label}
               </a>
             );
@@ -441,6 +476,16 @@ const TimelineTurn = memo(
                       </button>
                     )
                   )}
+                  {entry.foldedParentLinkSeq != null && (
+                    <button
+                      type="button"
+                      className="dl-adj-pill"
+                      onClick={() => handlers.openChain(entry.foldedParentLinkSeq!)}
+                      title={`Reply to folded post #${entry.foldedParentLinkSeq}`}
+                    >
+                      <span aria-hidden="true">&#8627;</span>#{entry.foldedParentLinkSeq} (folded)
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -508,7 +553,7 @@ const TimelineTurn = memo(
 
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
-                {holds.map((hold) => <MailGateHoldCard key={`hold:${hold.id}`} hold={hold} canDecide variant="thread" />)}
+                {holds.map((hold) => <ExecutionGateHoldCard key={`hold:${hold.id}`} hold={hold} canDecide variant="thread" />)}
                 {spawnRequests.map((req) => <AgentSpawnRequestCard key={`spawn:${req.id}`} request={req} canDecide variant="thread" />)}
                 {activeRuns.map((run) => <RunActivityItem key={`live:${run.runId}`} run={run} threadId={threadId} canTalk={canTalk} variant="live" />)}
                 {timelineFilter === 'all' && (
@@ -561,10 +606,10 @@ const TimelineTurn = memo(
 export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
-  const { viewer, timelineFilter, mailHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
+  const { viewer, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
-        viewer: s.viewer, timelineFilter: s.timelineFilter, mailHolds: s.mailHolds, spawnRequests: s.spawnRequests,
+        viewer: s.viewer, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds, spawnRequests: s.spawnRequests,
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
         scrollTargetSeq: s.scrollTargetSeq, threadFocusSeq: s.threadFocusSeq,
@@ -621,11 +666,16 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
   const [fuseBusy, setFuseBusy] = useState(false);
   const [fuseError, setFuseError] = useState<string | null>(null);
+  const [includeFolded, setIncludeFolded] = useState(false);
+  const [selectedFuseSeqs, setSelectedFuseSeqs] = useState<number[]>([]);
 
-  const threadHolds = useMemo(() => mailHolds.filter((h) => h.threadId === thread.id), [mailHolds, thread.id]);
+  const threadHolds = useMemo(() => executionHolds.filter((h) => h.threadId === thread.id), [executionHolds, thread.id]);
   const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => r.threadId === thread.id), [spawnRequests, thread.id]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
-  const streamData = useMemo(() => buildThreadStreamData(thread, threadHolds, threadSpawnRequests), [thread, threadHolds, threadSpawnRequests]);
+  const streamData = useMemo(
+    () => buildThreadStreamData(thread, threadHolds, threadSpawnRequests, { includeFolded }),
+    [thread, threadHolds, threadSpawnRequests, includeFolded],
+  );
   const pinnedSeqSet = useMemo(() => new Set<number>(pinnedSeqs), [pinnedSeqs]);
 
   const streamDataRef = useRef(streamData);
@@ -1156,7 +1206,15 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
   const handleFuseChain = useCallback(async () => {
     if (!canTalk || fuseBusy || popupChainEntries.length < 2) return;
-    const sourceSeqs = popupChainEntries.map((e) => e.post.seq).sort((a, b) => a - b);
+    const candidateSeqs = selectedFuseSeqs.length > 0
+      ? selectedFuseSeqs
+      : popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((e) => e.post.seq);
+    const check = isValidFuseReplyChain(candidateSeqs, streamData.postsBySeq);
+    if (!check.valid) {
+      setFuseError(t('fuseChainInvalidHint'));
+      return;
+    }
+    const sourceSeqs = check.orderedSeqs;
     const matching = activeFuseDrafts.find(
       (d) => d.sourceSeqs.length === sourceSeqs.length && d.sourceSeqs.every((s, idx) => s === sourceSeqs[idx]),
     );
@@ -1175,7 +1233,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     } else if (res.error) {
       setFuseError(res.error);
     }
-  }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, thread.id]);
+  }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, selectedFuseSeqs, streamData.postsBySeq, t, thread.id]);
 
   return (
     <div
@@ -1221,6 +1279,15 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
           <>
             <h2 className="cb-activity-heading">{t('activityHeading')}</h2>
             <div className="cb-activity-controls">
+              <Button
+                kind={includeFolded ? 'tertiary' : 'ghost'}
+                size="sm"
+                aria-pressed={includeFolded}
+                data-testid="toggle-include-folded"
+                onClick={() => setIncludeFolded((v) => !v)}
+              >
+                {t('fuseIncludeFoldedLabel')}
+              </Button>
               {hasFoldedUnits && <Button kind="ghost" size="sm" onClick={() => setExpandAll(true)}>{t('expandAllTurns')}</Button>}
               {canFoldBack && <Button kind="ghost" size="sm" onClick={() => { setExpandAll(false); setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS); setPinnedSeqs([]); }}>{t('foldEarlierTurns')}</Button>}
               <div className="cb-activity-switcher">
@@ -1251,6 +1318,32 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
       {isChainOpen ? (
         <div key={`central-chain-${chainFirstSeq}-${chainTipSeq}`} className="dl-stream is-central-chain">
+          {canTalk && thread.status !== 'closed' && (
+            <div className="cb-fused-bar" data-testid="fuse-chain-selector">
+              {popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((entry) => {
+                const selected = selectedFuseSeqs.includes(entry.post.seq);
+                return (
+                  <Button
+                    key={`sel-${entry.post.seq}`}
+                    kind={selected ? 'primary' : 'ghost'}
+                    size="sm"
+                    aria-pressed={selected}
+                    data-testid={`fuse-select-seq-${entry.post.seq}`}
+                    onClick={() => {
+                      setFuseError(null);
+                      setSelectedFuseSeqs((prev) =>
+                        prev.includes(entry.post.seq)
+                          ? prev.filter((s) => s !== entry.post.seq)
+                          : [...prev, entry.post.seq].sort((a, b) => a - b),
+                      );
+                    }}
+                  >
+                    #{entry.post.seq}
+                  </Button>
+                );
+              })}
+            </div>
+          )}
           {popupChainEntries.map((entry, idx) => {
             const { post, extracted } = entry;
             const prev = idx > 0 ? popupChainEntries[idx - 1]! : null;
@@ -1281,8 +1374,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
                 <IconIndicator kind="pending" label={t('mailGateStatusPending')} />
                 <span className="cb-gate-jump-text">{t('mailGateBannerDesc', { count: pendingHolds.length })}</span>
               </div>
-              <button type="button" className="cb-gate-jump-btn mono" onClick={() => jumpToPostInMain(pendingHolds[0]!.triggeredBySeq)}>
-                #{pendingHolds[0]!.triggeredBySeq} &rarr;
+              <button type="button" className="cb-gate-jump-btn mono" onClick={() => jumpToPostInMain(pendingHolds[0]!.triggerPostSeq)}>
+                #{pendingHolds[0]!.triggerPostSeq} &rarr;
               </button>
             </div>
           )}
@@ -1386,8 +1479,34 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
             {(streamData.orphanHolds.length > 0 || streamData.orphanSpawnRequests.length > 0) && (
               <div className="cb-activity-stack">
-                {streamData.orphanHolds.map((hold) => <MailGateHoldCard key={hold.id} hold={hold} canDecide variant="thread" />)}
+                {streamData.orphanHolds.map((hold) => <ExecutionGateHoldCard key={hold.id} hold={hold} canDecide variant="thread" />)}
                 {streamData.orphanSpawnRequests.map((req) => <AgentSpawnRequestCard key={req.id} request={req} canDecide variant="thread" />)}
+              </div>
+            )}
+            {(thread.pendingSubmissions?.length ?? 0) > 0 && (
+              <div className="cb-activity-stack" data-testid="pending-remote-submissions">
+                <InlineNotification
+                  kind="info"
+                  lowContrast
+                  hideCloseButton
+                  title={t('remotePendingSubmissionsTitle', { count: thread.pendingSubmissions!.length })}
+                />
+                {thread.pendingSubmissions!.map((sub) => (
+                  <Layer key={sub.id}>
+                    <Tile className="cb-run-tile" data-pending-submission-id={sub.id}>
+                      <div className="cb-run-tile-row">
+                        <div className="cb-run-tile-info">
+                          <Tag size="sm" type={sub.status === 'rejected' ? 'red' : 'purple'}>
+                            {sub.status === 'rejected' ? t('remotePendingRejectedBadge') : t('remotePendingBadge')}
+                          </Tag>
+                          <IdentityBadge address={sub.author} />
+                          <span className="cb-run-meta">{sub.body || sub.kind}</span>
+                        </div>
+                        {sub.error && <span className="cb-run-meta">{sub.error}</span>}
+                      </div>
+                    </Tile>
+                  </Layer>
+                ))}
               </div>
             )}
             {timelineFilter === 'all' && streamData.orphanRuns.length > 0 && (

@@ -1,30 +1,30 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore } from 'react';
 import type { ProjectRoleInfo } from './studioPermissions';
 import type {
-  AncestorHoldWarningDetails, BorrowWorkerAccountResponse, HoldHashBinding,
+  BorrowWorkerAccountResponse, HoldHashBinding, RelatedHoldWarningDetails,
   StartWorkerLoginSessionInput, SubmitWorkerLoginInput, UpdateWorkerAccountSlotPatch,
 } from './httpClient';
 import type {
   AgentSpawnRequest, AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
-  CronjobTriggerKind, DecideSpawnRequestInput, FuseReviewComment, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy,
+  CronjobTriggerKind, DecideSpawnRequestInput, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, Identity, IdentityPopoverState,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
   SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo, ThreadFuseDraft,
-  ThreadPostItem, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
+  ThreadInvitation, ThreadPostItem, ThreadRole, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
-export interface MailGateDecisionOptions {
-  confirmAncestorApproval?: boolean;
-  confirmedAncestorHolds?: HoldHashBinding[];
-  confirmRejectedAncestors?: boolean;
+export interface ExecutionGateDecisionOptions {
+  confirmRelatedApproval?: boolean;
+  confirmedRelatedHolds?: HoldHashBinding[];
+  confirmRejectedRelated?: boolean;
 }
 
-export type MailGateDecisionResult =
+export type ExecutionGateDecisionResult =
   | { ok: true }
-  | { ok: false; conflict: AncestorHoldWarningDetails }
+  | { ok: false; conflict: RelatedHoldWarningDetails }
   | { ok: false; error: string };
 
 export interface StudioApi {
@@ -84,6 +84,11 @@ export interface StudioApi {
   discardFuseDraft(threadId: string, draftId: string): Promise<{ error?: string }>;
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): void;
   setAgentTriggerPolicy(threadId: string, address: string, policy: AgentTriggerPolicy | 'unsub'): void;
+  setParticipantRole(threadId: string, address: string, role: ThreadRole): Promise<{ error?: string }>;
+  leaveThread(threadId: string): Promise<{ error?: string }>;
+  inviteParticipant(threadId: string, input: { inviteeAddress: string; role: ThreadRole; confirmFullHistoryDisclosure: boolean }): Promise<{ invitation?: ThreadInvitation; error?: string }>;
+  decideInvitation(threadId: string, invitationId: string, decision: 'accept' | 'decline'): Promise<{ invitation?: ThreadInvitation; error?: string }>;
+  withdrawInvitation(threadId: string, invitationId: string): Promise<{ error?: string }>;
   unsubscribeParticipant(threadId: string, address: string): void;
   setComposerDraft(threadId: string, draft: string): void; insertTextIntoComposer(threadId: string, snippet: string): void;
   addComposerAttachment(threadId: string, attachment: Attachment): void; removeComposerAttachment(threadId: string, uri: string): void;
@@ -93,16 +98,14 @@ export interface StudioApi {
   setComposerQuoteMode(threadId: string, mode: MultiQuoteMode, formatBlock?: (item: ComposerQuoteItem) => string): void;
   toggleSkipWakeTarget(threadId: string, address: string): void; restoreAllWakeTargets(threadId: string): void;
   submitPost(threadId: string, override?: { body?: string; inReplyTo?: number | null; silent?: boolean }): boolean;
-  steerAgentRun(threadId: string, runId: string, instruction: string): void; cancelAgentRun(threadId: string, runId: string): void;
+  steerAgentRun(threadId: string, runId: string, instruction: string, options?: { postSeq?: number }): void; cancelAgentRun(threadId: string, runId: string): void;
   reconcileAgentRun(threadId: string, runId: string, outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain', summary?: string): void;
   hydrateRunFrames(threadId: string, runId: string): void;
-  decideMailGateHold(holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy, options?: MailGateDecisionOptions): Promise<MailGateDecisionResult>;
-  canDecideMailHold(hold: MailGateHold, viewerAddr?: string): boolean;
+  decideExecutionHold(holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy, options?: ExecutionGateDecisionOptions): Promise<ExecutionGateDecisionResult>;
+  canDecideExecutionHold(hold: ExecutionGateHold, viewerAddr?: string): boolean;
   decideSpawnRequest(requestId: string, input: DecideSpawnRequestInput): Promise<{ ok: boolean; spawnRequest?: AgentSpawnRequest; agent?: Identity; thread?: Thread; error?: string }>;
   canDecideSpawnRequest(req: AgentSpawnRequest, viewerAddr?: string): boolean;
-  setSenderPaused(agentAddress: string, paused: boolean, reason?: string): void;
-  setTargetInboundHold(agentAddress: string, holdInbound: boolean): void;
-  setGateCrossSite(enabled: boolean): void;
+  updateExecutionGatePolicy(patch: Partial<ExecutionGatePolicy>): void;
   loadThreadWorkspace(threadId: string, force?: boolean): Promise<void>;
   openThreadInfoPanel(): void; openStudioEditorAlone(threadId: string): void;
   toggleRightPanelMode(mode: RightPanelMode, threadId?: string): void; openAttachmentInEditor(threadId: string, filePath: string): void;
@@ -169,7 +172,9 @@ export interface StudioContextValue extends StudioApi {
   userPinnedByViewer: Record<string, string[]>; userArchivedByViewer: Record<string, string[]>;
   archivedThreadsOpen: boolean; collapsedProjectsByViewer: Record<string, Record<string, boolean>>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
-  mailHolds: MailGateHold[]; spawnRequests: AgentSpawnRequest[]; mailGatePolicy: MailGatePolicy; identityPopover: IdentityPopoverState;
+  executionHolds: ExecutionGateHold[]; spawnRequests: AgentSpawnRequest[]; executionGatePolicy: ExecutionGatePolicy;
+  invitations: ThreadInvitation[];
+  identityPopover: IdentityPopoverState;
   directoryOpen: boolean; spawnAgentModalOpen: boolean; spawnAgentOriginThreadId: string | null;
   lastAgentRename: { fromAddress: string; toAddress: string; seq: number } | null;
   newThreadModalOpen: boolean; newThreadDefaultProjectId: string | null; newProjectModalOpen: boolean;
@@ -189,8 +194,10 @@ export interface StudioContextValue extends StudioApi {
   isThreadUserArchived(threadId: string, viewerAddr?: string): boolean;
   getVisibleProjects(): Project[];
   getVisibleThreads(): Thread[];
-  getPendingMailHoldsForThread(threadId: string): MailGateHold[];
-  getVisiblePendingMailHolds(viewerAddr?: string): { hold: MailGateHold; thread: Thread }[];
+  getPendingExecutionHoldsForThread(threadId: string): ExecutionGateHold[];
+  getVisiblePendingExecutionHolds(viewerAddr?: string): { hold: ExecutionGateHold; thread: Thread }[];
+  getPendingInvitationsForThread(threadId: string): ThreadInvitation[];
+  getPendingInvitationsForViewer(viewerAddr?: string): ThreadInvitation[];
   getPendingSpawnRequestsForThread(threadId: string): AgentSpawnRequest[];
   getVisiblePendingSpawnRequests(viewerAddr?: string): { request: AgentSpawnRequest; thread: Thread }[];
   getUnreadCountForThread(thread: Thread, viewerAddr?: string): number;

@@ -11,7 +11,7 @@ import {
   computeSummaryRefreshAnchor,
   resolveEffectiveSummaryAgent,
 } from '../../lib/threadSummaryController';
-import type { MailGateHold, Thread } from '../../types/models';
+import type { ExecutionGateHold, Thread } from '../../types/models';
 import { ThreadSummaryBox } from './ThreadSummaryBox';
 
 const TEST_BOOTSTRAP = {
@@ -105,13 +105,25 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
     };
     expect(computeSummaryRefreshAnchor(covered, INITIAL_IDENTITIES, [])).toBeNull();
 
-    // Pending Mail Gate hold blocks premature auto-summary
+    // Pending Execution Gate hold blocks premature auto-summary
     const pendingHold = {
       id: 'hold-1',
+      wakeId: 'w-1',
+      homeSite: 'laptop',
       threadId: settledUncovered.id,
-      triggeredBySeq: 1,
+      triggerPostSeq: 1,
+      targetMembershipId: 'mem-1',
+      targetAddress: 'codex@laptop',
+      requesterAddress: 'alice@laptop',
+      authorizedInputHash: 'sha256:abc',
+      permissionCeiling: 'workspace-write',
+      payloadPreview: '',
+      attachmentPaths: [],
+      revision: 1,
+      reason: 'test',
       status: 'pending',
-    } as MailGateHold;
+      createdAt: '2026-12-25T00:00:00Z',
+    } as ExecutionGateHold;
     expect(
       computeSummaryRefreshAnchor(settledUncovered, INITIAL_IDENTITIES, [pendingHold]),
     ).toBeNull();

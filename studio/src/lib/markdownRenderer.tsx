@@ -18,6 +18,7 @@ import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioCont
 import { Avatar } from '../components/Avatar';
 import type { Attachment, Identity } from '../types/models';
 import { parseChobitsBlobUri, resolveBlobHttpUrl } from './blobUri';
+import { parseChobitsThreadUri, resolveThreadFromRef } from './studioRouter';
 import { stripAddressUuids } from './identityPrettifier';
 import {
   EMPTY_IDENTITIES,
@@ -59,6 +60,7 @@ const SECRET_PARTS = [
 const FULL_ENRICH_RE = new RegExp(
   [
     ...SECRET_PARTS,
+    'chobits-thread:\\/\\/(?<threadHome>[a-z0-9._-]+)\\/(?<threadId>[^/#?\\s)]+)(?:#post-(?<threadSeq>\\d+))?',
     'chobits-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
     'chobits-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
     ...MENTION_PARTS,
@@ -74,6 +76,7 @@ interface MarkdownCallbacks {
   onOpenFile?: (path: string) => void;
   onJumpSeq?: (seq: number) => void;
   onOpenChain?: (seq: number) => void;
+  onOpenThreadUri?: (homeSite: string, threadId: string, postSeq?: number) => void;
 }
 
 export interface MarkdownRenderContextValue {
@@ -135,6 +138,33 @@ function enrichTextSegment(
           <span className="cb-secret-lease-pill__name">${secName}</span>
         </span>,
       );
+    } else if (g.threadHome !== undefined && g.threadId !== undefined) {
+      const cleanedId = g.threadId.replace(/[.,:;。，]+$/, '');
+      const trailing = g.threadId.slice(cleanedId.length);
+      const rawUri = `chobits-thread://${g.threadHome}/${cleanedId}${g.threadSeq ? `#post-${g.threadSeq}` : ''}`;
+      const parsed = parseChobitsThreadUri(rawUri);
+      nodes.push(
+        parsed ? (
+          <a
+            key={tokenKey}
+            href={rawUri}
+            className="chobits-thread-link mono"
+            data-home-site={parsed.homeSite}
+            data-thread-id={parsed.threadId}
+            onClick={(e) => {
+              if (ctx.callbacksRef.current.onOpenThreadUri) {
+                e.preventDefault();
+                ctx.callbacksRef.current.onOpenThreadUri(parsed.homeSite, parsed.threadId, parsed.postSeq);
+              }
+            }}
+          >
+            {parsed.homeSite}/{parsed.threadId}{parsed.postSeq ? `#post-${parsed.postSeq}` : ''}
+          </a>
+        ) : (
+          rawUri
+        ),
+      );
+      if (trailing) nodes.push(trailing);
     } else if (g.blobBareSha !== undefined && g.blobBareName !== undefined) {
       const blobName = g.blobBareName.replace(/[.,:;。，]+$/, '');
       const trailing = g.blobBareName.slice(blobName.length);
@@ -330,6 +360,28 @@ const MarkdownLink: Components['a'] = function MarkdownLink({ node: _node, href,
   const ctx = useContext(MarkdownRenderContext);
   const cleaned = stripUuidsInReactChildren(children);
   if (!href || !isAllowedRenderedLinkHref(href, ctx.allowedBlobShas)) return <>{cleaned}</>;
+  const threadRef = href.startsWith('chobits-thread://') ? parseChobitsThreadUri(href) : null;
+  if (threadRef) {
+    return (
+      <a
+        href={href}
+        title={title ? stripAddressUuids(title) : `${threadRef.homeSite}/${threadRef.threadId}`}
+        className="chobits-thread-link"
+        data-home-site={threadRef.homeSite}
+        data-thread-id={threadRef.threadId}
+        data-streamdown="link"
+        onClick={(e) => {
+          if (ctx.callbacksRef.current.onOpenThreadUri) {
+            e.preventDefault();
+            ctx.callbacksRef.current.onOpenThreadUri(threadRef.homeSite, threadRef.threadId, threadRef.postSeq);
+          }
+        }}
+        {...props}
+      >
+        {cleaned}
+      </a>
+    );
+  }
   return (
     <a
       href={href}
@@ -448,11 +500,20 @@ export const MarkdownBody = memo(function MarkdownBody({
   onOpenChain,
   openChainLabel,
 }: MarkdownBodyProps) {
-  const hasStudio = Boolean(useContext(StudioStoreContext));
+  const store = useContext(StudioStoreContext);
+  const hasStudio = Boolean(store);
   const identities = useOptionalStudioSelector((s) => s.identities, EMPTY_IDENTITIES);
 
-  const callbacksRef = useRef<MarkdownCallbacks>({ onOpenFile, onJumpSeq, onOpenChain });
-  callbacksRef.current = { onOpenFile, onJumpSeq, onOpenChain };
+  const onOpenThreadUri = store
+    ? (homeSite: string, threadId: string, postSeq?: number) => {
+        const snap = store.getSnapshot();
+        const target = resolveThreadFromRef(snap.threads, `chobits-thread://${homeSite}/${encodeURIComponent(threadId)}`);
+        if (target) snap.openThread(target.id, postSeq);
+      }
+    : undefined;
+
+  const callbacksRef = useRef<MarkdownCallbacks>({ onOpenFile, onJumpSeq, onOpenChain, onOpenThreadUri });
+  callbacksRef.current = { onOpenFile, onJumpSeq, onOpenChain, onOpenThreadUri };
 
   const blobShaKey =
     attachments === undefined

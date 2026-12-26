@@ -4,7 +4,7 @@
 use crate::federation::FederationEngine;
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, to_json};
 use crate::federation::types::{
-    Address, CorrespondentKind, DirectoryResource, FedError, FedResult, SiteConnectivity,
+    Address, ResourceKind, DirectoryResource, FedError, FedResult, SiteConnectivity,
     SiteDirectoryEntry, SiteFeatures,
 };
 use chrono::{DateTime, Utc};
@@ -20,7 +20,7 @@ pub const DIRECTORY_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishResourceRequest {
     pub address: Address,
-    pub kind: CorrespondentKind,
+    pub kind: ResourceKind,
     pub description: String,
     #[serde(default)]
     pub capabilities: Value,
@@ -32,7 +32,7 @@ pub struct PublishResourceRequest {
 pub struct UpsertDirectoryResource {
     pub address: Address,
     pub site_id: String,
-    pub kind: CorrespondentKind,
+    pub kind: ResourceKind,
     pub description: String,
     #[serde(default)]
     pub capabilities: Value,
@@ -52,6 +52,8 @@ pub struct PeerSiteInfo {
 
 impl FederationEngine {
     pub fn local_site_entry(&self) -> SiteDirectoryEntry {
+        let mut features = self.config.features.clone();
+        features.protocol_version = Some(crate::federation::types::PROTOCOL_VERSION);
         SiteDirectoryEntry {
             site_id: self.site_id().to_owned(),
             site_uuid: Some(self.identity.site_uuid()),
@@ -63,13 +65,13 @@ impl FederationEngine {
             endpoint: self.config.endpoint.clone(),
             public_key_b64: self.identity.public_key_b64(),
             description: self.config.description.clone(),
-            features: self.config.features.clone(),
+            features,
             refreshed_at: Utc::now(),
         }
     }
 
-    /// Upsert a site profile entry into `fed_directory_sites`.
-    /// Rejects unsigned overwrites of pinned peers (`fed_site_pins`) or conflicting directory keys (§3.2).
+    /// Upsert a site profile entry into `directory_sites`.
+    /// Rejects unsigned overwrites of pinned peers (`site_pins`) or conflicting directory keys (§3.2).
     pub async fn upsert_directory_site(
         &self,
         entry: &SiteDirectoryEntry,
@@ -97,7 +99,7 @@ impl FederationEngine {
             let features_str = to_json(&entry.features)?;
             let refreshed_ms = dt_to_ms(entry.refreshed_at);
             let stored_ms: i64 = sqlx::query_scalar(
-                "INSERT INTO fed_directory_sites
+                "INSERT INTO directory_sites
                     (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
                      description, features, refreshed_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -137,7 +139,7 @@ impl FederationEngine {
         // Unpinned site: prevent silent key substitution if already cached (except self-site refresh).
         if entry.site_id != self.site_id()
             && let Some(existing_pk) = sqlx::query_scalar::<_, String>(
-                "SELECT public_key_b64 FROM fed_directory_sites
+                "SELECT public_key_b64 FROM directory_sites
                  WHERE site_id = $1 AND remote_site_id = $2",
             )
             .bind(self.site_id())
@@ -156,15 +158,15 @@ impl FederationEngine {
         let refreshed_ms = dt_to_ms(entry.refreshed_at);
         let uuid_str = entry.site_uuid.map(|u| u.to_string());
         let stored_ms: i64 = sqlx::query_scalar(
-            "INSERT INTO fed_directory_sites
+            "INSERT INTO directory_sites
                 (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
                  description, features, refreshed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (site_id, remote_site_id) DO UPDATE SET
                 endpoint = excluded.endpoint,
                 public_key_b64 = excluded.public_key_b64,
-                site_uuid = COALESCE(excluded.site_uuid, fed_directory_sites.site_uuid),
-                trust_domain = COALESCE(excluded.trust_domain, fed_directory_sites.trust_domain),
+                site_uuid = COALESCE(excluded.site_uuid, directory_sites.site_uuid),
+                trust_domain = COALESCE(excluded.trust_domain, directory_sites.trust_domain),
                 description = excluded.description,
                 features = excluded.features,
                 refreshed_at = excluded.refreshed_at
@@ -216,11 +218,11 @@ impl FederationEngine {
         };
         self.publish_site_profile_to_shared_directory().await?;
         let rows = sqlx::query(
-            "SELECT c.address, c.kind, c.description, c.capabilities, c.updated_at
-             FROM fed_correspondents c
-             WHERE c.site_id = $1 AND c.published = 1 AND c.archived = 0
+            "SELECT c.address, c.kind, c.description, c.capabilities, c.refreshed_at
+             FROM directory_resources c
+             WHERE c.site_id = $1 AND c.resource_site = $1 AND c.blocked = 0
                AND NOT EXISTS (
-                   SELECT 1 FROM fed_agent_policies p
+                   SELECT 1 FROM agent_policies p
                    WHERE p.site_id = c.site_id
                      AND p.agent_address = c.address
                      AND p.access_mode = 'local'
@@ -240,7 +242,7 @@ impl FederationEngine {
             // Double check Studio agent archival/policy if an Agent Account.
             if let Some(id) = addr.discriminator_id()
                 && let Some(arch) = sqlx::query_scalar::<_, i64>(
-                    "SELECT archived FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+                    "SELECT archived FROM agents WHERE site_id = $1 AND agent_id = $2",
                 )
                 .bind(self.site_id())
                 .bind(id)
@@ -253,7 +255,7 @@ impl FederationEngine {
             let resource = DirectoryResource {
                 address: addr,
                 site_id: self.site_id().to_owned(),
-                kind: CorrespondentKind::from_str(row.get::<&str, _>(1))?,
+                kind: ResourceKind::from_str(row.get::<&str, _>(1))?,
                 description: row.get(2),
                 capabilities: parse_json(row.get::<&str, _>(3))?,
                 site_endpoint: self.config.endpoint.clone(),
@@ -274,17 +276,7 @@ impl FederationEngine {
         address: &str,
     ) -> FedResult<()> {
         sqlx::query(
-            "DELETE FROM fed_directory_resources WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(address)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE fed_correspondents
-             SET published = 0,
-                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-             WHERE site_id = $1 AND address = $2",
+            "DELETE FROM directory_resources WHERE site_id = $1 AND address = $2",
         )
         .bind(self.site_id())
         .bind(address)
@@ -308,12 +300,12 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Register a local correspondent (human, conversation, or service) on this site.
+    /// Publish a local resource (human, agent, or worker service) on this site.
     /// Excludes `Archived` accounts and `access_mode == "local"` resources from directory publication (§3.2).
-    pub async fn register_correspondent(
+    pub async fn publish_local_resource(
         &self,
         address: &Address,
-        kind: CorrespondentKind,
+        kind: ResourceKind,
         description: &str,
         capabilities: Value,
         published: bool,
@@ -327,7 +319,7 @@ impl FederationEngine {
             )));
         }
         let canonical = address.as_canonical();
-        let id = uuid::Uuid::new_v4().to_string();
+        let _id = uuid::Uuid::new_v4().to_string();
         let caps = if capabilities.is_null() {
             serde_json::json!({})
         } else {
@@ -342,40 +334,48 @@ impl FederationEngine {
             .load_agent_policy_tx(&mut tx, address)
             .await?
             .is_some_and(|p| p.access_mode == "local");
-        let is_archived = sqlx::query_scalar::<_, i64>(
-            "SELECT archived FROM fed_correspondents WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&canonical)
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(0)
-            != 0;
+        let is_archived = if let Some(id) = address.discriminator_id() {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT archived FROM agents WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0)
+                != 0
+        } else {
+            false
+        };
         let effective_published = published && !is_local_only && !is_archived;
 
-        let updated_ms: i64 = sqlx::query_scalar(
-            "INSERT INTO fed_correspondents
-                (id, site_id, address, kind, description, capabilities, published, hold_inbound)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (site_id, address) DO UPDATE SET
-                kind = excluded.kind,
-                description = excluded.description,
-                capabilities = excluded.capabilities,
-                published = excluded.published,
-                hold_inbound = excluded.hold_inbound,
-                updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-             RETURNING updated_at",
-        )
-        .bind(&id)
-        .bind(self.site_id())
-        .bind(&canonical)
-        .bind(kind.as_str())
-        .bind(description)
-        .bind(&caps_str)
-        .bind(effective_published)
-        .bind(hold_inbound)
-        .fetch_one(&mut *tx)
-        .await?;
+        let updated_ms = dt_to_ms(Utc::now());
+        if effective_published {
+            sqlx::query(
+                "INSERT INTO directory_resources
+                    (site_id, address, resource_site, kind, description, capabilities,
+                     site_endpoint, site_public_key, blocked, refreshed_at)
+                 VALUES ($1, $2, $1, $3, $4, $5, $6, $7, 0, $8)
+                 ON CONFLICT (site_id, address) DO UPDATE SET
+                    kind = excluded.kind,
+                    description = excluded.description,
+                    capabilities = excluded.capabilities,
+                    site_endpoint = excluded.site_endpoint,
+                    site_public_key = excluded.site_public_key,
+                    refreshed_at = excluded.refreshed_at",
+            )
+            .bind(self.site_id())
+            .bind(&canonical)
+            .bind(kind.as_str())
+            .bind(description)
+            .bind(&caps_str)
+            .bind(&self.config.endpoint)
+            .bind(self.identity.public_key_b64())
+            .bind(updated_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let _ = hold_inbound;
         tx.commit().await?;
 
         let refreshed_at = ms_to_dt(updated_ms);
@@ -459,7 +459,7 @@ impl FederationEngine {
             effective_pubkey = pin.public_key_b64;
         } else if entry.site_id != self.site_id()
             && let Some(existing_pk) = sqlx::query_scalar::<_, String>(
-                "SELECT public_key_b64 FROM fed_directory_sites
+                "SELECT public_key_b64 FROM directory_sites
                  WHERE site_id = $1 AND remote_site_id = $2",
             )
             .bind(self.site_id())
@@ -483,7 +483,7 @@ impl FederationEngine {
         let caps_str = to_json(&caps)?;
         let refreshed = entry.refreshed_at.unwrap_or_else(Utc::now);
         let refreshed_ms: i64 = sqlx::query_scalar(
-            "INSERT INTO fed_directory_resources
+            "INSERT INTO directory_resources
                 (site_id, address, resource_site, kind, description, capabilities,
                  site_endpoint, site_public_key, refreshed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -614,8 +614,8 @@ impl FederationEngine {
             "SELECT r.address, r.resource_site, r.kind, r.description, r.capabilities,
                     r.site_endpoint, r.site_public_key, r.refreshed_at,
                     s.description, s.features
-             FROM fed_directory_resources r
-             LEFT JOIN fed_directory_sites s
+             FROM directory_resources r
+             LEFT JOIN directory_sites s
                ON s.site_id = r.site_id AND s.remote_site_id = r.resource_site
              WHERE r.site_id = $1 AND r.blocked = 0
              ORDER BY r.address ASC",
@@ -659,7 +659,7 @@ impl FederationEngine {
             results.push(DirectoryResource {
                 address: Address::from_str(&addr_str)?,
                 site_id: resource_site,
-                kind: CorrespondentKind::from_str(&kind_str)?,
+                kind: ResourceKind::from_str(&kind_str)?,
                 description,
                 capabilities,
                 site_endpoint,
@@ -677,7 +677,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
                     description, features, refreshed_at
-             FROM fed_directory_sites
+             FROM directory_sites
              WHERE site_id = $1 AND blocked = 0
              ORDER BY remote_site_id ASC",
         )
@@ -819,7 +819,7 @@ impl FederationEngine {
     /// Block or unblock a site or address in the local directory.
     pub async fn set_resource_blocked(&self, address: &Address, blocked: bool) -> FedResult<()> {
         sqlx::query(
-            "UPDATE fed_directory_resources SET blocked = $3
+            "UPDATE directory_resources SET blocked = $3
              WHERE site_id = $1 AND address = $2",
         )
         .bind(self.site_id())
@@ -856,7 +856,7 @@ impl FederationEngine {
         })
     }
 
-    /// Resolve a peer site's endpoint and ML-DSA-44 public key (preferring pinned `fed_site_pins`,
+    /// Resolve a peer site's endpoint and ML-DSA-44 public key (preferring pinned `site_pins`,
     /// falling back to local directory cache for health probes).
     pub async fn resolve_peer_site(&self, target_site: &str) -> FedResult<PeerSiteInfo> {
         if target_site == self.site_id() {
@@ -976,7 +976,7 @@ impl FederationEngine {
     async fn lookup_peer_site_cached(&self, target_site: &str) -> FedResult<Option<PeerSiteInfo>> {
         if let Some(row) = sqlx::query(
             "SELECT endpoint, public_key_b64, blocked
-             FROM fed_directory_sites
+             FROM directory_sites
              WHERE site_id = $1 AND remote_site_id = $2
              LIMIT 1",
         )
@@ -994,7 +994,7 @@ impl FederationEngine {
         }
         if let Some(row) = sqlx::query(
             "SELECT site_endpoint, site_public_key, MIN(blocked) != 0
-             FROM fed_directory_resources
+             FROM directory_resources
              WHERE site_id = $1 AND resource_site = $2
              GROUP BY site_endpoint, site_public_key
              ORDER BY MAX(refreshed_at) DESC

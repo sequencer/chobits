@@ -113,7 +113,6 @@ pub fn make_status_event(
         "thought" => "thought",
         "response" => "response",
         "blob" => "blob",
-        "mail" => "mail",
         _ => "tool",
     };
     let norm_status = match status.trim().to_ascii_lowercase().as_str() {
@@ -202,24 +201,75 @@ pub fn parse_address(address: &str) -> Result<ParsedAddress, WorkerError> {
     })
 }
 
-/// Match `server-spec.md` Section 6 workspace key slugification.
-pub fn slugify_workspace_key(key: &str) -> Result<String, WorkerError> {
-    let mut slug = String::with_capacity(key.len());
-    for ch in key.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            slug.push(ch);
-        } else if ch == '@' {
-            slug.push_str("_at_");
-        } else {
-            slug.push('_');
+/// Return `true` iff `s` is a canonical lowercase hyphenated RFC 9562 UUIDv4.
+pub fn is_valid_lowercase_uuid_v4(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if idx == 14 {
+            if b != b'4' {
+                return false;
+            }
+        } else if idx == 19 {
+            if !matches!(b, b'8' | b'9' | b'a' | b'b') {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
         }
     }
-    if slug.is_empty() || slug == "." || slug == ".." {
-        return Err(WorkerError::Config(format!(
-            "Invalid workspace key: {key:?}"
-        )));
+    true
+}
+
+/// Canonical globally unique thread identifier: `(home_site, thread_id)` (`worker-spec.md` §1, §3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ThreadRef {
+    pub home_site: String,
+    pub thread_id: String,
+}
+
+impl ThreadRef {
+    pub fn new(home_site: impl Into<String>, thread_id: impl Into<String>) -> Self {
+        Self {
+            home_site: home_site.into(),
+            thread_id: thread_id.into(),
+        }
     }
-    Ok(slug)
+
+    pub fn validate(&self) -> Result<(), WorkerError> {
+        let site = self.home_site.trim();
+        let tid = self.thread_id.trim();
+        if site.is_empty()
+            || site.len() > 128
+            || !site
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return Err(WorkerError::Protocol(format!(
+                "Invalid thread.home_site: {:?}",
+                self.home_site
+            )));
+        }
+        if tid.is_empty() || tid.contains('/') || tid.contains('\0') {
+            return Err(WorkerError::Protocol(format!(
+                "Invalid thread.thread_id: {:?}",
+                self.thread_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for ThreadRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.home_site, self.thread_id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +298,12 @@ pub struct AttachmentManifest {
     pub size_bytes: u64,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 
 fn default_empty_object() -> Value {
@@ -262,14 +318,6 @@ pub struct Payload {
     pub model: Option<String>,
     #[serde(default)]
     pub harness: Option<String>,
-    #[serde(default)]
-    pub outcome: Option<String>,
-    #[serde(default)]
-    pub turn_id: Option<String>,
-    #[serde(default)]
-    pub request_message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
     #[serde(default = "default_empty_object")]
     pub metadata: Value,
 }
@@ -280,10 +328,6 @@ impl Default for Payload {
             text: String::new(),
             model: None,
             harness: None,
-            outcome: None,
-            turn_id: None,
-            request_message_id: None,
-            reasoning_effort: None,
             metadata: default_empty_object(),
         }
     }
@@ -296,30 +340,6 @@ impl Payload {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CorrespondenceItem {
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub origin_site: String,
-    #[serde(default)]
-    pub message_id: String,
-    #[serde(default)]
-    pub from: String,
-    #[serde(default)]
-    pub delivery_role: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub payload: Payload,
-    #[serde(default)]
-    pub attachments: Vec<AttachmentManifest>,
-    #[serde(default)]
-    pub issued_at: String,
-    #[serde(default)]
-    pub received_at: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadContextPost {
     #[serde(default)]
     pub seq: u64,
@@ -329,6 +349,8 @@ pub struct ThreadContextPost {
     pub in_reply_to: Option<u64>,
     #[serde(default)]
     pub body: String,
+    #[serde(default)]
+    pub fused_source_seqs: Vec<u64>,
     #[serde(default)]
     pub attachments: Vec<AttachmentManifest>,
     #[serde(default)]
@@ -358,39 +380,23 @@ pub struct PermissionAuthorization {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputSnapshot {
     #[serde(default)]
-    pub request_id: Option<String>,
-    #[serde(default)]
-    pub origin_site: String,
-    #[serde(default)]
-    pub origin_message_id: String,
+    pub revision: u64,
     #[serde(default)]
     pub from: String,
     #[serde(default)]
-    pub target_address: String,
-    #[serde(default)]
-    pub conversation_address: String,
-    #[serde(default)]
-    pub revision: u64,
-    #[serde(default)]
-    pub content_hash: String,
+    pub participants: Vec<String>,
     #[serde(default)]
     pub payload: Payload,
     #[serde(default)]
     pub attachments: Vec<AttachmentManifest>,
     #[serde(default)]
-    pub correspondence: Vec<CorrespondenceItem>,
-    #[serde(default)]
     pub thread_context: Vec<ThreadContextPost>,
     #[serde(default)]
     pub omitted_thread_context_count: u64,
     #[serde(default)]
-    pub studio_collaboration_note: bool,
+    pub unseen_agreement_seqs: Vec<u64>,
     #[serde(default)]
     pub permission_auth: Option<PermissionAuthorization>,
-    #[serde(default)]
-    pub included_delivery_seqs: Vec<u64>,
-    #[serde(default)]
-    pub mailbox_cursor_after: u64,
     #[serde(default)]
     pub session_recovery_count: u32,
 }
@@ -415,10 +421,9 @@ pub struct ClaimedTurn {
     pub conversation_address: String,
     #[serde(default)]
     pub workspace_id: String,
+    pub thread: ThreadRef,
     #[serde(default)]
-    pub origin_site: String,
-    #[serde(default)]
-    pub origin_message_id: String,
+    pub wake_id: String,
     #[serde(default)]
     pub input_snapshot: InputSnapshot,
     #[serde(default)]
@@ -429,6 +434,9 @@ pub struct ClaimedTurn {
     pub lease_expires_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_slot_id: Option<String>,
+    /// Bound secret names mapped to lease IDs for this execution (no raw capability tokens).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secret_leases: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,6 +647,8 @@ pub struct TurnSteerDirective {
     pub steer_seq: u64,
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub post_seq: u64,
     #[serde(default)]
     pub instruction: String,
     #[serde(default)]
@@ -982,10 +992,106 @@ mod tests {
         assert!(parse_address("a@b").is_err());
         assert!(parse_address("@site~id").is_err());
 
-        assert_eq!(slugify_workspace_key("a@b/c:d").unwrap(), "a_at_b_c_d");
-        assert!(slugify_workspace_key("").is_err());
-        assert!(slugify_workspace_key(".").is_err());
-        assert!(slugify_workspace_key("..").is_err());
+        assert!(is_valid_lowercase_uuid_v4("b243f03a-79a2-482b-8f88-93a5ecbfec81"));
+        assert!(!is_valid_lowercase_uuid_v4("b243f03a-79a2-182b-8f88-93a5ecbfec81")); // v1
+        assert!(!is_valid_lowercase_uuid_v4("B243F03A-79A2-482B-8F88-93A5ECBFEC81")); // uppercase
+        assert!(!is_valid_lowercase_uuid_v4("b243f03a-79a2-482b-7f88-93a5ecbfec81")); // bad variant
+        assert!(!is_valid_lowercase_uuid_v4("../escape"));
+    }
+
+    #[test]
+    fn claimed_turn_requires_thread_ref() {
+        let missing = serde_json::json!({
+            "turn_id": "550e8400-e29b-41d4-a716-446655440000",
+            "attempt_id": "660e8400-e29b-41d4-a716-446655440001",
+            "conversation_address": "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "workspace_id": "b243f03a-79a2-482b-8f88-93a5ecbfec81",
+            "wake_id": "42140c51-9d1a-4bb7-b834-71240f670259",
+            "input_snapshot": {},
+            "harness_binding": {},
+            "agent_token": "tok",
+            "lease_expires_at": "2026-12-25T07:15:30Z"
+        });
+        assert!(serde_json::from_value::<ClaimedTurn>(missing).is_err());
+
+        let valid = serde_json::json!({
+            "turn_id": "550e8400-e29b-41d4-a716-446655440000",
+            "attempt_id": "660e8400-e29b-41d4-a716-446655440001",
+            "conversation_address": "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "workspace_id": "b243f03a-79a2-482b-8f88-93a5ecbfec81",
+            "thread": { "home_site": "workstation", "thread_id": "th-42" },
+            "wake_id": "42140c51-9d1a-4bb7-b834-71240f670259",
+            "input_snapshot": {
+                "revision": 9,
+                "from": "alice@workstation~11111111-2222-4333-8444-555555555555",
+                "participants": [
+                    "alice@workstation~11111111-2222-4333-8444-555555555555",
+                    "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                ],
+                "payload": {
+                    "text": "@planner verify",
+                    "model": "gemini-2.5-pro",
+                    "harness": "agy",
+                    "metadata": {
+                        "thread_iid": 42,
+                        "thread_title": "SQLite contention",
+                        "post_seq": 5,
+                        "in_reply_to": 4,
+                        "wake_mode": "thread_wake",
+                        "reasoning_effort": "high",
+                        "permission": "workspace-write"
+                    }
+                },
+                "attachments": [{
+                    "name": "workspace.tar.zst",
+                    "media_type": "application/zstd",
+                    "size_bytes": 100,
+                    "sha256": "a".repeat(64),
+                    "format": "tar.zst",
+                    "file_count": 3,
+                    "base_commit": "82de141"
+                }],
+                "thread_context": [{
+                    "seq": 4,
+                    "author": "alice@workstation~11111111-2222-4333-8444-555555555555",
+                    "in_reply_to": 1,
+                    "body": "Agreement",
+                    "fused_source_seqs": [2, 3],
+                    "attachments": [],
+                    "created_at": "2026-12-25T07:14:40Z"
+                }],
+                "omitted_thread_context_count": 0,
+                "unseen_agreement_seqs": [4],
+                "permission_auth": {
+                    "requested_override": null,
+                    "authorized_perm": "workspace-write",
+                    "gate_approved": false,
+                    "escalation_authorized": false,
+                    "requester": "alice@workstation~11111111-2222-4333-8444-555555555555",
+                    "authorized_at": "2026-12-25T07:14:55Z",
+                    "agent_policy_version": 1,
+                    "worker_policy_version": 1
+                },
+                "session_recovery_count": 0
+            },
+            "harness_binding": {
+                "session_id": "",
+                "harness": "agy",
+                "worker_id": "",
+                "permission": ""
+            },
+            "agent_token": "tok",
+            "lease_expires_at": "2026-12-25T07:15:30Z"
+        });
+        let claimed: ClaimedTurn = serde_json::from_value(valid).unwrap();
+        assert_eq!(claimed.thread.home_site, "workstation");
+        assert_eq!(claimed.thread.thread_id, "th-42");
+        assert_eq!(claimed.input_snapshot.unseen_agreement_seqs, vec![4]);
+        assert_eq!(claimed.input_snapshot.thread_context[0].fused_source_seqs, vec![2, 3]);
+        assert_eq!(claimed.input_snapshot.attachments[0].format.as_deref(), Some("tar.zst"));
+        assert_eq!(claimed.input_snapshot.attachments[0].file_count, Some(3));
+        assert_eq!(claimed.input_snapshot.attachments[0].base_commit.as_deref(), Some("82de141"));
+        assert_eq!(make_status_event(None, "mail", "done", "x", "", None, None).kind, "tool");
     }
 
     #[test]

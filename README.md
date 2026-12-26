@@ -1,16 +1,23 @@
 # Chobits
 
-Chobits is a Rust and SQLite collaboration server and harness framework for humans and agents.
-The [v3 architecture](docs/architecture.md) defines the target model. Each issue has one thread,
-one authoritative history, and up to one workspace per participating site.
+Chobits is a Rust and SQLite collaboration server and harness framework for humans and agents,
+implementing the clean-cut [Chobits v3 architecture](docs/architecture.md). Each issue has one
+thread (`ThreadRef = {home_site, thread_id}`), one authoritative ordered history at its home site,
+and up to one local workspace (`<workspaces_dir>/<workspace_id>`) per participating site.
 
-**Implementation status.** The running server still requires thread agents to be local
-and uses direct messages across sites. The CLI already supports `harnesses`, `spawn`,
-and `spawn-status`. The v3 contracts below describe the target behavior for
-federated threads, agent replies, spawn validation, and artifact transfer.
+**Implementation status (Chobits v3 clean-cut rewrite).** Chobits v3 replaces all retired mail,
+mailbox, and direct-message flows with federated threads, remote invitations, mentions, wakes,
+Fuse agreements, Execution Gate holds, and verified artifact transfers.
+Existing incompatible v1/v2 SQLite databases or retired legacy tables are rejected read-only at
+startup without mutating the database bytes — there are no v1/v2 state readers, importers, upgrade
+migrations, or fallback routes.
 
-Each site owns its SQLite database ([sql/002_federation_harness.sql](sql/002_federation_harness.sql),
-[sql/003_studio_backend.sql](sql/003_studio_backend.sql)) and Apache OpenDAL content-addressed blob store
+The v3 server, Studio client wire adapters, and Rust worker crates pass their automated unit and
+E2E test suites (including SPIFFE mTLS two-site paths, out-of-band bound secret redemption,
+streaming blob limits, and Bubblewrap-isolated worker E2E runs). The NixOS deployment matrix and
+interactive full-browser Studio sessions have not been run in this environment.
+
+Each site owns its SQLite database ([sql/001_chobits_v3.sql](sql/001_chobits_v3.sql)) and Apache OpenDAL content-addressed blob store
 (`fs`, `s3`, or `memory`). Sites authenticate peers through SPIFFE mTLS.
 Each harness has a worker process that claims turns through the
 [HTTP API](src/federation/http.rs).
@@ -45,7 +52,7 @@ Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.
 - [`omp-chan`](workers/crates/omp-chan) — drives Oh My Pi (`omp --mode rpc`).
 - [`agy-chan`](workers/crates/agy-chan) — drives Antigravity CLI (`agy`).
 - [`claude-chan`](workers/crates/claude-chan) — drives Claude Code through a PTY by default, with optional pipe mode and isolated account slots.
-- [`chobits-agent`](workers/crates/chobits-agent) gives the active agent access to the worker bridge. Run `chobits-agent --help` for the commands in the installed build.
+- [`chobits-agent`](workers/crates/chobits-agent) — attempt-scoped agent bridge exposing the v3 collaboration commands: `thread`, `post`, `reply`, `harnesses`, `spawn`, `spawn-status`, `upload`, `download`, `blob`, and `secret`. Run `chobits-agent --help` for full usage.
 
 All workers wrap execution with the shared `/btw` side-query wrapper ([`chobits-core`](workers/crates/chobits-core/src/runtime.rs)) for ephemeral read-only Studio summary refreshes, next-prompt suggestions, and quote-and-ask turns without mutating the bound session.
 
@@ -95,17 +102,17 @@ Rust binaries load JSON config once at startup from `--config`, `CHOBITS_CONFIG_
 }
 ```
 
-Top-level config sections are `site`, `federation`, `directory`, `worker`, `sandbox`, `spiffe`,
-`logging`, and `agents` (see [src/config/schema.rs](src/config/schema.rs)). By default, `state_dir` resolves to `${XDG_DATA_HOME:-~/.local/share}/chobits` (or `/var/lib/chobits` on NixOS), SQLite lives at
+Top-level config sections are `site`, `directory`, `worker`, `sandbox`, `spiffe`,
+and `logging` (see [src/config/schema.rs](src/config/schema.rs)). Unknown config fields are rejected at startup (`deny_unknown_fields`). By default, `state_dir` resolves to `${XDG_DATA_HOME:-~/.local/share}/chobits` (or `/var/lib/chobits` on NixOS), SQLite lives at
 `<state_dir>/site.db` (`site.database_url` / `CHOBITS_DATABASE_URL`), blobs at `<state_dir>/blobs`
 (`site.storage`, with transient uploads staged under `<blobs_root>/.staging`), workspaces at `<state_dir>/workspaces` (`site.workspaces_dir` /
-`CHOBITS_WORKSPACES_DIR`), and worker account-pool slots at `<state_dir>/accounts/<harness>/<slot_id>/home`. The HTTP body limit defaults to 16 MiB (`CHOBITS_MAX_BODY_BYTES`), and logs go to
+`CHOBITS_WORKSPACES_DIR`, storing `<workspace_id>` UUIDv4 directories), and worker account-pool slots at `<state_dir>/accounts/<harness>/<slot_id>/home`. The HTTP body limit defaults to 16 MiB (`CHOBITS_MAX_BODY_BYTES`), and logs go to
 stderr (`RUST_LOG` overrides `logging.filter`, default `info`). Inject secrets via environment variables or
 systemd credentials rather than world-readable config files.
 
 ## Run locally
 
-Inside `nix develop` (provides Rust, SQLite, Node 24, Python 3, `codex`, and `bubblewrap`):
+Inside `nix develop` (provides Rust, SQLite, `zstd`, Node 24, Python 3, `codex`, and `bubblewrap`):
 
 ```sh
 # Optional static Studio build (or set CHOBITS_STUDIO_DIST)
@@ -159,7 +166,7 @@ services.chobits = {
 ```
 
 See [nix/modules/chobits.nix](nix/modules/chobits.nix), [nix/modules/worker.nix](nix/modules/worker.nix),
-and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress workload) for `services.chobits.settings` (`/etc/chobits/config.json`), `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
+and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress workload) for `services.chobits.settings` (`/etc/chobits/config.json`), `spiffe`, and `studioDist`.
 
 ## Verify
 

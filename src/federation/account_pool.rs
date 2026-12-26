@@ -3,14 +3,14 @@
 
 use crate::federation::FederationEngine;
 use crate::federation::crypto::{
-    attachments_hash, canonical_hash, extract_raw_json_member, recipients_hash,
-    verify_signed_peer_slot_sync_verbatim,
+    canonical_hash, extract_raw_json_member, verify_signed_peer_slot_sync_verbatim,
 };
 use crate::federation::db::{dt_to_ms, parse_json, to_json};
 use crate::federation::directory::UpsertDirectoryResource;
 use crate::federation::peering::is_share_policy_currently_active;
+use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
-    Actor, Address, CorrespondentKind, ENVELOPE_VERSION, FedError, FedResult, HarnessModelSpec,
+    Actor, Address, ResourceKind, PROTOCOL_VERSION, FedError, FedResult, HarnessModelSpec,
     PeerSlotSyncPayload, SignedPeerSlotSync, is_valid_lowercase_uuid, same_account_id,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
@@ -37,7 +37,7 @@ fn dt_to_iso(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-/// Build the canonical resource address `slot-<slot_id>@<origin_site>` for `fed_resource_shares` and `fed_holds`.
+/// Build the canonical resource address `slot-<slot_id>@<origin_site>` for `resource_shares` and `execution_holds`.
 pub fn slot_resource_address(slot_id: &str, origin_site: &str) -> FedResult<Address> {
     Address::new(format!("slot-{slot_id}"), origin_site)
         .map_err(|e| FedError::BadRequest(format!("Invalid slot resource address: {e}")))
@@ -698,6 +698,12 @@ impl AccountPoolRuntime {
         inner.models_by_harness.get(&key).cloned()
     }
 
+    pub(crate) fn has_models_loaded(&self, harness: &str) -> bool {
+        let key = Self::harness_key(harness);
+        let inner = self.inner.lock().unwrap();
+        inner.models_by_harness.contains_key(&key)
+    }
+
     fn enqueue_command(&self, harness: &str, cmd: WorkerAccountCommand) {
         let key = Self::harness_key(harness);
         let notifier = {
@@ -768,7 +774,7 @@ impl FederationEngine {
             "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
                     label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
                     local_policy, team_ids_json, external_policy, created_at, updated_at
-             FROM fed_worker_accounts
+             FROM worker_accounts
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -785,7 +791,7 @@ impl FederationEngine {
         origin_site: &str,
     ) -> FedResult<bool> {
         let health: Option<String> = sqlx::query_scalar(
-            "SELECT health FROM fed_worker_accounts
+            "SELECT health FROM worker_accounts
              WHERE site_id = $1 AND id = $2 AND origin_site = $3",
         )
         .bind(self.site_id())
@@ -833,7 +839,7 @@ impl FederationEngine {
         }
         let rows = sqlx::query(
             "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM fed_resource_shares
+             FROM resource_shares
              WHERE site_id = $1",
         )
         .bind(self.site_id())
@@ -882,8 +888,8 @@ impl FederationEngine {
         for tid in team_ids {
             let member_addrs: Vec<String> = sqlx::query_scalar(
                 "SELECT m.address
-                 FROM studio_team_members m
-                 JOIN studio_teams t ON t.id = m.team_id
+                 FROM team_members m
+                 JOIN teams t ON t.id = m.team_id
                  WHERE t.site_id = $1 AND t.id = $2",
             )
             .bind(self.site_id())
@@ -989,7 +995,7 @@ impl FederationEngine {
             }
             let delegation: Option<String> = sqlx::query_scalar(
                 "SELECT custodian_address
-                 FROM fed_worker_account_delegations
+                 FROM worker_account_delegations
                  WHERE site_id = $1 AND slot_id = $2 AND peer_site_id = $3",
             )
             .bind(self.site_id())
@@ -1043,7 +1049,7 @@ impl FederationEngine {
             "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
                     label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
                     local_policy, team_ids_json, external_policy, created_at, updated_at
-             FROM fed_worker_accounts
+             FROM worker_accounts
              WHERE site_id = $1
                AND origin_site = $2
                AND (worker_address = $3 OR LOWER(harness) = LOWER($4))
@@ -1218,9 +1224,9 @@ impl FederationEngine {
             return Ok(OutboundSlotDecision::NoSlotContext);
         }
 
-        // Look up cached `accountSlotId` for `remote_target` in `fed_directory_resources`.
+        // Look up cached `accountSlotId` for `remote_target` in `directory_resources`.
         let slot_id_opt: Option<String> = sqlx::query_scalar::<_, String>(
-            "SELECT capabilities FROM fed_directory_resources
+            "SELECT capabilities FROM directory_resources
              WHERE site_id = $1 AND address = $2",
         )
         .bind(self.site_id())
@@ -1273,8 +1279,8 @@ impl FederationEngine {
     ) -> FedResult<HashMap<String, usize>> {
         let rows = sqlx::query(
             "SELECT sa.account_slot_id, COUNT(*)
-             FROM fed_turns t
-             JOIN studio_agents sa
+             FROM turns t
+             JOIN agents sa
                ON sa.site_id = t.site_id AND sa.address = t.conversation_address
              WHERE t.site_id = $1
                AND sa.account_slot_id <> ''
@@ -1297,7 +1303,7 @@ impl FederationEngine {
     ) -> FedResult<HashMap<String, usize>> {
         let rows = sqlx::query(
             "SELECT account_slot_id, COUNT(*)
-             FROM studio_agents
+             FROM agents
              WHERE site_id = $1 AND archived = 0 AND account_slot_id <> ''
              GROUP BY account_slot_id",
         )
@@ -1318,7 +1324,7 @@ impl FederationEngine {
     ) -> FedResult<Vec<SlotPeerDelegationDto>> {
         let rows = sqlx::query(
             "SELECT peer_site_id, custodian_address
-             FROM fed_worker_account_delegations
+             FROM worker_account_delegations
              WHERE site_id = $1 AND slot_id = $2
              ORDER BY peer_site_id ASC",
         )
@@ -1425,7 +1431,7 @@ impl FederationEngine {
             )));
         }
         let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM fed_users WHERE site_id = $1 AND archived = 0",
+            "SELECT address FROM users WHERE site_id = $1 AND archived = 0",
         )
         .bind(self.site_id())
         .fetch_all(&mut *conn)
@@ -1452,7 +1458,7 @@ impl FederationEngine {
     ) -> FedResult<Option<StudioTeamDto>> {
         let Some(row) = sqlx::query(
             "SELECT id, site_id, name, description, creator_address, created_at, updated_at
-             FROM studio_teams
+             FROM teams
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -1466,7 +1472,7 @@ impl FederationEngine {
         let creator_address: String = row.get(4);
         let member_rows = sqlx::query(
             "SELECT address, role, added_at
-             FROM studio_team_members
+             FROM team_members
              WHERE team_id = $1
              ORDER BY added_at ASC, address ASC",
         )
@@ -1517,7 +1523,7 @@ impl FederationEngine {
         let mut conn = self.db.pool().acquire().await?;
         let is_admin = self.is_site_admin_tx(&mut conn, viewer).await?;
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM studio_teams WHERE site_id = $1 ORDER BY name ASC",
+            "SELECT id FROM teams WHERE site_id = $1 ORDER BY name ASC",
         )
         .bind(self.site_id())
         .fetch_all(&mut *conn)
@@ -1556,7 +1562,7 @@ impl FederationEngine {
         let is_admin = self.is_site_admin_tx(&mut tx, actor).await?;
 
         let dup: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM studio_teams WHERE site_id = $1 AND LOWER(name) = LOWER($2)",
+            "SELECT COUNT(*) FROM teams WHERE site_id = $1 AND LOWER(name) = LOWER($2)",
         )
         .bind(self.site_id())
         .bind(name)
@@ -1570,7 +1576,7 @@ impl FederationEngine {
         }
 
         sqlx::query(
-            "INSERT INTO studio_teams (id, site_id, name, description, creator_address, created_at, updated_at)
+            "INSERT INTO teams (id, site_id, name, description, creator_address, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $6)",
         )
         .bind(&team_id)
@@ -1583,7 +1589,7 @@ impl FederationEngine {
         .await?;
 
         sqlx::query(
-            "INSERT INTO studio_team_members (team_id, address, role, added_at)
+            "INSERT INTO team_members (team_id, address, role, added_at)
              VALUES ($1, $2, 'admin', $3)",
         )
         .bind(&team_id)
@@ -1604,7 +1610,7 @@ impl FederationEngine {
             }
             seen_members.push(resolved.clone());
             sqlx::query(
-                "INSERT INTO studio_team_members (team_id, address, role, added_at)
+                "INSERT INTO team_members (team_id, address, role, added_at)
                  VALUES ($1, $2, 'member', $3)",
             )
             .bind(&team_id)
@@ -1620,7 +1626,13 @@ impl FederationEngine {
             .ok_or_else(|| FedError::Internal(anyhow::anyhow!("Created team missing")))?;
         tx.commit().await?;
 
-        self.publish_studio_event("teams_updated", None, None, &json!({ "teamId": team.id }));
+        self.publish_studio_event_with_audience(
+            "teams_updated",
+            None,
+            None,
+            &json!({ "teamId": team.id }),
+            EventAudience::Team(team.id.clone()),
+        );
         Ok(team)
     }
 
@@ -1657,7 +1669,7 @@ impl FederationEngine {
                 }
                 if !t.eq_ignore_ascii_case(&existing.name) {
                     let dup: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM studio_teams
+                        "SELECT COUNT(*) FROM teams
                          WHERE site_id = $1 AND LOWER(name) = LOWER($2) AND id <> $3",
                     )
                     .bind(self.site_id())
@@ -1680,7 +1692,7 @@ impl FederationEngine {
         let now = now_iso();
 
         sqlx::query(
-            "UPDATE studio_teams SET name = $3, description = $4, updated_at = $5
+            "UPDATE teams SET name = $3, description = $4, updated_at = $5
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -1697,7 +1709,13 @@ impl FederationEngine {
             .ok_or_else(|| FedError::NotFound(format!("Team '{team_id}' not found")))?;
         tx.commit().await?;
 
-        self.publish_studio_event("teams_updated", None, None, &json!({ "teamId": updated.id }));
+        self.publish_studio_event_with_audience(
+            "teams_updated",
+            None,
+            None,
+            &json!({ "teamId": updated.id }),
+            EventAudience::Team(updated.id.clone()),
+        );
         Ok(updated)
     }
 
@@ -1719,15 +1737,15 @@ impl FederationEngine {
             ));
         }
 
-        sqlx::query("DELETE FROM studio_teams WHERE site_id = $1 AND id = $2")
+        sqlx::query("DELETE FROM teams WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(team_id)
             .execute(&mut *tx)
             .await?;
 
-        // Clean deleted team_id out of any local fed_worker_accounts.team_ids_json.
+        // Clean deleted team_id out of any local worker_accounts.team_ids_json.
         let slot_rows = sqlx::query(
-            "SELECT id, team_ids_json FROM fed_worker_accounts WHERE site_id = $1",
+            "SELECT id, team_ids_json FROM worker_accounts WHERE site_id = $1",
         )
         .bind(self.site_id())
         .fetch_all(&mut *tx)
@@ -1741,7 +1759,7 @@ impl FederationEngine {
             tids.retain(|t| t != team_id);
             if tids.len() != before {
                 sqlx::query(
-                    "UPDATE fed_worker_accounts SET team_ids_json = $3, updated_at = $4
+                    "UPDATE worker_accounts SET team_ids_json = $3, updated_at = $4
                      WHERE site_id = $1 AND id = $2",
                 )
                 .bind(self.site_id())
@@ -1754,8 +1772,20 @@ impl FederationEngine {
         }
         tx.commit().await?;
 
-        self.publish_studio_event("teams_updated", None, None, &json!({ "deletedTeamId": team_id }));
-        self.publish_studio_event("worker_accounts_updated", None, None, &json!({}));
+        self.publish_studio_event_with_audience(
+            "teams_updated",
+            None,
+            None,
+            &json!({ "deletedTeamId": team_id }),
+            EventAudience::SiteAdmins,
+        );
+        self.publish_studio_event_with_audience(
+            "worker_accounts_updated",
+            None,
+            None,
+            &json!({}),
+            EventAudience::SiteAdmins,
+        );
         Ok(json!({ "deleted": true }))
     }
 
@@ -1801,7 +1831,7 @@ impl FederationEngine {
 
         // Remove any prior row matching same_account_id (in case of rename) and upsert canonical address.
         let prev_addrs: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM studio_team_members WHERE team_id = $1",
+            "SELECT address FROM team_members WHERE team_id = $1",
         )
         .bind(team_id)
         .fetch_all(&mut *tx)
@@ -1812,7 +1842,7 @@ impl FederationEngine {
                 && prev != resolved.as_canonical()
             {
                 sqlx::query(
-                    "DELETE FROM studio_team_members WHERE team_id = $1 AND address = $2",
+                    "DELETE FROM team_members WHERE team_id = $1 AND address = $2",
                 )
                 .bind(team_id)
                 .bind(&prev)
@@ -1822,7 +1852,7 @@ impl FederationEngine {
         }
 
         sqlx::query(
-            "INSERT INTO studio_team_members (team_id, address, role, added_at)
+            "INSERT INTO team_members (team_id, address, role, added_at)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (team_id, address) DO UPDATE SET role = excluded.role",
         )
@@ -1833,7 +1863,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query("UPDATE studio_teams SET updated_at = $3 WHERE site_id = $1 AND id = $2")
+        sqlx::query("UPDATE teams SET updated_at = $3 WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(team_id)
             .bind(&now)
@@ -1846,8 +1876,20 @@ impl FederationEngine {
             .ok_or_else(|| FedError::NotFound(format!("Team '{team_id}' not found")))?;
         tx.commit().await?;
 
-        self.publish_studio_event("teams_updated", None, None, &json!({ "teamId": updated.id }));
-        self.publish_studio_event("worker_accounts_updated", None, None, &json!({}));
+        self.publish_studio_event_with_audience(
+            "teams_updated",
+            None,
+            None,
+            &json!({ "teamId": updated.id }),
+            EventAudience::Team(updated.id.clone()),
+        );
+        self.publish_studio_event_with_audience(
+            "worker_accounts_updated",
+            None,
+            None,
+            &json!({}),
+            EventAudience::Team(updated.id.clone()),
+        );
         Ok(updated)
     }
 
@@ -1878,7 +1920,7 @@ impl FederationEngine {
         }
 
         let member_addrs: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM studio_team_members WHERE team_id = $1",
+            "SELECT address FROM team_members WHERE team_id = $1",
         )
         .bind(team_id)
         .fetch_all(&mut *tx)
@@ -1888,7 +1930,7 @@ impl FederationEngine {
                 && same_account_id(&parsed, &target_addr)
             {
                 sqlx::query(
-                    "DELETE FROM studio_team_members WHERE team_id = $1 AND address = $2",
+                    "DELETE FROM team_members WHERE team_id = $1 AND address = $2",
                 )
                 .bind(team_id)
                 .bind(&stored)
@@ -1897,7 +1939,7 @@ impl FederationEngine {
             }
         }
         let now = now_iso();
-        sqlx::query("UPDATE studio_teams SET updated_at = $3 WHERE site_id = $1 AND id = $2")
+        sqlx::query("UPDATE teams SET updated_at = $3 WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(team_id)
             .bind(&now)
@@ -1910,8 +1952,20 @@ impl FederationEngine {
             .ok_or_else(|| FedError::NotFound(format!("Team '{team_id}' not found")))?;
         tx.commit().await?;
 
-        self.publish_studio_event("teams_updated", None, None, &json!({ "teamId": updated.id }));
-        self.publish_studio_event("worker_accounts_updated", None, None, &json!({}));
+        self.publish_studio_event_with_audience(
+            "teams_updated",
+            None,
+            None,
+            &json!({ "teamId": updated.id }),
+            EventAudience::Team(updated.id.clone()),
+        );
+        self.publish_studio_event_with_audience(
+            "worker_accounts_updated",
+            None,
+            None,
+            &json!({}),
+            EventAudience::Team(updated.id.clone()),
+        );
         Ok(updated)
     }
 
@@ -1938,7 +1992,7 @@ impl FederationEngine {
             "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
                     label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
                     local_policy, team_ids_json, external_policy, created_at, updated_at
-             FROM fed_worker_accounts
+             FROM worker_accounts
              WHERE site_id = $1
              ORDER BY created_at ASC, id ASC",
         )
@@ -2049,7 +2103,7 @@ impl FederationEngine {
                     continue;
                 }
                 let exists: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM studio_teams WHERE site_id = $1 AND id = $2",
+                    "SELECT COUNT(*) FROM teams WHERE site_id = $1 AND id = $2",
                 )
                 .bind(self.site_id())
                 .bind(&t)
@@ -2122,7 +2176,7 @@ impl FederationEngine {
 
             // Persist delegations table.
             sqlx::query(
-                "DELETE FROM fed_worker_account_delegations WHERE site_id = $1 AND slot_id = $2",
+                "DELETE FROM worker_account_delegations WHERE site_id = $1 AND slot_id = $2",
             )
             .bind(self.site_id())
             .bind(slot_id)
@@ -2132,7 +2186,7 @@ impl FederationEngine {
             if next_external_policy == "share_control" {
                 for (ps, cust) in &next_by_site {
                     sqlx::query(
-                        "INSERT INTO fed_worker_account_delegations
+                        "INSERT INTO worker_account_delegations
                             (site_id, slot_id, peer_site_id, custodian_address, created_at, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $5)",
                     )
@@ -2161,7 +2215,7 @@ impl FederationEngine {
         }
 
         sqlx::query(
-            "UPDATE fed_worker_accounts
+            "UPDATE worker_accounts
              SET label = $3,
                  local_policy = $4,
                  team_ids_json = $5,
@@ -2214,11 +2268,17 @@ impl FederationEngine {
             }
         }
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_accounts_updated",
             None,
             None,
             &json!({ "slotId": dto.id }),
+            EventAudience::WorkerAccount {
+                owner: dto.owner_address.clone(),
+                custodian: dto.custodian_address.clone(),
+                local_policy: dto.local_policy.clone(),
+                team_ids: dto.team_ids.clone(),
+            },
         );
         Ok(dto)
     }
@@ -2258,7 +2318,7 @@ impl FederationEngine {
         }
 
         sqlx::query(
-            "UPDATE fed_worker_accounts
+            "UPDATE worker_accounts
              SET health = 'logged_out',
                  remaining_pct = 0.0,
                  reset_at = NULL,
@@ -2274,7 +2334,7 @@ impl FederationEngine {
 
         let delegations = self.load_slot_delegations_tx(&mut tx, slot_id).await?;
         sqlx::query(
-            "DELETE FROM fed_worker_account_delegations WHERE site_id = $1 AND slot_id = $2",
+            "DELETE FROM worker_account_delegations WHERE site_id = $1 AND slot_id = $2",
         )
         .bind(self.site_id())
         .bind(slot_id)
@@ -2283,7 +2343,7 @@ impl FederationEngine {
 
         // Cancel queued turns and pending requests for agents bound to this slot.
         let bound_agents: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM studio_agents WHERE site_id = $1 AND account_slot_id = $2",
+            "SELECT address FROM agents WHERE site_id = $1 AND account_slot_id = $2",
         )
         .bind(self.site_id())
         .bind(slot_id)
@@ -2292,7 +2352,7 @@ impl FederationEngine {
         let now_ms = dt_to_ms(now);
         for agent_addr in bound_agents {
             let queued_turns: Vec<String> = sqlx::query_scalar(
-                "SELECT id FROM fed_turns
+                "SELECT id FROM turns
                  WHERE site_id = $1 AND conversation_address = $2 AND status = 'queued'",
             )
             .bind(self.site_id())
@@ -2301,7 +2361,7 @@ impl FederationEngine {
             .await?;
             for tid in queued_turns {
                 sqlx::query(
-                    "UPDATE fed_turns
+                    "UPDATE turns
                      SET status = 'cancelled',
                          cancel_reason = 'Bound account slot logged out',
                          outcome_summary = 'Bound account slot logged out',
@@ -2319,7 +2379,7 @@ impl FederationEngine {
         // Invalidate pending borrow holds for this slot.
         let slot_res = slot_resource_address(slot_id, self.site_id())?;
         sqlx::query(
-            "UPDATE fed_holds
+            "UPDATE execution_holds
              SET status = 'invalidated', decided_by = $3, decided_at = $4
              WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
         )
@@ -2373,11 +2433,17 @@ impl FederationEngine {
             }
         }
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_accounts_updated",
             None,
             None,
             &json!({ "slotId": dto.id }),
+            EventAudience::WorkerAccount {
+                owner: dto.owner_address.clone(),
+                custodian: dto.custodian_address.clone(),
+                local_policy: dto.local_policy.clone(),
+                team_ids: dto.team_ids.clone(),
+            },
         );
         Ok(dto)
     }
@@ -2472,10 +2538,9 @@ impl FederationEngine {
 
         // Deduplicate existing pending borrow hold from this requester for this slot.
         let existing_holds = sqlx::query(
-            "SELECT h.id, m.sender
-             FROM fed_holds h
-             JOIN studio_hold_meta m ON m.hold_id = h.id
-             WHERE h.site_id = $1 AND h.target_address = $2 AND h.status = 'pending'",
+            "SELECT id, requester_address
+             FROM execution_holds
+             WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
         )
         .bind(self.site_id())
         .bind(&slot_res_canon)
@@ -2513,7 +2578,7 @@ impl FederationEngine {
             });
 
         let hold_id = Uuid::new_v4().hyphenated().to_string();
-        let message_id = format!("slot-borrow-{}", Uuid::new_v4().simple());
+        let wake_id = Uuid::new_v4().hyphenated().to_string();
         let content_hash = canonical_hash(&json!({
             "kind": "account-borrow",
             "requester": actor.address.as_canonical(),
@@ -2521,51 +2586,51 @@ impl FederationEngine {
             "reason": hold_reason,
         }))
         .map_err(FedError::Internal)?;
-        let recip_hash = recipients_hash(std::slice::from_ref(&slot_res), &[])?;
-        let att_hash = attachments_hash(&[])?;
         let approvers_json = to_json(&vec![approver.as_canonical()])?;
+        let dummy_membership = format!("slot-borrow-{}", slot.id);
 
         sqlx::query(
-            "INSERT INTO fed_holds
-                (id, site_id, direction, origin_site, message_id, delivery_seq,
-                 pending_request_id, target_address, revision, authorized_content_hash,
-                 recipients_hash, attachments_hash, manual_hold, thread_id, thread_post_seq,
-                 expires_at, reason, status, created_at)
-             VALUES ($1, $2, 'inbound', $2, $3, NULL, NULL, $4, 1, $5, $6, $7, 0, NULL, NULL, NULL, $8, 'pending', $9)",
+            "INSERT INTO thread_wakes (
+                wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+                executing_site, wake_mode, requester_address, hop_depth, request_payload_json,
+                authorized_input_hash, permission_auth_json, status, created_at, updated_at
+             ) VALUES ($1, $2, $2, '_slot_borrow', $3, $4, $2, 'thread_wake', $5, 0, '{}', $6, '{}', 'held', $7, $7)",
         )
-        .bind(&hold_id)
+        .bind(&wake_id)
         .bind(self.site_id())
-        .bind(&message_id)
+        .bind(&dummy_membership)
         .bind(&slot_res_canon)
+        .bind(actor.address.as_canonical())
         .bind(&content_hash)
-        .bind(&recip_hash)
-        .bind(&att_hash)
-        .bind(&hold_reason)
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
 
         sqlx::query(
-            "INSERT INTO studio_hold_meta
-                (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
-                 sender_site, recipient, recipient_harness, recipient_site, scope,
-                 payload_preview, attachment_paths_json, approvers_json)
-             VALUES ($1, '', NULL, NULL, $2, '', $3, $4, $5, $6, 'account-borrow', $7, '[]', $8)",
+            "INSERT INTO execution_holds (
+                id, site_id, wake_id, home_site, thread_id, trigger_post_seq,
+                target_membership_id, target_address, requester_address,
+                authorized_input_hash, permission_ceiling, approvers_json,
+                reason, payload_preview, attachments_json, status, created_at
+             ) VALUES ($1, $2, $3, $2, '_slot_borrow', NULL, $4, $5, $6, $7, 'read-only', $8, $9, $10, '[]', 'pending', $11)",
         )
         .bind(&hold_id)
-        .bind(actor.address.as_canonical())
-        .bind(&actor.address.site)
+        .bind(self.site_id())
+        .bind(&wake_id)
+        .bind(&dummy_membership)
         .bind(&slot_res_canon)
-        .bind(&slot.harness)
-        .bind(&slot.origin_site)
-        .bind(&payload_preview)
+        .bind(actor.address.as_canonical())
+        .bind(&content_hash)
         .bind(&approvers_json)
+        .bind(&hold_reason)
+        .bind(&payload_preview)
+        .bind(now_ms)
         .execute(&mut *tx)
         .await?;
 
         tx.commit().await?;
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "hold_created",
             None,
             None,
@@ -2574,6 +2639,10 @@ impl FederationEngine {
                 "scope": "account-borrow",
                 "resourceAddress": slot_res_canon,
             }),
+            EventAudience::users_or_admin(vec![
+                actor.address.as_canonical(),
+                approver.as_canonical(),
+            ]),
         );
 
         Ok(json!({
@@ -2606,15 +2675,21 @@ impl FederationEngine {
             )));
         }
 
-        // Resolve harness for the local worker (supports registered workers, worker_entries, or bare harness name).
+        // Resolve harness for the local worker (supports supervised workers or bare harness name).
         let workers = self.worker_supervisor_snapshot().await;
-        let harness = match self
-            .resolve_local_worker_spec(&worker_addr.as_canonical(), workers.as_ref())
-            .await
-        {
-            Ok(w) => w.harness,
-            Err(_) => worker_addr.short_name().to_ascii_lowercase(),
-        };
+        let harness: String = workers
+            .as_ref()
+            .and_then(|snap| {
+                let target = worker_addr.short_name();
+                snap.workers
+                    .iter()
+                    .find(|w| {
+                        w.name.eq_ignore_ascii_case(target)
+                            || w.harness.eq_ignore_ascii_case(target)
+                    })
+                    .map(|w| w.harness.clone())
+            })
+            .unwrap_or_else(|| worker_addr.short_name().to_ascii_lowercase());
 
         let explicit_label = req
             .label
@@ -2776,11 +2851,12 @@ impl FederationEngine {
         };
 
         for exp in expired_events {
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&exp).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![exp.creator_address.clone()]),
             );
         }
 
@@ -2796,11 +2872,12 @@ impl FederationEngine {
             },
         );
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_login_updated",
             None,
             None,
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
+            EventAudience::users_or_admin(vec![dto.creator_address.clone()]),
         );
         Ok(dto)
     }
@@ -2832,11 +2909,12 @@ impl FederationEngine {
             (sess.to_dto(), expired)
         };
         for exp in expired_events {
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&exp).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![exp.creator_address.clone()]),
             );
         }
         Ok(dto)
@@ -2911,11 +2989,12 @@ impl FederationEngine {
             (sess.harness.clone(), sess.to_dto(), expired)
         };
         for exp in expired_events {
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&exp).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![exp.creator_address.clone()]),
             );
         }
 
@@ -2927,11 +3006,12 @@ impl FederationEngine {
                 confirm: req.confirm,
             },
         );
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_login_updated",
             None,
             None,
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
+            EventAudience::users_or_admin(vec![dto.creator_address.clone()]),
         );
         Ok(dto)
     }
@@ -2969,11 +3049,12 @@ impl FederationEngine {
             (sess.harness.clone(), was_active, sess.to_dto(), expired)
         };
         for exp in expired_events {
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&exp).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![exp.creator_address.clone()]),
             );
         }
         if should_enqueue {
@@ -2983,11 +3064,12 @@ impl FederationEngine {
                     login_id: login_id.to_owned(),
                 },
             );
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&dto).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![dto.creator_address.clone()]),
             );
         }
         Ok(dto)
@@ -3012,11 +3094,12 @@ impl FederationEngine {
             AccountPoolRuntime::expire_stale_sessions_locked(&mut inner, Utc::now())
         };
         for exp in expired_events {
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&exp).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![exp.creator_address.clone()]),
             );
         }
 
@@ -3097,11 +3180,12 @@ impl FederationEngine {
             (sess.cancel_requested || !sess.is_active(), sess.to_dto())
         };
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_login_updated",
             None,
             None,
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
+            EventAudience::users_or_admin(vec![dto.creator_address.clone()]),
         );
         Ok(WorkerLoginSnapshotResponse { cancel_requested })
     }
@@ -3140,11 +3224,12 @@ impl FederationEngine {
                     snapshot.to_dto()
                 }
             };
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_login_updated",
                 None,
                 None,
                 &serde_json::to_value(&dto).unwrap_or(Value::Null),
+                EventAudience::users_or_admin(vec![dto.creator_address.clone()]),
             );
             return Ok(WorkerLoginCompleteResponse {
                 ok: true,
@@ -3202,7 +3287,7 @@ impl FederationEngine {
         if !fingerprint.is_empty() {
             let existing_rows = sqlx::query(
                 "SELECT id, owner_address, label
-                 FROM fed_worker_accounts
+                 FROM worker_accounts
                  WHERE site_id = $1
                    AND origin_site = $1
                    AND LOWER(harness) = LOWER($2)
@@ -3238,11 +3323,12 @@ impl FederationEngine {
                             snapshot.to_dto()
                         }
                     };
-                    self.publish_studio_event(
+                    self.publish_studio_event_with_audience(
                         "worker_login_updated",
                         None,
                         None,
                         &serde_json::to_value(&dto).unwrap_or(Value::Null),
+                        EventAudience::users_or_admin(vec![dto.creator_address.clone()]),
                     );
                     return Ok(WorkerLoginCompleteResponse {
                         ok: false,
@@ -3256,7 +3342,7 @@ impl FederationEngine {
         if snapshot.is_relogin {
             if !balance_measured && matches!(health.as_str(), "loading" | "unavailable") {
                 sqlx::query(
-                    "UPDATE fed_worker_accounts
+                    "UPDATE worker_accounts
                      SET label = $3,
                          account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
                          health = $5,
@@ -3275,7 +3361,7 @@ impl FederationEngine {
                 .await?;
             } else if balance_measured || health != "ready" {
                 sqlx::query(
-                    "UPDATE fed_worker_accounts
+                    "UPDATE worker_accounts
                      SET label = $3,
                          account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
                          health = $5,
@@ -3299,7 +3385,7 @@ impl FederationEngine {
             } else {
                 // Unmeasured relogin: recover from non-ready states without wiping an active measured balance.
                 sqlx::query(
-                    "UPDATE fed_worker_accounts
+                    "UPDATE worker_accounts
                      SET label = $3,
                          account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
                          health = CASE WHEN health IN ('auth_expired', 'logged_out', 'loading', 'unavailable') THEN 'ready' ELSE health END,
@@ -3326,7 +3412,7 @@ impl FederationEngine {
                 _ => "[]".to_owned(),
             };
             sqlx::query(
-                "INSERT INTO fed_worker_accounts
+                "INSERT INTO worker_accounts
                     (id, site_id, origin_site, worker_address, harness, owner_address,
                      custodian_address, label, account_fingerprint, health, remaining_pct,
                      reset_at, quota_hint, local_policy, team_ids_json, external_policy,
@@ -3411,17 +3497,24 @@ impl FederationEngine {
             }
         }
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_login_updated",
             None,
             None,
             &serde_json::to_value(&session_dto).unwrap_or(Value::Null),
+            EventAudience::users_or_admin(vec![session_dto.creator_address.clone()]),
         );
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_accounts_updated",
             None,
             None,
             &json!({ "slotId": slot_dto.id }),
+            EventAudience::WorkerAccount {
+                owner: slot_dto.owner_address.clone(),
+                custodian: slot_dto.custodian_address.clone(),
+                local_policy: slot_dto.local_policy.clone(),
+                team_ids: slot_dto.team_ids.clone(),
+            },
         );
 
         Ok(WorkerLoginCompleteResponse {
@@ -3468,7 +3561,7 @@ impl FederationEngine {
                 // Unmeasured loading/unavailable report: preserve existing remaining_pct/reset_at
                 // while updating health and diagnostic hint so admins can fix without losing quota history.
                 let res = sqlx::query(
-                    "UPDATE fed_worker_accounts
+                    "UPDATE worker_accounts
                      SET health = $3,
                          quota_hint = COALESCE($4, quota_hint),
                          updated_at = $5
@@ -3535,7 +3628,7 @@ impl FederationEngine {
                     existing.reset_at.clone()
                 };
                 let res = sqlx::query(
-                    "UPDATE fed_worker_accounts
+                    "UPDATE worker_accounts
                      SET remaining_pct = $3,
                          reset_at = $4,
                          health = 'ready',
@@ -3567,7 +3660,7 @@ impl FederationEngine {
 
             let pct = rep.remaining_pct.clamp(0.0, 100.0);
             let res = sqlx::query(
-                "UPDATE fed_worker_accounts
+                "UPDATE worker_accounts
                  SET remaining_pct = $3,
                      reset_at = $4,
                      quota_hint = CASE
@@ -3610,7 +3703,13 @@ impl FederationEngine {
         tx.commit().await?;
 
         if updated > 0 {
-            self.publish_studio_event("worker_accounts_updated", None, None, &json!({}));
+            self.publish_studio_event_with_audience(
+                "worker_accounts_updated",
+                None,
+                None,
+                &json!({}),
+                EventAudience::SiteAdmins,
+            );
             for (slot, delegs) in sync_targets {
                 for d in delegs {
                     if let Err(err) = self
@@ -3714,10 +3813,10 @@ impl FederationEngine {
 
         let models_json = serde_json::to_value(&sanitized_models).unwrap_or_else(|_| json!([]));
         let corr_rows = sqlx::query(
-            "SELECT address, description, capabilities, published, hold_inbound, last_harness
-             FROM fed_correspondents
-             WHERE site_id = $1 AND parent_service_address IS NULL
-               AND kind = 'service' AND archived = 0",
+            "SELECT address, description, capabilities, 1 AS published, 0 AS hold_inbound, NULL AS last_harness
+             FROM directory_resources
+             WHERE site_id = $1 AND resource_site = $1
+               AND kind = 'service' AND blocked = 0",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
@@ -3757,9 +3856,9 @@ impl FederationEngine {
                     obj.insert("workerModelsDefault".to_owned(), Value::Bool(true));
                 }
             }
-            self.register_correspondent(
+            self.publish_local_resource(
                 &addr,
-                CorrespondentKind::Service,
+                ResourceKind::Service,
                 &description,
                 caps,
                 published,
@@ -3774,7 +3873,7 @@ impl FederationEngine {
         {
             let mut tx = self.db.begin_write().await?;
             let slot_ids: Vec<String> = sqlx::query_scalar(
-                "SELECT id FROM fed_worker_accounts
+                "SELECT id FROM worker_accounts
                  WHERE site_id = $1 AND origin_site = $1
                    AND LOWER(harness) = LOWER($2)
                    AND external_policy = 'share_control'
@@ -3802,11 +3901,12 @@ impl FederationEngine {
             }
         }
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_resources_updated",
             None,
             None,
             &json!({ "harness": harness }),
+            EventAudience::PublicSite,
         );
 
         Ok(json!({ "updated": updated.max(1) }))
@@ -3838,7 +3938,7 @@ impl FederationEngine {
             .harness_models(&slot.harness)
             .unwrap_or((None, Vec::new()));
         let payload = PeerSlotSyncPayload {
-            version: ENVELOPE_VERSION,
+            version: PROTOCOL_VERSION,
             action_id: Uuid::new_v4(),
             origin_site: self.site_id().to_owned(),
             target_site: target_site.to_owned(),
@@ -3952,7 +4052,7 @@ impl FederationEngine {
         match payload.action.as_str() {
             "revoke" => {
                 sqlx::query(
-                    "DELETE FROM fed_worker_accounts
+                    "DELETE FROM worker_accounts
                      WHERE site_id = $1 AND id = $2 AND origin_site = $3",
                 )
                 .bind(self.site_id())
@@ -3962,7 +4062,7 @@ impl FederationEngine {
                 .await?;
 
                 sqlx::query(
-                    "DELETE FROM fed_resource_shares
+                    "DELETE FROM resource_shares
                      WHERE site_id = $1 AND resource_address = $2",
                 )
                 .bind(self.site_id())
@@ -3971,7 +4071,7 @@ impl FederationEngine {
                 .await?;
 
                 sqlx::query(
-                    "UPDATE fed_holds
+                    "UPDATE execution_holds
                      SET status = 'invalidated', decided_by = 'peer-revoke', decided_at = $3
                      WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
                 )
@@ -4018,7 +4118,7 @@ impl FederationEngine {
                 };
 
                 sqlx::query(
-                    "INSERT INTO fed_worker_accounts
+                    "INSERT INTO worker_accounts
                         (id, site_id, origin_site, worker_address, harness, owner_address,
                          custodian_address, label, account_fingerprint, health, remaining_pct,
                          reset_at, quota_hint, local_policy, team_ids_json, external_policy,
@@ -4064,7 +4164,7 @@ impl FederationEngine {
                     && w_addr.site == payload.origin_site
                 {
                     let existing_dir = sqlx::query(
-                        "SELECT description, capabilities FROM fed_directory_resources
+                        "SELECT description, capabilities FROM directory_resources
                          WHERE site_id = $1 AND address = $2",
                     )
                     .bind(self.site_id())
@@ -4102,7 +4202,7 @@ impl FederationEngine {
                             &UpsertDirectoryResource {
                                 address: w_addr,
                                 site_id: payload.origin_site.clone(),
-                                kind: CorrespondentKind::Service,
+                                kind: ResourceKind::Service,
                                 description: desc,
                                 capabilities: caps,
                                 site_endpoint: pinned.endpoint.clone(),
@@ -4122,18 +4222,20 @@ impl FederationEngine {
         let has_peer_models = !payload.models.is_empty() || payload.action == "upsert";
         tx.commit().await?;
 
-        self.publish_studio_event(
+        self.publish_studio_event_with_audience(
             "worker_accounts_updated",
             None,
             None,
             &json!({ "slotId": payload.slot_id, "action": payload.action }),
+            EventAudience::SiteAdmins,
         );
         if has_peer_models {
-            self.publish_studio_event(
+            self.publish_studio_event_with_audience(
                 "worker_resources_updated",
                 None,
                 None,
                 &json!({ "site": payload.origin_site, "harness": payload.harness }),
+                EventAudience::PublicSite,
             );
         }
         Ok(json!({ "ok": true, "slot_id": payload.slot_id, "action": payload.action }))

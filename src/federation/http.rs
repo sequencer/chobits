@@ -1,45 +1,49 @@
-//! HTTP API router for the Chobits Federation Agent Framework (`/fed/v1/*`, `docs/server-spec.md` §2.1, §2.3, §9).
+//! Clean-cut Chobits v3 HTTP API routers (`/fed/v1/*`, `/admin/v1/*`).
 //!
-//! All external actors (Studio browser, approval bridge, peer Chobits sites, and worker
-//! adapters `chobits-codex` / `chobits-omp` / `chobits-agy`) interact exclusively over HTTP APIs — never SQL.
+//! Listener isolation (`docs/server-spec.md` §2.1):
+//! - Human proxy (TCP with `trusted_proxies` or Unix socket): Studio, invitations, human APIs.
+//! - Worker TCP: `/fed/v1/worker/*` (worker bearer token) + attempt-scoped agent bridge routes.
+//! - Peer mTLS: `/fed/v1/peer/pair*`, `/fed/v1/peer/threads/*`, `/fed/v1/peer/blobs/{sha256}`.
+//! - Admin Unix console: `/admin/v1/peers/*`.
+//! Zero retired v1/v2 mail, mailbox, envelope, or sender-pause routes exist.
 
 use crate::config::{TrustedProxyNet, canonical_ip, is_trusted_proxy_peer};
 use crate::federation::FederationEngine;
-use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, UpdateUserSecretReq};
 use crate::federation::account_pool::{
     BorrowWorkerAccountReq, CreateTeamReq, StartLoginSessionReq, SubmitLoginSessionReq,
     UpdateTeamReq, UpdateWorkerAccountReq, UpsertTeamMemberReq, WorkerAccountPollRequest,
     WorkerBalanceBatchRequest, WorkerLoginCompleteRequest, WorkerLoginSnapshotRequest,
     WorkerLogoutAckRequest,
 };
-use crate::federation::blobs::{extract_chobits_file_refs, is_blob_authorized_for_peer};
-use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
-use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
-use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
-use crate::federation::mail::{
-    EditPendingRequestBody, RemoteControlBody, SubmitMessageRequest,
+use crate::federation::blobs::{
+    BlobStore, format_blob_uri, guess_media_type, sanitize_attachment_name,
 };
+use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
+use crate::federation::crypto::sha256_hex;
+use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
+use crate::federation::gate::HoldDecisionRequest;
+use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, UpdateUserSecretReq};
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
-    CommitFuseDraftReq, CreateAgentSpawnReq, CreateFuseDraftReq, CreateProjectReq, CreateThreadReq,
-    DecideHoldReq, DecideSpawnRequestReq, PeerAgentProxyReq, PredictWordCompleteReq,
-    ReviseFuseDraftReq, SetSummaryAgentReq, SpawnAgentReq, SubmitPostReq, UpdateAgentReq,
-    UpdateFuseDraftReq, UpdateGatePolicyReq, UpdateParticipantReq, UpdatePreferencesReq,
-    UpdateProjectReq, UpdateSummaryReq, UpdateThreadReq, UpsertDraftReq, UpsertMemberReq,
-    UpsertWikiPageReq, prepare_thread_for_agent, validate_idempotency_key_header,
+    CommitFuseDraftReq, CreateAgentSpawnReq, CreateFuseDraftReq, CreateInvitationReq,
+    CreateProjectReq, CreateThreadReq, DecideInvitationReq, DecideSpawnRequestReq,
+    ReviseFuseDraftReq, SetSummaryAgentReq, SpawnAgentDirectReq, SubmitPostReq,
+    UpdateFuseDraftReq, UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq,
+    UpdateSummaryReq, UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
+    validate_idempotency_key_header,
 };
-use crate::federation::types::{Actor, Address, FedError, FedResult, MessageKind};
-use crate::federation::worker_api::{
-    AttemptTokenContext, CancelTurnRequest, CheckpointRequest, ClaimTurnRequest,
-    ReconcileTurnRequest, SteerTurnRequest,
+use crate::federation::thread_sync::verify_incoming_thread_op;
+use crate::federation::types::{
+    Actor, Address, CheckpointRequest, ClaimTurnRequest, FedError, FedResult, new_uuid_v4,
 };
-use crate::federation::workspace_fs;
+use crate::federation::worker_api::AttemptTokenContext;
+use crate::federation::workspace_fs::{self, ensure_thread_workspace_tx, ensure_workspace_uuid_dir_on_disk};
 use crate::spiffe::PeerSpiffeId;
 use axum::{
     Extension, Json, Router,
     body::{Body, Bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
@@ -49,7 +53,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use sqlx::Row;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -76,54 +80,43 @@ fn operator_probe_routes() -> Router<FederationEngine> {
         .route("/version", get(version_info))
 }
 
-/// Build the complete `/fed/v1/*` Axum router (used in single-listener in-process tests).
 pub fn routes(engine: FederationEngine) -> Router {
-    let authed_test = human_routes_inner().route_layer(middleware::from_fn_with_state(
+    let authed = human_routes_inner().route_layer(middleware::from_fn_with_state(
         engine.clone(),
         authenticate_test_local_middleware,
     ));
-    let worker_routes = worker_routes_inner(engine.clone());
-    let secret_lease_routes = agent_secret_lease_routes(engine.clone());
-
+    let worker = worker_routes_inner(engine.clone());
+    let agent = agent_only_routes_inner(engine.clone());
     Router::new()
         .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
         .route("/fed/v1/users/map", post(map_human_user))
-        .merge(authed_test)
-        .merge(worker_routes)
-        .merge(secret_lease_routes)
+        .merge(authed)
+        .merge(worker)
+        .merge(agent)
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
         .route("/fed/{*rest}", any(api_not_found))
 }
 
-/// Human/Studio control-plane router exposed on the reverse-proxy Unix socket and (when wrapped
-/// by [`wrap_trusted_proxy_router`]) on the dedicated human/Studio HTTP proxy listener.
-/// Deliberately excludes `/fed/v1/worker/*`, `/fed/v1/inbox`, and all `/fed/v1/peer/*` routes.
 pub fn proxy_routes(engine: FederationEngine) -> Router {
-    let authed_proxy = human_routes_inner().route_layer(middleware::from_fn_with_state(
+    let authed = human_routes_inner().route_layer(middleware::from_fn_with_state(
         engine.clone(),
         authenticate_proxy_middleware,
     ));
-
     Router::new()
         .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
         .route("/fed/v1/users/map", post(map_human_user))
-        .merge(authed_proxy)
+        .merge(authed)
         .route("/fed/{*rest}", any(api_not_found))
         .with_state(engine)
 }
 
-/// Human/Studio control-plane router for the dedicated TCP HTTP proxy listener, enforcing
-/// default-deny socket-peer source verification (`site.http.trusted_proxies`).
 pub fn proxy_tcp_routes(engine: FederationEngine, trusted_proxies: Vec<TrustedProxyNet>) -> Router {
     wrap_trusted_proxy_router(proxy_routes(engine), trusted_proxies)
 }
 
-/// Wrap a proxy `Router` (including any static Studio fallback) with default-deny socket-peer
-/// verification against `trusted_proxies`. `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers
-/// are ignored completely for trust evaluation.
 pub fn wrap_trusted_proxy_router(app: Router, trusted_proxies: Vec<TrustedProxyNet>) -> Router {
     let allowlist = Arc::new(trusted_proxies);
     app.layer(middleware::from_fn_with_state(
@@ -132,68 +125,42 @@ pub fn wrap_trusted_proxy_router(app: Router, trusted_proxies: Vec<TrustedProxyN
     ))
 }
 
-fn agent_secret_lease_routes(engine: FederationEngine) -> Router<FederationEngine> {
-    Router::new()
-        .route(
-            "/fed/v1/secret-leases/{lease_token}",
-            get(redeem_secret_lease),
-        )
-        .route("/fed/v1/mailbox", get(agent_get_mailbox))
-        .route("/fed/v1/agent/workers", get(agent_list_workers))
-        .route(
-            "/fed/v1/agent/spawn-requests",
-            get(agent_list_spawn_requests).post(agent_create_spawn_request),
-        )
-        .route(
-            "/fed/v1/agent/spawn-requests/{request_id}",
-            get(agent_get_spawn_request),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            engine,
-            authenticate_agent_middleware,
-        ))
-}
-
-/// Worker & agent router exposed on the loopback TCP listener (`site.http.listen_addr`).
-/// Never accepts `x-auth-*` human proxy headers or exposes human/Studio mutation routes.
 pub fn worker_agent_routes(engine: FederationEngine) -> Router {
-    let worker_routes = worker_routes_inner(engine.clone());
-    let agent_routes = Router::new()
-        .route("/fed/v1/discover", get(discover))
-        .route("/fed/v1/threads/{thread_id}", get(get_studio_thread))
-        .route(
-            "/fed/v1/blobs",
-            post(agent_upload_blob).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/fed/v1/blobs/{sha256}", get(download_blob))
-        .route(
-            "/fed/v1/secret-leases/{lease_token}",
-            get(redeem_secret_lease),
-        )
-        .route("/fed/v1/messages", post(agent_submit_message))
-        .route("/fed/v1/messages/{message_id}", get(get_message_status))
-        .route("/fed/v1/mailbox", get(agent_get_mailbox))
-        .route("/fed/v1/agent/workers", get(agent_list_workers))
-        .route(
-            "/fed/v1/agent/spawn-requests",
-            get(agent_list_spawn_requests).post(agent_create_spawn_request),
-        )
-        .route(
-            "/fed/v1/agent/spawn-requests/{request_id}",
-            get(agent_get_spawn_request),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            engine.clone(),
-            authenticate_agent_middleware,
-        ));
-
+    let worker = worker_routes_inner(engine.clone());
+    let agent = agent_routes_inner(engine.clone());
     Router::new()
         .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
-        .merge(worker_routes)
-        .merge(agent_routes)
+        .merge(worker)
+        .merge(agent)
         .route("/fed/{*rest}", any(api_not_found))
         .with_state(engine)
+}
+
+pub fn peer_routes(engine: FederationEngine) -> Router {
+    Router::new()
+        .merge(operator_probe_routes())
+        .route("/fed/v1/site", get(site_info))
+        .with_state(engine.clone())
+        .merge(peer_only_routes(engine))
+        .route("/fed/{*rest}", any(api_not_found))
+}
+
+pub fn admin_console_routes(engine: FederationEngine) -> Router {
+    Router::new()
+        .merge(operator_probe_routes())
+        .route("/fed/v1/site", get(site_info))
+        .route(
+            "/admin/v1/peers/requests",
+            get(list_peer_requests).post(initiate_peer_pairing_req),
+        )
+        .route("/admin/v1/peers/pair", post(local_initiate_peer_pair))
+        .route(
+            "/admin/v1/peers/requests/{request_id}/decision",
+            post(decide_peer_request),
+        )
+        .with_state(engine)
+        .route("/{*rest}", any(api_not_found))
 }
 
 fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
@@ -216,10 +183,7 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
             "/fed/v1/worker/accounts/logout/{slot_id}/ack",
             post(worker_logout_ack),
         )
-        .route(
-            "/fed/v1/worker/accounts/balance",
-            post(worker_accounts_balance),
-        )
+        .route("/fed/v1/worker/accounts/balance", post(worker_accounts_balance))
         .route("/fed/v1/worker/models", post(worker_report_models))
         .route_layer(middleware::from_fn_with_state(
             engine,
@@ -227,9 +191,66 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
         ))
 }
 
+fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
+    Router::new()
+        .route("/fed/v1/agent/thread", get(agent_get_thread))
+        .route("/fed/v1/agent/posts/{seq}", get(agent_get_post))
+        .route("/fed/v1/agent/reply", post(agent_submit_reply))
+        .route("/fed/v1/agent/secrets/{name}", get(agent_redeem_secret_by_name))
+        .route("/fed/v1/agent/workers", get(agent_list_workers))
+        .route(
+            "/fed/v1/agent/spawn-requests",
+            get(agent_list_spawn_requests).post(agent_create_spawn_request),
+        )
+        .route(
+            "/fed/v1/agent/spawn-requests/{request_id}",
+            get(agent_get_spawn_request),
+        )
+        .route("/fed/v1/secret-leases/{lease_token}", get(redeem_secret_lease))
+        .route_layer(middleware::from_fn_with_state(
+            engine,
+            authenticate_agent_middleware,
+        ))
+}
+
+fn agent_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
+    Router::new()
+        .route("/fed/v1/discover", get(discover))
+        .route(
+            "/fed/v1/blobs",
+            post(upload_blob_agent).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/fed/v1/blobs/{sha256}", get(download_blob_agent))
+        .route_layer(middleware::from_fn_with_state(
+            engine.clone(),
+            authenticate_agent_middleware,
+        ))
+        .merge(agent_only_routes_inner(engine))
+}
+
 fn human_routes_inner() -> Router<FederationEngine> {
     Router::new()
-        // Discovery & shared directory
+        // Studio bootstrap, live SSE, personal preferences & activity dashboard
+        .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
+        .route("/fed/v1/studio/events", get(studio_events_sse))
+        .route("/fed/v1/studio/predict/complete", post(studio_predict_complete))
+        .route("/fed/v1/me/preferences", patch(update_my_preferences))
+        .route("/fed/v1/me/approval-history", get(list_approval_history))
+        .route("/fed/v1/inbox/dashboard", get(get_activity_dashboard))
+        .route(
+            "/fed/v1/me/pinned-threads/{thread_id}",
+            put(pin_user_thread).delete(unpin_user_thread),
+        )
+        .route(
+            "/fed/v1/me/archived-threads/{thread_id}",
+            put(archive_user_thread).delete(unarchive_user_thread),
+        )
+        .route("/fed/v1/me/thread-drafts", post(create_thread_draft))
+        .route(
+            "/fed/v1/me/thread-drafts/{draft_id}",
+            put(update_thread_draft).delete(delete_thread_draft),
+        )
+        // Discovery, peers & directory
         .route("/fed/v1/discover", get(discover))
         .route("/fed/v1/directory/sites", get(list_directory_sites))
         .route("/fed/v1/directory/publish", post(publish_resource))
@@ -239,64 +260,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route("/fed/v1/directory/sync", post(sync_directory))
         .route("/fed/v1/peers/{site_id}/health", get(peer_health))
-        // User account lifecycle (federation human management)
-        .route("/fed/v1/users/{address}/archive", post(archive_human_user))
-        .route(
-            "/fed/v1/users/{address}/unarchive",
-            post(unarchive_human_user),
-        )
-        .route("/fed/v1/users/{address}", delete(delete_human_user))
-        // Unified message submission, blob CAS, & sender status
-        .route("/fed/v1/messages", post(submit_message))
-        .route("/fed/v1/messages/{message_id}", get(get_message_status))
-        .route(
-            "/fed/v1/blobs",
-            post(upload_blob).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/fed/v1/blobs/{sha256}", get(download_blob))
-        // Pending request edit & withdraw (serialized against admission)
-        .route("/fed/v1/requests/{request_id}/edit", post(edit_request))
-        .route(
-            "/fed/v1/requests/{request_id}/withdraw",
-            post(withdraw_request),
-        )
-        .route("/fed/v1/requests/remote-control", post(remote_control))
-        // Human stop-control gate (sender pause, holds, authenticated decisions)
-        .route("/fed/v1/gate/senders/{address}/pause", post(pause_sender))
-        .route("/fed/v1/gate/senders/{address}/resume", post(resume_sender))
-        .route("/fed/v1/gate/holds", get(list_holds).post(create_hold))
-        .route("/fed/v1/gate/holds/{hold_id}/decision", post(decide_hold))
-        .route("/fed/v1/gate/inbound-policy", post(set_inbound_policy))
-        .route(
-            "/fed/v1/gate/policy",
-            get(get_studio_gate_policy).patch(update_studio_gate_policy),
-        )
-        .route(
-            "/fed/v1/studio/holds/{hold_id}/decision",
-            post(decide_studio_hold),
-        )
-        // Turns & local worker status
-        .route("/fed/v1/turns/{turn_id}/reconcile", post(reconcile_turn))
-        .route("/fed/v1/turns/{turn_id}/steer", post(steer_turn))
-        .route("/fed/v1/turns/{turn_id}/cancel", post(cancel_turn))
-        .route("/fed/v1/turns/{turn_id}/frames", get(get_turn_frames))
-        .route("/fed/v1/turns/{turn_id}/activities", get(get_turn_activities))
-        .route("/fed/v1/local/workers", get(list_local_workers))
-        // Conversation mailbox & turn list (no v1 /compact, /snapshot, /compactions, /events)
-        .route(
-            "/fed/v1/conversations/{address}/mailbox",
-            get(get_mailbox),
-        )
-        .route(
-            "/fed/v1/conversations/{address}/turns",
-            get(list_conversation_turns),
-        )
-        // Chobits Studio SPA bootstrap, SSE live events, & preferences
-        .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
-        .route("/fed/v1/studio/events", get(studio_events_sse))
-        .route("/fed/v1/me/preferences", patch(update_my_preferences))
-        .route("/fed/v1/me/approval-history", get(list_approval_history))
-        // Studio Projects, Members, & Wikis
+        // Projects & wikis (home-only)
         .route(
             "/fed/v1/projects",
             get(list_studio_projects).post(create_studio_project),
@@ -309,11 +273,11 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route(
             "/fed/v1/projects/{project_id}/members",
-            get(list_studio_project_members).post(add_studio_project_member),
+            get(list_studio_project_members).post(upsert_studio_project_member),
         )
         .route(
             "/fed/v1/projects/{project_id}/members/{addr}",
-            patch(update_studio_project_member).delete(remove_studio_project_member),
+            patch(update_studio_project_member).delete(delete_studio_project_member),
         )
         .route(
             "/fed/v1/projects/{project_id}/wiki",
@@ -321,12 +285,10 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route(
             "/fed/v1/projects/{project_id}/wiki/{slug}",
-            get(get_project_wiki_page)
-                .put(upsert_project_wiki)
-                .delete(delete_project_wiki),
+            put(upsert_project_wiki).delete(delete_project_wiki),
         )
         .route("/fed/v1/wikis", get(list_global_wikis))
-        // Studio Threads, Posts, Summary, Participants, Agents, & Runs
+        // Threads, invitations, memberships, posts, Fuse, summary, runs
         .route(
             "/fed/v1/threads",
             get(list_studio_threads).post(create_studio_thread),
@@ -337,20 +299,39 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route(
             "/fed/v1/threads/{thread_id}/pin",
-            put(pin_studio_thread).delete(unpin_studio_thread),
+            put(pin_user_thread).delete(unpin_user_thread),
         )
-        .route("/fed/v1/threads/{thread_id}/posts", post(create_studio_post))
+        .route("/fed/v1/threads/{thread_id}/read", post(mark_thread_read))
         .route(
-            "/fed/v1/threads/{thread_id}/summary-agent",
-            put(set_thread_summary_agent),
+            "/fed/v1/threads/{thread_id}/posts/{seq}/mention-handled",
+            post(mark_mention_handled),
+        )
+        .route("/fed/v1/inbox/read-all", post(mark_all_threads_read))
+        .route("/fed/v1/inbox/mentions/handle-all", post(handle_all_mentions))
+        .route(
+            "/fed/v1/threads/{thread_id}/invitations",
+            get(list_thread_invitations).post(create_thread_invitation),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/summary/refresh",
-            post(refresh_thread_summary),
+            "/fed/v1/threads/{thread_id}/invitations/{invitation_id}",
+            delete(withdraw_thread_invitation),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/summary",
-            put(update_thread_summary),
+            "/fed/v1/threads/{thread_id}/invitations/{invitation_id}/decide",
+            post(decide_thread_invitation),
+        )
+        .route("/fed/v1/invitations", get(list_my_invitations))
+        .route(
+            "/fed/v1/invitations/{invitation_id}/decide",
+            post(decide_my_invitation),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/participants/{addr}",
+            put(upsert_thread_participant).delete(remove_thread_participant),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/posts",
+            get(list_studio_posts).post(create_studio_post),
         )
         .route(
             "/fed/v1/threads/{thread_id}/fuse-drafts",
@@ -358,7 +339,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route(
             "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}",
-            patch(update_thread_fuse_draft).delete(discard_thread_fuse_draft),
+            patch(update_thread_fuse_draft),
         )
         .route(
             "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/revise",
@@ -369,14 +350,107 @@ fn human_routes_inner() -> Router<FederationEngine> {
             post(commit_thread_fuse_draft),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/participants/{addr}",
-            put(upsert_thread_participant).delete(remove_thread_participant),
+            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/discard",
+            post(discard_thread_fuse_draft),
         )
-        .route("/fed/v1/studio/workers", get(list_studio_workers))
         .route(
-            "/fed/v1/studio/predict/complete",
-            post(complete_studio_word_prediction),
+            "/fed/v1/threads/{thread_id}/summary",
+            put(update_thread_summary),
         )
+        .route(
+            "/fed/v1/threads/{thread_id}/summary/refresh",
+            post(refresh_thread_summary),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/summary-agent",
+            put(set_thread_summary_agent),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/runs/{run_id}/steer",
+            post(steer_studio_run),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/runs/{run_id}/cancel",
+            post(cancel_studio_run),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/runs/{run_id}/reconcile",
+            post(reconcile_studio_run),
+        )
+        // Workers, agents, spawn requests
+        .route("/fed/v1/studio/workers", get(list_studio_workers))
+        .route("/fed/v1/studio/agents", post(spawn_studio_agent))
+        .route(
+            "/fed/v1/studio/agents/{addr}/archive",
+            post(archive_studio_agent),
+        )
+        .route(
+            "/fed/v1/studio/agents/{addr}/unarchive",
+            post(unarchive_studio_agent),
+        )
+        .route(
+            "/fed/v1/studio/agents/{addr}",
+            patch(update_studio_agent).delete(delete_studio_agent),
+        )
+        .route("/fed/v1/turns/{turn_id}/frames", get(get_turn_frames_http))
+        .route(
+            "/fed/v1/turns/{turn_id}/activities",
+            get(get_turn_activities_http),
+        )
+        .route(
+            "/fed/v1/studio/spawn-requests",
+            get(list_studio_spawn_requests),
+        )
+        .route(
+            "/fed/v1/studio/spawn-requests/{request_id}/decision",
+            post(decide_studio_spawn_request),
+        )
+        // Execution Gate & standing resource shares
+        .route("/fed/v1/gate/holds", get(list_holds))
+        .route("/fed/v1/gate/holds/{hold_id}/decision", post(decide_hold))
+        .route(
+            "/fed/v1/gate/policy",
+            get(get_studio_gate_policy).patch(update_studio_gate_policy),
+        )
+        .route(
+            "/fed/v1/resources/shares",
+            get(list_resource_shares).post(create_resource_share),
+        )
+        .route(
+            "/fed/v1/resources/shares/policy",
+            put(set_resource_share_policy),
+        )
+        .route(
+            "/fed/v1/resources/shares/{share_id}",
+            delete(delete_resource_share),
+        )
+        // Artifacts & blobs
+        .route(
+            "/fed/v1/blobs",
+            post(upload_blob_human).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/fed/v1/blobs/{sha256}", get(download_blob_human))
+        // Local thread workspaces (UUIDv4, openat2, ETag/If-Match)
+        .route(
+            "/fed/v1/threads/{thread_id}/files",
+            get(list_thread_files).delete(delete_thread_files_batch),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/files/{*path}",
+            get(read_thread_file)
+                .put(put_thread_file)
+                .delete(delete_thread_file_path),
+        )
+        .route("/fed/v1/threads/{thread_id}/folders", post(create_thread_folder))
+        .route(
+            "/fed/v1/threads/{thread_id}/files-rename",
+            post(rename_thread_file),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/git/status",
+            get(get_thread_git_status),
+        )
+        // Worker accounts & teams
         .route(
             "/fed/v1/studio/worker-accounts",
             get(list_studio_worker_accounts),
@@ -429,100 +503,8 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/studio/teams/{team_id}/members/{addr}",
             delete(remove_studio_team_member),
         )
-        .route("/fed/v1/studio/agents", post(spawn_studio_agent))
-        .route(
-            "/fed/v1/studio/spawn-requests",
-            get(list_studio_spawn_requests),
-        )
-        .route(
-            "/fed/v1/studio/spawn-requests/{request_id}/decision",
-            post(decide_studio_spawn_request),
-        )
-        .route(
-            "/fed/v1/studio/agents/{addr}",
-            patch(update_studio_agent).delete(delete_studio_agent),
-        )
-        .route(
-            "/fed/v1/studio/agents/{addr}/archive",
-            post(archive_studio_agent),
-        )
-        .route(
-            "/fed/v1/studio/agents/{addr}/unarchive",
-            post(unarchive_studio_agent),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/runs/{run_id}/steer",
-            post(steer_studio_run),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/runs/{run_id}/cancel",
-            post(cancel_studio_run),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/runs/{run_id}/reconcile",
-            post(reconcile_studio_run),
-        )
-        // Inbox dashboard, unread receipts, mentions
-        .route("/fed/v1/inbox/dashboard", get(get_inbox_dashboard))
-        .route("/fed/v1/threads/{thread_id}/read", post(mark_thread_read))
-        .route("/fed/v1/inbox/read-all", post(mark_all_threads_read))
-        .route(
-            "/fed/v1/threads/{thread_id}/posts/{seq}/mention-handled",
-            post(mark_mention_handled),
-        )
-        .route("/fed/v1/inbox/mentions/handle-all", post(handle_all_mentions))
-        // Personal sidebar (pins, archives, thread drafts)
-        .route(
-            "/fed/v1/me/pinned-threads/{thread_id}",
-            put(pin_user_thread).delete(unpin_user_thread),
-        )
-        .route(
-            "/fed/v1/me/archived-threads/{thread_id}",
-            put(archive_user_thread).delete(unarchive_user_thread),
-        )
-        .route("/fed/v1/me/thread-drafts", post(create_thread_draft))
-        .route(
-            "/fed/v1/me/thread-drafts/{draft_id}",
-            put(update_thread_draft).delete(delete_thread_draft),
-        )
-        // Same-site 1-hop resource shares
-        .route(
-            "/fed/v1/resources/shares",
-            get(list_resource_shares).post(create_resource_share),
-        )
-        .route(
-            "/fed/v1/resources/shares/policy",
-            put(set_resource_share_policy),
-        )
-        .route(
-            "/fed/v1/resources/shares/{share_id}",
-            delete(delete_resource_share),
-        )
-        // Thread workspace filesystem & non-executing Git status
-        .route(
-            "/fed/v1/threads/{thread_id}/files",
-            get(list_thread_files).delete(delete_thread_files),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/files/{*path}",
-            get(read_thread_file)
-                .put(put_thread_file)
-                .delete(delete_thread_file_path),
-        )
-        .route("/fed/v1/threads/{thread_id}/folders", post(create_thread_folder))
-        .route(
-            "/fed/v1/threads/{thread_id}/files-rename",
-            post(rename_thread_file),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/git/status",
-            get(get_thread_git_status),
-        )
-        // User-configured Cronjobs & URL Event Pollers
-        .route(
-            "/fed/v1/cronjobs",
-            get(list_cronjobs).post(create_cronjob),
-        )
+        // Cronjobs & encrypted user secrets
+        .route("/fed/v1/cronjobs", get(list_cronjobs).post(create_cronjob))
         .route(
             "/fed/v1/cronjobs/{job_id}",
             get(get_cronjob_detail)
@@ -530,15 +512,11 @@ fn human_routes_inner() -> Router<FederationEngine> {
                 .delete(delete_cronjob),
         )
         .route("/fed/v1/cronjobs/{job_id}/run", post(run_cronjob_now))
-        // Encrypted User Secrets & Bounded Capability Leases
         .route(
             "/fed/v1/me/secrets",
             get(list_my_secrets).post(create_my_secret),
         )
-        .route(
-            "/fed/v1/me/secrets/leases",
-            post(mint_my_secret_leases),
-        )
+        .route("/fed/v1/me/secrets/leases", post(mint_my_secret_leases))
         .route(
             "/fed/v1/me/secrets/{secret_id}",
             patch(update_my_secret).delete(delete_my_secret),
@@ -555,29 +533,49 @@ fn human_routes_inner() -> Router<FederationEngine> {
 
 fn peer_only_routes(engine: FederationEngine) -> Router {
     Router::new()
-        // Peer-to-peer signed JSON delivery, deferred receipts, blobs, control, pairing, & remote agent proxy (§9.1)
         .route("/fed/v1/peer/pair", post(peer_pair_receive))
         .route("/fed/v1/peer/pair/ack", post(peer_pair_ack))
         .route(
-            "/fed/v1/inbox",
-            post(peer_inbox).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            "/fed/v1/peer/threads/invite",
+            post(peer_thread_invite).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/decide",
+            post(peer_thread_decide).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/submit",
+            post(peer_thread_submit).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/changes",
+            post(peer_thread_changes).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/sync",
+            post(peer_thread_sync).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/workers",
+            post(peer_thread_workers).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/provision",
+            post(peer_thread_provision).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/control",
+            post(peer_thread_control).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/wake",
+            post(peer_thread_wake).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/fed/v1/peer/threads/run",
+            post(peer_thread_run).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/fed/v1/peer/blobs/{sha256}", get(peer_download_blob))
-        .route("/fed/v1/peer/control", post(peer_control))
-        .route("/fed/v1/peer/receipt", post(peer_receipt))
-        .route("/fed/v1/peer/agents/spawn", post(peer_spawn_agent))
-        .route(
-            "/fed/v1/peer/agents/{address}",
-            patch(peer_update_agent).delete(peer_delete_agent),
-        )
-        .route(
-            "/fed/v1/peer/agents/{address}/archive",
-            post(peer_archive_agent),
-        )
-        .route(
-            "/fed/v1/peer/agents/{address}/unarchive",
-            post(peer_unarchive_agent),
-        )
         .route(
             "/fed/v1/peer/worker-accounts/sync",
             post(peer_worker_accounts_sync),
@@ -589,37 +587,9 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
         .with_state(engine)
 }
 
-/// Dedicated federation peer router exposed on the SPIFFE mTLS peer listener (§2.3, §9.1).
-pub fn peer_routes(engine: FederationEngine) -> Router {
-    Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
-        .with_state(engine.clone())
-        .merge(peer_only_routes(engine))
-        .route("/fed/{*rest}", any(api_not_found))
-}
-
-/// Dedicated local console control router exposed strictly on `<runtime_dir>/admin.sock` (mode `0600`).
-pub fn admin_console_routes(engine: FederationEngine) -> Router {
-    Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
-        .route(
-            "/admin/v1/peers/requests",
-            get(list_peer_requests).post(initiate_peer_pairing_req),
-        )
-        .route("/admin/v1/peers/pair", post(local_initiate_peer_pair))
-        .route(
-            "/admin/v1/peers/requests/{request_id}/decision",
-            post(decide_peer_request),
-        )
-        .with_state(engine)
-        .route("/{*rest}", any(api_not_found))
-}
-
-// ============================================================================
-// Authentication & RBAC Middleware (§2.1, §2.3, §9.2)
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct VerifiedPeerInfo {
@@ -628,202 +598,68 @@ struct VerifiedPeerInfo {
     trust_domain: String,
 }
 
-fn route_allowed_for_agent(method: &Method, path: &str) -> bool {
-    match *method {
-        Method::GET => {
-            if path == "/fed/v1/discover"
-                || path == "/fed/v1/mailbox"
-                || path == "/fed/v1/agent/workers"
-                || path == "/fed/v1/agent/spawn-requests"
-            {
-                return true;
-            }
-            if let Some(rest) = path.strip_prefix("/fed/v1/agent/spawn-requests/") {
-                return !rest.is_empty() && !rest.contains('/');
-            }
-            if let Some(rest) = path.strip_prefix("/fed/v1/threads/") {
-                return !rest.is_empty() && !rest.contains('/');
-            }
-            if let Some(rest) = path.strip_prefix("/fed/v1/blobs/") {
-                return !rest.is_empty() && !rest.contains('/');
-            }
-            if let Some(rest) = path.strip_prefix("/fed/v1/secret-leases/") {
-                return !rest.is_empty() && !rest.contains('/');
-            }
-            if let Some(rest) = path.strip_prefix("/fed/v1/messages/") {
-                return !rest.is_empty() && !rest.contains('/');
-            }
-            false
-        }
-        Method::POST => {
-            path == "/fed/v1/messages"
-                || path == "/fed/v1/blobs"
-                || path == "/fed/v1/agent/spawn-requests"
-        }
-        _ => false,
-    }
-}
-
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let auth = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
-    let token = auth.strip_prefix("Bearer ")?.trim();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
-    let da = Sha256::digest(a);
-    let db = Sha256::digest(b);
-    let mut diff = 0u8;
-    for (x, y) in da.iter().zip(db.iter()) {
-        diff |= std::hint::black_box(*x ^ *y);
-    }
-    diff == 0
-}
-
-fn parse_single_nonempty_auth_header<'a>(
-    headers: &'a HeaderMap,
-    name: &'static str,
-) -> FedResult<&'a str> {
-    let mut iter = headers.get_all(name).iter();
-    let Some(first) = iter.next() else {
-        return Err(FedError::BadRequest(format!(
-            "Missing or empty {name} header"
-        )));
-    };
-    if iter.next().is_some() {
-        return Err(FedError::BadRequest(format!(
-            "Multiple {name} headers are not allowed"
-        )));
-    }
-    let raw = first
-        .to_str()
-        .map_err(|_| FedError::BadRequest(format!("Invalid UTF-8 in {name} header")))?;
-    if raw.chars().any(char::is_control) {
-        return Err(FedError::BadRequest(format!(
-            "Control characters are not allowed in {name} header"
-        )));
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(FedError::BadRequest(format!(
-            "Missing or empty {name} header"
-        )));
-    }
-    Ok(trimmed)
-}
-
-fn parse_required_proxy_identity(headers: &HeaderMap) -> FedResult<(&str, &str)> {
-    if headers.contains_key("x-chobits-actor") {
-        return Err(FedError::BadRequest(
-            "x-chobits-actor header is forbidden alongside reverse-proxy authentication".into(),
-        ));
-    }
-    for conn_val in headers.get_all(header::CONNECTION) {
-        if let Ok(raw_conn) = conn_val.to_str() {
-            for token in raw_conn.split(',').map(str::trim) {
-                if token.eq_ignore_ascii_case("x-auth-issuer")
-                    || token.eq_ignore_ascii_case("x-auth-subject")
-                    || token.eq_ignore_ascii_case("x-chobits-actor")
-                {
-                    return Err(FedError::BadRequest(
-                        "Authentication headers must not appear in Connection hop-by-hop header"
-                            .into(),
-                    ));
-                }
-            }
-        }
-    }
-    let has_issuer = headers.contains_key("x-auth-issuer");
-    let has_subject = headers.contains_key("x-auth-subject");
-    if !has_issuer && !has_subject {
-        return Err(FedError::Unauthorized(
-            "Missing valid authentication credentials".into(),
-        ));
-    }
-    let issuer = parse_single_nonempty_auth_header(headers, "x-auth-issuer")?;
-    let subject = parse_single_nonempty_auth_header(headers, "x-auth-subject")?;
-    Ok((issuer, subject))
-}
-
 async fn verify_trusted_proxy_peer_middleware(
-    State(trusted_proxies): State<Arc<Vec<TrustedProxyNet>>>,
+    State(allowlist): State<Arc<Vec<TrustedProxyNet>>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let peer_addr = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0);
-    let allowed = peer_addr
-        .map(|addr| is_trusted_proxy_peer(&trusted_proxies, addr.ip()))
-        .unwrap_or(false);
-    if !allowed {
-        tracing::warn!(
-            peer = ?peer_addr,
-            method = %req.method(),
-            path = %req.uri().path(),
-            "Rejected request on proxy HTTP listener from untrusted socket peer"
-        );
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
+        && !is_trusted_proxy_peer(&allowlist, canonical_ip(addr.ip()))
+    {
         return FedError::Forbidden("Forbidden".into()).into_response();
     }
     next.run(req).await
 }
 
-async fn authenticate_proxy_headers(
-    engine: &FederationEngine,
-    headers: &HeaderMap,
-) -> FedResult<Actor> {
-    let (issuer, subject) = parse_required_proxy_identity(headers)?;
-    let actor = engine
-        .resolve_human_identity(issuer, subject)
-        .await?
-        .ok_or_else(|| {
-            FedError::unauthorized_with_details(
-                format!("External identity ({issuer}, {subject}) is not mapped to a local user"),
-                json!({
-                    "code": "unmapped_user",
-                    "issuer": issuer,
-                    "subject": subject,
-                }),
-            )
-        })?;
-    engine.ensure_account_active(&actor).await?;
-    Ok(actor)
-}
-
-async fn authenticate_agent_headers(
-    engine: &FederationEngine,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-) -> FedResult<(Actor, AttemptTokenContext)> {
-    if headers.contains_key("x-auth-issuer")
-        || headers.contains_key("x-auth-subject")
-        || headers.contains_key("x-chobits-actor")
-    {
-        return Err(FedError::Unauthorized(
-            "x-auth-* headers are only accepted on the human proxy listener".into(),
-        ));
+fn validate_single_header<'a>(headers: &'a HeaderMap, name: &str) -> FedResult<Option<&'a str>> {
+    let values: Vec<_> = headers.get_all(name).iter().collect();
+    if values.len() > 1 {
+        return Err(FedError::BadRequest(format!("Duplicate header '{name}'")));
     }
-    let Some(token) = extract_bearer_token(headers) else {
-        return Err(FedError::Unauthorized(
-            "Missing valid agent bearer token".into(),
-        ));
+    let Some(v) = values.first() else {
+        return Ok(None);
     };
-    let (actor, attempt_ctx) = engine.authenticate_agent_token_context(token).await?;
-    if !route_allowed_for_agent(method, path) {
-        return Err(FedError::Forbidden(format!(
-            "Agent token is not permitted to access {method} {path}"
+    let s = v
+        .to_str()
+        .map_err(|_| FedError::BadRequest(format!("Invalid UTF-8 in header '{name}'")))?;
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(FedError::BadRequest(format!(
+            "Control characters forbidden in header '{name}'"
         )));
     }
-    Ok((actor, attempt_ctx))
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(FedError::BadRequest(format!("Header '{name}' must not be empty")));
+    }
+    Ok(Some(trimmed))
+}
+
+fn extract_proxy_identity(headers: &HeaderMap) -> FedResult<(String, String)> {
+    if headers.contains_key("x-chobits-actor") {
+        return Err(FedError::BadRequest(
+            "Header 'X-Chobits-Actor' is forbidden on proxy routes".into(),
+        ));
+    }
+    for conn in headers.get_all(header::CONNECTION) {
+        if let Ok(val) = conn.to_str() {
+            for tok in val.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+                if tok.starts_with("x-auth-") || tok == "x-chobits-actor" {
+                    return Err(FedError::BadRequest(format!(
+                        "Hop-by-hop Connection header must not nominate '{tok}'"
+                    )));
+                }
+            }
+        }
+    }
+    let issuer = validate_single_header(headers, "x-auth-issuer")?;
+    let subject = validate_single_header(headers, "x-auth-subject")?;
+    match (issuer, subject) {
+        (Some(i), Some(s)) => Ok((i.to_owned(), s.to_owned())),
+        (None, None) => Err(FedError::Unauthorized("Missing X-Auth-Issuer / X-Auth-Subject".into())),
+        _ => Err(FedError::BadRequest(
+            "Both X-Auth-Issuer and X-Auth-Subject must be provided together".into(),
+        )),
+    }
 }
 
 async fn authenticate_proxy_middleware(
@@ -831,11 +667,81 @@ async fn authenticate_proxy_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let actor = match authenticate_proxy_headers(&engine, req.headers()).await {
-        Ok(a) => a,
-        Err(err) => return err.into_response(),
+    let (issuer, subject) = match extract_proxy_identity(req.headers()) {
+        Ok(pair) => pair,
+        Err(e) => return e.into_response(),
     };
-    req.extensions_mut().insert(actor);
+    match engine.resolve_human_identity(&issuer, &subject).await {
+        Ok(Some(actor)) => {
+            engine.touch_human_last_seen(&actor.address.as_canonical()).await;
+            req.extensions_mut().insert(actor);
+            next.run(req).await
+        }
+        Ok(None) => FedError::unauthorized_with_details(
+            "User identity not yet mapped; call POST /fed/v1/users/map",
+            json!({ "code": "unmapped_user" }),
+        )
+        .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn authenticate_test_local_middleware(
+    State(engine): State<FederationEngine>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if let Some(tok) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(ctx) = engine.resolve_attempt_token(tok).await
+    {
+        req.extensions_mut().insert(Actor {
+            address: ctx.conversation_address.clone(),
+            is_human: false,
+            user_id: None,
+        });
+        req.extensions_mut().insert(ctx);
+        return next.run(req).await;
+    }
+    if let Some(raw_actor) = req.headers().get("x-chobits-actor").and_then(|v| v.to_str().ok()) {
+        if let Ok(addr) = Address::from_str(raw_actor.trim())
+            && let Ok(actor) = engine.resolve_local_actor(&addr).await
+        {
+            req.extensions_mut().insert(actor);
+            return next.run(req).await;
+        }
+    }
+    authenticate_proxy_middleware(State(engine), req, next).await
+}
+
+async fn verify_worker_token_middleware(
+    State(engine): State<FederationEngine>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.headers().contains_key("x-auth-issuer")
+        || req.headers().contains_key("x-auth-subject")
+    {
+        return FedError::BadRequest("Proxy identity headers rejected on worker routes".into())
+            .into_response();
+    }
+    let Some(expected) = engine.config.worker_token.as_deref() else {
+        return FedError::Unauthorized("Worker token not configured".into()).into_response();
+    };
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim);
+    if provided != Some(expected) {
+        return FedError::Unauthorized("Invalid worker bearer token".into()).into_response();
+    }
     next.run(req).await
 }
 
@@ -844,228 +750,86 @@ async fn authenticate_agent_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let (actor, attempt_ctx) =
-        match authenticate_agent_headers(&engine, &method, &path, req.headers()).await {
-            Ok(pair) => pair,
-            Err(err) => return err.into_response(),
-        };
-    req.extensions_mut().insert(attempt_ctx);
-    req.extensions_mut().insert(actor);
-    next.run(req).await
-}
-
-async fn authenticate_test_local_middleware(
-    State(engine): State<FederationEngine>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let headers = req.headers();
-    if headers.contains_key("x-chobits-actor")
-        || headers.contains_key("x-auth-issuer")
-        || headers.contains_key("x-auth-subject")
-    {
-        match authenticate_proxy_headers(&engine, headers).await {
-            Ok(actor) => {
-                req.extensions_mut().insert(actor);
-            }
-            Err(err) => return err.into_response(),
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim);
+    let Some(tok) = bearer else {
+        return FedError::Unauthorized("Missing attempt bearer token".into()).into_response();
+    };
+    match engine.resolve_attempt_token(tok).await {
+        Ok(ctx) => {
+            req.extensions_mut().insert(ctx);
+            next.run(req).await
         }
-    } else if extract_bearer_token(headers).is_some() {
-        match authenticate_agent_headers(&engine, &method, &path, headers).await {
-            Ok((actor, attempt_ctx)) => {
-                req.extensions_mut().insert(attempt_ctx);
-                req.extensions_mut().insert(actor);
-            }
-            Err(err) => return err.into_response(),
-        }
-    } else {
-        return FedError::Unauthorized("Missing valid authentication credentials".into())
-            .into_response();
+        Err(e) => e.into_response(),
     }
-    next.run(req).await
 }
 
-async fn verify_worker_token_middleware(
-    State(engine): State<FederationEngine>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if let Err(err) = check_worker_auth(&engine, req.headers()) {
-        return err.into_response();
-    }
-    next.run(req).await
-}
-
-fn check_worker_auth(engine: &FederationEngine, headers: &HeaderMap) -> FedResult<()> {
-    let expected = engine
-        .config
-        .worker_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FedError::Unauthorized("Worker token is not configured".into()))?;
-    let token = extract_bearer_token(headers).unwrap_or("");
-    if token.is_empty() || !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-        return Err(FedError::Unauthorized("Invalid worker bearer token".into()));
-    }
-    Ok(())
-}
-
-/// Authenticate peer mTLS X.509-SVID BEFORE body extraction so unauthenticated callers cannot
-/// push 16 MiB payloads into memory or trigger storage/hold-queue DoS.
 async fn verify_peer_spiffe_layer(
     State(engine): State<FederationEngine>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    if !engine.config.require_spiffe_peers {
-        if let Some(peer_id) = req.extensions().get::<PeerSpiffeId>().cloned()
-            && let Some(site_id) = peer_id.0.site_id_in(&engine.config.spiffe_trust_domains)
-        {
-            req.extensions_mut().insert(VerifiedPeerInfo {
-                site_id: site_id.to_owned(),
-                spiffe_id: peer_id.0.as_str().to_owned(),
-                trust_domain: peer_id.0.trust_domain().to_owned(),
-            });
-        }
-        return next.run(req).await;
-    }
-
-    let Some(peer_id) = req.extensions().get::<PeerSpiffeId>().cloned() else {
-        return FedError::Forbidden("Missing SPIFFE X.509-SVID for peer endpoint".into())
-            .into_response();
-    };
-    let Some(site_id) = peer_id.0.site_id_in(&engine.config.spiffe_trust_domains) else {
-        return FedError::Forbidden(format!(
-            "SPIFFE ID {} is not an authorized /site/<site_id> peer",
-            peer_id.0
-        ))
-        .into_response();
-    };
-    if let Some(hdr_site) = req
+    let peer_site_hdr = req
         .headers()
         .get("x-chobits-peer-site")
         .and_then(|v| v.to_str().ok())
-        && hdr_site != site_id
-    {
-        return FedError::Forbidden(format!(
-            "Header x-chobits-peer-site ({hdr_site}) conflicts with verified SPIFFE site ({site_id})"
-        ))
-        .into_response();
+        .map(|s| s.trim().to_owned());
+    if let Some(peer_svid) = req.extensions().get::<PeerSpiffeId>().cloned() {
+        let Some(site_id) = peer_svid.0.site_id_in(&engine.config.spiffe_trust_domains) else {
+            return FedError::Forbidden("SPIFFE ID not authorized for peer routes".into())
+                .into_response();
+        };
+        if let Some(ref hdr) = peer_site_hdr
+            && hdr != site_id
+        {
+            return FedError::Forbidden("x-chobits-peer-site conflicts with SPIFFE SAN".into())
+                .into_response();
+        }
+        req.extensions_mut().insert(VerifiedPeerInfo {
+            site_id: site_id.to_owned(),
+            spiffe_id: peer_svid.0.to_string(),
+            trust_domain: peer_svid.0.trust_domain().to_owned(),
+        });
+    } else if engine.config.require_spiffe_peers {
+        return FedError::Forbidden("Verified SPIFFE mTLS peer certificate required".into())
+            .into_response();
+    } else if let Some(hdr) = peer_site_hdr {
+        req.extensions_mut().insert(VerifiedPeerInfo {
+            site_id: hdr,
+            spiffe_id: String::new(),
+            trust_domain: String::new(),
+        });
     }
-    req.extensions_mut().insert(VerifiedPeerInfo {
-        site_id: site_id.to_owned(),
-        spiffe_id: peer_id.0.as_str().to_owned(),
-        trust_domain: peer_id.0.trust_domain().to_owned(),
-    });
     next.run(req).await
 }
 
-fn effective_peer_info<'a>(
-    engine: &FederationEngine,
-    verified: Option<&'a VerifiedPeerInfo>,
-    headers: &'a HeaderMap,
-) -> FedResult<(Option<&'a str>, Option<&'a str>, Option<&'a str>)> {
-    if engine.config.require_spiffe_peers {
-        let info = verified
-            .ok_or_else(|| FedError::Forbidden("Unverified SPIFFE peer".into()))?;
-        Ok((
-            Some(info.site_id.as_str()),
-            Some(info.spiffe_id.as_str()),
-            Some(info.trust_domain.as_str()),
-        ))
-    } else if let Some(info) = verified {
-        Ok((
-            Some(info.site_id.as_str()),
-            Some(info.spiffe_id.as_str()),
-            Some(info.trust_domain.as_str()),
-        ))
-    } else {
-        let site = headers
-            .get("x-chobits-peer-site")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let spiffe = headers
-            .get("x-chobits-peer-spiffe-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let td = headers
-            .get("x-chobits-peer-trust-domain")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        Ok((site, spiffe, td))
-    }
-}
-
-async fn require_site_admin(engine: &FederationEngine, actor: &Actor) -> FedResult<()> {
-    if !engine.is_site_admin_async(actor).await? {
-        return Err(FedError::Forbidden(
-            "Only site_admin may perform this operation".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn require_human(actor: &Actor) -> FedResult<()> {
-    if !actor.is_human {
-        return Err(FedError::Forbidden(
-            "Only authenticated humans may access this endpoint".into(),
-        ));
-    }
-    Ok(())
-}
-
-async fn require_gate_policy_access(engine: &FederationEngine, actor: &Actor) -> FedResult<()> {
-    if !engine.can_access_gate_policy(actor).await? {
-        return Err(FedError::Forbidden(
-            "Only a resource owner, agent creator, worker owner, or site_admin may access gate policy".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn extract_idempotency_key(headers: &HeaderMap) -> FedResult<Option<String>> {
-    let raw = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok());
-    validate_idempotency_key_header(raw)
-}
-
-// ============================================================================
-// Health, Site Card, Users & Discovery
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Probes & Site Info
+// ---------------------------------------------------------------------------
 
 async fn api_not_found() -> Response {
-    FedError::NotFound("API endpoint not found".into()).into_response()
+    FedError::NotFound("Unknown Chobits v3 API endpoint".into()).into_response()
 }
 
 async fn health_info(State(engine): State<FederationEngine>) -> Response {
-    if engine.is_shutting_down() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "ok": false,
-                "status": "shutting_down",
-                "site_id": engine.site_id(),
-                "version": env!("CARGO_PKG_VERSION"),
-            })),
-        )
-            .into_response();
-    }
+    let shutting_down = engine.is_shutting_down();
+    let status = if shutting_down {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
     (
-        StatusCode::OK,
+        status,
         Json(json!({
-            "ok": true,
-            "status": "ok",
+            "ok": !shutting_down,
+            "status": if shutting_down { "shutting_down" } else { "ok" },
             "site_id": engine.site_id(),
             "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": 3,
         })),
     )
         .into_response()
@@ -1073,818 +837,116 @@ async fn health_info(State(engine): State<FederationEngine>) -> Response {
 
 async fn readiness_info(State(engine): State<FederationEngine>) -> Response {
     let report = engine.check_readiness().await;
-    let code = if report.ready {
+    let status = if report.ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let mut checks = serde_json::Map::new();
-    checks.insert("database".into(), json!(report.database));
-    checks.insert("storage".into(), json!(report.storage));
-    if let Some(workers) = report.workers {
-        checks.insert("workers".into(), json!(workers));
-    }
     (
-        code,
+        status,
         Json(json!({
-            "ok": report.ready,
             "ready": report.ready,
             "status": report.status,
-            "site_id": engine.site_id(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "checks": checks,
+            "database": report.database,
+            "storage": report.storage,
+            "workers": report.workers,
         })),
     )
         .into_response()
 }
 
-fn build_revision() -> Option<String> {
-    option_env!("CHOBITS_BUILD_REV")
-        .or(option_env!("GIT_REV"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("CHOBITS_BUILD_REV")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-}
-
 async fn version_info() -> Json<Value> {
-    let mut obj = serde_json::Map::new();
-    obj.insert("service".into(), json!("chobits"));
-    obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
-    obj.insert("api_version".into(), json!("v1"));
-    if let Some(rev) = build_revision() {
-        obj.insert("revision".into(), json!(rev));
-    }
-    Json(Value::Object(obj))
-}
-
-async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
-    let spiffe_id = engine
-        .config
-        .spiffe_svid
-        .as_ref()
-        .map(|s| s.current_spiffe_id().as_str().to_owned());
-    let trust_domain = engine
-        .config
-        .spiffe_svid
-        .as_ref()
-        .map(|s| s.current_spiffe_id().trust_domain().to_owned());
     Json(json!({
-        "site_id": engine.site_id(),
-        "site_uuid": engine.identity.site_uuid(),
-        "peering_enabled": engine.config.spiffe_svid.is_some(),
-        "spiffe_id": spiffe_id,
-        "trust_domain": trust_domain,
-        "endpoint": engine.config.endpoint,
-        "public_key_b64": engine.public_key_b64(),
-        "storage_backend": engine.blobs.backend_name(),
-        "description": engine.config.description,
-        "features": engine.config.features,
         "version": env!("CARGO_PKG_VERSION"),
+        "revision": option_env!("CHOBITS_GIT_REV").unwrap_or("dev"),
+        "protocol_version": 3,
+        "api_version": "v1",
     }))
 }
 
+async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
+    Json(json!({
+        "site_id": engine.site_id(),
+        "site_uuid": engine.identity.site_uuid(),
+        "public_key_b64": engine.public_key_b64(),
+        "endpoint": engine.config.endpoint,
+        "description": engine.config.description,
+        "features": engine.config.features,
+        "protocol_version": 3,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Identity Mapping
+// ---------------------------------------------------------------------------
+
 #[derive(Deserialize)]
-struct MapUserBody {
-    #[serde(default)]
-    issuer: String,
-    #[serde(default)]
-    subject: String,
-    local_name: String,
-    display_name: String,
+#[serde(rename_all = "camelCase")]
+struct MapUserReq {
+    #[serde(default, alias = "local_name")]
+    name: Option<String>,
+    #[serde(default, alias = "display_name")]
+    display_name: Option<String>,
 }
 
 async fn map_human_user(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    Json(body): Json<MapUserBody>,
+    body: Option<Json<MapUserReq>>,
 ) -> FedResult<Json<Value>> {
-    let (hdr_issuer, hdr_subject) = parse_required_proxy_identity(&headers)?;
-    let body_issuer = body.issuer.trim();
-    let body_subject = body.subject.trim();
-    if (!body_issuer.is_empty() && body_issuer != hdr_issuer)
-        || (!body_subject.is_empty() && body_subject != hdr_subject)
-    {
-        return Err(FedError::BadRequest(
-            "Request body issuer/subject conflicts with verified x-auth-* headers".into(),
-        ));
-    }
-    let issuer = hdr_issuer.to_owned();
-    let subject = hdr_subject.to_owned();
-
+    let (issuer, subject) = extract_proxy_identity(&headers)?;
+    let req = body.map(|Json(b)| b).unwrap_or(MapUserReq {
+        name: None,
+        display_name: None,
+    });
+    let raw_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&subject);
+    let local_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let local_name = if local_name.is_empty() {
+        "user".to_owned()
+    } else {
+        local_name
+    };
+    let display = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&local_name);
     let actor = engine
-        .ensure_human_user(&issuer, &subject, &body.local_name, &body.display_name)
+        .ensure_human_user(&issuer, &subject, &local_name, display)
         .await?;
     Ok(Json(json!({
-        "user_id": actor.user_id,
-        "address": actor.address,
-        "is_human": actor.is_human,
+        "address": actor.address.as_canonical(),
+        "userId": actor.user_id,
+        "siteId": engine.site_id(),
     })))
 }
 
-async fn archive_human_user(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
-) -> FedResult<Json<Value>> {
-    Ok(Json(engine.archive_human_user(&actor, &address).await?))
-}
-
-async fn unarchive_human_user(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
-) -> FedResult<Json<Value>> {
-    Ok(Json(engine.unarchive_human_user(&actor, &address).await?))
-}
-
-async fn delete_human_user(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
-) -> FedResult<Json<Value>> {
-    Ok(Json(
-        engine.delete_human_user_explicit(&actor, &address).await?,
-    ))
-}
-
-#[derive(Deserialize)]
-struct DiscoverQuery {
-    q: Option<String>,
-}
-
-async fn discover(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Query(query): Query<DiscoverQuery>,
-) -> FedResult<Json<Value>> {
-    // §2.1 & §3.2: agent_token / non-human callers strictly read local cache only,
-    // and never receive existing Conversation instances from other threads.
-    let (sites, mut resources) = if !actor.is_human {
-        engine.discover_all_cached(query.q.as_deref()).await?
-    } else {
-        engine.discover_all(query.q.as_deref()).await?
-    };
-    if !actor.is_human {
-        resources.retain(|r| r.kind != crate::federation::types::CorrespondentKind::Conversation);
-    }
-    Ok(Json(json!({ "sites": sites, "resources": resources })))
-}
-
-async fn list_directory_sites(
-    State(engine): State<FederationEngine>,
-    Extension(_actor): Extension<Actor>,
-    Query(query): Query<DiscoverQuery>,
-) -> FedResult<Json<Value>> {
-    let sites = engine
-        .discover_sites_for_actor(query.q.as_deref(), true)
-        .await?;
-    Ok(Json(serde_json::to_value(sites).map_err(anyhow::Error::from)?))
-}
-
-async fn peer_health(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(site_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
-    let conn = engine.check_site_health(&site_id).await;
-    Ok(Json(
-        serde_json::to_value(conn).unwrap_or_else(|e| json!({ "error": e.to_string() })),
-    ))
-}
-
-async fn publish_resource(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<PublishResourceRequest>,
-) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
-    let resource = engine
-        .register_correspondent(
-            &req.address,
-            req.kind,
-            &req.description,
-            req.capabilities,
-            true,
-            req.hold_inbound,
-        )
-        .await?;
-    Ok(Json(
-        serde_json::to_value(resource).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn list_directory(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
-    let resources = engine.discover_for_actor(None, true).await?;
-    Ok(Json(
-        serde_json::to_value(resources).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn upsert_directory(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<UpsertDirectoryResource>,
-) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
-    let res = engine.upsert_directory_resource(&req).await?;
-    Ok(Json(serde_json::to_value(res).map_err(anyhow::Error::from)?))
-}
-
-#[derive(Deserialize)]
-struct SyncDirBody {
-    #[serde(default)]
-    url: Option<String>,
-}
-
-async fn sync_directory(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    body: Option<Json<SyncDirBody>>,
-) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
-    let url = body.and_then(|b| b.0.url);
-    let synced = engine.sync_shared_directory(url.as_deref()).await?;
-    Ok(Json(json!({ "synced": synced })))
-}
-
-// ============================================================================
-// Blobs, Mail & Mail Gate
-// ============================================================================
-
-#[derive(Deserialize)]
-struct BlobUploadQuery {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-async fn upload_blob(
-    State(engine): State<FederationEngine>,
-    Extension(_actor): Extension<Actor>,
-    attempt_ctx: Option<Extension<AttemptTokenContext>>,
-    headers: HeaderMap,
-    Query(query): Query<BlobUploadQuery>,
-    body: Body,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    if let Some(Extension(ctx)) = attempt_ctx
-        && ctx.read_only
-    {
-        return Err(FedError::Forbidden(
-            "Blob uploads are disabled for read-only turns".into(),
-        ));
-    }
-    let media_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let name = query.name.as_deref().unwrap_or("blob.bin");
-    let manifest = engine.put_blob_from_body(media_type, name, body).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(manifest).map_err(anyhow::Error::from)?),
-    ))
-}
-
-async fn agent_upload_blob(
-    state: State<FederationEngine>,
-    actor: Extension<Actor>,
-    Extension(attempt_ctx): Extension<AttemptTokenContext>,
-    headers: HeaderMap,
-    query: Query<BlobUploadQuery>,
-    body: Body,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    upload_blob(state, actor, Some(Extension(attempt_ctx)), headers, query, body).await
-}
-
-async fn stream_blob_response(
-    engine: &FederationEngine,
-    sha256: &str,
-) -> FedResult<Response> {
-    let Some((media_type, size_bytes, stream)) = engine.open_blob_stream(sha256).await? else {
-        return Err(FedError::NotFound(format!("Blob '{sha256}' not found")));
-    };
-    let mut resp = Response::new(Body::from_stream(stream));
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_str(&media_type)
-            .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream")),
-    );
-    if let Ok(len_hdr) = header::HeaderValue::from_str(&size_bytes.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, len_hdr);
-    }
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
-    if media_type
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("image/svg+xml")
-    {
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            header::HeaderValue::from_static("sandbox"),
-        );
-    }
-    Ok(resp)
-}
-
-async fn download_blob(
-    State(engine): State<FederationEngine>,
-    Extension(_actor): Extension<Actor>,
-    Path(sha256): Path<String>,
-) -> FedResult<Response> {
-    stream_blob_response(&engine, &sha256).await
-}
-
-async fn peer_download_blob(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    Path(sha256): Path<String>,
-) -> FedResult<Response> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let Some(ps) = peer_site else {
-        return Err(FedError::Forbidden(
-            "Peer site identity is required to fetch peer blobs".into(),
-        ));
-    };
-    let authorized =
-        is_blob_authorized_for_peer(engine.db.pool(), engine.site_id(), ps, &sha256).await?;
-    if !authorized {
-        return Err(FedError::NotFound(format!(
-            "Blob '{sha256}' not found for peer '{ps}'"
-        )));
-    }
-    stream_blob_response(&engine, &sha256).await
-}
-
-async fn submit_message(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    attempt_ctx: Option<Extension<AttemptTokenContext>>,
-    headers: HeaderMap,
-    Json(mut req): Json<SubmitMessageRequest>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    if let Some(Extension(ctx)) = attempt_ctx
-        && ctx.read_only
-    {
-        return Err(FedError::Forbidden(
-            "Outbound messages are disabled for read-only turns".into(),
-        ));
-    }
-    if !actor.is_human {
-        if req.kind == MessageKind::Result {
-            return Err(FedError::BadRequest(
-                "Agents cannot manually send 'result' envelopes".into(),
-            ));
-        }
-        if !extract_chobits_file_refs(&req.payload.text).is_empty() {
-            return Err(FedError::BadRequest(
-                "Upload workspace files via POST /fed/v1/blobs and use chobits-blob:// URIs instead of chobits-file://".into(),
-            ));
-        }
-    }
-    let hdr_key = extract_idempotency_key(&headers)?;
-    match (hdr_key, req.idempotency_key.as_deref()) {
-        (Some(hk), Some(bk)) if hk != bk.trim() => {
-            return Err(FedError::BadRequest(
-                "Idempotency-Key header conflicts with body idempotency_key".into(),
-            ));
-        }
-        (Some(hk), None) => {
-            req.idempotency_key = Some(hk);
-        }
-        _ => {}
-    }
-    let resp = engine.submit_message(&actor, req).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?),
-    ))
-}
-
-async fn agent_submit_message(
-    state: State<FederationEngine>,
-    actor: Extension<Actor>,
-    Extension(attempt_ctx): Extension<AttemptTokenContext>,
-    headers: HeaderMap,
-    body: Json<SubmitMessageRequest>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    submit_message(state, actor, Some(Extension(attempt_ctx)), headers, body).await
-}
-
-async fn get_message_status(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(message_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let resp = engine.get_message_status(&actor, &message_id).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-async fn edit_request(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(request_id): Path<Uuid>,
-    Json(body): Json<EditPendingRequestBody>,
-) -> FedResult<Json<Value>> {
-    let resp = engine.edit_pending_request(&actor, request_id, body).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-async fn withdraw_request(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(request_id): Path<Uuid>,
-) -> FedResult<Json<Value>> {
-    let resp = engine.withdraw_pending_request(&actor, request_id).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-async fn remote_control(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(body): Json<RemoteControlBody>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    let resp = engine.request_remote_control(&actor, body).await?;
-    Ok((StatusCode::ACCEPTED, Json(resp)))
-}
-
-#[derive(Deserialize)]
-struct PauseBody {
-    #[serde(default)]
-    reason: String,
-}
-
-async fn pause_sender(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
-    body: Option<Json<PauseBody>>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let sender = Address::from_str(&address)
-        .map_err(|e| FedError::BadRequest(format!("Invalid address: {e}")))?;
-    let reason = body.map(|b| b.0.reason).unwrap_or_default();
-    engine
-        .set_sender_paused(&actor, &sender, true, &reason)
-        .await?;
-    Ok(Json(json!({ "sender": sender, "paused": true })))
-}
-
-async fn resume_sender(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let sender = Address::from_str(&address)
-        .map_err(|e| FedError::BadRequest(format!("Invalid address: {e}")))?;
-    engine
-        .set_sender_paused(&actor, &sender, false, "")
-        .await?;
-    Ok(Json(json!({ "sender": sender, "paused": false })))
-}
-
-#[derive(Deserialize)]
-struct ListHoldsQuery {
-    status: Option<String>,
-}
-
-async fn list_holds(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Query(query): Query<ListHoldsQuery>,
-) -> FedResult<Json<Vec<HoldRecord>>> {
-    let holds = engine.list_holds(&actor, query.status.as_deref()).await?;
-    Ok(Json(holds))
-}
-
-#[derive(Deserialize)]
-struct CreateHoldBody {
-    #[serde(default)]
-    request_id: Option<Uuid>,
-    #[serde(default)]
-    delivery_seq: Option<i64>,
-    #[serde(default)]
-    reason: String,
-}
-
-async fn create_hold(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(body): Json<CreateHoldBody>,
-) -> FedResult<Json<HoldRecord>> {
-    let hold = engine
-        .place_manual_hold(&actor, body.request_id, body.delivery_seq, &body.reason)
-        .await?;
-    Ok(Json(hold))
-}
-
-async fn decide_hold(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(hold_id): Path<Uuid>,
-    Json(body): Json<HoldDecisionRequest>,
-) -> FedResult<Json<Value>> {
-    let resp = engine.decide_hold(&actor, hold_id, body).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-#[derive(Deserialize)]
-struct InboundPolicyBody {
-    target: Address,
-    hold_inbound: bool,
-}
-
-async fn set_inbound_policy(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(body): Json<InboundPolicyBody>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    engine
-        .set_inbound_hold_policy(&actor, &body.target, body.hold_inbound)
-        .await?;
-    Ok(Json(json!({
-        "target": body.target,
-        "hold_inbound": body.hold_inbound
-    })))
-}
-
-// ============================================================================
-// Peer Federation Inbound Routes (§9.1)
-// ============================================================================
-
-async fn peer_inbox(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let receipt = engine.receive_peer_envelope_raw(peer_site, &body).await?;
-    Ok(Json(
-        serde_json::to_value(receipt).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn peer_control(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let resp = engine.handle_peer_control_raw(peer_site, &body).await?;
-    Ok(Json(resp))
-}
-
-async fn peer_receipt(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    body: Bytes,
-) -> FedResult<StatusCode> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    engine.receive_peer_receipt_raw(peer_site, &body).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn peer_pair_receive(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, peer_spiffe, peer_trust_domain) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let rec = engine
-        .receive_peer_pair_request_raw(&body, peer_site, peer_spiffe, peer_trust_domain)
-        .await?;
-    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
-}
-
-async fn peer_pair_ack(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, peer_trust_domain) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    engine
-        .apply_peer_pair_ack_raw(&body, peer_site, peer_trust_domain)
-        .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-struct PeerSpawnBody {
-    actor: Address,
-    req: SpawnAgentReq,
-}
-
-async fn peer_spawn_agent(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    Json(body): Json<Value>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let idem_key = extract_idempotency_key(&headers)?;
-    let (actor_addr, req) = if body.get("req").is_some() {
-        let parsed: PeerSpawnBody = serde_json::from_value(body)
-            .map_err(|e| FedError::BadRequest(format!("Invalid peer spawn body: {e}")))?;
-        (parsed.actor, parsed.req)
-    } else {
-        let hdr_actor = headers
-            .get("x-chobits-forwarded-actor")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                FedError::BadRequest("Missing forwarded actor in peer agent spawn request".into())
-            })?;
-        let actor_addr = Address::from_str(hdr_actor.trim())
-            .map_err(|e| FedError::BadRequest(format!("Invalid forwarded actor: {e}")))?;
-        let req: SpawnAgentReq = serde_json::from_value(body)
-            .map_err(|e| FedError::BadRequest(format!("Invalid spawn payload: {e}")))?;
-        (actor_addr, req)
-    };
-    let identity = engine
-        .peer_spawn_agent(peer_site, &actor_addr, req, idem_key.as_deref())
-        .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(identity).map_err(anyhow::Error::from)?),
-    ))
-}
-
-fn parse_forwarded_peer_actor_and_payload(
-    peer_site: Option<&str>,
-    headers: &HeaderMap,
-    raw_body: &[u8],
-) -> FedResult<(Actor, Value)> {
-    let trimmed = std::str::from_utf8(raw_body)
-        .map_err(|_| FedError::BadRequest("Request body must be valid UTF-8 JSON".into()))?
-        .trim();
-    let (actor_addr, payload) = if !trimmed.is_empty() {
-        if let Ok(wrapped) = serde_json::from_str::<PeerAgentProxyReq>(trimmed) {
-            (wrapped.actor, wrapped.payload)
-        } else {
-            let hdr_actor = headers
-                .get("x-chobits-forwarded-actor")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    FedError::BadRequest("Missing forwarded actor for peer agent proxy".into())
-                })?;
-            let actor = Address::from_str(hdr_actor.trim())
-                .map_err(|e| FedError::BadRequest(format!("Invalid forwarded actor: {e}")))?;
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| FedError::BadRequest(format!("Invalid JSON payload: {e}")))?;
-            (actor, val)
-        }
-    } else {
-        let hdr_actor = headers
-            .get("x-chobits-forwarded-actor")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                FedError::BadRequest("Missing forwarded actor for peer agent proxy".into())
-            })?;
-        let actor = Address::from_str(hdr_actor.trim())
-            .map_err(|e| FedError::BadRequest(format!("Invalid forwarded actor: {e}")))?;
-        (actor, json!({}))
-    };
-
-    if let Some(ps) = peer_site
-        && ps != actor_addr.site
-    {
-        return Err(FedError::Forbidden(format!(
-            "Verified SPIFFE peer '{ps}' cannot act for remote actor '{}'",
-            actor_addr
-        )));
-    }
-    if !actor_addr.is_account() {
-        return Err(FedError::BadRequest(
-            "Forwarded peer actor must be a valid Human Account".into(),
-        ));
-    }
-    let actor = Actor {
-        user_id: actor_addr.id_uuid(),
-        address: actor_addr,
-        is_human: true,
-    };
-    Ok((actor, payload))
-}
-
-async fn peer_update_agent(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    Path(address): Path<String>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let (actor, payload) = parse_forwarded_peer_actor_and_payload(peer_site, &headers, &body)?;
-    let req: UpdateAgentReq = serde_json::from_value(payload)
-        .map_err(|e| FedError::BadRequest(format!("Invalid UpdateAgentReq payload: {e}")))?;
-    let workers = engine.worker_supervisor_snapshot().await;
-    let identity = engine
-        .update_studio_agent(&actor, &address, req, workers.as_ref())
-        .await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn peer_archive_agent(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    Path(address): Path<String>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let (actor, _) = parse_forwarded_peer_actor_and_payload(peer_site, &headers, &body)?;
-    let identity = engine.archive_studio_agent(&actor, &address).await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn peer_unarchive_agent(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    Path(address): Path<String>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let (actor, _) = parse_forwarded_peer_actor_and_payload(peer_site, &headers, &body)?;
-    let identity = engine.unarchive_studio_agent(&actor, &address).await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn peer_delete_agent(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    Path(address): Path<String>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let (actor, _) = parse_forwarded_peer_actor_and_payload(peer_site, &headers, &body)?;
-    let resp = engine.delete_studio_agent(&actor, &address).await?;
-    Ok(Json(resp))
-}
-
-async fn peer_worker_accounts_sync(
-    State(engine): State<FederationEngine>,
-    headers: HeaderMap,
-    verified: Option<Extension<VerifiedPeerInfo>>,
-    body: Bytes,
-) -> FedResult<Json<Value>> {
-    let (peer_site, _, _) =
-        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
-    let resp = engine.receive_peer_slot_sync_raw(peer_site, &body).await?;
-    Ok(Json(resp))
-}
-
-// ============================================================================
-// Worker & Turns (§9.2)
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Worker Endpoints
+// ---------------------------------------------------------------------------
 
 async fn worker_claim(
     State(engine): State<FederationEngine>,
     Json(req): Json<ClaimTurnRequest>,
 ) -> FedResult<Response> {
-    match engine.claim_turn_wait(req).await? {
+    match engine.claim_turn(req).await? {
         Some(turn) => Ok((StatusCode::OK, Json(turn)).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
@@ -1895,16 +957,17 @@ async fn worker_checkpoint(
     Path(attempt_id): Path<Uuid>,
     Json(req): Json<CheckpointRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.checkpoint(attempt_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+    let resp = engine.process_checkpoint(attempt_id, req).await?;
+    Ok(Json(serde_json::to_value(resp).map_err(|e| FedError::Internal(e.into()))?))
 }
 
 async fn worker_accounts_poll(
     State(engine): State<FederationEngine>,
     Json(req): Json<WorkerAccountPollRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.worker_poll_account_commands(req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(
+        engine.worker_poll_account_commands(req).await?,
+    )?))
 }
 
 async fn worker_login_snapshot(
@@ -1912,8 +975,9 @@ async fn worker_login_snapshot(
     Path(login_id): Path<String>,
     Json(req): Json<WorkerLoginSnapshotRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.worker_post_login_snapshot(&login_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(
+        engine.worker_post_login_snapshot(&login_id, req).await?,
+    )?))
 }
 
 async fn worker_login_complete(
@@ -1921,8 +985,9 @@ async fn worker_login_complete(
     Path(login_id): Path<String>,
     Json(req): Json<WorkerLoginCompleteRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.worker_complete_login_session(&login_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(
+        engine.worker_complete_login_session(&login_id, req).await?,
+    )?))
 }
 
 async fn worker_logout_ack(
@@ -1930,542 +995,940 @@ async fn worker_logout_ack(
     Path(slot_id): Path<String>,
     Json(req): Json<WorkerLogoutAckRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.worker_ack_logout(&slot_id, req).await?;
-    Ok(Json(resp))
+    Ok(Json(serde_json::to_value(
+        engine.worker_ack_logout(&slot_id, req).await?,
+    )?))
 }
 
 async fn worker_accounts_balance(
     State(engine): State<FederationEngine>,
     Json(req): Json<WorkerBalanceBatchRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.worker_report_balances(req).await?;
-    Ok(Json(resp))
+    Ok(Json(serde_json::to_value(
+        engine.worker_report_balances(req).await?,
+    )?))
 }
 
 async fn worker_report_models(
     State(engine): State<FederationEngine>,
     Json(req): Json<crate::federation::account_pool::WorkerModelsReportRequest>,
 ) -> FedResult<Json<Value>> {
-    let resp = engine.worker_report_models(req).await?;
-    Ok(Json(resp))
+    Ok(Json(engine.worker_report_models(req).await?))
 }
 
-// ============================================================================
-// Studio Worker Accounts, Ephemeral CLI-Login & Teams
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Agent Bridge Endpoints (attempt bearer token)
+// ---------------------------------------------------------------------------
 
-async fn list_studio_worker_accounts(
+#[derive(Deserialize)]
+struct AgentThreadQuery {
+    before: Option<i64>,
+    limit: Option<i64>,
+    #[serde(default)]
+    include_folded: bool,
+}
+
+async fn agent_get_thread(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    Query(q): Query<AgentThreadQuery>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let slots = engine.list_worker_account_slots(&actor).await?;
-    Ok(Json(serde_json::to_value(slots).map_err(anyhow::Error::from)?))
-}
-
-async fn update_studio_worker_account(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(slot_id): Path<String>,
-    Json(req): Json<UpdateWorkerAccountReq>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let slot = engine
-        .update_worker_account_slot(&actor, &slot_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(slot).map_err(anyhow::Error::from)?))
-}
-
-async fn logout_studio_worker_account(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(slot_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let slot = engine.logout_worker_account_slot(&actor, &slot_id).await?;
-    Ok(Json(serde_json::to_value(slot).map_err(anyhow::Error::from)?))
-}
-
-async fn probe_studio_worker_account(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(slot_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine.probe_worker_account_slot(&actor, &slot_id).await?;
-    Ok(Json(resp))
-}
-
-async fn borrow_studio_worker_account(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(slot_id): Path<String>,
-    body: Option<Json<BorrowWorkerAccountReq>>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let resp = engine
-        .request_borrow_worker_account_slot(&actor, &slot_id, req)
-        .await?;
-    Ok(Json(resp))
-}
-
-async fn start_studio_worker_login_session(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<StartLoginSessionReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    require_human(&actor)?;
-    let session = engine.start_worker_login_session(&actor, req).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(session).map_err(anyhow::Error::from)?),
-    ))
-}
-
-async fn get_studio_worker_login_session(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(login_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let session = engine.get_worker_login_session(&actor, &login_id).await?;
     Ok(Json(
-        serde_json::to_value(session).map_err(anyhow::Error::from)?,
+        engine
+            .get_agent_thread_view(&ctx.thread, q.before, q.limit.unwrap_or(20), q.include_folded)
+            .await?,
     ))
-}
-
-async fn submit_studio_worker_login_session(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(login_id): Path<String>,
-    Json(req): Json<SubmitLoginSessionReq>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let session = engine
-        .submit_worker_login_session(&actor, &login_id, req)
-        .await?;
-    Ok(Json(
-        serde_json::to_value(session).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn cancel_studio_worker_login_session(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(login_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let session = engine
-        .cancel_worker_login_session(&actor, &login_id)
-        .await?;
-    Ok(Json(
-        serde_json::to_value(session).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn list_studio_teams(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let teams = engine.list_studio_teams(&actor).await?;
-    Ok(Json(serde_json::to_value(teams).map_err(anyhow::Error::from)?))
-}
-
-async fn create_studio_team(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<CreateTeamReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    require_human(&actor)?;
-    let team = engine.create_studio_team(&actor, req).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(team).map_err(anyhow::Error::from)?),
-    ))
-}
-
-async fn update_studio_team(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(team_id): Path<String>,
-    Json(req): Json<UpdateTeamReq>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let team = engine.update_studio_team(&actor, &team_id, req).await?;
-    Ok(Json(serde_json::to_value(team).map_err(anyhow::Error::from)?))
-}
-
-async fn delete_studio_team(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(team_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine.delete_studio_team(&actor, &team_id).await?;
-    Ok(Json(resp))
-}
-
-async fn upsert_studio_team_member(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(team_id): Path<String>,
-    Json(req): Json<UpsertTeamMemberReq>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let team = engine
-        .upsert_studio_team_member(&actor, &team_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(team).map_err(anyhow::Error::from)?))
-}
-
-async fn remove_studio_team_member(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((team_id, addr)): Path<(String, String)>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let team = engine
-        .remove_studio_team_member(&actor, &team_id, &addr)
-        .await?;
-    Ok(Json(serde_json::to_value(team).map_err(anyhow::Error::from)?))
-}
-
-async fn reconcile_turn(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(turn_id): Path<Uuid>,
-    Json(req): Json<ReconcileTurnRequest>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine.reconcile_turn(&actor, turn_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-async fn steer_turn(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(turn_id): Path<Uuid>,
-    Json(req): Json<SteerTurnRequest>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine.steer_turn(&actor, turn_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-async fn cancel_turn(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(turn_id): Path<Uuid>,
-    body: Option<Json<CancelTurnRequest>>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let req = body
-        .map(|b| b.0)
-        .unwrap_or(CancelTurnRequest { reason: None });
-    let resp = engine.cancel_turn(&actor, turn_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
 
 #[derive(Deserialize)]
-struct TurnFramesQuery {
+struct AgentPostQuery {
     #[serde(default)]
-    attempt_id: Option<Uuid>,
+    chain: bool,
     #[serde(default)]
-    after_seq: u64,
+    replies: bool,
+    #[serde(default)]
+    include_folded: bool,
 }
 
-async fn get_turn_frames(
+async fn agent_get_post(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(turn_id): Path<Uuid>,
-    Query(query): Query<TurnFramesQuery>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    Path(seq): Path<i64>,
+    Query(q): Query<AgentPostQuery>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine
-        .get_turn_frames(&actor, turn_id, query.attempt_id, query.after_seq)
-        .await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+    Ok(Json(
+        engine
+            .get_agent_post_view(&ctx.thread, seq, q.chain, q.replies, q.include_folded)
+            .await?,
+    ))
 }
 
-async fn get_turn_activities(
+async fn agent_submit_reply(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(turn_id): Path<Uuid>,
-    Query(query): Query<TurnFramesQuery>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitPostReq>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    engine
-        .get_turn_activities(&actor, turn_id, query.attempt_id, query.after_seq)
-        .await
-        .map(Json)
-}
-
-async fn list_local_workers(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    if !engine.is_any_worker_owner(&actor).await? {
+    if ctx.read_only {
         return Err(FedError::Forbidden(
-            "Only site_admin or a configured worker_owner may inspect local worker processes"
-                .into(),
+            "Explicit replies are disabled on read-only or side-query attempts".into(),
         ));
     }
-    if let Some(snap) = engine.worker_supervisor_snapshot().await {
-        Ok(Json(serde_json::to_value(snap).map_err(anyhow::Error::from)?))
-    } else {
-        Ok(Json(json!({
-            "managed": false,
-            "workspaces_dir": studio_workspaces_root(&engine).display().to_string(),
-            "workers": [],
-        })))
+    let ikey = validate_idempotency_key_header(
+        headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+    )?;
+    let actor = Actor {
+        address: ctx.conversation_address.clone(),
+        is_human: false,
+        user_id: None,
+    };
+    let (local_id, _) = engine.resolve_thread_ref(&ctx.thread.uri(None)).await?;
+    let mut res = engine
+        .submit_studio_post_idempotent(
+            &actor,
+            &local_id,
+            req,
+            Some(&ctx.wake_id.hyphenated().to_string()),
+            ctx.hop_depth + 1,
+            ikey.as_deref(),
+        )
+        .await?;
+    if let Some(obj) = res.as_object_mut()
+        && let Some(seq) = obj.get("seq").cloned()
+    {
+        obj.entry("post_seq").or_insert(seq);
     }
+    Ok(Json(res))
 }
 
-// ============================================================================
-// Conversation Mailbox & Turns
-// ============================================================================
+async fn agent_redeem_secret_by_name(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> FedResult<Response> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let val = engine
+        .redeem_bound_secret_by_name(&name, &ctx, "127.0.0.1", ua)
+        .await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(val.to_string()))
+        .unwrap())
+}
 
 #[derive(Deserialize)]
-struct MailboxQuery {
-    #[serde(default)]
-    after_cursor: i64,
-    #[serde(default = "default_mailbox_limit")]
-    limit: i64,
+struct SiteQuery {
+    site: Option<String>,
 }
 
-fn default_mailbox_limit() -> i64 {
-    100
-}
-
-async fn get_mailbox(
+async fn agent_list_workers(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
-    Query(query): Query<MailboxQuery>,
-) -> FedResult<Json<Value>> {
-    let addr = Address::from_str(&address)
-        .map_err(|e| FedError::BadRequest(format!("Invalid address: {e}")))?;
-    let entries = engine
-        .fetch_mailbox(&actor, &addr, query.after_cursor, query.limit)
-        .await?;
-    let cursor = entries
-        .last()
-        .map(|e| e.seq)
-        .unwrap_or(query.after_cursor);
-    Ok(Json(json!({
-        "address": addr,
-        "cursor": cursor,
-        "entries": entries,
-    })))
-}
-
-async fn agent_get_mailbox(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Query(query): Query<MailboxQuery>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    Query(q): Query<SiteQuery>,
 ) -> FedResult<Json<Value>> {
     let entries = engine
-        .fetch_mailbox(&actor, &actor.address, query.after_cursor, query.limit)
+        .list_agent_workers(&ctx.conversation_address, &ctx.thread, q.site.as_deref())
         .await?;
-    let cursor = entries
-        .last()
-        .map(|e| e.seq)
-        .unwrap_or(query.after_cursor);
-    Ok(Json(json!({
-        "address": actor.address,
-        "cursor": cursor,
-        "entries": entries,
-    })))
+    Ok(Json(serde_json::to_value(entries)?))
 }
 
-async fn list_conversation_turns(
+async fn agent_list_spawn_requests(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(address): Path<String>,
+    Extension(ctx): Extension<AttemptTokenContext>,
 ) -> FedResult<Json<Value>> {
-    let addr = Address::from_str(&address)
-        .map_err(|e| FedError::BadRequest(format!("Invalid address: {e}")))?;
-    let turns = engine.list_conversation_turns(&actor, &addr).await?;
-    Ok(Json(json!({
-        "address": addr,
-        "turns": turns,
-    })))
+    let list = engine
+        .list_spawn_requests_for_actor(Some(&ctx.conversation_address), Some(&ctx.thread))
+        .await?;
+    Ok(Json(Value::Array(list)))
 }
 
-// ============================================================================
-// Chobits Studio SPA, Workspaces, Resource Shares & Peer Pairing Endpoints
-// ============================================================================
-
-fn studio_workspaces_root(engine: &FederationEngine) -> std::path::PathBuf {
-    engine.config.effective_workspaces_dir()
+async fn agent_create_spawn_request(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAgentSpawnReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    let ikey = validate_idempotency_key_header(
+        headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+    )?;
+    let actor = Actor {
+        address: ctx.conversation_address.clone(),
+        is_human: false,
+        user_id: None,
+    };
+    let created = engine
+        .create_agent_spawn_request(
+            &actor,
+            &ctx.thread,
+            ctx.post_seq,
+            Some(ctx.wake_id.hyphenated().to_string()),
+            ctx.hop_depth,
+            ctx.read_only,
+            ikey.as_deref(),
+            req,
+        )
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(created)))
 }
+
+async fn agent_get_spawn_request(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    Path(request_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let req = engine.get_spawn_request_by_id(&request_id).await?;
+    if req.get("requesterAddress").and_then(Value::as_str)
+        != Some(&ctx.conversation_address.as_canonical())
+    {
+        return Err(FedError::Forbidden("Spawn request belongs to another agent".into()));
+    }
+    Ok(Json(req))
+}
+
+// ---------------------------------------------------------------------------
+// Blobs (human, agent, peer)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct BlobUploadQuery {
+    name: Option<String>,
+    thread_id: Option<String>,
+}
+
+async fn store_blob_and_stage_streaming(
+    engine: &FederationEngine,
+    actor: &Actor,
+    tref: &crate::federation::types::ThreadRef,
+    headers: &HeaderMap,
+    q: &BlobUploadQuery,
+    body: Body,
+) -> FedResult<Value> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    use tokio_stream::StreamExt;
+
+    let max_bytes = engine.config.max_blob_bytes;
+    let name = q
+        .name
+        .as_deref()
+        .or_else(|| headers.get("x-chobits-filename").and_then(|v| v.to_str().ok()))
+        .map(sanitize_attachment_name)
+        .unwrap_or_else(|| "artifact.bin".into());
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| guess_media_type(&name))
+        .to_owned();
+    let format = headers
+        .get("x-chobits-format")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let file_count = headers
+        .get("x-chobits-file-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok());
+    let base_commit = headers
+        .get("x-chobits-base-commit")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    // Stream upload in bounded chunks to a private RAII temp file under state_dir (Finding 24).
+    let stage_root = engine.config.effective_state_dir().join("blobs").join(".staging");
+    tokio::fs::create_dir_all(&stage_root)
+        .await
+        .map_err(|e| FedError::Internal(anyhow::anyhow!("Create blob staging dir: {e}")))?;
+    let stage_path = stage_root.join(format!("up-{}.part", new_uuid_v4()));
+    struct StageGuard(std::path::PathBuf);
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = StageGuard(stage_path.clone());
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stage_path)
+        .await
+        .map_err(|e| FedError::Internal(anyhow::anyhow!("Open blob stage file: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut data_stream = body.into_data_stream();
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| FedError::BadRequest(format!("Blob upload stream error: {e}")))?;
+        total_bytes = total_bytes
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| FedError::PayloadTooLarge("Blob exceeds max_blob_bytes".into()))?;
+        if total_bytes > max_bytes {
+            return Err(FedError::PayloadTooLarge(format!(
+                "Blob exceeds max_blob_bytes ({max_bytes})"
+            )));
+        }
+        for slice in chunk.chunks(crate::federation::blobs::BLOB_STREAM_CHUNK_BYTES) {
+            hasher.update(slice);
+            file.write_all(slice)
+                .await
+                .map_err(|e| FedError::Internal(anyhow::anyhow!("Write blob stage: {e}")))?;
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| FedError::Internal(anyhow::anyhow!("Flush blob stage: {e}")))?;
+    drop(file);
+
+    let sha = hex::encode(hasher.finalize());
+    engine
+        .blobs
+        .put_file_streaming(&stage_path, Some(&sha), max_bytes)
+        .await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(engine.site_id())
+    .bind(&sha)
+    .bind(&media_type)
+    .bind(total_bytes as i64)
+    .execute(engine.db.pool())
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, file_count, base_commit)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(new_uuid_v4().to_string())
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(actor.address.as_canonical())
+    .bind(&sha)
+    .bind(&name)
+    .bind(&media_type)
+    .bind(total_bytes as i64)
+    .bind(format.as_deref())
+    .bind(file_count)
+    .bind(base_commit.as_deref())
+    .execute(engine.db.pool())
+    .await?;
+
+    let uri = format_blob_uri(&sha, &name);
+    Ok(json!({
+        "ref": uri,
+        "uri": uri,
+        "sha256": sha,
+        "name": name,
+        "media_type": media_type,
+        "size_bytes": total_bytes,
+        "format": format,
+        "file_count": file_count,
+        "base_commit": base_commit,
+    }))
+}
+
+async fn upload_blob_agent(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    Query(q): Query<BlobUploadQuery>,
+    body: Body,
+) -> FedResult<Json<Value>> {
+    if ctx.read_only {
+        return Err(FedError::Forbidden(
+            "Artifact upload disabled on read-only or side-query attempts".into(),
+        ));
+    }
+    let actor = Actor {
+        address: ctx.conversation_address.clone(),
+        is_human: false,
+        user_id: None,
+    };
+    Ok(Json(
+        store_blob_and_stage_streaming(&engine, &actor, &ctx.thread, &headers, &q, body).await?,
+    ))
+}
+
+async fn upload_blob_human(
+    State(engine): State<FederationEngine>,
+    agent_ctx: Option<Extension<AttemptTokenContext>>,
+    Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
+    Query(q): Query<BlobUploadQuery>,
+    body: Body,
+) -> FedResult<Json<Value>> {
+    if let Some(ctx) = agent_ctx {
+        return upload_blob_agent(State(engine), ctx, headers, Query(q), body).await;
+    }
+    let tref = match q
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_tid) => {
+            let (_, tref) = engine.resolve_thread_ref(raw_tid).await?;
+            let role = engine
+                .get_actor_thread_role_pool(&tref, &actor)
+                .await?
+                .map(|(_, r)| r);
+            if !role.is_some_and(|r| r.can_talk()) {
+                return Err(FedError::Forbidden(
+                    "Talk permission on thread required to upload artifacts".into(),
+                ));
+            }
+            tref
+        }
+        None => {
+            if !actor.is_human {
+                return Err(FedError::Forbidden(
+                    "thread_id query parameter is required for non-human blob uploads".into(),
+                ));
+            }
+            crate::federation::types::ThreadRef {
+                home_site: engine.site_id().to_owned(),
+                thread_id: String::new(),
+            }
+        }
+    };
+    Ok(Json(
+        store_blob_and_stage_streaming(&engine, &actor, &tref, &headers, &q, body).await?,
+    ))
+}
+
+async fn serve_blob_bytes(
+    engine: &FederationEngine,
+    sha: &str,
+    download_name: Option<&str>,
+    as_attachment: bool,
+) -> FedResult<Response> {
+    let _ = BlobStore::blob_key(sha)?;
+    let media_type: String = sqlx::query_scalar(
+        "SELECT media_type FROM blobs WHERE site_id = $1 AND sha256 = $2",
+    )
+    .bind(engine.site_id())
+    .bind(sha)
+    .fetch_optional(engine.db.pool())
+    .await?
+    .ok_or_else(|| FedError::NotFound(format!("Blob '{sha}' not found")))?;
+    let Some((size, stream)) = engine.blobs.open_chunk_stream(sha).await? else {
+        return Err(FedError::NotFound(format!("Blob bytes missing for '{sha}'")));
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if as_attachment {
+        let safe_name = sanitize_attachment_name(download_name.unwrap_or("artifact.bin"));
+        let lower_mt = media_type.to_ascii_lowercase();
+        let effective_mt = if lower_mt.contains("html")
+            || lower_mt.contains("svg")
+            || lower_mt.contains("javascript")
+            || lower_mt.contains("xml")
+        {
+            "application/octet-stream"
+        } else {
+            media_type.as_str()
+        };
+        builder = builder
+            .header(header::CONTENT_TYPE, effective_mt)
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{safe_name}\""),
+            )
+            .header("content-security-policy", "sandbox");
+    } else {
+        builder = builder.header(header::CONTENT_TYPE, "application/octet-stream");
+    }
+    Ok(builder.body(Body::from_stream(stream)).unwrap())
+}
+
+async fn find_manifest_in_thread(
+    engine: &FederationEngine,
+    tref: &crate::federation::types::ThreadRef,
+    sha: &str,
+) -> Option<crate::federation::types::AttachmentManifest> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT p.attachments_json
+         FROM blob_post_refs r
+         JOIN thread_posts p
+           ON p.site_id = r.site_id AND p.home_site = r.home_site
+          AND p.thread_id = r.thread_id AND p.seq = r.post_seq
+         WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3 AND r.sha256 = $4
+         ORDER BY r.post_seq DESC LIMIT 5",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(sha)
+    .fetch_all(engine.db.pool())
+    .await
+    .ok()?;
+    for raw in rows {
+        if let Ok(atts) =
+            serde_json::from_str::<Vec<crate::federation::types::AttachmentManifest>>(&raw)
+            && let Some(m) = atts.into_iter().find(|a| a.sha256.eq_ignore_ascii_case(sha))
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+async fn ensure_blob_cached_from_home(
+    engine: &FederationEngine,
+    tref: &crate::federation::types::ThreadRef,
+    sha: &str,
+) -> FedResult<Option<String>> {
+    let manifest = find_manifest_in_thread(engine, tref, sha).await;
+    let name = manifest.as_ref().map(|m| m.name.clone());
+    let has_local = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM blobs WHERE site_id = $1 AND sha256 = $2",
+    )
+    .bind(engine.site_id())
+    .bind(sha)
+    .fetch_one(engine.db.pool())
+    .await?
+        > 0
+        && engine.blobs.exists(sha).await.unwrap_or(false);
+    if !has_local && tref.home_site != engine.site_id() {
+        let Some(m) = manifest else {
+            return Err(FedError::NotFound(format!("Blob manifest '{sha}' not found")));
+        };
+        engine
+            .fetch_blob_from_peer_for_thread(&tref.home_site, tref, None, sha, m.size_bytes, Some(&m.media_type))
+            .await?;
+    }
+    Ok(name)
+}
+
+async fn download_blob_agent(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    Path(sha256): Path<String>,
+) -> FedResult<Response> {
+    let sha = sha256.trim().to_ascii_lowercase();
+    let _ = BlobStore::blob_key(&sha)?;
+    let check_agent_allowed = || async {
+        let allowed: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM blob_post_refs
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4
+             UNION
+             SELECT 1 FROM blob_stages
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(actor_address) = lower($5) AND sha256 = $4
+             LIMIT 1",
+        )
+        .bind(engine.site_id())
+        .bind(&ctx.thread.home_site)
+        .bind(&ctx.thread.thread_id)
+        .bind(&sha)
+        .bind(ctx.conversation_address.as_canonical())
+        .fetch_optional(engine.db.pool())
+        .await?;
+        Ok::<bool, FedError>(allowed.is_some())
+    };
+    if !check_agent_allowed().await? {
+        return Err(FedError::Forbidden(
+            "Blob is not attached to or staged in this agent's thread".into(),
+        ));
+    }
+    let name = ensure_blob_cached_from_home(&engine, &ctx.thread, &sha).await?;
+    // Recheck authorization after any network fetch from home (Finding 21).
+    if !check_agent_allowed().await? {
+        return Err(FedError::Forbidden("Blob authorization revoked".into()));
+    }
+    serve_blob_bytes(&engine, &sha, name.as_deref(), true).await
+}
+
+async fn download_blob_human(
+    State(engine): State<FederationEngine>,
+    agent_ctx: Option<Extension<AttemptTokenContext>>,
+    Extension(actor): Extension<Actor>,
+    Path(sha256): Path<String>,
+) -> FedResult<Response> {
+    if let Some(ctx) = agent_ctx {
+        return download_blob_agent(State(engine), ctx, Path(sha256)).await;
+    }
+    let sha = sha256.trim().to_ascii_lowercase();
+    let _ = BlobStore::blob_key(&sha)?;
+    let actor_addr = actor.address.as_canonical();
+
+    let find_authorized_thread = || async {
+        // 1. Check staged upload by this actor.
+        if let Some(sr) = sqlx::query(
+            "SELECT home_site, thread_id, name FROM blob_stages
+             WHERE site_id = $1 AND sha256 = $2 AND lower(actor_address) = lower($3)
+             LIMIT 1",
+        )
+        .bind(engine.site_id())
+        .bind(&sha)
+        .bind(&actor_addr)
+        .fetch_optional(engine.db.pool())
+        .await?
+        {
+            return Ok::<Option<(crate::federation::types::ThreadRef, Option<String>)>, FedError>(Some((
+                crate::federation::types::ThreadRef {
+                    home_site: sr.get(0),
+                    thread_id: sr.get(1),
+                },
+                Some(sr.get(2)),
+            )));
+        }
+        // 2. Check published references in any thread the viewer can currently read.
+        let refs = sqlx::query(
+            "SELECT DISTINCT home_site, thread_id FROM blob_post_refs
+             WHERE site_id = $1 AND sha256 = $2",
+        )
+        .bind(engine.site_id())
+        .bind(&sha)
+        .fetch_all(engine.db.pool())
+        .await?;
+        for r in refs {
+            let tref = crate::federation::types::ThreadRef {
+                home_site: r.get(0),
+                thread_id: r.get(1),
+            };
+            if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_some() {
+                return Ok(Some((tref, None)));
+            }
+        }
+        Ok(None)
+    };
+
+    let Some((tref, staged_name)) = find_authorized_thread().await? else {
+        return Err(FedError::Forbidden(
+            "Not authorized to download this blob".into(),
+        ));
+    };
+    let fetched_name = ensure_blob_cached_from_home(&engine, &tref, &sha).await?;
+    // Recheck authorization after any peer fetch (Finding 21).
+    if find_authorized_thread().await?.is_none() {
+        return Err(FedError::Forbidden("Blob authorization revoked".into()));
+    }
+    serve_blob_bytes(&engine, &sha, fetched_name.or(staged_name).as_deref(), true).await
+}
+
+#[derive(Deserialize)]
+struct PeerBlobQuery {
+    home_site: Option<String>,
+    thread_id: Option<String>,
+    operation_id: Option<String>,
+}
+
+async fn peer_download_blob(
+    State(engine): State<FederationEngine>,
+    peer: Option<Extension<VerifiedPeerInfo>>,
+    Path(sha256): Path<String>,
+    Query(q): Query<PeerBlobQuery>,
+) -> FedResult<Response> {
+    let peer_site = peer
+        .map(|Extension(p)| p.site_id)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FedError::Forbidden("Verified peer identity required".into()))?;
+    let sha = sha256.trim().to_ascii_lowercase();
+    let home_site = q
+        .home_site
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FedError::BadRequest("home_site query parameter required".into()))?;
+    let thread_id = q
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FedError::BadRequest("thread_id query parameter required".into()))?;
+    let op_id = q
+        .operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !crate::federation::blobs::is_blob_authorized_for_peer_in_thread(
+        engine.db.pool(),
+        engine.site_id(),
+        &peer_site,
+        home_site,
+        thread_id,
+        op_id,
+        &sha,
+    )
+    .await?
+    {
+        return Err(FedError::Forbidden(
+            "Blob not authorized for peer site in this thread".into(),
+        ));
+    }
+    serve_blob_bytes(&engine, &sha, None, false).await
+}
+
+async fn redeem_secret_lease(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    headers: HeaderMap,
+    Path(lease_token): Path<String>,
+) -> FedResult<Response> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let val = engine.redeem_secret_lease(&lease_token, &ctx, "127.0.0.1", ua).await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(val.to_string()))
+        .unwrap())
+}
+
+// ---------------------------------------------------------------------------
+// Peer v3 Endpoints (`/fed/v1/peer/*`)
+// ---------------------------------------------------------------------------
+
+async fn peer_pair_receive(
+    State(engine): State<FederationEngine>,
+    peer: Option<Extension<VerifiedPeerInfo>>,
+    body: String,
+) -> FedResult<Json<Value>> {
+    let p_site = peer.as_ref().map(|Extension(p)| p.site_id.as_str());
+    let p_spiffe = peer.as_ref().map(|Extension(p)| p.spiffe_id.as_str());
+    let p_td = peer.as_ref().map(|Extension(p)| p.trust_domain.as_str());
+    let rec = engine
+        .receive_peer_pair_request_raw(body.as_bytes(), p_site, p_spiffe, p_td)
+        .await?;
+    Ok(Json(serde_json::to_value(rec)?))
+}
+
+async fn peer_pair_ack(
+    State(engine): State<FederationEngine>,
+    peer: Option<Extension<VerifiedPeerInfo>>,
+    body: String,
+) -> FedResult<Json<Value>> {
+    let p_site = peer.as_ref().map(|Extension(p)| p.site_id.as_str());
+    let p_td = peer.as_ref().map(|Extension(p)| p.trust_domain.as_str());
+    let rec = engine
+        .apply_peer_pair_ack_raw(body.as_bytes(), p_site, p_td)
+        .await?;
+    Ok(Json(serde_json::to_value(rec)?))
+}
+
+macro_rules! peer_thread_handler {
+    ($fn_name:ident, $method:ident) => {
+        async fn $fn_name(
+            State(engine): State<FederationEngine>,
+            peer: Option<Extension<VerifiedPeerInfo>>,
+            body: String,
+        ) -> FedResult<Json<Value>> {
+            let p_site = peer
+                .as_ref()
+                .map(|Extension(p)| p.site_id.as_str())
+                .filter(|s| !s.is_empty());
+            let (op, req_hash) = verify_incoming_thread_op(&engine, &body, p_site).await?;
+            let receipt = engine.$method(op, &req_hash).await?;
+            Ok(Json(serde_json::to_value(receipt)?))
+        }
+    };
+}
+
+peer_thread_handler!(peer_thread_invite, handle_peer_thread_invite);
+peer_thread_handler!(peer_thread_decide, handle_peer_thread_decide);
+peer_thread_handler!(peer_thread_submit, handle_peer_thread_submit);
+peer_thread_handler!(peer_thread_changes, handle_peer_thread_changes);
+peer_thread_handler!(peer_thread_sync, handle_peer_thread_sync);
+peer_thread_handler!(peer_thread_workers, handle_peer_thread_workers);
+peer_thread_handler!(peer_thread_provision, handle_peer_thread_provision);
+peer_thread_handler!(peer_thread_control, handle_peer_thread_control);
+peer_thread_handler!(peer_thread_wake, handle_peer_thread_wake);
+peer_thread_handler!(peer_thread_run, handle_peer_thread_run);
+
+async fn peer_worker_accounts_sync(
+    State(engine): State<FederationEngine>,
+    peer: Option<Extension<VerifiedPeerInfo>>,
+    body: Bytes,
+) -> FedResult<Json<Value>> {
+    let p_site = peer.as_ref().map(|Extension(p)| p.site_id.as_str());
+    Ok(Json(engine.receive_peer_slot_sync_raw(p_site, &body).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Admin Console Routes (`/admin/v1/peers/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PeerReqFilter {
+    status: Option<String>,
+}
+
+async fn list_peer_requests(
+    State(engine): State<FederationEngine>,
+    Query(q): Query<PeerReqFilter>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.list_peer_requests(q.status.as_deref()).await?,
+    )?))
+}
+
+#[derive(Deserialize)]
+struct PairReqBody {
+    endpoint: String,
+}
+
+async fn local_initiate_peer_pair(
+    State(engine): State<FederationEngine>,
+    Json(body): Json<PairReqBody>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.initiate_peer_pairing(&body.endpoint).await?,
+    )?))
+}
+
+async fn initiate_peer_pairing_req(
+    State(engine): State<FederationEngine>,
+    Json(body): Json<PairReqBody>,
+) -> FedResult<Json<Value>> {
+    local_initiate_peer_pair(State(engine), Json(body)).await
+}
+
+#[derive(Deserialize)]
+struct PeerDecisionBody {
+    approve: bool,
+}
+
+async fn decide_peer_request(
+    State(engine): State<FederationEngine>,
+    Path(request_id): Path<String>,
+    Json(body): Json<PeerDecisionBody>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine
+            .decide_peer_request(&request_id, body.approve)
+            .await?,
+    )?))
+}
+
+// ---------------------------------------------------------------------------
+// Human Studio Handlers
+// ---------------------------------------------------------------------------
 
 async fn studio_bootstrap(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    // Replay from before the first read to cover updates racing the snapshot.
-    let current_seq = engine.current_studio_event_seq();
-    let workers = engine.worker_supervisor_snapshot().await;
-    let payload = engine.studio_bootstrap(&actor, workers.as_ref()).await?;
-    let mut value = serde_json::to_value(payload).map_err(anyhow::Error::from)?;
-    value["bootId"] = json!(engine.boot_id);
-    value["currentSeq"] = json!(current_seq);
-    Ok(Json(value))
+    Ok(Json(engine.get_studio_bootstrap(&actor).await?))
 }
 
 #[derive(Deserialize)]
-struct StudioEventsQuery {
+struct SseQuery {
     after: Option<String>,
-}
-
-struct HumanPresenceGuard {
-    engine: FederationEngine,
-    addr: String,
-}
-
-impl Drop for HumanPresenceGuard {
-    fn drop(&mut self) {
-        if self.engine.record_human_sse_disconnect(&self.addr) {
-            let engine = self.engine.clone();
-            let addr = std::mem::take(&mut self.addr);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    engine.touch_human_last_seen(&addr).await;
-                    engine.broadcast_presence(&addr, "offline");
-                });
-            }
-        }
-    }
 }
 
 async fn studio_events_sse(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     headers: HeaderMap,
-    Query(query): Query<StudioEventsQuery>,
-) -> FedResult<impl IntoResponse> {
-    require_human(&actor)?;
-    let viewer_canonical = actor.address.as_canonical();
-    let mut presence_rx = engine.subscribe_presence_events();
-    let went_online = engine.record_human_sse_connect(&viewer_canonical);
-    engine.touch_human_last_seen(&viewer_canonical).await;
-    if went_online {
-        engine.broadcast_presence(&viewer_canonical, "online");
-    }
-    let presence_guard = HumanPresenceGuard {
-        engine: engine.clone(),
-        addr: viewer_canonical.clone(),
-    };
-    // Native EventSource reconnects keep the original URL. Its header is newer.
+    Query(q): Query<SseQuery>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let cursor = headers
         .get("last-event-id")
-        .map(|header| header.to_str().unwrap_or_default())
-        .or(query.after.as_deref());
-    let mut subscription = StudioSubscription::open(&engine, cursor);
-    let boot = engine.boot_id;
-    let mut hello = json!({ "bootId": boot, "currentSeq": subscription.head });
-    let mut first = Event::default().event("hello");
-    match subscription.resume {
-        Resume::Fresh => {
-            hello["resume"] = json!("fresh");
-            first = first.id(format!("{boot}:{}", subscription.head));
-        }
-        Resume::Replay(seq) => {
-            hello["resume"] = json!("replayed");
-            hello["replayFromSeq"] = json!(seq);
-            // A disconnect during replay must resume from the last delivered event.
-            first = first.id(format!("{boot}:{seq}"));
-        }
-        Resume::Resync(_) => {
-            hello["resume"] = json!("resync");
-            // Advance the browser cursor only when resync_required arrives.
-        }
-    }
-    let (tx, stream_rx) = mpsc::channel::<Result<Event, Infallible>>(1);
-    let _ = tx.send(Ok(first.data(hello.to_string()))).await;
+        .and_then(|v| v.to_str().ok())
+        .or(q.after.as_deref());
+    let mut sub = StudioSubscription::open(&engine, cursor);
+    let boot_id = engine.boot_id().to_string();
+    let head = sub.head;
+    let hello_seq = match sub.resume {
+        Resume::Replay(seq) => seq,
+        _ => head,
+    };
+    let resume_str = match sub.resume {
+        Resume::Fresh => "fresh",
+        Resume::Replay(_) => "replayed",
+        Resume::Resync(_) => "resync",
+    };
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let eng_clone = engine.clone();
+    let addr = actor.address.as_canonical();
 
     tokio::spawn(async move {
-        let _presence_guard = presence_guard;
-        loop {
-            // Wait for a writable slot before authorizing the next event. A slow
-            // connection must not accumulate an already-authorized backlog.
-            let Ok(permit) = tx.reserve().await else {
-                break;
-            };
-            let event = tokio::select! {
-                _ = tx.closed() => break,
-                pres = presence_rx.recv() => {
-                    match pres {
-                        Ok((addr, status)) => {
-                            if addr == viewer_canonical || !engine.is_viewer_active(&actor).await {
-                                continue;
-                            }
-                            let payload = json!({
-                                "kind": "presence_updated",
-                                "payload": { "address": addr, "status": status }
-                            });
-                            Event::default()
-                                .event("presence_updated")
-                                .data(payload.to_string())
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                delivery = subscription.next(&engine) => {
-                    match delivery {
-                        None => break,
-                        Some(Delivery::Resync(reason)) => {
-                            if !engine.is_viewer_active(&actor).await {
-                                break;
-                            }
-                            let head = subscription.head;
-                            let payload = json!({ "bootId": boot, "currentSeq": head, "reason": reason });
-                            Event::default()
-                                .event("resync_required")
-                                .id(format!("{boot}:{head}"))
-                                .data(payload.to_string())
-                        }
-                        Some(Delivery::Event(ev)) => {
-                            // Replay and live events must pass the same current ACL and redaction.
-                            match engine.studio_event_access(&actor, &ev).await {
-                                Ok(true) => {}
-                                Ok(false) => continue,
-                                Err(_) => break,
-                            }
-                            let Ok(ev) = engine.redact_studio_event_for_viewer(&actor, ev).await else {
-                                break;
-                            };
-                            let Ok(data) = serde_json::to_string(&ev) else {
-                                break;
-                            };
-                            Event::default()
-                                .event(&ev.kind)
-                                .id(format!("{boot}:{}", ev.seq))
-                                .data(data)
-                        }
-                    }
-                }
-            };
-            permit.send(Ok(event));
+        let hello = Event::default()
+            .event("hello")
+            .id(format!("{boot_id}:{hello_seq}"))
+            .data(json!({ "bootId": boot_id, "currentSeq": head, "resume": resume_str }).to_string());
+        if tx.send(Ok(hello)).await.is_err() {
+            return;
         }
+        eng_clone.record_human_sse_connect(&addr);
+        loop {
+            let next_item = tokio::select! {
+                _ = tx.closed() => break,
+                item = sub.next(&eng_clone) => item,
+            };
+            match next_item {
+                Some(Delivery::Event(ev, audience)) => {
+                    // Recheck current viewer rights before every delivery, including replay (Finding 4).
+                    if !eng_clone.is_actor_authorized_for_event(&actor, &audience).await {
+                        continue;
+                    }
+                    let sse = Event::default()
+                        .event(&ev.kind)
+                        .id(format!("{boot_id}:{}", ev.seq))
+                        .data(serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into()));
+                    if tx.send(Ok(sse)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Delivery::Resync(reason)) => {
+                    let cur_seq = sub.head;
+                    let ev = Event::default()
+                        .event("resync_required")
+                        .id(format!("{boot_id}:{cur_seq}"))
+                        .data(json!({
+                            "reason": reason,
+                            "bootId": boot_id,
+                            "currentSeq": cur_seq,
+                        }).to_string());
+                    if tx.send(Ok(ev)).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        eng_clone.record_human_sse_disconnect(&addr);
     });
 
-    let sse = Sse::new(ReceiverStream::new(stream_rx)).keep_alive(KeepAlive::default());
-    let mut resp = sse.into_response();
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-cache"),
-    );
-    resp.headers_mut().insert(
-        header::HeaderName::from_static("x-accel-buffering"),
-        header::HeaderValue::from_static("no"),
-    );
-    Ok(resp)
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PredictCompleteReq {
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    prefix: String,
+}
+
+async fn studio_predict_complete(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<PredictCompleteReq>,
+) -> FedResult<Json<Value>> {
+    let suggestion = engine
+        .user_predict
+        .complete(&actor.address.as_canonical(), &req.before, &req.prefix);
+    match suggestion {
+        Some(s) => Ok(Json(json!({ "suffix": s.suffix, "confidence": s.confidence }))),
+        None => Ok(Json(json!({ "suffix": null, "confidence": 0.0 }))),
+    }
 }
 
 async fn update_my_preferences(
@@ -2473,30 +1936,165 @@ async fn update_my_preferences(
     Extension(actor): Extension<Actor>,
     Json(req): Json<UpdatePreferencesReq>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let prefs = engine.update_user_preferences(&actor, req).await?;
-    Ok(Json(serde_json::to_value(prefs).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.update_preferences(&actor, req).await?))
 }
 
+async fn list_approval_history(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(Value::Array(engine.list_approval_history(&actor).await?)))
+}
+
+async fn get_activity_dashboard(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.get_activity_dashboard(&actor).await?))
+}
+
+async fn pin_user_thread(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(tid): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.set_user_thread_pin(&actor, &tid, true).await?))
+}
+
+async fn unpin_user_thread(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(tid): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.set_user_thread_pin(&actor, &tid, false).await?))
+}
+
+async fn archive_user_thread(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(tid): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.set_user_thread_archive(&actor, &tid, true).await?))
+}
+
+async fn unarchive_user_thread(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(tid): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.set_user_thread_archive(&actor, &tid, false).await?))
+}
+
+async fn create_thread_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<UpsertDraftReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.upsert_thread_draft(&actor, None, req).await?))
+}
+
+async fn update_thread_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(draft_id): Path<String>,
+    Json(req): Json<UpsertDraftReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.upsert_thread_draft(&actor, Some(&draft_id), req).await?))
+}
+
+async fn delete_thread_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(draft_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.delete_thread_draft(&actor, &draft_id).await?))
+}
+
+#[derive(Deserialize)]
+struct DiscoverQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn discover(
+    State(engine): State<FederationEngine>,
+    agent_ctx: Option<Extension<AttemptTokenContext>>,
+    Query(q): Query<DiscoverQuery>,
+) -> FedResult<Json<Value>> {
+    if let Some(Extension(ctx)) = agent_ctx {
+        return Ok(Json(Value::Array(
+            engine.discover_participants_for_agent(&ctx.thread, &q.q).await?,
+        )));
+    }
+    Ok(Json(serde_json::to_value(
+        engine.discover(Some(q.q.as_str()).filter(|s| !s.trim().is_empty())).await?,
+    )?))
+}
+
+async fn list_directory_sites(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.discover_sites(None).await?)?))
+}
+
+async fn publish_resource(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<PublishResourceRequest>,
+) -> FedResult<Json<Value>> {
+    if !engine.is_site_admin_async(&actor).await? {
+        return Err(FedError::Forbidden("Site admin authority required".into()));
+    }
+    let rec = engine
+        .publish_local_resource(
+            &req.address,
+            req.kind,
+            &req.description,
+            req.capabilities,
+            true,
+            req.hold_inbound,
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(rec)?))
+}
+
+async fn list_directory(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.discover(None).await?)?))
+}
+
+async fn upsert_directory(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<UpsertDirectoryResource>,
+) -> FedResult<Json<Value>> {
+    if !engine.is_site_admin_async(&actor).await? {
+        return Err(FedError::Forbidden("Site admin authority required".into()));
+    }
+    Ok(Json(serde_json::to_value(engine.upsert_directory_resource(&req).await?)?))
+}
+
+async fn sync_directory(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    if !engine.is_site_admin_async(&actor).await? {
+        return Err(FedError::Forbidden("Site admin authority required".into()));
+    }
+    let synced = engine.sync_shared_directory(None).await?;
+    Ok(Json(json!({ "ok": true, "synced": synced })))
+}
+
+async fn peer_health(
+    State(engine): State<FederationEngine>,
+    Path(site_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.check_site_health(&site_id).await)?))
+}
+
+// Projects & wikis
 async fn list_studio_projects(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    let projects = engine.list_visible_projects(&actor).await?;
-    Ok(Json(
-        serde_json::to_value(projects).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn get_studio_project(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(project_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let project = engine.get_studio_project(&actor, &project_id).await?;
-    Ok(Json(
-        serde_json::to_value(project).map_err(anyhow::Error::from)?,
-    ))
+    Ok(Json(Value::Array(engine.list_projects(&actor).await?)))
 }
 
 async fn create_studio_project(
@@ -2504,15 +2102,15 @@ async fn create_studio_project(
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateProjectReq>,
 ) -> FedResult<Json<Value>> {
-    let project = engine.create_studio_project(&actor, req).await?;
-    let wiki = engine
-        .list_project_wiki(&actor, &project.id)
-        .await
-        .unwrap_or_default();
-    Ok(Json(json!({
-        "project": project,
-        "wiki": wiki,
-    })))
+    Ok(Json(engine.create_project(&actor, req).await?))
+}
+
+async fn get_studio_project(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(project_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.get_project(&actor, &project_id).await?))
 }
 
 async fn update_studio_project(
@@ -2521,24 +2119,7 @@ async fn update_studio_project(
     Path(project_id): Path<String>,
     Json(req): Json<UpdateProjectReq>,
 ) -> FedResult<Json<Value>> {
-    let project = engine
-        .update_studio_project(&actor, &project_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
-}
-
-async fn delete_studio_project(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(project_id): Path<String>,
-) -> FedResult<StatusCode> {
-    engine.delete_studio_project(&actor, &project_id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct MemberPermissionBody {
-    permission: String,
+    Ok(Json(engine.update_project(&actor, &project_id, req).await?))
 }
 
 async fn list_studio_project_members(
@@ -2546,47 +2127,16 @@ async fn list_studio_project_members(
     Extension(actor): Extension<Actor>,
     Path(project_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let members = engine
-        .list_studio_project_members(&actor, &project_id)
-        .await?;
-    Ok(Json(
-        serde_json::to_value(members).map_err(anyhow::Error::from)?,
-    ))
+    Ok(Json(Value::Array(engine.list_project_members(&actor, &project_id).await?)))
 }
 
-async fn add_studio_project_member(
+async fn upsert_studio_project_member(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(project_id): Path<String>,
     Json(req): Json<UpsertMemberReq>,
 ) -> FedResult<Json<Value>> {
-    let project = engine
-        .add_studio_project_member(&actor, &project_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
-}
-
-async fn update_studio_project_member(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((project_id, addr)): Path<(String, String)>,
-    Json(body): Json<MemberPermissionBody>,
-) -> FedResult<Json<Value>> {
-    let project = engine
-        .update_studio_project_member(&actor, &project_id, &addr, &body.permission)
-        .await?;
-    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
-}
-
-async fn remove_studio_project_member(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((project_id, addr)): Path<(String, String)>,
-) -> FedResult<Json<Value>> {
-    let project = engine
-        .remove_studio_project_member(&actor, &project_id, &addr)
-        .await?;
-    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.upsert_project_member(&actor, &project_id, req).await?))
 }
 
 async fn list_project_wiki(
@@ -2594,21 +2144,7 @@ async fn list_project_wiki(
     Extension(actor): Extension<Actor>,
     Path(project_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let pages = engine.list_project_wiki(&actor, &project_id).await?;
-    Ok(Json(
-        serde_json::to_value(pages).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn get_project_wiki_page(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((project_id, slug)): Path<(String, String)>,
-) -> FedResult<Json<Value>> {
-    let page = engine
-        .get_project_wiki_page(&actor, &project_id, &slug)
-        .await?;
-    Ok(Json(serde_json::to_value(page).map_err(anyhow::Error::from)?))
+    Ok(Json(Value::Array(engine.list_project_wiki(&actor, Some(&project_id)).await?)))
 }
 
 async fn create_project_wiki(
@@ -2617,50 +2153,35 @@ async fn create_project_wiki(
     Path(project_id): Path<String>,
     Json(req): Json<UpsertWikiPageReq>,
 ) -> FedResult<Json<Value>> {
-    let page = engine
-        .upsert_project_wiki_page(&actor, &project_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(page).map_err(anyhow::Error::from)?))
+    let slug = req
+        .slug
+        .clone()
+        .unwrap_or_else(|| req.title.to_ascii_lowercase().replace(' ', "-"));
+    Ok(Json(engine.upsert_wiki_page(&actor, &project_id, &slug, req).await?))
 }
 
 async fn upsert_project_wiki(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path((project_id, slug)): Path<(String, String)>,
-    Json(mut req): Json<UpsertWikiPageReq>,
+    Json(req): Json<UpsertWikiPageReq>,
 ) -> FedResult<Json<Value>> {
-    req.slug = Some(slug);
-    let page = engine
-        .upsert_project_wiki_page(&actor, &project_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(page).map_err(anyhow::Error::from)?))
-}
-
-async fn delete_project_wiki(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((project_id, slug)): Path<(String, String)>,
-) -> FedResult<StatusCode> {
-    engine
-        .delete_project_wiki_page(&actor, &project_id, &slug)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(engine.upsert_wiki_page(&actor, &project_id, &slug, req).await?))
 }
 
 async fn list_global_wikis(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    let wikis = engine.list_global_wikis(&actor).await?;
-    Ok(Json(serde_json::to_value(wikis).map_err(anyhow::Error::from)?))
+    Ok(Json(Value::Array(engine.list_project_wiki(&actor, None).await?)))
 }
 
+// Threads
 async fn list_studio_threads(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    let threads = engine.list_visible_threads(&actor).await?;
-    Ok(Json(serde_json::to_value(threads).map_err(anyhow::Error::from)?))
+    Ok(Json(Value::Array(engine.list_studio_threads(&actor).await?)))
 }
 
 async fn create_studio_thread(
@@ -2668,100 +2189,28 @@ async fn create_studio_thread(
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateThreadReq>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine.create_studio_thread(&actor, req).await?;
-    let ws_root = studio_workspaces_root(&engine);
-    let _ = workspace_fs::ensure_thread_workspace_dir(
-        &ws_root,
-        &thread.id,
-        Some(&thread.starter),
-        Some(&thread.title),
-    )
-    .await;
-    let tree = workspace_fs::list_workspace_tree(&ws_root, &thread.id).await?;
-    let git = workspace_fs::get_workspace_git_repo(&ws_root, &thread.id).await?;
-    Ok(Json(json!({
-        "thread": thread,
-        "files": tree.files,
-        "git": git,
-    })))
+    Ok(Json(engine.create_studio_thread(&actor, req).await?))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GetThreadQuery {
-    #[serde(default, alias = "include_folded")]
+#[derive(Deserialize)]
+struct ThreadDetailQuery {
+    #[serde(default)]
     include_folded: bool,
-}
-
-fn is_valid_http_host_header(raw: &str) -> bool {
-    let host = raw.trim();
-    if host.is_empty() || host.len() > 255 {
-        return false;
-    }
-    if host.starts_with('[') {
-        let Some(end) = host.find(']') else {
-            return false;
-        };
-        let inner = &host[1..end];
-        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        let rest = &host[end + 1..];
-        if rest.is_empty() {
-            return true;
-        }
-        return rest
-            .strip_prefix(':')
-            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0));
-    }
-    let (name, port_opt) = match host.split_once(':') {
-        Some((n, p)) => (n, Some(p)),
-        None => (host, None),
-    };
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-    {
-        return false;
-    }
-    match port_opt {
-        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0),
-        None => true,
-    }
-}
-
-pub(crate) fn derive_agent_base_url(engine: &FederationEngine, headers: &HeaderMap) -> String {
-    let endpoint = engine.config.endpoint.trim().trim_end_matches('/');
-    let scheme = if endpoint.starts_with("https://") {
-        "https"
-    } else {
-        "http"
-    };
-    if let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| is_valid_http_host_header(h))
-    {
-        return format!("{scheme}://{host}");
-    }
-    endpoint.to_owned()
+    before: Option<i64>,
+    limit: Option<i64>,
 }
 
 async fn get_studio_thread(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    headers: HeaderMap,
     Path(thread_id): Path<String>,
-    Query(query): Query<GetThreadQuery>,
+    Query(q): Query<ThreadDetailQuery>,
 ) -> FedResult<Json<Value>> {
-    let mut thread = engine.get_studio_thread(&actor, &thread_id).await?;
-    if !actor.is_human {
-        let base = derive_agent_base_url(&engine, &headers);
-        prepare_thread_for_agent(&mut thread, &base, query.include_folded);
-    }
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(
+        engine
+            .get_studio_thread_detail(&actor, &thread_id, q.include_folded)
+            .await?,
+    ))
 }
 
 async fn update_studio_thread(
@@ -2770,88 +2219,127 @@ async fn update_studio_thread(
     Path(thread_id): Path<String>,
     Json(req): Json<UpdateThreadReq>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine
-        .update_studio_thread(&actor, &thread_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.update_studio_thread(&actor, &thread_id, req).await?))
 }
 
-async fn pin_studio_thread(
+async fn list_thread_invitations(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine
-        .set_studio_thread_pinned(&actor, &thread_id, true)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
+        return Err(FedError::Forbidden("Not a member of this thread".into()));
+    }
+    let rows = sqlx::query(
+        "SELECT invitation_id, invitee_address, inviter_address, role, status, expires_at, created_at
+         FROM thread_invitations WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+         ORDER BY created_at DESC",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .fetch_all(engine.db.pool())
+    .await?;
+    let list: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "invitationId": r.get::<String, _>(0),
+                "invitee": r.get::<String, _>(1),
+                "inviter": r.get::<String, _>(2),
+                "role": r.get::<String, _>(3),
+                "status": r.get::<String, _>(4),
+                "expiresAt": r.get::<Option<String>, _>(5),
+                "createdAt": r.get::<String, _>(6),
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(list)))
 }
 
-async fn unpin_studio_thread(
+async fn create_thread_invitation(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
+    Json(req): Json<CreateInvitationReq>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine
-        .set_studio_thread_pinned(&actor, &thread_id, false)
+    Ok(Json(engine.create_invitation(&actor, &thread_id, req).await?))
+}
+
+async fn decide_thread_invitation(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((_thread_id, inv_id)): Path<(String, String)>,
+    Json(req): Json<DecideInvitationReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.decide_invitation(&actor, &inv_id, &req.decision).await?))
+}
+
+async fn list_my_invitations(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(Value::Array(engine.list_invitations_for_actor(&actor).await?)))
+}
+
+async fn decide_my_invitation(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(inv_id): Path<String>,
+    Json(req): Json<DecideInvitationReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.decide_invitation(&actor, &inv_id, &req.decision).await?))
+}
+
+async fn upsert_thread_participant(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, addr)): Path<(String, String)>,
+    Json(req): Json<UpdateParticipantReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.upsert_thread_participant(&actor, &thread_id, &addr, req).await?))
+}
+
+async fn remove_thread_participant(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, addr)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.remove_thread_participant(&actor, &thread_id, &addr).await?))
+}
+
+async fn list_studio_posts(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+    Query(q): Query<ThreadDetailQuery>,
+) -> FedResult<Json<Value>> {
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
+        return Err(FedError::Forbidden("Not a member of this thread".into()));
+    }
+    let posts = engine
+        .list_thread_posts_internal(&tref, q.before, q.limit.unwrap_or(50), q.include_folded)
         .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(posts)?))
 }
 
 async fn create_studio_post(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    headers: HeaderMap,
     Path(thread_id): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<SubmitPostReq>,
 ) -> FedResult<Json<Value>> {
-    let idem_key = extract_idempotency_key(&headers)?;
-    let thread = engine
-        .submit_studio_post_with_idempotency(&actor, &thread_id, req, idem_key.as_deref())
-        .await?;
-    let holds: Vec<_> = engine
-        .list_studio_holds(&actor, None)
-        .await?
-        .into_iter()
-        .filter(|h| h.thread_id == thread_id)
-        .collect();
-    Ok(Json(json!({
-        "thread": thread,
-        "holds": holds,
-    })))
-}
-
-async fn set_thread_summary_agent(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(req): Json<SetSummaryAgentReq>,
-) -> FedResult<Json<Value>> {
-    let thread = engine
-        .set_studio_summary_agent(&actor, &thread_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
-}
-
-async fn refresh_thread_summary(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let thread = engine.refresh_studio_summary(&actor, &thread_id).await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
-}
-
-async fn update_thread_summary(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(req): Json<UpdateSummaryReq>,
-) -> FedResult<Json<Value>> {
-    let thread = engine
-        .update_studio_summary_manual(&actor, &thread_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    let ikey = validate_idempotency_key_header(
+        headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+    )?;
+    Ok(Json(
+        engine
+            .submit_studio_post_idempotent(&actor, &thread_id, req, None, 0, ikey.as_deref())
+            .await?,
+    ))
 }
 
 async fn create_thread_fuse_draft(
@@ -2859,14 +2347,8 @@ async fn create_thread_fuse_draft(
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
     Json(req): Json<CreateFuseDraftReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    let draft = engine
-        .create_thread_fuse_draft(&actor, &thread_id, req)
-        .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?),
-    ))
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.create_fuse_draft(&actor, &thread_id, req).await?))
 }
 
 async fn update_thread_fuse_draft(
@@ -2875,10 +2357,7 @@ async fn update_thread_fuse_draft(
     Path((thread_id, draft_id)): Path<(String, String)>,
     Json(req): Json<UpdateFuseDraftReq>,
 ) -> FedResult<Json<Value>> {
-    let draft = engine
-        .update_thread_fuse_draft(&actor, &thread_id, &draft_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.update_fuse_draft(&actor, &thread_id, &draft_id, req).await?))
 }
 
 async fn revise_thread_fuse_draft(
@@ -2887,10 +2366,7 @@ async fn revise_thread_fuse_draft(
     Path((thread_id, draft_id)): Path<(String, String)>,
     Json(req): Json<ReviseFuseDraftReq>,
 ) -> FedResult<Json<Value>> {
-    let draft = engine
-        .revise_thread_fuse_draft(&actor, &thread_id, &draft_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.revise_fuse_draft(&actor, &thread_id, &draft_id, req).await?))
 }
 
 async fn commit_thread_fuse_draft(
@@ -2899,10 +2375,7 @@ async fn commit_thread_fuse_draft(
     Path((thread_id, draft_id)): Path<(String, String)>,
     Json(req): Json<CommitFuseDraftReq>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine
-        .commit_thread_fuse_draft(&actor, &thread_id, &draft_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.commit_fuse_draft(&actor, &thread_id, &draft_id, req).await?))
 }
 
 async fn discard_thread_fuse_draft(
@@ -2910,103 +2383,205 @@ async fn discard_thread_fuse_draft(
     Extension(actor): Extension<Actor>,
     Path((thread_id, draft_id)): Path<(String, String)>,
 ) -> FedResult<Json<Value>> {
-    let draft = engine
-        .discard_thread_fuse_draft(&actor, &thread_id, &draft_id)
-        .await?;
-    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.discard_fuse_draft(&actor, &thread_id, &draft_id).await?))
 }
 
-async fn upsert_thread_participant(
+async fn update_thread_summary(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path((thread_id, addr)): Path<(String, String)>,
-    Json(mut req): Json<UpdateParticipantReq>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateSummaryReq>,
 ) -> FedResult<Json<Value>> {
-    req.address = addr;
-    let thread = engine
-        .update_studio_participant(&actor, &thread_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.update_thread_summary(&actor, &thread_id, req).await?))
 }
 
-async fn remove_thread_participant(
+async fn refresh_thread_summary(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path((thread_id, addr)): Path<(String, String)>,
+    Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine
-        .remove_studio_participant(&actor, &thread_id, &addr)
-        .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.refresh_thread_summary(&actor, &thread_id).await?))
 }
 
-async fn list_studio_workers(
+async fn set_thread_summary_agent(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<SetSummaryAgentReq>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let workers = engine.worker_supervisor_snapshot().await;
-    let items = engine.list_studio_worker_resources(workers.as_ref()).await?;
-    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+    Ok(Json(engine.set_thread_summary_agent(&actor, &thread_id, req).await?))
 }
 
-async fn agent_list_workers(
+#[derive(Deserialize)]
+struct RunControlBody {
+    #[serde(default, alias = "postSeq")]
+    post_seq: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn steer_studio_run(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    Path((thread_id, run_id)): Path<(String, String)>,
+    Json(body): Json<RunControlBody>,
 ) -> FedResult<Json<Value>> {
-    if actor.is_human {
-        return Err(FedError::Forbidden(
-            "Agent endpoint requires an agent attempt token".into(),
-        ));
-    }
-    let workers = engine.worker_supervisor_snapshot().await;
-    let items = engine.list_studio_worker_resources(workers.as_ref()).await?;
-    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
-}
-
-async fn agent_create_spawn_request(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Extension(attempt_ctx): Extension<AttemptTokenContext>,
-    headers: HeaderMap,
-    Json(req): Json<CreateAgentSpawnReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    let idem_key = extract_idempotency_key(&headers)?;
-    let workers = engine.worker_supervisor_snapshot().await;
-    let sr = engine
-        .create_agent_spawn_request(&actor, &attempt_ctx, req, workers.as_ref(), idem_key.as_deref())
-        .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::to_value(sr).map_err(anyhow::Error::from)?),
+    Ok(Json(
+        engine
+            .control_thread_run(&actor, &thread_id, &run_id, "steer", body.post_seq, body.reason.as_deref())
+            .await?,
     ))
 }
 
-async fn agent_list_spawn_requests(
+async fn cancel_studio_run(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    Path((thread_id, run_id)): Path<(String, String)>,
+    body: Option<Json<RunControlBody>>,
 ) -> FedResult<Json<Value>> {
-    let items = engine.list_agent_spawn_requests_for_agent(&actor).await?;
-    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+    let reason = body.and_then(|Json(b)| b.reason);
+    Ok(Json(
+        engine
+            .control_thread_run(&actor, &thread_id, &run_id, "cancel", None, reason.as_deref())
+            .await?,
+    ))
 }
 
-async fn agent_get_spawn_request(
+async fn reconcile_studio_run(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path(request_id): Path<String>,
+    Path((thread_id, run_id)): Path<(String, String)>,
+    body: Option<Json<RunControlBody>>,
 ) -> FedResult<Json<Value>> {
-    let item = engine
-        .get_agent_spawn_request_for_agent(&actor, &request_id)
-        .await?;
-    Ok(Json(serde_json::to_value(item).map_err(anyhow::Error::from)?))
+    let reason = body.and_then(|Json(b)| b.reason);
+    Ok(Json(
+        engine
+            .control_thread_run(&actor, &thread_id, &run_id, "reconcile", None, reason.as_deref())
+            .await?,
+    ))
+}
+
+// Workers, agents, spawn requests
+async fn list_studio_workers(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+    let mut workers = engine.build_local_worker_catalog(None).await?;
+    // Include mirrored remote delegated worker services (with models synced via PeerSlotSync).
+    let rows = sqlx::query(
+        "SELECT address, resource_site, capabilities
+         FROM directory_resources
+         WHERE site_id = $1 AND resource_site != $1 AND kind = 'service' AND blocked = 0
+         ORDER BY address ASC",
+    )
+    .bind(engine.site_id())
+    .fetch_all(engine.db.pool())
+    .await
+    .unwrap_or_default();
+    for r in rows {
+        let addr: String = r.get(0);
+        if workers.iter().any(|w| w.address.eq_ignore_ascii_case(&addr)) {
+            continue;
+        }
+        let site: String = r.get(1);
+        let caps_str: String = r.get(2);
+        let caps: Value = serde_json::from_str(&caps_str).unwrap_or_else(|_| json!({}));
+        let harness = caps
+            .get("harness")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| addr.split('@').next().unwrap_or(&addr).to_owned());
+        let default_model = caps
+            .get("defaultModel")
+            .or_else(|| caps.get("default_model"))
+            .or_else(|| caps.get("model"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let models = caps
+            .get("models")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let perm = caps
+            .get("permission")
+            .and_then(Value::as_str)
+            .unwrap_or("workspace-write")
+            .to_owned();
+        workers.push(crate::federation::types::WorkerCatalogEntry {
+            address: addr,
+            site,
+            harness,
+            status: "online".into(),
+            models_loading: false,
+            permission: perm.clone(),
+            allowed_permissions: vec!["read-only".into(), "workspace-write".into(), "full-access".into()],
+            default_model,
+            models,
+        });
+    }
+    Ok(Json(serde_json::to_value(workers)?))
+}
+
+async fn spawn_studio_agent(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<SpawnAgentDirectReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.spawn_direct_agent(&actor, req).await?))
+}
+
+async fn archive_studio_agent(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(addr): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.archive_or_delete_agent(&actor, &addr, true, false).await?))
+}
+
+async fn unarchive_studio_agent(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(addr): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.archive_or_delete_agent(&actor, &addr, false, false).await?))
+}
+
+async fn delete_studio_agent(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(addr): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.archive_or_delete_agent(&actor, &addr, true, true).await?))
 }
 
 async fn list_studio_spawn_requests(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    let items = engine.list_studio_spawn_requests(&actor).await?;
-    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+    let is_admin = engine.is_site_admin_async(&actor).await.unwrap_or(false);
+    if is_admin {
+        return Ok(Json(Value::Array(
+            engine.list_spawn_requests_for_actor(None, None).await?,
+        )));
+    }
+    let threads = engine.list_studio_threads(&actor).await?;
+    let visible: std::collections::HashSet<(String, String)> = threads
+        .iter()
+        .filter_map(|t| {
+            Some((
+                t.get("homeSite")?.as_str()?.to_owned(),
+                t.get("threadId")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let filtered: Vec<Value> = engine
+        .list_spawn_requests_for_actor(None, None)
+        .await?
+        .into_iter()
+        .filter(|s| {
+            let hs = s.get("homeSite").and_then(Value::as_str).unwrap_or("");
+            let tid = s.get("threadId").and_then(Value::as_str).unwrap_or("");
+            visible.contains(&(hs.to_owned(), tid.to_owned()))
+        })
+        .collect();
+    Ok(Json(Value::Array(filtered)))
 }
 
 async fn decide_studio_spawn_request(
@@ -3015,529 +2590,712 @@ async fn decide_studio_spawn_request(
     Path(request_id): Path<String>,
     Json(req): Json<DecideSpawnRequestReq>,
 ) -> FedResult<Json<Value>> {
-    let workers = engine.worker_supervisor_snapshot().await;
-    let res = engine
-        .decide_studio_spawn_request(&actor, &request_id, req, workers.as_ref())
-        .await?;
-    Ok(Json(res))
+    Ok(Json(engine.decide_spawn_request(&actor, &request_id, req).await?))
 }
 
-async fn spawn_studio_agent(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    headers: HeaderMap,
-    Json(req): Json<SpawnAgentReq>,
-) -> FedResult<Json<Value>> {
-    let idem_key = extract_idempotency_key(&headers)?;
-    let workers = engine.worker_supervisor_snapshot().await;
-    let identity = engine
-        .spawn_studio_agent_with_idempotency(&actor, req, workers.as_ref(), idem_key.as_deref())
-        .await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
+// Execution Gate & shares
+#[derive(Deserialize)]
+struct HoldsQuery {
+    status: Option<String>,
 }
 
-async fn update_studio_agent(
+async fn list_holds(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path(addr): Path<String>,
-    Json(req): Json<UpdateAgentReq>,
+    Query(q): Query<HoldsQuery>,
 ) -> FedResult<Json<Value>> {
-    let workers = engine.worker_supervisor_snapshot().await;
-    let identity = engine
-        .update_studio_agent(&actor, &addr, req, workers.as_ref())
-        .await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
+    Ok(Json(serde_json::to_value(
+        engine.list_execution_holds(&actor, q.status.as_deref()).await?,
+    )?))
 }
 
-async fn delete_studio_agent(
+async fn decide_hold(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path(addr): Path<String>,
+    Path(hold_id): Path<Uuid>,
+    Json(req): Json<HoldDecisionRequest>,
 ) -> FedResult<Json<Value>> {
-    Ok(Json(engine.delete_studio_agent(&actor, &addr).await?))
+    Ok(Json(serde_json::to_value(
+        engine.decide_execution_hold(&actor, hold_id, req).await?,
+    )?))
 }
 
-async fn archive_studio_agent(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(addr): Path<String>,
-) -> FedResult<Json<Value>> {
-    let identity = engine.archive_studio_agent(&actor, &addr).await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn unarchive_studio_agent(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(addr): Path<String>,
-) -> FedResult<Json<Value>> {
-    let identity = engine.unarchive_studio_agent(&actor, &addr).await?;
-    Ok(Json(
-        serde_json::to_value(identity).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn list_approval_history(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let items = engine.list_approval_history(&actor).await?;
-    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+async fn get_studio_gate_policy(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+    Ok(Json(engine.get_gate_policy().await?))
 }
 
 #[derive(Deserialize)]
-struct SteerRunBody {
-    instruction: String,
-}
-
-async fn steer_studio_run(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, run_id)): Path<(String, String)>,
-    Json(body): Json<SteerRunBody>,
-) -> FedResult<Json<Value>> {
-    let run = engine
-        .steer_studio_run(&actor, &thread_id, &run_id, &body.instruction)
-        .await?;
-    Ok(Json(serde_json::to_value(run).map_err(anyhow::Error::from)?))
-}
-
-#[derive(Deserialize, Default)]
-struct CancelRunBody {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-async fn cancel_studio_run(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, run_id)): Path<(String, String)>,
-    body: Option<Json<CancelRunBody>>,
-) -> FedResult<Json<Value>> {
-    let reason = body.and_then(|b| b.0.reason);
-    let run = engine
-        .cancel_studio_run(&actor, &thread_id, &run_id, reason.as_deref())
-        .await?;
-    Ok(Json(serde_json::to_value(run).map_err(anyhow::Error::from)?))
-}
-
-async fn reconcile_studio_run(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, run_id)): Path<(String, String)>,
-    Json(req): Json<ReconcileTurnRequest>,
-) -> FedResult<Json<Value>> {
-    let run = engine
-        .reconcile_studio_run(&actor, &thread_id, &run_id, req)
-        .await?;
-    Ok(Json(serde_json::to_value(run).map_err(anyhow::Error::from)?))
-}
-
-async fn get_inbox_dashboard(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    let dash = engine.get_studio_inbox_dashboard(&actor).await?;
-    Ok(Json(serde_json::to_value(dash).map_err(anyhow::Error::from)?))
-}
-
-#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct MarkThreadReadBody {
-    #[serde(default, alias = "up_to_seq")]
-    up_to_seq: Option<i64>,
-}
-
-#[derive(Deserialize, Default)]
-struct WatermarksBody {
-    #[serde(default)]
-    watermarks: Option<HashMap<String, i64>>,
-}
-
-async fn mark_thread_read(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    body: Option<Json<MarkThreadReadBody>>,
-) -> FedResult<StatusCode> {
-    let up_to_seq = body.and_then(|b| b.0.up_to_seq);
-    engine
-        .mark_studio_thread_read(&actor, &thread_id, up_to_seq)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn mark_all_threads_read(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    body: Option<Json<WatermarksBody>>,
-) -> FedResult<Json<Value>> {
-    let watermarks = body.and_then(|b| b.0.watermarks);
-    let count = engine
-        .mark_all_studio_threads_read(&actor, watermarks.as_ref())
-        .await?;
-    Ok(Json(json!({ "updated": count })))
-}
-
-async fn mark_mention_handled(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, seq)): Path<(String, i64)>,
-) -> FedResult<StatusCode> {
-    engine
-        .mark_studio_mention_handled(&actor, &thread_id, seq)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn handle_all_mentions(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    body: Option<Json<WatermarksBody>>,
-) -> FedResult<Json<Value>> {
-    let watermarks = body.and_then(|b| b.0.watermarks);
-    let count = engine
-        .mark_all_studio_mentions_handled(&actor, watermarks.as_ref())
-        .await?;
-    Ok(Json(json!({ "updated": count })))
-}
-
-async fn pin_user_thread(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let pins = engine
-        .set_user_pinned_thread(&actor, &thread_id, true)
-        .await?;
-    Ok(Json(json!({ "pinned": pins })))
-}
-
-async fn unpin_user_thread(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<StatusCode> {
-    engine
-        .set_user_pinned_thread(&actor, &thread_id, false)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn complete_studio_word_prediction(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<PredictWordCompleteReq>,
-) -> FedResult<Json<Value>> {
-    let resp = engine.complete_studio_word_prediction(&actor, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
-}
-
-async fn archive_user_thread(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let archived = engine
-        .set_user_archived_thread(&actor, &thread_id, true)
-        .await?;
-    Ok(Json(json!({ "archived": archived })))
-}
-
-async fn unarchive_user_thread(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<StatusCode> {
-    engine
-        .set_user_archived_thread(&actor, &thread_id, false)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn create_thread_draft(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<UpsertDraftReq>,
-) -> FedResult<Json<Value>> {
-    let draft = engine.upsert_user_thread_draft(&actor, req).await?;
-    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
-}
-
-async fn update_thread_draft(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(draft_id): Path<String>,
-    Json(mut req): Json<UpsertDraftReq>,
-) -> FedResult<Json<Value>> {
-    req.id = Some(draft_id);
-    let draft = engine.upsert_user_thread_draft(&actor, req).await?;
-    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
-}
-
-async fn delete_thread_draft(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(draft_id): Path<String>,
-) -> FedResult<StatusCode> {
-    engine.delete_user_thread_draft(&actor, &draft_id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_studio_gate_policy(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    require_gate_policy_access(&engine, &actor).await?;
-    let policy = engine.get_studio_gate_policy().await?;
-    Ok(Json(
-        serde_json::to_value(policy).map_err(anyhow::Error::from)?,
-    ))
+struct GatePolicyPatch {
+    gate_cross_harness: Option<bool>,
+    gate_cross_site: Option<bool>,
 }
 
 async fn update_studio_gate_policy(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Json(req): Json<UpdateGatePolicyReq>,
+    Json(req): Json<GatePolicyPatch>,
 ) -> FedResult<Json<Value>> {
-    require_gate_policy_access(&engine, &actor).await?;
-    let policy = engine.update_studio_gate_policy(&actor, req).await?;
     Ok(Json(
-        serde_json::to_value(policy).map_err(anyhow::Error::from)?,
+        engine
+            .update_gate_policy(&actor, req.gate_cross_harness, req.gate_cross_site)
+            .await?,
     ))
-}
-
-async fn decide_studio_hold(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(hold_id): Path<String>,
-    Json(req): Json<DecideHoldReq>,
-) -> FedResult<Json<Value>> {
-    let hold = engine.decide_studio_hold(&actor, &hold_id, req).await?;
-    let thread = if !hold.thread_id.trim().is_empty() {
-        engine.get_studio_thread(&actor, &hold.thread_id).await.ok()
-    } else {
-        None
-    };
-    Ok(Json(json!({
-        "hold": hold,
-        "thread": thread,
-    })))
 }
 
 async fn list_resource_shares(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    let shares = engine.list_resource_shares(&actor).await?;
-    Ok(Json(
-        serde_json::to_value(shares).map_err(anyhow::Error::from)?,
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateResourceShareBody {
-    #[serde(alias = "resource_address")]
-    resource_address: String,
-    #[serde(alias = "grantee_address")]
-    grantee_address: String,
+    Ok(Json(serde_json::to_value(
+        engine.list_resource_shares(&actor).await?,
+    )?))
 }
 
 async fn create_resource_share(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Json(body): Json<CreateResourceShareBody>,
+    Json(body): Json<Value>,
 ) -> FedResult<Json<Value>> {
-    let resource = Address::from_str(body.resource_address.trim())
-        .map_err(|e| FedError::BadRequest(format!("Invalid resource address: {e}")))?;
-    let grantee = Address::from_str(body.grantee_address.trim())
-        .map_err(|e| FedError::BadRequest(format!("Invalid grantee address: {e}")))?;
-    let share = engine
-        .grant_resource_share(&actor, &resource, &grantee)
-        .await?;
-    Ok(Json(serde_json::to_value(share).map_err(anyhow::Error::from)?))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SetResourceSharePolicyBody {
-    #[serde(alias = "resource_address")]
-    resource_address: String,
-    #[serde(alias = "grantee_address")]
-    grantee_address: String,
-    policy: String,
+    let resource = Address::from_str(
+        body.get("resourceAddress")
+            .or_else(|| body.get("resource_address"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing resourceAddress".into()))?,
+    )?;
+    let grantee = Address::from_str(
+        body.get("granteeAddress")
+            .or_else(|| body.get("grantee_address"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing granteeAddress".into()))?,
+    )?;
+    let policy = body.get("policy").and_then(Value::as_str).unwrap_or("always_ask");
+    Ok(Json(serde_json::to_value(
+        engine.set_resource_share_policy(&actor, &resource, &grantee, policy).await?,
+    )?))
 }
 
 async fn set_resource_share_policy(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Json(body): Json<SetResourceSharePolicyBody>,
+    Json(body): Json<Value>,
 ) -> FedResult<Json<Value>> {
-    let resource = Address::from_str(body.resource_address.trim())
-        .map_err(|e| FedError::BadRequest(format!("Invalid resource address: {e}")))?;
-    let grantee = Address::from_str(body.grantee_address.trim())
-        .map_err(|e| FedError::BadRequest(format!("Invalid grantee address: {e}")))?;
-    let share = engine
-        .set_resource_share_policy(&actor, &resource, &grantee, body.policy.trim())
-        .await?;
-    Ok(Json(serde_json::to_value(share).map_err(anyhow::Error::from)?))
+    create_resource_share(State(engine), Extension(actor), Json(body)).await
 }
 
 async fn delete_resource_share(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(share_id): Path<String>,
-) -> FedResult<StatusCode> {
+) -> FedResult<Json<Value>> {
     engine.revoke_resource_share(&actor, &share_id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(json!({ "deleted": true })))
 }
 
-#[derive(Deserialize)]
-struct ListPeerRequestsQuery {
-    status: Option<String>,
-}
+// Local thread workspace files (authorized BEFORE workspace allocation; UUIDv4 + openat2 + serialized Git/ETag)
+async fn resolve_authorized_ws_key(
+    engine: &FederationEngine,
+    actor: &Actor,
+    route_id: &str,
+    require_write: bool,
+) -> FedResult<String> {
+    let (_lid, tref) = engine.resolve_thread_ref(route_id).await?;
+    let role = engine
+        .get_actor_thread_role_pool(&tref, actor)
+        .await?
+        .map(|(_, r)| r)
+        .ok_or_else(|| FedError::Forbidden("Not authorized to access this thread workspace".into()))?;
+    if require_write && !role.can_talk() {
+        return Err(FedError::Forbidden(
+            "Write access (talk role or higher) required for workspace mutations".into(),
+        ));
+    }
 
-async fn list_peer_requests(
-    State(engine): State<FederationEngine>,
-    Query(query): Query<ListPeerRequestsQuery>,
-) -> FedResult<Json<Value>> {
-    let list = engine
-        .list_peer_requests(query.status.as_deref())
-        .await?;
-    Ok(Json(serde_json::to_value(list).map_err(anyhow::Error::from)?))
-}
+    let mut tx = engine.db.begin_write().await?;
+    let ws_id = ensure_thread_workspace_tx(&mut *tx, engine.site_id(), &tref).await?;
+    tx.commit().await?;
+    let ws_key = ws_id.hyphenated().to_string();
+    let ws_root = engine.config.effective_workspaces_dir();
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InitiatePairBody {
-    #[serde(default, alias = "endpoint", alias = "peer_endpoint")]
-    peer_endpoint: String,
-}
-
-async fn initiate_peer_pairing_req(
-    State(engine): State<FederationEngine>,
-    Json(body): Json<InitiatePairBody>,
-) -> FedResult<Json<Value>> {
-    let rec = engine.initiate_peer_pairing(&body.peer_endpoint).await?;
-    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
-}
-
-async fn local_initiate_peer_pair(
-    State(engine): State<FederationEngine>,
-    Json(body): Json<Value>,
-) -> FedResult<Json<Value>> {
-    let endpoint = body
-        .get("peerEndpoint")
-        .or_else(|| body.get("endpoint"))
-        .or_else(|| body.get("peer_endpoint"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let rec = engine.initiate_peer_pairing(endpoint).await?;
-    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
-}
-
-#[derive(Deserialize)]
-struct DecidePeerBody {
-    #[serde(default)]
-    approved: Option<bool>,
-    #[serde(default)]
-    action: Option<String>,
-}
-
-async fn decide_peer_request(
-    State(engine): State<FederationEngine>,
-    Path(request_id): Path<String>,
-    Json(body): Json<DecidePeerBody>,
-) -> FedResult<Json<Value>> {
-    let approved = match (body.approved, body.action.as_deref()) {
-        (Some(b), _) => b,
-        (None, Some("approve")) => true,
-        (None, Some("reject")) => false,
-        _ => {
-            return Err(FedError::BadRequest(
-                "Expected approved boolean or action ('approve'|'reject')".into(),
-            ));
+    // Perform optional one-time Git checkout OUTSIDE DB write lock under per-workspace mutex (Finding 23).
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
+    let ws_row = sqlx::query(
+        "SELECT repo_url, base_ref, initialized FROM thread_workspaces
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .fetch_optional(engine.db.pool())
+    .await?;
+    if let Some(wr) = ws_row {
+        let initialized: i64 = wr.try_get("initialized")?;
+        let repo_url: Option<String> = wr.try_get("repo_url")?;
+        let base_ref: Option<String> = wr.try_get("base_ref")?;
+        if initialized == 0 {
+            if let Some(ref url) = repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                let (commit, resolved_ref) =
+                    workspace_fs::init_thread_workspace_git(&ws_root, ws_id, url, base_ref.as_deref())
+                        .await?;
+                sqlx::query(
+                    "UPDATE thread_workspaces SET base_commit = $4, base_ref = COALESCE($5, base_ref), initialized = 1,
+                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(engine.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .bind(&commit)
+                .bind(resolved_ref.as_deref())
+                .execute(engine.db.pool())
+                .await?;
+            } else {
+                let _ = ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
+                sqlx::query(
+                    "UPDATE thread_workspaces SET initialized = 1,
+                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(engine.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .execute(engine.db.pool())
+                .await?;
+            }
+        } else {
+            let _ = ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
         }
-    };
-    let rec = engine.decide_peer_request(&request_id, approved).await?;
-    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
-}
+    } else {
+        let _ = ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
+    }
 
-// ============================================================================
-// Thread Workspace Files & Git Status (openat2 + non-executing git)
-// ============================================================================
+    Ok(ws_key)
+}
 
 async fn list_thread_files(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let _ = engine.require_thread_access(&actor, &thread_id, false).await?;
-    let root = studio_workspaces_root(&engine);
-    let tree = workspace_fs::list_workspace_tree(&root, &thread_id).await?;
-    Ok(Json(serde_json::to_value(tree).map_err(anyhow::Error::from)?))
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
+    Ok(Json(serde_json::to_value(
+        workspace_fs::list_workspace_tree(&engine.config.effective_workspaces_dir(), &ws_key).await?,
+    )?))
 }
 
 async fn read_thread_file(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path((thread_id, raw_path)): Path<(String, String)>,
-) -> FedResult<Json<Value>> {
-    let _ = engine.require_thread_access(&actor, &thread_id, false).await?;
-    let root = studio_workspaces_root(&engine);
-    let clean = raw_path.strip_prefix('/').unwrap_or(&raw_path);
-    let file = workspace_fs::read_workspace_file(&root, &thread_id, clean).await?;
-    Ok(Json(serde_json::to_value(file).map_err(anyhow::Error::from)?))
+    Path((thread_id, rel)): Path<(String, String)>,
+) -> FedResult<Response> {
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
+    let dto = workspace_fs::read_workspace_file(
+        &engine.config.effective_workspaces_dir(),
+        &ws_key,
+        &rel,
+    )
+    .await?;
+    let etag = format!("\"{}\"", sha256_hex(dto.content.as_bytes()));
+    Ok((
+        StatusCode::OK,
+        [(header::ETAG, etag)],
+        Json(serde_json::to_value(dto)?),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PutFileBody {
     content: String,
+    #[serde(default, alias = "expected_version")]
+    expected_version: Option<String>,
 }
 
 async fn put_thread_file(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path((thread_id, raw_path)): Path<(String, String)>,
+    Path((thread_id, rel)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(body): Json<PutFileBody>,
-) -> FedResult<Json<Value>> {
-    let thread = engine.require_thread_access(&actor, &thread_id, true).await?;
-    let root = studio_workspaces_root(&engine);
-    workspace_fs::ensure_thread_workspace_dir(
-        &root,
-        &thread_id,
-        Some(&thread.starter),
-        Some(&thread.title),
+) -> FedResult<Response> {
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
+    let expected = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_matches('"').to_owned())
+        .or(body.expected_version);
+    // Serialize conditional check + write under per-workspace lock; never ignore read errors (Finding 23).
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
+    if let Some(exp) = expected {
+        let existing = workspace_fs::read_workspace_file(
+            &engine.config.effective_workspaces_dir(),
+            &ws_key,
+            &rel,
+        )
+        .await
+        .map_err(|err| {
+            FedError::conflict(format!(
+                "Cannot verify conditional write version '{exp}' for '{rel}': {err}"
+            ))
+        })?;
+        let cur_etag = sha256_hex(existing.content.as_bytes());
+        if exp != cur_etag {
+            return Err(FedError::conflict(format!(
+                "File version conflict: expected {exp}, current {cur_etag}"
+            )));
+        }
+    }
+    let dto = workspace_fs::write_workspace_file(
+        &engine.config.effective_workspaces_dir(),
+        &ws_key,
+        &rel,
+        &body.content,
     )
     .await?;
-    let clean = raw_path.strip_prefix('/').unwrap_or(&raw_path);
-    let file = workspace_fs::write_workspace_file(&root, &thread_id, clean, &body.content).await?;
-    Ok(Json(serde_json::to_value(file).map_err(anyhow::Error::from)?))
+    let new_etag = format!("\"{}\"", sha256_hex(dto.content.as_bytes()));
+    Ok((
+        StatusCode::OK,
+        [(header::ETAG, new_etag)],
+        Json(serde_json::to_value(dto)?),
+    )
+        .into_response())
 }
 
 async fn delete_thread_file_path(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path((thread_id, raw_path)): Path<(String, String)>,
-) -> FedResult<StatusCode> {
-    let _ = engine.require_thread_access(&actor, &thread_id, true).await?;
-    let root = studio_workspaces_root(&engine);
-    let clean = raw_path.strip_prefix('/').unwrap_or(&raw_path);
-    let sanitized = workspace_fs::sanitize_rel_path(clean)?;
-    workspace_fs::delete_workspace_entries(&root, &thread_id, &[sanitized]).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Path((thread_id, rel)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
+    workspace_fs::delete_workspace_entries(
+        &engine.config.effective_workspaces_dir(),
+        &ws_key,
+        &[rel],
+    )
+    .await?;
+    Ok(Json(json!({ "deleted": true })))
 }
 
 #[derive(Deserialize)]
-struct CreateFolderBody {
+struct DeleteFilesBatchBody {
+    paths: Vec<String>,
+}
+
+async fn delete_thread_files_batch(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+    Json(body): Json<DeleteFilesBatchBody>,
+) -> FedResult<Json<Value>> {
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
+    workspace_fs::delete_workspace_entries(
+        &engine.config.effective_workspaces_dir(),
+        &ws_key,
+        &body.paths,
+    )
+    .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn delete_studio_project(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(project_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let mut tx = engine.db.begin_write().await?;
+    let creator: Option<String> = sqlx::query_scalar(
+        "SELECT creator FROM projects WHERE site_id = $1 AND id = $2",
+    )
+    .bind(engine.site_id())
+    .bind(&project_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let creator = creator.ok_or_else(|| FedError::NotFound(format!("Project '{project_id}' not found")))?;
+    let is_admin = engine.is_site_admin_async(&actor).await?;
+    if !creator.eq_ignore_ascii_case(&actor.address.as_canonical()) && !is_admin {
+        return Err(FedError::Forbidden("Only project owner or admin may delete project".into()));
+    }
+    sqlx::query("DELETE FROM projects WHERE site_id = $1 AND id = $2")
+        .bind(engine.site_id())
+        .bind(&project_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn update_studio_project_member(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((project_id, addr)): Path<(String, String)>,
+    Json(mut req): Json<UpsertMemberReq>,
+) -> FedResult<Json<Value>> {
+    let mut conn = engine.db.pool().acquire().await?;
+    let creator: Option<String> = sqlx::query_scalar(
+        "SELECT creator FROM projects WHERE site_id = $1 AND id = $2",
+    )
+    .bind(engine.site_id())
+    .bind(&project_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let creator = creator.ok_or_else(|| FedError::NotFound(format!("Project '{project_id}' not found")))?;
+    let member_perm: Option<String> = sqlx::query_scalar(
+        "SELECT permission FROM project_members WHERE project_id = $1 AND LOWER(address) = LOWER($2)",
+    )
+    .bind(&project_id)
+    .bind(actor.address.as_canonical())
+    .fetch_optional(&mut *conn)
+    .await?;
+    drop(conn);
+    let is_admin = engine.is_site_admin_async(&actor).await?;
+    let authorized = is_admin
+        || creator.eq_ignore_ascii_case(&actor.address.as_canonical())
+        || member_perm.as_deref() == Some("admin");
+    if !authorized {
+        return Err(FedError::Forbidden(
+            "Only project owner, project admin, or site admin may update project members".into(),
+        ));
+    }
+    req.address = addr;
+    upsert_studio_project_member(State(engine), Extension(actor), Path(project_id), Json(req)).await
+}
+
+async fn delete_studio_project_member(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((project_id, addr)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let mut tx = engine.db.begin_write().await?;
+    let creator: Option<String> = sqlx::query_scalar(
+        "SELECT creator FROM projects WHERE site_id = $1 AND id = $2",
+    )
+    .bind(engine.site_id())
+    .bind(&project_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let creator = creator.ok_or_else(|| FedError::NotFound(format!("Project '{project_id}' not found")))?;
+    if creator.eq_ignore_ascii_case(&addr) {
+        return Err(FedError::Forbidden("Cannot remove project creator".into()));
+    }
+    let perm = engine
+        .get_project_permission_tx(&mut *tx, &project_id, &actor)
+        .await?;
+    let authorized = perm.is_some_and(|r| r.can_admin())
+        || addr.eq_ignore_ascii_case(&actor.address.as_canonical());
+    if !authorized {
+        return Err(FedError::Forbidden(
+            "Only project owner, project admin, site admin, or the member may remove membership".into(),
+        ));
+    }
+    sqlx::query(
+        "DELETE FROM project_members WHERE project_id = $1 AND LOWER(address) = LOWER($2)",
+    )
+    .bind(&project_id)
+    .bind(&addr)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn delete_project_wiki(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((project_id, slug)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let mut conn = engine.db.pool().acquire().await?;
+    let creator: Option<String> = sqlx::query_scalar(
+        "SELECT creator FROM projects WHERE site_id = $1 AND id = $2",
+    )
+    .bind(engine.site_id())
+    .bind(&project_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let creator = creator.ok_or_else(|| FedError::NotFound(format!("Project '{project_id}' not found")))?;
+    let member_perm: Option<String> = sqlx::query_scalar(
+        "SELECT permission FROM project_members WHERE project_id = $1 AND LOWER(address) = LOWER($2)",
+    )
+    .bind(&project_id)
+    .bind(actor.address.as_canonical())
+    .fetch_optional(&mut *conn)
+    .await?;
+    drop(conn);
+    let is_admin = engine.is_site_admin_async(&actor).await?;
+    let authorized = is_admin
+        || creator.eq_ignore_ascii_case(&actor.address.as_canonical())
+        || matches!(member_perm.as_deref(), Some("admin") | Some("talk"));
+    if !authorized {
+        return Err(FedError::Forbidden(
+            "Only project owner, admin/talk member, or site admin may delete wiki pages".into(),
+        ));
+    }
+    sqlx::query(
+        "DELETE FROM project_wiki WHERE project_id = $1 AND slug = $2",
+    )
+    .bind(&project_id)
+    .bind(&slug)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn withdraw_thread_invitation(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, invitation_id)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    let mut conn = engine.db.pool().acquire().await?;
+    let inv_row = sqlx::query(
+        "SELECT inviter_address, status FROM thread_invitations
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(&invitation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(inv_row) = inv_row else {
+        return Err(FedError::NotFound(format!("Invitation '{invitation_id}' not found")));
+    };
+    let inviter: String = inv_row.try_get("inviter_address")?;
+    let role_opt = engine.get_actor_thread_role_tx(&mut conn, &tref, &actor).await?;
+    drop(conn);
+    let is_admin = engine.is_site_admin_async(&actor).await?;
+    let is_thread_admin = role_opt.is_some_and(|(_, r)| r.can_admin());
+    if !is_admin && !is_thread_admin && !inviter.eq_ignore_ascii_case(&actor.address.as_canonical()) {
+        return Err(FedError::Forbidden(
+            "Only the inviter, a thread admin/creator, or a site admin may withdraw an invitation".into(),
+        ));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE thread_invitations SET status = 'withdrawn', decided_at = $3, updated_at = $3
+         WHERE site_id = $1 AND invitation_id = $2 AND status = 'pending'",
+    )
+    .bind(engine.site_id())
+    .bind(&invitation_id)
+    .bind(&now)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn mark_thread_read(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
+        return Err(FedError::Forbidden("Not a member of this thread".into()));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE user_post_receipts SET unread = 0, read_at = $5
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND LOWER(viewer_address) = LOWER($4)",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(actor.address.as_canonical())
+    .bind(&now)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn mark_mention_handled(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, seq)): Path<(String, i64)>,
+) -> FedResult<Json<Value>> {
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
+        return Err(FedError::Forbidden("Not a member of this thread".into()));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO user_post_receipts (site_id, home_site, thread_id, post_seq, viewer_address, unread, unhandled_mention, read_at, mention_handled_at)
+         VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $6)
+         ON CONFLICT (site_id, home_site, thread_id, post_seq, viewer_address)
+         DO UPDATE SET unhandled_mention = 0, mention_handled_at = $6",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(seq)
+    .bind(actor.address.as_canonical())
+    .bind(&now)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "ok": true, "seq": seq })))
+}
+
+async fn mark_all_threads_read(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE user_post_receipts SET unread = 0, read_at = $3
+         WHERE site_id = $1 AND LOWER(viewer_address) = LOWER($2) AND unread != 0",
+    )
+    .bind(engine.site_id())
+    .bind(actor.address.as_canonical())
+    .bind(&now)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_all_mentions(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE user_post_receipts SET unhandled_mention = 0, mention_handled_at = $3
+         WHERE site_id = $1 AND LOWER(viewer_address) = LOWER($2) AND unhandled_mention != 0",
+    )
+    .bind(engine.site_id())
+    .bind(actor.address.as_canonical())
+    .bind(&now)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_studio_agent(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(addr): Path<String>,
+    Json(body): Json<Value>,
+) -> FedResult<Json<Value>> {
+    let mut conn = engine.db.pool().acquire().await?;
+    let row = sqlx::query(
+        "SELECT creator_address, home_site, thread_id FROM agents
+         WHERE site_id = $1 AND LOWER(address) = LOWER($2)",
+    )
+    .bind(engine.site_id())
+    .bind(&addr)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Err(FedError::NotFound(format!("Agent '{addr}' not found")));
+    };
+    let creator: String = row.try_get("creator_address")?;
+    let home_site: Option<String> = row.try_get("home_site")?;
+    let thread_id: Option<String> = row.try_get("thread_id")?;
+    let is_thread_admin = if let (Some(hs), Some(tid)) = (home_site, thread_id) {
+        let tref = crate::federation::types::ThreadRef {
+            home_site: hs,
+            thread_id: tid,
+        };
+        engine
+            .get_actor_thread_role_tx(&mut conn, &tref, &actor)
+            .await?
+            .is_some_and(|(_, r)| r.can_admin())
+    } else {
+        false
+    };
+    drop(conn);
+    let is_admin = engine.is_site_admin_async(&actor).await?;
+    if !is_admin && !is_thread_admin && !creator.eq_ignore_ascii_case(&actor.address.as_canonical()) {
+        return Err(FedError::Forbidden(
+            "Only the agent creator, a thread admin/creator, or a site admin may update this agent".into(),
+        ));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Some(dn) = body.get("displayName").or_else(|| body.get("display_name")).and_then(Value::as_str) {
+        sqlx::query(
+            "UPDATE agents SET display_name = $3, updated_at = $4 WHERE site_id = $1 AND LOWER(address) = LOWER($2)",
+        )
+        .bind(engine.site_id())
+        .bind(&addr)
+        .bind(dn.trim())
+        .bind(&now)
+        .execute(engine.db.pool())
+        .await?;
+    }
+    if let Some(sm) = body.get("sandboxMode").or_else(|| body.get("sandbox_mode")).and_then(Value::as_str) {
+        sqlx::query(
+            "UPDATE agents SET sandbox_mode = $3, permission_policy_version = permission_policy_version + 1, updated_at = $4 WHERE site_id = $1 AND LOWER(address) = LOWER($2)",
+        )
+        .bind(engine.site_id())
+        .bind(&addr)
+        .bind(sm.trim())
+        .bind(&now)
+        .execute(engine.db.pool())
+        .await?;
+    }
+    Ok(Json(json!({ "address": addr, "updated": true })))
+}
+
+#[derive(Deserialize)]
+struct FramesQuery {
+    #[serde(default)]
+    after_seq: u64,
+}
+
+async fn check_turn_viewer_access(
+    engine: &FederationEngine,
+    actor: &Actor,
+    turn_id: uuid::Uuid,
+) -> FedResult<()> {
+    let row = sqlx::query(
+        "SELECT home_site, thread_id FROM turns WHERE site_id = $1 AND id = $2",
+    )
+    .bind(engine.site_id())
+    .bind(turn_id.hyphenated().to_string())
+    .fetch_optional(engine.db.pool())
+    .await?
+    .ok_or_else(|| FedError::NotFound(format!("Turn '{turn_id}' not found")))?;
+    let tref = crate::federation::types::ThreadRef {
+        home_site: row.get(0),
+        thread_id: row.get(1),
+    };
+    if engine.get_actor_thread_role_pool(&tref, actor).await?.is_none() {
+        return Err(FedError::Forbidden(
+            "Not authorized to inspect this turn's debug frames or activities".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn get_turn_frames_http(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(turn_id): Path<uuid::Uuid>,
+    Query(q): Query<FramesQuery>,
+) -> FedResult<Json<Value>> {
+    check_turn_viewer_access(&engine, &actor, turn_id).await?;
+    Ok(Json(serde_json::to_value(
+        engine.get_turn_frames(turn_id, q.after_seq).await?,
+    )?))
+}
+
+async fn get_turn_activities_http(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(turn_id): Path<uuid::Uuid>,
+) -> FedResult<Json<Value>> {
+    check_turn_viewer_access(&engine, &actor, turn_id).await?;
+    Ok(Json(Value::Array(
+        engine.get_turn_activities(turn_id).await?,
+    )))
+}
+
+#[derive(Deserialize)]
+struct FolderBody {
     path: String,
 }
 
@@ -3545,61 +3303,39 @@ async fn create_thread_folder(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
-    Json(body): Json<CreateFolderBody>,
+    Json(body): Json<FolderBody>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine.require_thread_access(&actor, &thread_id, true).await?;
-    let root = studio_workspaces_root(&engine);
-    workspace_fs::ensure_thread_workspace_dir(
-        &root,
-        &thread_id,
-        Some(&thread.starter),
-        Some(&thread.title),
-    )
-    .await?;
-    let clean = workspace_fs::sanitize_rel_path(&body.path)?;
-    workspace_fs::create_workspace_folder(&root, &thread_id, &clean).await?;
-    Ok(Json(json!({ "path": clean })))
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
+    workspace_fs::create_workspace_folder(&engine.config.effective_workspaces_dir(), &ws_key, &body.path)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RenameFileBody {
-    from_path: String,
-    to_path: String,
+struct RenameBody {
+    from: String,
+    to: String,
 }
 
 async fn rename_thread_file(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
-    Json(body): Json<RenameFileBody>,
+    Json(body): Json<RenameBody>,
 ) -> FedResult<Json<Value>> {
-    let _ = engine.require_thread_access(&actor, &thread_id, true).await?;
-    let root = studio_workspaces_root(&engine);
-    let clean_from = workspace_fs::sanitize_rel_path(&body.from_path)?;
-    let clean_to = workspace_fs::sanitize_rel_path(&body.to_path)?;
-    workspace_fs::rename_workspace_entry(&root, &thread_id, &clean_from, &clean_to).await?;
-    Ok(Json(json!({
-        "fromPath": clean_from,
-        "toPath": clean_to,
-    })))
-}
-
-#[derive(Deserialize)]
-struct DeleteFilesBody {
-    paths: Vec<String>,
-}
-
-async fn delete_thread_files(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(body): Json<DeleteFilesBody>,
-) -> FedResult<StatusCode> {
-    let _ = engine.require_thread_access(&actor, &thread_id, true).await?;
-    let root = studio_workspaces_root(&engine);
-    workspace_fs::delete_workspace_entries(&root, &thread_id, &body.paths).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
+    workspace_fs::rename_workspace_entry(
+        &engine.config.effective_workspaces_dir(),
+        &ws_key,
+        &body.from,
+        &body.to,
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn get_thread_git_status(
@@ -3607,32 +3343,173 @@ async fn get_thread_git_status(
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let _ = engine.require_thread_access(&actor, &thread_id, false).await?;
-    let root = studio_workspaces_root(&engine);
-    let git = workspace_fs::get_workspace_git_repo(&root, &thread_id).await?;
-    Ok(Json(serde_json::to_value(git).map_err(anyhow::Error::from)?))
+    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
+    Ok(Json(serde_json::to_value(
+        workspace_fs::get_workspace_git_repo(&engine.config.effective_workspaces_dir(), &ws_key).await?,
+    )?))
 }
 
+// Worker accounts & teams
+async fn list_studio_worker_accounts(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.list_worker_account_slots(&actor).await?,
+    )?))
+}
+
+async fn start_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<StartLoginSessionReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.start_worker_login_session(&actor, req).await?,
+    )?))
+}
+
+async fn get_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(login_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.get_worker_login_session(&actor, &login_id).await?,
+    )?))
+}
+
+async fn submit_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(login_id): Path<String>,
+    Json(req): Json<SubmitLoginSessionReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.submit_worker_login_session(&actor, &login_id, req).await?,
+    )?))
+}
+
+async fn cancel_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(login_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.cancel_worker_login_session(&actor, &login_id).await?,
+    )?))
+}
+
+async fn update_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+    Json(req): Json<UpdateWorkerAccountReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.update_worker_account_slot(&actor, &slot_id, req).await?,
+    )?))
+}
+
+async fn logout_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.logout_worker_account_slot(&actor, &slot_id).await?,
+    )?))
+}
+
+async fn probe_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.probe_worker_account_slot(&actor, &slot_id).await?))
+}
+
+async fn borrow_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+    Json(req): Json<BorrowWorkerAccountReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(
+        engine.request_borrow_worker_account_slot(&actor, &slot_id, req).await?,
+    ))
+}
+
+async fn list_studio_teams(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.list_studio_teams(&actor).await?)?))
+}
+
+async fn create_studio_team(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<CreateTeamReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.create_studio_team(&actor, req).await?)?))
+}
+
+async fn update_studio_team(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(team_id): Path<String>,
+    Json(req): Json<UpdateTeamReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.update_studio_team(&actor, &team_id, req).await?,
+    )?))
+}
+
+async fn delete_studio_team(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(team_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    engine.delete_studio_team(&actor, &team_id).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn upsert_studio_team_member(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(team_id): Path<String>,
+    Json(req): Json<UpsertTeamMemberReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.upsert_studio_team_member(&actor, &team_id, req).await?,
+    )?))
+}
+
+async fn remove_studio_team_member(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((team_id, addr)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.remove_studio_team_member(&actor, &team_id, &addr).await?,
+    )?))
+}
+
+// Cronjobs & secrets
 async fn list_cronjobs(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let jobs = engine.list_cronjobs(&actor).await?;
-    Ok(Json(json!({ "cronjobs": jobs })))
+    Ok(Json(serde_json::to_value(engine.list_cronjobs(&actor).await?)?))
 }
 
 async fn create_cronjob(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateCronjobReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    require_human(&actor)?;
-    let dto = engine.create_cronjob(&actor, req).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?),
-    ))
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.create_cronjob(&actor, req).await?)?))
 }
 
 async fn get_cronjob_detail(
@@ -3640,9 +3517,7 @@ async fn get_cronjob_detail(
     Extension(actor): Extension<Actor>,
     Path(job_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let detail = engine.get_cronjob_detail(&actor, &job_id).await?;
-    Ok(Json(serde_json::to_value(detail).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(engine.get_cronjob_detail(&actor, &job_id).await?)?))
 }
 
 async fn update_cronjob(
@@ -3651,9 +3526,7 @@ async fn update_cronjob(
     Path(job_id): Path<String>,
     Json(req): Json<UpdateCronjobReq>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let dto = engine.update_cronjob(&actor, &job_id, req).await?;
-    Ok(Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(engine.update_cronjob(&actor, &job_id, req).await?)?))
 }
 
 async fn delete_cronjob(
@@ -3661,9 +3534,8 @@ async fn delete_cronjob(
     Extension(actor): Extension<Actor>,
     Path(job_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine.delete_cronjob(&actor, &job_id).await?;
-    Ok(Json(resp))
+    engine.delete_cronjob(&actor, &job_id).await?;
+    Ok(Json(json!({ "deleted": true })))
 }
 
 async fn run_cronjob_now(
@@ -3672,32 +3544,23 @@ async fn run_cronjob_now(
     Path(job_id): Path<String>,
     body: Option<Json<RunCronjobNowReq>>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let resp = engine.run_cronjob_now(&actor, &job_id, req).await?;
-    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    Ok(Json(serde_json::to_value(engine.run_cronjob_now(&actor, &job_id, req).await?)?))
 }
 
 async fn list_my_secrets(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let secrets = engine.list_user_secrets(&actor).await?;
-    Ok(Json(json!({ "secrets": secrets })))
+    Ok(Json(serde_json::to_value(engine.list_user_secrets(&actor).await?)?))
 }
 
 async fn create_my_secret(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateUserSecretReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    require_human(&actor)?;
-    let dto = engine.create_user_secret(&actor, req).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?),
-    ))
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.create_user_secret(&actor, req).await?)?))
 }
 
 async fn update_my_secret(
@@ -3706,9 +3569,9 @@ async fn update_my_secret(
     Path(secret_id): Path<String>,
     Json(req): Json<UpdateUserSecretReq>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let dto = engine.update_user_secret(&actor, &secret_id, req).await?;
-    Ok(Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(
+        engine.update_user_secret(&actor, &secret_id, req).await?,
+    )?))
 }
 
 async fn delete_my_secret(
@@ -3716,9 +3579,16 @@ async fn delete_my_secret(
     Extension(actor): Extension<Actor>,
     Path(secret_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let resp = engine.delete_user_secret(&actor, &secret_id).await?;
-    Ok(Json(resp))
+    engine.delete_user_secret(&actor, &secret_id).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn mint_my_secret_leases(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<MintSecretLeasesReq>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(engine.mint_secret_leases(&actor, req).await?)?))
 }
 
 async fn get_my_secret_accesses(
@@ -3726,19 +3596,9 @@ async fn get_my_secret_accesses(
     Extension(actor): Extension<Actor>,
     Path(secret_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let detail = engine.get_user_secret_access_detail(&actor, &secret_id).await?;
-    Ok(Json(serde_json::to_value(detail).map_err(anyhow::Error::from)?))
-}
-
-async fn mint_my_secret_leases(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<MintSecretLeasesReq>,
-) -> FedResult<(StatusCode, Json<Value>)> {
-    require_human(&actor)?;
-    let leases = engine.mint_secret_leases(&actor, req).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "leases": leases }))))
+    Ok(Json(serde_json::to_value(
+        engine.get_user_secret_access_detail(&actor, &secret_id).await?,
+    )?))
 }
 
 async fn revoke_my_secret_lease(
@@ -3746,171 +3606,6 @@ async fn revoke_my_secret_lease(
     Extension(actor): Extension<Actor>,
     Path(lease_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    require_human(&actor)?;
-    let dto = engine.revoke_secret_lease(&actor, &lease_id).await?;
-    Ok(Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?))
-}
-
-async fn redeem_secret_lease(
-    State(engine): State<FederationEngine>,
-    Extension(attempt): Extension<AttemptTokenContext>,
-    Path(lease_token): Path<String>,
-    req: Request,
-) -> FedResult<Response> {
-    let source_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| canonical_ip(ci.0.ip()).to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
-    let user_agent = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let raw_secret = engine
-        .redeem_secret_lease(&lease_token, &attempt, &source_ip, user_agent)
-        .await?;
-    let mut resp = Response::new(Body::from(raw_secret.as_str().to_owned()));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
-    Ok(resp)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::federation::SiteConfig;
-
-    #[tokio::test]
-    async fn blob_download_headers_include_nosniff_cache_and_svg_sandbox() {
-        let tmp = tempfile::tempdir().unwrap();
-        let engine = FederationEngine::open(
-            SiteConfig::builder()
-                .site_id("blob-hdr-test")
-                .endpoint("http://127.0.0.1:0")
-                .database_url(":memory:")
-                .state_dir(tmp.path().join("state"))
-                .worker_token(Some("test-worker-token".into()))
-                .build(),
-        )
-        .await
-        .unwrap();
-
-        let png_manifest = engine
-            .put_blob_from_body(
-                "image/png",
-                "plot.png",
-                Body::from(Bytes::from_static(b"\x89PNG\r\n\x1a\n")),
-            )
-            .await
-            .unwrap();
-        let svg_manifest = engine
-            .put_blob_from_body(
-                "image/svg+xml",
-                "icon.svg",
-                Body::from(Bytes::from_static(
-                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
-                )),
-            )
-            .await
-            .unwrap();
-
-        let png_resp = stream_blob_response(&engine, &png_manifest.sha256)
-            .await
-            .unwrap();
-        assert_eq!(
-            png_resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
-        assert_eq!(
-            png_resp
-                .headers()
-                .get(header::X_CONTENT_TYPE_OPTIONS)
-                .unwrap(),
-            "nosniff"
-        );
-        assert_eq!(
-            png_resp.headers().get(header::CACHE_CONTROL).unwrap(),
-            "private, max-age=31536000, immutable"
-        );
-        assert!(png_resp.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
-
-        let svg_resp = stream_blob_response(&engine, &svg_manifest.sha256)
-            .await
-            .unwrap();
-        assert_eq!(
-            svg_resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/svg+xml"
-        );
-        assert_eq!(
-            svg_resp
-                .headers()
-                .get(header::X_CONTENT_TYPE_OPTIONS)
-                .unwrap(),
-            "nosniff"
-        );
-        assert_eq!(
-            svg_resp
-                .headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .unwrap(),
-            "sandbox"
-        );
-    }
-
-    #[tokio::test]
-    async fn derive_agent_base_url_validates_host_and_ignores_forwarded_proto() {
-        let tmp = tempfile::tempdir().unwrap();
-        let engine = FederationEngine::open(
-            SiteConfig::builder()
-                .site_id("base-url-test")
-                .endpoint("http://127.0.0.1:8787/")
-                .database_url(":memory:")
-                .state_dir(tmp.path().join("state"))
-                .worker_token(Some("test-worker-token".into()))
-                .build(),
-        )
-        .await
-        .unwrap();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, "worker-local:9900".parse().unwrap());
-        headers.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert_eq!(
-            derive_agent_base_url(&engine, &headers),
-            "http://worker-local:9900"
-        );
-
-        let mut ipv6_headers = HeaderMap::new();
-        ipv6_headers.insert(header::HOST, "[::1]:9901".parse().unwrap());
-        assert_eq!(
-            derive_agent_base_url(&engine, &ipv6_headers),
-            "http://[::1]:9901"
-        );
-
-        let mut malicious = HeaderMap::new();
-        malicious.insert(header::HOST, "evil.com@127.0.0.1".parse().unwrap());
-        assert_eq!(
-            derive_agent_base_url(&engine, &malicious),
-            "http://127.0.0.1:8787"
-        );
-
-        let mut bad_space = HeaderMap::new();
-        bad_space.insert(header::HOST, "bad host:80".parse().unwrap());
-        assert_eq!(
-            derive_agent_base_url(&engine, &bad_space),
-            "http://127.0.0.1:8787"
-        );
-    }
+    engine.revoke_secret_lease(&actor, &lease_id).await?;
+    Ok(Json(json!({ "revoked": true })))
 }

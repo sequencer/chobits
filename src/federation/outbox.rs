@@ -1,29 +1,20 @@
-use chrono::{DateTime, Duration, Utc};
+//! Durable v3 peer operation outbox (`docs/server-spec.md` §4.2, §4.4).
+//!
+//! Dispatches signed `ThreadOpPayload` requests to pinned peer sites over SPIFFE mTLS
+//! and verifies signed `ThreadReceiptPayload` responses (`chobits/thread-receipt/v3`).
+
+use crate::federation::FederationEngine;
+use crate::federation::crypto::{extract_raw_json_member, verify_signed_thread_receipt_verbatim};
+use crate::federation::db::{dt_to_ms, parse_uuid, to_json};
+use crate::federation::types::{
+    FedError, FedResult, SignedThreadOp, SignedThreadReceipt, ThreadOpPayload, ThreadRef,
+    new_uuid_v4,
+};
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
-
-use crate::federation::{
-    crypto::ENVELOPE_CONTEXT,
-    db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid, to_json},
-    types::{
-        DeliveryReceipt, FedError, FedResult, SignedPeerControl, SignedReceipt,
-    },
-    FederationEngine,
-};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OutboxRow {
-    id: Uuid,
-    site_id: String,
-    kind: String,
-    target_site: String,
-    target_recipient: String,
-    message_id: Option<String>,
-    payload_json: String,
-    attempts: i64,
-    next_attempt_at: DateTime<Utc>,
-}
 
 const MAX_OUTBOX_BATCH: i64 = 64;
 const OUTBOX_BASE_BACKOFF_MS: i64 = 200;
@@ -40,36 +31,154 @@ fn is_permanent_http_status(status: reqwest::StatusCode) -> bool {
         && status != reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OutboxRow {
+    id: Uuid,
+    operation_id: Uuid,
+    destination_site: String,
+    path: String,
+    home_site: String,
+    thread_id: String,
+    signed_op_json: String,
+    attempts: i64,
+}
+
 impl FederationEngine {
-    /// Flush queued outbound federation deliveries (`envelope`, `control`, `receipt`).
-    ///
-    /// Security & reliability guarantees (spec §2.2, §4.1):
-    /// - Strictly requires a pinned peer entry in `fed_site_pins` (`require_pinned_peer`)
-    ///   with a valid origin endpoint; unsigned directory entries are never trusted.
-    /// - Uses `http_client_for_pinned_peer` so mTLS pins
-    ///   `spiffe://<pinned_trust_domain>/site/<target_site>`.
-    /// - Never fails over delivery to another site on failure.
-    /// - Retries transient failures (`5xx`, `408`, `429`, transport, receipt mismatch)
-    ///   with bounded exponential backoff (`200ms` -> `30s`).
+    /// Enqueue a signed v3 peer thread operation inside the caller's write transaction.
+    pub(crate) async fn enqueue_peer_op_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        path: &str,
+        op: ThreadOpPayload,
+    ) -> FedResult<SignedThreadOp> {
+        let signed = self.identity.sign_thread_op(op)?;
+        let op_json = to_json(&signed)?;
+        let now_ms = dt_to_ms(Utc::now());
+        sqlx::query(
+            "INSERT INTO peer_outbox (
+                id, site_id, operation_id, destination_site, path,
+                home_site, thread_id, signed_op_json, status, attempts,
+                next_attempt_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', 0, $9, $9, $9)",
+        )
+        .bind(new_uuid_v4().to_string())
+        .bind(self.site_id())
+        .bind(signed.payload.operation_id.to_string())
+        .bind(&signed.payload.destination_site)
+        .bind(path)
+        .bind(&signed.payload.thread.home_site)
+        .bind(&signed.payload.thread.thread_id)
+        .bind(&op_json)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        Ok(signed)
+    }
+
+    /// Perform an immediate signed v3 peer operation call over pinned SPIFFE mTLS,
+    /// verifying the returned signed `chobits/thread-receipt/v3` verbatim.
+    pub(crate) async fn send_signed_peer_op(
+        &self,
+        path: &str,
+        signed: &SignedThreadOp,
+    ) -> FedResult<SignedThreadReceipt> {
+        let dest = &signed.payload.destination_site;
+        let peer = self.require_pinned_peer(dest).await?;
+        if peer.blocked {
+            return Err(FedError::Forbidden(format!("Peer site '{dest}' is blocked")));
+        }
+        let endpoint = peer.endpoint.trim_end_matches('/');
+        if endpoint.is_empty() {
+            return Err(FedError::Unavailable(format!(
+                "Pinned peer '{dest}' has empty endpoint"
+            )));
+        }
+        let client = self.http_client_for_pinned_peer(dest).await?;
+        let url = format!("{endpoint}/fed/v1/peer{path}");
+        let req_hash = crate::federation::crypto::canonical_hash(&signed.payload)?;
+
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .json(signed)
+            .send()
+            .await
+            .map_err(|e| FedError::Unavailable(format!("Peer request to {url} failed: {e}")))?;
+
+        let status = resp.status();
+        let body_text = resp.text().await.map_err(|e| {
+            FedError::Unavailable(format!("Failed reading receipt from {url}: {e}"))
+        })?;
+
+        if !status.is_success() {
+            if is_permanent_http_status(status) {
+                return Err(FedError::Conflict {
+                    message: format!("Peer {dest} rejected {path} with HTTP {status}: {body_text}"),
+                    details: serde_json::from_str(&body_text).ok(),
+                });
+            }
+            return Err(FedError::Unavailable(format!(
+                "Peer {dest} returned HTTP {status} on {path}: {body_text}"
+            )));
+        }
+
+        let raw_payload = extract_raw_json_member(&body_text, "payload")?
+            .ok_or_else(|| FedError::BadRequest("Peer receipt missing 'payload'".into()))?;
+        let sig_val: Value = serde_json::from_str(&body_text)
+            .map_err(|e| FedError::BadRequest(format!("Invalid receipt JSON: {e}")))?;
+        let sig_b64 = sig_val
+            .get("signature_b64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Peer receipt missing 'signature_b64'".into()))?;
+
+        let receipt_payload =
+            verify_signed_thread_receipt_verbatim(&raw_payload, sig_b64, &peer.public_key_b64)
+                .map_err(|e| {
+                    FedError::Unauthorized(format!(
+                        "Peer receipt signature verification failed for '{dest}': {e}"
+                    ))
+                })?;
+
+        if receipt_payload.operation_id != signed.payload.operation_id {
+            return Err(FedError::BadRequest(
+                "Peer receipt operation_id mismatch".into(),
+            ));
+        }
+        if receipt_payload.origin_site != *dest
+            || receipt_payload.destination_site != self.site_id()
+        {
+            return Err(FedError::BadRequest(
+                "Peer receipt origin/destination mismatch".into(),
+            ));
+        }
+        if receipt_payload.request_hash != req_hash {
+            return Err(FedError::BadRequest(
+                "Peer receipt request_hash mismatch".into(),
+            ));
+        }
+
+        Ok(SignedThreadReceipt {
+            payload: receipt_payload,
+            signature_b64: sig_b64.to_owned(),
+        })
+    }
+
+    /// Flush queued outbound v3 peer operations once.
     pub async fn flush_outbox_once(&self) -> FedResult<(usize, usize, usize)> {
-        let now = Utc::now();
-        let now_ms = dt_to_ms(now);
-        let rows = {
-            let mut conn = self.db.pool().acquire().await?;
-            sqlx::query(
-                "SELECT id, site_id, kind, target_site, target_recipient, message_id,
-                        payload_json, attempts, next_attempt_at
-                 FROM fed_outbox
-                 WHERE site_id = $1 AND status = 'pending' AND next_attempt_at <= $2
-                 ORDER BY created_at ASC, id ASC
-                 LIMIT $3",
-            )
-            .bind(self.site_id())
-            .bind(now_ms)
-            .bind(MAX_OUTBOX_BATCH)
-            .fetch_all(&mut *conn)
-            .await?
-        };
+        let now_ms = dt_to_ms(Utc::now());
+        let rows = sqlx::query(
+            "SELECT id, operation_id, destination_site, path, home_site, thread_id,
+                    signed_op_json, attempts
+             FROM peer_outbox
+             WHERE site_id = $1 AND status = 'pending' AND next_attempt_at <= $2
+             ORDER BY created_at ASC, id ASC
+             LIMIT $3",
+        )
+        .bind(self.site_id())
+        .bind(now_ms)
+        .bind(MAX_OUTBOX_BATCH)
+        .fetch_all(self.db.pool())
+        .await?;
 
         let mut delivered = 0usize;
         let mut retried = 0usize;
@@ -78,372 +187,114 @@ impl FederationEngine {
         for row in rows {
             let item = OutboxRow {
                 id: parse_uuid(&row.try_get::<String, _>("id")?)?,
-                site_id: row.try_get("site_id")?,
-                kind: row.try_get("kind")?,
-                target_site: row.try_get("target_site")?,
-                target_recipient: row.try_get("target_recipient")?,
-                message_id: row.try_get("message_id")?,
-                payload_json: row.try_get("payload_json")?,
+                operation_id: parse_uuid(&row.try_get::<String, _>("operation_id")?)?,
+                destination_site: row.try_get("destination_site")?,
+                path: row.try_get("path")?,
+                home_site: row.try_get("home_site")?,
+                thread_id: row.try_get("thread_id")?,
+                signed_op_json: row.try_get("signed_op_json")?,
                 attempts: row.try_get("attempts")?,
-                next_attempt_at: ms_to_dt(row.try_get("next_attempt_at")?),
             };
 
-            if item.site_id != self.site_id() {
+            if item.destination_site == self.site_id() {
                 let mut conn = self.db.pool().acquire().await?;
-                self.mark_outbox_permanent_failure(
-                    &mut conn,
-                    item.id,
-                    "outbox row site_id mismatch",
-                )
-                .await?;
-                failed += 1;
-                continue;
-            }
-
-            if item.target_site == self.site_id() {
-                let mut conn = self.db.pool().acquire().await?;
-                self.mark_outbox_permanent_failure(
-                    &mut conn,
-                    item.id,
-                    "refusing to route outbox item to local site",
-                )
-                .await?;
-                failed += 1;
-                continue;
-            }
-
-            // Strictly resolve pinned peer (`fed_site_pins`) — never fall back to
-            // unpinned directory entries.
-            let peer = match self.require_pinned_peer(&item.target_site).await {
-                Ok(peer) if !peer.blocked => peer,
-                Ok(_) => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.mark_outbox_permanent_failure(
-                        &mut conn,
-                        item.id,
-                        &format!("target site '{}' is blocked", item.target_site),
-                    )
+                self.mark_outbox_failed(&mut conn, item.id, "refusing loopback outbox item")
                     .await?;
-                    failed += 1;
-                    continue;
-                }
-                Err(FedError::BadRequest(msg))
-                | Err(FedError::Forbidden(msg))
-                | Err(FedError::NotFound(msg)) => {
+                failed += 1;
+                continue;
+            }
+
+            let signed: SignedThreadOp = match serde_json::from_str(&item.signed_op_json) {
+                Ok(s) => s,
+                Err(e) => {
                     let mut conn = self.db.pool().acquire().await?;
-                    self.mark_outbox_permanent_failure(&mut conn, item.id, &msg)
+                    self.mark_outbox_failed(&mut conn, item.id, &format!("invalid json: {e}"))
                         .await?;
                     failed += 1;
                     continue;
                 }
-                Err(err) => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.schedule_outbox_retry(
-                        &mut conn,
-                        item.id,
-                        item.attempts,
-                        &format!("peer pin lookup error: {err}"),
-                    )
-                    .await?;
-                    retried += 1;
-                    continue;
-                }
             };
 
-            let endpoint = peer.endpoint.trim_end_matches('/');
-            if endpoint.is_empty() {
-                let mut conn = self.db.pool().acquire().await?;
-                self.schedule_outbox_retry(
-                    &mut conn,
-                    item.id,
-                    item.attempts,
-                    &format!("pinned peer '{}' has empty endpoint", item.target_site),
-                )
-                .await?;
-                retried += 1;
-                continue;
-            }
-
-            let client = match self.http_client_for_pinned_peer(&item.target_site).await {
-                Ok(c) => c,
-                Err(err) => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.schedule_outbox_retry(
-                        &mut conn,
-                        item.id,
-                        item.attempts,
-                        &format!("client build error: {err}"),
+            match self.send_signed_peer_op(&item.path, &signed).await {
+                Ok(receipt) if receipt.payload.status == "pending" => {
+                    // Signed "pending" means queued at peer, NOT committed: retain operation_id & retry (Finding 27).
+                    let receipt_json = to_json(&receipt)?;
+                    let mut tx = self.db.begin_write().await?;
+                    sqlx::query(
+                        "UPDATE peer_outbox SET receipt_json = $2, updated_at = $3 WHERE id = $1",
                     )
+                    .bind(item.id.to_string())
+                    .bind(&receipt_json)
+                    .bind(dt_to_ms(Utc::now()))
+                    .execute(&mut *tx)
                     .await?;
+                    self.schedule_outbox_retry(&mut *tx, item.id, item.attempts, "peer receipt status=pending")
+                        .await?;
+                    tx.commit().await?;
                     retried += 1;
-                    continue;
                 }
-            };
-
-            match item.kind.as_str() {
-                "envelope" => {
-                    let url = format!("{endpoint}/fed/v1/inbox");
-                    let body: serde_json::Value = match parse_json(&item.payload_json) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_permanent_failure(
-                                &mut conn,
-                                item.id,
-                                &format!("invalid queued envelope json: {err}"),
-                            )
-                            .await?;
-                            failed += 1;
-                            continue;
-                        }
-                    };
-                    let send_res = client
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .json(&body)
-                        .send()
-                        .await;
-                    match send_res {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            if status.is_success() {
-                                match resp.json::<DeliveryReceipt>().await {
-                                    Ok(receipt) => {
-                                        if receipt.origin_site != self.site_id()
-                                            || receipt.local_recipient.site != item.target_site
-                                        {
-                                            let mut conn = self.db.pool().acquire().await?;
-                                            self.schedule_outbox_retry(
-                                                &mut conn,
-                                                item.id,
-                                                item.attempts,
-                                                "peer receipt site mismatch",
-                                            )
-                                            .await?;
-                                            retried += 1;
-                                            continue;
-                                        }
-                                        if let Some(ref msg_id) = item.message_id {
-                                            if receipt.message_id != *msg_id {
-                                                let mut conn = self.db.pool().acquire().await?;
-                                                self.schedule_outbox_retry(
-                                                    &mut conn,
-                                                    item.id,
-                                                    item.attempts,
-                                                    "peer receipt message_id mismatch",
-                                                )
-                                                .await?;
-                                                retried += 1;
-                                                continue;
-                                            }
-                                            let mut tx = self.db.begin_write().await?;
-                                            self.apply_receipt_to_origin_delivery_tx(
-                                                &mut *tx,
-                                                self.site_id(),
-                                                msg_id,
-                                                &item.target_recipient,
-                                                &receipt,
-                                            )
-                                            .await?;
-                                            self.mark_outbox_delivered(&mut *tx, item.id)
-                                                .await?;
-                                            tx.commit().await?;
-                                        } else {
-                                            let mut conn = self.db.pool().acquire().await?;
-                                            self.mark_outbox_delivered(&mut conn, item.id)
-                                                .await?;
-                                        }
-                                        delivered += 1;
-                                    }
-                                    Err(err) => {
-                                        let mut conn = self.db.pool().acquire().await?;
-                                        self.schedule_outbox_retry(
-                                            &mut conn,
-                                            item.id,
-                                            item.attempts,
-                                            &format!("invalid receipt response: {err}"),
-                                        )
-                                        .await?;
-                                        retried += 1;
-                                    }
-                                }
-                            } else if is_permanent_http_status(status) {
-                                let text = resp.text().await.unwrap_or_default();
-                                let mut conn = self.db.pool().acquire().await?;
-                                self.mark_outbox_permanent_failure(
-                                    &mut conn,
-                                    item.id,
-                                    &format!("http {status}: {text}"),
-                                )
-                                .await?;
-                                failed += 1;
-                            } else {
-                                let text = resp.text().await.unwrap_or_default();
-                                let mut conn = self.db.pool().acquire().await?;
-                                self.schedule_outbox_retry(
-                                    &mut conn,
-                                    item.id,
-                                    item.attempts,
-                                    &format!("http {status}: {text}"),
-                                )
-                                .await?;
-                                retried += 1;
-                            }
-                        }
-                        Err(err) => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.schedule_outbox_retry(
-                                &mut conn,
-                                item.id,
-                                item.attempts,
-                                &format!("transport error: {err}"),
-                            )
-                            .await?;
-                            retried += 1;
-                        }
-                    }
-                }
-                "control" => {
-                    let url = format!("{endpoint}/fed/v1/peer/control");
-                    let body: SignedPeerControl = match serde_json::from_str(&item.payload_json) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_permanent_failure(
-                                &mut conn,
-                                item.id,
-                                &format!("invalid queued control json: {err}"),
-                            )
-                            .await?;
-                            failed += 1;
-                            continue;
-                        }
-                    };
-                    match client
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .json(&body)
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status().is_success() => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_delivered(&mut conn, item.id).await?;
-                            delivered += 1;
-                        }
-                        Ok(resp) if is_permanent_http_status(resp.status()) => {
-                            let status = resp.status();
-                            let text = resp.text().await.unwrap_or_default();
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_permanent_failure(
-                                &mut conn,
-                                item.id,
-                                &format!("http {status}: {text}"),
-                            )
-                            .await?;
-                            failed += 1;
-                        }
-                        Ok(resp) => {
-                            let status = resp.status();
-                            let text = resp.text().await.unwrap_or_default();
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.schedule_outbox_retry(
-                                &mut conn,
-                                item.id,
-                                item.attempts,
-                                &format!("http {status}: {text}"),
-                            )
-                            .await?;
-                            retried += 1;
-                        }
-                        Err(err) => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.schedule_outbox_retry(
-                                &mut conn,
-                                item.id,
-                                item.attempts,
-                                &format!("transport error: {err}"),
-                            )
-                            .await?;
-                            retried += 1;
-                        }
-                    }
-                }
-                "receipt" => {
-                    let url = format!("{endpoint}/fed/v1/peer/receipt");
-                    let body: SignedReceipt = match serde_json::from_str(&item.payload_json) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_permanent_failure(
-                                &mut conn,
-                                item.id,
-                                &format!("invalid queued receipt json: {err}"),
-                            )
-                            .await?;
-                            failed += 1;
-                            continue;
-                        }
-                    };
-                    match client
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .json(&body)
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status().is_success() => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_delivered(&mut conn, item.id).await?;
-                            delivered += 1;
-                        }
-                        Ok(resp) if is_permanent_http_status(resp.status()) => {
-                            let status = resp.status();
-                            let text = resp.text().await.unwrap_or_default();
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.mark_outbox_permanent_failure(
-                                &mut conn,
-                                item.id,
-                                &format!("http {status}: {text}"),
-                            )
-                            .await?;
-                            failed += 1;
-                        }
-                        Ok(resp) => {
-                            let status = resp.status();
-                            let text = resp.text().await.unwrap_or_default();
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.schedule_outbox_retry(
-                                &mut conn,
-                                item.id,
-                                item.attempts,
-                                &format!("http {status}: {text}"),
-                            )
-                            .await?;
-                            retried += 1;
-                        }
-                        Err(err) => {
-                            let mut conn = self.db.pool().acquire().await?;
-                            self.schedule_outbox_retry(
-                                &mut conn,
-                                item.id,
-                                item.attempts,
-                                &format!("transport error: {err}"),
-                            )
-                            .await?;
-                            retried += 1;
-                        }
-                    }
-                }
-                other => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.mark_outbox_permanent_failure(
-                        &mut conn,
-                        item.id,
-                        &format!("unknown outbox kind '{other}'"),
+                Ok(receipt) if receipt.payload.status == "rejected" => {
+                    let receipt_json = to_json(&receipt)?;
+                    let msg = receipt
+                        .payload
+                        .result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("rejected by peer")
+                        .to_owned();
+                    let mut tx = self.db.begin_write().await?;
+                    sqlx::query(
+                        "UPDATE peer_outbox SET status = 'failed_permanent', receipt_json = $2, last_error = $3, updated_at = $4 WHERE id = $1",
                     )
+                    .bind(item.id.to_string())
+                    .bind(&receipt_json)
+                    .bind(&msg)
+                    .bind(dt_to_ms(Utc::now()))
+                    .execute(&mut *tx)
                     .await?;
+                    let needs_admit = self
+                        .apply_outbox_receipt_tx(&mut *tx, &item, &signed.payload, &receipt)
+                        .await?;
+                    tx.commit().await?;
+                    if needs_admit {
+                        self.notify_wake_admission();
+                    }
                     failed += 1;
+                }
+                Ok(receipt) => {
+                    let receipt_json = to_json(&receipt)?;
+                    let mut tx = self.db.begin_write().await?;
+                    self.mark_outbox_delivered(&mut *tx, item.id, &receipt_json)
+                        .await?;
+                    let needs_admit = self
+                        .apply_outbox_receipt_tx(&mut *tx, &item, &signed.payload, &receipt)
+                        .await?;
+                    tx.commit().await?;
+                    if needs_admit {
+                        self.notify_wake_admission();
+                    }
+                    delivered += 1;
+                }
+                Err(FedError::BadRequest(msg))
+                | Err(FedError::Forbidden(msg))
+                | Err(FedError::Unauthorized(msg)) => {
+                    let mut conn = self.db.pool().acquire().await?;
+                    self.mark_outbox_failed(&mut conn, item.id, &msg).await?;
+                    failed += 1;
+                }
+                Err(FedError::Conflict { message, .. }) => {
+                    let mut tx = self.db.begin_write().await?;
+                    self.mark_outbox_failed(&mut *tx, item.id, &message).await?;
+                    self.mark_pending_submission_rejected_tx(&mut *tx, item.operation_id, &message)
+                        .await?;
+                    tx.commit().await?;
+                    failed += 1;
+                }
+                Err(err) => {
+                    let mut conn = self.db.pool().acquire().await?;
+                    self.schedule_outbox_retry(&mut conn, item.id, item.attempts, &err.to_string())
+                        .await?;
+                    retried += 1;
                 }
             }
         }
@@ -451,141 +302,313 @@ impl FederationEngine {
         Ok((delivered, retried, failed))
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn enqueue_outbox_envelope_tx(
+    async fn apply_outbox_receipt_tx(
         &self,
         tx: &mut SqliteConnection,
-        target_site: &str,
-        target_recipient: &str,
-        message_id: &str,
-        envelope_json: &str,
-        now: DateTime<Utc>,
-    ) -> FedResult<Uuid> {
-        // Ensure target is a known pinned peer before queuing remote delivery.
-        let pin = sqlx::query(
-            "SELECT blocked FROM fed_site_pins WHERE site_id = $1 AND remote_site_id = $2",
-        )
-        .bind(self.site_id())
-        .bind(target_site)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(pin) = pin else {
-            return Err(FedError::BadRequest(format!(
-                "remote site '{}' is not pinned",
-                target_site
-            )));
-        };
-        if pin.try_get::<i64, _>("blocked")? != 0 {
-            return Err(FedError::Forbidden(format!(
-                "remote site '{}' is blocked",
-                target_site
-            )));
+        item: &OutboxRow,
+        op: &ThreadOpPayload,
+        receipt: &SignedThreadReceipt,
+    ) -> FedResult<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let now_ms = dt_to_ms(Utc::now());
+        let status = receipt.payload.status.as_str();
+        let mut needs_admit = false;
+
+        if status == "committed" {
+            let committed_seq = receipt.payload.result.get("seq").and_then(Value::as_i64);
+            sqlx::query(
+                "UPDATE thread_pending_submissions
+                 SET status = 'committed', committed_revision = $3, committed_seq = $4, updated_at = $5
+                 WHERE site_id = $1 AND operation_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(item.operation_id.to_string())
+            .bind(receipt.payload.revision.map(|r| r as i64))
+            .bind(committed_seq)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+
+            // Reconcile /threads/decide invitation receipts.
+            if op.kind == "decide"
+                && let Some(inv_id) = op.body.get("invitation_id").and_then(Value::as_str)
+                && let Some(decision) = op.body.get("decision").and_then(Value::as_str)
+            {
+                let new_st = if decision == "accept" { "accepted" } else { "declined" };
+                let mid = receipt.payload.result.get("membership_id").and_then(Value::as_str);
+                sqlx::query(
+                    "UPDATE thread_invitations
+                     SET status = $5, decided_at = $6, membership_id = COALESCE($7, membership_id), updated_at = $6
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&item.home_site)
+                .bind(&item.thread_id)
+                .bind(inv_id)
+                .bind(new_st)
+                .bind(&now_str)
+                .bind(mid)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            // Handle confirmed session-lost replacement membership on joined executing site (Finding 19).
+            if op.kind == "run"
+                && op.body.get("status").and_then(Value::as_str) == Some("session_lost")
+                && let Some(wake_id) = op.body.get("wake_id").and_then(Value::as_str)
+                && let Some(new_mid) = receipt
+                    .payload
+                    .result
+                    .get("replacement_membership_id")
+                    .and_then(Value::as_str)
+            {
+                let pending_json: Option<String> = sqlx::query_scalar(
+                    "SELECT pending_replacement_json FROM thread_wakes
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&item.home_site)
+                .bind(&item.thread_id)
+                .bind(wake_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+                if let Some(pjson) = pending_json
+                    && let Ok(pv) = serde_json::from_str::<Value>(&pjson)
+                    && let (Some(old_mid), Some(new_addr_str), Some(new_id)) = (
+                        pv.get("old_membership_id").and_then(Value::as_str),
+                        pv.get("new_address").and_then(Value::as_str),
+                        pv.get("new_agent_id").and_then(Value::as_str),
+                    )
+                {
+                    let admitted_rev = receipt.payload.revision.unwrap_or(0) as i64;
+                    sqlx::query(
+                        "UPDATE thread_memberships SET active = 0, revoked_revision = $5, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&item.home_site)
+                    .bind(&item.thread_id)
+                    .bind(old_mid)
+                    .bind(admitted_rev)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO thread_memberships (
+                            membership_id, site_id, home_site, thread_id, member_address,
+                            member_site, member_account_id, member_kind, role, trigger_policy,
+                            active, admitted_revision, created_at, updated_at
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent', 'talk', 'mention', 1, $8, $9, $9)
+                         ON CONFLICT (site_id, home_site, thread_id, membership_id) DO UPDATE SET
+                            active = 1, admitted_revision = excluded.admitted_revision, updated_at = excluded.updated_at",
+                    )
+                    .bind(new_mid)
+                    .bind(self.site_id())
+                    .bind(&item.home_site)
+                    .bind(&item.thread_id)
+                    .bind(new_addr_str)
+                    .bind(self.site_id())
+                    .bind(new_id)
+                    .bind(admitted_rev)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                    // Charge recovery ONLY to the affected wake (Finding 19).
+                    sqlx::query(
+                        "UPDATE thread_wakes
+                         SET target_membership_id = $5, target_address = $6, status = 'waiting',
+                             admitted_turn_id = NULL, pending_replacement_json = NULL,
+                             session_recovery_count = session_recovery_count + 1, updated_at = $7
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&item.home_site)
+                    .bind(&item.thread_id)
+                    .bind(wake_id)
+                    .bind(new_mid)
+                    .bind(new_addr_str)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    // Transfer other waiting/held wakes WITHOUT incrementing their recovery count.
+                    sqlx::query(
+                        "UPDATE thread_wakes
+                         SET target_membership_id = $5, target_address = $6, updated_at = $7
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND target_membership_id = $4 AND wake_id != $8
+                           AND status IN ('waiting', 'held')",
+                    )
+                    .bind(self.site_id())
+                    .bind(&item.home_site)
+                    .bind(&item.thread_id)
+                    .bind(old_mid)
+                    .bind(new_mid)
+                    .bind(new_addr_str)
+                    .bind(now_ms)
+                    .bind(wake_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    needs_admit = true;
+                }
+            } else if op.kind == "run"
+                && let Some(wake_id) = op.body.get("wake_id").and_then(Value::as_str)
+                && op.body.get("final").and_then(Value::as_bool) == Some(true)
+            {
+                let pub_status = receipt
+                    .payload
+                    .result
+                    .get("publication_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if committed_seq.is_some() {
+                        "committed"
+                    } else {
+                        "silent"
+                    });
+                sqlx::query(
+                    "UPDATE thread_wakes
+                     SET final_publication_status = $5, final_post_seq = COALESCE($6, final_post_seq),
+                         updated_at = $7
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&item.home_site)
+                .bind(&item.thread_id)
+                .bind(wake_id)
+                .bind(pub_status)
+                .bind(committed_seq)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE thread_runs
+                     SET publication_status = $5, produced_post_seq = COALESCE($6, produced_post_seq)
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&item.home_site)
+                .bind(&item.thread_id)
+                .bind(wake_id)
+                .bind(pub_status)
+                .bind(committed_seq)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else if status == "rejected" {
+            let msg = receipt
+                .payload
+                .result
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("rejected by home");
+            self.mark_pending_submission_rejected_tx(&mut *tx, item.operation_id, msg)
+                .await?;
+            if op.kind == "run"
+                && let Some(wake_id) = op.body.get("wake_id").and_then(Value::as_str)
+            {
+                if op.body.get("status").and_then(Value::as_str) == Some("session_lost") {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'failed', final_publication_status = 'rejected',
+                             final_summary = $5, pending_replacement_json = NULL, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&item.home_site)
+                    .bind(&item.thread_id)
+                    .bind(wake_id)
+                    .bind(msg)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET final_publication_status = 'rejected', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&item.home_site)
+                    .bind(&item.thread_id)
+                    .bind(wake_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE thread_runs SET publication_status = 'rejected'
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&item.home_site)
+                .bind(&item.thread_id)
+                .bind(wake_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
-        // Note: `envelope_json` is expected to be the already-canonical signed
-        // JSON envelope (including `signature` and `signed_envelope_hash` or
-        // `PeerInboxPayload`), stored verbatim for replay and signature integrity.
-        let _ = ENVELOPE_CONTEXT;
-        let id = Uuid::new_v4();
-        let now_ms = dt_to_ms(now);
-        sqlx::query(
-            "INSERT INTO fed_outbox (
-                id, site_id, kind, target_site, target_recipient, message_id,
-                payload_json, status, attempts, next_attempt_at, last_error,
-                created_at, updated_at
-             ) VALUES ($1, $2, 'envelope', $3, $4, $5, $6, 'pending', 0, $7, NULL, $7, $7)",
-        )
-        .bind(id.to_string())
-        .bind(self.site_id())
-        .bind(target_site)
-        .bind(target_recipient)
-        .bind(message_id)
-        .bind(envelope_json)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-        Ok(id)
+        if item.path == "/threads/changes"
+            && let Ok(_tref) = ThreadRef::new(&item.home_site, &item.thread_id)
+        {
+            let _ = status;
+        }
+        Ok(needs_admit)
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn enqueue_outbox_control_tx(
+    async fn mark_pending_submission_rejected_tx(
         &self,
         tx: &mut SqliteConnection,
-        target_site: &str,
-        target_recipient: &str,
-        message_id: &str,
-        control: &SignedPeerControl,
-        now: DateTime<Utc>,
-    ) -> FedResult<Uuid> {
-        let id = Uuid::new_v4();
-        let now_ms = dt_to_ms(now);
-        let payload_json = to_json(control)?;
+        operation_id: Uuid,
+        err_msg: &str,
+    ) -> FedResult<()> {
+        let now_str = Utc::now().to_rfc3339();
         sqlx::query(
-            "INSERT INTO fed_outbox (
-                id, site_id, kind, target_site, target_recipient, message_id,
-                payload_json, status, attempts, next_attempt_at, last_error,
-                created_at, updated_at
-             ) VALUES ($1, $2, 'control', $3, $4, $5, $6, 'pending', 0, $7, NULL, $7, $7)",
+            "UPDATE thread_pending_submissions
+             SET status = 'rejected', error_message = $3, updated_at = $4
+             WHERE site_id = $1 AND operation_id = $2",
         )
-        .bind(id.to_string())
         .bind(self.site_id())
-        .bind(target_site)
-        .bind(target_recipient)
-        .bind(message_id)
-        .bind(payload_json)
-        .bind(now_ms)
+        .bind(operation_id.to_string())
+        .bind(err_msg)
+        .bind(&now_str)
         .execute(&mut *tx)
         .await?;
-        Ok(id)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn enqueue_outbox_receipt_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        target_site: &str,
-        target_recipient: &str,
-        message_id: &str,
-        signed_receipt: &SignedReceipt,
-        now: DateTime<Utc>,
-    ) -> FedResult<Uuid> {
-        let id = Uuid::new_v4();
-        let now_ms = dt_to_ms(now);
-        let payload_json = to_json(signed_receipt)?;
-        sqlx::query(
-            "INSERT INTO fed_outbox (
-                id, site_id, kind, target_site, target_recipient, message_id,
-                payload_json, status, attempts, next_attempt_at, last_error,
-                created_at, updated_at
-             ) VALUES ($1, $2, 'receipt', $3, $4, $5, $6, 'pending', 0, $7, NULL, $7, $7)",
-        )
-        .bind(id.to_string())
-        .bind(self.site_id())
-        .bind(target_site)
-        .bind(target_recipient)
-        .bind(message_id)
-        .bind(payload_json)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-        Ok(id)
+        Ok(())
     }
 
     async fn mark_outbox_delivered(
         &self,
+        tx: &mut SqliteConnection,
+        id: Uuid,
+        receipt_json: &str,
+    ) -> FedResult<()> {
+        sqlx::query(
+            "UPDATE peer_outbox
+             SET status = 'delivered', receipt_json = $2, last_error = NULL, updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(id.to_string())
+        .bind(receipt_json)
+        .bind(dt_to_ms(Utc::now()))
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn mark_outbox_failed(
+        &self,
         conn: &mut SqliteConnection,
         id: Uuid,
+        err: &str,
     ) -> FedResult<()> {
-        let now_ms = dt_to_ms(Utc::now());
         sqlx::query(
-            "UPDATE fed_outbox
-             SET status = 'delivered', last_error = NULL, updated_at = $1
-             WHERE id = $2 AND site_id = $3",
+            "UPDATE peer_outbox
+             SET status = 'failed_permanent', last_error = $2, updated_at = $3
+             WHERE id = $1",
         )
-        .bind(now_ms)
         .bind(id.to_string())
-        .bind(self.site_id())
-        .execute(conn)
+        .bind(err)
+        .bind(dt_to_ms(Utc::now()))
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -594,78 +617,24 @@ impl FederationEngine {
         &self,
         conn: &mut SqliteConnection,
         id: Uuid,
-        previous_attempts: i64,
-        error: &str,
+        attempts: i64,
+        err: &str,
     ) -> FedResult<()> {
-        let now = Utc::now();
-        let backoff_ms = compute_retry_backoff_ms(previous_attempts);
-        let next = now + Duration::milliseconds(backoff_ms);
+        let next_attempts = attempts + 1;
+        let backoff_ms = compute_retry_backoff_ms(attempts);
+        let next_at = dt_to_ms(Utc::now() + Duration::milliseconds(backoff_ms));
         sqlx::query(
-            "UPDATE fed_outbox
-             SET attempts = attempts + 1,
-                 next_attempt_at = $1,
-                 last_error = $2,
-                 updated_at = $3
-             WHERE id = $4 AND site_id = $5",
+            "UPDATE peer_outbox
+             SET attempts = $2, next_attempt_at = $3, last_error = $4, updated_at = $5
+             WHERE id = $1",
         )
-        .bind(dt_to_ms(next))
-        .bind(error)
-        .bind(dt_to_ms(now))
         .bind(id.to_string())
-        .bind(self.site_id())
-        .execute(conn)
+        .bind(next_attempts)
+        .bind(next_at)
+        .bind(err)
+        .bind(dt_to_ms(Utc::now()))
+        .execute(&mut *conn)
         .await?;
         Ok(())
-    }
-
-    async fn mark_outbox_permanent_failure(
-        &self,
-        conn: &mut SqliteConnection,
-        id: Uuid,
-        error: &str,
-    ) -> FedResult<()> {
-        let now_ms = dt_to_ms(Utc::now());
-        sqlx::query(
-            "UPDATE fed_outbox
-             SET status = 'failed_permanent', last_error = $1, updated_at = $2
-             WHERE id = $3 AND site_id = $4",
-        )
-        .bind(error)
-        .bind(now_ms)
-        .bind(id.to_string())
-        .bind(self.site_id())
-        .execute(conn)
-        .await?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_is_bounded_and_monotonic() {
-        assert_eq!(compute_retry_backoff_ms(0), 200);
-        assert_eq!(compute_retry_backoff_ms(1), 400);
-        assert_eq!(compute_retry_backoff_ms(2), 800);
-        assert_eq!(compute_retry_backoff_ms(7), 25_600);
-        assert_eq!(compute_retry_backoff_ms(8), 30_000);
-        assert_eq!(compute_retry_backoff_ms(100), 30_000);
-    }
-
-    #[test]
-    fn permanent_vs_retryable_http_statuses() {
-        use reqwest::StatusCode;
-        assert!(is_permanent_http_status(StatusCode::BAD_REQUEST));
-        assert!(is_permanent_http_status(StatusCode::UNAUTHORIZED));
-        assert!(is_permanent_http_status(StatusCode::FORBIDDEN));
-        assert!(is_permanent_http_status(StatusCode::NOT_FOUND));
-        assert!(is_permanent_http_status(StatusCode::CONFLICT));
-        assert!(!is_permanent_http_status(StatusCode::REQUEST_TIMEOUT));
-        assert!(!is_permanent_http_status(StatusCode::TOO_MANY_REQUESTS));
-        assert!(!is_permanent_http_status(StatusCode::INTERNAL_SERVER_ERROR));
-        assert!(!is_permanent_http_status(StatusCode::BAD_GATEWAY));
-        assert!(!is_permanent_http_status(StatusCode::SERVICE_UNAVAILABLE));
     }
 }

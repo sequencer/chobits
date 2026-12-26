@@ -14,8 +14,10 @@ import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
+import { isRemoteThread } from '../../lib/studioRouter';
 import type { Identity, SiteInfo, Thread } from '../../types/models';
 import './dashboard.scss';
 
@@ -137,14 +139,16 @@ function PaneEdgeHandle({
   );
 }
 
-export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null {
+export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element | null {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const tt = useSliceT(THREAD_MESSAGES);
   const {
     theme, viewer, sites, identities, threads,
     wikiByProject, centerView,
     getIdentity, getProject, getProjectRole, isThreadUserArchived,
-    getVisibleProjects, getVisiblePendingMailHolds, getVisiblePendingSpawnRequests, getUnreadCountForThread, getUnhandledMentionsForViewer,
+    getVisibleProjects, getVisiblePendingExecutionHolds, getPendingInvitationsForViewer,
+    getVisiblePendingSpawnRequests, getUnreadCountForThread, getUnhandledMentionsForViewer,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
@@ -152,7 +156,8 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
       wikiByProject: s.wikiByProject, centerView: s.centerView,
       getIdentity: s.getIdentity, getProject: s.getProject, getProjectRole: s.getProjectRole,
       isThreadUserArchived: s.isThreadUserArchived, getVisibleProjects: s.getVisibleProjects,
-      getVisiblePendingMailHolds: s.getVisiblePendingMailHolds,
+      getVisiblePendingExecutionHolds: s.getVisiblePendingExecutionHolds,
+      getPendingInvitationsForViewer: s.getPendingInvitationsForViewer,
       getVisiblePendingSpawnRequests: s.getVisiblePendingSpawnRequests,
       getUnreadCountForThread: s.getUnreadCountForThread,
       getUnhandledMentionsForViewer: s.getUnhandledMentionsForViewer,
@@ -161,8 +166,8 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
   );
   const {
     openThread, openProjectDashboard, openProjectWiki, openNewThreadModal, setNewProjectModalOpen,
-    setDirectoryOpen, decideMailGateHold, canDecideMailHold, decideSpawnRequest, canDecideSpawnRequest,
-    markMentionHandled, markAllMentionsHandled, markThreadRead,
+    setDirectoryOpen, decideExecutionHold, canDecideExecutionHold, decideSpawnRequest, canDecideSpawnRequest,
+    decideInvitation, markMentionHandled, markAllMentionsHandled, markThreadRead,
   } = useStudioActions();
 
   const [batchBusy, setBatchBusy] = useState(false);
@@ -199,10 +204,11 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
   const isDash = centerView === 'dashboard';
   const derived = useMemo(() => {
     if (!isDash) return null;
-    const pendingMailHolds = getVisiblePendingMailHolds();
-    const decidableHolds = pendingMailHolds.filter(({ hold }) => canDecideMailHold(hold));
+    const pendingExecutionHolds = getVisiblePendingExecutionHolds();
+    const decidableHolds = pendingExecutionHolds.filter(({ hold }) => canDecideExecutionHold(hold));
     const pendingSpawnRequests = getVisiblePendingSpawnRequests();
     const decidableSpawnRequests = pendingSpawnRequests.filter(({ request }) => canDecideSpawnRequest(request));
+    const pendingInvitations = getPendingInvitationsForViewer();
     const unhandledMentions = getUnhandledMentionsForViewer();
     const visibleProjects = getVisibleProjects();
     const visibleProjectIds = new Set(visibleProjects.map((p) => p.id));
@@ -212,9 +218,9 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
     const runningThreadByAgent = new Map<string, Thread>();
     const runningThreadIds = new Set<string>();
     for (const th of threads) {
-      if ((th.projectId !== null && !visibleProjectIds.has(th.projectId)) || isThreadUserArchived(th.id)) continue;
+      if ((!isRemoteThread(th) && th.projectId !== null && !visibleProjectIds.has(th.projectId)) || isThreadUserArchived(th.id)) continue;
       accessibleThreads.push(th);
-      if (th.projectId !== null) threadCountByProject.set(th.projectId, (threadCountByProject.get(th.projectId) ?? 0) + 1);
+      if (th.projectId !== null && !isRemoteThread(th)) threadCountByProject.set(th.projectId, (threadCountByProject.get(th.projectId) ?? 0) + 1);
       if (th.status === 'open') openThreadsCount++;
       for (const item of th.items) {
         if (item.type === 'run' && item.status === 'running') {
@@ -235,24 +241,24 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
       (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived' && runningThreadByAgent.has(id.address),
     );
     const onlineAgentsCount = activeAgents.length;
-    const totalPendingCount = pendingMailHolds.length + pendingSpawnRequests.length;
-    const totalDecidableCount = decidableHolds.length + decidableSpawnRequests.length;
+    const totalPendingCount = pendingExecutionHolds.length + pendingSpawnRequests.length + pendingInvitations.length;
+    const totalDecidableCount = decidableHolds.length;
     return {
-      pendingMailHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests,
+      pendingExecutionHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests, pendingInvitations,
       totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
       openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount,
       attentionCount: totalPendingCount + unhandledMentions.length,
     };
   }, [
     isDash, threads, identities,
-    getVisiblePendingMailHolds, canDecideMailHold, getVisiblePendingSpawnRequests, canDecideSpawnRequest,
-    getUnhandledMentionsForViewer, getVisibleProjects, isThreadUserArchived,
+    getVisiblePendingExecutionHolds, canDecideExecutionHold, getVisiblePendingSpawnRequests, canDecideSpawnRequest,
+    getPendingInvitationsForViewer, getUnhandledMentionsForViewer, getVisibleProjects, isThreadUserArchived,
   ]);
 
   if (!derived) return null;
 
   const {
-    pendingMailHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests,
+    pendingExecutionHolds, decidableHolds, pendingSpawnRequests, pendingInvitations,
     totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
     openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount, attentionCount,
   } = derived;
@@ -264,60 +270,53 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
 
   const toggleExpanded = (target: 'approvals' | 'mentions') => setExpandedPane((prev) => (prev === target ? 'none' : target));
 
-  const handleQuickHoldDecision = async (holdId: string, threadId: string, triggeredBySeq: number, action: 'release' | 'reject') => {
+  const handleQuickHoldDecision = async (holdId: string, threadId: string, triggerPostSeq: number, action: 'release' | 'reject') => {
     if (batchBusy || Object.prototype.hasOwnProperty.call(exitingHoldDelays, holdId)) return;
     setExitingHoldDelays((prev) => ({ ...prev, [holdId]: 0 }));
     try {
       await waitForAnimation(ITEM_EXIT_TOTAL_MS);
-      const res = await decideMailGateHold(holdId, action);
-      if (!res.ok) openThread(threadId, triggeredBySeq);
+      const res = await decideExecutionHold(holdId, action);
+      if (!res.ok) openThread(threadId, triggerPostSeq);
     } finally {
       setExitingHoldDelays((prev) => { const next = { ...prev }; delete next[holdId]; return next; });
     }
   };
 
-  const handleQuickSpawnDecision = async (requestId: string, threadId: string, triggeredBySeq: number | null | undefined, action: 'approve' | 'reject') => {
+  const handleRejectSpawn = async (requestId: string, threadId: string, triggeredBySeq: number | null | undefined) => {
     if (batchBusy || Object.prototype.hasOwnProperty.call(exitingHoldDelays, requestId)) return;
     setExitingHoldDelays((prev) => ({ ...prev, [requestId]: 0 }));
     try {
       await waitForAnimation(ITEM_EXIT_TOTAL_MS);
-      const res = await decideSpawnRequest(requestId, { action });
+      const res = await decideSpawnRequest(requestId, { action: 'reject' });
       if (!res.ok) openThread(threadId, triggeredBySeq ?? undefined);
     } finally {
       setExitingHoldDelays((prev) => { const next = { ...prev }; delete next[requestId]; return next; });
     }
   };
 
+  // Batch actions apply strictly to Execution Gate holds; spawn requests require per-card inspection of target site, prompt, and mentions.
   const handleBatchHoldDecision = async (action: 'release' | 'reject') => {
     if (batchBusy || totalDecidableCount === 0) return;
     const holdTargets = decidableHolds.filter(({ hold }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, hold.id));
-    const spawnTargets = decidableSpawnRequests.filter(({ request }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, request.id));
-    const totalTargets = holdTargets.length + spawnTargets.length;
-    if (totalTargets === 0) return;
+    if (holdTargets.length === 0) return;
     setBatchBusy(true);
-    const stepMs = computeCascadeStepMs(totalTargets);
+    const stepMs = computeCascadeStepMs(holdTargets.length);
     const delays: Record<string, number> = {};
     let idx = 0;
     for (const { hold } of holdTargets) delays[hold.id] = idx++ * stepMs;
-    for (const { request } of spawnTargets) delays[request.id] = idx++ * stepMs;
     setExitingHoldDelays((prev) => ({ ...prev, ...delays }));
     let conflictTarget: { threadId: string; seq?: number } | null = null;
     try {
-      await waitForAnimation((totalTargets - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
+      await waitForAnimation((holdTargets.length - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
       for (const { hold } of holdTargets) {
-        const res = await decideMailGateHold(hold.id, action);
-        if (!res.ok && !conflictTarget) conflictTarget = { threadId: hold.threadId, seq: hold.triggeredBySeq };
-      }
-      for (const { request } of spawnTargets) {
-        const res = await decideSpawnRequest(request.id, { action: action === 'release' ? 'approve' : 'reject' });
-        if (!res.ok && !conflictTarget) conflictTarget = { threadId: request.threadId, seq: request.triggeredBySeq ?? undefined };
+        const res = await decideExecutionHold(hold.id, action);
+        if (!res.ok && !conflictTarget) conflictTarget = { threadId: hold.threadId, seq: hold.triggerPostSeq };
       }
       if (conflictTarget) openThread(conflictTarget.threadId, conflictTarget.seq);
     } finally {
       setExitingHoldDelays((prev) => {
         const next = { ...prev };
         for (const { hold } of holdTargets) delete next[hold.id];
-        for (const { request } of spawnTargets) delete next[request.id];
         return next;
       });
       setBatchBusy(false);
@@ -455,11 +454,44 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                   <div className="cb-fluid-pane-body">
                     {totalPendingCount > 0 ? (
                       <ul className="cb-fluid-feed">
+                        {pendingInvitations.map((inv) => (
+                          <li key={`inv:${inv.id}`} className="cb-anim-feed-item">
+                            <div className="cb-anim-feed-clip">
+                              <div className="cb-fluid-feed-card" data-invitation-id={inv.id}>
+                                <div className="cb-fluid-card-trigger">
+                                  <div className="cb-fluid-card-top">
+                                    <span className="cb-2x-hold-actors">
+                                      <Avatar address={inv.inviterAddress} size="xs" disablePopover />
+                                      <span className="cb-2x-actor-name">{formatVisibleName(inv.inviterAddress)}</span>
+                                      <Tag size="sm" type="teal">{t('activityInvitationsHeading')}</Tag>
+                                      <Tag size="sm" type="blue">{tt('remoteHomeSiteBadge', { site: inv.homeSite })}</Tag>
+                                    </span>
+                                    <Tag size="sm" type="cool-gray">{inv.role}</Tag>
+                                  </div>
+                                  <p className="cb-fluid-card-excerpt">{inv.threadTitle}</p>
+                                  <p className="cb-fluid-card-excerpt">{t('activityInviteDisclosureNote')}</p>
+                                </div>
+                                <div className="cb-fluid-card-footer">
+                                  <span className="cb-2x-mono">{formatLocalDateTime(inv.createdAt)}</span>
+                                  <div className="cb-2x-hold-actions">
+                                    <Button kind="ghost" size="sm" onClick={() => void decideInvitation(inv.threadId, inv.id, 'decline')}>
+                                      {t('activityDeclineInviteBtn')}
+                                    </Button>
+                                    <Button kind="primary" size="sm" onClick={() => void decideInvitation(inv.threadId, inv.id, 'accept')}>
+                                      {t('activityAcceptInviteBtn')}
+                                    </Button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </li>
+                        ))}
                         {pendingSpawnRequests.map(({ request, thread: reqThread }) => {
                           const canDecide = canDecideSpawnRequest(request);
                           const exitDelay = exitingHoldDelays[request.id];
                           const isExiting = exitDelay !== undefined;
                           const isBusy = batchBusy || isExiting;
+                          const targetSite = request.targetSite || (request.workerAddress?.includes('@') ? request.workerAddress.split('@')[1] : request.siteId);
                           const summary = request.reason?.trim() || t('homeSpawnRequestLine', { iid: reqThread.iid, harness: request.harness, model: request.model ? ` (${request.model})` : '' });
                           return (
                             <li
@@ -475,7 +507,8 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                                         <Avatar address={request.requesterAddress} size="xs" disablePopover />
                                         <span className="cb-2x-actor-name">{formatVisibleName(request.requesterAddress)}</span>
                                         <Tag size="sm" type="purple">{t('homeSpawnRequestKindTag')}</Tag>
-                                        <span className="cb-2x-actor-target">{request.harness}{request.model ? ` · ${request.model}` : ''}</span>
+                                        <span className="cb-2x-actor-target">{request.workerAddress ?? request.harness}{request.model ? ` · ${request.model}` : ''}</span>
+                                        {targetSite && <Tag size="sm" type="cool-gray">{targetSite}</Tag>}
                                       </span>
                                       <span className="cb-2x-mono">#{reqThread.iid}</span>
                                     </div>
@@ -485,11 +518,11 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                                     <span className="cb-2x-mono">{formatLocalDateTime(request.createdAt)}</span>
                                     {canDecide ? (
                                       <div className="cb-2x-hold-actions">
-                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickSpawnDecision(request.id, request.threadId, request.triggeredBySeq, 'reject')}>
+                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleRejectSpawn(request.id, request.threadId, request.triggeredBySeq)}>
                                           {t('homeSpawnRejectBtn')}
                                         </Button>
-                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickSpawnDecision(request.id, request.threadId, request.triggeredBySeq, 'approve')}>
-                                          {t('homeSpawnApproveBtn')}
+                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => openThread(request.threadId, request.triggeredBySeq ?? undefined)}>
+                                          {t('activityReviewSpawnBtn')}
                                         </Button>
                                       </div>
                                     ) : (
@@ -501,8 +534,8 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                             </li>
                           );
                         })}
-                        {pendingMailHolds.map(({ hold, thread: holdThread }) => {
-                          const canDecide = canDecideMailHold(hold);
+                        {pendingExecutionHolds.map(({ hold, thread: holdThread }) => {
+                          const canDecide = canDecideExecutionHold(hold);
                           const summary = prettifyPlainTextMentions(hold.payloadPreview.trim() || hold.reason, { mode: 'name-only' });
                           const exitDelay = exitingHoldDelays[hold.id];
                           const isExiting = exitDelay !== undefined;
@@ -515,13 +548,13 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                             >
                               <div className="cb-anim-feed-clip">
                                 <div className="cb-fluid-feed-card">
-                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(hold.threadId, hold.triggeredBySeq)}>
+                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(hold.threadId, hold.triggerPostSeq)}>
                                     <div className="cb-fluid-card-top">
                                       <span className="cb-2x-hold-actors">
-                                        <Avatar address={hold.sender} size="xs" disablePopover />
-                                        <span className="cb-2x-actor-name">{formatVisibleName(hold.sender)}</span>
+                                        <Avatar address={hold.requesterAddress} size="xs" disablePopover />
+                                        <span className="cb-2x-actor-name">{formatVisibleName(hold.requesterAddress)}</span>
                                         <ArrowRight size={12} aria-hidden="true" />
-                                        <span className="cb-2x-actor-target">{formatVisibleName(hold.recipient)}</span>
+                                        <span className="cb-2x-actor-target">{formatVisibleName(hold.targetAddress)}</span>
                                       </span>
                                       <span className="cb-2x-mono">#{holdThread.iid}</span>
                                     </div>
@@ -531,10 +564,10 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                                     <span className="cb-2x-mono">{formatLocalDateTime(hold.createdAt)}</span>
                                     {canDecide ? (
                                       <div className="cb-2x-hold-actions">
-                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, hold.threadId, hold.triggeredBySeq, 'reject')}>
+                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, hold.threadId, hold.triggerPostSeq, 'reject')}>
                                           {t('inboxGateRejectBtn')}
                                         </Button>
-                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, hold.threadId, hold.triggeredBySeq, 'release')}>
+                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, hold.threadId, hold.triggerPostSeq, 'release')}>
                                           {t('inboxGateApproveBtn')}
                                         </Button>
                                       </div>
@@ -604,6 +637,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                                         <Avatar address={post.author} size="xs" disablePopover />
                                         <span className="cb-2x-actor-name">{formatVisibleName(post.author)}</span>
                                         <span className="cb-2x-mono">#{thread.iid}</span>
+                                        {isRemoteThread(thread) && <Tag size="sm" type="blue">{thread.hostSite}</Tag>}
                                       </span>
                                       {unread > 0 && <Tag size="sm" type="blue">{unread}</Tag>}
                                     </div>
@@ -642,7 +676,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                     {recentThreads.length > 0 ? (
                       <ul className="cb-2x-list">
                         {recentThreads.map((th) => {
-                          const proj = getProject(th.projectId);
+                          const proj = isRemoteThread(th) ? null : getProject(th.projectId);
                           const unread = getUnreadCountForThread(th);
                           const isRunning = th.items.some((i) => i.type === 'run' && i.status === 'running');
                           return (
@@ -651,6 +685,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                                 <span className="cb-2x-thread-main">
                                   <span className="cb-2x-mono">#{th.iid}</span>
                                   <span className="cb-2x-thread-title">{th.title}</span>
+                                  {isRemoteThread(th) && <Tag size="sm" type="blue">{th.hostSite}</Tag>}
                                 </span>
                                 <span className="cb-2x-thread-badges">
                                   {isRunning && <InProgress size={14} className="cb-running-icon" aria-label={tc('runRunning')} />}
@@ -738,7 +773,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                           const isRunning = Boolean(runningThread);
                           const focusThread = runningThread
                             ? { id: runningThread.id, iid: runningThread.iid, title: runningThread.title }
-                            : agent.workingThreads?.[0];
+                            : null;
                           const runtimeMeta = agent.readinessState === 'loading'
                             ? agent.readinessReason || tc('runRunning')
                             : [

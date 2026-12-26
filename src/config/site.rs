@@ -93,7 +93,6 @@ pub struct SiteSettings {
     pub default_claude_permission: Option<String>,
     pub worker_token: Option<String>,
     pub site_id: String,
-    pub outbound_approvers: Vec<String>,
     pub worker_local_owners: std::collections::BTreeMap<String, Vec<String>>,
     pub allow_loopback_peers: bool,
     pub max_agent_hop_depth: u32,
@@ -101,12 +100,9 @@ pub struct SiteSettings {
     pub features: SiteFeatures,
     pub auto_accept_peers: Vec<String>,
     pub bootstrap_peers: Vec<String>,
-    pub auto_wake_on_result: bool,
     pub endpoint: Option<String>,
     pub(crate) database_url: String,
     pub(crate) directory_url: Option<String>,
-    pub(crate) compact_turns: Option<usize>,
-    pub(crate) compact_chars: Option<usize>,
     pub(crate) require_peers: bool,
     pub(crate) directory_path: Option<String>,
     pub sandbox: crate::sandbox::SandboxConfig,
@@ -320,38 +316,14 @@ impl Settings {
             .to_owned();
         validate_site_id(&site_id)?;
 
-        let outbound_approvers = self
-            .site
-            .outbound_approvers
-            .clone()
-            .or_else(|| self.site.federation.outbound_approvers.clone())
-            .or_else(|| self.federation.outbound_approvers.clone())
-            .unwrap_or_default();
-        let allow_loopback_peers = self
-            .site
-            .allow_loopback_peers
-            .or(self.site.federation.allow_loopback_peers)
-            .or(self.federation.allow_loopback_peers)
-            .unwrap_or(false);
-        let max_agent_hop_depth = self
-            .site
-            .studio
-            .max_agent_hop_depth
-            .or(self.site.federation.max_agent_hop_depth)
-            .or(self.federation.max_agent_hop_depth)
-            .unwrap_or(16);
+        let allow_loopback_peers = self.site.allow_loopback_peers.unwrap_or(false);
+        let max_agent_hop_depth = self.site.studio.max_agent_hop_depth.unwrap_or(16);
         anyhow::ensure!(
             (1..=256).contains(&max_agent_hop_depth),
             "max_agent_hop_depth must be within 1..=256 (got {max_agent_hop_depth})"
         );
 
-        let default_worker_permission = self
-            .site
-            .default_worker_permission
-            .trimmed_string()
-            .or_else(|| self.site.federation.default_worker_permission.trimmed_string())
-            .or_else(|| self.federation.default_worker_permission.trimmed_string())
-            .or_else(|| self.worker.permission.trimmed_string());
+        let default_worker_permission = self.site.default_worker_permission.trimmed_string();
         if let Some(ref perm) = default_worker_permission {
             normalize_permission(perm)
                 .map_err(|e| anyhow::anyhow!("Invalid default_worker_permission: {e}"))?;
@@ -411,12 +383,7 @@ impl Settings {
             worker_entries,
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
             default_omp_bin: self.worker.omp.binary.trimmed_string(),
-            default_claude_bin: self
-                .worker
-                .claude
-                .binary
-                .trimmed_string()
-                .or_else(|| self.worker.claude_bin.trimmed_string()),
+            default_claude_bin: self.worker.claude.binary.trimmed_string(),
             default_worker_permission,
             default_codex_sandbox: self.worker.codex.sandbox.trimmed_string(),
             default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),
@@ -424,7 +391,6 @@ impl Settings {
             default_claude_permission: self.worker.claude.permission.trimmed_string(),
             worker_token,
             site_id,
-            outbound_approvers,
             worker_local_owners: self.site.workers.local_owners.clone().unwrap_or_default(),
             allow_loopback_peers,
             max_agent_hop_depth,
@@ -432,12 +398,9 @@ impl Settings {
             features,
             auto_accept_peers,
             bootstrap_peers,
-            auto_wake_on_result: self.site.auto_wake_on_result.unwrap_or(true),
             endpoint: self.site.http.public_url.clone(),
             database_url,
             directory_url: self.site.directory_url.clone(),
-            compact_turns: self.site.compaction.max_turns,
-            compact_chars: self.site.compaction.max_chars,
             require_peers: self.site.require_spiffe_peers.unwrap_or(true),
             directory_path: self.site.directory_spiffe_path.trimmed_string(),
             sandbox: self.sandbox(),

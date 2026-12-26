@@ -7,7 +7,7 @@ import { DemoVirtualServer } from '../../demo/virtualServer';
 import { I18nProvider } from '../../i18n';
 import {
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
   INITIAL_SITES,
   INITIAL_THREADS,
@@ -29,7 +29,7 @@ describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => 
               workerResources: INITIAL_WORKER_RESOURCES,
               projects: INITIAL_PROJECTS,
               threads: INITIAL_THREADS,
-              mailHolds: INITIAL_MAIL_HOLDS,
+              executionHolds: INITIAL_EXECUTION_HOLDS,
               cronjobs: [],
             }}
           >
@@ -136,7 +136,7 @@ describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => 
               workerResources: INITIAL_WORKER_RESOURCES,
               projects: INITIAL_PROJECTS,
               threads: INITIAL_THREADS,
-              mailHolds: INITIAL_MAIL_HOLDS,
+              executionHolds: INITIAL_EXECUTION_HOLDS,
               cronjobs: sampleJobs,
             }}
           >

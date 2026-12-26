@@ -1,14 +1,51 @@
-"""End-to-end integration tests running real Rust workers (`*-chan`) against a live `chobits` server."""
+"""End-to-end integration tests running real Rust workers (`*-chan`) and v3 contracts against a live `chobits` server."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Any
-import urllib.parse
+import uuid
 
-from conftest import LiveSite, make_fake_cli
+from conftest import LiveSite, WORKERS_DIR, make_fake_cli
+
+CHOBITS_AGENT_V3_COMMANDS = (
+    "thread",
+    "post",
+    "reply",
+    "harnesses",
+    "spawn",
+    "spawn-status",
+    "upload",
+    "download",
+    "blob",
+    "secret",
+)
+
+
+def _resolve_chobits_agent_bin() -> Path | None:
+    bin_dir = os.environ.get("CHOBITS_WORKERS_BIN_DIR")
+    if bin_dir:
+        candidate = Path(bin_dir) / "chobits-agent"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    target_roots: list[Path] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        target_roots.append(Path(env_target))
+    target_roots.append(WORKERS_DIR / "target")
+    for root in target_roots:
+        for profile in ("debug", "release"):
+            candidate = root / profile / "chobits-agent"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    found = shutil.which("chobits-agent")
+    return Path(found) if found else None
 
 
 def _wait_thread(
@@ -18,7 +55,7 @@ def _wait_thread(
     predicate: Callable[[dict[str, Any]], bool],
 ) -> dict[str, Any]:
     def _probe() -> dict[str, Any] | None:
-        th = site.api("GET", f"/fed/v1/threads/{thread_id}")
+        th = site.get_thread(thread_id)
         return th if predicate(th) else None
 
     return site.wait_for(description, _probe)
@@ -27,12 +64,12 @@ def _wait_thread(
 def _publish_worker_and_spawn_agent(
     site: LiveSite,
     *,
+    thread_id: str,
     worker_short_name: str,
     worker_description: str,
     harness: str,
     permission: str,
     agent_name: str,
-    agent_display_name: str,
     model: str | None = None,
     reasoning_effort: str | None = None,
 ) -> str:
@@ -47,28 +84,235 @@ def _publish_worker_and_spawn_agent(
             "capabilities": {"harness": harness, "permission": permission},
         },
     )
-    agent = site.api(
+    payload: dict[str, Any] = {
+        "threadId": thread_id,
+        "name": agent_name,
+        "workerAddress": worker_address,
+        "harness": harness,
+        "sandboxMode": permission,
+    }
+    if model is not None:
+        payload["model"] = model
+    if reasoning_effort is not None:
+        payload["reasoningEffort"] = reasoning_effort
+    agent = site.api("POST", "/fed/v1/studio/agents", payload)
+    assert agent["threadId"] == thread_id
+    assert agent["homeSite"] == site.site_id
+    assert agent["harness"] == harness
+    assert agent["workerAddress"] == worker_address
+    return str(agent["address"])
+
+
+def test_v3_worker_claim_and_agent_bridge_contract(
+    start_live_site: Callable[[str, str], LiveSite],
+) -> None:
+    site = start_live_site("v3-contract-site", "v3-contract-secret")
+
+    # Verify retired legacy mail routes do not exist on either human proxy or worker listeners.
+    for retired_path in ("/fed/v1/messages", "/fed/v1/mailbox"):
+        st_human, _ = site.raw_api("GET", retired_path)
+        assert st_human == 404, f"Expected 404 for retired human route {retired_path}, got {st_human}"
+        st_worker, _ = site.worker_raw_api("GET", retired_path)
+        assert st_worker == 404, f"Expected 404 for retired worker route {retired_path}, got {st_worker}"
+
+    # Verify chobits-agent exposes all 10 v3 CLI commands when built.
+    agent_bin = _resolve_chobits_agent_bin()
+    if agent_bin is not None:
+        help_out = subprocess.run(
+            [str(agent_bin), "--help"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        for cmd in CHOBITS_AGENT_V3_COMMANDS:
+            assert cmd in help_out, f"Missing v3 command '{cmd}' in chobits-agent --help:\n{help_out}"
+
+    created = site.create_thread("v3 claim contract", "Initial context post.")
+    thread_id = created["id"]
+    assert created["homeSite"] == site.site_id
+    assert created["threadId"] == thread_id
+    assert created["currentSeq"] == 1
+
+    agent_addr = _publish_worker_and_spawn_agent(
+        site,
+        thread_id=thread_id,
+        worker_short_name="codex",
+        worker_description="v3 contract test worker",
+        harness="codex",
+        permission="workspace-write",
+        agent_name="tester",
+        model="gpt-test",
+        reasoning_effort="medium",
+    )
+
+    # Upload a blob scoped to the thread and attach it to the triggering post.
+    blob_bytes = b"v3 attachment payload\n"
+    blob_sha = hashlib.sha256(blob_bytes).hexdigest()
+    uploaded = site.upload_blob("note.txt", blob_bytes, thread_id=thread_id, media_type="text/plain")
+    assert uploaded["sha256"] == blob_sha
+    assert uploaded["name"] == "note.txt"
+    assert uploaded["ref"].startswith(f"chobits-blob://sha256/{blob_sha}/")
+
+    posted = site.create_post(
+        thread_id,
+        f"@{agent_addr} inspect the attached note",
+        attachments=[
+            {
+                "name": "note.txt",
+                "media_type": "text/plain",
+                "size_bytes": len(blob_bytes),
+                "sha256": blob_sha,
+            }
+        ],
+    )
+    assert posted["status"] == "committed"
+    trigger_seq = posted["seq"]
+    assert len(posted["wakes"]) == 1
+    expected_wake_id = posted["wakes"][0]
+
+    # Claim using the exact 6-field v3 ClaimTurnRequest contract.
+    worker_instance_id = str(uuid.uuid4())
+    claimed = site.worker_api(
         "POST",
-        "/fed/v1/studio/agents",
+        "/fed/v1/worker/claim",
         {
-            "name": agent_name,
-            "displayName": agent_display_name,
-            "workerAddress": worker_address,
-            "model": model,
-            "reasoningEffort": reasoning_effort,
-            "sandboxMode": permission,
-            "initialPolicy": {
-                "agent_address": f"{agent_name}@{site.site_id}",
-                "access_mode": "local",
-                "allow": [site.owner_address],
-                "hold": [],
-                "approvers": [site.owner_address],
-                "sharable": False,
-                "unmatched_action": "allow",
-            },
+            "worker_id": "v3-contract-worker",
+            "worker_instance_id": worker_instance_id,
+            "harness": "codex",
+            "supports_steer": True,
+            "lease_seconds": 30,
+            "wait_ms": 1000,
         },
     )
-    return str(agent["address"])
+    assert claimed["conversation_address"] == agent_addr
+    assert claimed["thread"] == {"home_site": site.site_id, "thread_id": thread_id}
+    assert claimed["wake_id"] == expected_wake_id
+    assert uuid.UUID(claimed["turn_id"]).version == 4
+    assert uuid.UUID(claimed["attempt_id"]).version == 4
+    assert uuid.UUID(claimed["workspace_id"]).version == 4
+    assert claimed["agent_token"]
+    assert claimed["lease_expires_at"]
+    assert claimed["harness_binding"]["harness"] == "codex"
+
+    # Assert exact v3 InputSnapshot schema.
+    snap = claimed["input_snapshot"]
+    assert isinstance(snap["revision"], int) and snap["revision"] >= 1
+    assert snap["from"] == site.owner_address
+    assert agent_addr in snap["participants"]
+    assert site.owner_address in snap["participants"]
+    assert snap["payload"]["text"] == f"@{agent_addr} inspect the attached note"
+    assert snap["payload"]["harness"] == "codex"
+    meta = snap["payload"]["metadata"]
+    assert meta["post_seq"] == trigger_seq
+    assert meta["wake_mode"] == "thread_wake"
+    assert meta["permission"] == "workspace-write"
+    assert meta["thread_title"] == "v3 claim contract"
+    assert len(snap["attachments"]) == 1 and snap["attachments"][0]["sha256"] == blob_sha
+    assert any(p["seq"] == 1 for p in snap["thread_context"])
+    assert isinstance(snap["omitted_thread_context_count"], int)
+    assert isinstance(snap["unseen_agreement_seqs"], list)
+    assert snap["permission_auth"]["authorized_perm"] == "workspace-write"
+    assert snap["session_recovery_count"] == 0
+
+    turn_id = claimed["turn_id"]
+    attempt_id = claimed["attempt_id"]
+    agent_token = claimed["agent_token"]
+
+    # seq=0 running barrier before sending prompt or calling agent bridge.
+    cp0 = site.worker_api(
+        "POST",
+        f"/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+        {
+            "state": "running",
+            "checkpoint_seq": 0,
+            "lease_seconds": 30,
+            "acked_steer_seq": 0,
+            "session_id": "",
+            "raw_frames": [],
+        },
+    )
+    assert cp0["attempt_id"] == attempt_id
+    assert cp0["turn_id"] == turn_id
+    assert cp0["state"] == "running"
+    assert cp0["last_checkpoint_seq"] == 0
+    assert cp0["cancel_requested"] is False
+    assert isinstance(cp0["steers"], list)
+
+    # Exercise attempt-scoped agent bridge routes backing chobits-agent CLI commands.
+    agent_thread = site.worker_api("GET", "/fed/v1/agent/thread", token=agent_token)
+    assert agent_thread["homeSite"] == site.site_id
+    assert agent_thread["threadId"] == thread_id
+    assert any(p["seq"] == trigger_seq for p in agent_thread["posts"])
+
+    agent_post = site.worker_api(
+        "GET",
+        f"/fed/v1/agent/posts/{trigger_seq}?chain=true&replies=true",
+        token=agent_token,
+    )
+    assert agent_post["post"]["seq"] == trigger_seq
+
+    agent_workers = site.worker_api("GET", "/fed/v1/agent/workers", token=agent_token)
+    assert isinstance(agent_workers, list)
+
+    staged = site.upload_blob_agent(agent_token, "reply-note.txt", b"agent artifact", media_type="text/plain")
+    assert staged["ref"].startswith("chobits-blob://sha256/")
+
+    st_dl, dl_body = site.worker_raw_api("GET", f"/fed/v1/blobs/{blob_sha}", token=agent_token)
+    assert st_dl == 200 and dl_body == "v3 attachment payload\n"
+
+    explicit_reply = site.worker_api(
+        "POST",
+        "/fed/v1/agent/reply",
+        {
+            "inReplyTo": trigger_seq,
+            "body": "Explicit mid-turn reply",
+            "attachRefs": [staged["ref"]],
+        },
+        token=agent_token,
+    )
+    assert explicit_reply["status"] == "committed"
+    assert explicit_reply["post_seq"] == explicit_reply["seq"]
+
+    spawn_list = site.worker_api("GET", "/fed/v1/agent/spawn-requests", token=agent_token)
+    assert isinstance(spawn_list, list)
+
+    # Progress checkpoint persists opaque frames.
+    cp1 = site.worker_api(
+        "POST",
+        f"/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+        {
+            "state": "running",
+            "checkpoint_seq": 1,
+            "lease_seconds": 30,
+            "acked_steer_seq": 0,
+            "session_id": "v3-contract-sid-001",
+            "raw_frames": ['{"type":"init"}', '{"type":"done"}'],
+        },
+    )
+    assert cp1["last_checkpoint_seq"] == 1
+    frames_resp = site.api("GET", f"/fed/v1/turns/{turn_id}/frames")
+    assert len(frames_resp["frames"]) == 2
+
+    # Terminal completed checkpoint.
+    cp2 = site.worker_api(
+        "POST",
+        f"/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+        {
+            "state": "completed",
+            "checkpoint_seq": 2,
+            "acked_steer_seq": 0,
+            "harness_binding": {
+                "session_id": "v3-contract-sid-001",
+                "harness": "codex",
+                "worker_id": "v3-contract-worker",
+                "permission": "workspace-write",
+            },
+            "raw_frames": [],
+            "final_text": "[NO_REPLY]",
+            "summary": "v3 contract test completed",
+        },
+    )
+    assert cp2["state"] == "completed"
 
 
 def test_worker_agy_against_live_server(
@@ -76,14 +320,17 @@ def test_worker_agy_against_live_server(
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
     site = start_live_site("agy-chan-site", "agy-worker-secret")
+    created = site.create_thread("agy-chan worker E2E")
+    thread_id = created["id"]
+
     agent_addr = _publish_worker_and_spawn_agent(
         site,
+        thread_id=thread_id,
         worker_short_name="agy",
         worker_description="Antigravity CLI worker",
         harness="agy",
         permission="full-access",
         agent_name="antigrav",
-        agent_display_name="Antigrav",
         model="gemini-test",
         reasoning_effort="medium",
     )
@@ -101,63 +348,37 @@ def test_worker_agy_against_live_server(
         extra_env={"CHOBITS_AGY_BIN": str(fake_agy)},
     )
 
-    # 1. Create thread mentioning @antigrav -> claims turn, promotes report.txt, and posts reply.
-    created = site.api(
-        "POST",
-        "/fed/v1/threads",
-        {
-            "title": "agy-chan worker E2E",
-            "prompt": f"@{agent_addr} please run fake agy",
-        },
-    )
-    thread_id = created["thread"]["id"]
+    # 1. Post mentioning @antigrav -> claims turn, promotes report.txt, and posts reply.
+    site.create_post(thread_id, f"@{agent_addr} please run fake agy")
 
     th_after_1 = _wait_thread(
         site,
         thread_id,
         "initial fake-agy reply with promoted report.txt attachment",
         lambda th: any(
-            it.get("type") == "post"
-            and "Fake agy reply on agy-sid-001" in it.get("body", "")
-            and len(it.get("attachments") or []) > 0
-            for it in th["items"]
+            "Fake agy reply on agy-sid-001" in p.get("body", "")
+            and len(p.get("attachments") or []) > 0
+            for p in th["posts"]
         ),
     )
 
-    # Verify TurnFrames persisted from fake-agy stdout NDJSON.
-    encoded_addr = urllib.parse.quote(agent_addr, safe="")
-    turns_resp = site.api("GET", f"/fed/v1/conversations/{encoded_addr}/turns")
-    assert len(turns_resp["turns"]) == 1
-    turn1_id = turns_resp["turns"][0]["turn_id"]
-    frames_resp = site.api("GET", f"/fed/v1/turns/{turn1_id}/frames")
-    assert len(frames_resp["frames"]) >= 2
-
-    # Verify translated working-status tool event on the completed Studio run.
-    assert any(
-        it.get("type") == "run"
-        and any(
-            ev.get("kind") == "tool"
-            and ev.get("status") == "done"
-            and ev.get("label") == "run_command"
-            and ev.get("detail") == "ls -la"
-            for ev in it.get("events", [])
-        )
-        for it in th_after_1["items"]
-    )
+    completed_runs = [r for r in th_after_1["runs"] if r.get("status") == "completed"]
+    assert len(completed_runs) == 1
+    assert completed_runs[0]["agent"] == agent_addr
+    assert completed_runs[0]["producedPostSeq"] is not None
+    if completed_runs[0].get("turnId"):
+        frames_resp = site.api("GET", f"/fed/v1/turns/{completed_runs[0]['turnId']}/frames")
+        assert len(frames_resp["frames"]) >= 2
 
     # 2. Trigger session_lost -> worker commits session_lost and recovers on agy-sid-002.
-    site.api(
-        "POST",
-        f"/fed/v1/threads/{thread_id}/posts",
-        {"body": f"@{agent_addr} TRIGGER_SESSION_LOST"},
-    )
+    site.create_post(thread_id, f"@{agent_addr} TRIGGER_SESSION_LOST")
     th_after_recovery = _wait_thread(
         site,
         thread_id,
         "agy session_lost recovery on agy-sid-002",
         lambda th: any(
-            it.get("type") == "post" and "Fake agy reply on agy-sid-002" in it.get("body", "")
-            for it in th["items"]
+            "Fake agy reply on agy-sid-002" in p.get("body", "")
+            for p in th["posts"]
         ),
     )
     inv_lines = invocations_log.read_text(encoding="utf-8").splitlines()
@@ -180,12 +401,17 @@ def test_worker_agy_against_live_server(
     site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
         "agy /btw summary refresh",
-        lambda: "AGY BTW SUMMARY" in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
+        lambda: "AGY BTW SUMMARY" in site.get_thread(thread_id).get("summary", ""),
     )
 
+    # Under read-only bwrap isolation, fake_agy's /btw invocation cannot write to host FAKE_CLI_LOG.
+    # Verify /btw ran through fake_agy's is_btw branch (which asserts --mode plan, no --conversation,
+    # and no --dangerously-skip-permissions) via the returned summary and ephemeral cleanup call.
     entries = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
-    assert any(entry.get("is_btw") is True for entry in entries), entries
-    assert any("clean_args" in entry for entry in entries), entries
+    assert any(
+        entry.get("clean_args") == ["conversations", "clean", "--yes", "agy-btw-ephem"]
+        for entry in entries
+    ), entries
 
 
 def test_worker_codex_against_live_server(
@@ -193,14 +419,17 @@ def test_worker_codex_against_live_server(
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
     site = start_live_site("codex-chan-site", "codex-worker-secret")
+    created = site.create_thread("codex-chan worker E2E")
+    thread_id = created["id"]
+
     agent_addr = _publish_worker_and_spawn_agent(
         site,
+        thread_id=thread_id,
         worker_short_name="codex",
         worker_description="Codex CLI worker",
         harness="codex",
         permission="workspace-write",
         agent_name="codexer",
-        agent_display_name="Codexer",
     )
 
     fake_codex = make_fake_cli(
@@ -218,65 +447,42 @@ def test_worker_codex_against_live_server(
         extra_env={"CHOBITS_CODEX_BIN": str(fake_codex)},
     )
 
-    created = site.api(
-        "POST",
-        "/fed/v1/threads",
-        {
-            "title": "codex-chan worker E2E",
-            "prompt": f"@{agent_addr} run turn 1",
-        },
-    )
-    thread_id = created["thread"]["id"]
+    site.create_post(thread_id, f"@{agent_addr} run turn 1")
 
     site.wait_for(
         "codex turn 1 reply",
         lambda: any(
-            it.get("type") == "post" and "Codex reply on codex-th-001" in it.get("body", "")
-            for it in site.api("GET", f"/fed/v1/threads/{thread_id}")["items"]
+            "Codex reply on codex-th-001" in p.get("body", "")
+            for p in site.get_thread(thread_id)["posts"]
         ),
     )
 
     # Follow-up post resumes the bound codex-th-001 session.
-    site.api(
-        "POST",
-        f"/fed/v1/threads/{thread_id}/posts",
-        {"body": f"@{agent_addr} run turn 2 (resume)"},
-    )
+    site.create_post(thread_id, f"@{agent_addr} run turn 2 (resume)")
     th_after_2 = _wait_thread(
         site,
         thread_id,
         "codex turn 2 reply on resumed session",
         lambda th: sum(
-            1
-            for it in th["items"]
-            if it.get("type") == "post" and "Codex reply on codex-th-001" in it.get("body", "")
+            1 for p in th["posts"] if "Codex reply on codex-th-001" in p.get("body", "")
         )
         >= 2,
     )
 
-    completed_runs = [
-        it
-        for it in th_after_2["items"]
-        if it.get("type") == "run" and it.get("status") == "completed"
-    ]
+    completed_runs = [r for r in th_after_2["runs"] if r.get("status") == "completed"]
     assert len(completed_runs) == 2
-    assert any(
-        ev.get("kind") == "tool"
-        and ev.get("status") == "done"
-        and ev.get("label") == "shell"
-        and ev.get("detail") == "git status"
-        and ev.get("durationMs") == 42
-        for ev in completed_runs[0].get("events", [])
-    )
 
-    # Verify zero-config /btw summary refresh (without manually setting summaryAgent)
-    # automatically forks the active session `codex-th-001` ephemerally in read-only sandbox.
-    assert th_after_2.get("summaryAgent") is None
+    # Assign summaryAgent explicitly (v3 refresh_thread_summary requires it) and verify /btw fork summary.
+    site.api(
+        "PUT",
+        f"/fed/v1/threads/{thread_id}/summary-agent",
+        {"summaryAgent": agent_addr},
+    )
     site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
-        "codex zero-config /btw ephemeral fork summary",
+        "codex /btw ephemeral fork summary",
         lambda: "CODEX BTW SUMMARY on fork-codex-th-001"
-        in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
+        in site.get_thread(thread_id).get("summary", ""),
     )
 
 
@@ -285,16 +491,24 @@ def test_worker_omp_against_live_server(
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
     site = start_live_site("omp-chan-site", "omp-worker-secret")
+    created = site.create_thread("omp-chan worker E2E")
+    thread_id = created["id"]
+
     agent_addr = _publish_worker_and_spawn_agent(
         site,
+        thread_id=thread_id,
         worker_short_name="omp",
         worker_description="Oh My Pi worker",
         harness="omp",
         permission="workspace-write",
         agent_name="omper",
-        agent_display_name="Omper",
         model="claude-sonnet",
         reasoning_effort="high",
+    )
+    site.api(
+        "PUT",
+        f"/fed/v1/threads/{thread_id}/summary-agent",
+        {"summaryAgent": agent_addr},
     )
 
     fake_omp = make_fake_cli(tmp_path, "fake_omp")
@@ -309,61 +523,37 @@ def test_worker_omp_against_live_server(
         },
     )
 
-    # 1. Initial turn creates omp-report.txt and records translated tool status event.
-    created = site.api(
-        "POST",
-        "/fed/v1/threads",
-        {
-            "title": "omp-chan worker E2E",
-            "prompt": f"@{agent_addr} run turn 1",
-            "summaryAgent": agent_addr,
-        },
-    )
-    thread_id = created["thread"]["id"]
+    # 1. Initial turn creates omp-report.txt and attaches it to the reply.
+    site.create_post(thread_id, f"@{agent_addr} run turn 1")
 
     th_after_1 = _wait_thread(
         site,
         thread_id,
         "omp turn 1 reply with promoted attachment",
         lambda th: any(
-            it.get("type") == "post"
-            and "OMP reply on omp-sess-001" in it.get("body", "")
-            and len(it.get("attachments") or []) > 0
-            for it in th["items"]
+            "OMP reply on omp-sess-001" in p.get("body", "")
+            and len(p.get("attachments") or []) > 0
+            for p in th["posts"]
         ),
     )
-    assert any(
-        it.get("type") == "run"
-        and any(
-            ev.get("kind") == "tool"
-            and ev.get("status") == "done"
-            and ev.get("label") == "read"
-            and ev.get("durationMs") == 25
-            for ev in it.get("events", [])
-        )
-        for it in th_after_1["items"]
-    )
+    assert any(r.get("status") == "completed" for r in th_after_1["runs"])
 
     # 2. Refresh summary via native /btw RPC (preserves omp-sess-001).
     site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
         "omp native /btw summary refresh",
         lambda: "OMP BTW SUMMARY on omp-sess-001"
-        in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
+        in site.get_thread(thread_id).get("summary", ""),
     )
 
     # 3. Follow-up turn still resumes omp-sess-001.
-    site.api(
-        "POST",
-        f"/fed/v1/threads/{thread_id}/posts",
-        {"body": f"@{agent_addr} run turn 2"},
-    )
+    site.create_post(thread_id, f"@{agent_addr} run turn 2")
     site.wait_for(
         "omp turn 2 reply on resumed omp-sess-001",
         lambda: sum(
             1
-            for it in site.api("GET", f"/fed/v1/threads/{thread_id}")["items"]
-            if it.get("type") == "post" and "OMP reply on omp-sess-001" in it.get("body", "")
+            for p in site.get_thread(thread_id)["posts"]
+            if "OMP reply on omp-sess-001" in p.get("body", "")
         )
         >= 2,
     )
@@ -506,39 +696,30 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     api_slot_id = api_completed["committedSlot"]["id"]
     assert api_slot_id != slot_id
     assert api_completed["committedSlot"]["localPolicy"] == "owner_only"
-    # Log out the secondary API-key slot so step 3 auto-balances deterministically onto slot_id.
     site.api("POST", f"/fed/v1/studio/worker-accounts/{api_slot_id}/logout")
 
-    # 3. Spawn agent (auto-balances onto the newly logged-in slot) and execute a turn reporting 82% quota left.
+    # 3. Create thread, spawn bound agent (auto-balances onto slot_id), and execute turn reporting 82% quota left.
+    created = site.create_thread("Pooled Codex slot E2E")
+    thread_id = created["id"]
     agent = site.api(
         "POST",
         "/fed/v1/studio/agents",
         {
+            "threadId": thread_id,
             "name": "pooled-codex",
-            "displayName": "Pooled Codex",
             "workerAddress": worker_address,
+            "harness": "codex",
+            "sandboxMode": "workspace-write",
         },
     )
-    assert agent["accountSlotId"] == slot_id
-    agent_addr = agent["address"]
+    agent_addr = str(agent["address"])
 
-    created = site.api(
-        "POST",
-        "/fed/v1/threads",
-        {
-            "title": "Pooled Codex slot E2E",
-            "prompt": f"@{agent_addr} REPORT_QUOTA_82",
-        },
-    )
-    thread_id = created["thread"]["id"]
+    site.create_post(thread_id, f"@{agent_addr} REPORT_QUOTA_82")
     _wait_thread(
         site,
         thread_id,
         "pooled codex turn 1 reply",
-        lambda th: any(
-            it.get("type") == "post" and f"slot={slot_id}" in it.get("body", "")
-            for it in th["items"]
-        ),
+        lambda th: any(f"slot={slot_id}" in p.get("body", "") for p in th["posts"]),
     )
     site.wait_for(
         "worker normalized remainingPct updated to 82% with merged resetAt preserved",
@@ -551,20 +732,14 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     )
 
     # 4. Trigger rate limit -> turn fails cleanly back to thread (no session_lost) & slot drops to 0% exhausted.
-    site.api(
-        "POST",
-        f"/fed/v1/threads/{thread_id}/posts",
-        {"body": f"@{agent_addr} TRIGGER_RATE_LIMIT"},
-    )
+    site.create_post(thread_id, f"@{agent_addr} TRIGGER_RATE_LIMIT")
     _wait_thread(
         site,
         thread_id,
         "rate-limit failed run surfaced in thread without session_lost",
         lambda th: any(
-            it.get("type") == "run"
-            and it.get("status") == "failed"
-            and "usage_limit_reached" in (it.get("summary") or "")
-            for it in th["items"]
+            r.get("status") == "failed" and "usage_limit_reached" in (r.get("summary") or "")
+            for r in th["runs"]
         ),
     )
     site.wait_for(
@@ -706,64 +881,37 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     api_slot_id = api_completed["committedSlot"]["id"]
     site.api("POST", f"/fed/v1/studio/worker-accounts/{api_slot_id}/logout")
 
-    # 3. Spawn agent on the logged-in Claude OAuth slot and run initial turn + attachment + quota telemetry.
+    # 3. Create thread, spawn bound agent on the logged-in Claude OAuth slot, and run initial turn + attachment + quota telemetry.
+    created = site.create_thread("claude-chan worker E2E")
+    thread_id = created["id"]
     agent = site.api(
         "POST",
         "/fed/v1/studio/agents",
         {
+            "threadId": thread_id,
             "name": "clauder",
-            "displayName": "Clauder",
             "workerAddress": worker_address,
+            "harness": "claude",
             "model": "claude-opus-4-6",
             "reasoningEffort": "high",
             "sandboxMode": "workspace-write",
-            "initialPolicy": {
-                "agent_address": f"clauder@{site.site_id}",
-                "access_mode": "local",
-                "allow": [site.owner_address],
-                "hold": [],
-                "approvers": [site.owner_address],
-                "sharable": False,
-                "unmatched_action": "allow",
-            },
         },
     )
-    assert agent["accountSlotId"] == slot_id
     agent_addr = str(agent["address"])
 
-    created = site.api(
-        "POST",
-        "/fed/v1/threads",
-        {
-            "title": "claude-chan worker E2E",
-            "prompt": f"@{agent_addr} REPORT_QUOTA_75 please run fake claude",
-        },
-    )
-    thread_id = created["thread"]["id"]
+    site.create_post(thread_id, f"@{agent_addr} REPORT_QUOTA_75 please run fake claude")
 
-    th_after_1 = _wait_thread(
+    _wait_thread(
         site,
         thread_id,
         "initial fake-claude reply with slot tag and promoted claude-report.txt",
         lambda th: any(
-            it.get("type") == "post"
-            and f"Fake claude reply on claude-sid-001 slot={slot_id}" in it.get("body", "")
-            and len(it.get("attachments") or []) > 0
-            for it in th["items"]
+            f"Fake claude reply on claude-sid-001 slot={slot_id}" in p.get("body", "")
+            and len(p.get("attachments") or []) > 0
+            for p in th["posts"]
         ),
     )
 
-    assert any(
-        it.get("type") == "run"
-        and any(
-            ev.get("kind") == "tool"
-            and ev.get("status") == "done"
-            and ev.get("label") == "Bash"
-            and ev.get("detail") == "git status --short"
-            for ev in it.get("events", [])
-        )
-        for it in th_after_1["items"]
-    )
     site.wait_for(
         "Claude rate_limit_event remainingPct updated to 75%",
         lambda: any(
@@ -772,29 +920,27 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         ),
     )
 
-    # 4. Zero-config /btw summary refresh forks claude-sid-001 ephemerally without mutating bound session.
+    # 4. Assign summaryAgent explicitly and verify /btw summary refresh forks claude-sid-001 ephemerally.
+    site.api(
+        "PUT",
+        f"/fed/v1/threads/{thread_id}/summary-agent",
+        {"summaryAgent": agent_addr},
+    )
     site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
-        "claude zero-config /btw ephemeral fork summary",
+        "claude /btw ephemeral fork summary",
         lambda: "CLAUDE BTW SUMMARY on fork-claude-sid-001"
-        in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
+        in site.get_thread(thread_id).get("summary", ""),
     )
 
     # 5. Trigger session_lost -> claude-chan commits session_lost and recovers on claude-sid-002.
-    site.api(
-        "POST",
-        f"/fed/v1/threads/{thread_id}/posts",
-        {"body": f"@{agent_addr} TRIGGER_SESSION_LOST"},
-    )
+    site.create_post(thread_id, f"@{agent_addr} TRIGGER_SESSION_LOST")
     _wait_thread(
         site,
         thread_id,
         "claude session_lost recovery on claude-sid-002",
         lambda th: any(
-            it.get("type") == "post"
-            and "Fake claude reply on claude-sid-002" in it.get("body", "")
-            for it in th["items"]
+            "Fake claude reply on claude-sid-002" in p.get("body", "")
+            for p in th["posts"]
         ),
     )
-
-

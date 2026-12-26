@@ -85,6 +85,7 @@
               llmAgents.codex
               bubblewrap
               sqlite
+              zstd
               python3
               python3Packages.pytest
             ];

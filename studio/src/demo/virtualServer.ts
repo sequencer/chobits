@@ -6,7 +6,8 @@ import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/w
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import {
   normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Attachment, type Cronjob,
-  type CronjobPollCondition, type CronjobRun, type DecideSpawnRequestInput, type FuseReviewComment, type Identity, type MailGateHold, type NewThreadDraft,
+  type CronjobPollCondition, type CronjobRun, type DecideSpawnRequestInput, type ExecutionGateHold, type FuseReviewComment, type Identity, type NewThreadDraft,
+  type ThreadInvitation, type ThreadRole,
   type Project, type ProjectColorKey, type ProjectIconKey, type ProjectPermission, type ProjectWikiPage,
   type ResourceShare, type ResourceSharePolicy, type SecretLease, type SlotLocalPolicy, type SpawnAgentInput,
   type StudioTeam, type Thread, type ThreadFuseDraft, type ThreadPostItem, type ThreadRunFrame, type ThreadRunItem,
@@ -114,7 +115,7 @@ export class DemoVirtualServer {
     return {
       viewer: this.state.viewer, authMode: this.state.authMode,
       identities: this.state.identities.filter((id) => id.kind === 'human'),
-      activeRunCount, pendingHoldCount: this.state.mailHolds.filter((h) => h.status === 'pending').length,
+      activeRunCount, pendingHoldCount: this.state.executionHolds.filter((h) => h.status === 'pending').length,
     };
   }
 
@@ -171,12 +172,6 @@ export class DemoVirtualServer {
   private clearRunTimer(runId: string): void { const timers = this.runTimers.get(runId); if (timers) { for (const t of timers) clearTimeout(t); this.runTimers.delete(runId); } }
 
   private shouldHoldAgentWake(sender: string, agent: Identity): { hold: boolean; reason: string } {
-    const paused = this.state.mailGatePolicy.pausedSenders[sender];
-    if (paused?.paused) return { hold: true, reason: paused.reason || `${sender} 已被发件策略暂停，需人工放行` };
-    if (this.state.mailGatePolicy.inboundHoldTargets[agent.address]) return { hold: true, reason: `目标智能体 @${agent.address} 启用了入站人工拦截策略` };
-    if (this.state.mailGatePolicy.gateCrossSite && agent.site !== parseIdentityAddress(sender).site) {
-      return { hold: true, reason: `跨站点消息门禁已启用：@${sender} → @${agent.address}` };
-    }
     const worker = agent.workerAddress ? this.state.workerResources.find((w) => w.address === agent.workerAddress) : undefined;
     if (!worker || worker.owners.some((o) => sameDemoIdentity(o, sender))) return { hold: false, reason: '' };
     if (this.state.resourceShares.some((s) => sameDemoIdentity(s.resourceAddress, worker.address) && sameDemoIdentity(s.granteeAddress, sender) && s.active && s.policy !== 'always_ask')) return { hold: false, reason: '' };
@@ -184,7 +179,9 @@ export class DemoVirtualServer {
       const rawSlot = this.state.workerAccounts.find((s) => s.id === agent.accountSlotId);
       if (rawSlot && computeAccountSlotForViewer(rawSlot, sender, this.state.teams, isDemoViewerSiteAdmin(sender)).viewerAccess === 'allow') return { hold: false, reason: '' };
     }
-    if (worker.site !== parseIdentityAddress(sender).site) return { hold: true, reason: `@${sender} 请求调用归属于 ${worker.owners.map((o) => `@${o}`).join(', ')} 的跨站点资源 @${worker.address}` };
+    if (worker.site !== parseIdentityAddress(sender).site || this.state.executionGatePolicy.defaultUnmatchedAction === 'hold') {
+      return { hold: true, reason: `@${sender} requested wake on resource @${worker.address} owned by ${worker.owners.map((o) => `@${o}`).join(', ')}` };
+    }
     return { hold: false, reason: '' };
   }
 
@@ -266,12 +263,18 @@ export class DemoVirtualServer {
     this.emitSse('post_created', { thread, post: replyPost }, threadId);
   }
 
-  private createHold(init: Omit<MailGateHold, 'id' | 'direction' | 'messageId' | 'scope' | 'revision' | 'contentHash' | 'recipientsHash' | 'attachmentsHash' | 'status' | 'createdAt'> & { idPrefix: string; msgPrefix: string; createdAt?: string }): MailGateHold {
-    const { idPrefix, msgPrefix, createdAt, ...rest } = init;
+  private createHold(init: Omit<ExecutionGateHold, 'id' | 'wakeId' | 'scope' | 'revision' | 'authorizedInputHash' | 'permissionCeiling' | 'status' | 'createdAt'> & { idPrefix: string; createdAt?: string; permissionCeiling?: ExecutionGateHold['permissionCeiling'] }): ExecutionGateHold {
+    const { idPrefix, createdAt, permissionCeiling, ...rest } = init;
     return {
-      id: `${idPrefix}-${randomHex(4)}`, direction: 'outbound', messageId: `${msgPrefix}-${randomHex(8)}`, scope: 'resource-owner', revision: 1,
-      contentHash: `sha256:${randomHex(12)}`, recipientsHash: `sha256:${randomHex(8)}`, attachmentsHash: `sha256:${randomHex(8)}`,
-      status: 'pending', createdAt: createdAt ?? nowShortClock(), ...rest,
+      id: `${idPrefix}-${randomHex(4)}`,
+      wakeId: `wake-${randomHex(8)}`,
+      scope: 'resource-owner',
+      revision: 1,
+      authorizedInputHash: `sha256:${randomHex(16)}`,
+      permissionCeiling: permissionCeiling ?? 'workspace-write',
+      status: 'pending',
+      createdAt: createdAt ?? nowShortClock(),
+      ...rest,
     };
   }
 
@@ -437,7 +440,11 @@ export class DemoVirtualServer {
       return this.persistNoContent();
     }
     if (sub[1] === 'read' && method === 'POST') { for (const i of thread.items) if (i.type === 'post' && i.unreadFor) i.unreadFor = i.unreadFor.filter((a) => !sameDemoIdentity(a, this.state.viewer)); return this.persistNoContent(); }
-    if (sub[1] === 'summary-agent' && method === 'PUT') { thread.summaryAgent = (body.agentAddress as string | null) ?? null; return this.persistOk(thread); }
+    if (sub[1] === 'summary-agent' && method === 'PUT') {
+      const next = body.summaryAgent !== undefined ? body.summaryAgent : body.agentAddress;
+      thread.summaryAgent = (next as string | null) ?? null;
+      return this.persistOk(thread);
+    }
     if (sub[1] === 'summary' && sub[2] === 'refresh' && method === 'POST') {
       const posts = thread.items.filter((i): i is ThreadPostItem => i.type === 'post'), maxSeq = posts.reduce((m, p) => Math.max(m, p.seq), 0);
       const bullets = posts.slice(-3).map((p) => `- **#${p.seq} (${formatMentionHandle(p.author)})：** ${p.body.replace(/\s+/g, ' ').slice(0, 86)}`).join('\n');
@@ -489,7 +496,7 @@ export class DemoVirtualServer {
         this.emitSse('thread_fuse_updated', draft, thread.id);
         return this.persistOk(draft);
       }
-      if (sub.length === 3 && method === 'DELETE') {
+      if (sub.length === 4 && sub[3] === 'discard' && method === 'POST') {
         draft.status = 'discarded';
         thread.fuseDrafts = drafts.filter((d) => d.id !== draftId);
         this.emitSse('thread_fuse_updated', draft, thread.id);
@@ -529,12 +536,56 @@ export class DemoVirtualServer {
         return this.persistOk(thread);
       }
     }
+    if (sub[1] === 'invitations') {
+      const list = (this.state.invitations ??= []);
+      if (sub.length === 2 && method === 'GET') {
+        return ok({ invitations: list.filter((i) => i.threadId === thread.id) });
+      }
+      if (sub.length === 2 && method === 'POST') {
+        const disclosed = Boolean(body.discloseHistoryConfirmed ?? body.confirmFullHistoryDisclosure);
+        if (!disclosed) return err(400, 'Full history disclosure confirmation required');
+        const createdAt = nowIso();
+        const invitation: ThreadInvitation = {
+          id: `inv-${randomHex(8)}`,
+          homeSite: thread.hostSite,
+          threadId: thread.id,
+          threadTitle: thread.title,
+          inviterAddress: this.state.viewer,
+          inviteeAddress: String(body.invitee ?? body.inviteeAddress ?? ''),
+          role: (body.role as ThreadRole) ?? 'talk',
+          status: 'pending',
+          createdAt,
+          updatedAt: createdAt,
+        };
+        list.unshift(invitation);
+        this.emitSse('invitation_created', { invitation, thread }, thread.id);
+        return this.persistOk({ invitation, thread });
+      }
+      if (sub[2] && sub[3] === 'decide' && method === 'POST') {
+        const inv = list.find((i) => i.id === sub[2] && i.threadId === thread.id);
+        if (!inv) return err(404, 'Invitation not found');
+        const accept = body.decision === 'accept';
+        inv.status = accept ? 'accepted' : 'declined';
+        inv.updatedAt = nowIso();
+        if (accept && !thread.participants.some((p) => sameDemoIdentity(p.address, inv.inviteeAddress))) {
+          thread.participants.push({ address: inv.inviteeAddress, subscribed: true, role: inv.role, membershipId: `mem-${randomHex(8)}` });
+        }
+        this.emitSse('invitation_updated', { invitation: inv, thread }, thread.id);
+        return this.persistOk({ invitation: inv, thread });
+      }
+      if (sub[2] && sub.length === 3 && method === 'DELETE') {
+        const inv = list.find((i) => i.id === sub[2] && i.threadId === thread.id);
+        if (inv) { inv.status = 'withdrawn'; inv.updatedAt = nowIso(); this.emitSse('invitation_updated', { invitation: inv, thread }, thread.id); }
+        return this.persistNoContent();
+      }
+    }
     if (sub[1] === 'participants' && sub[2]) {
       if (method === 'PUT') {
         const subscribed = Boolean(body.subscribed), tp = body.triggerPolicy ? (normalizeTriggerPolicy(String(body.triggerPolicy)) as AgentTriggerPolicy) : undefined;
+        const role = body.role ? (String(body.role) as ThreadRole) : undefined;
         const idx = thread.participants.findIndex((p) => sameDemoIdentity(p.address, sub[2]));
-        if (idx >= 0) thread.participants[idx] = { ...thread.participants[idx]!, subscribed, ...(tp ? { triggerPolicy: tp } : {}) };
-        else thread.participants.push({ address: sub[2], subscribed, ...(tp ? { triggerPolicy: tp } : {}) });
+        if (idx >= 0) thread.participants[idx] = { ...thread.participants[idx]!, subscribed, ...(tp ? { triggerPolicy: tp } : {}), ...(role ? { role } : {}) };
+        else thread.participants.push({ address: sub[2], subscribed, ...(tp ? { triggerPolicy: tp } : {}), ...(role ? { role } : {}) });
       } else if (method === 'DELETE') thread.participants = thread.participants.filter((p) => !sameDemoIdentity(p.address, sub[2]));
       return this.persistOk(thread);
     }
@@ -544,7 +595,7 @@ export class DemoVirtualServer {
         const instruction = String(body.instruction ?? '').trim();
         if (instruction) {
           this.runSteers.set(run.runId, [...(this.runSteers.get(run.runId) ?? []), instruction]); run.streamPreview = `已接收实时引导：${instruction}`;
-          run.events.push({ id: `ev-steer-${randomHex(4)}`, time: nowShortClock(), kind: 'mail', status: 'done', label: 'steer_directive', detail: `${formatMentionHandle(this.state.viewer)}：${instruction}` });
+          run.events.push({ id: `ev-steer-${randomHex(4)}`, time: nowShortClock(), kind: 'response', status: 'done', label: 'steer_directive', detail: `${formatMentionHandle(this.state.viewer)}：${instruction}` });
           if (!this.runTimers.has(run.runId)) this.scheduleSimulatedAgentRun(thread.id, run.runId, run.agent, run.triggeredBySeq, instruction);
         }
         return this.persistOk();
@@ -573,21 +624,20 @@ export class DemoVirtualServer {
 
   private handleGateAndSharesRoute(method: string, segments: string[], body: Record<string, unknown>): VirtualHttpResponse {
     if (segments[0] === 'gate') {
+      if (segments[1] === 'holds' && segments.length === 2 && method === 'GET') {
+        return ok({ holds: this.state.executionHolds });
+      }
+      if (segments[1] === 'holds' && segments[2] && segments[3] === 'decision' && method === 'POST') {
+        return this.handleHoldDecision(segments[2], body as unknown as HoldDecisionRequest);
+      }
       if (segments[1] === 'policy' && method === 'PATCH') {
-        if (typeof body.gateCrossSite === 'boolean') this.state.mailGatePolicy.gateCrossSite = body.gateCrossSite;
-        if (typeof body.gateCrossHarness === 'boolean') this.state.mailGatePolicy.gateCrossHarness = body.gateCrossHarness;
-        this.emitSse('gate_policy_updated', this.state.mailGatePolicy);
-        return this.persistOk(this.state.mailGatePolicy);
-      }
-      if (segments[1] === 'senders' && segments[2] && method === 'POST') {
-        if (segments[3] === 'pause') this.state.mailGatePolicy.pausedSenders[segments[2]] = { paused: true, reason: String(body.reason ?? '由管理员在演示台手动暂停') };
-        else if (segments[3] === 'resume') delete this.state.mailGatePolicy.pausedSenders[segments[2]];
-        return this.persistOk();
-      }
-      if (segments[1] === 'inbound-policy' && method === 'POST') {
-        const target = String(body.target ?? '');
-        if (target) this.state.mailGatePolicy.inboundHoldTargets[target] = Boolean(body.holdInbound ?? body.hold_inbound);
-        return this.persistOk();
+        if (typeof body.gateCrossHarness === 'boolean') this.state.executionGatePolicy.gateCrossHarness = body.gateCrossHarness;
+        if (body.defaultUnmatchedAction === 'allow' || body.defaultUnmatchedAction === 'hold' || body.defaultUnmatchedAction === 'deny') {
+          this.state.executionGatePolicy.defaultUnmatchedAction = body.defaultUnmatchedAction;
+        }
+        this.state.executionGatePolicy.policyVersion = (this.state.executionGatePolicy.policyVersion ?? 1) + 1;
+        this.emitSse('gate_policy_updated', this.state.executionGatePolicy);
+        return this.persistOk(this.state.executionGatePolicy);
       }
     }
     if (segments[0] === 'resources' && segments[1] === 'shares') {
@@ -613,7 +663,6 @@ export class DemoVirtualServer {
       if (this.state.authMode.kind === 'unmapped') return err(401, 'OIDC subject is not mapped to a local Chobits handle', { code: 'unmapped_user', issuer: this.state.authMode.issuer, subject: this.state.authMode.subject });
       return ok(buildBootstrapForWorld(this.state));
     }
-    if (sub[0] === 'holds' && sub[1] && sub[2] === 'decision' && method === 'POST') return this.handleHoldDecision(sub[1], body as unknown as HoldDecisionRequest);
     if (sub[0] === 'spawn-requests' && sub[1] && sub[2] === 'decision' && method === 'POST') return this.handleSpawnRequestDecision(sub[1], body as unknown as DecideSpawnRequestInput);
     if (sub[0] === 'workers' && method === 'GET') return ok(this.state.workerResources);
     if (sub[0] === 'predict' && sub[1] === 'complete' && method === 'POST') return this.handleWordPredictComplete(body);
@@ -703,23 +752,34 @@ export class DemoVirtualServer {
       unreadFor: plan.humans.filter((h) => !h.skipped).map((h) => h.address),
       unhandledMentionFor: plan.humans.filter((h) => !h.skipped && h.reason === 'mention').map((h) => h.address),
     };
-    if (!thread.participants.some((p) => sameDemoIdentity(p.address, this.state.viewer))) thread.participants.push({ address: this.state.viewer, subscribed: true });
-    const createdRuns: ThreadRunItem[] = [], createdHolds: MailGateHold[] = [];
+    if (!thread.participants.some((p) => sameDemoIdentity(p.address, this.state.viewer))) thread.participants.push({ address: this.state.viewer, subscribed: true, role: 'talk' });
+    const createdRuns: ThreadRunItem[] = [], createdHolds: ExecutionGateHold[] = [];
     for (const wakeAgent of plan.agents) {
       if (wakeAgent.skipped) continue;
       const agent = this.findIdentity(wakeAgent.address); if (!agent || agent.kind !== 'agent') continue;
-      if (!thread.participants.some((p) => sameDemoIdentity(p.address, agent.address))) thread.participants.push({ address: agent.address, subscribed: true, triggerPolicy: 'mention' });
+      if (!thread.participants.some((p) => sameDemoIdentity(p.address, agent.address))) continue;
       const gateCheck = this.shouldHoldAgentWake(this.state.viewer, agent);
       if (gateCheck.hold) {
         const worker = this.state.workerResources.find((w) => w.address === agent.workerAddress);
         const hold = this.createHold({
-          idPrefix: `hold-${thread.iid}`, msgPrefix: 'env', threadId: thread.id, triggeredBySeq: nextSeq,
-          sender: this.state.viewer, senderHarness: 'studio', senderSite: parseIdentityAddress(this.state.viewer).site || 'laptop',
-          recipient: worker?.address ?? agent.address, recipientHarness: agent.harness ?? 'omp', recipientSite: agent.site,
-          payloadPreview: postBody.slice(0, 240), attachmentPaths: attachments.map((a) => a.path),
-          reason: gateCheck.reason, createdAt, approvers: worker?.owners.length ? worker.owners : [this.state.viewer],
+          idPrefix: `hold-${thread.iid}`,
+          homeSite: thread.hostSite,
+          threadId: thread.id,
+          triggerPostSeq: nextSeq,
+          targetMembershipId: `mem-${randomHex(8)}`,
+          requesterAddress: this.state.viewer,
+          requesterHarness: 'studio',
+          requesterSite: parseIdentityAddress(this.state.viewer).site || 'laptop',
+          targetAddress: worker?.address ?? agent.address,
+          targetHarness: agent.harness ?? 'omp',
+          targetSite: agent.site,
+          payloadPreview: postBody.slice(0, 240),
+          attachmentPaths: attachments.map((a) => a.path),
+          reason: gateCheck.reason,
+          createdAt,
+          approvers: worker?.owners.length ? worker.owners : [this.state.viewer],
         });
-        this.state.mailHolds.push(hold); createdHolds.push(hold);
+        this.state.executionHolds.push(hold); createdHolds.push(hold);
       } else { const run = this.createRunningItem(thread, agent.address, nextSeq); newPost.triggeredRuns.push(run.runId); createdRuns.push(run); }
     }
     thread.items.push(newPost, ...createdRuns); thread.updatedAt = createdAt;
@@ -731,23 +791,23 @@ export class DemoVirtualServer {
   }
 
   private handleHoldDecision(holdId: string, req: HoldDecisionRequest): VirtualHttpResponse {
-    const hold = this.state.mailHolds.find((h) => h.id === holdId); if (!hold) return err(404, 'Hold not found');
+    const hold = this.state.executionHolds.find((h) => h.id === holdId); if (!hold) return err(404, 'Hold not found');
     const thread = this.findThread(hold.threadId), decidedAt = nowShortClock(), isRelease = req.action === 'release';
     Object.assign(hold, { status: isRelease ? 'released' : 'rejected', decidedBy: this.state.viewer, decidedAt });
     const policyApplied: ResourceSharePolicy = isRelease ? (req.grant_policy ?? 'always_ask') : 'always_ask';
     const record: ApprovalHistoryItem = {
       id: `aph-${randomHex(6)}`, holdId: hold.id, threadId: hold.threadId, threadIid: thread?.iid, threadTitle: thread?.title,
-      resourceAddress: hold.recipient, requesterAddress: hold.sender, approverAddress: this.state.viewer,
+      resourceAddress: hold.targetAddress, requesterAddress: hold.requesterAddress, approverAddress: this.state.viewer,
       decision: isRelease ? 'approved' : 'rejected', policyApplied: isRelease ? policyApplied : undefined, reason: hold.reason, createdAt: nowIso(),
     };
     this.state.approvalHistory.unshift(record);
-    if (isRelease && policyApplied !== 'always_ask') this.upsertResourceShare(hold.recipient, hold.sender, policyApplied);
+    if (isRelease && policyApplied !== 'always_ask') this.upsertResourceShare(hold.targetAddress, hold.requesterAddress, policyApplied);
     if (thread) {
-      thread.items.push({ type: 'event', id: `ev-hold-${randomHex(5)}`, createdAt: decidedAt, actor: this.state.viewer, action: isRelease ? `已放行 Mail Gate 门禁（资源 @${hold.recipient} · 策略：${policyApplied}）` : `已拒绝 Mail Gate 门禁请求（资源 @${hold.recipient}）` });
+      thread.items.push({ type: 'event', id: `ev-hold-${randomHex(5)}`, createdAt: decidedAt, actor: this.state.viewer, action: isRelease ? `Released Execution Gate hold (@${hold.targetAddress} · policy: ${policyApplied})` : `Rejected Execution Gate hold (@${hold.targetAddress})` });
       thread.updatedAt = decidedAt;
       if (isRelease) {
-        const targetAgent = this.state.identities.find((id) => id.kind === 'agent' && (sameDemoIdentity(id.address, hold.recipient) || sameDemoIdentity(id.workerAddress, hold.recipient))) ?? this.state.identities.find((id) => id.kind === 'agent');
-        if (targetAgent) { const run = this.createRunningItem(thread, targetAgent.address, hold.triggeredBySeq); thread.items.push(run); this.scheduleSimulatedAgentRun(thread.id, run.runId, targetAgent.address, hold.triggeredBySeq, hold.payloadPreview); }
+        const targetAgent = this.state.identities.find((id) => id.kind === 'agent' && (sameDemoIdentity(id.address, hold.targetAddress) || sameDemoIdentity(id.workerAddress, hold.targetAddress))) ?? this.state.identities.find((id) => id.kind === 'agent');
+        if (targetAgent) { const run = this.createRunningItem(thread, targetAgent.address, hold.triggerPostSeq); thread.items.push(run); this.scheduleSimulatedAgentRun(thread.id, run.runId, targetAgent.address, hold.triggerPostSeq, hold.payloadPreview); }
       }
     }
     this.emitSse('hold_decided', { hold, thread, approvalRecord: record }, hold.threadId);
@@ -798,7 +858,6 @@ export class DemoVirtualServer {
       originThreadId: thread?.id,
       originThreadIid: thread?.iid,
       originThreadTitle: thread?.title,
-      workingThreads: thread ? [{ id: thread.id, iid: thread.iid, title: thread.title }] : [],
     };
     this.state.identities.push(agent);
     req.spawnedAgentAddress = agent.address;
@@ -822,6 +881,7 @@ export class DemoVirtualServer {
           attachments: [],
           triggeredRuns: [],
         };
+        req.initialPostSeq = nextSeq;
         const run = this.createRunningItem(thread, agent.address, nextSeq);
         post.triggeredRuns.push(run.runId);
         thread.items.push(post, run);
@@ -843,7 +903,6 @@ export class DemoVirtualServer {
       sandboxMode: input.sandboxMode || 'workspace-write', reasoningEffort: (input.reasoningEffort as Identity['reasoningEffort']) || 'high',
       status: 'online', workerAddress: worker.address, accountSlotId: input.accountSlotId, creator: this.state.viewer, archived: false,
       originThreadId: originThread?.id, originThreadIid: originThread?.iid, originThreadTitle: originThread?.title,
-      workingThreads: originThread ? [{ id: originThread.id, iid: originThread.iid, title: originThread.title }] : [],
     };
     this.state.identities.push(created); this.emitSse('agent_spawned', { agent: created }); return ok(created);
   }
@@ -893,13 +952,23 @@ export class DemoVirtualServer {
       if (computeAccountSlotForViewer(slot, this.state.viewer, this.state.teams, isAdmin).viewerAccess === 'allow') return ok({ status: 'already_allowed' } satisfies BorrowWorkerAccountResponse);
       const targetThread = this.state.threads[0];
       const hold = this.createHold({
-        idPrefix: 'hold-borrow', msgPrefix: 'env-borrow', threadId: targetThread?.id ?? 'th-42', triggeredBySeq: targetThread ? (getMaxPostSeq(targetThread) || 1) : 1,
-        sender: this.state.viewer, senderHarness: 'studio', senderSite: parseIdentityAddress(this.state.viewer).site || 'laptop',
-        recipient: slot.resourceAddress, recipientHarness: slot.harness, recipientSite: slot.originSite,
-        payloadPreview: String(body.reason ?? '').trim() || `请求临时借用账号槽位「${slot.label}」执行工作区验证任务`,
-        attachmentPaths: [], reason: `@${this.state.viewer} 请求借用归属于 @${slot.ownerAddress} 的账号槽位 ${slot.label}`, approvers: [slot.ownerAddress],
+        idPrefix: 'hold-borrow',
+        homeSite: targetThread?.hostSite ?? 'laptop',
+        threadId: targetThread?.id ?? 'th-42',
+        triggerPostSeq: targetThread ? (getMaxPostSeq(targetThread) || 1) : 1,
+        targetMembershipId: `mem-${randomHex(8)}`,
+        requesterAddress: this.state.viewer,
+        requesterHarness: 'studio',
+        requesterSite: parseIdentityAddress(this.state.viewer).site || 'laptop',
+        targetAddress: slot.resourceAddress,
+        targetHarness: slot.harness,
+        targetSite: slot.originSite,
+        payloadPreview: String(body.reason ?? '').trim() || `Request temporary borrow of slot "${slot.label}"`,
+        attachmentPaths: [],
+        reason: `@${this.state.viewer} requested borrow of slot ${slot.label} owned by @${slot.ownerAddress}`,
+        approvers: [slot.ownerAddress],
       });
-      if (targetThread) { this.state.mailHolds.push(hold); this.emitSse('hold_created', { hold, thread: targetThread }, targetThread.id); }
+      if (targetThread) { this.state.executionHolds.push(hold); this.emitSse('hold_created', { hold, thread: targetThread }, targetThread.id); }
       return ok({ status: 'hold_created', holdId: hold.id } satisfies BorrowWorkerAccountResponse);
     }
     return err(404, 'Unknown worker-accounts route');
@@ -1098,7 +1167,7 @@ export class DemoVirtualServer {
         const list = leasesBySecret[sec.id] ?? (leasesBySecret[sec.id] = []);
         list.unshift(lease); sec.totalLeaseCount = list.length; sec.activeLeaseCount = list.filter((l) => l.status === 'active').length;
         this.emitSse('secret_updated', sec);
-        minted.push({ leaseId, secretId: sec.id, secretName: sec.name, uri: `chobits-secret://${randomHex(16)}${randomHex(16)}/${sec.name}`, ttlSpec: ttl, maxUses, expiresAt });
+        minted.push({ leaseId, secretId: sec.id, secretName: sec.name, uri: `chobits-secret-ref://${sec.name}`, ttlSpec: ttl, maxUses, expiresAt });
       }
       return this.persistOk({ leases: minted }, 201);
     }

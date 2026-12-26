@@ -1,5 +1,5 @@
 import type {
-  Identity, MailGateHold, RunToolEvent, RunUsageMetrics, Thread,
+  ExecutionGateHold, Identity, RunToolEvent, RunUsageMetrics, Thread,
   ThreadEventItem, ThreadPostItem, ThreadRunFrame, ThreadRunItem,
 } from '../types/models';
 import { formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from './identityPrettifier';
@@ -25,7 +25,7 @@ export interface FilteredInspectorResult {
 export interface ParsedHarnessFrame { type: string; summary: string; parsed: unknown; }
 
 const EVENT_TYPE_MAP: Record<RunToolEvent['kind'], string> = {
-  thought: 'block/thought', response: 'block/response', tool: 'tool/call', blob: 'blob/io', mail: 'mail/dispatch',
+  thought: 'block/thought', response: 'block/response', tool: 'tool/call', blob: 'blob/io',
 };
 const STATUS_TOKEN_MAP: Record<string, string> = {
   completed: 'ok', running: 'running', failed: 'error', cancelled: 'aborted',
@@ -169,12 +169,12 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
 }
 
 /** Builds the Raw Session Log row hierarchy for thread & harness diagnostics. */
-export function buildSessionLogRows(thread: Thread, mailHolds: MailGateHold[]): InspectorRowRecord[] {
+export function buildSessionLogRows(thread: Thread, executionHolds: ExecutionGateHold[]): InspectorRowRecord[] {
   const col = createRowCollector();
   const postsBySeq = new Map<number, ThreadPostItem>();
   const runsByTriggerSeq = new Map<number, ThreadRunItem[]>();
-  const holdsByRunId = new Map<string, MailGateHold[]>();
-  const holdsByTriggerSeq = new Map<number, MailGateHold[]>();
+  const holdsByRunId = new Map<string, ExecutionGateHold[]>();
+  const holdsByTriggerSeq = new Map<number, ExecutionGateHold[]>();
   const accountedRunIds = new Set<string>(), accountedHoldIds = new Set<string>(), accountedPostSeqs = new Set<number>();
 
   for (const item of thread.items) {
@@ -185,18 +185,18 @@ export function buildSessionLogRows(thread: Thread, mailHolds: MailGateHold[]): 
       runsByTriggerSeq.set(item.triggeredBySeq, bucket);
     }
   }
-  for (const hold of mailHolds) {
+  for (const hold of executionHolds) {
     if (hold.threadId !== thread.id) continue;
     if (hold.runId) (holdsByRunId.get(hold.runId) ?? (holdsByRunId.set(hold.runId, []), holdsByRunId.get(hold.runId)!)).push(hold);
-    (holdsByTriggerSeq.get(hold.triggeredBySeq) ?? (holdsByTriggerSeq.set(hold.triggeredBySeq, []), holdsByTriggerSeq.get(hold.triggeredBySeq)!)).push(hold);
+    (holdsByTriggerSeq.get(hold.triggerPostSeq) ?? (holdsByTriggerSeq.set(hold.triggerPostSeq, []), holdsByTriggerSeq.get(hold.triggerPostSeq)!)).push(hold);
   }
 
   const maxTriggerSeq = Math.max(...Array.from(runsByTriggerSeq.keys()), 0);
-  const pushHold = (hold: MailGateHold, location: string, depth: number, parentKey: string) => {
+  const pushHold = (hold: ExecutionGateHold, location: string, depth: number, parentKey: string) => {
     accountedHoldIds.add(hold.id);
     col.push(`log:hold:${hold.id}`, 'gate/hold', location, hold.createdAt,
-      compactPreview(`${formatVisibleAddress(hold.sender)} → ${formatVisibleAddress(hold.recipient)} [${hold.status}] · ${hold.payloadPreview || hold.reason}`),
-      { ...hold }, { depth, parentKey, chatTarget: { holdId: hold.id, postSeq: hold.triggeredBySeq } });
+      compactPreview(`${formatVisibleAddress(hold.requesterAddress)} → ${formatVisibleAddress(hold.targetAddress)} [${hold.status}] · ${hold.payloadPreview || hold.reason}`),
+      { ...hold }, { depth, parentKey, chatTarget: { holdId: hold.id, postSeq: hold.triggerPostSeq } });
   };
   const postVal = (p: ThreadPostItem, withCreated = false) => ({
     seq: p.seq, author: p.author, inReplyTo: p.inReplyTo, mentions: p.mentions, attachments: p.attachments, body: p.body,
@@ -337,18 +337,18 @@ export function buildSessionLogRows(thread: Thread, mailHolds: MailGateHold[]): 
 }
 
 /** Builds the Chat Group / Node hierarchy matching the main thread's Reddit comment tree. */
-export function buildChatNodeRows(thread: Thread, mailHolds: MailGateHold[]): InspectorRowRecord[] {
-  const tree = buildRedditCommentTree(thread, mailHolds.filter((h) => h.threadId === thread.id));
+export function buildChatNodeRows(thread: Thread, executionHolds: ExecutionGateHold[]): InspectorRowRecord[] {
+  const tree = buildRedditCommentTree(thread, executionHolds.filter((h) => h.threadId === thread.id));
   const col = createRowCollector();
   const postKey = (seq: number) => `chat:post:${seq}`;
 
   const pushEvent = (ev: ThreadEventItem, loc: string, depth: number, parentKey: string | null, postSeq?: number) =>
     col.push(`chat:ev:${ev.id}`, 'chat/event', loc, ev.createdAt, compactPreview(`${formatVisibleAddress(ev.actor)} · ${ev.action}`),
       { ...ev }, { depth, parentKey, chatTarget: postSeq !== undefined ? { eventId: ev.id, postSeq } : { eventId: ev.id } });
-  const pushHold = (hold: MailGateHold, loc: string, depth: number, parentKey: string | null) =>
+  const pushHold = (hold: ExecutionGateHold, loc: string, depth: number, parentKey: string | null) =>
     col.push(`chat:hold:${hold.id}`, 'chat/hold', loc, hold.createdAt,
-      compactPreview(`${formatVisibleAddress(hold.sender)} → ${formatVisibleAddress(hold.recipient)} [${hold.status}]`),
-      { ...hold }, { depth, parentKey, chatTarget: { holdId: hold.id, postSeq: hold.triggeredBySeq } });
+      compactPreview(`${formatVisibleAddress(hold.requesterAddress)} → ${formatVisibleAddress(hold.targetAddress)} [${hold.status}]`),
+      { ...hold }, { depth, parentKey, chatTarget: { holdId: hold.id, postSeq: hold.triggerPostSeq } });
 
   const pushNode = (node: RedditCommentNode, parentKey: string | null, depth: number) => {
     const { post } = node;
@@ -363,7 +363,7 @@ export function buildChatNodeRows(thread: Thread, mailHolds: MailGateHold[]): In
       });
     }
     for (const r of node.runs) refs.push({ label: `Run ${r.runId}`, kind: 'run', identity: r.runId, targetRowKey: `chat:run:${r.runId}`, chatTarget: { runId: r.runId, postSeq: post.seq }, data: r });
-    for (const h of node.holds) refs.push({ label: `Gate ${h.id}`, kind: 'hold', identity: h.id, targetRowKey: `chat:hold:${h.id}`, chatTarget: { holdId: h.id, postSeq: h.triggeredBySeq }, data: h });
+    for (const h of node.holds) refs.push({ label: `Gate ${h.id}`, kind: 'hold', identity: h.id, targetRowKey: `chat:hold:${h.id}`, chatTarget: { holdId: h.id, postSeq: h.triggerPostSeq }, data: h });
     for (const att of post.attachments) refs.push({ label: att.name, kind: 'attachment', identity: att.path, data: att });
 
     col.push(key, post.inReplyTo === null ? 'chat/root' : 'chat/reply', loc, post.createdAt,
@@ -388,7 +388,7 @@ export function buildChatNodeRows(thread: Thread, mailHolds: MailGateHold[]): In
 
   for (const ev of tree.leadingEvents) pushEvent(ev, '-', 0, null);
   for (const root of tree.roots) pushNode(root, null, 0);
-  for (const hold of tree.orphanHolds) pushHold(hold, `#${hold.triggeredBySeq}`, 0, null);
+  for (const hold of tree.orphanHolds) pushHold(hold, `#${hold.triggerPostSeq}`, 0, null);
   return col.finalize();
 }
 
@@ -538,7 +538,7 @@ export function computeTimelineTicks(wallMs: number): ProfilerTimelineTick[] {
 export function buildProfilerSnapshot(
   thread: Thread,
   identities: Identity[],
-  mailHolds: MailGateHold[],
+  executionHolds: ExecutionGateHold[],
 ): ProfilerSnapshot {
   const idMap = new Map(identities.map((i) => [i.address, i]));
   const postsBySeq = new Map<number, ThreadPostItem>();
@@ -604,7 +604,7 @@ export function buildProfilerSnapshot(
         hasToolMs = true;
       }
 
-      const toolEvents = run.events.filter((ev) => ev.kind === 'tool' || ev.kind === 'blob' || ev.kind === 'mail');
+      const toolEvents = run.events.filter((ev) => ev.kind === 'tool' || ev.kind === 'blob');
       exec.toolCalls += toolEvents.length;
       turnTools += toolEvents.length;
 
@@ -738,11 +738,11 @@ export function buildProfilerSnapshot(
     };
   });
 
-  for (const hold of mailHolds) {
+  for (const hold of executionHolds) {
     if (hold.threadId !== thread.id) continue;
     nonStepEvents.push({
       id: `gate:${hold.id}`, turnSeq: null, kind: 'gate', label: `gate/${hold.status}`,
-      detail: `${formatVisibleAddress(hold.sender)} → ${formatVisibleAddress(hold.recipient)} · ${hold.scope}`,
+      detail: `${formatVisibleAddress(hold.requesterAddress)} → ${formatVisibleAddress(hold.targetAddress)} · ${hold.scope ?? 'local'}`,
       time: formatLocalTime(hold.createdAt),
     });
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_IDENTITIES, INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
+import { INITIAL_IDENTITIES, INITIAL_EXECUTION_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
 import type { Thread } from '../types/models';
 import {
   assignProfilerLanes,
@@ -14,7 +14,7 @@ import {
 
 describe('devtools models', () => {
   const thread = INITIAL_THREADS[0]!;
-  const holds = INITIAL_MAIL_HOLDS;
+  const holds = INITIAL_EXECUTION_HOLDS;
 
   it('builds Raw Session Log and Chat Group row hierarchies without duplicating location/type in summaries', () => {
     const logRows = buildSessionLogRows(thread, holds);

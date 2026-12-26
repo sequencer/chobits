@@ -122,8 +122,7 @@ export function computeWakePlan(
     const id = !p.subscribed || p.address === authorAddress ? undefined : byAddr.get(p.address);
     if (!id || id.archived) continue;
     if (id.kind === 'agent') {
-      const policy = p.triggerPolicy as string | undefined;
-      if (policy === 'auto' || policy === 'free') add(p.address, id, 'auto-subscribe');
+      if (p.triggerPolicy === 'auto') add(p.address, id, 'auto-subscribe');
     } else add(p.address, id, 'subscriber');
   }
   return { agents, humans };

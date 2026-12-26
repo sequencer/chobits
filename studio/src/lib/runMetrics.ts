@@ -20,7 +20,6 @@ export interface RunEventStats {
   toolCount: number;
   thoughtCount: number;
   blobCount: number;
-  mailCount: number;
   responseCount: number;
   runningCount: number;
   errorCount: number;
@@ -72,7 +71,7 @@ export function safeTimestampDeltaMs(laterIso?: string, earlierIso?: string): nu
 }
 
 function isToolLikeEvent(ev: RunToolEvent): boolean {
-  return ev.kind === 'tool' || ev.kind === 'blob' || ev.kind === 'mail';
+  return ev.kind === 'tool' || ev.kind === 'blob';
 }
 
 /** Computes strictly real run timing metrics from timestamps, duration strings, and measured events. */
@@ -114,7 +113,6 @@ export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
   let toolCount = 0;
   let thoughtCount = 0;
   let blobCount = 0;
-  let mailCount = 0;
   let responseCount = 0;
   let runningCount = 0;
   let errorCount = 0;
@@ -124,7 +122,6 @@ export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
     if (ev.kind === 'tool') toolCount += 1;
     else if (ev.kind === 'thought') thoughtCount += 1;
     else if (ev.kind === 'blob') blobCount += 1;
-    else if (ev.kind === 'mail') mailCount += 1;
     else if (ev.kind === 'response') responseCount += 1;
 
     const status = resolveEventStatus(ev, run.status);
@@ -158,7 +155,6 @@ export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
     toolCount,
     thoughtCount,
     blobCount,
-    mailCount,
     responseCount,
     runningCount,
     errorCount,

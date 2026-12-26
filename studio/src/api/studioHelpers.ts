@@ -1,13 +1,13 @@
 import type {
-  AgentSpawnRequest, Attachment, CenterViewMode, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
+  AgentSpawnRequest, Attachment, CenterViewMode, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
   Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
-  Thread, ThreadEventItem, ThreadRunItem, ThreadTimelineItem,
+  Thread, ThreadEventItem, ThreadInvitation, ThreadRunItem, ThreadTimelineItem,
 } from '../types/models';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
-import type { AncestorHoldWarningDetails } from './httpClient';
+import type { RelatedHoldWarningDetails } from './httpClient';
 import { isStaleRunUpdate } from './runStream';
 import { canonicalizeMentionsForWire } from '../lib/identityPrettifier';
-import { expandSecretMagicTokensForWire } from '../lib/secretLeaseTokens';
+import { collectSecretLeaseIdsForText } from '../lib/secretLeaseTokens';
 import { isMobileViewport } from '../lib/panelSizing';
 import { resolveThreadFromRef, type parseStudioLocation } from '../lib/studioRouter';
 import { parseIdentityAddress } from './wakePlan';
@@ -15,9 +15,10 @@ import { canViewProjectHelper, getThreadAccessHelper } from './studioPermissions
 import type { Locale } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 
-export const EMPTY_MAIL_GATE_POLICY: MailGatePolicy = { pausedSenders: {}, inboundHoldTargets: {} };
-export const EMPTY_HOLDS: MailGateHold[] = [];
+export const EMPTY_EXECUTION_GATE_POLICY: ExecutionGatePolicy = {};
+export const EMPTY_HOLDS: ExecutionGateHold[] = [];
 export const EMPTY_SPAWN_REQUESTS: AgentSpawnRequest[] = [];
+export const EMPTY_INVITATIONS: ThreadInvitation[] = [];
 export const DELIVERY_STAGE_RANK: Record<NonNullable<ThreadRunItem['deliveryStage']>, number> = {
   queued: 1,
   claimed: 2,
@@ -44,10 +45,10 @@ export function upsertById<T extends { id: string }>(list: readonly T[], item: T
   return next;
 }
 
-export function isAncestorHoldWarningDetails(details: unknown): details is AncestorHoldWarningDetails {
+export function isRelatedHoldWarningDetails(details: unknown): details is RelatedHoldWarningDetails {
   if (!details || typeof details !== 'object') return false;
-  const d = details as Partial<AncestorHoldWarningDetails>;
-  return (d.code === 'unapproved_ancestor_holds' || d.code === 'rejected_ancestor_holds') && Array.isArray(d.ancestor_holds);
+  const d = details as Partial<RelatedHoldWarningDetails>;
+  return (d.code === 'unapproved_related_holds' || d.code === 'rejected_related_holds') && Array.isArray(d.related_holds);
 }
 
 export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, nextThread: Thread): Thread {
@@ -208,17 +209,36 @@ export function getThreadWorkspaceSlugHelper(thread: Thread): string {
 }
 
 export function buildCreateThreadWirePayloadHelper(
-  input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput },
+  input: {
+    title: string;
+    prompt: string;
+    projectId: string | null;
+    summaryAgent: string | null;
+    spawnAgent?: SpawnAgentInput;
+    attachments?: Attachment[];
+  },
   identities: readonly Identity[],
 ) {
-  return { ...input, prompt: expandSecretMagicTokensForWire(canonicalizeMentionsForWire(input.prompt, identities)) };
+  const prompt = canonicalizeMentionsForWire(input.prompt, identities);
+  const secretLeaseIds = collectSecretLeaseIdsForText(prompt);
+  return {
+    ...input,
+    prompt,
+    ...(secretLeaseIds.length > 0 ? { secretLeaseIds } : {}),
+  };
 }
 
 export function buildCreatePostWirePayloadHelper(
   input: { body: string; inReplyTo: number | null; attachments: Attachment[]; skippedTargets: string[] },
   identities: readonly Identity[],
 ) {
-  return { ...input, body: expandSecretMagicTokensForWire(canonicalizeMentionsForWire(input.body, identities)) };
+  const body = canonicalizeMentionsForWire(input.body, identities);
+  const secretLeaseIds = collectSecretLeaseIdsForText(body);
+  return {
+    ...input,
+    body,
+    ...(secretLeaseIds.length > 0 ? { secretLeaseIds } : {}),
+  };
 }
 
 export function resolveSelectedRunHelper(thread: Thread, selectedRunId?: string | null): ThreadRunItem | null {
@@ -251,7 +271,7 @@ export function validateAgentName(
 export function normalizeThreadParticipants(threads: readonly Thread[]): Thread[] {
   return threads.map((t) => ({
     ...t,
-    participants: t.participants.map((p) => ({
+    participants: (t.participants ?? []).map((p) => ({
       ...p,
       triggerPolicy: normalizeTriggerPolicy(p.triggerPolicy),
     })),

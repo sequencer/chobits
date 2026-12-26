@@ -5,7 +5,7 @@ import {
   ApiError,
   apiCreatePost,
   apiCreateThreadDraft,
-  apiDecideStudioHold,
+  apiDecideExecutionHold,
   apiDeleteProject,
   apiDeleteThreadDraft,
   apiGetTurnActivities,
@@ -90,7 +90,7 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(received.some((e) => e.type === 'post_created')).toBe(true);
   });
 
-  it('enforces Mail Gate holds on unshared cross-site calls and wakes the agent upon release', async () => {
+  it('enforces Execution Gate holds on unshared cross-site calls and wakes the agent upon release', async () => {
     server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
     transport = installDemoTransport(server, { latencyMs: 0 });
 
@@ -103,12 +103,10 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     const hold = heldRes.holds![0]!;
     expect(hold.status).toBe('pending');
 
-    const decisionRes = await apiDecideStudioHold(hold.id, {
+    const decisionRes = await apiDecideExecutionHold(hold.id, {
       action: 'release',
       revision: hold.revision,
-      content_hash: hold.contentHash,
-      recipients_hash: hold.recipientsHash,
-      attachments_hash: hold.attachmentsHash,
+      authorized_input_hash: hold.authorizedInputHash,
       grant_policy: '1w',
     });
     expect(decisionRes.hold?.status).toBe('released');

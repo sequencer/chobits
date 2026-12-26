@@ -40,10 +40,10 @@ type ThreadKey = Extract<keyof (typeof THREAD_MESSAGES)['zh-CN'], string>;
 type EventFilter = 'all' | 'tool' | 'thought' | 'other';
 
 const EVENT_KIND_TAG: Record<RunToolEvent['kind'], 'blue' | 'purple' | 'warm-gray' | 'teal'> = {
-  blob: 'blue', response: 'blue', mail: 'purple', thought: 'warm-gray', tool: 'teal',
+  blob: 'blue', response: 'blue', thought: 'warm-gray', tool: 'teal',
 };
 const EVENT_KIND_LABEL: Record<RunToolEvent['kind'], ThreadKey> = {
-  tool: 'eventKindTool', blob: 'eventKindBlob', thought: 'eventKindThought', response: 'eventKindResponse', mail: 'eventKindMail',
+  tool: 'eventKindTool', blob: 'eventKindBlob', thought: 'eventKindThought', response: 'eventKindResponse',
 };
 const RECONCILE_ACTIONS: readonly ['completed' | 'failed' | 'cancelled' | 'uncertain', 'primary' | 'danger' | 'secondary' | 'tertiary', ThreadKey][] = [
   ['completed', 'primary', 'reconcileCompleted'], ['failed', 'danger', 'reconcileFailed'],
@@ -82,12 +82,12 @@ function truncateSessionId(sid: string): string {
 
 export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   const actions = useStudioActions();
-  const { theme, selectedRunId, backendConnected, mailHolds, getThreadAccess, getIdentity } = useStudioSelector(
+  const { theme, selectedRunId, backendConnected, executionHolds, getThreadAccess, getIdentity } = useStudioSelector(
     (s) => ({
       theme: s.theme,
       selectedRunId: s.selectedRunIdByThread[thread.id],
       backendConnected: s.backendConnected,
-      mailHolds: s.mailHolds,
+      executionHolds: s.executionHolds,
       getThreadAccess: s.getThreadAccess,
       getIdentity: s.getIdentity,
     }),
@@ -136,8 +136,8 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
   const activeTab: 'steps' | 'replay' = activityTab === 'replay' && canReplay ? 'replay' : 'steps';
 
   const linkedHolds = useMemo(
-    () => (selectedRun ? mailHolds.filter((h) => h.threadId === thread.id && h.runId === selectedRun.runId) : []),
-    [mailHolds, selectedRun, thread.id],
+    () => (selectedRun ? executionHolds.filter((h) => h.threadId === thread.id && h.runId === selectedRun.runId) : []),
+    [executionHolds, selectedRun, thread.id],
   );
 
   const timings = useMemo(
@@ -149,7 +149,7 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
   const filteredEvents = useMemo(() => {
     if (!selectedRun) return [];
     if (eventFilter === 'all') return selectedRun.events;
-    if (eventFilter === 'tool') return selectedRun.events.filter((e) => e.kind === 'tool' || e.kind === 'blob' || e.kind === 'mail');
+    if (eventFilter === 'tool') return selectedRun.events.filter((e) => e.kind === 'tool' || e.kind === 'blob');
     if (eventFilter === 'thought') return selectedRun.events.filter((e) => e.kind === 'thought');
     return selectedRun.events.filter((e) => e.kind === 'response');
   }, [selectedRun, eventFilter]);
@@ -222,7 +222,7 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
     });
   }
 
-  const hasMixedKinds = [eventStats.toolCount + eventStats.blobCount + eventStats.mailCount, eventStats.thoughtCount, eventStats.responseCount]
+  const hasMixedKinds = [eventStats.toolCount + eventStats.blobCount, eventStats.thoughtCount, eventStats.responseCount]
     .filter((n) => n > 0).length > 1;
   const filterLabels: Record<EventFilter, string> = {
     all: tp('runFilterAll'),
@@ -339,7 +339,7 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
           </div>
           <div className="cb-wb-kpi-tile">
             <strong className="cb-wb-kpi-num">
-              {eventStats.toolCount + eventStats.blobCount + eventStats.mailCount}
+              {eventStats.toolCount + eventStats.blobCount}
               {eventStats.errorCount > 0 ? ` (${eventStats.errorCount}!)` : ''}
             </strong>
             <span className="cb-wb-kpi-label">{tp('toolsLabel')}</span>
@@ -384,7 +384,7 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
               {linkedHolds.map((hold) => (
                 <li key={hold.id} className="cb-wb-event-card">
                   <div className="cb-wb-row-between">
-                    <span className="cb-wb-mono">{formatVisibleAddress(hold.sender)} → {formatVisibleAddress(hold.recipient)}</span>
+                    <span className="cb-wb-mono">{formatVisibleAddress(hold.requesterAddress)} → {formatVisibleAddress(hold.targetAddress)}</span>
                     <Tag type={hold.status === 'pending' ? 'magenta' : hold.status === 'released' ? 'green' : 'cool-gray'} size="sm">{hold.status}</Tag>
                   </div>
                   <span className="cb-wb-helper">{hold.scope}{hold.reason ? ` · ${hold.reason}` : ''}</span>

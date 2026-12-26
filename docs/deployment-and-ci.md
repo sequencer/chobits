@@ -14,7 +14,7 @@ nix build .#chobits-site-package .#chobits-worker-package
 | Role | Package | `niks3` release pin | Contents |
 | --- | --- | --- | --- |
 | Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `chobits-directory`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
-| Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan` (`chobits-workers`) bundled with default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
+| Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, and `chobits-agent` (`chobits-workers`), `zstd` (for `.tar.zst` directory snapshots), and default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
 
 Both `nixosModules.chobits` and `nixosModules.worker` assign matching UID/GID `974` by default (`chobits` on site hosts, `chobits` when co-located, or `chobits-worker` on standalone worker hosts) so `/var/lib/chobits` and `/var/lib/chobits/workspaces` share consistent ownership.
 
@@ -47,6 +47,8 @@ Each worker adapter (`codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan`) di
 2. XDG configuration (`$XDG_CONFIG_HOME/chobits/config.json` or `~/.config/chobits/config.json`).
 3. `/etc/chobits/config.json` (generated declaratively from `services.chobits.settings`).
 
+`zstd` is required at runtime on worker hosts for `chobits-agent` `.tar.zst` directory snapshot upload and extraction; both `chobits-worker-package` and `nixosModules.worker`'s default `extraSystemPackages` include `zstd`.
+
 `/etc/chobits/worker.env` is optional (`EnvironmentFile=-/etc/chobits/worker.env`), and `chobits-worker@.service` loads the `worker-token` systemd credential (`services.chobits.worker.workerTokenFile`, or `chobits-worker-token` from the system credstore).
 
 ## Site configuration
@@ -76,7 +78,9 @@ Explicit token file paths must be readable by the service user. A missing or emp
 
 ### Upgrades and health checks
 
-Persist `/var/lib/chobits` (`site.db`, `blobs/`, `credentials/`, `workspaces/`, `accounts/`) across upgrades. Stop the service before copying the database, blobs, site identity key, and workspaces. `/run/chobits` is ephemeral.
+Chobits v3 ships with a clean-cut v3-only SQLite baseline (`sql/001_chobits_v3.sql`). There are no v1/v2 state readers, importers, or upgrade migrations; incompatible v1/v2 databases or retired legacy tables are rejected clearly at startup without modifying existing files.
+
+Persist `/var/lib/chobits` (`site.db`, `blobs/`, `credentials/`, `workspaces/`, `accounts/`) across v3 upgrades. Stop the service before copying the database, blobs, site identity key, and workspaces. `/run/chobits` is ephemeral.
 
 Check the running site with `chobits status --json`. The worker listener (default `http://127.0.0.1:8787`) provides `/healthz` for liveness, `/readyz` for readiness, and `/version` for the build version and Git revision.
 

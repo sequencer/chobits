@@ -6,7 +6,7 @@ use chobits_core::{
     ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, SlotBalanceReport,
     TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig,
     WorkerError, WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_sandboxed_command_for_slot,
+    build_logged_out_balance_report, build_sandboxed_command_for_slot_with_bridge,
     build_unavailable_balance_report, codex_sandbox_for_permission, ensure_slot_home_dir,
     get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
     is_rate_limit_error, is_timeout_or_unavailable_error, make_status_event,
@@ -1489,7 +1489,8 @@ impl CodexWorkerAdapter {
         let ws_root = resolve_workspaces_root(&ctx.config);
         let accounts_root = resolve_accounts_root(&ctx.config);
         let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
-        let cmd = build_sandboxed_command_for_slot(
+        let agent_session = self.agent_bridge.register_session();
+        let cmd = build_sandboxed_command_for_slot_with_bridge(
             &raw_cmd,
             permission,
             working_dir,
@@ -1497,12 +1498,12 @@ impl CodexWorkerAdapter {
             state_dir,
             Some(&accounts_root),
             active_slot_home,
+            Some(agent_session.url_file_dir()),
             ctx.config.bwrap_bin.as_deref(),
             &ctx.config.sandbox_mask_paths,
             &ctx.config.harness_state_dirs,
             Some(&ctx.config.working_dir),
         )?;
-        let agent_session = self.agent_bridge.register_session();
         let mut env = self.scrubbed_env(ctx);
         agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
@@ -1772,8 +1773,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let agent_turn_guard = child.agent_session().map(|s| {
-            ctx.set_steer_secret_sink(Some(s.secret_sink()));
-            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false))
+            let guard = s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
+            ctx.set_steer_secret_sink(Some(guard.secret_sink()));
+            guard
         });
 
         let mut guard = TurnCleanupGuard {
@@ -2301,8 +2303,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let agent_turn_guard = child.agent_session().map(|s| {
-            ctx.set_steer_secret_sink(Some(s.secret_sink()));
-            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true))
+            let guard = s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
+            ctx.set_steer_secret_sink(Some(guard.secret_sink()));
+            guard
         });
 
         let guard = BtwCleanupGuard {
@@ -2982,32 +2985,39 @@ mod tests {
         model: Option<&str>,
         text: &str,
     ) -> ClaimedTurn {
+        let mut meta_obj = metadata.as_object().cloned().unwrap_or_default();
+        let perm = meta_obj
+            .get("permission")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default" && *s != "inherit")
+            .unwrap_or(if permission.trim().is_empty() {
+                "full-access"
+            } else {
+                permission
+            })
+            .to_owned();
+        meta_obj.insert("permission".to_owned(), json!(perm));
         ClaimedTurn {
             turn_id: turn_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
             conversation_address: conv_addr.to_owned(),
             workspace_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
-            origin_site: "laptop".to_owned(),
-            origin_message_id: "msg-1".to_owned(),
+            thread: chobits_core::ThreadRef::new("laptop", "th-codex"),
+            wake_id: "42140c51-9d1a-4bb7-b834-71240f670259".to_owned(),
             input_snapshot: InputSnapshot {
-                request_id: Some("req-1".to_owned()),
-                origin_site: "laptop".to_owned(),
-                origin_message_id: "msg-1".to_owned(),
                 from: "alice@laptop~11111111-2222-4333-8444-555555555555".to_owned(),
-                target_address: conv_addr.to_owned(),
-                conversation_address: conv_addr.to_owned(),
                 revision: 1,
-                content_hash: "a".repeat(64),
                 payload: Payload {
                     text: text.to_owned(),
                     model: model.map(ToOwned::to_owned),
                     harness: Some("codex".to_owned()),
-                    outcome: None,
-                    turn_id: None,
-                    request_message_id: None,
-                    reasoning_effort: None,
-                    metadata,
+                    metadata: Value::Object(meta_obj),
                 },
+                permission_auth: Some(chobits_core::PermissionAuthorization {
+                    authorized_perm: perm,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             harness_binding: HarnessBinding {
@@ -3019,6 +3029,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
             account_slot_id: None,
+            secret_leases: Default::default(),
         }
     }
 
@@ -3163,10 +3174,26 @@ for line in sys.stdin:
             .collect()
     }
 
+    fn make_passthrough_bwrap(root: &Path) -> String {
+        let path = root.join("fake-bwrap-passthrough");
+        if !path.exists() {
+            fs::write(
+                &path,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
     fn make_cfg(tmp: &Path, worker_id: &str) -> WorkerConfig {
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
         cfg.worker_id = worker_id.to_owned();
-        cfg.workspaces_dir = Some(tmp.join("ws").to_string_lossy().into_owned());
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        cfg.bwrap_bin = Some(make_passthrough_bwrap(tmp));
         cfg.heartbeat_interval_ms = 200;
         cfg
     }
@@ -3683,18 +3710,22 @@ for line in sys.stdin:
         let pid4 = read_log(&log_path)[0]["pid"].as_u64().unwrap();
         assert_ne!(pid4, pid3);
 
-        // Turn 6: working_dir change (via studio_thread_id) -> spawns pid5
+        // Turn 6: working_dir change (different workspace_id) -> spawns pid5
         let _ = fs::remove_file(&log_path);
-        let c6 = sample_claimed_turn(
+        let mut c6 = sample_claimed_turn(
             "t-1",
             "a6",
             "renamed@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
             &sid1,
             "",
             "",
-            json!({"permission": "read-only", "reasoning_effort": "high", "studio_thread_id": "th-other"}),
+            json!({"permission": "read-only", "reasoning_effort": "high"}),
             Some("gpt-5.2"),
             "Run diagnostics",
+        );
+        c6.workspace_id = "8c9e6679-7425-40de-944b-e07fc1f90ae8".to_owned();
+        let _ = fs::create_dir_all(
+            chobits_core::resolve_workspaces_root(&cfg).join(&c6.workspace_id),
         );
         execute_claimed_attempt(&cfg, Arc::clone(&api), c6, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
         let pid5 = read_log(&log_path)[0]["pid"].as_u64().unwrap();
@@ -3713,6 +3744,7 @@ for line in sys.stdin:
             chobits_core::TurnSteerDirective {
                 steer_seq: 2,
                 id: "s2".to_owned(),
+                post_seq: 2,
                 instruction: "second".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "t".to_owned(),
@@ -3720,6 +3752,7 @@ for line in sys.stdin:
             chobits_core::TurnSteerDirective {
                 steer_seq: 1,
                 id: "s1".to_owned(),
+                post_seq: 1,
                 instruction: "first".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "t".to_owned(),
@@ -4283,7 +4316,7 @@ for line in sys.stdin:
                 "thr-main-1",
                 "",
                 "full-access",
-                json!({"studio_wake_mode": "summary_refresh"}),
+                json!({"wake_mode": "summary_refresh"}),
                 Some("gpt-5"),
                 "",
             ),
@@ -4326,8 +4359,8 @@ for line in sys.stdin:
             .unwrap(),
         ));
         for (label, meta, text) in [
-            ("next_prompt", json!({"studio_wake_mode": "next_prompt"}), ""),
-            ("quote_ask", json!({"btw_quote": "lock order"}), "/btw Check deadlock"),
+            ("next_prompt", json!({"wake_mode": "next_prompt"}), ""),
+            ("quote_ask", json!({"wake_mode": "quote_ask", "quote": "lock order"}), "Check deadlock"),
         ] {
             api.clear();
             let _ = fs::remove_file(&log_path);
@@ -4409,7 +4442,7 @@ for line in sys.stdin:
                 "thr-main-1",
                 "",
                 "full-access",
-                json!({"studio_wake_mode": "summary_refresh"}),
+                json!({"wake_mode": "summary_refresh"}),
                 Some("gpt-5"),
                 "",
             ),
@@ -4512,7 +4545,10 @@ for line in sys.stdin:
 
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:0");
         cfg.state_dir = Some(root.to_string_lossy().into_owned());
-        cfg.workspaces_dir = Some(root.join("ws").to_string_lossy().into_owned());
+        let ws_root = root.join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        cfg.bwrap_bin = Some(make_passthrough_bwrap(root));
         cfg.max_warm_sessions = 4;
 
         let api = RecordingApi::new();
@@ -4815,7 +4851,10 @@ for line in sys.stdin:
 
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:0");
         cfg.state_dir = Some(root.to_string_lossy().into_owned());
-        cfg.workspaces_dir = Some(root.join("ws").to_string_lossy().into_owned());
+        let ws_root = root.join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        cfg.bwrap_bin = Some(make_passthrough_bwrap(root));
 
         let adapter = Arc::new(
             CodexWorkerAdapter::new_with_mcp_env(

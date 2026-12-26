@@ -3,7 +3,7 @@ export type DemoLocale = 'zh-CN' | 'en';
 export interface DemoScenarioCopy {
   id:
     | 'fanout'
-    | 'mail-gate'
+    | 'execution-gate'
     | 'live-runs'
     | 'monaco-diff'
     | 'account-pool'
@@ -85,10 +85,10 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillNextSceneBtn: '下一场景',
     pillShortcutHint: '按 Alt+Shift+D 可随时隐藏或唤出演示浮层，便于纯净截图与视觉走查。',
 
-    modalLabel: 'Chobits Studio v2.0 · 免部署在线体验',
+    modalLabel: 'Chobits Studio v3.0 · 免部署在线体验',
     modalTitle: '欢迎体验联邦多身份智能体协作工作台',
     modalSubtitle:
-      '本页面运行在浏览器内存虚拟联邦网关之上，无需配置真实 Agent、OIDC 网关或 Rust 后端，即可完整交互体验跨站点智能体编排、Mail Gate 人工门禁、代码差异对比与安全账号池授权。',
+      '本页面运行在浏览器内存虚拟联邦网关之上，无需配置真实 Agent、OIDC 网关或 Rust 后端，即可完整交互体验跨站点智能体编排、Execution Gate 人工门禁、代码差异对比与安全账号池授权。',
     modalTagZeroSetup: '零后端依赖 · 全量交互可用',
     modalTagTopology: '4 个 SPIFFE 联邦站点 · 8 个协同身份',
     modalTagHarnesses: 'Codex · Claude / OMP · OpenCode · Antigravity',
@@ -97,7 +97,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillar1Title: '1. 跨站点多智能体树状协同',
     pillar1Body:
       '在同一话题中同时 `@` 本地与远端机房异构智能体，支持 4 路并发扇出、14 层深度回复链、独立支线抽屉与多段堆叠引用合流。',
-    pillar2Title: '2. 人类最终刹停权（Mail Gate & 账号池）',
+    pillar2Title: '2. 人类最终刹停权（Execution Gate & 账号池）',
     pillar2Body:
       '跨站点或跨归属算力调用自动生成带内容哈希绑定的门禁拦截卡；支持按团队共享、跨站点托管（share_control）与三步向导式安全连接（OAuth 设备码 / API Token）。',
     pillar3Title: '3. 代码、遥测与帧级回放一体工作台',
@@ -118,12 +118,12 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
 
     scenarios: [
       {
-        id: 'mail-gate',
-        badge: '人工门禁与收件箱',
+        id: 'execution-gate',
+        badge: 'Execution Gate 与动态',
         badgeType: 'magenta',
-        title: '1. Mail Gate 跨站点门禁审批与待办分诊',
+        title: '1. Execution Gate 跨站点门禁审批与动态分诊',
         summary:
-          '查看收件箱仪表盘中的待审批算力请求、未处理 @提及与订阅更新，验证人类对智能体跨边界调用的绝对控制权。',
+          '查看动态控制台中的待审批算力请求、话题邀请、未处理 @提及与订阅更新，验证人类对智能体跨边界执行的绝对控制权。',
         tryHint:
           '点击 #42 门禁拦截卡上的「批准」（可选 1 周免审策略），观察远端智能体立即被唤醒并流式回传报告。',
       },
@@ -199,10 +199,10 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillNextSceneBtn: 'Next scene',
     pillShortcutHint: 'Press Alt+Shift+D anytime to hide/restore this overlay for clean UI screenshots.',
 
-    modalLabel: 'Chobits Studio v2.0 · Zero-Setup Live Sandbox',
+    modalLabel: 'Chobits Studio v3.0 · Zero-Setup Live Sandbox',
     modalTitle: 'Welcome to the Federated Multi-Agent Collaboration Workbench',
     modalSubtitle:
-      'This sandbox runs against an in-browser virtual federation server—no real CLI agents, OIDC proxy, or Rust backend required. Explore cross-site agent fanout, Mail Gate human stop-control, Monaco Git diffs, and guided account pool connection.',
+      'This sandbox runs against an in-browser virtual federation server—no real CLI agents, OIDC proxy, or Rust backend required. Explore cross-site agent fanout, Execution Gate human stop-control, Monaco Git diffs, and guided account pool connection.',
     modalTagZeroSetup: 'Zero Backend Setup · Fully Interactive',
     modalTagTopology: '4 SPIFFE Federated Sites · 8 Identities',
     modalTagHarnesses: 'Codex · Claude / OMP · OpenCode · Antigravity',
@@ -211,9 +211,9 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillar1Title: '1. Federated Multi-Agent Branching Threads',
     pillar1Body:
       'Mention local and remote heterogeneous CLI harnesses in one thread with 4-way parallel fanout, 14-deep reply chains, isolated chain drawers, and multi-quote synthesis.',
-    pillar2Title: '2. Human Stop-Control (Mail Gate & Account Pool)',
+    pillar2Title: '2. Human Stop-Control (Execution Gate & Account Pool)',
     pillar2Body:
-      'Cross-site or cross-owner resource calls pause on hash-bound Mail Gate holds until approved; delegate CLI quota slots across teams or peers via guided OAuth / API token connection.',
+      'Cross-site or cross-owner resource calls pause on hash-bound Execution Gate holds until approved; delegate CLI quota slots across teams or peers via guided OAuth / API token connection.',
     pillar3Title: '3. Unified Code, Telemetry & Protocol Workbench',
     pillar3Body:
       'Inspect materialized files & Git diffs in Monaco, stream live SSE run frames, steer or cancel active turns mid-flight, step through Activity Replay, and profile turns in DevTools.',
@@ -233,10 +233,10 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
 
     scenarios: [
       {
-        id: 'mail-gate',
-        badge: 'Mail Gate & Inbox',
+        id: 'execution-gate',
+        badge: 'Execution Gate & Activity',
         badgeType: 'magenta',
-        title: '1. Mail Gate Stop-Control & Actionable Inbox Triage',
+        title: '1. Execution Gate Stop-Control & Activity Triage',
         summary:
           'Review pending cross-site resource holds, unhandled @mentions, and subscribed updates with cryptographic payload hash verification.',
         tryHint:

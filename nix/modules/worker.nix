@@ -19,8 +19,9 @@ in
 
     workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
       extraDescription = ''
-        By default (`chobits-worker-package`), bundles `codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan`
-        together with default `codex`, `antigravity-cli` (`agy`), `omp`, and `claude-code` (`claude`) harness CLIs.
+        By default (`chobits-worker-package`), bundles `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`,
+        `chobits-agent`, and `zstd` together with default `codex`, `antigravity-cli` (`agy`), `omp`, and
+        `claude-code` (`claude`) harness CLIs.
       '';
     };
 
@@ -47,6 +48,7 @@ in
         openssh
         python3
         ripgrep
+        zstd
       ];
       defaultText = lib.literalExpression ''
         with pkgs; [
@@ -58,6 +60,7 @@ in
           openssh
           python3
           ripgrep
+          zstd
         ]
       '';
       description = "Workspace toolchain and helper packages installed into `environment.systemPackages` on the worker host.";

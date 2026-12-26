@@ -20,12 +20,12 @@ import { I18nProvider } from '../../i18n';
 import type { ThreadAccessInfo } from '../../types/models';
 import {
   clearMintedSecretLeases,
-  expandSecretMagicTokensForWire,
+  collectSecretLeaseIdsForText,
   recordMintedSecretLeases,
 } from '../../lib/secretLeaseTokens';
 import {
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
   INITIAL_SITES,
   INITIAL_THREADS,
@@ -334,13 +334,13 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       leaseId: 'lease-1',
       secretId: 'sec-1',
       secretName: 'API_KEY',
-      uri: 'chobits-secret://lease-1',
+      uri: 'chobits-secret-ref://API_KEY',
       ttlSpec: '10m',
       maxUses: 1,
       expiresAt: '2099-01-01T00:00:00Z',
     }]);
     recordHttpStart({ method: 'GET', url: '/fed/v1/studio/bootstrap' });
-    expect(expandSecretMagicTokensForWire('use 🔒$API_KEY')).toBe('use chobits-secret://lease-1');
+    expect(collectSecretLeaseIdsForText('use 🔒$API_KEY')).toEqual(['lease-1']);
     expect(getDevtoolsCaptureSnapshot().entries.length).toBeGreaterThan(0);
 
     root = createRoot(container);
@@ -357,7 +357,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     await act(async () => {
       (container.querySelector('[data-testid="switch-account"]') as HTMLButtonElement).click();
     });
-    expect(expandSecretMagicTokensForWire('use 🔒$API_KEY')).toBe('use 🔒$API_KEY');
+    expect(collectSecretLeaseIdsForText('use 🔒$API_KEY')).toEqual([]);
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
 
     await act(async () => {
@@ -389,7 +389,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       leaseId: 'lease-2',
       secretId: 'sec-2',
       secretName: 'GIT_PAT',
-      uri: 'chobits-secret://lease-2',
+      uri: 'chobits-secret-ref://GIT_PAT',
       ttlSpec: '10m',
       maxUses: 1,
       expiresAt: '2099-01-01T00:00:00Z',
@@ -401,7 +401,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     await flushAsync();
 
-    expect(expandSecretMagicTokensForWire('use 🔒$GIT_PAT')).toBe('use 🔒$GIT_PAT');
+    expect(collectSecretLeaseIdsForText('use 🔒$GIT_PAT')).toEqual([]);
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
   });
 
@@ -532,7 +532,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     const projSec = INITIAL_PROJECTS.find((p) => p.id === 'proj-sec')!;
     const th39 = INITIAL_THREADS.find((t) => t.id === 'th-39')!;
     const pendingHoldOnTh39 = {
-      ...INITIAL_MAIL_HOLDS[0]!,
+      ...INITIAL_EXECUTION_HOLDS[0]!,
       id: 'hold-sec-scope-test',
       threadId: th39.id,
       status: 'pending' as const,
@@ -551,13 +551,13 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
         getThreadAccess,
         canViewProject,
         getProjectRole,
-        canDecideMailHold,
+        canDecideExecutionHold,
       } = useStudioSelector(
         (s) => ({
           getThreadAccess: s.getThreadAccess,
           canViewProject: s.canViewProject,
           getProjectRole: s.getProjectRole,
-          canDecideMailHold: s.canDecideMailHold,
+          canDecideExecutionHold: s.canDecideExecutionHold,
         }),
         shallowEqual,
       );
@@ -566,8 +566,8 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       otherAccess = getThreadAccess(th39, 'alice@laptop');
       otherCanView = canViewProject(projSec, 'alice@laptop');
       otherProjRole = getProjectRole(projSec, 'alice@laptop').roleLabel;
-      selfCanDecide = canDecideMailHold(pendingHoldOnTh39);
-      otherCanDecide = canDecideMailHold(pendingHoldOnTh39, 'alice@laptop');
+      selfCanDecide = canDecideExecutionHold(pendingHoldOnTh39);
+      otherCanDecide = canDecideExecutionHold(pendingHoldOnTh39, 'alice@laptop');
       return null;
     }
 

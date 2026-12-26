@@ -382,6 +382,10 @@ def main() -> int:
         assert "--dangerously-skip-permissions" not in args, args
         print(json.dumps({"event": "init", "session_id": "agy-btw-ephem"}), flush=True)
         print(
+            json.dumps({"event": "btw_marker", "is_btw": True, "mode": "plan"}),
+            flush=True,
+        )
+        print(
             json.dumps(
                 {
                     "event": "result",

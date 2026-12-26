@@ -1,10 +1,10 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import {
-  Accordion, AccordionItem, Button, Layer, Select, SelectItem,
-  Tile, Toggle, preview__IconIndicator as IconIndicator,
+  Accordion, AccordionItem, Button, Checkbox, InlineNotification, Layer, Modal, Select, SelectItem,
+  TextInput, Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
-import { Add, ArrowRight, Edit, EventSchedule, Folder, TrashCan, UserMultiple } from '@carbon/icons-react';
+import { Add, ArrowRight, Edit, EventSchedule, Folder, Logout, TrashCan, UserFollow, UserMultiple } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { sameIdentity } from '../../api/studioPermissions';
 import { Avatar } from '../../components/Avatar';
@@ -14,11 +14,13 @@ import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel } from '../../i18n/common';
 import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleAddress, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { summarizeRunActivity, type RunIndicatorKind } from '../../lib/runStatus';
+import { isRemoteThread } from '../../lib/studioRouter';
 import {
   UNCATEGORIZED_PROJECT_ID, normalizeTriggerPolicy,
-  type AgentTriggerPolicy, type Thread, type ThreadRunItem,
+  type AgentTriggerPolicy, type Thread, type ThreadRole, type ThreadRunItem,
 } from '../../types/models';
 import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
@@ -38,10 +40,18 @@ const AGENT_STATUS_LABEL = {
 export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   const { tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
+  const tt = useSliceT(THREAD_MESSAGES);
   const tcron = useSliceT(CRONJOB_MESSAGES);
   const actions = useStudioActions();
-  const { viewer, projects, getIdentity, getThreadAccess, canTalkInProject } = useStudioSelector(
-    (s) => ({ viewer: s.viewer, projects: s.projects, getIdentity: s.getIdentity, getThreadAccess: s.getThreadAccess, canTalkInProject: s.canTalkInProject }),
+  const { viewer, projects, getIdentity, getThreadAccess, canManageProject, getPendingInvitationsForThread } = useStudioSelector(
+    (s) => ({
+      viewer: s.viewer,
+      projects: s.projects,
+      getIdentity: s.getIdentity,
+      getThreadAccess: s.getThreadAccess,
+      canManageProject: s.canManageProject,
+      getPendingInvitationsForThread: s.getPendingInvitationsForThread,
+    }),
     shallowEqual,
   );
   const threadCronjobs = useStudioSelector(
@@ -51,13 +61,29 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
 
   const [participantsExpanded, setParticipantsExpanded] = useState(false);
   const [expandedAgentAddress, setExpandedAgentAddress] = useState<string | null>(null);
-  useEffect(() => setExpandedAgentAddress(null), [thread.id]);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteAddress, setInviteAddress] = useState('');
+  const [inviteRole, setInviteRole] = useState<ThreadRole>('talk');
+  const [inviteDisclosureAccepted, setInviteDisclosureAccepted] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [inviteSubmitting, setInviteSubmitting] = useState(false);
+  const [leaveOpen, setLeaveOpen] = useState(false);
+  const [pendingProjectMove, setPendingProjectMove] = useState<string | null>(null);
+  useEffect(() => {
+    setExpandedAgentAddress(null);
+    setInviteOpen(false);
+    setLeaveOpen(false);
+    setPendingProjectMove(null);
+  }, [thread.id]);
 
   const access = getThreadAccess(thread);
-  const talkableProjects = useMemo(
-    () => projects.filter((p) => p.id === thread.projectId || canTalkInProject(p)),
-    [canTalkInProject, projects, thread.projectId],
+  const isRemote = isRemoteThread(thread);
+  const pendingInvitations = getPendingInvitationsForThread(thread.id);
+  const manageableProjects = useMemo(
+    () => projects.filter((p) => p.id === thread.projectId || canManageProject(p)),
+    [canManageProject, projects, thread.projectId],
   );
+  const canMoveProject = !isRemote && access.canAdmin && (!access.project || canManageProject(access.project));
   const projMemberCount = access.project ? 1 + access.project.members.filter((m) => !sameIdentity(m.address, access.project?.creator)).length : 0;
 
   const { viewerIsSubscribed, subscribedParticipants, agentSubs, humanSubs } = useMemo(() => {
@@ -86,6 +112,30 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
     return { activeRunCount: running, activeRunByAgent: activeMap, latestRunByAgent: latestMap };
   }, [thread.items]);
 
+  const handleInviteSubmit = async () => {
+    const cleanAddr = inviteAddress.trim();
+    if (!cleanAddr) return;
+    if (!inviteDisclosureAccepted) {
+      setInviteError(tt('inviteDisclosureTitle'));
+      return;
+    }
+    setInviteSubmitting(true);
+    setInviteError(null);
+    const res = await actions.inviteParticipant(thread.id, {
+      inviteeAddress: cleanAddr,
+      role: inviteRole,
+      confirmFullHistoryDisclosure: true,
+    });
+    setInviteSubmitting(false);
+    if (res.error) setInviteError(res.error);
+    else {
+      setInviteOpen(false);
+      setInviteAddress('');
+      setInviteRole('talk');
+      setInviteDisclosureAccepted(false);
+    }
+  };
+
   return (
     <div className="cb-wb-stack">
       <Tile className="cb-wb-card">
@@ -93,25 +143,47 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
           <span className="cb-wb-card-title">{t('projectAndAccessTitle')}</span>
           <Tag type="cool-gray" size="sm">{translateRoleLabel(access.roleLabel, tc)}</Tag>
         </div>
-        <div className="cb-wb-row-between">
-          {access.project ? (
-            <Button kind="ghost" size="sm" title={t('openProjectDashboardTitle', { name: access.project.name })} onClick={() => access.project && actions.openProjectDashboard(access.project.id)}>
-              <span className="cb-row-inline"><ProjectIcon icon={access.project.icon} color={access.project.color} size={16} fallbackDetails /><span>{access.project.name} ({projMemberCount})</span></span>
-            </Button>
-          ) : <Button kind="ghost" size="sm" renderIcon={Folder} title={t('openProjectDashboardTitle', { name: t('noProjectOpen') })} onClick={() => actions.openProjectDashboard(UNCATEGORIZED_PROJECT_ID)}>{t('noProjectOpen')}</Button>}
-        </div>
-        {!access.project && <p className="cb-wb-helper">{t('unassignedThreadHint')}</p>}
-        <Layer withBackground>
-          <div className="cb-wb-form-row">
-            <div className="cb-wb-form-grow">
-              <Select id={`thread-move-project-${thread.id}`} size="sm" labelText={t('moveToProject')} value={thread.projectId ?? ''} disabled={!access.canTalk} onChange={(e) => actions.moveThreadToProject(thread.id, e.target.value || null)}>
-                <SelectItem value="" text={t('noProjectOpen')} />
-                {talkableProjects.map((project) => <SelectItem key={project.id} value={project.id} text={project.name} />)}
-              </Select>
+        {isRemote ? (
+          <>
+            <div className="cb-wb-row-wrap">
+              <Tag type="blue" size="sm">{tt('remoteHomeSiteBadge', { site: thread.hostSite })}</Tag>
+              {typeof thread.revision === 'number' && <Tag type="gray" size="sm">r{thread.revision}</Tag>}
             </div>
-            {access.canTalk && <IconButton kind="ghost" size="sm" label={t('createNewProjectTitle')} onClick={() => actions.setNewProjectModalOpen(true)}><Add size={16} /></IconButton>}
-          </div>
-        </Layer>
+            <p className="cb-wb-helper">{tt('remoteProjectWikiHiddenHint')}</p>
+          </>
+        ) : (
+          <>
+            <div className="cb-wb-row-between">
+              {access.project ? (
+                <Button kind="ghost" size="sm" title={t('openProjectDashboardTitle', { name: access.project.name })} onClick={() => access.project && actions.openProjectDashboard(access.project.id)}>
+                  <span className="cb-row-inline"><ProjectIcon icon={access.project.icon} color={access.project.color} size={16} fallbackDetails /><span>{access.project.name} ({projMemberCount})</span></span>
+                </Button>
+              ) : <Button kind="ghost" size="sm" renderIcon={Folder} title={t('openProjectDashboardTitle', { name: t('noProjectOpen') })} onClick={() => actions.openProjectDashboard(UNCATEGORIZED_PROJECT_ID)}>{t('noProjectOpen')}</Button>}
+            </div>
+            {!access.project && <p className="cb-wb-helper">{t('unassignedThreadHint')}</p>}
+            <Layer withBackground>
+              <div className="cb-wb-form-row">
+                <div className="cb-wb-form-grow">
+                  <Select
+                    id={`thread-move-project-${thread.id}`}
+                    size="sm"
+                    labelText={t('moveToProject')}
+                    value={thread.projectId ?? ''}
+                    disabled={!canMoveProject}
+                    onChange={(e) => {
+                      const nextId = e.target.value || '';
+                      if (nextId !== (thread.projectId ?? '')) setPendingProjectMove(nextId);
+                    }}
+                  >
+                    <SelectItem value="" text={t('noProjectOpen')} />
+                    {manageableProjects.map((project) => <SelectItem key={project.id} value={project.id} text={project.name} />)}
+                  </Select>
+                </div>
+                {canMoveProject && <IconButton kind="ghost" size="sm" label={t('createNewProjectTitle')} onClick={() => actions.setNewProjectModalOpen(true)}><Add size={16} /></IconButton>}
+              </div>
+            </Layer>
+          </>
+        )}
       </Tile>
 
       <Tile className="cb-wb-card">
@@ -218,13 +290,21 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
               </Accordion>
             ) : <p className="cb-wb-helper">{t('noAgentSubscribers')}</p>}
 
-            <div className="cb-wb-section-head"><span className="cb-wb-section-label">{t('humansSectionTitle', { count: humanSubs.length })}</span></div>
+            <div className="cb-wb-section-head">
+              <span className="cb-wb-section-label">{t('humansSectionTitle', { count: humanSubs.length })}</span>
+              {access.canAdmin && (
+                <Button kind="tertiary" size="sm" renderIcon={UserFollow} onClick={() => { setInviteError(null); setInviteDisclosureAccepted(false); setInviteOpen(true); }}>
+                  {tt('inviteMemberBtn')}
+                </Button>
+              )}
+            </div>
             {humanSubs.length > 0 ? (
               <Layer withBackground>
                 <ul className="cb-wb-list">
                   {humanSubs.map((sub) => {
                     const info = getIdentity(sub.address);
                     const visibleSubAddr = formatVisibleAddress(sub.address);
+                    const isMemberCreator = sameIdentity(thread.starter, sub.address) || sub.role === 'creator';
                     return (
                       <li key={sub.address} className="cb-wb-member-row">
                         <div className="cb-wb-member-id">
@@ -234,16 +314,143 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
                             <div className="cb-wb-member-meta">{info ? `${info.displayName} · ${info.role}` : tc('kindHuman')}</div>
                           </div>
                         </div>
-                        {access.canTalk && <Button kind="ghost" size="sm" title={t('unsubscribeTitle', { address: visibleSubAddr })} onClick={() => actions.unsubscribeParticipant(thread.id, sub.address)}>{t('removeBtn')}</Button>}
+                        <div className="cb-wb-inline-group">
+                          {access.canAdmin && !isMemberCreator ? (
+                            <Select
+                              id={`role-${thread.id}-${sub.address}`}
+                              labelText={tt('inviteRoleLabel')}
+                              hideLabel
+                              size="sm"
+                              inline
+                              value={sub.role ?? 'talk'}
+                              onChange={(e) => { void actions.setParticipantRole(thread.id, sub.address, e.target.value as ThreadRole); }}
+                            >
+                              <SelectItem value="read" text={tt('inviteRoleRead')} />
+                              <SelectItem value="talk" text={tt('inviteRoleTalk')} />
+                              <SelectItem value="admin" text={tt('inviteRoleAdmin')} />
+                            </Select>
+                          ) : (
+                            <Tag type="cool-gray" size="sm">{sub.role ?? (isMemberCreator ? 'creator' : 'talk')}</Tag>
+                          )}
+                          {access.canAdmin && !isMemberCreator && (
+                            <Button kind="ghost" size="sm" title={t('unsubscribeTitle', { address: visibleSubAddr })} onClick={() => actions.unsubscribeParticipant(thread.id, sub.address)}>{t('removeBtn')}</Button>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
                 </ul>
               </Layer>
             ) : <p className="cb-wb-helper">{t('noHumanSubscribers')}</p>}
+
+            {pendingInvitations.length > 0 && (
+              <Layer withBackground>
+                <ul className="cb-wb-list">
+                  {pendingInvitations.map((inv) => (
+                    <li key={inv.id} className="cb-wb-member-row">
+                      <div className="cb-wb-member-text">
+                        <div className="cb-wb-member-addr">{formatVisibleAddress(inv.inviteeAddress)}</div>
+                        <div className="cb-wb-member-meta">{inv.role} · {inv.status}</div>
+                      </div>
+                      {access.canAdmin && (
+                        <Button kind="ghost" size="sm" onClick={() => { void actions.withdrawInvitation(thread.id, inv.id); }}>{tc('cancel')}</Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </Layer>
+            )}
+
+            {!access.isCreator && (
+              <div className="cb-wb-actions-end">
+                <Button kind="danger--ghost" size="sm" renderIcon={Logout} onClick={() => setLeaveOpen(true)}>
+                  {tt('leaveThreadBtn')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </Tile>
+
+      <Modal
+        open={inviteOpen}
+        modalHeading={tt('inviteModalTitle')}
+        primaryButtonText={tt('inviteSubmitBtn')}
+        secondaryButtonText={tc('cancel')}
+        primaryButtonDisabled={!inviteAddress.trim() || !inviteDisclosureAccepted || inviteSubmitting}
+        onRequestClose={() => setInviteOpen(false)}
+        onRequestSubmit={() => { void handleInviteSubmit(); }}
+      >
+        <div className="cb-wb-stack">
+          <InlineNotification
+            kind="warning"
+            lowContrast
+            hideCloseButton
+            title={tt('inviteDisclosureTitle')}
+            subtitle={tt('inviteDisclosureBody')}
+          />
+          <TextInput
+            id={`invite-addr-${thread.id}`}
+            labelText={tt('inviteAddressLabel')}
+            placeholder={tt('inviteAddressPlaceholder')}
+            value={inviteAddress}
+            onChange={(e) => setInviteAddress(e.target.value)}
+          />
+          <Select
+            id={`invite-role-${thread.id}`}
+            labelText={tt('inviteRoleLabel')}
+            value={inviteRole}
+            onChange={(e) => setInviteRole(e.target.value as ThreadRole)}
+          >
+            <SelectItem value="read" text={tt('inviteRoleRead')} />
+            <SelectItem value="talk" text={tt('inviteRoleTalk')} />
+            <SelectItem value="admin" text={tt('inviteRoleAdmin')} />
+          </Select>
+          <Checkbox
+            id={`invite-disclosure-${thread.id}`}
+            labelText={tt('inviteDisclosureConfirm')}
+            checked={inviteDisclosureAccepted}
+            onChange={(_e, { checked }) => setInviteDisclosureAccepted(Boolean(checked))}
+          />
+          {inviteError && <InlineNotification kind="error" lowContrast hideCloseButton title={inviteError} />}
+        </div>
+      </Modal>
+
+      <Modal
+        open={pendingProjectMove !== null}
+        modalHeading={tt('moveProjectDisclosureTitle')}
+        primaryButtonText={tt('moveProjectConfirmBtn')}
+        secondaryButtonText={tc('cancel')}
+        onRequestClose={() => setPendingProjectMove(null)}
+        onRequestSubmit={() => {
+          const target = pendingProjectMove;
+          setPendingProjectMove(null);
+          if (target !== null) actions.moveThreadToProject(thread.id, target || null);
+        }}
+      >
+        <InlineNotification
+          kind="warning"
+          lowContrast
+          hideCloseButton
+          title={tt('moveProjectDisclosureTitle')}
+          subtitle={tt('moveProjectDisclosureBody')}
+        />
+      </Modal>
+
+      <Modal
+        open={leaveOpen}
+        danger
+        modalHeading={tt('leaveThreadConfirmTitle')}
+        primaryButtonText={tt('leaveThreadBtn')}
+        secondaryButtonText={tc('cancel')}
+        onRequestClose={() => setLeaveOpen(false)}
+        onRequestSubmit={() => {
+          setLeaveOpen(false);
+          void actions.leaveThread(thread.id);
+        }}
+      >
+        <p>{tt('leaveThreadConfirmBody')}</p>
+      </Modal>
 
       <Tile className="cb-wb-card">
         <div className="cb-wb-card-head">

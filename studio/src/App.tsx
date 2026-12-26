@@ -22,7 +22,7 @@ import { SHELL_MESSAGES } from './i18n/shellMessages';
 import { FastIconButton as IconButton } from './components/FastCarbon';
 import { PanelResizeHandle } from './components/PanelResizeHandle';
 import { StudioFeatureFlags } from './components/StudioFeatureFlags';
-import { InboxDashboard } from './features/dashboard/InboxDashboard';
+import { ActivityDashboard } from './features/dashboard/ActivityDashboard';
 import { Topbar } from './features/shell/Topbar';
 import { LeftSidebar } from './features/sidebar/LeftSidebar';
 import {
@@ -421,7 +421,7 @@ function StudioWorkspaceShell(): JSX.Element {
             />
           )}
 
-          {centerView === 'dashboard' && <InboxDashboard />}
+          {centerView === 'dashboard' && <ActivityDashboard />}
           {centerView !== 'dashboard' && (
             <Suspense fallback={<div className="gl-center cb-route-loading" aria-busy="true" />}>
 

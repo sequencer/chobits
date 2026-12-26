@@ -17,6 +17,7 @@ import { translateRoleLabel } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
+import { isRemoteThread } from '../../lib/studioRouter';
 import { isUncategorizedProjectId, type ThreadPostItem } from '../../types/models';
 import '../dashboard/dashboard.scss';
 import '../../lib/carbonSetup';
@@ -41,14 +42,14 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
   const {
     theme, viewer, threads, projects, wikiByProject, centerView, activeProjectId,
     getIdentity, getVisibleThreads, canManageProject, getProjectRole, canPinThread,
-    getPendingMailHoldsForThread, getProject, canViewProject, getUnreadCountForThread,
+    getPendingExecutionHoldsForThread, getProject, canViewProject, getUnreadCountForThread,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, threads: s.threads, projects: s.projects,
       wikiByProject: s.wikiByProject, centerView: s.centerView, activeProjectId: s.activeProjectId,
-      mailHolds: s.mailHolds, getIdentity: s.getIdentity, getVisibleThreads: s.getVisibleThreads,
+      executionHolds: s.executionHolds, getIdentity: s.getIdentity, getVisibleThreads: s.getVisibleThreads,
       canManageProject: s.canManageProject, getProjectRole: s.getProjectRole, canPinThread: s.canPinThread,
-      getPendingMailHoldsForThread: s.getPendingMailHoldsForThread,
+      getPendingExecutionHoldsForThread: s.getPendingExecutionHoldsForThread,
       getProject: s.getProject, canViewProject: s.canViewProject,
       getUnreadCountForThread: s.getUnreadCountForThread,
     }),
@@ -85,7 +86,7 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
       const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
       if (pinDiff !== 0) return pinDiff;
       if (sortMode === 'new') return b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
-      const score = (th: typeof a) => getUnreadCountForThread(th) * 10 + getPendingMailHoldsForThread(th.id).length * 8 + (th.status === 'open' ? 4 : 0);
+      const score = (th: typeof a) => getUnreadCountForThread(th) * 10 + getPendingExecutionHoldsForThread(th.id).length * 8 + (th.status === 'open' ? 4 : 0);
       const diff = score(b) - score(a);
       return diff !== 0 ? diff : b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
     });
@@ -293,7 +294,7 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
               const attachmentCount = posts.reduce((acc, p) => acc + p.attachments.length, 0);
               const runningCount = thread.items.filter((i) => i.type === 'run' && i.status === 'running').length;
               const participantCount = thread.participants.filter((p) => p.subscribed).length;
-              const pendingGates = getPendingMailHoldsForThread(thread.id);
+              const pendingGates = getPendingExecutionHoldsForThread(thread.id);
               const excerpt = getExcerptFromThread(thread);
               const allowPin = canManage && canPinThread(thread);
               const isClosed = thread.status === 'closed';
@@ -329,6 +330,7 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
                             label={runningCount > 0 ? t('projectRunningCount', { count: runningCount }) : pendingGates.length > 0 ? t('redditPendingGateFlair', { count: pendingGates.length }) : tc('statusOpen')}
                           />
                           {thread.pinned && <Tag type="teal" size="sm" renderIcon={PinFilled}>{t('pinnedBadge')}</Tag>}
+                          {isRemoteThread(thread) && <Tag type="blue" size="sm">{thread.hostSite}</Tag>}
                           <Avatar address={thread.starter} size="xs" />
                           <span>{t('redditPostedBy')}</span>
                           <IdentityBadge address={thread.starter} />

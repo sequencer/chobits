@@ -590,7 +590,7 @@ export function AccountPoolStudioPreview({
   );
 }
 
-export function MailGateStudioPreview({
+export function ExecutionGateStudioPreview({
   locale,
 }: {
   locale: DemoLocale;
@@ -606,7 +606,7 @@ export function MailGateStudioPreview({
       ref={stageRef}
       className="cb-preview-stage cb-preview-gate"
       aria-hidden="true"
-      data-preview="mail-gate"
+      data-preview="execution-gate"
     >
       <div className="cb-preview-phase-row">
         <span className={`cb-preview-phase${phase === 0 ? ' is-active' : ''}`}>

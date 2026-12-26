@@ -11,29 +11,11 @@ use std::path::PathBuf;
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub(super) site: SiteOptions,
-    pub(super) federation: FederationOptions,
     pub(super) directory: DirectoryOptions,
     pub(super) worker: WorkerOptions,
     pub(super) sandbox: SandboxOptions,
     pub(crate) spiffe: SpiffeOptions,
     pub(super) logging: LoggingOptions,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct FederationOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_agent_hop_depth: Option<u32>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "string_list"
-    )]
-    pub(super) outbound_approvers: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allow_loopback_peers: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) default_worker_permission: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -48,12 +30,6 @@ pub(super) struct SiteStudioOptions {
 pub(super) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none", alias = "domain")]
     pub(super) id: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "string_list"
-    )]
-    pub(super) outbound_approvers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) allow_loopback_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,12 +54,8 @@ pub(super) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) secrets_key_file: Option<PathBuf>,
     pub(super) studio: SiteStudioOptions,
-    pub(super) federation: FederationOptions,
-    pub(super) compaction: SiteCompactionOptions,
     pub(super) workers: SiteWorkersOptions,
     pub(super) storage: SiteStorageOptions,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) auto_wake_on_result: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) require_spiffe_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,15 +114,6 @@ pub(super) struct SiteHttpOptions {
     pub(super) allow_non_loopback: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_body_bytes: Option<usize>,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct SiteCompactionOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_chars: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_turns: Option<usize>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -235,15 +198,7 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) agy_bin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) claude_bin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) conversation_address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server_spiffe_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) renew_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) heartbeat_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -393,10 +348,6 @@ impl Settings {
         let env = Environment(&read);
         env.string("CHOBITS_SITE_DOMAIN", &mut self.site.id);
         env.string("CHOBITS_SITE_ID", &mut self.site.id);
-        env.list(
-            "CHOBITS_OUTBOUND_APPROVERS",
-            &mut self.site.outbound_approvers,
-        );
         env.flag(
             "CHOBITS_ALLOW_LOOPBACK_PEERS",
             &mut self.site.allow_loopback_peers,
@@ -494,14 +445,6 @@ impl Settings {
                     .context("CHOBITS_MAX_BODY_BYTES must be a nonnegative byte count")?,
             );
         }
-        env.number(
-            "CHOBITS_AUTO_COMPACT_MAX_CHARS",
-            &mut self.site.compaction.max_chars,
-        );
-        env.number(
-            "CHOBITS_AUTO_COMPACT_MAX_TURNS",
-            &mut self.site.compaction.max_turns,
-        );
         env.flag(
             "CHOBITS_REQUIRE_SPIFFE_PEERS",
             &mut self.site.require_spiffe_peers,
@@ -550,16 +493,8 @@ impl Settings {
         env.path("CHOBITS_STATE_DIR", &mut self.worker.state_dir);
         env.path("CHOBITS_WORKSPACES_DIR", &mut self.worker.workspaces_dir);
         env.string(
-            "CHOBITS_CONVERSATION_ADDRESS",
-            &mut self.worker.conversation_address,
-        );
-        env.string(
             "CHOBITS_SERVER_SPIFFE_PATH",
             &mut self.worker.server_spiffe_path,
-        );
-        env.number(
-            "CHOBITS_RENEW_INTERVAL_MS",
-            &mut self.worker.renew_interval_ms,
         );
         env.number(
             "CHOBITS_HEARTBEAT_INTERVAL_MS",

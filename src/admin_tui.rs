@@ -396,7 +396,7 @@ pub async fn load_registered_candidates(
     site_id: &str,
 ) -> Result<Vec<RegisteredAdminCandidate>> {
     let other_site: Option<String> = sqlx::query_scalar(
-        "SELECT site_id FROM fed_site_config WHERE site_id != $1 LIMIT 1",
+        "SELECT site_id FROM site_config WHERE site_id != $1 LIMIT 1",
     )
     .bind(site_id)
     .fetch_optional(db.pool())
@@ -409,7 +409,7 @@ pub async fn load_registered_candidates(
 
     let rows = sqlx::query(
         "SELECT id, address, display_name, issuer, subject, is_admin
-         FROM fed_users
+         FROM users
          WHERE site_id = $1 AND archived = 0
          ORDER BY created_at ASC",
     )
@@ -437,7 +437,7 @@ pub async fn apply_selected_admins(
 ) -> Result<Vec<String>> {
     let mut tx = db.begin_write().await?;
     let rows = sqlx::query(
-        "SELECT id, address FROM fed_users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
+        "SELECT id, address FROM users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
     )
     .bind(site_id)
     .fetch_all(&mut *tx)
@@ -453,7 +453,7 @@ pub async fn apply_selected_admins(
         } else {
             0i64
         };
-        sqlx::query("UPDATE fed_users SET is_admin = $3 WHERE site_id = $1 AND id = $2")
+        sqlx::query("UPDATE users SET is_admin = $3 WHERE site_id = $1 AND id = $2")
             .bind(site_id)
             .bind(&id)
             .bind(flag)
@@ -463,7 +463,7 @@ pub async fn apply_selected_admins(
 
     let now_ms = Utc::now().timestamp_millis();
     sqlx::query(
-        "UPDATE fed_worker_policy_states
+        "UPDATE worker_policy_states
          SET permission_policy_version = permission_policy_version + 1,
              permission_updated_at = $2
          WHERE site_id = $1",

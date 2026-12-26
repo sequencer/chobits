@@ -188,7 +188,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
       >
         <ModalHeader
           title={t('fuseModalTitle')}
-          label={`${t('fuseRoundLabel', { round: draft.round })} · ${seqRangeLabel}`}
+          label={`${t('fuseRoundLabel', { round: draft.round })} · v${draft.version ?? draft.round} · ${seqRangeLabel}`}
           iconDescription={tc('close')}
         />
         <ModalBody className="cb-fuse-modal-body">

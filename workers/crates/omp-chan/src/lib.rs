@@ -8,7 +8,7 @@ use chobits_core::{
     SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
     WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_sandboxed_command_for_slot,
+    build_logged_out_balance_report, build_sandboxed_command_for_slot_with_bridge,
     build_unavailable_balance_report, decode_utf8_lossy, ensure_slot_home_dir, expand_user,
     get_default_spawner, hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, omp_flags_for_permission,
@@ -1337,7 +1337,8 @@ impl OmpWorkerAdapter {
         let ws_root = resolve_workspaces_root(&self.cfg);
         let accounts_root = resolve_accounts_root(&self.cfg);
         let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-        let cmd = build_sandboxed_command_for_slot(
+        let agent_session = self.agent_bridge.register_session();
+        let cmd = build_sandboxed_command_for_slot_with_bridge(
             &raw_cmd,
             effective_perm,
             working_dir,
@@ -1345,6 +1346,7 @@ impl OmpWorkerAdapter {
             state_dir,
             Some(&accounts_root),
             active_slot_home,
+            Some(agent_session.url_file_dir()),
             self.cfg.bwrap_bin.as_deref(),
             &self.cfg.sandbox_mask_paths,
             &self.cfg.harness_state_dirs,
@@ -1358,7 +1360,6 @@ impl OmpWorkerAdapter {
         };
         #[cfg(not(test))]
         let mut env = ctx.scrubbed_env();
-        let agent_session = self.agent_bridge.register_session();
         agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
             let home_str = slot_home.to_string_lossy().into_owned();
@@ -1915,9 +1916,9 @@ impl ExecuteBtwGuard<'_> {
         }
         if let Some(new_c) = new_child {
             if let Some(s) = new_c.agent_session() {
-                self.ctx.set_steer_secret_sink(Some(s.secret_sink()));
-                self.agent_turn_guard =
-                    Some(s.activate_turn(ActiveAgentTurn::from_turn_context(self.ctx, true)));
+                let guard = s.activate_turn(ActiveAgentTurn::from_turn_context(self.ctx, true));
+                self.ctx.set_steer_secret_sink(Some(guard.secret_sink()));
+                self.agent_turn_guard = Some(guard);
             }
             let ctx_for_frame = self.ctx.clone();
             new_c.set_frame_callback(Some(Arc::new(move |line: &str| {
@@ -2152,8 +2153,9 @@ impl HarnessAdapter for OmpWorkerAdapter {
 
         guard.child_opt = Some(child.clone());
         guard._agent_turn_guard = child.agent_session().map(|s| {
-            ctx.set_steer_secret_sink(Some(s.secret_sink()));
-            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false))
+            let turn_guard = s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
+            ctx.set_steer_secret_sink(Some(turn_guard.secret_sink()));
+            turn_guard
         });
 
         let child_for_abort = child.clone();
@@ -2936,32 +2938,35 @@ mod tests {
         text: &str,
     ) -> ClaimedTurn {
         let conv_addr = "pi@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        let mut meta_obj = metadata.as_object().cloned().unwrap_or_default();
+        let perm = meta_obj
+            .get("permission")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default" && *s != "inherit")
+            .unwrap_or("full-access")
+            .to_owned();
+        meta_obj.insert("permission".to_owned(), json!(perm));
         ClaimedTurn {
             turn_id: "t-omp-1".to_owned(),
             attempt_id: attempt_id.to_owned(),
             conversation_address: conv_addr.to_owned(),
             workspace_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
-            origin_site: "laptop".to_owned(),
-            origin_message_id: "msg-1".to_owned(),
+            thread: chobits_core::ThreadRef::new("laptop", "th-omp"),
+            wake_id: "42140c51-9d1a-4bb7-b834-71240f670259".to_owned(),
             input_snapshot: InputSnapshot {
-                request_id: Some("req-1".to_owned()),
-                origin_site: "laptop".to_owned(),
-                origin_message_id: "msg-1".to_owned(),
                 from: "alice@laptop~11111111-2222-4333-8444-555555555555".to_owned(),
-                target_address: conv_addr.to_owned(),
-                conversation_address: conv_addr.to_owned(),
                 revision: 1,
-                content_hash: "a".repeat(64),
                 payload: Payload {
                     text: text.to_owned(),
                     model: Some("claude-sonnet-4-5".to_owned()),
                     harness: Some("omp".to_owned()),
-                    outcome: None,
-                    turn_id: None,
-                    request_message_id: None,
-                    reasoning_effort: None,
-                    metadata,
+                    metadata: Value::Object(meta_obj),
                 },
+                permission_auth: Some(chobits_core::PermissionAuthorization {
+                    authorized_perm: perm,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             harness_binding: HarnessBinding {
@@ -2973,6 +2978,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
             account_slot_id: None,
+            secret_leases: Default::default(),
         }
     }
 
@@ -3391,7 +3397,19 @@ for raw in sys.stdin:
 
         let mut cfg = WorkerConfig::test_default("omp", "http://127.0.0.1:0");
         cfg.worker_id = "w-omp".to_owned();
-        cfg.workspaces_dir = Some(tmp.path().join("ws").to_string_lossy().into_owned());
+        let ws_root = tmp.path().join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        let fake_bwrap = tmp.path().join("fake-bwrap-passthrough");
+        if !fake_bwrap.exists() {
+            fs::write(
+                &fake_bwrap,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
         cfg.heartbeat_interval_ms = 200;
         let sess_dir = tmp.path().join("sess").to_string_lossy().into_owned();
 
@@ -3505,7 +3523,19 @@ for raw in sys.stdin:
         let api = RecordingApi::new();
         let mut cfg = WorkerConfig::test_default("omp", "http://127.0.0.1:0");
         cfg.worker_id = "w-omp".to_owned();
-        cfg.workspaces_dir = Some(tmp.path().join("ws").to_string_lossy().into_owned());
+        let ws_root = tmp.path().join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        let fake_bwrap = tmp.path().join("fake-bwrap-passthrough");
+        if !fake_bwrap.exists() {
+            fs::write(
+                &fake_bwrap,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
         cfg.heartbeat_interval_ms = 80;
         let sess_dir = tmp.path().join("sess").to_string_lossy().into_owned();
 
@@ -3514,6 +3544,7 @@ for raw in sys.stdin:
             TurnSteerDirective {
                 steer_seq: 1,
                 id: "s1".to_owned(),
+                post_seq: 1,
                 instruction: "first".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "x".to_owned(),
@@ -3521,6 +3552,7 @@ for raw in sys.stdin:
             TurnSteerDirective {
                 steer_seq: 2,
                 id: "s2".to_owned(),
+                post_seq: 2,
                 instruction: "second".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "x".to_owned(),
@@ -3608,7 +3640,19 @@ for raw in sys.stdin:
         ));
         let mut cfg = WorkerConfig::test_default("omp", "http://127.0.0.1:0");
         cfg.worker_id = "w-omp".to_owned();
-        cfg.workspaces_dir = Some(tmp.path().join("ws").to_string_lossy().into_owned());
+        let ws_root = tmp.path().join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        let fake_bwrap = tmp.path().join("fake-bwrap-passthrough");
+        if !fake_bwrap.exists() {
+            fs::write(
+                &fake_bwrap,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
         let sess_dir = tmp.path().join("sess").to_string_lossy().into_owned();
 
         // 1. Native `btw` command on loaded bound_sid (read-only tools, warm pool untouched).
@@ -3625,7 +3669,7 @@ for raw in sys.stdin:
                 "a-btw-native",
                 "main-omp-1",
                 "full-access",
-                json!({"studio_wake_mode": "summary_refresh"}),
+                json!({"wake_mode": "summary_refresh"}),
                 "",
             ),
             adapter_native,
@@ -3666,7 +3710,7 @@ for raw in sys.stdin:
                 "a-btw-v19",
                 "main-omp-1",
                 "full-access",
-                json!({"studio_wake_mode": "summary_refresh"}),
+                json!({"wake_mode": "summary_refresh"}),
                 "",
             ),
             adapter_v19,
@@ -3698,8 +3742,8 @@ for raw in sys.stdin:
                 "a-btw-fork",
                 "main-omp-1",
                 "",
-                json!({"btw_quote": "quoted text"}),
-                "/btw explain",
+                json!({"wake_mode": "quote_ask", "quote": "quoted text"}),
+                "explain",
             ),
             adapter_fork,
             None,
@@ -3730,7 +3774,7 @@ for raw in sys.stdin:
                 "a-btw-nosess",
                 "main-omp-gone",
                 "",
-                json!({"studio_wake_mode": "next_prompt"}),
+                json!({"wake_mode": "next_prompt"}),
                 "",
             ),
             adapter_nosess,
@@ -3910,7 +3954,19 @@ for raw in sys.stdin:
             let api = RecordingApi::new();
             let mut cfg = WorkerConfig::test_default("omp", "http://127.0.0.1:0");
             cfg.worker_id = "w-omp".to_owned();
-            cfg.workspaces_dir = Some(tmp.path().join("ws").to_string_lossy().into_owned());
+            let ws_root = tmp.path().join("ws");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        let fake_bwrap = tmp.path().join("fake-bwrap-passthrough");
+        if !fake_bwrap.exists() {
+            fs::write(
+                &fake_bwrap,
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
             let sess_dir = tmp.path().join("sess").to_string_lossy().into_owned();
 
             let adapter = Arc::new(BtwWorkerWrapper(OmpWorkerAdapter::with_warm_pool(
@@ -3930,8 +3986,8 @@ for raw in sys.stdin:
                         attempt_id,
                         "main-omp-1",
                         "",
-                        json!({"btw_quote": "quoted"}),
-                        "/btw explain",
+                        json!({"wake_mode": "quote_ask", "quote": "quoted"}),
+                        "explain",
                     ),
                     adapter_run,
                     None,

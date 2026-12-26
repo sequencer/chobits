@@ -2,7 +2,7 @@
 #   - SPIRE 1.16.0 `sshpop` node attestation + `systemd:id:` kernel workload attestation
 #   - SPIFFE mTLS across `chobits-directory` and `chobits` peering (spoof & forged header rejection)
 #   - `bubblewrap` sandbox isolation (`/run/spire` masked; sensitive env vars scrubbed)
-#   - Cross-site Mail Gate outbound & inbound human release
+#   - Cross-site Execution Gate human release on v3 threads
 {
   pkgs,
   chobitsPkg,
@@ -491,7 +491,7 @@ pkgs.testers.runNixOSTest {
           vm.wait_for_file("/run/chobits/admin.sock")
       print("  [ok] All SPIFFE-authenticated services came up")
 
-      print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer inbox, & exposed worker/local routes ===")
+      print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer thread ops, & exposed worker/local routes ===")
       siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
       siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
 
@@ -517,13 +517,13 @@ pkgs.testers.runNixOSTest {
       )
       assert st_dir == 403, f"Expected 403 for spoofed directory publish, got {st_dir}"
 
-      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/inbox", {}, expect_ok=False)
-      assert st_unauth == 403, f"Expected 403 for unauthenticated peer inbox, got {st_unauth}"
+      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/peer/threads/submit", {}, expect_ok=False)
+      assert st_unauth == 403, f"Expected 403 for unauthenticated peer thread submit, got {st_unauth}"
 
       st_hdr, _ = https_api(
           siteA,
           "POST",
-          "https://siteB:8788/fed/v1/inbox",
+          "https://siteB:8788/fed/v1/peer/threads/invite",
           {},
           headers={"x-chobits-peer-site": "site-c"},
           cert="/tmp/roguesite/svid.0.pem",
@@ -536,7 +536,14 @@ pkgs.testers.runNixOSTest {
           siteA,
           "POST",
           "https://siteB:8788/fed/v1/worker/claim",
-          {"worker_id": "rogue", "harness": "codex-deploy"},
+          {
+              "worker_id": "rogue",
+              "worker_instance_id": "11111111-1111-4111-8111-111111111111",
+              "harness": "codex-deploy",
+              "supports_steer": False,
+              "lease_seconds": 30,
+              "wait_ms": 0,
+          },
           cert="/tmp/roguesite/svid.0.pem",
           key="/tmp/roguesite/svid.0.key",
           expect_ok=False,
@@ -545,25 +552,21 @@ pkgs.testers.runNixOSTest {
       siteB.fail("curl -sS --max-time 2 http://siteA:8787/fed/v1/site")
       print("  [ok] Split-listener SPIFFE rejections passed")
 
-      print("=== Scene 3: Publish resources, cross-site Mail Gate release, & bwrap sandbox SPIRE isolation ===")
+      print("=== Scene 3: Publish resources, cross-site Execution Gate release, & bwrap sandbox SPIRE isolation ===")
       _, ops = local_api(siteA, "POST", "/fed/v1/users/map", {
-          "issuer": "https://keycloak.demo/realms/ops",
-          "subject": "ops-a",
-          "local_name": "ops",
-          "display_name": "Ops Admin",
+          "name": "ops",
+          "displayName": "Ops Admin",
       })
       siteA.succeed("chobits configure --domain site-a --state-dir /var/lib/chobits --admin ops --non-interactive")
       local_api(siteA, "POST", "/fed/v1/directory/publish", {
           "address": "planner@site-a",
-          "kind": "conversation",
+          "kind": "agent",
           "description": "Planner on Site A",
           "capabilities": {"harness": "codex-planner"},
       })
       local_api(siteB, "POST", "/fed/v1/users/map", {
-          "issuer": "https://keycloak.demo/realms/ops",
-          "subject": "sec-admin",
-          "local_name": "secadmin",
-          "display_name": "Security Admin",
+          "name": "secadmin",
+          "displayName": "Security Admin",
       })
       siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin secadmin --non-interactive")
       local_api(siteB, "POST", "/fed/v1/directory/publish", {
@@ -571,66 +574,58 @@ pkgs.testers.runNixOSTest {
           "kind": "service",
           "description": "Privileged deploy service on Site B",
           "capabilities": {"harness": "codex-deploy"},
-          "hold_inbound": True,
       })
 
       pairing = json.loads(siteA.succeed("chobits peer pair https://siteB:8788 --admin-socket /run/chobits/admin.sock"))
       assert pairing["status"] == "approved", pairing
-      _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
-          "name": "deployer", "workerAddress": "deploy@site-b", "sandboxMode": "workspace-write",
-          "initialPolicy": {
-              "agent_address": "deployer", "access_mode": "mesh",
-              "allow": [ops["address"]], "unmatched_action": "reject",
-          },
-      })
-      local_api(siteB, "POST", "/fed/v1/gate/inbound-policy", {
-          "target": deploy["address"], "hold_inbound": True,
-      })
       admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/ops", "x-auth-subject": "sec-admin"}
-      _, m_probe = local_api(
-          siteA,
-          "POST",
-          "/fed/v1/messages",
-          {
-              "idempotency_key": "probe-sandbox-1",
-              "to": [deploy["address"]],
-              "kind": "job_request",
-              "payload": {"text": "[PROBE_SANDBOX]", "harness": "codex-deploy"},
-          },
-      )
-      hold_out = wait_for("outbound cross-site hold on siteA", lambda: local_api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
-      assert hold_out["direction"] == "outbound", hold_out
-      local_api(siteA, "POST", f"/fed/v1/gate/holds/{hold_out['id']}/decision", {
-          "action": "release",
-          "revision": hold_out["revision"],
-          "content_hash": hold_out["content_hash"],
-          "recipients_hash": hold_out["recipients_hash"],
-          "attachments_hash": hold_out["attachments_hash"],
-      })
-      hold_p = wait_for("hold for sandbox probe", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
-      assert hold_p["direction"] == "inbound", hold_p
-      local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
-          "action": "release",
-          "revision": hold_p["revision"],
-          "content_hash": hold_p["content_hash"],
-          "recipients_hash": hold_p["recipients_hash"],
-          "attachments_hash": hold_p["attachments_hash"],
+      _, t_b_anchor = local_api(siteB, "POST", "/fed/v1/threads", {
+          "title": "Site B deploy anchor",
       }, headers=admin_b_hdrs)
+      _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
+          "threadId": t_b_anchor["id"],
+          "name": "deployer",
+          "workerAddress": "deploy@site-b",
+          "harness": "codex-deploy",
+          "sandboxMode": "workspace-write",
+      }, headers=admin_b_hdrs)
+      _, t_probe = local_api(siteA, "POST", "/fed/v1/threads", {
+          "title": "Sandbox isolation probe",
+          "prompt": "Verify bwrap isolation and Execution Gate hold across sites.",
+      })
+      thread_id = t_probe["id"]
+      local_api(siteA, "POST", f"/fed/v1/threads/{thread_id}/invitations", {
+          "invitee": deploy["address"],
+          "role": "talk",
+      })
+      _, p_probe = local_api(siteA, "POST", f"/fed/v1/threads/{thread_id}/posts", {
+          "body": f"@{deploy['address']} [PROBE_SANDBOX]",
+      })
+      probe_seq = p_probe["seq"]
 
-      def result_text(message):
-          mid = message["message_id"]
-          def verified():
-              deliveries = local_api(siteA, "GET", f"/fed/v1/messages/{mid}")[1]["deliveries"]
-              delivery = next(d for d in deliveries if d["recipient"] == deploy["address"])
-              assert delivery["state"] not in ("failed", "rejected"), delivery
-              return delivery["result_verified"] and delivery["state"] == "finished"
+      hold_p = wait_for(
+          "execution gate hold for sandbox probe on siteB",
+          lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending", headers=admin_b_hdrs)[1] or None,
+      )[0]
+      _, rel_p = local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
+          "action": "release",
+          "wake_id": hold_p["wakeId"],
+          "authorized_input_hash": hold_p["authorizedInputHash"],
+          "permission_ceiling": hold_p["permissionCeiling"],
+      }, headers=admin_b_hdrs)
+      assert rel_p["status"] == "released" and hold_p["id"] in rel_p["releasedHoldIds"], rel_p
 
-          wait_for(f"verified deployer result for {mid}", verified)
-          _, mailbox = local_api(siteA, "GET", f"/fed/v1/conversations/{ops['address']}/mailbox")
-          return next(m["payload"]["text"] for m in mailbox["entries"]
-                      if m["kind"] == "result" and m["from"] == deploy["address"] and m["in_reply_to"] == mid)
+      def result_text():
+          def found():
+              posts_resp = local_api(siteA, "GET", f"/fed/v1/threads/{thread_id}/posts")[1]
+              posts = posts_resp if isinstance(posts_resp, list) else []
+              for p in posts:
+                  if p.get("author") == deploy["address"] and p.get("inReplyTo") == probe_seq:
+                      return p["body"]
+              return None
+          return wait_for(f"verified deployer reply in thread {thread_id}", found)
 
-      probe_json = json.loads(result_text(m_probe))
+      probe_json = json.loads(result_text())
       assert probe_json["spire_entries"] == [], f"SPIRE sockets leaked inside bwrap sandbox: {probe_json}"
       assert probe_json["leaked_envs"] == [], f"Secret env vars leaked inside bwrap sandbox: {probe_json}"
       assert probe_json["spiffe_fetch_rc"] != 0, f"Sandbox should not reach spire-agent socket: {probe_json}"

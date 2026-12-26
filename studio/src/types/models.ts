@@ -8,10 +8,13 @@ export type SettingsSection = 'general' | 'secrets' | 'resources' | 'resources-h
 export type ResourceSharePolicy = 'always_ask' | '1d' | '1w' | '1m' | '3m' | '1y' | 'permanent';
 export type ProjectIconKey = 'folder' | 'star' | 'bookmark' | 'cpu' | 'terminal' | 'code' | 'bug' | 'shield' | 'archive' | 'book' | 'flame' | 'sparkles';
 export type ProjectColorKey = 'blue' | 'cyan' | 'purple' | 'magenta' | 'red' | 'amber' | 'green' | 'teal';
-export type RunToolEventKind = 'tool' | 'thought' | 'response' | 'blob' | 'mail';
+export type RunToolEventKind = 'tool' | 'thought' | 'response' | 'blob';
 export type RunToolEventStatus = 'running' | 'done' | 'error';
-export type MailGateScope = 'resource-owner' | 'cross-harness' | 'cross-site' | 'both' | 'local';
-export type MailGateStatus = 'pending' | 'released' | 'rejected' | 'invalidated';
+export type ExecutionGateScope = 'resource-owner' | 'cross-harness' | 'cross-site' | 'both' | 'local';
+export type ExecutionGateStatus = 'pending' | 'released' | 'rejected' | 'expired' | 'invalidated';
+export type ThreadSyncStatus = 'home' | 'synced' | 'stale' | 'syncing' | 'revoked';
+export type ThreadRole = 'read' | 'talk' | 'admin' | 'creator';
+export type ThreadInvitationStatus = 'pending' | 'accepted' | 'declined' | 'withdrawn' | 'expired';
 export type MultiQuoteMode = 'stacked' | 'inline';
 export type SlotHealth = 'loading' | 'ready' | 'unavailable' | 'exhausted' | 'auth_expired' | 'logged_out';
 export type SlotLocalPolicy = 'owner_only' | 'allow_borrow' | 'allow_team' | 'allow_global';
@@ -27,14 +30,26 @@ export const UNCATEGORIZED_PROJECT_ID = 'uncategorized';
 
 export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy {
   const norm = raw?.trim().toLowerCase();
-  return norm === 'auto' || norm === 'free' ? 'auto' : 'mention';
+  return norm === 'auto' ? 'auto' : 'mention';
 }
 
 export function isUncategorizedProjectId(projectId?: string | null): boolean {
   return projectId === UNCATEGORIZED_PROJECT_ID;
 }
 
-export interface AgentThreadRef { id: string; iid: number; title: string; }
+export interface ThreadRef { homeSite: string; threadId: string; }
+
+export interface PendingThreadSubmission {
+  id: string;
+  operationId: string;
+  kind: 'post' | 'invitation' | 'membership' | 'lifecycle' | 'fuse' | 'summary' | 'spawn' | 'control';
+  author: string;
+  inReplyTo?: number | null;
+  body?: string;
+  createdAt: string;
+  status: 'pending' | 'retrying' | 'rejected';
+  error?: string;
+}
 
 export interface SiteInfo {
   id: string; label: string; trustDomain: string; subnet: string; endpoint?: string; transport: string;
@@ -47,7 +62,7 @@ export interface Identity {
   status: 'online' | 'idle' | 'busy' | 'offline' | 'archived';
   workerAddress?: string; accountSlotId?: string; workspaceId?: string; permissionPolicyVersion?: number;
   creator?: string; archived?: boolean; archivedAt?: string;
-  originThreadId?: string; originThreadIid?: number; originThreadTitle?: string; workingThreads?: AgentThreadRef[];
+  originThreadId?: string; originThreadIid?: number; originThreadTitle?: string;
   readyToMention?: boolean; readinessState?: 'ready' | 'loading' | 'unavailable'; readinessReason?: string;
   slotHealth?: SlotHealth; slotRemainingPct?: number;
 }
@@ -58,8 +73,9 @@ export interface WorkerModelOption {
 
 export interface WorkerResource {
   id: string; address: string; name: string; site: string; harness: string;
-  defaultModel?: string; models?: WorkerModelOption[]; modelsLoading?: boolean; permission?: string;
-  status: 'online' | 'idle'; description: string; owners: string[]; sharable: boolean;
+  defaultModel?: string | null; models?: WorkerModelOption[]; modelsLoading?: boolean;
+  permission?: AgentPermission | string; allowedPermissions?: AgentPermission[];
+  status: 'online' | 'idle' | 'offline'; description: string; owners: string[]; sharable: boolean;
 }
 
 export interface ApprovalHistoryItem {
@@ -88,6 +104,8 @@ export interface Project {
 export interface Attachment {
   name: string; uri: string; path: string; size: string;
   kind: 'code' | 'diff' | 'text' | 'image' | 'binary'; isText: boolean;
+  sha256?: string; mediaType?: string; sizeBytes?: number;
+  format?: string; fileCount?: number; baseCommit?: string | null;
 }
 
 export interface RunToolEvent {
@@ -110,7 +128,7 @@ export type ThreadFuseDraftStatus = 'drafting' | 'reviewing' | 'committed' | 'di
 
 export interface ThreadFuseDraft {
   id: string; threadId: string; sourceSeqs: number[]; inReplyTo?: number | null;
-  status: ThreadFuseDraftStatus; round: number; agentAddress?: string | null;
+  status: ThreadFuseDraftStatus; round: number; version?: number; agentAddress?: string | null;
   draftMarkdown: string; comments: FuseReviewComment[]; committedPostSeq?: number | null;
   errorMessage?: string | null; createdBy: string; createdAt: string; updatedAt: string;
 }
@@ -140,13 +158,37 @@ export interface ThreadRunItem {
 
 export type ThreadTimelineItem = ThreadPostItem | ThreadEventItem | ThreadRunItem;
 
-export interface ParticipantSubscription { address: string; subscribed: boolean; triggerPolicy?: AgentTriggerPolicy; }
+export interface ParticipantSubscription {
+  address: string;
+  subscribed: boolean;
+  triggerPolicy?: AgentTriggerPolicy;
+  role?: ThreadRole;
+  membershipId?: string;
+}
+
+export interface ThreadInvitation {
+  id: string;
+  homeSite: string;
+  threadId: string;
+  threadTitle: string;
+  inviterAddress: string;
+  inviteeAddress: string;
+  role: ThreadRole;
+  status: ThreadInvitationStatus;
+  expiresAt?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
 
 export interface Thread {
-  id: string; iid: number; projectId: string | null; hostSite: string; title: string; status: 'open' | 'closed';
+  id: string; iid: number; projectId: string | null; hostSite: string; localSiteId?: string;
+  title: string; status: 'open' | 'closed';
+  revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
+  detailLoaded?: boolean;
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;
   summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
-  summaryPostSeq?: number; participants: ParticipantSubscription[]; items: ThreadTimelineItem[];
+  summaryPostSeq?: number; summaryRevision?: number;
+  participants: ParticipantSubscription[]; items: ThreadTimelineItem[];
   fuseDrafts?: ThreadFuseDraft[];
 }
 
@@ -154,16 +196,36 @@ export interface ProjectWikiPage {
   slug: string; group: string; title: string; body: string; updatedAt: string; updatedBy: string;
 }
 
-export interface MailGateHold {
-  id: string; threadId: string; triggeredBySeq: number; runId?: string; direction: 'outbound' | 'inbound';
-  messageId: string; sender: string; senderHarness: string; senderSite: string;
-  recipient: string; recipientHarness: string; recipientSite: string;
-  scope: MailGateScope; payloadPreview: string; attachmentPaths: string[]; revision: number;
-  contentHash: string; recipientsHash: string; attachmentsHash: string; reason: string;
-  status: MailGateStatus; createdAt: string; decidedBy?: string; decidedAt?: string; approvers?: string[];
+export interface ExecutionGateHold {
+  id: string;
+  wakeId: string;
+  homeSite: string;
+  threadId: string;
+  triggerPostSeq: number;
+  runId?: string;
+  targetMembershipId: string;
+  targetAddress: string;
+  targetHarness?: string;
+  targetSite?: string;
+  requesterAddress: string;
+  requesterHarness?: string;
+  requesterSite?: string;
+  scope?: ExecutionGateScope;
+  authorizedInputHash: string;
+  permissionCeiling: AgentPermission | string;
+  payloadPreview: string;
+  attachmentPaths: string[];
+  revision: number;
+  reason: string;
+  status: ExecutionGateStatus;
+  createdAt: string;
+  expiresAt?: string | null;
+  decidedBy?: string;
+  decidedAt?: string;
+  approvers?: string[];
 }
 
-export type AgentSpawnRequestStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+export type AgentSpawnRequestStatus = 'pending' | 'provisioning' | 'approved' | 'rejected' | 'cancelled' | 'failed';
 
 export type AgentPermission = 'read-only' | 'workspace-write' | 'full-access';
 
@@ -174,6 +236,7 @@ export interface AgentSpawnRequest {
   triggeredBySeq?: number | null;
   requesterAddress: string;
   workerAddress?: string | null;
+  targetSite?: string | null;
   harness: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -183,6 +246,7 @@ export interface AgentSpawnRequest {
   initialPrompt?: string | null;
   status: AgentSpawnRequestStatus;
   spawnedAgentAddress?: string | null;
+  initialPostSeq?: number | null;
   decidedBy?: string | null;
   decidedAt?: string | null;
   decisionNote?: string | null;
@@ -201,13 +265,19 @@ export interface DecideSpawnRequestInput {
   note?: string;
 }
 
-export interface MailGatePolicy {
-  gateCrossHarness?: boolean; gateCrossSite?: boolean;
-  pausedSenders: Record<string, { paused: boolean; reason: string }>;
-  inboundHoldTargets: Record<string, boolean>;
+export interface ExecutionGatePolicy {
+  policyVersion?: number;
+  gateCrossHarness?: boolean;
+  defaultUnmatchedAction?: 'allow' | 'hold' | 'deny';
 }
 
-export interface WorkspaceFile { path: string; content: string; savedContent: string; updatedAt: string; }
+export interface WorkspaceFile {
+  path: string;
+  content: string;
+  savedContent: string;
+  updatedAt: string;
+  etag?: string;
+}
 
 export interface WorkspaceGitLineStats {
   added: number;
@@ -247,8 +317,9 @@ export interface WakeEntry { address: string; reason: 'mention' | 'auto-subscrib
 export interface WakePlan { agents: WakeEntry[]; humans: WakeEntry[]; }
 
 export interface ThreadAccessInfo {
-  canRead: boolean; canTalk: boolean;
+  canRead: boolean; canTalk: boolean; canAdmin: boolean;
   roleLabel: 'Creator' | 'Admin' | 'Member · Talk' | 'Member · Read-only' | 'Public · Talk' | 'No access';
+  role?: ThreadRole;
   isCreator: boolean; project: Project | null;
 }
 

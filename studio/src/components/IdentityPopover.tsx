@@ -219,15 +219,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                   </Button>
                 </InfoRow>
               )}
-              {isAgent && info?.workingThreads?.length ? (
-                <InfoRow label={t('workingInLabel')} valClass="cb-identity-popover-chips">
-                  {info.workingThreads.map((wt) => (
-                    <Button key={wt.id} kind="ghost" size="sm" onClick={() => { actions.openThread(wt.id); actions.setIdentityPopover(null); }}>
-                      #{wt.iid}{wt.title ? ` ${wt.title}` : ''}
-                    </Button>
-                  ))}
-                </InfoRow>
-              ) : null}
               <InfoRow label={t('siteLabel')}>
                 {siteInfo ? (
                   <>

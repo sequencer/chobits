@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
+import { INITIAL_EXECUTION_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
 import {
   ancestorSeqsOf,
   buildRedditCommentTree,
@@ -14,7 +14,7 @@ describe('buildRedditCommentTree', () => {
     const thread42 = INITIAL_THREADS.find((t) => t.id === 'th-42');
     expect(thread42).toBeDefined();
 
-    const tree = buildRedditCommentTree(thread42!, INITIAL_MAIL_HOLDS);
+    const tree = buildRedditCommentTree(thread42!, INITIAL_EXECUTION_HOLDS);
     expect(tree.roots.map((r) => r.post.seq)).toEqual([1]);
 
     const root = tree.roots[0]!;
@@ -44,7 +44,7 @@ describe('buildRedditCommentTree', () => {
 
   it('computes ancestor chain for jump expansion without cycles', () => {
     const thread42 = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
-    const tree = buildRedditCommentTree(thread42, INITIAL_MAIL_HOLDS);
+    const tree = buildRedditCommentTree(thread42, INITIAL_EXECUTION_HOLDS);
     expect(ancestorSeqsOf(tree.parentBySeq, 5)).toEqual([4, 3, 2, 1]);
     expect(ancestorSeqsOf(tree.parentBySeq, 7)).toEqual([6, 2, 1]);
     expect(ancestorSeqsOf(tree.parentBySeq, 1)).toEqual([]);

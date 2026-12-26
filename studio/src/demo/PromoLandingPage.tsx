@@ -21,7 +21,7 @@ import {
 } from './PromoDiagrams';
 import {
   AccountPoolStudioPreview,
-  MailGateStudioPreview,
+  ExecutionGateStudioPreview,
   StudioWorkbenchPreview,
   TeamThreadStudioPreview,
   WorkbenchFlowStudioPreview,
@@ -92,7 +92,7 @@ function ComparisonSection({
                 ) : item.id === 'pool' ? (
                   <AccountPoolStudioPreview locale={locale} />
                 ) : item.id === 'gate' ? (
-                  <MailGateStudioPreview locale={locale} />
+                  <ExecutionGateStudioPreview locale={locale} />
                 ) : (
                   <div className="cb-promo-diagram-frame">
                     <PromoFeatureDiagram id={item.id} />

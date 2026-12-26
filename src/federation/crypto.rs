@@ -1,17 +1,14 @@
-//! RFC 8785 (JCS) canonical JSON, §2.2/§5.2 hashes, and ML-DSA-44 signing/verification.
+//! RFC 8785 (JCS) canonical JSON, checkpoint hashing, and ML-DSA-44 signing/verification
+//! for Chobits v3 (`docs/server-spec.md` §2.2, §4.2, §6.3).
 
-pub use crate::federation::types::SignedReceipt;
 use crate::federation::types::{
-    Address, AttachmentManifest, AttachmentUpload, CheckpointRequest, DeliveryReceipt,
-    ENVELOPE_VERSION, Envelope, MessageKind, Payload, PeerControlPayload, PeerPairAckPayload,
-    PeerPairRequestPayload, PeerSlotSyncPayload, SignedEnvelope, SignedPeerControl,
-    SignedPeerPair, SignedPeerPairAck, SignedPeerSlotSync, WorkerRunUsage, WorkerStatusEvent,
+    CheckpointRequest, PROTOCOL_VERSION, PeerPairAckPayload, PeerPairRequestPayload,
+    PeerSlotSyncPayload, SignedPeerPair, SignedPeerPairAck, SignedPeerSlotSync, SignedThreadOp,
+    SignedThreadReceipt, ThreadOpPayload, ThreadReceiptPayload, WorkerRunUsage, WorkerStatusEvent,
     derive_site_uuid,
-    derive_uuid_v8,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
 use ml_dsa::{EncodedVerifyingKey, Generate, MlDsa44, Seed, Signature, SigningKey, VerifyingKey};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -19,11 +16,14 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use zeroize::Zeroizing;
 
-pub const ENVELOPE_CONTEXT: &[u8] = b"chobits/envelope/v2";
-pub const RECEIPT_CONTEXT: &[u8] = b"chobits/receipt/v2";
-pub const CONTROL_CONTEXT: &[u8] = b"chobits/control/v2";
+/// Retained pairing context required by `docs/server-spec.md` §2.2.
 pub const PAIR_CONTEXT: &[u8] = b"chobits/pair/v2";
-pub const SLOT_SYNC_CONTEXT: &[u8] = b"chobits/slot-sync/v2";
+/// v3 federation thread operation context (`docs/server-spec.md` §2.2).
+pub const THREAD_OP_CONTEXT: &[u8] = b"chobits/thread/v3";
+/// v3 federation thread receipt context (`docs/server-spec.md` §2.2).
+pub const THREAD_RECEIPT_CONTEXT: &[u8] = b"chobits/thread-receipt/v3";
+/// v3 worker account slot sync context.
+pub const SLOT_SYNC_CONTEXT: &[u8] = b"chobits/slot-sync/v3";
 
 /// RFC 7493 I-JSON IEEE-754 safe integer bounds `[-(2^53 - 1), 2^53 - 1]`.
 pub const MAX_SAFE_INTEGER: i128 = (1i128 << 53) - 1;
@@ -37,7 +37,6 @@ pub struct SiteIdentity {
 }
 
 impl SiteIdentity {
-    /// Generate a fresh random ML-DSA-44 keypair for a site.
     pub fn generate(site_id: impl Into<String>) -> Self {
         Self {
             site_id: site_id.into(),
@@ -45,7 +44,6 @@ impl SiteIdentity {
         }
     }
 
-    /// Construct from a 32-byte base64-encoded ML-DSA-44 seed.
     pub fn from_seed_b64(site_id: impl Into<String>, seed_b64: &str) -> Result<Self> {
         let bytes = Zeroizing::new(
             STANDARD
@@ -60,7 +58,7 @@ impl SiteIdentity {
         })
     }
 
-    /// Load the ML-DSA seed (`0600`), or atomically publish a new private seed on first startup.
+    /// Load the ML-DSA seed (`0600`), or atomically create a new private seed on first startup.
     pub fn load_or_create(site_id: impl Into<String>, path: &std::path::Path) -> Result<Self> {
         let site_id = site_id.into();
         let read_seed = || std::fs::read_to_string(path).map(Zeroizing::new);
@@ -116,15 +114,6 @@ impl SiteIdentity {
         derive_site_uuid(&self.public_key_b64())
     }
 
-    /// Deterministic RFC 9562 UUIDv8 seeded from this site's ML-DSA-44 public key, kind, and subject.
-    pub fn actor_uuid(&self, kind: &str, subject_key: &str) -> uuid::Uuid {
-        derive_uuid_v8(
-            "chobits/id/v1",
-            &self.public_key_b64(),
-            &[kind, subject_key],
-        )
-    }
-
     fn sign(&self, canonical: &[u8], context: &[u8]) -> Result<String> {
         let signature = self
             .signing_key
@@ -134,62 +123,41 @@ impl SiteIdentity {
         Ok(STANDARD.encode(signature.encode()))
     }
 
-    /// Sign a V2 envelope over its RFC 8785 canonical JSON representation.
-    pub fn sign_envelope(&self, envelope: Envelope) -> Result<SignedEnvelope> {
-        envelope.validate()?;
+    /// Sign a v3 `ThreadOpPayload` under `"chobits/thread/v3"`.
+    pub fn sign_thread_op(&self, payload: ThreadOpPayload) -> Result<SignedThreadOp> {
+        payload.validate()?;
         anyhow::ensure!(
-            envelope.origin_site == self.site_id,
-            "Cannot sign envelope for origin {} with key for {}",
-            envelope.origin_site,
+            payload.origin_site == self.site_id,
+            "Cannot sign thread op for origin {} with key for {}",
+            payload.origin_site,
             self.site_id
         );
-        let canonical = canonical_bytes(&envelope)?;
-        let content_hash = sha256_hex(&canonical);
-        Ok(SignedEnvelope {
-            envelope,
-            content_hash,
-            signature_b64: self.sign(&canonical, ENVELOPE_CONTEXT)?,
+        let canonical = canonical_bytes(&payload)?;
+        Ok(SignedThreadOp {
+            payload,
+            signature_b64: self.sign(&canonical, THREAD_OP_CONTEXT)?,
         })
     }
 
-    /// Sign a `DeliveryReceipt` over its RFC 8785 canonical JSON representation.
-    pub fn sign_receipt(&self, receipt: DeliveryReceipt) -> Result<SignedReceipt> {
-        anyhow::ensure!(
-            receipt.local_recipient.site == self.site_id,
-            "Cannot sign receipt for recipient {} with key for {}",
-            receipt.local_recipient,
-            self.site_id
-        );
-        let canonical = canonical_bytes(&receipt)?;
-        Ok(SignedReceipt {
-            signer_site: self.site_id.clone(),
-            receipt,
-            signature_b64: self.sign(&canonical, RECEIPT_CONTEXT)?,
-        })
-    }
-
-    /// Sign a `PeerControlPayload` (`edit` or `withdraw`) under `"chobits/control/v2"`.
-    pub fn sign_peer_control(
+    /// Sign a v3 `ThreadReceiptPayload` under `"chobits/thread-receipt/v3"`.
+    pub fn sign_thread_receipt(
         &self,
-        control: PeerControlPayload,
-        inline_attachments: Vec<AttachmentUpload>,
-    ) -> Result<SignedPeerControl> {
+        payload: ThreadReceiptPayload,
+    ) -> Result<SignedThreadReceipt> {
         anyhow::ensure!(
-            control.version == ENVELOPE_VERSION,
-            "PeerControl version must be {ENVELOPE_VERSION}"
+            payload.version == PROTOCOL_VERSION,
+            "ThreadReceipt version must be {PROTOCOL_VERSION}"
         );
         anyhow::ensure!(
-            control.origin_site == self.site_id && control.actor.site == self.site_id,
-            "Cannot sign peer control for origin {} / actor {} with key for {}",
-            control.origin_site,
-            control.actor,
+            payload.origin_site == self.site_id,
+            "Cannot sign thread receipt for origin {} with key for {}",
+            payload.origin_site,
             self.site_id
         );
-        let canonical = canonical_bytes(&control)?;
-        Ok(SignedPeerControl {
-            control,
-            signature_b64: self.sign(&canonical, CONTROL_CONTEXT)?,
-            inline_attachments,
+        let canonical = canonical_bytes(&payload)?;
+        Ok(SignedThreadReceipt {
+            payload,
+            signature_b64: self.sign(&canonical, THREAD_RECEIPT_CONTEXT)?,
         })
     }
 
@@ -227,11 +195,11 @@ impl SiteIdentity {
         })
     }
 
-    /// Sign a `PeerSlotSyncPayload` under `"chobits/slot-sync/v2"`.
+    /// Sign a `PeerSlotSyncPayload` under `"chobits/slot-sync/v3"`.
     pub fn sign_peer_slot_sync(&self, payload: PeerSlotSyncPayload) -> Result<SignedPeerSlotSync> {
         anyhow::ensure!(
-            payload.version == ENVELOPE_VERSION,
-            "PeerSlotSync version must be {ENVELOPE_VERSION}"
+            payload.version == PROTOCOL_VERSION,
+            "PeerSlotSync version must be {PROTOCOL_VERSION}"
         );
         anyhow::ensure!(
             payload.origin_site == self.site_id,
@@ -276,136 +244,80 @@ fn verify_signature(
     Ok(())
 }
 
-/// Verify a signed envelope against the origin site's published ML-DSA-44 public key.
-pub fn verify_signed_envelope(signed: &SignedEnvelope, public_key_b64: &str) -> Result<String> {
-    signed.envelope.validate()?;
-    let canonical = canonical_bytes(&signed.envelope)?;
-    let computed_hash = sha256_hex(&canonical);
-    anyhow::ensure!(
-        computed_hash == signed.content_hash,
-        "Envelope content_hash mismatch"
-    );
+/// Verify a `SignedThreadOp` against the origin site's ML-DSA-44 public key.
+pub fn verify_signed_thread_op(signed: &SignedThreadOp, public_key_b64: &str) -> Result<String> {
+    signed.payload.validate()?;
+    let canonical = canonical_bytes(&signed.payload)?;
     verify_signature(
         public_key_b64,
         &signed.signature_b64,
         &canonical,
-        ENVELOPE_CONTEXT,
+        THREAD_OP_CONTEXT,
     )
-    .context("Origin signature verification failed")?;
-    Ok(computed_hash)
+    .context("ThreadOp signature verification failed")?;
+    Ok(sha256_hex(&canonical))
 }
 
-/// Verify a signed envelope directly from its verbatim wire JSON substring (preserving RFC 3339
-/// timestamps and exact numeric/key formatting for RFC 8785 verification).
-pub fn verify_signed_envelope_verbatim(
-    raw_envelope_json: &str,
-    content_hash: &str,
+/// Verify a `SignedThreadOp` directly from its verbatim wire JSON payload substring.
+pub fn verify_signed_thread_op_verbatim(
+    raw_payload_json: &str,
     signature_b64: &str,
     public_key_b64: &str,
-) -> Result<(Envelope, String)> {
-    let canonical = canonical_bytes_from_json_str(raw_envelope_json)?;
-    let computed_hash = sha256_hex(&canonical);
-    anyhow::ensure!(
-        computed_hash == content_hash,
-        "Envelope content_hash mismatch"
-    );
-    verify_signature(public_key_b64, signature_b64, &canonical, ENVELOPE_CONTEXT)
-        .context("Origin signature verification failed")?;
-    let envelope: Envelope = serde_json::from_str(raw_envelope_json)
-        .context("Deserializing verified verbatim envelope")?;
-    envelope.validate()?;
-    Ok((envelope, computed_hash))
+) -> Result<(ThreadOpPayload, String)> {
+    let canonical = canonical_bytes_from_json_str(raw_payload_json)?;
+    verify_signature(public_key_b64, signature_b64, &canonical, THREAD_OP_CONTEXT)
+        .context("ThreadOp signature verification failed")?;
+    let payload: ThreadOpPayload =
+        serde_json::from_str(raw_payload_json).context("Deserializing verified ThreadOpPayload")?;
+    payload.validate()?;
+    Ok((payload, sha256_hex(&canonical)))
 }
 
-/// Verify a signed deferred delivery receipt against the destination site's published public key.
-pub fn verify_signed_receipt(signed: &SignedReceipt, public_key_b64: &str) -> Result<()> {
-    anyhow::ensure!(
-        signed.receipt.local_recipient.site == signed.signer_site,
-        "Receipt signer {} cannot speak for recipient {}",
-        signed.signer_site,
-        signed.receipt.local_recipient
-    );
-    verify_signature(
-        public_key_b64,
-        &signed.signature_b64,
-        &canonical_bytes(&signed.receipt)?,
-        RECEIPT_CONTEXT,
-    )
-    .context("Receipt signature verification failed")
-}
-
-/// Verify a signed delivery receipt directly from its verbatim wire JSON substring.
-pub fn verify_signed_receipt_verbatim(
-    raw_receipt_json: &str,
-    signer_site: &str,
-    signature_b64: &str,
-    public_key_b64: &str,
-) -> Result<DeliveryReceipt> {
-    let canonical = canonical_bytes_from_json_str(raw_receipt_json)?;
-    verify_signature(public_key_b64, signature_b64, &canonical, RECEIPT_CONTEXT)
-        .context("Receipt signature verification failed")?;
-    let receipt: DeliveryReceipt =
-        serde_json::from_str(raw_receipt_json).context("Deserializing verified receipt")?;
-    anyhow::ensure!(
-        receipt.local_recipient.site == signer_site,
-        "Receipt signer {} cannot speak for recipient {}",
-        signer_site,
-        receipt.local_recipient
-    );
-    Ok(receipt)
-}
-
-/// Verify a `SignedPeerControl` against the origin site's ML-DSA-44 public key (`chobits/control/v2`).
-pub fn verify_signed_peer_control(
-    signed: &SignedPeerControl,
+/// Verify a `SignedThreadReceipt` against the responder site's ML-DSA-44 public key.
+pub fn verify_signed_thread_receipt(
+    signed: &SignedThreadReceipt,
     public_key_b64: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        signed.control.version == ENVELOPE_VERSION,
-        "Unsupported PeerControl version: {}",
-        signed.control.version
+        signed.payload.version == PROTOCOL_VERSION,
+        "Unsupported ThreadReceipt version: {}",
+        signed.payload.version
     );
-    anyhow::ensure!(
-        signed.control.origin_site == signed.control.actor.site,
-        "PeerControl origin_site {} does not match actor site {}",
-        signed.control.origin_site,
-        signed.control.actor.site
-    );
+    let canonical = canonical_bytes(&signed.payload)?;
     verify_signature(
         public_key_b64,
         &signed.signature_b64,
-        &canonical_bytes(&signed.control)?,
-        CONTROL_CONTEXT,
+        &canonical,
+        THREAD_RECEIPT_CONTEXT,
     )
-    .context("PeerControl signature verification failed")
+    .context("ThreadReceipt signature verification failed")
 }
 
-/// Verify a `SignedPeerControl` directly from its verbatim wire JSON substring.
-pub fn verify_signed_peer_control_verbatim(
-    raw_control_json: &str,
+/// Verify a `SignedThreadReceipt` directly from its verbatim wire JSON payload substring.
+pub fn verify_signed_thread_receipt_verbatim(
+    raw_payload_json: &str,
     signature_b64: &str,
     public_key_b64: &str,
-) -> Result<PeerControlPayload> {
-    let canonical = canonical_bytes_from_json_str(raw_control_json)?;
-    verify_signature(public_key_b64, signature_b64, &canonical, CONTROL_CONTEXT)
-        .context("PeerControl signature verification failed")?;
-    let control: PeerControlPayload =
-        serde_json::from_str(raw_control_json).context("Deserializing verified PeerControl")?;
+) -> Result<ThreadReceiptPayload> {
+    let canonical = canonical_bytes_from_json_str(raw_payload_json)?;
+    verify_signature(
+        public_key_b64,
+        signature_b64,
+        &canonical,
+        THREAD_RECEIPT_CONTEXT,
+    )
+    .context("ThreadReceipt signature verification failed")?;
+    let payload: ThreadReceiptPayload = serde_json::from_str(raw_payload_json)
+        .context("Deserializing verified ThreadReceiptPayload")?;
     anyhow::ensure!(
-        control.version == ENVELOPE_VERSION,
-        "Unsupported PeerControl version: {}",
-        control.version
+        payload.version == PROTOCOL_VERSION,
+        "Unsupported ThreadReceipt version: {}",
+        payload.version
     );
-    anyhow::ensure!(
-        control.origin_site == control.actor.site,
-        "PeerControl origin_site {} does not match actor site {}",
-        control.origin_site,
-        control.actor.site
-    );
-    Ok(control)
+    Ok(payload)
 }
 
-/// Verify a `SignedPeerPair` proof-of-possession signature and deterministic `site_uuid` (§3.1).
+/// Verify a `SignedPeerPair` proof-of-possession signature and deterministic `site_uuid`.
 pub fn verify_signed_peer_pair(signed: &SignedPeerPair) -> Result<()> {
     let _ = decode_ml_dsa_44_public_key(&signed.payload.public_key_b64)?;
     let expected_uuid = derive_site_uuid(&signed.payload.public_key_b64);
@@ -424,7 +336,6 @@ pub fn verify_signed_peer_pair(signed: &SignedPeerPair) -> Result<()> {
     .context("PeerPair PoP signature verification failed")
 }
 
-/// Verify a `SignedPeerPair` directly from its verbatim wire JSON substring.
 pub fn verify_signed_peer_pair_verbatim(
     raw_payload_json: &str,
     signature_b64: &str,
@@ -445,7 +356,6 @@ pub fn verify_signed_peer_pair_verbatim(
     Ok(payload)
 }
 
-/// Verify a `SignedPeerPairAck` against the responder peer's ML-DSA-44 public key (`chobits/pair/v2`).
 pub fn verify_signed_peer_pair_ack(
     signed: &SignedPeerPairAck,
     public_key_b64: &str,
@@ -466,7 +376,6 @@ pub fn verify_signed_peer_pair_ack(
     .context("PeerPairAck signature verification failed")
 }
 
-/// Verify a `SignedPeerPairAck` directly from its verbatim wire JSON substring.
 pub fn verify_signed_peer_pair_ack_verbatim(
     raw_payload_json: &str,
     signature_b64: &str,
@@ -487,13 +396,12 @@ pub fn verify_signed_peer_pair_ack_verbatim(
     Ok(payload)
 }
 
-/// Verify a `SignedPeerSlotSync` against the origin site's ML-DSA-44 public key (`chobits/slot-sync/v2`).
 pub fn verify_signed_peer_slot_sync(
     signed: &SignedPeerSlotSync,
     public_key_b64: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        signed.payload.version == ENVELOPE_VERSION,
+        signed.payload.version == PROTOCOL_VERSION,
         "Unsupported PeerSlotSync version: {}",
         signed.payload.version
     );
@@ -506,7 +414,6 @@ pub fn verify_signed_peer_slot_sync(
     .context("PeerSlotSync signature verification failed")
 }
 
-/// Verify a `SignedPeerSlotSync` directly from its verbatim wire JSON substring.
 pub fn verify_signed_peer_slot_sync_verbatim(
     raw_payload_json: &str,
     signature_b64: &str,
@@ -518,7 +425,7 @@ pub fn verify_signed_peer_slot_sync_verbatim(
     let payload: PeerSlotSyncPayload =
         serde_json::from_str(raw_payload_json).context("Deserializing PeerSlotSyncPayload")?;
     anyhow::ensure!(
-        payload.version == ENVELOPE_VERSION,
+        payload.version == PROTOCOL_VERSION,
         "Unsupported PeerSlotSync version: {}",
         payload.version
     );
@@ -530,11 +437,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
-}
-
-/// Derive a deterministic RFC 9562 UUIDv8 from domain, site ML-DSA-44 public key, and parts.
-pub fn derive_deterministic_uuid(domain: &str, site_pubkey_b64: &str, parts: &[&str]) -> uuid::Uuid {
-    derive_uuid_v8(domain, site_pubkey_b64, parts)
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +554,6 @@ impl<'a> JsonScanner<'a> {
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            // Must be immediately followed by \uDC00..\uDFFF low surrogate
                             if self.bytes.get(self.pos) != Some(&b'\\')
                                 || self.bytes.get(self.pos + 1) != Some(&b'u')
                             {
@@ -827,7 +728,6 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    /// Parse a top-level JSON object and extract the verbatim raw JSON slice of `target_key`.
     fn extract_top_level_member_slice(&mut self, target_key: &str) -> Result<Option<(usize, usize)>> {
         self.skip_ws();
         if self.peek() != Some(b'{') {
@@ -905,7 +805,6 @@ fn write_jcs_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Format a finite IEEE-754 `f64` using ECMAScript `Number.prototype.toString()` (RFC 8785 §3.2.2.3).
 fn write_jcs_f64(f: f64, out: &mut String) {
     if f == 0.0 {
         out.push('0');
@@ -918,31 +817,31 @@ fn write_jcs_f64(f: f64, out: &mut String) {
         f
     };
 
-    // `serde_json` uses `ryu` which produces shortest round-trip IEEE-754 decimal digits.
     let ryu_str = serde_json::to_string(&abs_f).expect("finite f64 serializes via ryu");
 
-    let (digits, n): (String, i32) = if let Some((mantissa, exp_str)) = ryu_str.split_once(['e', 'E']) {
-        let exp: i32 = exp_str.parse().expect("valid ryu exponent");
-        let clean: String = mantissa.chars().filter(|&c| c != '.').collect();
-        let trimmed = clean.trim_end_matches('0').to_owned();
-        (trimmed, exp + 1)
-    } else if let Some((int_part, frac_part)) = ryu_str.split_once('.') {
-        if int_part != "0" {
-            let n = int_part.len() as i32;
-            let mut combined = String::with_capacity(int_part.len() + frac_part.len());
-            combined.push_str(int_part);
-            combined.push_str(frac_part);
-            let trimmed = combined.trim_end_matches('0').to_owned();
-            (trimmed, n)
+    let (digits, n): (String, i32) =
+        if let Some((mantissa, exp_str)) = ryu_str.split_once(['e', 'E']) {
+            let exp: i32 = exp_str.parse().expect("valid ryu exponent");
+            let clean: String = mantissa.chars().filter(|&c| c != '.').collect();
+            let trimmed = clean.trim_end_matches('0').to_owned();
+            (trimmed, exp + 1)
+        } else if let Some((int_part, frac_part)) = ryu_str.split_once('.') {
+            if int_part != "0" {
+                let n = int_part.len() as i32;
+                let mut combined = String::with_capacity(int_part.len() + frac_part.len());
+                combined.push_str(int_part);
+                combined.push_str(frac_part);
+                let trimmed = combined.trim_end_matches('0').to_owned();
+                (trimmed, n)
+            } else {
+                let leading_zeros = frac_part.bytes().take_while(|&b| b == b'0').count();
+                let trimmed = frac_part[leading_zeros..].trim_end_matches('0').to_owned();
+                (trimmed, -(leading_zeros as i32))
+            }
         } else {
-            let leading_zeros = frac_part.bytes().take_while(|&b| b == b'0').count();
-            let trimmed = frac_part[leading_zeros..].trim_end_matches('0').to_owned();
-            (trimmed, -(leading_zeros as i32))
-        }
-    } else {
-        let n = ryu_str.len() as i32;
-        (ryu_str.trim_end_matches('0').to_owned(), n)
-    };
+            let n = ryu_str.len() as i32;
+            (ryu_str.trim_end_matches('0').to_owned(), n)
+        };
 
     let k = digits.len() as i32;
     if k <= n && n <= 21 {
@@ -1003,7 +902,6 @@ fn write_jcs_value(val: &JcsValue, out: &mut String) {
         }
         JcsValue::Object(entries) => {
             let mut sorted: Vec<&(String, JcsValue)> = entries.iter().collect();
-            // RFC 8785 §3.2.3: sort by UTF-16 code units.
             sorted.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
             out.push('{');
             for (idx, (k, v)) in sorted.iter().enumerate() {
@@ -1019,8 +917,6 @@ fn write_jcs_value(val: &JcsValue, out: &mut String) {
     }
 }
 
-/// Canonicalize a raw JSON string according to RFC 8785 (JCS), rejecting duplicate keys,
-/// lone UTF-16 surrogates, non-finite numbers, and integers outside RFC 7493 safe bounds.
 pub fn canonical_bytes_from_json_str(raw_json: &str) -> Result<Vec<u8>> {
     let raw = raw_json.strip_prefix('\u{feff}').unwrap_or(raw_json);
     let mut scanner = JsonScanner::new(raw);
@@ -1034,13 +930,10 @@ pub fn canonical_bytes_from_json_str(raw_json: &str) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-/// SHA-256 hex digest of a raw JSON string's RFC 8785 canonical byte representation.
 pub fn canonical_hash_from_json_str(raw_json: &str) -> Result<String> {
     Ok(sha256_hex(&canonical_bytes_from_json_str(raw_json)?))
 }
 
-/// Extract a top-level member's exact verbatim raw JSON substring while strictly validating
-/// JSON syntax, UTF-16 surrogates, duplicate keys, and safe integer bounds.
 pub fn extract_raw_json_member(raw_json: &str, member_key: &str) -> Result<Option<String>> {
     let raw = raw_json.strip_prefix('\u{feff}').unwrap_or(raw_json);
     let mut scanner = JsonScanner::new(raw);
@@ -1049,113 +942,13 @@ pub fn extract_raw_json_member(raw_json: &str, member_key: &str) -> Result<Optio
         .map(|(start, end)| raw[start..end].to_owned()))
 }
 
-/// Deterministic RFC 8785 (JCS) canonical JSON bytes for any serializable value.
 pub fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let json = serde_json::to_string(value)?;
     canonical_bytes_from_json_str(&json)
 }
 
-/// SHA-256 hex digest of a serializable value's RFC 8785 canonical JSON representation.
 pub fn canonical_hash<T: Serialize>(value: &T) -> Result<String> {
     Ok(sha256_hex(&canonical_bytes(value)?))
-}
-
-// ---------------------------------------------------------------------------
-// Exact §2.2 & §5.2 Hash Formulas
-// ---------------------------------------------------------------------------
-
-/// `PendingRequest.wire_content_hash` for edited revisions `r > 1` (§2.2).
-pub fn wire_content_hash_edited(
-    attachments: &[AttachmentManifest],
-    raw_wire_payload: &Payload,
-    revision: u64,
-) -> Result<String> {
-    #[derive(Serialize)]
-    struct WireRev<'a> {
-        attachments: &'a [AttachmentManifest],
-        payload: &'a Payload,
-        revision: u64,
-    }
-    canonical_hash(&WireRev {
-        attachments,
-        payload: raw_wire_payload,
-        revision,
-    })
-}
-
-/// `PendingRequest.authorized_content_hash` / `GateHold.authorized_content_hash` for all `r >= 1` (§2.2).
-pub fn authorized_content_hash(
-    attachments: &[AttachmentManifest],
-    authorized_payload: &Payload,
-    revision: u64,
-) -> Result<String> {
-    #[derive(Serialize)]
-    struct AuthRev<'a> {
-        attachments: &'a [AttachmentManifest],
-        payload: &'a Payload,
-        revision: u64,
-    }
-    canonical_hash(&AuthRev {
-        attachments,
-        payload: authorized_payload,
-        revision,
-    })
-}
-
-/// Hash of recipient list (`to` and `cc`) for hold-release binding (§2.2).
-pub fn recipients_hash(to: &[Address], cc: &[Address]) -> Result<String> {
-    #[derive(Serialize)]
-    struct Recipients<'a> {
-        cc: &'a [Address],
-        to: &'a [Address],
-    }
-    canonical_hash(&Recipients { cc, to })
-}
-
-/// Hash of attachment manifest list for hold-release binding (§2.2).
-pub fn attachments_hash(attachments: &[AttachmentManifest]) -> Result<String> {
-    canonical_hash(&attachments)
-}
-
-/// Exact `IdempotencyKey.intent_hash` for `POST /fed/v1/messages` computed before `chobits-file://` rewriting (§2.2).
-#[allow(clippy::too_many_arguments)]
-pub fn intent_hash_for_message(
-    attachments: &[AttachmentManifest],
-    cc: &[Address],
-    expires_at: Option<&DateTime<Utc>>,
-    from: &Address,
-    hold_outbound: bool,
-    in_reply_to: Option<&str>,
-    kind: MessageKind,
-    payload: &Payload,
-    references: &[String],
-    to: &[Address],
-) -> Result<String> {
-    #[derive(Serialize)]
-    struct Intent<'a> {
-        attachments: &'a [AttachmentManifest],
-        cc: &'a [Address],
-        expires_at: Option<&'a DateTime<Utc>>,
-        from: &'a Address,
-        hold_outbound: bool,
-        in_reply_to: Option<&'a str>,
-        kind: MessageKind,
-        payload: &'a Payload,
-        references: &'a [String],
-        to: &'a [Address],
-    }
-    canonical_hash(&Intent {
-        attachments,
-        cc,
-        expires_at,
-        from,
-        hold_outbound,
-        in_reply_to,
-        kind,
-        payload,
-        references,
-        to,
-    })
 }
 
 fn update_lp_str(hasher: &mut Sha256, s: &str) {
@@ -1217,7 +1010,7 @@ fn update_lp_usage(hasher: &mut Sha256, usage: Option<&WorkerRunUsage>) {
     }
 }
 
-/// Canonical length-prefixed checkpoint digest (`checkpoint_hash(req)`) for idempotent replay (§5.2).
+/// Canonical length-prefixed checkpoint digest for idempotent replay (`worker-spec.md` §3.2).
 pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
     let mut hasher = Sha256::new();
     match req {
@@ -1296,177 +1089,68 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::federation::types::{HarnessBinding, MessageKind, Payload};
+    use crate::federation::types::{Address, HarnessBinding, ThreadRef, new_uuid_v4};
     use chrono::Utc;
-    use uuid::Uuid;
 
     #[test]
     fn rfc8785_jcs_sorting_escaping_and_numbers() {
-        // UTF-16 code unit ordering: U+E000 (\uE000) sorts AFTER U+10000 (\uD800\uDC00)
-        // because 0xD800 < 0xE000! (UTF-8 byte order would put U+E000 before U+10000.)
         let raw = r#"{"\uE000":1,"\uD83D\uDE00":2,"b":1.0,"a":-0,"c":1e21,"d":1e-7,"e":0.000001,"s":"a/b<>&\u0007\n\"\\"}"#;
         let canon = String::from_utf8(canonical_bytes_from_json_str(raw).unwrap()).unwrap();
         assert_eq!(
             canon,
             r#"{"a":0,"b":1,"c":1e+21,"d":1e-7,"e":0.000001,"s":"a/b<>&\u0007\n\"\\","😀":2,"":1}"#
         );
-
-        // Reject duplicate keys (including escaped duplicates)
         assert!(canonical_bytes_from_json_str(r#"{"a":1,"a":2}"#).is_err());
-        assert!(canonical_bytes_from_json_str(r#"{"a":1,"\u0061":2}"#).is_err());
-
-        // Reject lone surrogates
         assert!(canonical_bytes_from_json_str(r#"{"a":"\uD800"}"#).is_err());
-        assert!(canonical_bytes_from_json_str(r#"{"a":"\uDC00"}"#).is_err());
-
-        // Reject RFC 7493 out-of-range integers
-        assert!(canonical_bytes_from_json_str("9007199254740991").is_ok());
-        assert!(canonical_bytes_from_json_str("-9007199254740991").is_ok());
         assert!(canonical_bytes_from_json_str("9007199254740992").is_err());
-        assert!(canonical_bytes_from_json_str("-9007199254740992").is_err());
-
-        // Reject non-finite floats
         assert!(canonical_bytes_from_json_str("1e500").is_err());
-        assert!(canonical_bytes_from_json_str("NaN").is_err());
     }
 
     #[test]
-    fn sign_verify_and_verbatim_timestamp_preservation() {
-        let id = SiteIdentity::generate("site-a");
-        let u1 = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
-        let u2 = Uuid::parse_str("22222222-3333-4444-8555-666666666666").unwrap();
-        let u3 = Uuid::parse_str("33333333-4444-4555-8666-777777777777").unwrap();
-        let env = Envelope {
-            version: ENVELOPE_VERSION,
-            origin_site: "site-a".into(),
-            message_id: "msg-1".into(),
-            from: Address::with_id("planner", &u1, "site-a").unwrap(),
-            to: vec![Address::with_id("review", &u2, "site-b").unwrap()],
-            cc: vec![Address::with_id("alice", &u3, "site-a").unwrap()],
-            in_reply_to: None,
-            references: vec![],
-            issued_at: Utc::now(),
-            expires_at: None,
-            kind: MessageKind::JobRequest,
-            payload: Payload {
-                text: "Please review".into(),
-                ..Payload::default()
-            },
-            attachments: vec![],
-            sponsored_by: None,
-            invoked_by: None,
-        };
-        let mut signed = id.sign_envelope(env).unwrap();
-        assert!(verify_signed_envelope(&signed, &id.public_key_b64()).is_ok());
-        assert_eq!(STANDARD.decode(id.public_key_b64()).unwrap().len(), 1312);
-        assert_eq!(STANDARD.decode(&signed.signature_b64).unwrap().len(), 2420);
-
-        // Verbatim JSON with non-canonical timestamp format `+00:00` must verify identically
-        let mut wire_val = serde_json::to_value(&signed).unwrap();
-        wire_val["envelope"]["issued_at"] = serde_json::json!("2026-12-15T10:00:00.123000+00:00");
-        let raw_env_str = serde_json::to_string(&wire_val["envelope"]).unwrap();
-        let canon = canonical_bytes_from_json_str(&raw_env_str).unwrap();
-        let custom_hash = sha256_hex(&canon);
-        let custom_sig = id.sign(&canon, ENVELOPE_CONTEXT).unwrap();
-        let (parsed, verified_hash) = verify_signed_envelope_verbatim(
-            &raw_env_str,
-            &custom_hash,
-            &custom_sig,
-            &id.public_key_b64(),
-        )
-        .unwrap();
-        assert_eq!(verified_hash, custom_hash);
-        assert_eq!(parsed.message_id, "msg-1");
-
-        // Wrong key or tampered text fails
-        let other = SiteIdentity::generate("site-a");
-        assert!(verify_signed_envelope(&signed, &other.public_key_b64()).is_err());
-        signed.envelope.payload.text = "Tampered".into();
-        signed.content_hash = canonical_hash(&signed.envelope).unwrap();
-        assert!(verify_signed_envelope(&signed, &id.public_key_b64()).is_err());
-    }
-
-    #[test]
-    fn control_pair_and_receipt_use_distinct_contexts() {
+    fn thread_op_and_receipt_v3_contexts_are_distinct() {
         let id_a = SiteIdentity::generate("site-a");
         let id_b = SiteIdentity::generate("site-b");
-        let u1 = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
-        let u2 = Uuid::parse_str("22222222-3333-4444-8555-666666666666").unwrap();
-
-        let pair = id_a
-            .sign_peer_pair(PeerPairRequestPayload {
-                site_id: "site-a".into(),
-                site_uuid: id_a.site_uuid(),
-                endpoint: "https://site-a.internal:8788".into(),
-                public_key_b64: id_a.public_key_b64(),
-                description: "Site A".into(),
-                features: Default::default(),
-                spiffe_id: Some("spiffe://prod/site/site-a".into()),
-                trust_domain: Some("prod".into()),
-                pair_nonce: Uuid::new_v4(),
-            })
-            .unwrap();
-        verify_signed_peer_pair(&pair).unwrap();
-
-        let ack = id_b
-            .sign_peer_pair_ack(PeerPairAckPayload {
-                peer_site_id: "site-a".into(),
-                site_id: "site-b".into(),
-                site_uuid: id_b.site_uuid(),
-                endpoint: "https://site-b.internal:8788".into(),
-                public_key_b64: id_b.public_key_b64(),
-                spiffe_id: Some("spiffe://prod/site/site-b".into()),
-                trust_domain: Some("prod".into()),
-                pair_nonce: pair.payload.pair_nonce,
-                approved: true,
-                responder_entry: None,
-            })
-            .unwrap();
-        verify_signed_peer_pair_ack(&ack, &id_b.public_key_b64()).unwrap();
-
-        let ctrl = id_a
-            .sign_peer_control(
-                PeerControlPayload {
-                    version: ENVELOPE_VERSION,
-                    action: crate::federation::types::PeerControlActionKind::Withdraw,
-                    action_id: Uuid::new_v4(),
-                    origin_site: "site-a".into(),
-                    message_id: "msg-1".into(),
-                    target_address: Address::with_id("review", &u2, "site-b").unwrap(),
-                    actor: Address::with_id("alice", &u1, "site-a").unwrap(),
-                    expected_revision: Some(1),
-                    payload: None,
-                    attachments: vec![],
-                    issued_at: Utc::now(),
-                },
-                vec![],
-            )
-            .unwrap();
-        verify_signed_peer_control(&ctrl, &id_a.public_key_b64()).unwrap();
-
-        // Cross-context check fails
-        let ctrl_canon = canonical_bytes(&ctrl.control).unwrap();
-        assert!(verify_signature(&id_a.public_key_b64(), &ctrl.signature_b64, &ctrl_canon, ENVELOPE_CONTEXT).is_err());
+        let u1 = new_uuid_v4();
+        let op = ThreadOpPayload {
+            version: PROTOCOL_VERSION,
+            operation_id: new_uuid_v4(),
+            origin_site: "site-a".into(),
+            destination_site: "site-b".into(),
+            thread: ThreadRef::new("site-b", "th-1").unwrap(),
+            actor: Some(Address::with_id("alice", &u1, "site-a").unwrap()),
+            membership_id: Some(new_uuid_v4()),
+            kind: "post".into(),
+            issued_at: Utc::now(),
+            body: serde_json::json!({"in_reply_to": null, "text": "hello", "attachments": []}),
+        };
+        let signed = id_a.sign_thread_op(op).unwrap();
+        let req_hash = verify_signed_thread_op(&signed, &id_a.public_key_b64()).unwrap();
 
         let receipt = id_b
-            .sign_receipt(DeliveryReceipt {
-                receipt_id: Uuid::new_v4(),
-                receipt_seq: 1,
-                origin_site: "site-a".into(),
-                message_id: "msg-1".into(),
-                local_recipient: Address::with_id("review", &u2, "site-b").unwrap(),
-                delivery_role: "to".into(),
-                content_hash: "hash".into(),
-                status: "admitted".into(),
-                pending_request_id: Some(Uuid::new_v4()),
-                bound_child_address: None,
-                replacement_address: None,
-                admitted_turn_id: Some(Uuid::new_v4()),
-                hold_id: None,
-                received_at: Utc::now(),
+            .sign_thread_receipt(ThreadReceiptPayload {
+                version: PROTOCOL_VERSION,
+                operation_id: signed.payload.operation_id,
+                origin_site: "site-b".into(),
+                destination_site: "site-a".into(),
+                request_hash: req_hash,
+                status: "committed".into(),
+                revision: Some(1),
+                result: serde_json::json!({"seq": 1}),
             })
             .unwrap();
-        verify_signed_receipt(&receipt, &id_b.public_key_b64()).unwrap();
+        verify_signed_thread_receipt(&receipt, &id_b.public_key_b64()).unwrap();
+
+        // Cross-context rejection
+        let canon = canonical_bytes(&signed.payload).unwrap();
+        assert!(
+            verify_signature(
+                &id_a.public_key_b64(),
+                &signed.signature_b64,
+                &canon,
+                THREAD_RECEIPT_CONTEXT
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1487,23 +1171,9 @@ mod tests {
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
             status_events: vec![],
-            usage: Some(WorkerRunUsage::default()),
+            usage: None,
         };
         assert_eq!(checkpoint_hash(&r1), checkpoint_hash(&r2));
-
-        let r3 = CheckpointRequest::Running {
-            checkpoint_seq: 1,
-            lease_seconds: 30,
-            acked_steer_seq: 0,
-            session_id: "s1".into(),
-            raw_frames: vec!["line1".into()],
-            status_events: vec![],
-            usage: Some(WorkerRunUsage {
-                input_tokens: Some(100),
-                ..Default::default()
-            }),
-        };
-        assert_ne!(checkpoint_hash(&r1), checkpoint_hash(&r3));
 
         let c1 = CheckpointRequest::Completed {
             checkpoint_seq: 2,

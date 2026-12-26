@@ -176,7 +176,7 @@ fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-const FINAL_TEXT_LIMIT_SUMMARY: &str = "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference chobits-file://<rel_path>";
+const FINAL_TEXT_LIMIT_SUMMARY: &str = "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and upload via `chobits-agent upload`";
 
 /// Fenced, dual-mutex `/checkpoint` state machine for a single `ClaimedTurn` attempt.
 ///
@@ -1736,7 +1736,7 @@ mod tests {
             last["summary"]
                 .as_str()
                 .unwrap()
-                .contains("chobits-file://<rel_path>")
+                .contains("chobits-agent upload")
         );
         for (_, body) in api.recorded() {
             assert!(body.len() <= MAX_CHECKPOINT_BODY_BYTES);

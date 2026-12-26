@@ -274,9 +274,11 @@ impl WorkerApi for WorkerClient {
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(None);
         }
-        serde_json::from_slice::<ClaimedTurn>(&bytes).map(Some).map_err(|err| {
+        let claimed = serde_json::from_slice::<ClaimedTurn>(&bytes).map_err(|err| {
             WorkerError::Transient(format!("POST {path} invalid JSON response: {err}"))
-        })
+        })?;
+        claimed.thread.validate()?;
+        Ok(Some(claimed))
     }
 
     fn checkpoint(

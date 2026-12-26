@@ -916,7 +916,7 @@
   @include row($spacing-02, flex-start, nowrap);
 }
 
-// Mail Gate real-component preview (self-contained layout — zero thread.scss dependency)
+// Execution Gate real-component preview (self-contained layout — zero thread.scss dependency)
 .cb-preview-phase-row {
   @include row($spacing-05, center, wrap);
   padding-bottom: $spacing-03;

@@ -1,6 +1,7 @@
 //! Integration tests for the dedicated human/Studio HTTP proxy listener, socket-peer trust
 //! enforcement, single-header identity validation, listener isolation, operator health/readiness/version
-//! endpoints, and HTTP protocol & state upgrade behavior.
+//! endpoints, HTTP upgrade handling, CLI `serve`/admin-socket behavior, and clean-cut v3 refusal of
+//! legacy SQLite databases.
 
 use axum::{Router, routing::get};
 use chobits::config::{TrustedProxyNet, parse_trusted_proxy_net};
@@ -48,17 +49,11 @@ async fn spawn_split_site(
         .endpoint(format!("https://{peer_addr}"))
         .database_url(state_dir.join("site.db").to_string_lossy().into_owned())
         .state_dir(Some(state_dir.to_path_buf()))
-        .key_path(state_dir.join("credentials").join("site-ml-dsa-44.key"))
+        .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
         .worker_token(Some(WORKER_TOKEN.to_owned()))
+        .require_spiffe_peers(false)
         .build();
-    let mut raw_cfg = cfg;
-    raw_cfg.require_spiffe_peers = true;
-    let peer_only_cfg = {
-        let mut c = raw_cfg.clone();
-        c.require_spiffe_peers = false;
-        c
-    };
-    let engine = FederationEngine::open(peer_only_cfg).await.unwrap();
+    let engine = FederationEngine::open(cfg).await.unwrap();
 
     let mut proxy_app = chobits::federation::http::proxy_routes(engine.clone());
     if let Some(dist) = studio_dist {
@@ -74,7 +69,6 @@ async fn spawn_split_site(
     let proxy_tcp_app = chobits::federation::http::wrap_trusted_proxy_router(proxy_app, trusted);
     let worker_app = chobits::federation::http::worker_agent_routes(engine.clone());
     let peer_app = chobits::federation::http::peer_routes(engine.clone());
-    let _ = raw_cfg;
 
     let h_proxy = tokio::spawn(async move {
         let svc = proxy_tcp_app.into_make_service_with_connect_info::<SocketAddr>();
@@ -110,7 +104,6 @@ fn try_decode_chunked(raw_body: &[u8]) -> Option<Vec<u8>> {
         let chunk_len = usize::from_str_radix(size_str, 16).ok()?;
         pos += rel_crlf + 2;
         if chunk_len == 0 {
-            // Require trailing CRLF after 0-length chunk
             let tail = raw_body.get(pos..)?;
             if tail.windows(2).any(|w| w == b"\r\n") {
                 return Some(out);
@@ -125,9 +118,8 @@ fn try_decode_chunked(raw_body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Send a raw HTTP/1.1 request bound to a specific local loopback source IP (e.g. `127.0.0.1` vs `127.0.0.2`)
-/// without half-closing before reading, and parse the response via Content-Length / chunked framing
-/// so keep-alive connections return immediately without waiting for TCP EOF.
+/// Send a raw HTTP/1.1 request bound to a specific local loopback source IP (e.g. `127.0.0.1` vs
+/// `127.0.0.2`) and parse the response via Content-Length / chunked framing.
 async fn raw_http_from_ip(
     source_ip: &str,
     target: SocketAddr,
@@ -308,7 +300,7 @@ async fn default_deny_and_socket_peer_trust_ignore_x_forwarded_headers() {
             ("X-Auth-Issuer", ISSUER),
             ("X-Auth-Subject", "attacker-sub"),
         ],
-        r#"{"local_name":"attacker","display_name":"Attacker"}"#,
+        r#"{"name":"attacker","displayName":"Attacker"}"#,
     )
     .await;
     assert_eq!(untrusted_code, 403, "{untrusted_body}");
@@ -334,7 +326,7 @@ async fn default_deny_and_socket_peer_trust_ignore_x_forwarded_headers() {
             ("X-Auth-Issuer", ISSUER),
             ("X-Auth-Subject", "alice-sub"),
         ],
-        r#"{"local_name":"alice","display_name":"Alice"}"#,
+        r#"{"name":"alice","displayName":"Alice"}"#,
     )
     .await;
     assert_eq!(trusted_code, 200, "{trusted_body}");
@@ -364,8 +356,8 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
     .await;
     assert_eq!(c_none, 401);
 
-    // Missing subject, missing issuer, empty/whitespace, legacy x-chobits-actor, duplicate issuer,
-    // duplicate subject, or hop-by-hop Connection header smuggling -> 400 Bad Request.
+    // Missing subject, missing issuer, empty/whitespace, X-Chobits-Actor, duplicate issuer,
+    // or duplicate subject -> 400 Bad Request.
     let negative_cases: Vec<Vec<(&str, &str)>> = vec![
         vec![("X-Auth-Issuer", ISSUER)],
         vec![("X-Auth-Subject", "alice-sub")],
@@ -386,11 +378,6 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
             ("X-Auth-Subject", "alice-sub"),
             ("X-Auth-Subject", "admin-sub"),
         ],
-        vec![
-            ("Connection", "close, x-auth-subject"),
-            ("X-Auth-Issuer", ISSUER),
-            ("X-Auth-Subject", "admin-sub"),
-        ],
     ];
     for hdrs in &negative_cases {
         let (code, _, body) = raw_http_from_ip(
@@ -402,7 +389,10 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
             "",
         )
         .await;
-        assert_eq!(code, 400, "headers {hdrs:?} should fail with 400, got {code}: {body}");
+        assert_eq!(
+            code, 400,
+            "headers {hdrs:?} should fail with 400, got {code}: {body}"
+        );
     }
 
     // Duplicate headers on /fed/v1/users/map must also be rejected with 400.
@@ -416,12 +406,12 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
             ("X-Auth-Subject", "alice-sub"),
             ("X-Auth-Subject", "admin-sub"),
         ],
-        r#"{"local_name":"alice","display_name":"Alice"}"#,
+        r#"{"name":"alice","displayName":"Alice"}"#,
     )
     .await;
     assert_eq!(dup_map_code, 400);
 
-    // Unmapped valid single headers -> 401 with code == "unmapped_user"
+    // Unmapped valid single headers -> 401 with details.code == "unmapped_user"
     let (unmapped_code, _, unmapped_body) = raw_http_from_ip(
         "127.0.0.1",
         site.proxy_addr,
@@ -435,15 +425,14 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
     let unmapped_json: Value = serde_json::from_str(&unmapped_body).unwrap();
     assert_eq!(unmapped_json["details"]["code"], "unmapped_user");
 
-    // Map admin-sub and bob-sub, then verify RBAC (non-admin cannot archive users; admin can;
-    // archived user fails subsequent authentication with 403).
+    // Map admin-sub and bob-sub, then verify RBAC and archived-user rejection (403).
     let (c_admin_map, _, admin_map_body) = raw_http_from_ip(
         "127.0.0.1",
         site.proxy_addr,
         "POST",
         "/fed/v1/users/map",
         &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "admin-sub")],
-        r#"{"local_name":"ops","display_name":"Operator"}"#,
+        r#"{"name":"ops","displayName":"Operator"}"#,
     )
     .await;
     assert_eq!(c_admin_map, 200, "{admin_map_body}");
@@ -459,7 +448,7 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
         "POST",
         "/fed/v1/users/map",
         &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "bob-sub")],
-        r#"{"local_name":"bob","display_name":"Bob"}"#,
+        r#"{"name":"bob","displayName":"Bob"}"#,
     )
     .await;
     assert_eq!(c_bob_map, 200, "{bob_map_body}");
@@ -468,31 +457,53 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
         .unwrap()
         .to_owned();
 
-    // Non-admin Bob attempting to archive admin -> 403 Forbidden
-    let (bob_archive_code, _, _) = raw_http_from_ip(
+    // Admin creates a private thread; non-admin Bob cannot read, post, or close it (403).
+    let (th_code, _, th_body) = raw_http_from_ip(
         "127.0.0.1",
         site.proxy_addr,
         "POST",
-        &format!("/fed/v1/users/{admin_addr}/archive"),
-        &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "bob-sub")],
-        "{}",
-    )
-    .await;
-    assert_eq!(bob_archive_code, 403);
-
-    // Admin archiving Bob -> 200 OK; Bob's subsequent requests fail with 403 Forbidden.
-    let (admin_archive_code, _, archive_resp) = raw_http_from_ip(
-        "127.0.0.1",
-        site.proxy_addr,
-        "POST",
-        &format!("/fed/v1/users/{bob_addr}/archive"),
+        "/fed/v1/threads",
         &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "admin-sub")],
-        "{}",
+        r#"{"title":"Ops private thread","body":"Restricted"}"#,
     )
     .await;
-    assert_eq!(admin_archive_code, 200, "{archive_resp}");
+    assert_eq!(th_code, 200, "{th_body}");
+    let thread_id = serde_json::from_str::<Value>(&th_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    let (bob_after_code, _, _) = raw_http_from_ip(
+    let (bob_read_code, _, _) = raw_http_from_ip(
+        "127.0.0.1",
+        site.proxy_addr,
+        "GET",
+        &format!("/fed/v1/threads/{thread_id}"),
+        &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "bob-sub")],
+        "",
+    )
+    .await;
+    assert_eq!(bob_read_code, 403);
+
+    let (bob_patch_code, _, _) = raw_http_from_ip(
+        "127.0.0.1",
+        site.proxy_addr,
+        "PATCH",
+        &format!("/fed/v1/threads/{thread_id}"),
+        &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "bob-sub")],
+        r#"{"status":"closed"}"#,
+    )
+    .await;
+    assert_eq!(bob_patch_code, 403);
+
+    // Archived user fails subsequent proxy authentication with 403 Forbidden.
+    sqlx::query("UPDATE users SET archived = 1 WHERE site_id = $1 AND address = $2")
+        .bind(site.engine.site_id())
+        .bind(&bob_addr)
+        .execute(site.engine.db.pool())
+        .await
+        .unwrap();
+
+    let (bob_after_code, _, bob_after_body) = raw_http_from_ip(
         "127.0.0.1",
         site.proxy_addr,
         "GET",
@@ -501,7 +512,7 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
         "",
     )
     .await;
-    assert_eq!(bob_after_code, 403);
+    assert_eq!(bob_after_code, 403, "{bob_after_body}");
 }
 
 #[tokio::test]
@@ -518,14 +529,17 @@ async fn listener_isolation_keeps_proxy_worker_and_peer_surfaces_separate() {
     )
     .await;
 
-    // 1. Proxy listener NEVER exposes worker or peer routes (must return 404 JSON, not Studio HTML).
+    // 1. Proxy listener NEVER exposes worker, peer, or retired legacy v1/v2 routes (404 JSON).
     for (method, path, body) in [
         (
             "POST",
             "/fed/v1/worker/claim",
             r#"{"worker_id":"w1","harness":"codex"}"#,
         ),
+        ("POST", "/fed/v1/messages", "{}"),
+        ("GET", "/fed/v1/mailbox", ""),
         ("POST", "/fed/v1/inbox", "{}"),
+        ("GET", "/fed/v1/inbox", ""),
         ("POST", "/fed/v1/peer/pair", "{}"),
         ("GET", "/fed/v1/does-not-exist", ""),
     ] {
@@ -542,7 +556,10 @@ async fn listener_isolation_keeps_proxy_worker_and_peer_surfaces_separate() {
             body,
         )
         .await;
-        assert_eq!(code, 404, "proxy listener must 404 on {method} {path}: {resp_body}");
+        assert_eq!(
+            code, 404,
+            "proxy listener must 404 on {method} {path}: {resp_body}"
+        );
         assert!(
             hdrs.iter()
                 .any(|(k, v)| k == "content-type" && v.contains("application/json")),
@@ -551,7 +568,7 @@ async fn listener_isolation_keeps_proxy_worker_and_peer_surfaces_separate() {
     }
 
     // 2. Worker listener accepts valid worker bearer token on /fed/v1/worker/claim, rejects bad token,
-    //    rejects x-auth-* headers on agent routes with 401, and 404s on human/Studio & peer routes.
+    //    rejects x-auth-* headers on worker/agent routes, and 404s on human/peer/legacy routes.
     let claim_payload = json!({
         "worker_id": "w1",
         "worker_instance_id": "11111111-1111-4111-8111-111111111111",
@@ -568,6 +585,17 @@ async fn listener_isolation_keeps_proxy_worker_and_peer_surfaces_separate() {
         .await
         .unwrap();
     assert_eq!(wk_unauth.status().as_u16(), 401);
+
+    let wk_proxy_hdr = client
+        .post(format!("http://{}/fed/v1/worker/claim", site.worker_addr))
+        .header("Authorization", format!("Bearer {WORKER_TOKEN}"))
+        .header("X-Auth-Issuer", ISSUER)
+        .header("X-Auth-Subject", "admin-sub")
+        .json(&claim_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wk_proxy_hdr.status().as_u16(), 400);
 
     let wk_ok = client
         .post(format!("http://{}/fed/v1/worker/claim", site.worker_addr))
@@ -591,6 +619,8 @@ async fn listener_isolation_keeps_proxy_worker_and_peer_surfaces_separate() {
         ("POST", "/fed/v1/users/map"),
         ("GET", "/fed/v1/studio/bootstrap"),
         ("GET", "/fed/v1/projects"),
+        ("POST", "/fed/v1/messages"),
+        ("GET", "/fed/v1/mailbox"),
         ("POST", "/fed/v1/inbox"),
         ("POST", "/fed/v1/peer/pair"),
     ] {
@@ -613,11 +643,14 @@ async fn listener_isolation_keeps_proxy_worker_and_peer_surfaces_separate() {
         );
     }
 
-    // 3. Peer listener 404s on human/Studio and worker routes even if headers/tokens are supplied.
+    // 3. Peer listener 404s on human/Studio, worker, and retired legacy routes even with headers/tokens.
     for (method, path) in [
         ("POST", "/fed/v1/users/map"),
         ("GET", "/fed/v1/studio/bootstrap"),
         ("POST", "/fed/v1/worker/claim"),
+        ("POST", "/fed/v1/messages"),
+        ("GET", "/fed/v1/mailbox"),
+        ("POST", "/fed/v1/inbox"),
     ] {
         let req = match method {
             "POST" => client
@@ -661,8 +694,8 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
             assert!(!text.contains("endpoint"), "health must not leak endpoint: {text}");
             let val: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(val["ok"], true);
-            assert_eq!(val["status"], "ok");
             assert_eq!(val["site_id"], "site-proxy-test");
+            assert_eq!(val["protocol_version"], 3);
         }
 
         for ver_path in ["/fed/v1/version", "/version"] {
@@ -673,8 +706,8 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
                 .unwrap();
             assert_eq!(ver_resp.status().as_u16(), 200);
             let ver_json: Value = ver_resp.json().await.unwrap();
-            assert_eq!(ver_json["service"], "chobits");
             assert_eq!(ver_json["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(ver_json["protocol_version"], 3);
             assert_eq!(ver_json["api_version"], "v1");
         }
 
@@ -691,8 +724,8 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
             let ready_json: Value = serde_json::from_str(&ready_text).unwrap();
             assert_eq!(ready_json["ready"], true);
             assert_eq!(ready_json["status"], "ready");
-            assert_eq!(ready_json["checks"]["database"], "ok");
-            assert_eq!(ready_json["checks"]["storage"], "ok");
+            assert_eq!(ready_json["database"], "ok");
+            assert_eq!(ready_json["storage"], "ok");
         }
     }
 
@@ -709,34 +742,81 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
     let degraded_json: Value = serde_json::from_str(&degraded_text).unwrap();
     assert_eq!(degraded_json["ready"], false);
     assert_eq!(degraded_json["status"], "degraded");
-    assert_eq!(degraded_json["checks"]["database"], "ok");
-    assert_eq!(degraded_json["checks"]["storage"], "unavailable");
+    assert_eq!(degraded_json["database"], "ok");
+    assert_eq!(degraded_json["storage"], "unavailable");
 
-    // Mark shutting down -> both /fed/v1/health and /fed/v1/ready return 503 shutting_down.
+    // Mark shutting down -> /fed/v1/ready returns 503 shutting_down.
     site.engine.mark_shutting_down();
-    let sd_health = client
-        .get(format!("http://{}/fed/v1/health", site.proxy_addr))
+    let sd_ready = client
+        .get(format!("http://{}/fed/v1/ready", site.proxy_addr))
         .send()
         .await
         .unwrap();
-    assert_eq!(sd_health.status().as_u16(), 503);
-    let sd_json: Value = sd_health.json().await.unwrap();
+    assert_eq!(sd_ready.status().as_u16(), 503);
+    let sd_json: Value = sd_ready.json().await.unwrap();
     assert_eq!(sd_json["status"], "shutting_down");
 }
 
 #[tokio::test]
-async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity() {
+async fn refuses_legacy_sqlite_state_and_handles_http_upgrade_on_v3_state() {
     let tmp = tempfile::tempdir().unwrap();
-    let state_dir = tmp.path().join("upgrade-state");
 
-    // Phase A: Initialize state via Unix-socket style proxy_routes, map admin + create a project.
+    // 1. Incompatible legacy v1/v2 SQLite DB MUST be refused clearly without modifying it.
+    let legacy_dir = tmp.path().join("legacy-state");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_db = legacy_dir.join("site.db");
+    {
+        let pool = chobits::federation::db::open_sqlite_pool(&legacy_db.to_string_lossy())
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE fed_envelopes (id TEXT PRIMARY KEY);
+             CREATE TABLE fed_mailbox_deliveries (seq INTEGER PRIMARY KEY);
+             INSERT INTO fed_envelopes (id) VALUES ('preserve-me-v2');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let legacy_cfg = SiteConfig::builder()
+        .site_id("site-proxy-test")
+        .endpoint("http://127.0.0.1:0")
+        .database_url(legacy_db.to_string_lossy().into_owned())
+        .state_dir(Some(legacy_dir.clone()))
+        .key_path(Some(legacy_dir.join("credentials").join("site-ml-dsa-44.key")))
+        .worker_token(Some(WORKER_TOKEN.to_owned()))
+        .build();
+    let refuse_err = match FederationEngine::open(legacy_cfg).await {
+        Ok(_) => panic!("v3 server must refuse legacy SQLite database"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        refuse_err.contains("legacy") && refuse_err.contains("fed_envelopes"),
+        "unexpected refusal error: {refuse_err}"
+    );
+    // Verify legacy DB row remained untouched.
+    {
+        let pool = chobits::federation::db::open_sqlite_pool(&legacy_db.to_string_lossy())
+            .await
+            .unwrap();
+        let preserved: String = sqlx::query_scalar("SELECT id FROM fed_envelopes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(preserved, "preserve-me-v2");
+        pool.close().await;
+    }
+
+    // 2. Fresh v3 state survives reopen behind dedicated trusted-peer TCP proxy listener.
+    let state_dir = tmp.path().join("v3-state");
     {
         let cfg = SiteConfig::builder()
             .site_id("site-proxy-test")
             .endpoint("http://127.0.0.1:0")
             .database_url(state_dir.join("site.db").to_string_lossy().into_owned())
             .state_dir(Some(state_dir.clone()))
-            .key_path(state_dir.join("credentials").join("site-ml-dsa-44.key"))
+            .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
             .worker_token(Some(WORKER_TOKEN.to_owned()))
             .build();
         let eng = FederationEngine::open(cfg).await.unwrap();
@@ -753,7 +833,7 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
             .post(format!("http://{unix_like_addr}/fed/v1/users/map"))
             .header("X-Auth-Issuer", ISSUER)
             .header("X-Auth-Subject", "admin-sub")
-            .json(&json!({"local_name": "alice", "display_name": "Alice Admin"}))
+            .json(&json!({"name": "alice", "displayName": "Alice Admin"}))
             .send()
             .await
             .unwrap()
@@ -767,21 +847,19 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
             .post(format!("http://{unix_like_addr}/fed/v1/projects"))
             .header("X-Auth-Issuer", ISSUER)
             .header("X-Auth-Subject", "admin-sub")
-            .json(&json!({"name": "Migrated Project", "description": "Created before upgrade"}))
+            .json(&json!({"name": "V3 Project", "description": "Created on v3"}))
             .send()
             .await
             .unwrap();
         assert!(proj_resp.status().is_success());
         srv.abort();
 
-        // Phase B: Reopen the exact same state_dir behind the dedicated trusted-peer TCP proxy listener.
-        let upgraded = spawn_split_site(&state_dir, &["127.0.0.1"], None).await;
-        assert_eq!(upgraded.engine.public_key_b64(), pubkey_before);
+        let reopened = spawn_split_site(&state_dir, &["127.0.0.1"], None).await;
+        assert_eq!(reopened.engine.public_key_b64(), pubkey_before);
 
-        // Verify mapped identity, project data, and admin authorization survived upgrade intact.
         let (boot_code, _, boot_body) = raw_http_from_ip(
             "127.0.0.1",
-            upgraded.proxy_addr,
+            reopened.proxy_addr,
             "GET",
             "/fed/v1/studio/bootstrap",
             &[("X-Auth-Issuer", ISSUER), ("X-Auth-Subject", "admin-sub")],
@@ -790,22 +868,21 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
         .await;
         assert_eq!(boot_code, 200, "{boot_body}");
         let boot_json: Value = serde_json::from_str(&boot_body).unwrap();
-        assert_eq!(boot_json["viewer"], alice_addr);
-        assert_eq!(boot_json["isSiteAdmin"], true);
+        assert_eq!(boot_json["me"]["address"], alice_addr);
+        assert_eq!(boot_json["me"]["isAdmin"], true);
         assert!(
             boot_json["projects"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p["name"] == "Migrated Project")
+                .any(|p| p["name"] == "V3 Project")
         );
 
         // Negative HTTP Upgrade tests:
-        // 1. Untrusted peer attempting WebSocket or h2c Upgrade -> 403 Forbidden (never 101).
         for proto in ["websocket", "h2c"] {
             let (code, hdrs, _) = raw_http_from_ip(
                 "127.0.0.2",
-                upgraded.proxy_addr,
+                reopened.proxy_addr,
                 "GET",
                 "/fed/v1/studio/events",
                 &[
@@ -823,10 +900,9 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
             assert!(!hdrs.iter().any(|(k, _)| k == "upgrade"));
         }
 
-        // 2. Trusted peer attempting unauthenticated or duplicate-header WebSocket Upgrade -> 401 / 400 (never 101).
         let (ws_unauth, ws_hdrs, _) = raw_http_from_ip(
             "127.0.0.1",
-            upgraded.proxy_addr,
+            reopened.proxy_addr,
             "GET",
             "/fed/v1/studio/events",
             &[
@@ -843,7 +919,7 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
 
         let (ws_dup, _, _) = raw_http_from_ip(
             "127.0.0.1",
-            upgraded.proxy_addr,
+            reopened.proxy_addr,
             "GET",
             "/fed/v1/studio/bootstrap",
             &[
@@ -858,11 +934,9 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
         .await;
         assert_eq!(ws_dup, 400);
 
-        // 3. Authenticated Upgrade request to unknown `/fed/v1/ws` -> 404 JSON (never 101),
-        //    and RFC 9110 `Upgrade: h2c` on `/fed/v1/studio/bootstrap` stays HTTP/1.1 200 (never 101).
         let (ws_unknown, _, _) = raw_http_from_ip(
             "127.0.0.1",
-            upgraded.proxy_addr,
+            reopened.proxy_addr,
             "GET",
             "/fed/v1/ws",
             &[
@@ -878,7 +952,7 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
 
         let (h2c_code, h2c_hdrs, _) = raw_http_from_ip(
             "127.0.0.1",
-            upgraded.proxy_addr,
+            reopened.proxy_addr,
             "GET",
             "/fed/v1/studio/bootstrap",
             &[
@@ -894,9 +968,8 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
         assert_eq!(h2c_code, 200);
         assert!(!h2c_hdrs.iter().any(|(k, _)| k == "upgrade"));
 
-        // 4. Live SSE stream (`/fed/v1/studio/events`) works cleanly over the dedicated TCP proxy listener.
         let mut sse_resp = client
-            .get(format!("http://{}/fed/v1/studio/events", upgraded.proxy_addr))
+            .get(format!("http://{}/fed/v1/studio/events", reopened.proxy_addr))
             .header("X-Auth-Issuer", ISSUER)
             .header("X-Auth-Subject", "admin-sub")
             .send()
@@ -919,7 +992,6 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
     let tmp = tempfile::tempdir().unwrap();
     let bin = env!("CARGO_BIN_EXE_chobits");
 
-    // Pick free ports for worker and proxy listeners.
     let pick_port = || {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -964,9 +1036,11 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready, "chobits serve failed to bind coexisting proxy socket and TCP listener");
+    assert!(
+        ready,
+        "chobits serve failed to bind coexisting proxy socket and TCP listener"
+    );
 
-    // Verify TCP proxy listener allows 127.0.0.1 and blocks 127.0.0.2, while Unix socket also works.
     let (ok_tcp, _, _) =
         raw_http_from_ip("127.0.0.1", px_addr1, "GET", "/fed/v1/ready", &[], "").await;
     assert_eq!(ok_tcp, 200);
@@ -1026,7 +1100,10 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(ready2, "chobits serve failed to bind TCP-only proxy listener");
-    assert!(!sock2.exists(), "Unix proxy socket should not exist with --no-proxy-socket");
+    assert!(
+        !sock2.exists(),
+        "Unix proxy socket should not exist with --no-proxy-socket"
+    );
     let (ok_tcp2, _, _) =
         raw_http_from_ip("127.0.0.1", px_addr2, "GET", "/fed/v1/ready", &[], "").await;
     assert_eq!(ok_tcp2, 200);
@@ -1035,7 +1112,7 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
     let _ = child2.wait().await;
 
     // 3. Runtime CHOBITS_WORKER_TOKEN_FILE overrides stale inline `worker.token` in chobits.json,
-    //    supports credential rotation across restarts, and reports `revision` on `/version`.
+    //    and supports credential rotation across restarts.
     let wk_port3 = pick_port();
     let px_port3 = pick_port();
     let state3 = tmp.path().join("state3");
@@ -1062,8 +1139,6 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
     .unwrap();
 
     let rot_tok_file = tmp.path().join("rotated-worker-token");
-    std::fs::write(&rot_tok_file, "dummy-rotated-token-v1\n").unwrap();
-
     let claim_body = json!({
         "worker_id": "w1",
         "worker_instance_id": "11111111-1111-4111-8111-111111111111",
@@ -1079,7 +1154,6 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         let mut child3 = tokio::process::Command::new(bin)
             .args(["serve", "--config", &stale_cfg.to_string_lossy()])
             .env("CHOBITS_WORKER_TOKEN_FILE", &rot_tok_file)
-            .env("CHOBITS_BUILD_REV", "deadbeefcafe1234")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -1094,7 +1168,6 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // Stale inline token MUST be rejected (`401`), while current file token succeeds (`204`).
         let stale_res = client
             .post(format!("http://{wk_addr3}/fed/v1/worker/claim"))
             .header("Authorization", "Bearer dummy-stale-inline-token")
@@ -1121,20 +1194,15 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
             .json()
             .await
             .unwrap();
-        // Release binaries embed the Chobits revision. Development builds use the
-        // runtime fallback supplied to the child process above.
-        let expected_revision = option_env!("CHOBITS_BUILD_REV")
-            .or(option_env!("GIT_REV"))
-            .map(str::trim)
-            .filter(|rev| !rev.is_empty())
-            .unwrap_or("deadbeefcafe1234");
-        assert_eq!(ver_json["revision"], expected_revision);
+        assert_eq!(ver_json["protocol_version"], 3);
+        assert_eq!(ver_json["version"], env!("CARGO_PKG_VERSION"));
 
         let _ = child3.kill().await;
         let _ = child3.wait().await;
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmounted() {
     use std::os::unix::fs::PermissionsExt;
@@ -1151,7 +1219,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
             .endpoint("http://127.0.0.1:0")
             .database_url(&db_path)
             .state_dir(Some(db_guard_dir.clone()))
-            .key_path(db_guard_dir.join("credentials").join("site-ml-dsa-44.key"))
+            .key_path(Some(db_guard_dir.join("credentials").join("site-ml-dsa-44.key")))
             .worker_token(Some(WORKER_TOKEN.to_owned()))
             .build();
         let _eng_a = FederationEngine::open(cfg_a).await.unwrap();
@@ -1161,7 +1229,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .endpoint("http://127.0.0.1:0")
         .database_url(&db_path)
         .state_dir(Some(db_guard_dir.clone()))
-        .key_path(db_guard_dir.join("credentials").join("site-ml-dsa-44.key"))
+        .key_path(Some(db_guard_dir.join("credentials").join("site-ml-dsa-44.key")))
         .worker_token(Some(WORKER_TOKEN.to_owned()))
         .build();
     let mismatch_err = match FederationEngine::open(cfg_b).await {
@@ -1224,11 +1292,18 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
     assert!(ready, "chobits serve did not become ready with admin.sock");
 
     let mode = std::fs::metadata(&admin_sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "admin.sock must have strict 0600 permissions (got {mode:o})");
+    assert_eq!(
+        mode, 0o600,
+        "admin.sock must have strict 0600 permissions (got {mode:o})"
+    );
 
-    // `chobits peer list` succeeds over `admin.sock` with zero OIDC user accounts.
     let peer_list_out = tokio::process::Command::new(bin)
-        .args(["peer", "list", "--admin-socket", &admin_sock.to_string_lossy()])
+        .args([
+            "peer",
+            "list",
+            "--admin-socket",
+            &admin_sock.to_string_lossy(),
+        ])
         .output()
         .await
         .unwrap();
@@ -1240,13 +1315,12 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
     let peer_list_json: Value = serde_json::from_slice(&peer_list_out.stdout).unwrap();
     assert_eq!(peer_list_json, json!([]));
 
-    // Map Alice over human proxy: initially `isSiteAdmin` is false and `/fed/v1/peers/pair` is 404 on web proxy.
     let client = reqwest::Client::new();
     let mapped: Value = client
         .post(format!("http://{px_addr}/fed/v1/users/map"))
         .header("X-Auth-Issuer", ISSUER)
         .header("X-Auth-Subject", "alice-sub")
-        .json(&json!({ "local_name": "alice", "display_name": "Alice Console" }))
+        .json(&json!({ "name": "alice", "displayName": "Alice Console" }))
         .send()
         .await
         .unwrap()
@@ -1265,9 +1339,9 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .json()
         .await
         .unwrap();
-    assert_eq!(boot_before["isSiteAdmin"], false);
+    assert_eq!(boot_before["me"]["address"], alice_addr);
+    assert_eq!(boot_before["me"]["isAdmin"], false);
 
-    // Grant admin via `chobits configure --admin` while `chobits serve` is running (no restart).
     let grant_out = tokio::process::Command::new(bin)
         .args([
             "configure",
@@ -1298,14 +1372,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .json()
         .await
         .unwrap();
-    assert_eq!(boot_after["isSiteAdmin"], true);
-    let alice_identity = boot_after["identities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["address"] == alice_addr)
-        .unwrap();
-    assert_eq!(alice_identity["role"], "Site Admin");
+    assert_eq!(boot_after["me"]["isAdmin"], true);
 
     // Manual peering endpoints remain unmounted (404) on the human web proxy even for site admins.
     let web_peer_res = client

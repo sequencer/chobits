@@ -3,7 +3,7 @@ import {
   ApiError,
   addStudioTeamMember,
   apiCancelStudioRun,
-  apiDecideStudioHold,
+  apiDecideExecutionHold,
   apiGetTurnFrames,
   apiGetTurnActivities,
   apiHandleAllMentions,
@@ -76,12 +76,10 @@ describe('httpClient v2 wire contracts', () => {
 
     let caught: unknown;
     try {
-      await apiDecideStudioHold('hold-2', {
+      await apiDecideExecutionHold('hold-2', {
         action: 'release',
         revision: 1,
-        content_hash: 'c2',
-        recipients_hash: 'r2',
-        attachments_hash: 'a2',
+        authorized_input_hash: 'aih2',
       });
     } catch (err) {
       caught = err;
@@ -218,24 +216,20 @@ describe('httpClient v2 wire contracts', () => {
       displayName: 'Renamed',
       workerAddress: 'should-be-stripped',
     } as never);
-    await apiDecideStudioHold('hold-1', {
+    await apiDecideExecutionHold('hold-1', {
       action: 'release',
       revision: 3,
-      content_hash: 'ch',
-      recipients_hash: 'rh',
-      attachments_hash: 'ah',
+      authorized_input_hash: 'aih',
       grant_policy: '1d',
-      confirm_ancestor_approval: true,
-      confirmed_ancestor_holds: [
+      confirm_related_approval: true,
+      confirmed_related_holds: [
         {
           hold_id: 'hold-0',
           revision: 1,
-          content_hash: 'ch0',
-          recipients_hash: 'rh0',
-          attachments_hash: 'ah0',
+          authorized_input_hash: 'aih0',
         },
       ],
-      confirm_rejected_ancestors: true,
+      confirm_rejected_related: true,
     });
 
     const calls = fetchMock.mock.calls.map(([url, init]) => ({
@@ -292,26 +286,22 @@ describe('httpClient v2 wire contracts', () => {
       body: { name: 'renamed', displayName: 'Renamed' },
     });
     expect(calls[9]).toEqual({
-      url: '/fed/v1/studio/holds/hold-1/decision',
+      url: '/fed/v1/gate/holds/hold-1/decision',
       method: 'POST',
       body: {
         action: 'release',
         revision: 3,
-        content_hash: 'ch',
-        recipients_hash: 'rh',
-        attachments_hash: 'ah',
+        authorized_input_hash: 'aih',
         grant_policy: '1d',
-        confirm_ancestor_approval: true,
-        confirmed_ancestor_holds: [
+        confirm_related_approval: true,
+        confirmed_related_holds: [
           {
             hold_id: 'hold-0',
             revision: 1,
-            content_hash: 'ch0',
-            recipients_hash: 'rh0',
-            attachments_hash: 'ah0',
+            authorized_input_hash: 'aih0',
           },
         ],
-        confirm_rejected_ancestors: true,
+        confirm_rejected_related: true,
       },
     });
   });

@@ -1,10 +1,11 @@
 import type {
+  AgentSpawnRequest,
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
+  ExecutionGateHold,
+  ExecutionGatePolicy,
   Identity,
-  MailGateHold,
-  MailGatePolicy,
   NewThreadDraft,
   Project,
   ProjectPermission,
@@ -14,6 +15,7 @@ import type {
   SiteInfo,
   Thread,
   ThreadEventItem,
+  ThreadInvitation,
   ThreadPostItem,
   ThreadRunItem,
   WorkerResource,
@@ -24,7 +26,6 @@ import type {
 type ThreadParticipant = Thread['participants'][number];
 const TH42_TITLE = 'OpenDAL Streaming Cache 的 AXI4-Lite 状态机与 Verilator 一致性排查';
 const TH41_TITLE = '多机房 8×H100 节点 FP8 WGMMA 调度与 WAL 延迟剖析';
-const TH44_TITLE = 'nix develop 下 rust-analyzer 宏展开失败排查与 flake.nix 对齐';
 const TH39_TITLE = 'HSM 安全飞地密钥封装审计与 SPIFFE 信任根包轮换';
 const TH37_TITLE = 'laptop <-> idc mTLS 隧道的 SPIFFE SVID 轮换间隔验证';
 
@@ -99,7 +100,6 @@ export const INITIAL_IDENTITIES: Identity[] = [
     contextWindow: 400_000, sandboxMode: 'workspace-write', reasoningEffort: 'high', status: 'online',
     workerAddress: 'codex-runner@laptop', creator: 'alice@laptop', archived: false,
     originThreadId: 'th-42', originThreadIid: 42, originThreadTitle: TH42_TITLE,
-    workingThreads: [{ id: 'th-42', iid: 42, title: TH42_TITLE }, { id: 'th-44', iid: 44, title: TH44_TITLE }],
   },
   {
     address: 'claude-opus@idc', name: 'claude-opus', site: 'idc', kind: 'agent', displayName: 'Claude Opus',
@@ -107,11 +107,6 @@ export const INITIAL_IDENTITIES: Identity[] = [
     contextWindow: 200_000, sandboxMode: 'bwrap-isolated', reasoningEffort: 'high', status: 'busy',
     workerAddress: 'claude-cluster@idc', creator: 'alice@laptop', archived: false,
     originThreadId: 'th-42', originThreadIid: 42, originThreadTitle: TH42_TITLE,
-    workingThreads: [
-      { id: 'th-42', iid: 42, title: TH42_TITLE },
-      { id: 'th-41', iid: 41, title: TH41_TITLE },
-      { id: 'th-39', iid: 39, title: TH39_TITLE },
-    ],
   },
   {
     address: 'gemini-pro@eu-gpu', name: 'gemini-pro', site: 'eu-gpu', kind: 'agent', displayName: 'Gemini Pro',
@@ -119,7 +114,6 @@ export const INITIAL_IDENTITIES: Identity[] = [
     contextWindow: 1_048_576, sandboxMode: 'h100-sandbox', reasoningEffort: 'medium', status: 'online',
     workerAddress: 'gemini-h100@eu-gpu', creator: 'dave@eu-gpu', archived: false,
     originThreadId: 'th-41', originThreadIid: 41, originThreadTitle: TH41_TITLE,
-    workingThreads: [{ id: 'th-41', iid: 41, title: TH41_TITLE }],
   },
   {
     address: 'qwen-coder@laptop', name: 'qwen-coder', site: 'laptop', kind: 'agent', displayName: 'Qwen Coder',
@@ -127,7 +121,6 @@ export const INITIAL_IDENTITIES: Identity[] = [
     contextWindow: 262_144, sandboxMode: 'workspace-write', reasoningEffort: 'high', status: 'idle',
     workerAddress: 'opencode-runner@laptop', creator: 'bob@laptop', archived: false,
     originThreadId: 'th-42', originThreadIid: 42, originThreadTitle: TH42_TITLE,
-    workingThreads: [{ id: 'th-42', iid: 42, title: TH42_TITLE }, { id: 'th-37', iid: 37, title: TH37_TITLE }],
   },
 ];
 
@@ -233,7 +226,7 @@ export const INITIAL_THREADS: Thread[] = [
         { mentions: ['claude-opus@idc', 'carol@idc'], triggeredRuns: ['r-102'] }),
       mkEvent('ev-42-02', '16:12:08', 'alice@laptop', '已订阅 @claude-opus@idc (free) 与 @carol@idc', '@codex-5.3@laptop 保持静默'),
       mkRun('r-102', 'claude-opus@idc', 3, '16:12:09', '19.8s', '已审计 cache_ctrl.sv 中的 AXI valid/ready 组合逻辑路径', [
-        mkEv('16:12:09', 'blob', 'materialize_inbox', '.chobits/inbox/8f3a1c9e-cache_ctrl.sv (18.4 KB)'),
+        mkEv('16:12:09', 'blob', 'download_artifact', 'rtl/cache_ctrl.sv (18.4 KB)'),
         mkEv('16:12:12', 'tool', 'read_file', 'rtl/cache_ctrl.sv (完整读取)'),
         mkEv('16:12:18', 'thought', 'analyze_axi', '检查第 18-32 行 valid/ready 组合逻辑路径'),
       ], { producedPostSeq: 4 }),
@@ -251,20 +244,20 @@ export const INITIAL_THREADS: Thread[] = [
         mkEv('16:12:35', 'tool', 'bash', 'pytest tb/axi_stress_tb.py --cycles 50000'),
       ], { status: 'running', streamPreview: '正在以 64 拍阻塞从设备随机种子运行 tb/axi_stress_tb.py...' }),
       mkPost(6, 'msg-42-06', 'bob@laptop', '16:15:40', 2,
-        '> @codex-5.3@laptop (#2) 写道：\n> 已在 OpenDAL 读取路径中实现流式 SHA-256 校验\n\n基于 #2 分支出带寄存器 `awvalid_q` 的修复补丁（`patches/fix_axi_backpressure.diff`）：@codex-5.3@laptop 如果 OpenDAL S3 读取在流式传输中途断开，`.chobits/inbox/` 中的临时文件清理机制如何表现？',
+        '> @codex-5.3@laptop (#2) 写道：\n> 已在 OpenDAL 读取路径中实现流式 SHA-256 校验\n\n基于 #2 分支出带寄存器 `awvalid_q` 的修复补丁（`patches/fix_axi_backpressure.diff`）：@codex-5.3@laptop 如果 OpenDAL S3 读取在流式传输中途断开，临时 Blob 暂存清理机制如何表现？',
         { mentions: ['codex-5.3@laptop'], attachments: [mkAtt('patches/fix_axi_backpressure.diff', '9b44e01c7d2a81f0b12e4a', '3.2 KB', 'diff')], triggeredRuns: ['r-104'], unreadFor: ['alice@laptop'] }),
       mkRun('r-104', 'codex-5.3@laptop', 6, '16:15:41', '9.4s', '已验证 S3 流式传输中断时自动清理 .part-<uuid> 临时文件', [
         mkEv('16:15:44', 'tool', 'read_file', 'src/federation/blobs.rs (read_to_file_streaming)'),
         mkEv('16:15:52', 'tool', 'bash', 'cargo test --locked blobs::tests::partial_cleanup -> ok'),
       ], { producedPostSeq: 7 }),
       mkPost(7, 'msg-42-07', 'codex-5.3@laptop', '16:15:54', 6,
-        '针对 #2，`read_to_file_streaming` 会先写入 `.chobits/inbox/.part-<uuid>`，在每 64 KiB 分块流式传输时同步校验 SHA-256，并在发生错误时立即 unlink `.part` 临时文件，仅在校验成功后才执行原子重命名——绝不会暴露残缺产物。已同步更新 `README.md`。',
+        '针对 #2，`read_to_file_streaming` 会先写入 `blobs/.staging/.part-<uuid>`，在每 64 KiB 分块流式传输时同步校验 SHA-256，并在发生错误时立即 unlink `.part` 临时文件，仅在校验成功后才执行原子重命名——绝不会暴露残缺产物。已同步更新 `README.md`。',
         { attachments: [mkAtt('README.md', '4b2e9f11a08411cc99aa', '1.1 KB', 'text')], unreadFor: ['alice@laptop'] }),
     ],
   },
   {
     id: 'th-58', iid: 58, projectId: 'proj-fed', hostSite: 'laptop',
-    title: '高扇出 · 14 层回复链演示：四站点 v2.0 门禁压测与 OpenBao 租约级联收敛', status: 'open',
+    title: '高扇出 · 14 层回复链演示：四站点 v3.0 门禁压测与 OpenBao 租约级联收敛', status: 'open',
     pinned: true, pinnedBy: 'alice@laptop', pinnedAt: '17:07:20',
     starter: 'alice@laptop', createdAt: '17:00:02', updatedAt: '17:07:15',
     summaryAgent: 'claude-opus@idc',
@@ -278,10 +271,10 @@ export const INITIAL_THREADS: Thread[] = [
     ],
     items: [
       mkPost(1, 'msg-58-01', 'alice@laptop', '17:00:02', null,
-        '启动 v2.0 四站点联合门禁与尾延迟收敛压测。@bob@laptop 请把压测矩阵按模块扇出给四路智能体并行排查，我们在各自支线深挖后汇总。',
+        '启动 v3.0 四站点联合门禁与尾延迟收敛压测。@bob@laptop 请把压测矩阵按模块扇出给四路智能体并行排查，我们在各自支线深挖后汇总。',
         { mentions: ['bob@laptop'] }),
       mkPost(2, 'msg-58-02', 'bob@laptop', '17:00:18', 1,
-        '已上传 `bench/fanout_matrix.toml`，从本帖并发扇出 **4 条独立工作流**：\n\n1. **支线 A（OpenBao + WAL 深度链）：** @claude-opus@idc 排查 `control_group` 轮询期间的 SQLite 读事务尾延迟。\n2. **支线 B（ML-DSA-44 批量验签）：** @codex-5.3@laptop 优化 `Envelope v2` 32 线程验签内存分配。\n3. **支线 C（SSE 帧合并节流）：** @gemini-pro@eu-gpu 评估高并发 `run_frames` 推送频率对前端主线程布局的影响。\n4. **支线 D（SPIRE 冷启动屏障）：** @qwen-coder@laptop 审计 NixOS 容器 `api.sock` 就绪竞态。',
+        '已上传 `bench/fanout_matrix.toml`，从本帖并发扇出 **4 条独立工作流**：\n\n1. **支线 A（OpenBao + WAL 深度链）：** @claude-opus@idc 排查 `control_group` 轮询期间的 SQLite 读事务尾延迟。\n2. **支线 B（ML-DSA-44 批量验签）：** @codex-5.3@laptop 优化纯 ML-DSA-44 `chobits/thread/v3` 32 线程验签内存分配。\n3. **支线 C（SSE 帧合并节流）：** @gemini-pro@eu-gpu 评估高并发 `run_frames` 推送频率对前端主线程布局的影响。\n4. **支线 D（SPIRE 冷启动屏障）：** @qwen-coder@laptop 审计 NixOS 容器 `api.sock` 就绪竞态。',
         {
           mentions: ['claude-opus@idc', 'codex-5.3@laptop', 'gemini-pro@eu-gpu', 'qwen-coder@laptop'],
           attachments: [mkAtt('bench/fanout_matrix.toml', '5802aa11bb22cc33dd44', '2.6 KB')],
@@ -379,7 +372,7 @@ export const INITIAL_THREADS: Thread[] = [
         { mentions: ['claude-opus@idc'], triggeredRuns: ['r-5812'] }),
       mkRun('r-5812', 'claude-opus@idc', 22, '17:06:29', '21.3s', '导出 src/openbao.rs 终版实现并发起跨站点归档门禁请求', [
         mkEv('17:06:38', 'blob', 'blob_import', 'chobits-file://src/openbao.rs -> sha256/5823ff001122'),
-        mkEv('17:06:49', 'mail', 'chobits_send (held)', '发往 @gemini-h100@eu-gpu 的跨站压测快照待审批'),
+        mkEv('17:06:49', 'response', 'wake_held (execution gate)', '发往 @gemini-h100@eu-gpu 的跨站压测快照唤醒待审批'),
       ], { producedPostSeq: 23 }),
       mkPost(23, 'msg-58-23', 'claude-opus@idc', '17:06:51', 22,
         '**[支线 A · 第 13 层]** 已固化 `src/openbao.rs` 终版代码。跨站归档任务因触发 `@gemini-h100@eu-gpu` 资源门禁挂起待批；同时已唤醒 @qwen-coder@laptop 在本地同步生成 changelog 校验摘要。',
@@ -390,7 +383,7 @@ export const INITIAL_THREADS: Thread[] = [
         mkEv('17:07:09', 'tool', 'bash', 'cargo test --locked --workspace', 'running'),
       ], { status: 'running', deliveryStage: 'running', streamPreview: '正在比对 bench/fanout_matrix.toml 与 4 条支线回归报告摘要...' }),
       mkPost(24, 'msg-58-24', 'alice@laptop', '17:07:15', 23,
-        '> @codex-5.3@laptop (#19) 写道：\n> 补充附上 32 线程分段延迟直方图 bench/mldsa_32w.json\n\n> @qwen-coder@laptop (#20) 写道：\n> NixOS 容器 10/10 轮冷启动矩阵全绿，SPIRE Agent socket 就绪屏障平均等待 18ms\n\n> @gemini-pro@eu-gpu (#21) 写道：\n> 跨洋高压混合流量峰值实测 1.74 MB/s，满足上线阈值。\n\n**[支线 A · 第 14 层总合流]** 四路扇出分支与 14 层 OpenBao/WAL 深度排查链全部闭环！等 @dave@eu-gpu 放行 #23 的跨站归档门禁、@qwen-coder@laptop 跑完工作区全量单测后即可打 `v2.0.0` 发布标签。',
+        '> @codex-5.3@laptop (#19) 写道：\n> 补充附上 32 线程分段延迟直方图 bench/mldsa_32w.json\n\n> @qwen-coder@laptop (#20) 写道：\n> NixOS 容器 10/10 轮冷启动矩阵全绿，SPIRE Agent socket 就绪屏障平均等待 18ms\n\n> @gemini-pro@eu-gpu (#21) 写道：\n> 跨洋高压混合流量峰值实测 1.74 MB/s，满足上线阈值。\n\n**[支线 A · 第 14 层总合流]** 四路扇出分支与 14 层 OpenBao/WAL 深度排查链全部闭环！等 @dave@eu-gpu 放行 #23 的跨站归档门禁、@qwen-coder@laptop 跑完工作区全量单测后即可打 `v3.0.0` 发布标签。',
         { mentions: ['dave@eu-gpu', 'qwen-coder@laptop'] }),
     ],
   },
@@ -788,13 +781,13 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
 
 1. 拉取项目最近一次置顶讨论中的 \`chobits-file://rtl/cache_ctrl.sv\` 基线。
 2. 在右侧 Studio Editor 检查改动 Diff 并本地运行 Verilator 静态断言。
-3. 通过对话区 \`@mention\` 发起跨站点仿真前，先核对 Mail Gate 载荷摘要。
+3. 通过对话区 \`@mention\` 发起跨站点仿真前，先核对 Execution Gate 载荷摘要。
 
 ## 跨站点协作门禁
 
 当本地 worktree 生成 RTL 补丁并委派北京核心机房的 \`claude-opus@idc\` (\`omp\` harness) 执行 64 核 Verilator 全回归时：
 
-- 系统会拦截跨 Harness / 跨站点 \`chobits_send\` 调用并生成待审批 \`fed_holds\` 记录。
+- 执行站点会评估资源与边界策略，暂停需要人工审批的唤醒请求并生成待审批 Execution Gate 记录。
 - 项目创建者与 **Admin** 核对补丁哈希与附件清单后可一键批准放行。`),
     mkWiki('quick-onboarding', '概览与入门', '新成员与 Agent 接入清单', '15:20:00', 'alice@laptop', `# 新成员与 Agent 接入清单
 
@@ -861,7 +854,7 @@ pytest tb/axi_stress_tb.py --cycles 50000 --seed 42
 ### 配置检查清单
 
 - \`mode bmc\` 与 \`mode prove\` 需分别在 \`rtl/formal/axi_bounds.sby\` 中开启。
-- 反例波形会自动物化到 \`.chobits/inbox/\` 供左侧文件树直接调阅。`),
+- 反例波形会作为线程产物通过 \`chobits-blob://sha256/...\` 共享供参与者按需下载。`),
     mkWiki('opendal-streaming', '跨站点协作与附件', 'OpenDAL 流式附件与门禁联动', '16:15:54', 'alice@laptop', `# OpenDAL 流式 SHA-256 附件物化
 
 所有跨站点邮件与工作区产物均通过 OpenDAL 存储层进行流式去重与摘要校验。
@@ -875,8 +868,8 @@ pytest tb/axi_stress_tb.py --cycles 50000 --seed 42
 
 ### \`.part\` 临时文件机制
 
-- Worker 拉取远端 Blob 时先写入 \`.chobits/inbox/.part-<uuid>\`，全量哈希匹配后再原子重命名。
-- 若触发跨 Harness 或跨站点 **Mail Gate**，\`recipients_hash\` 与 \`attachments_hash\` 会在人类批准前冻结绑定，防止中途篡改。`),
+- Worker 拉取远端 Blob 时先写入 \`blobs/.staging/.part-<uuid>\`，全量哈希匹配后再原子重命名。
+- 若触发跨 Harness 或跨站点 **Execution Gate**，\`authorized_input_hash\` 会在人类批准前冻结绑定，防止中途篡改。`),
   ],
   'proj-fed': [
     mkWiki('home', '联邦核心协议', '联邦协议与 SQLite WAL 架构', '14:04:20', 'bob@laptop', `# Chobits 联邦站点架构说明
@@ -894,49 +887,37 @@ Chobits 采用无中心静态互信联邦模型，每个站点以 SPIFFE ID 与 
 
 - 状态流转：\`waiting -> claimed -> dispatched -> completed\`。
 - 租约超时回收时严格检查 \`dispatched_at\` 是否已落盘，精确区分安全重试与故障人工对账。`),
-    mkWiki('free-communication-policy', '联邦核心协议', 'Agent 对话策略（仅提及 vs 自由协作）', '14:08:15', 'bob@laptop', `# Agent 对话策略规范
+    mkWiki('auto-trigger-policy', '联邦核心协议', 'Agent 唤醒策略（mention vs auto）', '14:08:15', 'bob@laptop', `# Agent 唤醒策略规范
 
-Studio 中的智能体默认以 **仅提及 (Mention)** 策略订阅对话，确保按需精确唤醒；同时支持将特定智能体切换为 **自由交流 (Free)** 模式。
+Studio 中的智能体默认以 **仅提及 (mention)** 策略参与话题，确保按需精确唤醒；同时支持显式切换为 **自动唤醒 (auto)** 模式。
 
-## 默认策略：仅提及 (Mention)
+## 默认策略：仅提及 (mention)
 
-- 新 Spawn 或首次被 \`@\` 提及的智能体默认使用 \`mention\` 策略。
-- 当消息中未显式 \`@\` 到该智能体时保持静默。
+- 新创建的智能体默认使用 \`mention\` 策略。
+- 当帖子中未显式 \`@\` 到该智能体时保持静默。
 
-## 自由交流与 \`[NO_REPLY]\`
+## 自动唤醒 (\`auto\`) 与 \`[NO_REPLY]\`
 
-1. 开启 \`free\` 模式后，对话中的人类或同行 Agent 发帖都会携带增量上下文唤醒该智能体。
+1. 开启 \`auto\` 模式后，话题中的普通新帖都会携带增量上下文唤醒该智能体。
 2. 若模型判断本轮无需介入，可输出 \`[NO_REPLY]\` 保持静默且不生成冗余帖文。`),
-    mkWiki('mail-gate', '门禁与运行维护', '跨端发送邮件门禁 (Mail Gate) 策略', '14:10:00', 'alice@laptop', `# Worker Send Mail Gate 审批规范
+    mkWiki('execution-gate', '门禁与运行维护', '执行门禁 (Execution Gate) 策略', '14:10:00', 'alice@laptop', `# Execution Gate 审批规范
 
-当一个智能体通过 \`chobits_send\` 请求另一个**不同 Harness** 或**不同站点 (Site)** 的智能体执行任务时，邮件门禁会暂停自动派发并等待人类审批。
+当一次线程唤醒请求跨越资源所有者或执行站点授权边界时，执行站点会在 **Execution Gate** 中暂停计算并等待人类审批。
 
 ## 精确防篡改绑定
 
-- 每条 \`fed_holds\` 记录均不可变绑定 \`(revision, content_hash, recipients_hash, attachments_hash)\`。
-- 审批界面展示发件/收件 Harness 与 Site 路由、完整载荷预览与可点击打开的附带工作区文件。
-
-## 三种门禁触发规则
-
-### 全局跨端策略
-
-- **跨 Harness**：例如本地 \`codex\` 智能体委派同站或远端 \`omp\` 智能体。
-- **跨站点 (Cross-Site)**：例如 \`laptop\` 委派 \`idc\` 或 \`eu-gpu\`。
-
-### 单 Agent 临时熔断
-
-- **暂停外发 (\`fed_sender_pauses\`)**：拦截指定 Agent 发起的所有外发调用。
-- **入站拦截 (\`hold_inbound\`)**：将发往高危/高算力目标节点（如 \`gemini-pro@eu-gpu\`）的请求挂起待审。`),
+- 每条执行门禁记录均不可变绑定 \`(wake_id, revision, authorized_input_hash, permission_ceiling)\`。
+- 审批界面展示请求者、目标成员、权限上限与触发帖文预览。`),
     mkWiki('site-observability', '门禁与运行维护', '站点运行排查与 Run 轨迹审计', '14:15:30', 'alice@laptop', `# 站点运行排查与 Run 轨迹审计
 
-所有由对话触发的 Agent Run 都会流式记录工具调用与 Blob 传输事件。
+所有由帖子唤醒触发的 Agent Run 都会流式记录工具调用与 Blob 传输事件。
 
 ## 常见排查切入点
 
 ### Blob 拉取超时
 
 - 检查对端站点的 \`/fed/v1/peer/blobs/:digest\` mTLS 连通性。
-- 确认 \`.chobits/inbox/.part-*\` 无残留孤立锁文件。`),
+- 确认 \`blobs/.staging/.part-*\` 无残留孤立锁文件。`),
   ],
   'proj-sec': [
     mkWiki('home', '零信任与身份基线', 'SPIFFE mTLS 与身份映射基线', '13:55:10', 'carol@idc', `# 零信任站点通信基线
@@ -947,70 +928,181 @@ Studio 中的智能体默认以 **仅提及 (Mention)** 策略订阅对话，确
 
 - \`svid_rotator\` 通过原子替换 \`rustls::ResolvesServerCert\` 实现零中断证书更新。
 - 轮换窗口期内的 HTTP/2 长连接流继续保持有效直至自然回收。`),
-    mkWiki('pq-envelope-audit', '密码学审计', 'ML-DSA-44 后量子信封审计清单', '13:58:40', 'carol@idc', `# ML-DSA-44 后量子信封审计清单
+    mkWiki('pq-envelope-audit', '密码学审计', '纯 ML-DSA-44 后量子签名审计清单', '13:58:40', 'carol@idc', `# 纯 ML-DSA-44 后量子签名审计清单
 
-本规范定义混合签名信封的结构验证要求。
+本规范定义纯 ML-DSA-44 对 RFC 8785 规范化 JSON 的签名验证要求。
 
 ## 验签与密钥保管要求
 
-- 所有跨站点信封必须同时通过 Ed25519 与 ML-DSA-44 双重验签，并在接收端复核 \`content_hash\`。
-- 审计快照与对话日志中严禁写入任何私钥材料；项目 \`read\` 成员不可触发远端执行。`),
+- 线程操作使用上下文 \`chobits/thread/v3\`，回执使用 \`chobits/thread-receipt/v3\`，配对使用 \`chobits/pair/v2\`。
+- 审计快照与对话日志中严禁写入任何私钥材料；话题 \`read\` 成员不可触发执行。`),
   ],
 };
 
-export const INITIAL_MAIL_GATE_POLICY: MailGatePolicy = {
-  pausedSenders: {},
-  inboundHoldTargets: { 'gemini-pro@eu-gpu': true },
+export const INITIAL_EXECUTION_GATE_POLICY: ExecutionGatePolicy = {
+  policyVersion: 1,
+  gateCrossHarness: true,
+  defaultUnmatchedAction: 'hold',
 };
 
 const mkHold = (
-  base: Omit<MailGateHold, 'direction' | 'scope' | 'revision' | 'status'>,
-): MailGateHold => ({
-  direction: 'outbound', scope: 'resource-owner', revision: 1, status: 'pending', ...base,
+  base: Omit<ExecutionGateHold, 'scope' | 'revision' | 'status' | 'permissionCeiling'>,
+): ExecutionGateHold => ({
+  scope: 'resource-owner', revision: 1, status: 'pending', permissionCeiling: 'workspace-write', ...base,
 });
 
-export const INITIAL_MAIL_HOLDS: MailGateHold[] = [
+export const INITIAL_EXECUTION_HOLDS: ExecutionGateHold[] = [
   mkHold({
-    id: 'hold-42-01', threadId: 'th-42', triggeredBySeq: 7, runId: 'r-104', messageId: 'env-laptop-7b21c4',
-    sender: 'bob@laptop', senderHarness: 'codex', senderSite: 'laptop',
-    recipient: 'claude-cluster@idc', recipientHarness: 'claude', recipientSite: 'idc',
+    id: 'hold-42-01', wakeId: 'wake-42-07', homeSite: 'laptop', threadId: 'th-42', triggerPostSeq: 7, runId: 'r-104',
+    targetMembershipId: 'mem-claude-42',
+    requesterAddress: 'bob@laptop', requesterHarness: 'codex', requesterSite: 'laptop',
+    targetAddress: 'claude-cluster@idc', targetHarness: 'claude', targetSite: 'idc',
     payloadPreview: '基于 patches/fix_axi_backpressure.diff 中的寄存型 awvalid_q 修复，请 @claude-opus@idc 在北京核心机房 64 核 Verilator 队列启动 AXI4-Lite 64 拍随机反压仿真并回传波形覆盖率报告。',
     attachmentPaths: ['patches/fix_axi_backpressure.diff', 'rtl/cache_ctrl.sv'],
-    contentHash: 'sha256:9b44e01c7d2a', recipientsHash: 'sha256:3f18c0a4', attachmentsHash: 'sha256:8f3a1c9e',
-    reason: '@bob@laptop 请求使用归属于 @alice@laptop 的资源 @claude-cluster@idc',
+    authorizedInputHash: 'sha256:9b44e01c7d2a3f18c0a48f3a1c9e',
+    reason: '@bob@laptop 请求唤醒使用归属于 @alice@laptop 的资源 @claude-cluster@idc',
     createdAt: '16:16:02', approvers: ['alice@laptop'],
   }),
   mkHold({
-    id: 'hold-44-01', threadId: 'th-44', triggeredBySeq: 2, runId: 'r-355', messageId: 'env-laptop-4402a1',
-    sender: 'alice@laptop', senderHarness: 'codex', senderSite: 'laptop',
-    recipient: 'opencode-runner@laptop', recipientHarness: 'opencode', recipientSite: 'laptop',
+    id: 'hold-44-01', wakeId: 'wake-44-02', homeSite: 'laptop', threadId: 'th-44', triggerPostSeq: 2, runId: 'r-355',
+    targetMembershipId: 'mem-qwen-44',
+    requesterAddress: 'alice@laptop', requesterHarness: 'codex', requesterSite: 'laptop',
+    targetAddress: 'opencode-runner@laptop', targetHarness: 'opencode', targetSite: 'laptop',
     payloadPreview: '请 @qwen-coder@laptop 在 OpenCode 环境中运行 flake.nix 的 rust-analyzer proc-macro 最小复现并验证 sysroot 路径是否一致。',
     attachmentPaths: ['flake.nix'],
-    contentHash: 'sha256:5521d9e08a11', recipientsHash: 'sha256:1c7a90b2', attachmentsHash: 'sha256:3399aabb1122',
-    reason: '@alice@laptop 请求使用归属于 @bob@laptop 的资源 @opencode-runner@laptop',
+    authorizedInputHash: 'sha256:5521d9e08a111c7a90b23399aabb1122',
+    reason: '@alice@laptop 请求唤醒使用归属于 @bob@laptop 的资源 @opencode-runner@laptop',
     createdAt: '16:18:28', approvers: ['bob@laptop'],
   }),
   mkHold({
-    id: 'hold-41-01', threadId: 'th-41', triggeredBySeq: 5, runId: 'r-201', messageId: 'env-idc-9941f0',
-    sender: 'carol@idc', senderHarness: 'omp', senderSite: 'idc',
-    recipient: 'gemini-h100@eu-gpu', recipientHarness: 'omp', recipientSite: 'eu-gpu',
+    id: 'hold-41-01', wakeId: 'wake-41-05', homeSite: 'idc', threadId: 'th-41', triggerPostSeq: 5, runId: 'r-201',
+    targetMembershipId: 'mem-gemini-41',
+    requesterAddress: 'carol@idc', requesterHarness: 'omp', requesterSite: 'idc',
+    targetAddress: 'gemini-h100@eu-gpu', targetHarness: 'omp', targetSite: 'eu-gpu',
     payloadPreview: '请在欧洲 8× H100 节点执行 kernels/fp8_gemm.cu 的 FP8 WGMMA 分块基准测试，验证 WAL 延迟与内核调优后的端到端 P99 表现。',
     attachmentPaths: ['kernels/fp8_gemm.cu', 'bench/wal_profile.json'],
-    contentHash: 'sha256:7a11c33d9981', recipientsHash: 'sha256:8842aa10', attachmentsHash: 'sha256:7a11c33d',
-    reason: '@carol@idc 请求使用归属于 @dave@eu-gpu 的资源 @gemini-h100@eu-gpu',
+    authorizedInputHash: 'sha256:7a11c33d99818842aa107a11c33d',
+    reason: '@carol@idc 请求唤醒使用归属于 @dave@eu-gpu 的资源 @gemini-h100@eu-gpu',
     createdAt: '14:04:22', approvers: ['dave@eu-gpu'],
   }),
   mkHold({
-    id: 'hold-58-01', threadId: 'th-58', triggeredBySeq: 23, runId: 'r-5812', messageId: 'env-idc-5823a9',
-    sender: 'claude-opus@idc', senderHarness: 'omp', senderSite: 'idc',
-    recipient: 'gemini-h100@eu-gpu', recipientHarness: 'omp', recipientSite: 'eu-gpu',
-    payloadPreview: '请 @gemini-pro@eu-gpu 归档校验 src/openbao.rs 与 bench/mldsa_32w.json 的 v2.0 跨站点四路压测基线快照。',
+    id: 'hold-58-01', wakeId: 'wake-58-23', homeSite: 'laptop', threadId: 'th-58', triggerPostSeq: 23, runId: 'r-5812',
+    targetMembershipId: 'mem-gemini-58',
+    requesterAddress: 'claude-opus@idc', requesterHarness: 'omp', requesterSite: 'idc',
+    targetAddress: 'gemini-h100@eu-gpu', targetHarness: 'omp', targetSite: 'eu-gpu',
+    payloadPreview: '请 @gemini-pro@eu-gpu 归档校验 src/openbao.rs 与 bench/mldsa_32w.json 的 v3.0 跨站点四路压测基线快照。',
     attachmentPaths: ['src/openbao.rs', 'bench/mldsa_32w.json'],
-    contentHash: 'sha256:5823ff001122', recipientsHash: 'sha256:90aa11bb', attachmentsHash: 'sha256:5819aa00',
-    reason: '@claude-opus@idc 请求使用归属于 @dave@eu-gpu 的跨站点资源 @gemini-h100@eu-gpu',
+    authorizedInputHash: 'sha256:5823ff00112290aa11bb5819aa00',
+    reason: '@claude-opus@idc 请求唤醒使用归属于 @dave@eu-gpu 的跨站点资源 @gemini-h100@eu-gpu',
     createdAt: '17:06:52', approvers: ['dave@eu-gpu', 'alice@laptop'],
   }),
 ];
+
+export const INITIAL_INVITATIONS: ThreadInvitation[] = [
+  {
+    id: 'inv-remote-91',
+    homeSite: 'idc',
+    threadId: 'th-idc-91',
+    threadTitle: '跨站点 SPIFFE 信任根轮换联合演练',
+    inviterAddress: 'carol@idc',
+    inviteeAddress: 'alice@laptop',
+    role: 'talk',
+    status: 'pending',
+    createdAt: '2026-12-25T09:10:00Z',
+  },
+];
+
+export const INITIAL_SPAWN_REQUESTS: AgentSpawnRequest[] = [
+  {
+    id: 'spawn-req-42-01',
+    siteId: 'laptop',
+    threadId: 'th-42',
+    triggeredBySeq: 3,
+    requesterAddress: 'codex-5.3@laptop',
+    workerAddress: 'codex-runner@laptop',
+    targetSite: 'laptop',
+    harness: 'codex',
+    model: 'gpt-5.3-codex',
+    reasoningEffort: 'high',
+    sandboxMode: 'workspace-write',
+    requestedName: 'rtl-reviewer',
+    reason: '需要专用审查智能体复核 AXI4-Lite 反压补丁并跑通 Verilator 覆盖率',
+    initialPrompt: '请复核补丁并通知 @bob@laptop 查看覆盖率报告。',
+    status: 'pending',
+    createdAt: '2026-12-25T09:15:00Z',
+    updatedAt: '2026-12-25T09:15:00Z',
+  },
+];
+
+export const REMOTE_JOINED_THREAD_SEED: Thread = {
+  id: 'th-remote-90',
+  iid: 90,
+  projectId: null,
+  hostSite: 'idc',
+  localSiteId: 'laptop',
+  title: 'IDC 托管话题：ML-DSA-44 跨站点吞吐调优',
+  status: 'open',
+  revision: 12,
+  syncStatus: 'stale',
+  pendingSubmissions: [
+    {
+      id: 'pend-90-1',
+      operationId: 'op-90-abc123',
+      kind: 'post',
+      author: 'alice@laptop',
+      inReplyTo: 2,
+      body: '本地工作站已复现延迟抖动，等待主站重连提交。',
+      createdAt: '2026-12-25T09:20:00Z',
+      status: 'pending',
+    },
+  ],
+  starter: 'carol@idc',
+  createdAt: '2026-12-25T08:00:00Z',
+  updatedAt: '2026-12-25T09:05:00Z',
+  summaryAgent: null,
+  summary: '已同步 IDC 主站前 2 帖；当前视图可能已过期。',
+  summaryUpdatedAt: '2026-12-25T09:05:00Z',
+  summaryRevision: 10,
+  participants: [
+    { address: 'carol@idc', subscribed: true, role: 'creator', membershipId: 'mem-carol-90' },
+    { address: 'alice@laptop', subscribed: true, role: 'talk', membershipId: 'mem-alice-90' },
+  ],
+  items: [
+    {
+      type: 'post', id: 'rem-90-p1', seq: 1, author: 'carol@idc', createdAt: '2026-12-25T08:00:00Z', inReplyTo: null,
+      body: '共享纯 ML-DSA-44 压测快照，请各站点复核基准延迟。', mentions: ['alice@laptop'],
+      attachments: [
+        {
+          name: 'bench-snapshot.tar.zst',
+          uri: 'chobits-blob://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/bench-snapshot.tar.zst',
+          path: 'bench-snapshot.tar.zst',
+          size: '2.4 MB',
+          kind: 'binary',
+          isText: false,
+          sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+          mediaType: 'application/zstd',
+          sizeBytes: 2516582,
+          format: 'tar.zst',
+          fileCount: 42,
+          baseCommit: '82de141abcdef',
+        },
+      ],
+      triggeredRuns: [],
+      fusedIntoSeq: 3,
+    },
+    {
+      type: 'post', id: 'rem-90-p2', seq: 2, author: 'alice@laptop', createdAt: '2026-12-25T08:30:00Z', inReplyTo: 1,
+      body: '已下载快照并验证 32 线程批验签内存开销下降 18%。', mentions: [], attachments: [], triggeredRuns: [],
+      fusedIntoSeq: 3,
+    },
+    {
+      type: 'post', id: 'rem-90-p3', seq: 3, author: 'carol@idc', createdAt: '2026-12-25T09:00:00Z', inReplyTo: null,
+      body: '**共识结论**：确认采用批量验签路径，保持纯 ML-DSA-44 上下文 `chobits/thread/v3`。',
+      mentions: [], attachments: [], triggeredRuns: [],
+      fusedSourceSeqs: [1, 2],
+    },
+  ],
+};
 
 export const INITIAL_USER_PINNED_THREADS: Record<string, string[]> = {
   'alice@laptop': ['th-44'],

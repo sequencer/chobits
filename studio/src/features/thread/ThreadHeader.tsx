@@ -1,6 +1,6 @@
 import { memo } from 'react';
-import { Breadcrumb, BreadcrumbItem, preview__IconIndicator as IconIndicator } from '@carbon/react';
-import { FastIconButton as IconButton } from '../../components/FastCarbon';
+import { Breadcrumb, BreadcrumbItem, InlineNotification, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Archive, Locked, Pin, PinFilled, Reset, Unlocked } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
@@ -9,6 +9,7 @@ import { translateRoleLabel } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { isRemoteThread } from '../../lib/studioRouter';
 import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
 import './thread.scss';
 import '../../styles/carbon-breadcrumb.scss';
@@ -22,12 +23,13 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
   const t = useSliceT(THREAD_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { canRead, canTalk, roleLabel, project, canPin, isSidebarPinned, isSidebarArchived } =
+  const { canRead, canTalk, canAdmin, roleLabel, project, canPin, isSidebarPinned, isSidebarArchived } =
     useStudioSelector((s) => {
       const access = s.getThreadAccess(thread);
       return {
         canRead: access.canRead,
         canTalk: access.canTalk,
+        canAdmin: access.canAdmin,
         roleLabel: access.roleLabel,
         project: thread.projectId !== null ? (access.project ?? s.getProject(thread.projectId)) : null,
         canPin: s.canPinThread(thread),
@@ -36,7 +38,8 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
       };
     }, shallowEqual);
 
-  const isProjectPinned = thread.projectId !== null && Boolean(thread.pinned);
+  const isRemote = isRemoteThread(thread);
+  const isProjectPinned = !isRemote && thread.projectId !== null && Boolean(thread.pinned);
   const crumbId = thread.projectId !== null && project ? project.id : UNCATEGORIZED_PROJECT_ID;
   const crumbName = thread.projectId !== null && project ? project.name : ts('sidebarDefaultFolderName');
 
@@ -45,15 +48,19 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
       <div className="cb-thread-eyebrow-row">
         <div className="cb-thread-breadcrumb">
           <Breadcrumb noTrailingSlash>
-            <BreadcrumbItem
-              href={`#project-${crumbId}`}
-              onClick={(e) => { e.preventDefault(); actions.openProjectDashboard(crumbId); }}
-              title={t('openProjectDashboard', { name: crumbName })}
-            >
-              {crumbName}
-            </BreadcrumbItem>
+            {!isRemote && (
+              <BreadcrumbItem
+                href={`#project-${crumbId}`}
+                onClick={(e) => { e.preventDefault(); actions.openProjectDashboard(crumbId); }}
+                title={t('openProjectDashboard', { name: crumbName })}
+              >
+                {crumbName}
+              </BreadcrumbItem>
+            )}
             <BreadcrumbItem isCurrentPage><span className="mono">#{thread.iid}</span></BreadcrumbItem>
           </Breadcrumb>
+          {isRemote && <Tag type="blue" size="sm">{t('remoteHomeSiteBadge', { site: thread.hostSite })}</Tag>}
+          {isRemote && typeof thread.revision === 'number' && <Tag type="gray" size="sm">r{thread.revision}</Tag>}
         </div>
 
         <div className="cb-thread-actions">
@@ -62,7 +69,7 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
               {isSidebarPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
           )}
-          {thread.projectId !== null && canPin && (
+          {!isRemote && thread.projectId !== null && canPin && (
             <IconButton kind="ghost" size="sm" className={isProjectPinned ? 'is-toggled' : undefined} aria-pressed={isProjectPinned} label={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')} onClick={() => actions.toggleThreadPinned(thread.id)}>
               {isProjectPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
@@ -72,13 +79,23 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
               {isSidebarArchived ? <Reset size={16} /> : <Archive size={16} />}
             </IconButton>
           )}
-          {canTalk && (
+          {canAdmin && (
             <IconButton kind="ghost" size="sm" label={thread.status === 'open' ? t('closeThread') : t('reopenThread')} onClick={() => actions.toggleThreadStatus(thread.id)}>
               {thread.status === 'open' ? <Locked size={16} /> : <Unlocked size={16} />}
             </IconButton>
           )}
         </div>
       </div>
+
+      {thread.syncStatus === 'stale' && (
+        <InlineNotification kind="warning" lowContrast hideCloseButton title={t('remoteSyncStaleBanner')} />
+      )}
+      {thread.syncStatus === 'syncing' && (
+        <InlineNotification kind="info" lowContrast hideCloseButton title={t('remoteSyncSyncingBanner', { site: thread.hostSite })} />
+      )}
+      {thread.syncStatus === 'revoked' && (
+        <InlineNotification kind="error" lowContrast hideCloseButton title={t('remoteSyncRevokedBanner')} />
+      )}
 
       <h1 className="cb-thread-title">{thread.title}</h1>
 

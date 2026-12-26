@@ -5,8 +5,8 @@ import {
 } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { ChevronDown, ChevronRight, Document } from '@carbon/icons-react';
-import type { AncestorHoldWarningDetails, HoldHashBinding } from '../../api/httpClient';
-import { useStudioActions, useStudioSelector, type MailGateDecisionOptions } from '../../api/studioContext';
+import type { HoldHashBinding, RelatedHoldWarningDetails } from '../../api/httpClient';
+import { useStudioActions, useStudioSelector, type ExecutionGateDecisionOptions } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
@@ -15,12 +15,12 @@ import {
   formatMentionHandle, formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import type { MailGateHold, ResourceSharePolicy, Thread } from '../../types/models';
+import type { ExecutionGateHold, ResourceSharePolicy, Thread } from '../../types/models';
 import './thread.scss';
 import '../../styles/carbon-form-controls.scss';
 
-export interface MailGateHoldCardProps {
-  hold: MailGateHold;
+export interface ExecutionGateHoldCardProps {
+  hold: ExecutionGateHold;
   canDecide: boolean;
   variant?: 'dashboard' | 'thread';
   thread?: Thread;
@@ -30,6 +30,7 @@ const STATUS_META = {
   pending: { kind: 'pending', key: 'mailGateStatusPending' },
   released: { kind: 'succeeded', key: 'mailGateStatusReleased' },
   rejected: { kind: 'failed', key: 'mailGateStatusRejected' },
+  expired: { kind: 'caution-minor', key: 'mailGateStatusExpired' },
   invalidated: { kind: 'unknown', key: 'mailGateStatusInvalidated' },
 } as const;
 
@@ -41,11 +42,11 @@ const POLICY_OPTIONS = [
 
 const stop = (fn?: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn?.(); };
 
-export const MailGateHoldCard = memo(function MailGateHoldCard({
+export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
   hold, canDecide, variant = 'thread', thread,
-}: MailGateHoldCardProps) {
+}: ExecutionGateHoldCardProps) {
   const actions = useStudioActions();
-  const allowedToDecide = useStudioSelector((s) => canDecide && s.canDecideMailHold(hold));
+  const allowedToDecide = useStudioSelector((s) => canDecide && s.canDecideExecutionHold(hold));
   const { tc } = useI18n();
   const ts = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
@@ -55,12 +56,12 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
   const [grantPolicy, setGrantPolicy] = useState<'' | ResourceSharePolicy>('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [pendingConflict, setPendingConflict] = useState<AncestorHoldWarningDetails | null>(null);
+  const [pendingConflict, setPendingConflict] = useState<RelatedHoldWarningDetails | null>(null);
   const [pendingDecision, setPendingDecision] = useState<{ action: 'release' | 'reject'; grantPolicy?: ResourceSharePolicy } | null>(null);
-  const [confirmedAncestors, setConfirmedAncestors] = useState<HoldHashBinding[]>([]);
+  const [confirmedRelated, setConfirmedRelated] = useState<HoldHashBinding[]>([]);
 
   const resetDecisionUi = () => {
-    setConfirmAction(null); setGrantPolicy(''); setPendingConflict(null); setPendingDecision(null); setConfirmedAncestors([]);
+    setConfirmAction(null); setGrantPolicy(''); setPendingConflict(null); setPendingDecision(null); setConfirmedRelated([]);
   };
 
   useEffect(() => { resetDecisionUi(); setSubmitting(false); setErrorMessage(null); }, [hold.id, hold.status]);
@@ -72,11 +73,11 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [confirmAction]);
 
-  const submitDecision = async (action: 'release' | 'reject', chosenPolicy?: ResourceSharePolicy, options?: MailGateDecisionOptions) => {
+  const submitDecision = async (action: 'release' | 'reject', chosenPolicy?: ResourceSharePolicy, options?: ExecutionGateDecisionOptions) => {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const res = await actions.decideMailGateHold(hold.id, action, chosenPolicy, options);
+      const res = await actions.decideExecutionHold(hold.id, action, chosenPolicy, options);
       if (res.ok) resetDecisionUi();
       else if ('conflict' in res) { setPendingDecision({ action, grantPolicy: chosenPolicy }); setPendingConflict(res.conflict); setConfirmAction(null); }
       else setErrorMessage(res.error);
@@ -93,10 +94,11 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
   const decidedByShort = hold.decidedBy ? formatVisibleName(hold.decidedBy) : null;
   const decidedAtLabel = hold.decidedAt ? formatLocalDateTime(hold.decidedAt) : null;
   const createdAtLabel = formatLocalDateTime(hold.createdAt);
+  const expiresAtLabel = hold.expiresAt ? formatLocalDateTime(hold.expiresAt) : null;
   const auditTitle = hold.decidedBy && decidedAtLabel ? `${statusLabel} · ${formatVisibleAddress(hold.decidedBy)} · ${decidedAtLabel}` : statusLabel;
 
   const handleMainClick = () => {
-    if (isDashboard) actions.openThread(hold.threadId, hold.triggeredBySeq);
+    if (isDashboard) actions.openThread(hold.threadId, hold.triggerPostSeq);
     else if (isDecided) setExpanded((prev) => !prev);
   };
   const handleMainKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -107,15 +109,18 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
     <>
       <div className="cb-hold-title-line">
         <IconIndicator compact={isDecided} kind={statusMeta.kind} label={statusLabel} />
-        <IdentityBadge address={hold.sender} />
+        <IdentityBadge address={hold.requesterAddress} />
         <span className="cb-hold-verb">{ts('inboxGateWantsToAccess')}</span>
-        <IdentityBadge address={hold.recipient} />
+        <IdentityBadge address={hold.targetAddress} />
+        <Tag type="cool-gray" size="sm">{hold.permissionCeiling}</Tag>
       </div>
       {!isCollapsed && (
         <>
           <div className="cb-hold-summary" title={requestSummary}>{requestSummary}</div>
           <div className="cb-hold-meta">
             <time className="cb-hold-time mono" title={ts('inboxGateSentAt', { time: createdAtLabel })}>{createdAtLabel}</time>
+            <Tag type="gray" size="sm">{hold.homeSite}</Tag>
+            {expiresAtLabel && <span className="cb-hold-time mono">exp {expiresAtLabel}</span>}
             {isDashboard && thread && <Tag type="cool-gray" size="sm">#{thread.iid} {thread.title}</Tag>}
             {variant === 'thread' && hold.attachmentPaths.map((path) => (
               <button key={path} type="button" className="gl-att-chip" onClick={stop(() => actions.openAttachmentInEditor(hold.threadId, path))}>
@@ -136,7 +141,7 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
           <div
             className="cb-hold-main is-clickable" role="button" tabIndex={0}
             aria-expanded={!isDashboard && isDecided ? expanded : undefined}
-            title={isDashboard && thread ? ts('inboxGateOpenThreadTitle', { iid: thread.iid, seq: hold.triggeredBySeq }) : auditTitle}
+            title={isDashboard && thread ? ts('inboxGateOpenThreadTitle', { iid: thread.iid, seq: hold.triggerPostSeq }) : auditTitle}
             onClick={handleMainClick} onKeyDown={handleMainKeyDown}
           >{mainContent}</div>
         ) : <div className="cb-hold-main">{mainContent}</div>}
@@ -191,36 +196,36 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
         <div className="cb-hold-conflict" role="group" onClick={stop()}>
           <InlineNotification
             kind="warning" lowContrast hideCloseButton
-            title={pendingConflict.code === 'unapproved_ancestor_holds' ? tt('mailGateAncestorUnapprovedTitle') : tt('mailGateAncestorRejectedTitle')}
-            subtitle={tt('mailGateAncestorDesc', { count: pendingConflict.ancestor_holds.length })}
+            title={pendingConflict.code === 'unapproved_related_holds' ? tt('mailGateAncestorUnapprovedTitle') : tt('mailGateAncestorRejectedTitle')}
+            subtitle={tt('mailGateAncestorDesc', { count: pendingConflict.related_holds.length })}
           />
           <ul className="cb-hold-conflict-list">
-            {pendingConflict.ancestor_holds.map((anc) => (
-              <li key={anc.hold_id}>
-                <strong>{formatVisibleAddress(anc.sender)}</strong> ({anc.reason}): {prettifyPlainTextMentions(anc.payload_preview, { mode: 'name-only' })}
+            {pendingConflict.related_holds.map((rel) => (
+              <li key={rel.hold_id}>
+                <strong>{formatVisibleAddress(rel.requester_address)}</strong> ({rel.reason}): {prettifyPlainTextMentions(rel.payload_preview, { mode: 'name-only' })}
               </li>
             ))}
           </ul>
           <div className="cb-hold-conflict-actions">
-            <Button kind="secondary" size="sm" disabled={submitting} onClick={stop(() => { setPendingConflict(null); setPendingDecision(null); setConfirmedAncestors([]); })}>
+            <Button kind="secondary" size="sm" disabled={submitting} onClick={stop(() => { setPendingConflict(null); setPendingDecision(null); setConfirmedRelated([]); })}>
               {tt('mailGateAncestorCancelBtn')}
             </Button>
             <Button
               kind="primary" size="sm" disabled={submitting}
               onClick={stop(() => {
                 if (!pendingDecision) return;
-                const merged = new Map<string, HoldHashBinding>(confirmedAncestors.map((b) => [b.hold_id, b]));
-                if (pendingConflict.code === 'unapproved_ancestor_holds') {
-                  for (const { hold_id, revision, content_hash, recipients_hash, attachments_hash } of pendingConflict.ancestor_holds) {
-                    merged.set(hold_id, { hold_id, revision, content_hash, recipients_hash, attachments_hash });
+                const merged = new Map<string, HoldHashBinding>(confirmedRelated.map((b) => [b.hold_id, b]));
+                if (pendingConflict.code === 'unapproved_related_holds') {
+                  for (const { hold_id, revision, authorized_input_hash } of pendingConflict.related_holds) {
+                    merged.set(hold_id, { hold_id, revision, authorized_input_hash });
                   }
                 }
                 const nextBindings = Array.from(merged.values());
-                setConfirmedAncestors(nextBindings);
+                setConfirmedRelated(nextBindings);
                 void submitDecision(pendingDecision.action, pendingDecision.grantPolicy, {
-                  confirmAncestorApproval: nextBindings.length > 0,
-                  confirmedAncestorHolds: nextBindings,
-                  confirmRejectedAncestors: pendingConflict.code === 'rejected_ancestor_holds',
+                  confirmRelatedApproval: nextBindings.length > 0,
+                  confirmedRelatedHolds: nextBindings,
+                  confirmRejectedRelated: pendingConflict.code === 'rejected_related_holds',
                 });
               })}
             >{tt('mailGateAncestorConfirmBtn')}</Button>
@@ -230,6 +235,6 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
     </>
   );
 
-  if (isDecided) return <div className={cardClassName} data-mail-hold-id={hold.id} data-devtools-hold-id={hold.id}>{cardInner}</div>;
-  return <Layer><Tile className={cardClassName} data-mail-hold-id={hold.id} data-devtools-hold-id={hold.id}>{cardInner}</Tile></Layer>;
+  if (isDecided) return <div className={cardClassName} data-execution-hold-id={hold.id} data-devtools-hold-id={hold.id}>{cardInner}</div>;
+  return <Layer><Tile className={cardClassName} data-execution-hold-id={hold.id} data-devtools-hold-id={hold.id}>{cardInner}</Tile></Layer>;
 });

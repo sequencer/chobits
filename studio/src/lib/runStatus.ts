@@ -62,7 +62,7 @@ export function summarizeRunActivity(run: ThreadRunItem): RunActivitySummary {
   let toolCount = 0, runningCount = 0, errorCount = 0;
   let activeRunning: RunToolEvent | null = null;
   for (const ev of steps) {
-    if (ev.kind === 'tool' || ev.kind === 'blob' || ev.kind === 'mail') toolCount++;
+    if (ev.kind === 'tool' || ev.kind === 'blob') toolCount++;
     const status = resolveEventStatus(ev, run.status);
     if (status === 'running') { runningCount++; activeRunning = ev; }
     else if (status === 'error') errorCount++;

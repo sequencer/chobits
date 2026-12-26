@@ -1,9 +1,9 @@
 import { useCallback, useMemo } from 'react';
 import type {
-  AgentSpawnRequest, Identity, MailGateHold, Project, Thread, ThreadAccessInfo, ThreadPostItem, WakePlan,
+  AgentSpawnRequest, ExecutionGateHold, Identity, Project, Thread, ThreadAccessInfo, ThreadInvitation, ThreadPostItem, WakePlan,
 } from '../types/models';
 import {
-  EMPTY_HOLDS, EMPTY_SPAWN_REQUESTS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
+  EMPTY_HOLDS, EMPTY_INVITATIONS, EMPTY_SPAWN_REQUESTS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
 } from './studioHelpers';
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
@@ -16,8 +16,9 @@ export interface UseStudioDerivedInput {
   identities: Identity[];
   projects: readonly Project[];
   threads: readonly Thread[];
-  mailHolds: readonly MailGateHold[];
+  executionHolds: readonly ExecutionGateHold[];
   spawnRequests: readonly AgentSpawnRequest[];
+  invitations: readonly ThreadInvitation[];
   viewer: string;
   isSiteAdmin: boolean;
   userPinnedByViewer: Record<string, string[]>;
@@ -29,8 +30,9 @@ export function useStudioDerived({
   identities,
   projects,
   threads,
-  mailHolds,
+  executionHolds,
   spawnRequests,
+  invitations,
   viewer,
   isSiteAdmin,
   userPinnedByViewer,
@@ -60,9 +62,9 @@ export function useStudioDerived({
   const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads]);
 
   const pendingHoldsIndex = useMemo(() => {
-    const byThread = new Map<string, MailGateHold[]>();
-    const pending: MailGateHold[] = [];
-    for (const h of mailHolds) {
+    const byThread = new Map<string, ExecutionGateHold[]>();
+    const pending: ExecutionGateHold[] = [];
+    for (const h of executionHolds) {
       if (h.status !== 'pending') continue;
       pending.push(h);
       if (h.threadId) {
@@ -72,7 +74,20 @@ export function useStudioDerived({
       }
     }
     return { byThread, pending };
-  }, [mailHolds]);
+  }, [executionHolds]);
+
+  const pendingInvitationsIndex = useMemo(() => {
+    const byThread = new Map<string, ThreadInvitation[]>();
+    const incomingForViewer: ThreadInvitation[] = [];
+    for (const inv of invitations) {
+      if (inv.status !== 'pending') continue;
+      const list = byThread.get(inv.threadId);
+      if (list) list.push(inv);
+      else byThread.set(inv.threadId, [inv]);
+      if (sameIdentity(inv.inviteeAddress, viewer)) incomingForViewer.push(inv);
+    }
+    return { byThread, incomingForViewer };
+  }, [invitations, viewer]);
 
   const pendingSpawnRequestsIndex = useMemo(() => {
     const byThread = new Map<string, AgentSpawnRequest[]>();
@@ -182,15 +197,28 @@ export function useStudioDerived({
     [userArchivedByViewer, viewer],
   );
 
-  const getPendingMailHoldsForThread = useCallback(
+  const getPendingExecutionHoldsForThread = useCallback(
     (threadId: string) => pendingHoldsIndex.byThread.get(threadId) ?? EMPTY_HOLDS,
     [pendingHoldsIndex],
+  );
+
+  const getPendingInvitationsForThread = useCallback(
+    (threadId: string) => pendingInvitationsIndex.byThread.get(threadId) ?? EMPTY_INVITATIONS,
+    [pendingInvitationsIndex],
+  );
+
+  const getPendingInvitationsForViewer = useCallback(
+    (viewerAddr?: string) =>
+      viewerAddr === undefined || sameIdentity(viewerAddr, viewer)
+        ? pendingInvitationsIndex.incomingForViewer
+        : invitations.filter((inv) => inv.status === 'pending' && sameIdentity(inv.inviteeAddress, viewerAddr)),
+    [invitations, pendingInvitationsIndex, viewer],
   );
 
   const computePendingHoldsFor = useCallback(
     (target: string) => {
       const targetIsAdmin = isTargetSiteAdmin(target);
-      const out: { hold: MailGateHold; thread: Thread }[] = [];
+      const out: { hold: ExecutionGateHold; thread: Thread }[] = [];
       for (const hold of pendingHoldsIndex.pending) {
         const thread = hold.threadId ? threadsById.get(hold.threadId) : undefined;
         if (
@@ -211,7 +239,7 @@ export function useStudioDerived({
   );
 
   const viewerPendingHolds = useMemo(() => computePendingHoldsFor(viewer), [computePendingHoldsFor, viewer]);
-  const getVisiblePendingMailHolds = useCallback(
+  const getVisiblePendingExecutionHolds = useCallback(
     (viewerAddr?: string) => (viewerAddr === undefined || viewerAddr === viewer ? viewerPendingHolds : computePendingHoldsFor(viewerAddr)),
     [computePendingHoldsFor, viewer, viewerPendingHolds],
   );
@@ -373,6 +401,7 @@ export function useStudioDerived({
   const viewerActionableCount =
     viewerPendingHolds.length +
     viewerPendingSpawnRequests.length +
+    pendingInvitationsIndex.incomingForViewer.length +
     viewerUnhandledMentions.length +
     viewerSubscribedUpdates.length;
   const getDashboardActionableCount = useCallback(
@@ -381,6 +410,7 @@ export function useStudioDerived({
       return (
         computePendingHoldsFor(viewerAddr).length +
         computePendingSpawnRequestsFor(viewerAddr).length +
+        invitations.filter((inv) => inv.status === 'pending' && sameIdentity(inv.inviteeAddress, viewerAddr)).length +
         computeUnhandledMentionsFor(viewerAddr).length +
         computeSubscribedUpdatesFor(viewerAddr).length
       );
@@ -390,6 +420,7 @@ export function useStudioDerived({
       computePendingSpawnRequestsFor,
       computeSubscribedUpdatesFor,
       computeUnhandledMentionsFor,
+      invitations,
       viewer,
       viewerActionableCount,
     ],
@@ -418,8 +449,10 @@ export function useStudioDerived({
     canPinThread,
     isThreadUserPinned,
     isThreadUserArchived,
-    getPendingMailHoldsForThread,
-    getVisiblePendingMailHolds,
+    getPendingExecutionHoldsForThread,
+    getVisiblePendingExecutionHolds,
+    getPendingInvitationsForThread,
+    getPendingInvitationsForViewer,
     getPendingSpawnRequestsForThread,
     getVisiblePendingSpawnRequests,
     getVisibleProjects,

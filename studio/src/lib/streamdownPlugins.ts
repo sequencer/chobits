@@ -6,7 +6,7 @@ import { stripAddressUuids } from './identityPrettifier';
 import { studioCodePlugin } from './streamdownShiki';
 import { parseStructuredQuoteHeader } from './threadStream';
 
-const SAFE_EXTERNAL_LINK_RE = /^(?:https?:\/\/|mailto:|#)/i;
+const SAFE_EXTERNAL_LINK_RE = /^(?:https?:\/\/|mailto:|chobits-thread:\/\/|#)/i;
 const MATH_ESCAPED_TILDE_RE = /\\~(?=[0-9a-fA-F]{6,})/g;
 const CODE_OR_MATH_TYPES: Record<string, true> = { code: true, inlineCode: true, math: true, inlineMath: true };
 

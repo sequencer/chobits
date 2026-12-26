@@ -1,13 +1,13 @@
-//! Chobits v2 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
+//! Chobits v3 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
 //!
-//! Adapters (`codex-chan`, `omp-chan`, `agy-chan`, or test harnesses)
+//! Adapters (`codex-chan`, `omp-chan`, `agy-chan`, `claude-chan`, or test harnesses)
 //! communicate with their site's Chobits server exclusively over HTTP — never SQL.
 
 pub mod mock_adapter;
 
 use crate::federation::types::{
     AttachmentManifest, CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn,
-    CorrespondenceItem, HarnessBinding, InputSnapshot, TurnOutcome, TurnSteerDirective,
+    HarnessBinding, InputSnapshot, TurnOutcome, TurnSteerDirective,
 };
 use anyhow::Result;
 use reqwest::StatusCode;
@@ -1238,7 +1238,7 @@ impl TurnExecutionContext {
     }
 }
 
-/// Deduplicate attachments across top-level message, correspondence items, and thread context
+/// Deduplicate attachments across top-level message and thread context
 /// in deterministic first-seen order (`worker-spec.md` §4.3).
 pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
     let mut seen = HashSet::new();
@@ -1251,11 +1251,6 @@ pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
     };
     for att in &snap.attachments {
         push(att);
-    }
-    for item in &snap.correspondence {
-        for att in &item.attachments {
-            push(att);
-        }
     }
     for post in &snap.thread_context {
         for att in &post.attachments {
@@ -1530,9 +1525,6 @@ fn collect_snapshot_secret_names(snap: &InputSnapshot) -> Vec<String> {
             }
         }
     };
-    for c in &snap.correspondence {
-        scan(&c.payload.text);
-    }
     for p in &snap.thread_context {
         scan(&p.body);
     }
@@ -1580,20 +1572,11 @@ fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
     false
 }
 
-fn cli_hint_line(thread_mode: bool, read_only: bool) -> &'static str {
-    match (thread_mode, read_only) {
-        (true, false) => {
-            "CLI: chobits-agent (thread, post, send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"
-        }
-        (true, true) => {
-            "CLI: chobits-agent (thread, post, status, mailbox, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
-        }
-        (false, false) => {
-            "CLI: chobits-agent (send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"
-        }
-        (false, true) => {
-            "CLI: chobits-agent (status, mailbox, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
-        }
+fn cli_hint_line(_thread_mode: bool, read_only: bool) -> &'static str {
+    if read_only {
+        "CLI: chobits-agent (thread, harnesses, spawn-status, download, blob, secret; run `chobits-agent --help`)"
+    } else {
+        "CLI: chobits-agent (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `chobits-agent --help`)"
     }
 }
 
@@ -1603,7 +1586,7 @@ struct ParticipantDirectory {
 }
 
 impl ParticipantDirectory {
-    fn from_snapshot(snap: &InputSnapshot) -> Self {
+    fn from_snapshot(snap: &InputSnapshot, conversation_address: &str) -> Self {
         let meta = &snap.payload.metadata;
         let mut canonicals: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1614,14 +1597,10 @@ impl ParticipantDirectory {
             }
         };
 
-        if let Some(arr) = meta.get("studio_participants").and_then(Value::as_array) {
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    push_addr(s);
-                }
-            }
+        for p in &snap.participants {
+            push_addr(&p.as_canonical());
         }
-        push_addr(&snap.conversation_address.as_canonical());
+        push_addr(conversation_address);
         push_addr(&snap.from.as_canonical());
         if let Some(inv) = meta.get("invoked_by").and_then(Value::as_str) {
             push_addr(inv);
@@ -1631,9 +1610,6 @@ impl ParticipantDirectory {
         }
         for p in &snap.thread_context {
             push_addr(&p.author.as_canonical());
-        }
-        for c in &snap.correspondence {
-            push_addr(&c.from.as_canonical());
         }
 
         let mut base_counts: HashMap<String, usize> = HashMap::new();
@@ -1708,7 +1684,8 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     let base = server_url.trim_end_matches('/');
     let snap = &claimed.input_snapshot;
     let meta = &snap.payload.metadata;
-    let participants = ParticipantDirectory::from_snapshot(snap);
+    let conv_canon = claimed.conversation_address.as_canonical();
+    let participants = ParticipantDirectory::from_snapshot(snap, &conv_canon);
     let all_attachments = unique_attachments(snap);
     let allowed_hashes: HashSet<String> = all_attachments
         .iter()
@@ -1716,48 +1693,29 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         .collect();
 
     let mut sections = Vec::new();
-
-    let studio_thread_id = meta
-        .get("studio_thread_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
     let read_only = is_snapshot_read_only(snap);
     let names_by_sha: HashMap<String, String> = all_attachments
         .iter()
         .map(|a| (a.sha256.trim().to_ascii_lowercase(), a.name.clone()))
         .collect();
     let secret_names = collect_snapshot_secret_names(snap);
-    if !studio_thread_id.is_empty() {
-        sections.push(format_thread_wake_context(
-            base,
-            snap,
-            &claimed.agent_token,
-            &participants,
-            read_only,
-        ));
-    } else if !snap.origin_message_id.trim().is_empty() || !claimed.agent_token.trim().is_empty() {
-        sections.push(format_mail_wake_context(
-            base,
-            snap,
-            &claimed.agent_token,
-            &participants,
-            read_only,
-        ));
-    }
+    sections.push(format_thread_wake_context(
+        base,
+        claimed,
+        &participants,
+        read_only,
+    ));
 
-    if !snap.correspondence.is_empty() {
-        let mut lines = vec!["<correspondence>".to_owned()];
-        for c in &snap.correspondence {
-            lines.push(format_correspondence_line(
-                c,
-                &allowed_hashes,
-                &names_by_sha,
-                &participants,
-            ));
-        }
-        lines.push("</correspondence>".to_owned());
-        sections.push(lines.join("\n"));
+    if !snap.unseen_agreement_seqs.is_empty() {
+        let seqs = snap
+            .unseen_agreement_seqs
+            .iter()
+            .map(|s| format!("#{s}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sections.push(format!(
+            "<unseen_agreements>\nNew committed Fuse agreements since your last turn: {seqs}\n</unseen_agreements>"
+        ));
     }
 
     if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
@@ -1783,11 +1741,22 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
                 .in_reply_to
                 .map(|r| format!(" reply_to=\"{r}\""))
                 .unwrap_or_default();
+            let fused_attr = if post.fused_source_seqs.is_empty() {
+                String::new()
+            } else {
+                let s = post
+                    .fused_source_seqs
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" fused_sources=\"{s}\"")
+            };
             let body = rewrite_turn_uris_for_cli(&post.body, &allowed_hashes, &names_by_sha);
             let author_canon = post.author.as_canonical();
             let author = participants.short(&author_canon);
             tc_lines.push(format!(
-                "<post seq=\"{}\" author=\"{author}\"{reply_attr}>\n{}\n</post>",
+                "<post seq=\"{}\" author=\"{author}\"{reply_attr}{fused_attr}>\n{}\n</post>",
                 post.seq,
                 body.trim()
             ));
@@ -1807,12 +1776,14 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
             .unwrap_or_else(|| snap.from.as_canonical());
         let sender = participants.short(&sender_canon);
         let seq_attr = meta
-            .get("studio_post_seq")
+            .get("post_seq")
+            .or_else(|| meta.get("studio_post_seq"))
             .and_then(Value::as_u64)
             .map(|s| format!(" seq=\"{s}\""))
             .unwrap_or_default();
         let reply_attr = meta
-            .get("studio_in_reply_to")
+            .get("in_reply_to")
+            .or_else(|| meta.get("studio_in_reply_to"))
             .and_then(Value::as_u64)
             .map(|r| format!(" reply_to=\"{r}\""))
             .unwrap_or_default();
@@ -1820,12 +1791,6 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
             "<message{seq_attr} author=\"{sender}\"{reply_attr}>\n{}\n</message>",
             body_text.trim()
         ));
-    }
-
-    if snap.studio_collaboration_note {
-        sections.push(
-            "<collaboration_note>\nYou share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.\n</collaboration_note>".to_owned(),
-        );
     }
 
     if !secret_names.is_empty() {
@@ -1867,58 +1832,29 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         .join("\n\n")
 }
 
-fn format_correspondence_line(
-    c: &CorrespondenceItem,
-    allowed_hashes: &HashSet<String>,
-    names_by_sha: &HashMap<String, String>,
-    participants: &ParticipantDirectory,
-) -> String {
-    let text = rewrite_turn_uris_for_cli(&c.payload.text, allowed_hashes, names_by_sha);
-    let from_canon = c.from.as_canonical();
-    let from_short = participants.short(&from_canon);
-    if c.kind == crate::federation::types::MessageKind::Result {
-        let outcome_tag = c
-            .payload
-            .outcome
-            .map(|o| format!(" outcome={}", o.as_str()))
-            .unwrap_or_else(|| " outcome=unknown".to_owned());
-        let req_tag = c
-            .payload
-            .request_message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|id| format!(" request_message_id={id}"))
-            .unwrap_or_default();
-        format!("- [result{outcome_tag}{req_tag}] from {from_short}: {text}")
-    } else {
-        format!("- [{}] from {from_short}: {text}", c.kind.as_str())
-    }
-}
-
 fn format_thread_wake_context(
     _server_url: &str,
-    snap: &InputSnapshot,
-    _agent_token: &str,
+    claimed: &ClaimedTurn,
     participants: &ParticipantDirectory,
     read_only: bool,
 ) -> String {
+    let snap = &claimed.input_snapshot;
     let meta = &snap.payload.metadata;
-    let post_seq = meta.get("studio_post_seq").and_then(Value::as_u64);
+    let post_seq = meta
+        .get("post_seq")
+        .or_else(|| meta.get("studio_post_seq"))
+        .and_then(Value::as_u64);
     let wake_mode = meta
-        .get("studio_wake_mode")
+        .get("wake_mode")
+        .or_else(|| meta.get("studio_wake_mode"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
     let omit_anchor = matches!(wake_mode, "summary_refresh" | "fuse_draft");
 
-    let iid_str = meta
-        .get("studio_thread_iid")
-        .and_then(Value::as_u64)
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "?".to_owned());
     let title_str = meta
         .get("studio_thread_title")
+        .or_else(|| meta.get("thread_title"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1926,7 +1862,11 @@ fn format_thread_wake_context(
 
     let mut lines = vec![
         "<context>".to_owned(),
-        format!("Thread: #{iid_str} \"{title_str}\""),
+        format!(
+            "Thread: {} \"{title_str}\" (revision={})",
+            claimed.thread.uri(None),
+            snap.revision
+        ),
     ];
 
     if !omit_anchor && let Some(seq) = post_seq {
@@ -1939,7 +1879,8 @@ fn format_thread_wake_context(
             .unwrap_or_else(|| snap.from.as_canonical());
         let sender = participants.short(&sender_canon);
         let reply_suffix = meta
-            .get("studio_in_reply_to")
+            .get("in_reply_to")
+            .or_else(|| meta.get("studio_in_reply_to"))
             .and_then(Value::as_u64)
             .map(|r| format!(" (reply to #{r})"))
             .unwrap_or_default();
@@ -1957,49 +1898,8 @@ fn format_thread_wake_context(
 
     lines.push(cli_hint_line(true, read_only).to_owned());
     lines.push(
-        "Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>".to_owned(),
+        "Workspace files: upload shareable outputs explicitly with `chobits-agent upload <path>` and attach their returned manifest refs.".to_owned(),
     );
-    participants.append_xml_lines(&mut lines);
-    lines.push("</context>".to_owned());
-    lines.join("\n")
-}
-
-fn format_mail_wake_context(
-    _server_url: &str,
-    snap: &InputSnapshot,
-    _agent_token: &str,
-    participants: &ParticipantDirectory,
-    read_only: bool,
-) -> String {
-    let meta = &snap.payload.metadata;
-    let sender_canon = meta
-        .get("invoked_by")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| snap.from.as_canonical());
-    let sender = participants.short(&sender_canon);
-    let sponsor_suffix = meta
-        .get("sponsored_by")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|sp| format!(" (sponsored by {})", participants.short(sp)))
-        .unwrap_or_default();
-
-    let origin_msg_id = snap.origin_message_id.trim();
-    let mail_line = if !origin_msg_id.is_empty() {
-        format!("Mail: origin_message_id={origin_msg_id} from {sender}{sponsor_suffix}")
-    } else {
-        format!("Mail: from {sender}{sponsor_suffix}")
-    };
-
-    let mut lines = vec![
-        "<context>".to_owned(),
-        mail_line,
-        cli_hint_line(false, read_only).to_owned(),
-    ];
     participants.append_xml_lines(&mut lines);
     lines.push("</context>".to_owned());
     lines.join("\n")
@@ -2081,6 +1981,11 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
         &self,
         turn: ClaimedTurn,
     ) -> std::result::Result<Option<CheckpointResponse>, WorkerClientError> {
+        if turn.thread.home_site.trim().is_empty() || turn.thread.thread_id.trim().is_empty() {
+            return Err(WorkerClientError::ProtocolError(
+                "ClaimedTurn missing required v3 ThreadRef".into(),
+            ));
+        }
         let attempt_id = turn.attempt_id;
         let initial_binding = HarnessBinding {
             session_id: turn.harness_binding.session_id.clone(),
@@ -2303,7 +2208,7 @@ fn abort_rx_clone_dummy(tx: &watch::Sender<bool>) -> watch::Sender<bool> {
 mod tests {
     use super::*;
     use crate::federation::types::{
-        Address, MessageKind, Payload, PermissionAuthorization, ThreadContextPost,
+        Address, Payload, PermissionAuthorization, ThreadContextPost, ThreadRef,
     };
     use chrono::Utc;
     use serde_json::json;
@@ -2317,22 +2222,21 @@ mod tests {
             .parse()
             .unwrap();
         let sha = "a".repeat(64);
+        let thread = ThreadRef {
+            home_site: "site-a".into(),
+            thread_id: "01950000-0000-4000-8000-000000000001".into(),
+        };
         ClaimedTurn {
             turn_id: Uuid::new_v4(),
             attempt_id: Uuid::new_v4(),
             conversation_address: addr_bot.clone(),
             workspace_id: Uuid::parse_str("7c9e6679-7425-40de-944b-e07fc1f90ae7").unwrap(),
-            origin_site: "site-a".into(),
-            origin_message_id: "msg-1".into(),
+            thread,
+            wake_id: Uuid::new_v4(),
             input_snapshot: InputSnapshot {
-                request_id: Some(Uuid::new_v4()),
-                origin_site: "site-a".into(),
-                origin_message_id: "msg-1".into(),
+                revision: 4,
                 from: addr_alice.clone(),
-                target_address: addr_bot.clone(),
-                conversation_address: addr_bot.clone(),
-                revision: 1,
-                content_hash: sha.clone(),
+                participants: vec![addr_alice.clone(), addr_bot.clone()],
                 payload: Payload {
                     text: format!(
                         "See chobits-blob://sha256/{sha}/report.txt. Also chobits-blob://sha256/{}/evil.txt",
@@ -2340,15 +2244,10 @@ mod tests {
                     ),
                     model: Some("gemini-2.5-pro".into()),
                     harness: Some("agy".into()),
-                    outcome: None,
-                    turn_id: None,
-                    request_message_id: None,
                     metadata: json!({
-                        "studio_thread_id": "th-1",
-                        "studio_thread_iid": 7,
-                        "studio_thread_title": "Cache timing",
-                        "studio_post_seq": 3,
-                        "studio_in_reply_to": 1,
+                        "thread_title": "Cache timing",
+                        "post_seq": 3,
+                        "in_reply_to": 1,
                         "invoked_by": addr_alice.as_canonical(),
                     }),
                 },
@@ -2357,37 +2256,21 @@ mod tests {
                     media_type: "text/plain".into(),
                     size_bytes: 42,
                     sha256: sha.clone(),
-                }],
-                correspondence: vec![CorrespondenceItem {
-                    seq: 1,
-                    origin_site: "site-a".into(),
-                    message_id: "msg-0".into(),
-                    from: addr_alice.clone(),
-                    delivery_role: "to".into(),
-                    kind: MessageKind::Result,
-                    payload: Payload {
-                        text: "ok".into(),
-                        model: None,
-                        harness: None,
-                        outcome: Some(TurnOutcome::Completed),
-                        turn_id: None,
-                        request_message_id: Some("req-0".into()),
-                        metadata: json!({}),
-                    },
-                    attachments: vec![],
-                    issued_at: now,
-                    received_at: now,
+                    format: None,
+                    file_count: None,
+                    base_commit: None,
                 }],
                 thread_context: vec![ThreadContextPost {
                     seq: 2,
                     author: addr_alice.clone(),
                     in_reply_to: Some(1),
                     body: "prior context".into(),
+                    fused_source_seqs: vec![1],
                     attachments: vec![],
                     created_at: now,
                 }],
                 omitted_thread_context_count: 3,
-                studio_collaboration_note: true,
+                unseen_agreement_seqs: vec![2],
                 permission_auth: PermissionAuthorization {
                     requested_override: None,
                     authorized_perm: "workspace-write".into(),
@@ -2398,8 +2281,6 @@ mod tests {
                     agent_policy_version: 1,
                     worker_policy_version: 1,
                 },
-                included_delivery_seqs: vec![1],
-                mailbox_cursor_after: 1,
                 session_recovery_count: 0,
             },
             harness_binding: HarnessBinding {
@@ -2411,6 +2292,7 @@ mod tests {
             agent_token: "agent-secret-tok".into(),
             lease_expires_at: now,
             account_slot_id: None,
+            secret_leases: Default::default(),
         }
     }
 
@@ -2423,19 +2305,18 @@ mod tests {
         assert!(prompt.contains(&format!("See report.txt (sha256:{}).", &allowed_sha[..12])));
         assert!(prompt.contains(&format!("chobits-blob://sha256/{disallowed_sha}/evil.txt")));
         assert!(prompt.contains("<context>"));
-        assert!(prompt.contains("CLI: chobits-agent (thread, post, send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"));
+        assert!(prompt.contains("chobits-thread://site-a/01950000-0000-4000-8000-000000000001"));
+        assert!(prompt.contains("CLI: chobits-agent (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `chobits-agent --help`)"));
         assert!(!prompt.contains("agent-secret-tok"));
         assert!(!prompt.contains("Authorization: Bearer"));
         assert!(prompt.contains("- alice: alice@site-a~11111111-2222-4333-8444-555555555555"));
-        assert!(!prompt.contains("chobits-thread://"));
+        assert!(prompt.contains("<unseen_agreements>"));
         assert!(prompt.contains("<thread_history omitted=\"3\">"));
         assert!(prompt.contains("<!-- 3 older posts omitted; run: chobits-agent thread --before 2 -->"));
-        assert!(prompt.contains("<post seq=\"2\" author=\"alice\" reply_to=\"1\">\nprior context\n</post>"));
-        assert!(prompt.contains("<collaboration_note>"));
+        assert!(prompt.contains("<post seq=\"2\" author=\"alice\" reply_to=\"1\" fused_sources=\"1\">\nprior context\n</post>"));
         assert!(prompt.contains("<attachments>"));
         assert!(prompt.contains("report.txt (size=42 bytes, type=text/plain"));
         assert!(prompt.contains("run: `chobits-agent blob report.txt`"));
-        assert!(prompt.contains("[result outcome=completed request_message_id=req-0] from alice:"));
     }
 
     #[test]
@@ -2524,6 +2405,7 @@ mod tests {
             steers: vec![TurnSteerDirective {
                 steer_seq: 1,
                 id: Uuid::new_v4(),
+                post_seq: 5,
                 instruction: format!("Use chobits-secret://{tok}/DEPLOY_KEY now"),
                 requested_by: "alice@site".into(),
                 created_at: Utc::now(),

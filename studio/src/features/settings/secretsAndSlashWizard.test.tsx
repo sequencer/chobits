@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
   INITIAL_SITES,
   INITIAL_THREADS,
@@ -24,6 +24,7 @@ import { I18nProvider } from '../../i18n';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import {
   clearMintedSecretLeases,
+  collectSecretLeaseIdsForText,
   createSecretLeaseRegistry,
   expandSecretMagicTokensForWire,
   recordMintedSecretLeases,
@@ -48,14 +49,14 @@ function SettingsSectionHarness({ section }: { section: SettingsSection }) {
 }
 
 describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pill Badge', () => {
-  it('expands 🔒$SECRET_NAME outside Markdown code blocks and preserves FIFO order for repeated leases', () => {
+  it('collects bound secretLeaseIds in FIFO order outside Markdown code blocks without placing raw chobits-secret:// URIs in text', () => {
     const reg = createSecretLeaseRegistry();
     reg.record([
       {
         leaseId: 'l-1',
         secretId: 's-1',
         secretName: 'GITEA_TOKEN',
-        uri: 'chobits-secret://aaaaaaaaaaaaaaaa1111/GITEA_TOKEN',
+        uri: 'chobits-secret-ref://GITEA_TOKEN',
         ttlSpec: '1h',
         maxUses: 1,
         expiresAt: '2026-12-25T00:00:00Z',
@@ -64,7 +65,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
         leaseId: 'l-2',
         secretId: 's-2',
         secretName: 'NPM_TOKEN',
-        uri: 'chobits-secret://bbbbbbbbbbbbbbbb2222/NPM_TOKEN',
+        uri: 'chobits-secret-ref://NPM_TOKEN',
         ttlSpec: '1h',
         maxUses: 3,
         expiresAt: '2026-12-25T00:00:00Z',
@@ -73,7 +74,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
         leaseId: 'l-3',
         secretId: 's-1',
         secretName: 'GITEA_TOKEN',
-        uri: 'chobits-secret://cccccccccccccccc3333/GITEA_TOKEN',
+        uri: 'chobits-secret-ref://GITEA_TOKEN',
         ttlSpec: '15m',
         maxUses: 1,
         expiresAt: '2026-12-25T00:15:00Z',
@@ -89,27 +90,18 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
       'Second lease of same secret: 🔒$GITEA_TOKEN!',
     ].join('\n');
 
-    const expanded = expandSecretMagicTokensForWire(input, reg);
-    expect(expanded).toBe(
-      [
-        'First clone with chobits-secret://aaaaaaaaaaaaaaaa1111/GITEA_TOKEN and publish with chobits-secret://bbbbbbbbbbbbbbbb2222/NPM_TOKEN.',
-        'Do not touch `🔒$GITEA_TOKEN` in inline code or:',
-        '```bash',
-        'echo 🔒$GITEA_TOKEN',
-        '```',
-        'Second lease of same secret: chobits-secret://cccccccccccccccc3333/GITEA_TOKEN!',
-      ].join('\n'),
-    );
+    expect(expandSecretMagicTokensForWire(input, reg)).toBe(input);
+    expect(collectSecretLeaseIdsForText(input, reg)).toEqual(['l-1', 'l-2', 'l-3']);
   });
 
-  it('wires secret placeholder expansion into buildCreateThreadWirePayloadHelper and buildCreatePostWirePayloadHelper', () => {
+  it('wires out-of-band secretLeaseIds into buildCreateThreadWirePayloadHelper and buildCreatePostWirePayloadHelper without mutating text', () => {
     clearMintedSecretLeases();
     recordMintedSecretLeases([
       {
         leaseId: 'l-wire-1',
         secretId: 's-wire-1',
         secretName: 'GH_PAT',
-        uri: 'chobits-secret://wireToken1234567890abcd/GH_PAT',
+        uri: 'chobits-secret-ref://GH_PAT',
         ttlSpec: '1d',
         maxUses: 2,
         expiresAt: '2026-12-25T00:00:00Z',
@@ -125,9 +117,8 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
       },
       INITIAL_IDENTITIES,
     );
-    expect(threadPayload.prompt).toBe(
-      'Use chobits-secret://wireToken1234567890abcd/GH_PAT to clone.',
-    );
+    expect(threadPayload.prompt).toBe('Use 🔒$GH_PAT to clone.');
+    expect(threadPayload.secretLeaseIds).toEqual(['l-wire-1']);
 
     const postPayload = buildCreatePostWirePayloadHelper(
       {
@@ -138,9 +129,8 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
       },
       INITIAL_IDENTITIES,
     );
-    expect(postPayload.body).toBe(
-      'Retry with chobits-secret://wireToken1234567890abcd/GH_PAT',
-    );
+    expect(postPayload.body).toBe('Retry with 🔒$GH_PAT');
+    expect(postPayload.secretLeaseIds).toEqual(['l-wire-1']);
     clearMintedSecretLeases();
   });
 
@@ -224,7 +214,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
               workerResources: INITIAL_WORKER_RESOURCES,
               projects: INITIAL_PROJECTS,
               threads: INITIAL_THREADS,
-              mailHolds: INITIAL_MAIL_HOLDS,
+              executionHolds: INITIAL_EXECUTION_HOLDS,
               secrets: sampleSecrets,
             }}
           >
@@ -416,7 +406,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     expect(leaseRes.status).toBe(201);
     const leases = (leaseRes.body as { leases: Array<{ leaseId: string; uri: string }> }).leases;
     expect(leases).toHaveLength(1);
-    expect(leases[0]!.uri).toMatch(/^chobits-secret:\/\/[0-9a-f]+\/GITEA_TOKEN$/);
+    expect(leases[0]!.uri).toBe('chobits-secret-ref://GITEA_TOKEN');
 
     const revokeRes = await server.handleRequest(
       'POST',

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   INITIAL_FILES_BY_THREAD,
   INITIAL_IDENTITIES,
-  INITIAL_MAIL_HOLDS,
+  INITIAL_EXECUTION_HOLDS,
   INITIAL_PROJECTS,
   INITIAL_SITES,
   INITIAL_THREADS,
@@ -281,6 +281,7 @@ describe('project & thread access helpers', () => {
     expect(getThreadAccessHelper(th39, projSec, 'alice@laptop', false)).toEqual({
       canRead: false,
       canTalk: false,
+      canAdmin: false,
       roleLabel: 'No access',
       isCreator: false,
       project: projSec,
@@ -289,6 +290,8 @@ describe('project & thread access helpers', () => {
     expect(getThreadAccessHelper(th39, projSec, 'carol@idc', false)).toEqual({
       canRead: true,
       canTalk: true,
+      canAdmin: true,
+      role: 'creator',
       roleLabel: 'Creator',
       isCreator: true,
       project: projSec,
@@ -297,6 +300,8 @@ describe('project & thread access helpers', () => {
     expect(getThreadAccessHelper(th39, projSec, 'dave@eu-gpu', false)).toEqual({
       canRead: true,
       canTalk: true,
+      canAdmin: false,
+      role: 'talk',
       roleLabel: 'Member · Talk',
       isCreator: false,
       project: projSec,
@@ -305,6 +310,8 @@ describe('project & thread access helpers', () => {
     expect(getThreadAccessHelper(th39, projSec, 'bob@laptop', false)).toEqual({
       canRead: true,
       canTalk: false,
+      canAdmin: false,
+      role: 'read',
       roleLabel: 'Member · Read-only',
       isCreator: false,
       project: projSec,
@@ -429,10 +436,10 @@ describe('project & thread access helpers', () => {
     expect(th41.pinned).toBe(true);
     expect((INITIAL_WIKI_BY_PROJECT['proj-axi'] ?? []).length).toBeGreaterThan(0);
     expect((INITIAL_WIKI_BY_PROJECT['proj-fed'] ?? []).length).toBeGreaterThan(0);
-    expect(INITIAL_MAIL_HOLDS.some((h) => h.threadId === 'th-42' && h.status === 'pending')).toBe(
+    expect(INITIAL_EXECUTION_HOLDS.some((h) => h.threadId === 'th-42' && h.status === 'pending')).toBe(
       true,
     );
-    expect(INITIAL_MAIL_HOLDS.some((h) => h.threadId === 'th-41' && h.status === 'pending')).toBe(
+    expect(INITIAL_EXECUTION_HOLDS.some((h) => h.threadId === 'th-41' && h.status === 'pending')).toBe(
       true,
     );
   });
@@ -557,8 +564,12 @@ describe('project & thread access helpers', () => {
     expect(
       canMoveThreadToProjectHelper(th42, projAxi, null, null, 'alice@laptop', false),
     ).toBe(true);
+    // Moving unassigned thread requires admin on source thread and destination project
     expect(
       canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'alice@laptop', false),
+    ).toBe(false);
+    expect(
+      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'alice@laptop', true),
     ).toBe(true);
     // Read-only / unauthorized users cannot move threads
     expect(

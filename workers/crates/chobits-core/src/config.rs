@@ -3,7 +3,7 @@
 use crate::types::{
     ClaimedTurn, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_SECONDS, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_WARM_SESSIONS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SESSION_IDLE_TTL_SECS,
-    WorkerError, parse_address, slugify_workspace_key,
+    WorkerError, is_valid_lowercase_uuid_v4,
 };
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -999,78 +999,190 @@ pub fn ensure_slot_home_dir(slot_home: &Path) -> Result<(), WorkerError> {
     Ok(())
 }
 
-/// Resolve and create (`0700`) the server-authoritative Turn workspace directory.
+/// Validate and open the server-authoritative Turn workspace directory without following symlinks.
+///
+/// Requires `claimed.workspace_id` to be a canonical lowercase UUIDv4 and
+/// `<workspaces_dir>/<workspace_id>` to already exist as a real directory beneath
+/// the configured workspaces root (`worker-spec.md` §4.1).
 pub fn resolve_turn_workspace(
     config: &WorkerConfig,
     claimed: &ClaimedTurn,
 ) -> Result<PathBuf, WorkerError> {
-    let thread_id = claimed
-        .input_snapshot
-        .payload
-        .metadata_map()
-        .and_then(|m| m.get("studio_thread_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
 
-    let workspace_key = if let Some(tid) = thread_id {
-        tid.to_owned()
-    } else {
-        let addr = parse_address(&claimed.conversation_address)?;
-        let ws_id = claimed.workspace_id.trim();
-        if ws_id.is_empty() {
-            return Err(WorkerError::Config(
-                "ClaimedTurn missing workspace_id for direct-mail workspace".into(),
-            ));
-        }
-        format!("conv-{}-{ws_id}", addr.site)
-    };
+    let ws_id = claimed.workspace_id.trim();
+    if !is_valid_lowercase_uuid_v4(ws_id) {
+        return Err(WorkerError::Preflight(format!(
+            "Invalid claimed workspace_id (expected canonical lowercase UUIDv4): {:?}",
+            claimed.workspace_id
+        )));
+    }
 
-    let slug = slugify_workspace_key(&workspace_key)?;
     let root = resolve_workspaces_root(config);
-    let dir_path = root.join(slug);
-    fs::create_dir_all(&root).map_err(|e| {
-        WorkerError::Config(format!(
-            "Failed to create workspaces root '{}': {e}",
+    let root_meta = fs::symlink_metadata(&root).map_err(|e| {
+        WorkerError::Preflight(format!(
+            "Workspaces root '{}' unavailable: {e}",
             root.display()
         ))
     })?;
-    fs::create_dir_all(&dir_path).map_err(|e| {
-        WorkerError::Config(format!(
-            "Failed to create turn workspace '{}': {e}",
+    if !root_meta.is_dir() {
+        return Err(WorkerError::Preflight(format!(
+            "Workspaces root '{}' is not a directory",
+            root.display()
+        )));
+    }
+    let canon_root = fs::canonicalize(&root).map_err(|e| {
+        WorkerError::Preflight(format!(
+            "Failed to canonicalize workspaces root '{}': {e}",
+            root.display()
+        ))
+    })?;
+
+    let root_c = CString::new(canon_root.as_os_str().as_bytes()).map_err(|_| {
+        WorkerError::Preflight("Workspaces root path contains NUL byte".into())
+    })?;
+    let ws_c = CString::new(ws_id.as_bytes()).map_err(|_| {
+        WorkerError::Preflight("workspace_id contains NUL byte".into())
+    })?;
+
+    // Open root directory, then open <workspace_id> strictly beneath it without following symlinks.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(WorkerError::Preflight(format!(
+            "Failed to open workspaces root '{}': {}",
+            canon_root.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let root_owned = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let child_fd = unsafe {
+        use std::os::unix::io::AsRawFd;
+        libc::openat(
+            root_owned.as_raw_fd(),
+            ws_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if child_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(WorkerError::Preflight(format!(
+            "Turn workspace '{}/{}' is missing, not a directory, or a symlink: {err}",
+            canon_root.display(),
+            ws_id
+        )));
+    }
+    let _child_owned = unsafe { OwnedFd::from_raw_fd(child_fd) };
+
+    let dir_path = canon_root.join(ws_id);
+    let canon_dir = fs::canonicalize(&dir_path).map_err(|e| {
+        WorkerError::Preflight(format!(
+            "Failed to canonicalize turn workspace '{}': {e}",
             dir_path.display()
         ))
     })?;
-    fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700)).map_err(|e| {
-        WorkerError::Config(format!(
-            "Failed to chmod 0700 turn workspace '{}': {e}",
-            dir_path.display()
-        ))
-    })?;
-    Ok(dir_path)
+    if canon_dir.parent() != Some(canon_root.as_path()) || !canon_dir.starts_with(&canon_root) {
+        return Err(WorkerError::Preflight(format!(
+            "Turn workspace '{}' escapes workspaces root '{}'",
+            canon_dir.display(),
+            canon_root.display()
+        )));
+    }
+    Ok(canon_dir)
 }
 
-/// Resolve server-authoritative permission tier with startup-validated fallback.
+fn permission_rank(perm: &str) -> Option<u8> {
+    match perm {
+        "read-only" => Some(0),
+        "workspace-write" => Some(1),
+        "full-access" => Some(2),
+        _ => None,
+    }
+}
+
+fn is_side_query_wake_mode(claimed: &ClaimedTurn) -> bool {
+    let mode = claimed
+        .input_snapshot
+        .payload
+        .metadata_map()
+        .and_then(|m| m.get("wake_mode"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    matches!(
+        mode.as_deref(),
+        Some("summary_refresh" | "fuse_draft" | "next_prompt" | "quote_ask")
+    )
+}
+
+/// Strictly resolve the server-authorized permission tier (`worker-spec.md` §5.3).
+///
+/// Requires non-null `metadata.permission` AND `permission_auth.authorized_perm`,
+/// enforces `tier <= ceiling`, and forces side queries to `"read-only"`.
 pub fn resolve_effective_permission(
-    config: &WorkerConfig,
+    _config: &WorkerConfig,
     claimed: &ClaimedTurn,
 ) -> Result<String, WorkerError> {
-    let meta = claimed.input_snapshot.payload.metadata_map();
-    if let Some(m) = meta {
-        if let Some(p) = normalize_permission_value(m.get("permission"))? {
-            return Ok(p);
-        }
-        if let Some(s) = normalize_permission_value(m.get("sandbox_mode"))? {
-            return Ok(s);
-        }
+    let meta = claimed.input_snapshot.payload.metadata_map().ok_or_else(|| {
+        WorkerError::Preflight("ClaimedTurn missing payload.metadata object".into())
+    })?;
+    let raw_tier = meta.get("permission").ok_or_else(|| {
+        WorkerError::Preflight("ClaimedTurn missing required metadata.permission".into())
+    })?;
+    if raw_tier.is_null() {
+        return Err(WorkerError::Preflight(
+            "ClaimedTurn metadata.permission cannot be null".into(),
+        ));
     }
-    if let Some(p) = normalize_permission(config.harness_permission.as_deref())? {
-        return Ok(p);
+    let tier = normalize_permission_value(Some(raw_tier))
+        .map_err(|e| WorkerError::Preflight(format!("Invalid metadata.permission: {e}")))?
+        .ok_or_else(|| {
+            WorkerError::Preflight(
+                "ClaimedTurn metadata.permission must be an explicit tier (read-only, workspace-write, or full-access)".into(),
+            )
+        })?;
+
+    let auth = claimed.input_snapshot.permission_auth.as_ref().ok_or_else(|| {
+        WorkerError::Preflight(
+            "ClaimedTurn missing required input_snapshot.permission_auth".into(),
+        )
+    })?;
+    let ceiling = normalize_permission(Some(auth.authorized_perm.as_str()))
+        .map_err(|e| {
+            WorkerError::Preflight(format!(
+                "Invalid permission_auth.authorized_perm: {e}"
+            ))
+        })?
+        .ok_or_else(|| {
+            WorkerError::Preflight(
+                "ClaimedTurn permission_auth.authorized_perm must be an explicit tier".into(),
+            )
+        })?;
+
+    let tier_rank = permission_rank(&tier).ok_or_else(|| {
+        WorkerError::Preflight(format!("Unknown metadata.permission tier: {tier}"))
+    })?;
+    let ceiling_rank = permission_rank(&ceiling).ok_or_else(|| {
+        WorkerError::Preflight(format!(
+            "Unknown permission_auth.authorized_perm tier: {ceiling}"
+        ))
+    })?;
+    if tier_rank > ceiling_rank {
+        return Err(WorkerError::Preflight(format!(
+            "Requested permission '{tier}' exceeds authorized ceiling '{ceiling}'"
+        )));
     }
-    if let Some(p) = normalize_permission(Some(config.default_permission.as_str()))? {
-        return Ok(p);
+
+    if is_side_query_wake_mode(claimed) {
+        Ok("read-only".to_owned())
+    } else {
+        Ok(tier)
     }
-    Ok("full-access".to_owned())
 }
 
 #[cfg(test)]
@@ -1168,24 +1280,83 @@ mod tests {
     }
 
     #[test]
-    fn turn_workspace_creates_0700_dir() {
+    fn turn_workspace_validates_uuid_and_rejects_missing_or_symlink() {
         let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        let ws_id = "b243f03a-79a2-482b-8f88-93a5ecbfec81";
+        let ws_dir = ws_root.join(ws_id);
+        fs::create_dir_all(&ws_dir).unwrap();
+
         let mut cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
-        cfg.workspaces_dir = Some(dir.path().join("ws").to_string_lossy().into_owned());
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
 
         let mut claimed = ClaimedTurn::default();
-        claimed.conversation_address = "planner@site1~uuid-1".into();
-        claimed.workspace_id = "ws-uuid-1".into();
-        let direct = resolve_turn_workspace(&cfg, &claimed).unwrap();
-        assert!(direct.ends_with("conv-site1-ws-uuid-1"));
+        claimed.conversation_address = "planner@site1~7c9e6679-7425-40de-944b-e07fc1f90ae7".into();
+        claimed.workspace_id = ws_id.into();
+        let resolved = resolve_turn_workspace(&cfg, &claimed).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&ws_dir).unwrap());
+
+        // Missing workspace directory fails preflight (never auto-created)
+        claimed.workspace_id = "11111111-2222-4333-8444-555555555555".into();
+        assert!(resolve_turn_workspace(&cfg, &claimed).is_err());
+        assert!(!ws_root.join("11111111-2222-4333-8444-555555555555").exists());
+
+        // Non-UUIDv4 workspace_id fails preflight
+        claimed.workspace_id = "conv-site1-ws-uuid-1".into();
+        assert!(resolve_turn_workspace(&cfg, &claimed).is_err());
+
+        // Symlink workspace directory is rejected
+        let target = dir.path().join("outside");
+        fs::create_dir_all(&target).unwrap();
+        let sym_id = "22222222-3333-4444-9555-666666666666";
+        std::os::unix::fs::symlink(&target, ws_root.join(sym_id)).unwrap();
+        claimed.workspace_id = sym_id.into();
+        assert!(resolve_turn_workspace(&cfg, &claimed).is_err());
+    }
+
+    #[test]
+    fn effective_permission_enforces_ceiling_and_side_query_read_only() {
+        let cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        let mut claimed = ClaimedTurn::default();
+
+        // Missing metadata.permission and permission_auth fail preflight
+        assert!(resolve_effective_permission(&cfg, &claimed).is_err());
+
+        claimed.input_snapshot.payload.metadata = json!({ "permission": "workspace-write" });
+        assert!(resolve_effective_permission(&cfg, &claimed).is_err());
+
+        // Exceeds ceiling -> rejected
+        claimed.input_snapshot.permission_auth = Some(crate::types::PermissionAuthorization {
+            authorized_perm: "read-only".into(),
+            ..Default::default()
+        });
+        assert!(resolve_effective_permission(&cfg, &claimed).is_err());
+
+        // Within ceiling -> allowed
+        claimed.input_snapshot.permission_auth = Some(crate::types::PermissionAuthorization {
+            authorized_perm: "full-access".into(),
+            ..Default::default()
+        });
         assert_eq!(
-            fs::metadata(&direct).unwrap().permissions().mode() & 0o777,
-            0o700
+            resolve_effective_permission(&cfg, &claimed).unwrap(),
+            "workspace-write"
         );
 
-        claimed.input_snapshot.payload.metadata = json!({ "studio_thread_id": "th-abc" });
-        let thread = resolve_turn_workspace(&cfg, &claimed).unwrap();
-        assert!(thread.ends_with("th-abc"));
+        // Side query forced to read-only even with full-access tier & ceiling
+        claimed.input_snapshot.payload.metadata = json!({
+            "permission": "full-access",
+            "wake_mode": "fuse_draft"
+        });
+        assert_eq!(
+            resolve_effective_permission(&cfg, &claimed).unwrap(),
+            "read-only"
+        );
+
+        // Unknown / empty / default rejected
+        for bad in [json!(null), json!(""), json!("default"), json!("yolo")] {
+            claimed.input_snapshot.payload.metadata = json!({ "permission": bad });
+            assert!(resolve_effective_permission(&cfg, &claimed).is_err());
+        }
     }
 
     #[test]

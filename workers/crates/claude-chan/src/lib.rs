@@ -24,7 +24,7 @@ use chobits_core::{
     TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
     WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_login_sandboxed_command,
-    build_sandboxed_command_for_slot, build_unavailable_balance_report,
+    build_sandboxed_command_for_slot_with_bridge, build_unavailable_balance_report,
     claude_flags_for_permission, claude_pty_flags_for_permission, decode_base64url,
     ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge, hash_slot_home_contents,
     is_auth_expired_error, is_local_oauth_callback_url, is_rate_limit_error,
@@ -2535,7 +2535,11 @@ impl ClaudeWorkerAdapter {
             effort_hint,
         );
         let sandboxed_cmd =
-            ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home)?;
+            ctx.build_sandboxed_command_for_slot_with_bridge(
+                &raw_cmd,
+                active_slot_home,
+                Some(agent_session.url_file_dir()),
+            )?;
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         if let Some(home) = active_slot_home {
             Self::apply_slot_env(&mut child_env, home);
@@ -3013,11 +3017,11 @@ impl ClaudeWorkerAdapter {
                 return TurnResult::failed(err.to_string(), ctx.make_binding(bound_sid));
             }
         };
-        ctx.set_steer_secret_sink(Some(warm.agent_session.secret_sink()));
-        _abort_guard._agent_turn_guard = Some(
-            warm.agent_session
-                .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false)),
-        );
+        let agent_turn_guard = warm
+            .agent_session
+            .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
+        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
+        _abort_guard._agent_turn_guard = Some(agent_turn_guard);
         let initial_pool_key = WarmSessionPool::<WarmClaudePtyHandle>::make_key_for_slot(
             &ctx.parsed_address,
             bound_sid,
@@ -3552,7 +3556,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
     }
 
     fn supports_steer(&self) -> bool {
-        true
+        resolve_claude_transport(&self.cfg) != CLAUDE_TRANSPORT_PIPE
     }
 
     fn supports_per_attempt_abort(&self) -> bool {
@@ -3869,12 +3873,15 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             raw_cmd.push(effort);
         }
 
-        let sandboxed_cmd =
-            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
-                Ok(cmd) => cmd,
-                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-            };
         let agent_session = self.agent_bridge.register_session();
+        let sandboxed_cmd = match ctx.build_sandboxed_command_for_slot_with_bridge(
+            &raw_cmd,
+            active_slot_home.as_deref(),
+            Some(agent_session.url_file_dir()),
+        ) {
+            Ok(cmd) => cmd,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+        };
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
@@ -3895,9 +3902,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
         let agent_turn_guard =
             agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
+        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -3983,8 +3990,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         let ws_root = resolve_workspaces_root(&ctx.config);
         let accounts_root = resolve_accounts_root(&ctx.config);
         let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
+        let agent_session = self.agent_bridge.register_session();
         let wrap_readonly = |raw: &[String]| -> Result<Vec<String>, WorkerError> {
-            build_sandboxed_command_for_slot(
+            build_sandboxed_command_for_slot_with_bridge(
                 raw,
                 "read-only",
                 &ctx.working_dir,
@@ -3992,6 +4000,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
                 state_dir,
                 Some(&accounts_root),
                 active_slot_home.as_deref(),
+                Some(agent_session.url_file_dir()),
                 ctx.config.bwrap_bin.as_deref(),
                 &ctx.config.sandbox_mask_paths,
                 &ctx.config.harness_state_dirs,
@@ -4005,7 +4014,6 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
         };
 
-        let agent_session = self.agent_bridge.register_session();
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
@@ -4025,9 +4033,9 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         };
 
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        ctx.set_steer_secret_sink(Some(agent_session.secret_sink()));
         let agent_turn_guard =
             agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
+        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -4240,47 +4248,46 @@ mod tests {
     }
 
     fn make_claimed_turn(session_id: &str, text: &str, permission: &str) -> ClaimedTurn {
+        let perm = if permission.trim().is_empty() {
+            "full-access"
+        } else {
+            permission
+        };
         ClaimedTurn {
             turn_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
             attempt_id: "660e8400-e29b-41d4-a716-446655440001".to_owned(),
             conversation_address: "clauder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
             workspace_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
-            origin_site: "laptop".to_owned(),
-            origin_message_id: "msg-1".to_owned(),
+            thread: chobits_core::ThreadRef::new("laptop", "th-claude-1"),
+            wake_id: "42140c51-9d1a-4bb7-b834-71240f670259".to_owned(),
             input_snapshot: InputSnapshot {
-                request_id: Some("req-1".to_owned()),
-                origin_site: "laptop".to_owned(),
-                origin_message_id: "msg-1".to_owned(),
                 from: "alice@laptop~11111111-2222-4333-8444-555555555555".to_owned(),
-                target_address: "clauder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
-                conversation_address: "clauder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7"
-                    .to_owned(),
                 revision: 1,
-                content_hash: "0".repeat(64),
+                participants: vec![
+                    "alice@laptop~11111111-2222-4333-8444-555555555555".to_owned(),
+                    "clauder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
+                ],
                 payload: Payload {
                     text: text.to_owned(),
                     model: Some("claude-opus-4-6".to_owned()),
                     harness: Some("claude".to_owned()),
-                    reasoning_effort: Some("high".to_owned()),
-                    outcome: None,
-                    turn_id: None,
-                    request_message_id: None,
                     metadata: json!({
-                        "studio_thread_id": "th-claude-1",
-                        "studio_thread_iid": 1,
-                        "studio_thread_title": "Claude test",
-                        "studio_post_seq": 1,
-                        "permission": permission,
+                        "thread_iid": 1,
+                        "thread_title": "Claude test",
+                        "post_seq": 1,
+                        "wake_mode": "thread_wake",
+                        "reasoning_effort": "high",
+                        "permission": perm,
                     }),
                 },
                 attachments: Vec::new(),
-                correspondence: Vec::new(),
                 thread_context: Vec::new(),
                 omitted_thread_context_count: 0,
-                studio_collaboration_note: false,
-                permission_auth: None,
-                included_delivery_seqs: Vec::new(),
-                mailbox_cursor_after: 0,
+                unseen_agreement_seqs: Vec::new(),
+                permission_auth: Some(chobits_core::PermissionAuthorization {
+                    authorized_perm: perm.to_owned(),
+                    ..Default::default()
+                }),
                 session_recovery_count: 0,
             },
             harness_binding: HarnessBinding {
@@ -4292,6 +4299,7 @@ mod tests {
             agent_token: String::new(),
             account_slot_id: None,
             lease_expires_at: "2026-12-25T00:00:00Z".to_owned(),
+            secret_leases: Default::default(),
         }
     }
 
@@ -4390,7 +4398,17 @@ sys.exit(1)
 
         let mut cfg = WorkerConfig::test_default("claude", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
-        cfg.workspaces_dir = Some(dir.path().join("workspaces").to_string_lossy().into_owned());
+        let ws_root = dir.path().join("workspaces");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        let fake_bwrap = dir.path().join("fake-bwrap-passthrough");
+        fs::write(
+            &fake_bwrap,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
         cfg.file_cfg.insert(
             "worker".to_owned(),
             json!({ "claude": { "transport": "pipe" } }),
@@ -4649,7 +4667,17 @@ print(json.dumps({
 
         let mut cfg = WorkerConfig::test_default("claude", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
-        cfg.workspaces_dir = Some(dir.path().join("workspaces").to_string_lossy().into_owned());
+        let ws_root = dir.path().join("workspaces");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+        let fake_bwrap = dir.path().join("fake-bwrap-passthrough");
+        fs::write(
+            &fake_bwrap,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
         cfg.file_cfg.insert(
             "worker".to_owned(),
             json!({ "claude": { "transport": "pipe" } }),
@@ -4729,8 +4757,8 @@ print(json.dumps({
         let mut claimed_btw =
             make_claimed_turn("claude-sess-001", "Summarize thread", "full-access");
         claimed_btw.input_snapshot.payload.metadata = json!({
-            "studio_thread_id": "th-claude-1",
-            "studio_wake_mode": "summary_refresh",
+            "wake_mode": "summary_refresh",
+            "permission": "full-access",
         });
         execute_claimed_attempt(
             &cfg,
@@ -5083,7 +5111,9 @@ finally:
     ) -> (WorkerConfig, Arc<ClaudeWorkerAdapter>) {
         let mut cfg = WorkerConfig::test_default("claude", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.join("state").to_string_lossy().into_owned());
-        cfg.workspaces_dir = Some(dir.join("workspaces").to_string_lossy().into_owned());
+        let ws_root = dir.join("workspaces");
+        fs::create_dir_all(ws_root.join("7c9e6679-7425-40de-944b-e07fc1f90ae7")).unwrap();
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
         cfg.max_warm_sessions = 4;
         cfg.session_idle_ttl_secs = 60;
         let adapter = Arc::new(ClaudeWorkerAdapter::new(
@@ -5384,6 +5414,7 @@ finally:
             .push(chobits_core::TurnSteerDirective {
                 steer_seq: 7,
                 id: "steer-7".to_owned(),
+                post_seq: 7,
                 instruction: "also mention tests".to_owned(),
                 requested_by: "alice".to_owned(),
                 created_at: "2026-12-25T00:00:00Z".to_owned(),

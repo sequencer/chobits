@@ -101,10 +101,14 @@ export function canMoveThreadToProjectHelper(
   viewerAddr: string,
   isSiteAdmin: boolean,
 ): boolean {
-  if (thread.projectId === targetProjectId || !getThreadAccessHelper(thread, sourceProject, viewerAddr, isSiteAdmin).canTalk) {
-    return false;
-  }
-  return targetProjectId === null ? true : Boolean(targetProject) && canTalkInProjectHelper(targetProject!, viewerAddr, isSiteAdmin);
+  if (thread.projectId === targetProjectId) return false;
+  // Project moves require admin authority on both source thread/project and destination project.
+  const canAdminSource = sourceProject
+    ? canManageProjectHelper(sourceProject, viewerAddr, isSiteAdmin)
+    : getThreadAccessHelper(thread, null, viewerAddr, isSiteAdmin).canAdmin;
+  if (!canAdminSource) return false;
+  if (targetProjectId === null) return true;
+  return Boolean(targetProject) && canManageProjectHelper(targetProject!, viewerAddr, isSiteAdmin);
 }
 
 export function getThreadAccessHelper(
@@ -116,57 +120,83 @@ export function getThreadAccessHelper(
   const noAccess = (p: Project | null): ThreadAccessInfo => ({
     canRead: false,
     canTalk: false,
+    canAdmin: false,
     roleLabel: 'No access',
     isCreator: false,
     project: p,
   });
-  if (thread.projectId !== null) {
+  const isRemote =
+    thread.syncStatus === 'synced' ||
+    thread.syncStatus === 'stale' ||
+    thread.syncStatus === 'syncing' ||
+    thread.syncStatus === 'revoked' ||
+    Boolean(thread.localSiteId && thread.hostSite && thread.localSiteId.toLowerCase() !== thread.hostSite.toLowerCase());
+
+  if (!isRemote && thread.projectId !== null) {
     if (isSiteAdmin) {
       return {
         canRead: true,
         canTalk: true,
+        canAdmin: true,
         roleLabel: 'Admin',
+        role: 'admin',
         isCreator: Boolean(project && sameIdentity(project.creator, viewerAddr)),
         project,
       };
     }
     if (!project) return noAccess(null);
     if (sameIdentity(project.creator, viewerAddr)) {
-      return { canRead: true, canTalk: true, roleLabel: 'Creator', isCreator: true, project };
+      return { canRead: true, canTalk: true, canAdmin: true, roleLabel: 'Creator', role: 'creator', isCreator: true, project };
     }
     const member = project.members.find((m) => sameIdentity(m.address, viewerAddr));
     if (!member) return noAccess(project);
     if (member.permission === 'admin') {
-      return { canRead: true, canTalk: true, roleLabel: 'Admin', isCreator: false, project };
+      return { canRead: true, canTalk: true, canAdmin: true, roleLabel: 'Admin', role: 'admin', isCreator: false, project };
     }
     return {
       canRead: true,
       canTalk: member.permission === 'talk',
+      canAdmin: false,
       roleLabel: member.permission === 'talk' ? 'Member · Talk' : 'Member · Read-only',
+      role: member.permission === 'talk' ? 'talk' : 'read',
       isCreator: false,
       project,
     };
   }
-  if (isSiteAdmin) {
+  if (!isRemote && isSiteAdmin) {
+    const isCreator = sameIdentity(thread.starter, viewerAddr);
     return {
       canRead: true,
       canTalk: true,
+      canAdmin: true,
       roleLabel: 'Admin',
-      isCreator: sameIdentity(thread.starter, viewerAddr),
+      role: isCreator ? 'creator' : 'admin',
+      isCreator,
       project: null,
     };
   }
   if (sameIdentity(thread.starter, viewerAddr)) {
-    return { canRead: true, canTalk: true, roleLabel: 'Creator', isCreator: true, project: null };
+    return { canRead: true, canTalk: true, canAdmin: true, roleLabel: 'Creator', role: 'creator', isCreator: true, project: null };
   }
   const part = thread.participants.find((p) => sameIdentity(p.address, viewerAddr));
   if (part) {
-    const canTalk = (part.triggerPolicy as string | undefined) !== 'read';
+    const role = part.role ?? 'talk';
+    const canAdmin = role === 'admin' || role === 'creator';
+    const canTalk = role !== 'read';
     return {
       canRead: true,
       canTalk,
-      roleLabel: canTalk ? 'Member · Talk' : 'Member · Read-only',
-      isCreator: false,
+      canAdmin,
+      roleLabel:
+        role === 'creator'
+          ? 'Creator'
+          : role === 'admin'
+            ? 'Admin'
+            : canTalk
+              ? 'Member · Talk'
+              : 'Member · Read-only',
+      role,
+      isCreator: role === 'creator',
       project: null,
     };
   }

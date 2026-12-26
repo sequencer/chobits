@@ -197,8 +197,7 @@ export function buildRootMentionGroups(params: {
     if (id.kind === 'agent') {
       const belongsToThread =
         attendeeKeys.has(normalizeAddrKey(id.address)) ||
-        id.originThreadId === originThread!.id ||
-        Boolean(id.workingThreads?.some((wt) => wt.id === originThread!.id));
+        id.originThreadId === originThread!.id;
       if (belongsToThread) attendees.push({ id, score });
       continue;
     }
