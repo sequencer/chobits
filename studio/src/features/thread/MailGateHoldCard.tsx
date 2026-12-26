@@ -79,7 +79,7 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
       const res = await actions.decideMailGateHold(hold.id, action, chosenPolicy, options);
       if (res.ok) resetDecisionUi();
       else if ('conflict' in res) { setPendingDecision({ action, grantPolicy: chosenPolicy }); setPendingConflict(res.conflict); setConfirmAction(null); }
-      else setErrorMessage(res.error);
+      else { resetDecisionUi(); setErrorMessage(res.error); }
     } finally { setSubmitting(false); }
   };
 
@@ -209,13 +209,12 @@ export const MailGateHoldCard = memo(function MailGateHoldCard({
               kind="primary" size="sm" disabled={submitting}
               onClick={stop(() => {
                 if (!pendingDecision) return;
-                const merged = new Map<string, HoldHashBinding>(confirmedAncestors.map((b) => [b.hold_id, b]));
-                if (pendingConflict.code === 'unapproved_ancestor_holds') {
-                  for (const { hold_id, revision, content_hash, recipients_hash, attachments_hash } of pendingConflict.ancestor_holds) {
-                    merged.set(hold_id, { hold_id, revision, content_hash, recipients_hash, attachments_hash });
-                  }
-                }
-                const nextBindings = Array.from(merged.values());
+                const nextBindings: HoldHashBinding[] =
+                  pendingConflict.code === 'unapproved_ancestor_holds'
+                    ? pendingConflict.ancestor_holds.map(({ hold_id, revision, content_hash, recipients_hash, attachments_hash }) => ({
+                        hold_id, revision, content_hash, recipients_hash, attachments_hash,
+                      }))
+                    : confirmedAncestors;
                 setConfirmedAncestors(nextBindings);
                 void submitDecision(pendingDecision.action, pendingDecision.grantPolicy, {
                   confirmAncestorApproval: nextBindings.length > 0,

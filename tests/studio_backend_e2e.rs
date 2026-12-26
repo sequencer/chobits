@@ -5153,3 +5153,303 @@ async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_lazy_context_hold_created_after_wake_persists_across_ancestor_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "lazy-site", 2, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let admin = engine
+        .ensure_human_user("idp", "sub-admin", "admin", "Admin")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&admin.address.as_canonical())
+        .await
+        .unwrap();
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob_hold = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+
+    let worker_addr = Address::new("codex", "lazy-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let agent_dto = engine
+        .spawn_studio_agent(
+            &admin,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("helper".into()),
+                display_name: Some("Helper".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: Some(AgentPolicyRule {
+                    agent_address: "helper@lazy-site".into(),
+                    access_mode: "local".into(),
+                    allow: vec![alice.address.as_canonical()],
+                    hold: vec![],
+                    approvers: vec![admin.address.as_canonical()],
+                    sharable: true,
+                    unmatched_action: "hold".into(),
+                }),
+                account_slot_id: None,
+                sponsored_by: None,
+                harness_config: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let helper_addr: Address = agent_dto.address.parse().unwrap();
+
+    let proj_resp: Value = http
+        .post(format!("{url}/fed/v1/projects"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Lazy Hold Proj",
+            "initialMembers": [{ "address": bob_hold.address.as_canonical(), "permission": "talk" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proj_id = proj_resp["project"]["id"].as_str().unwrap().to_owned();
+
+    // Post #1: Alice wakes @helper and completes Turn 1 so helper has last_seen_post_seq = 1.
+    let th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Late Lazy Hold Confirmation",
+            "prompt": format!("@{} init", helper_addr.as_canonical()),
+            "projectId": proj_id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+
+    let worker_client = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
+    let inst = Uuid::new_v4();
+    let c1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "s-lazy-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "[NO_REPLY]".into(),
+                summary: "[NO_REPLY]".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Post #2: Bob (unmatched -> Hold) posts an unseen passive message.
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .json(&json!({ "body": "Bob note before wake" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Post #3: Alice mentions @helper -> held at Mail Gate with lazy context hold for post #2.
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{} check updates", helper_addr.as_canonical()) }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Post #4: Bob posts ANOTHER passive message AFTER post #3 is held (not yet in fed_holds!).
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .json(&json!({ "body": "Bob note after wake was already held" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let holds_before = engine.list_holds(&admin, Some("pending")).await.unwrap();
+    let wake_hold = holds_before
+        .iter()
+        .find(|h| h.thread_post_seq == Some(3))
+        .expect("expected pending wake hold for post #3")
+        .clone();
+    assert!(
+        holds_before.iter().all(|h| h.thread_post_seq != Some(4)),
+        "post #4 should not yet be materialized in fed_holds before decide_hold"
+    );
+
+    // Step 1: Approving wake_hold without confirmation returns 409 listing BOTH #2 and newly materialized #4.
+    let warn_err = engine
+        .decide_hold(
+            &admin,
+            wake_hold.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                revision: wake_hold.revision,
+                content_hash: wake_hold.content_hash.clone(),
+                recipients_hash: wake_hold.recipients_hash.clone(),
+                attachments_hash: wake_hold.attachments_hash.clone(),
+                grant_policy: None,
+                confirm_ancestor_approval: false,
+                confirmed_ancestor_holds: vec![],
+                confirm_rejected_ancestors: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    let bindings: Vec<HoldHashBinding> = match warn_err {
+        FedError::Conflict {
+            details: Some(d), ..
+        } => {
+            assert_eq!(d["code"], "unapproved_ancestor_holds");
+            let list = d["ancestor_holds"].as_array().unwrap();
+            let seqs: Vec<u64> = list
+                .iter()
+                .map(|ah| ah["triggered_by_seq"].as_u64().unwrap())
+                .collect();
+            assert_eq!(seqs, vec![2, 4]);
+            list.iter()
+                .map(|ah| HoldHashBinding {
+                    hold_id: ah["hold_id"].as_str().unwrap().parse().unwrap(),
+                    revision: ah["revision"].as_u64().unwrap(),
+                    content_hash: ah["content_hash"].as_str().unwrap().to_owned(),
+                    recipients_hash: ah["recipients_hash"].as_str().unwrap().to_owned(),
+                    attachments_hash: ah["attachments_hash"].as_str().unwrap().to_owned(),
+                })
+                .collect()
+        }
+        other => panic!("expected 409 unapproved_ancestor_holds, got {other:?}"),
+    };
+
+    // Verify the newly materialized lazy context hold for #4 was persisted (not rolled back).
+    let holds_after_warn = engine.list_holds(&admin, Some("pending")).await.unwrap();
+    let seq4_hold = holds_after_warn
+        .iter()
+        .find(|h| h.thread_post_seq == Some(4))
+        .expect("lazy context hold for post #4 must be committed on 409");
+    assert_eq!(seq4_hold.id, bindings[1].hold_id);
+
+    // Step 2: Confirming with those exact bindings MUST succeed without "Ancestor hold changed".
+    let released = engine
+        .decide_hold(
+            &admin,
+            wake_hold.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                revision: wake_hold.revision,
+                content_hash: wake_hold.content_hash.clone(),
+                recipients_hash: wake_hold.recipients_hash.clone(),
+                attachments_hash: wake_hold.attachments_hash.clone(),
+                grant_policy: None,
+                confirm_ancestor_approval: true,
+                confirmed_ancestor_holds: bindings.clone(),
+                confirm_rejected_ancestors: false,
+            },
+        )
+        .await
+        .expect("confirmed batch release with newly materialized lazy context hold must succeed");
+    assert_eq!(
+        released.released_hold_ids,
+        vec![bindings[0].hold_id, bindings[1].hold_id, wake_hold.id]
+    );
+    assert!(released.admitted_turn_id.is_some());
+
+    let c2 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected admitted turn after batch release");
+    let ctx_seqs: Vec<u64> = c2
+        .input_snapshot
+        .thread_context
+        .iter()
+        .map(|p| p.seq)
+        .collect();
+    assert_eq!(ctx_seqs, vec![2, 4]);
+
+    for h in handles {
+        h.abort();
+    }
+}

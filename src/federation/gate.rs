@@ -2594,6 +2594,10 @@ impl FederationEngine {
                 conversation_address: target_conv,
                 ancestor_holds: summaries,
             };
+            // Persist any newly materialized lazy context holds (and expired state)
+            // before returning 409 so their hold_ids remain stable when the caller confirms.
+            tx.commit().await?;
+            self.refresh_deadline_timer();
             return Err(FedError::conflict_with_details(
                 "Unapproved causal ancestor holds require confirmation before releasing",
                 serde_json::to_value(details).map_err(anyhow::Error::from)?,
@@ -2611,6 +2615,8 @@ impl FederationEngine {
                 conversation_address: target_conv,
                 ancestor_holds: summaries,
             };
+            tx.commit().await?;
+            self.refresh_deadline_timer();
             return Err(FedError::conflict_with_details(
                 "Rejected or invalidated causal ancestor holds require confirmation before releasing",
                 serde_json::to_value(details).map_err(anyhow::Error::from)?,
@@ -2619,6 +2625,8 @@ impl FederationEngine {
 
         if !ancestors.is_empty() {
             if decision.confirmed_ancestor_holds.len() != ancestors.len() {
+                tx.commit().await?;
+                self.refresh_deadline_timer();
                 return Err(FedError::conflict(
                     "Confirmed ancestor hold list is stale or incomplete",
                 ));
@@ -2627,6 +2635,8 @@ impl FederationEngine {
                 if anc.id != binding.hold_id
                     || !self.verify_hold_bindings_tx(&mut *tx, anc, binding).await?
                 {
+                    tx.commit().await?;
+                    self.refresh_deadline_timer();
                     return Err(FedError::conflict(
                         "Ancestor hold changed while awaiting confirmation",
                     ));
@@ -2635,6 +2645,8 @@ impl FederationEngine {
                     .is_authorized_for_loaded_hold_tx(&mut *tx, human, anc)
                     .await?
                 {
+                    tx.commit().await?;
+                    self.refresh_deadline_timer();
                     return Err(FedError::Forbidden(format!(
                         "Actor {} lacks approval permission for ancestor hold {}",
                         human.address, anc.id
