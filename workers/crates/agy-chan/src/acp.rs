@@ -1006,7 +1006,7 @@ impl AgyWorkerAdapter {
                 ctx.make_binding(""),
             );
         };
-        let effort_val = match ctx.effort_flag_value() {
+        let raw_effort_val = match ctx.effort_flag_value() {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
@@ -1022,8 +1022,9 @@ impl AgyWorkerAdapter {
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
         };
         let is_resume = !bound_sid.is_empty();
-        let model_hint = ctx.model_hint();
-        let pool_effort_key = ctx.pool_effort_key();
+        let (model_hint, effort_val) =
+            crate::resolve_agy_model_and_effort(ctx.model_hint(), raw_effort_val);
+        let pool_effort_key = effort_val.clone();
 
         let allow_permissions =
             matches!(norm_perm.as_str(), "full-access" | "workspace-write") && !opts.require_approval;

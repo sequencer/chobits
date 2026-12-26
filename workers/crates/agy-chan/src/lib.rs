@@ -35,9 +35,6 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Effort suffixes agy uses in model ids, weakest first.
-const AGY_EFFORT_SUFFIXES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-
 fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
     let lower = model_id.trim().to_ascii_lowercase();
     for suffix in ["xhigh", "medium", "high", "low", "max", "none"] {
@@ -49,6 +46,25 @@ fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Resolve `(model, effort)` for `agy` CLI (`--model` / `--effort`) and ACP
+/// (`session/set_model` / `thought_level`).
+///
+/// `agy models` reports each reasoning effort variant as its own suffixed model ID
+/// (e.g. `gemini-4-neon-xhigh`). Passing `--effort` alongside a suffixed `--model`
+/// fails in `agy` CLI (`--model gemini-4-neon-xhigh conflicts with --effort=medium`)
+/// and silently overrides the chosen variant's effort in `agy acp`.
+pub(crate) fn resolve_agy_model_and_effort(
+    model: Option<String>,
+    effort: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if let Some(ref m) = model
+        && split_agy_model_effort_suffix(m).is_some()
+    {
+        return (model, None);
+    }
+    (model, effort)
 }
 
 /// Parse `agy --output-format json models` (or TSV `agy models`) stdout into [`HarnessModelSpec`] items.
@@ -113,31 +129,17 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
         }
     }
 
-    let mut family_efforts: HashMap<String, HashSet<String>> = HashMap::new();
-    for (id, _) in &raw_models {
-        if let Some((base, suffix)) = split_agy_model_effort_suffix(id) {
-            family_efforts.entry(base).or_default().insert(suffix);
-        }
-    }
-
     let mut out = Vec::with_capacity(raw_models.len());
     for (id, display_name) in raw_models {
-        // Levels the listed variants of this family show; agy reports no default model or effort.
-        let reasoning_efforts = split_agy_model_effort_suffix(&id)
-            .and_then(|(base, _)| family_efforts.get(&base))
-            .map(|set| {
-                AGY_EFFORT_SUFFIXES
-                    .iter()
-                    .filter(|e| set.contains(**e))
-                    .map(|e| (*e).to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // `agy models` encodes effort directly into suffixed variant IDs (e.g.
+        // `gemini-4-neon-xhigh`) and rejects conflicting `--effort` flags, while
+        // unsuffixed orchestrator models take no effort. Never advertise separate
+        // effort options that would contradict a suffixed model ID.
         out.push(HarnessModelSpec {
             id,
             display_name,
             is_default: false,
-            reasoning_efforts,
+            reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
         });
     }
@@ -1296,10 +1298,12 @@ impl HarnessAdapter for AgyWorkerAdapter {
             );
         };
         let resolved_bin_str = resolved_bin.to_string_lossy().into_owned();
-        let effort_val = match ctx.effort_flag_value() {
+        let raw_effort_val = match ctx.effort_flag_value() {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
+        let (model_hint, effort_val) =
+            resolve_agy_model_and_effort(ctx.model_hint(), raw_effort_val);
         let perm_flags = match agy_cli_flags_for_permission(Some("read-only")) {
             Ok(flags) => flags,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
@@ -1313,7 +1317,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 5);
         raw_cmd.push(resolved_bin_str.clone());
         raw_cmd.extend(perm_flags);
-        if let Some(model) = ctx.model_hint() {
+        if let Some(model) = model_hint {
             raw_cmd.push("--model".to_owned());
             raw_cmd.push(model);
         }
@@ -1733,10 +1737,12 @@ impl AgyWorkerAdapter {
                 ctx.make_binding(""),
             );
         };
-        let effort_val = match ctx.effort_flag_value() {
+        let raw_effort_val = match ctx.effort_flag_value() {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
+        let (model_hint, effort_val) =
+            resolve_agy_model_and_effort(ctx.model_hint(), raw_effort_val);
         let mut perm_flags = match agy_cli_flags_for_permission(Some(&ctx.effective_permission)) {
             Ok(flags) => flags,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
@@ -1761,7 +1767,7 @@ impl AgyWorkerAdapter {
             raw_cmd.push("--conversation".to_owned());
             raw_cmd.push(bound_sid.clone());
         }
-        if let Some(model) = ctx.model_hint() {
+        if let Some(model) = model_hint {
             raw_cmd.push("--model".to_owned());
             raw_cmd.push(model);
         }
@@ -3850,28 +3856,17 @@ print(json.dumps({{
     }
 
     #[test]
-    fn parse_agy_models_groups_family_efforts_and_omits_effort_for_orchestrators() {
+    fn parse_agy_models_omits_separate_efforts_for_suffixed_variants_and_orchestrators() {
         let raw = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini Neon (XHigh)"},{"id":"gemini-4-neon-medium","label":"Gemini Neon (Medium)"},{"id":"gemini-4-neon-low","label":"Gemini Neon (Low)"},{"id":"claude-opus-5-5-low","label":"Claude Opus 5.5 (Low)"},{"id":"claude-opus-5-5-medium","label":"Claude Opus 5.5 (Medium)"},{"id":"claude-opus-5-5-high","label":"Claude Opus 5.5 (High)"},{"id":"gemini-pro-orchestrator-neon","label":"Orchestrator (Neon)"},{"id":"gemini-pro-orchestrator","label":"Orchestrator (Carbon)"}]}}}"#;
         let models = parse_agy_models_output(raw);
         let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
 
-        assert_eq!(
-            find("gemini-4-neon-high").reasoning_efforts,
-            vec!["low", "medium", "high", "xhigh"]
-        );
-        assert_eq!(
-            find("claude-opus-5-5-high").reasoning_efforts,
-            vec!["low", "medium", "high"]
-        );
+        assert!(find("gemini-4-neon-high").reasoning_efforts.is_empty());
+        assert!(find("gemini-4-neon-xhigh").reasoning_efforts.is_empty());
+        assert!(find("claude-opus-5-5-high").reasoning_efforts.is_empty());
         assert!(find("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
         assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
         assert!(models.iter().all(|m| !m.is_default && m.default_reasoning_effort.is_none()));
-
-        // Single-variant suffixed model must NOT fabricate unsupported effort levels.
-        let single = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"claude-opus-4-6-high","label":"Claude Opus 4.6 (High)"}]}}}"#;
-        let single_models = parse_agy_models_output(single);
-        assert_eq!(single_models.len(), 1);
-        assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
     }
 
     #[test]
@@ -4168,7 +4163,7 @@ for raw in sys.stdin:
             "",
             json!({
                 "permission": "full-access",
-                "model": "gemini-4-neon-low",
+                "model": "gemini-4-neon",
                 "reasoning_effort": "low"
             }),
         );
@@ -4249,7 +4244,7 @@ for raw in sys.stdin:
             "acp-sid-1",
             json!({
                 "permission": "full-access",
-                "model": "gemini-4-neon-low",
+                "model": "gemini-4-neon",
                 "reasoning_effort": "low"
             }),
         );
@@ -5018,5 +5013,211 @@ for raw in sys.stdin:
             }
         }
         adapter_big.shutdown();
+    }
+
+    #[test]
+    fn suffixed_agy_model_omits_conflicting_effort_in_btw_pipe_and_acp() {
+        assert_eq!(
+            resolve_agy_model_and_effort(
+                Some("gemini-4-neon-xhigh".into()),
+                Some("medium".into())
+            ),
+            (Some("gemini-4-neon-xhigh".into()), None)
+        );
+        assert_eq!(
+            resolve_agy_model_and_effort(Some("gemini-4-neon".into()), Some("medium".into())),
+            (Some("gemini-4-neon".into()), Some("medium".into()))
+        );
+        assert_eq!(
+            resolve_agy_model_and_effort(None, Some("medium".into())),
+            (None, Some("medium".into()))
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let api = MockWorkerApi::new();
+
+        // 1. /btw (summary_refresh) & pipe mode must omit `--effort` when `--model` has an effort suffix.
+        let cli_log = root.join("cli-argv.jsonl");
+        let fake_cli = write_fake_agy(
+            &root.join("fake-agy-cli-effort-check"),
+            &format!(
+                r#"
+import json, sys
+_ = sys.stdin.read()
+args = sys.argv[1:]
+with open({:?}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\n")
+if "--effort" in args:
+    print("invalid model selection: conflicts with --effort", file=sys.stderr, flush=True)
+    sys.exit(1)
+print(json.dumps({{"event": "init", "init": {{"conversation_id": "conv-eff-1"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conversation_id": "conv-eff-1", "response": "OK"}}}}), flush=True)
+"#,
+                cli_log.to_string_lossy()
+            ),
+        );
+
+        let cfg_pipe = make_pipe_cfg(root, None);
+        let btw_adapter = Arc::new(BtwWorkerWrapper(AgyWorkerAdapter::new(
+            cfg_pipe.clone(),
+            fake_cli.to_string_lossy(),
+        )));
+        let btw_turn = sample_claimed_turn(
+            "t-btw-1",
+            "a-btw-1",
+            "coder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "conv-existing",
+            "",
+            Some("gemini-4-neon-xhigh"),
+            json!({
+                "permission": "full-access",
+                "reasoning_effort": "medium",
+                "studio_wake_mode": "summary_refresh"
+            }),
+            "Summarize thread",
+        );
+        let res_btw = execute_claimed_attempt(
+            &cfg_pipe,
+            Arc::clone(&api),
+            btw_turn,
+            btw_adapter,
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_btw.state, "completed");
+
+        let pipe_adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg_pipe.clone(),
+            fake_cli.to_string_lossy(),
+        ));
+        let pipe_turn = sample_claimed_turn(
+            "t-pipe-1",
+            "a-pipe-1",
+            "coder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            Some("gemini-4-neon-xhigh"),
+            json!({
+                "permission": "full-access",
+                "reasoning_effort": "medium"
+            }),
+            "Hello",
+        );
+        let res_pipe = execute_claimed_attempt(
+            &cfg_pipe,
+            Arc::clone(&api),
+            pipe_turn,
+            pipe_adapter,
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_pipe.state, "completed");
+
+        let cli_invocations: Vec<Vec<String>> = fs::read_to_string(&cli_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+            .filter(|args| args.iter().any(|a| a == "--mode"))
+            .collect();
+        assert_eq!(cli_invocations.len(), 2);
+        for args in &cli_invocations {
+            assert!(args.iter().any(|a| a == "--model"));
+            assert!(args.iter().any(|a| a == "gemini-4-neon-xhigh"));
+            assert!(
+                !args.iter().any(|a| a == "--effort"),
+                "suffixed model must not pass --effort: {args:?}"
+            );
+        }
+
+        // 2. ACP mode must call session/set_model("gemini-4-neon-xhigh") without overriding thought_level.
+        let acp_log = root.join("acp-effort.jsonl");
+        let fake_acp = write_fake_agy(
+            &root.join("fake-agy-acp-effort-check"),
+            &format!(
+                r#"
+import json, sys
+def send(obj):
+    print(json.dumps(obj), flush=True)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    with open({:?}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": m, "params": msg.get("params")}}) + "\n")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "acp-eff-1"}}}})
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif m == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-eff-1",
+            "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ACP OK"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                acp_log.to_string_lossy()
+            ),
+        );
+        let cfg_acp = make_cfg(root, None);
+        let acp_adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg_acp.clone(),
+            fake_acp.to_string_lossy(),
+        ));
+        acp_adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        let acp_turn = sample_claimed_turn(
+            "t-acp-eff",
+            "a-acp-eff",
+            "coder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            Some("gemini-4-neon-xhigh"),
+            json!({
+                "permission": "full-access",
+                "reasoning_effort": "medium"
+            }),
+            "Hello ACP",
+        );
+        let res_acp = execute_claimed_attempt(
+            &cfg_acp,
+            Arc::clone(&api),
+            acp_turn,
+            Arc::clone(&acp_adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_acp.state, "completed");
+        let acp_calls: Vec<Value> = fs::read_to_string(&acp_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(acp_calls.iter().any(|c| {
+            c["method"] == "session/set_model" && c["params"]["modelId"] == "gemini-4-neon-xhigh"
+        }));
+        assert!(
+            !acp_calls
+                .iter()
+                .any(|c| c["method"] == "session/set_config_option"),
+            "suffixed model must not send conflicting thought_level override: {acp_calls:?}"
+        );
+        acp_adapter.shutdown();
     }
 }

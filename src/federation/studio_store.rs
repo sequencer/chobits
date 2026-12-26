@@ -5324,7 +5324,7 @@ impl FederationEngine {
             Some(m) => m.to_owned(),
             None => old_model,
         };
-        let next_effort = match req.reasoning_effort.as_deref().map(str::trim) {
+        let mut next_effort = match req.reasoning_effort.as_deref().map(str::trim) {
             Some(e) => e.to_owned(),
             None => old_effort,
         };
@@ -5345,10 +5345,14 @@ impl FederationEngine {
                             .iter()
                             .any(|e| e.eq_ignore_ascii_case(&next_effort))
                     {
-                        return Err(FedError::BadRequest(format!(
-                            "Reasoning effort '{next_effort}' is not supported for model '{}' on worker '{old_harness}'",
-                            matched.id
-                        )));
+                        if req.reasoning_effort.is_none() {
+                            next_effort.clear();
+                        } else {
+                            return Err(FedError::BadRequest(format!(
+                                "Reasoning effort '{next_effort}' is not supported for model '{}' on worker '{old_harness}'",
+                                matched.id
+                            )));
+                        }
                     }
                 } else {
                     return Err(FedError::BadRequest(format!(
