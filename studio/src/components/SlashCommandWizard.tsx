@@ -86,6 +86,7 @@ export function useSlashCommandWizard({
 }: UseSlashCommandWizardOptions): SlashCommandWizardController {
   const t = useSliceT(SHELL_MESSAGES);
   const secrets = useStudioSelector((s) => s.secrets);
+  const activeThreadId = useStudioSelector((s) => s.activeThreadId);
   const { mintSecretLeases, openUserSettings } = useStudioActions();
 
   const [wizard, setWizard] = useState<SlashWizardState | null>(null);
@@ -202,7 +203,12 @@ export function useSlashCommandWizard({
     if (!Number.isInteger(parsedMaxUses) || parsedMaxUses < 1) { core.patchState({ error: t('slashSecretInvalidCount') }); return; }
     setMintingLease(true);
     core.patchState({ error: null });
-    const res = await mintSecretLeases({ secretIds: wizard.selectedSecretIds, ttl: ttlTrimmed, maxUses: parsedMaxUses });
+    const res = await mintSecretLeases({
+      secretIds: wizard.selectedSecretIds,
+      ttl: ttlTrimmed,
+      maxUses: parsedMaxUses,
+      ...(activeThreadId ? { threadId: activeThreadId } : {}),
+    });
     setMintingLease(false);
     if (res.error || !res.leases || res.leases.length === 0) { core.patchState({ error: res.error ?? t('slashSecretMintFailed') }); return; }
     replaceTriggerAndClose(`${res.leases.map((l) => formatSecretMagicPlaceholder(l.secretName)).join(' ')} `);

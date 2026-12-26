@@ -78,10 +78,13 @@ export interface StudioApi {
   toggleThreadStatus(threadId: string): void; setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
   refreshThreadSummary(threadId: string): void; updateThreadSummaryManual(threadId: string, summary: string): void;
   createFuseDraft(threadId: string, input: { sourceSeqs: number[]; agentAddress?: string | null; instruction?: string }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
-  updateFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments?: FuseReviewComment[] }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
-  reviseFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
-  commitFuseDraft(threadId: string, draftId: string, draftMarkdown?: string): Promise<{ thread?: Thread; error?: string }>;
+  updateFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments?: FuseReviewComment[]; expectedVersion?: number }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
+  reviseFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null; expectedVersion?: number }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
+  commitFuseDraft(threadId: string, draftId: string, draftMarkdown?: string, options?: { expectedVersion?: number; idempotencyKey?: string }): Promise<{ status?: 'committed' | 'pending' | 'rejected'; thread?: Thread; error?: string }>;
   discardFuseDraft(threadId: string, draftId: string): Promise<{ error?: string }>;
+  loadOlderThreadPosts(threadId: string): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
+  loadThreadPostsIncludingFolded(threadId: string): Promise<{ loaded?: number; error?: string }>;
+  loadThreadPostSources(threadId: string, seqs: number[]): Promise<{ loaded?: number; error?: string }>;
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): void;
   setAgentTriggerPolicy(threadId: string, address: string, policy: AgentTriggerPolicy | 'unsub'): void;
   setParticipantRole(threadId: string, address: string, role: ThreadRole): Promise<{ error?: string }>;

@@ -51,20 +51,29 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
+    import uuid
 
     PROXY_SOCK = "/run/chobits/proxy/http.sock"
     OWNER_HDRS = {"x-auth-issuer": "chobits://local", "x-auth-subject": "owner"}
 
-    def http_call(method, url, body=None, headers=None, unix_socket=None):
+    def http_call(method, url, body=None, headers=None, unix_socket=None, response_headers=None):
         hdrs = ["-H", "Content-Type: application/json"]
         for k, v in (headers or {}).items():
             hdrs += ["-H", f"{k}: {v}"]
         data_args = ["-d", json.dumps(body)] if body is not None else []
         sock_args = ["--unix-socket", unix_socket] if unix_socket else []
         cmd = ["curl", "-sS", "-w", "\n%{http_code}", "-X", method, *sock_args, *hdrs, *data_args, url]
+        if response_headers is not None:
+            cmd += ["-D", "-"]
         py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
-        out = workstation.succeed(f"python3 -c {json.dumps(py)}")
+        out = workstation.succeed(f"python3 -c {shlex.quote(py)}")
         body_text, status_str = out.rsplit("\n", 1)
+        if response_headers is not None:
+            head, body_text = body_text.replace("\r\n", "\n").split("\n\n", 1)
+            for line in head.splitlines()[1:]:
+                key, value = line.split(":", 1)
+                response_headers[key.lower()] = value.strip()
         parsed = json.loads(body_text) if body_text.strip() else None
         return int(status_str.strip()), parsed
 
@@ -80,6 +89,9 @@ pkgs.testers.runNixOSTest {
     # Confirm service runs as configured Unix user and binds only loopback.
     proc_user = workstation.succeed("systemctl show -p MainPID --value chobits.service | xargs -I{} ps -o user= -p {}").strip()
     assert proc_user == "alice", f"expected chobits to run as alice, got {proc_user!r}"
+
+    listeners = workstation.succeed("ss -H -ltn 'sport = :8787'")
+    assert [line.split()[3] for line in listeners.splitlines()] == ["127.0.0.1:8787"], listeners
 
     status, site = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
     assert status == 200 and site["site_id"] == "workstation" and site["protocol_version"] == 3, (status, site)
@@ -119,7 +131,7 @@ pkgs.testers.runNixOSTest {
                "-H", "Content-Type: application/json", "-H", "Authorization: Bearer local-env-secret",
                "--data-binary", padded, "http://127.0.0.1:8787/fed/v1/worker/claim"]
         py = f"import subprocess; print(subprocess.check_output({cmd!r}).decode())"
-        assert workstation.succeed(f"python3 -c {json.dumps(py)}").strip() == expected
+        assert workstation.succeed(f"python3 -c {shlex.quote(py)}").strip() == expected
 
     # Map owner human identity over the reverse-proxy Unix socket.
     st_map, _ = http_call(
@@ -160,6 +172,12 @@ pkgs.testers.runNixOSTest {
     status, dir_res_after = http_call("GET", "http://127.0.0.1:8700/fed/v1/directory/resources")
     assert status == 200 and [r["address"] for r in dir_res_after] == ["assistant@workstation"], (status, dir_res_after)
 
+    # Persist user-owned data separately from the directory and signing key.
+    def owner_call(method, path, body=None, socket=PROXY_SOCK):
+        return http_call(method, "http://localhost/fed/v1/" + path, body, headers=OWNER_HDRS, unix_socket=socket)
+
+    st, before = owner_call("POST", "threads", {"title": "Persistence", "body": "Survives restart"})
+    assert st == 200, before
     # Restart chobits.service and verify SQLite persistence and site key stability.
     pubkey_before = site["public_key_b64"]
     workstation.succeed("systemctl restart chobits.service")
@@ -168,6 +186,8 @@ pkgs.testers.runNixOSTest {
 
     status, site_after = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
     assert status == 200 and site_after["public_key_b64"] == pubkey_before, site_after
+    st, persisted = owner_call("GET", f"threads/{before['id']}/posts")
+    assert st == 200 and [(p["seq"], p["body"]) for p in persisted] == [(1, "Survives restart")], persisted
     status, discovered = http_call(
         "GET",
         "http://localhost/fed/v1/discover?q=assistant",
@@ -197,7 +217,7 @@ pkgs.testers.runNixOSTest {
     assert not_found_code == "404", not_found_code
 
     # Phase 3 check 3 & 4: `chobits configure --non-interactive` with a mock codex binary.
-    import shlex, textwrap
+    import textwrap
 
     mock_codex_src = textwrap.dedent("""\
         #!${pkgs.python3}/bin/python3
@@ -220,6 +240,9 @@ pkgs.testers.runNixOSTest {
                 tid = params.get("threadId", "th-solo-1")
                 text = ((params.get("input") or [{}])[0]).get("text", "")
                 print(json.dumps({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": "turn-1"}}}), flush=True)
+                # Write what the harness received. The driver independently reads this via Studio.
+                with open("received.txt", "w") as out:
+                    out.write(text)
                 reply = f"cwd={os.getcwd()}|len={len(text)}"
                 print(json.dumps({
                     "method": "item/completed",
@@ -230,12 +253,12 @@ pkgs.testers.runNixOSTest {
                     "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}},
                 }), flush=True)
         """)
-    write_py = f"import pathlib; p = pathlib.Path('/tmp/mock-codex'); p.write_text({mock_codex_src!r}); p.chmod(0o755)"
-    workstation.succeed(f"python3 -c {shlex.quote(write_py)}")
+    write_py = f"import pathlib; p = pathlib.Path('/opt/mock-codex'); p.write_text({mock_codex_src!r}); p.chmod(0o755)"
+    workstation.succeed(f"mkdir -p /opt && python3 -c {shlex.quote(write_py)}")
     workstation.succeed(
         "${chobitsPkg}/bin/chobits configure --non-interactive "
         "--config /tmp/solo.json --domain solo --listen 127.0.0.1:18787 "
-        "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex "
+        "--state-dir /tmp/solo-state --codex-bin /opt/mock-codex "
         "--codex-wrapper ${workersPkg}/bin/codex-chan"
     )
     workstation.succeed("test -f /tmp/solo.json")
@@ -245,7 +268,7 @@ pkgs.testers.runNixOSTest {
 
     SOLO_SOCK = "/tmp/solo-proxy.sock"
     workstation.succeed(
-        "CHOBITS_WORKER_TOKEN=solo-worker-secret "
+        "CHOBITS_WORKER_TOKEN=solo-worker-secret CHOBITS_BWRAP_BIN=${pkgs.bubblewrap}/bin/bwrap "
         "nohup ${chobitsPkg}/bin/chobits serve --config /tmp/solo.json --proxy-socket /tmp/solo-proxy.sock "
         ">/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
     )
@@ -280,7 +303,7 @@ pkgs.testers.runNixOSTest {
             headers=OWNER_HDRS,
             unix_socket=SOLO_SOCK,
         )
-        rc, pid_out = workstation.execute("pgrep -f codex-chan | head -n1")
+        rc, pid_out = workstation.execute(f"pgrep -P {solo_pid} -x codex-chan")
         if st_w == 200 and isinstance(wk_list, list) and wk_list and rc == 0 and pid_out.strip():
             worker_pid = int(pid_out.strip())
             break
@@ -320,18 +343,18 @@ pkgs.testers.runNixOSTest {
             "threadId": thread_id,
             "name": "assistant",
             "workerAddress": worker["address"],
-            "harness": "codex",
             "sandboxMode": "workspace-write",
         },
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
     )
-    assert st_agent in (200, 201), agent
+    assert st_agent in (200, 201) and agent["workerAddress"] == "codex@solo", agent
 
+    challenge = uuid.uuid4().hex
     st_post, post_res = http_call(
         "POST",
         f"http://localhost/fed/v1/threads/{thread_id}/posts",
-        {"body": f"@{agent['address']} hello solo workspace"},
+        {"body": f"@{agent['address']} hello solo workspace {challenge}"},
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
     )
@@ -339,22 +362,26 @@ pkgs.testers.runNixOSTest {
     trigger_seq = post_res["seq"]
 
     reply_post = None
-    for _ in range(80):
-        _, posts_body = http_call(
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        status, posts_body = http_call(
             "GET",
             f"http://localhost/fed/v1/threads/{thread_id}/posts",
             headers=OWNER_HDRS,
             unix_socket=SOLO_SOCK,
         )
-        posts = posts_body if isinstance(posts_body, list) else []
+        assert status == 200 and isinstance(posts_body, list), posts_body
+        posts = posts_body
         for entry in posts:
             if entry.get("author") == agent["address"] and entry.get("inReplyTo") == trigger_seq:
                 reply_post = entry
                 break
         if reply_post is not None:
             break
-        time.sleep(0.15)
-    assert reply_post is not None, (posts_body, workstation.succeed("tail -30 /tmp/solo.log"))
+        time.sleep(0.5)
+    if reply_post is None:
+        detail = owner_call("GET", f"threads/{thread_id}", socket=SOLO_SOCK)[1]
+        raise AssertionError((detail["runs"], workstation.succeed("tail -30 /tmp/solo.log")))
 
     import re
     reply_text = reply_post["body"]
@@ -367,6 +394,21 @@ pkgs.testers.runNixOSTest {
         ws_id,
     ), f"Expected UUIDv4 workspace_id, got {ws_id!r}"
     assert "conv-solo-" not in reply_text, reply_text
+
+    workstation.succeed(f"test $(stat -c %a /tmp/solo-state/workspaces/{ws_id}) = 700")
+    path = f"threads/{thread_id}/files/received.txt"
+    response_headers = {}
+    st, actual = http_call("GET", "http://localhost/fed/v1/" + path, headers=OWNER_HDRS,
+                           unix_socket=SOLO_SOCK, response_headers=response_headers)
+    assert st == 200 and challenge in actual["content"], actual
+    version = response_headers["etag"]
+    assert len(version) > 2 and version.startswith('"') and version.endswith('"'), version
+    st, changed = owner_call("PUT", path, {"content": "reviewed", "expectedVersion": version[1:-1]}, SOLO_SOCK)
+    assert st == 200, changed
+    st, stale = http_call("PUT", "http://localhost/fed/v1/" + path, {"content": "lost edit"},
+                          headers={**OWNER_HDRS, "If-Match": version}, unix_socket=SOLO_SOCK)
+    assert st == 409, stale
+    assert owner_call("GET", path, socket=SOLO_SOCK)[1]["content"] == "reviewed"
 
     workstation.succeed(f"kill -TERM {solo_pid}")
     exited = False

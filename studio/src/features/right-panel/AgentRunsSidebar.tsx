@@ -8,6 +8,7 @@ import {
   Activity, ArrowRight, Checkmark, Copy, Debug, Locked, Send, Stop, Time,
 } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
+import { matchesThreadIdentity } from '../../types/models';
 import { ActivityReplay } from './ActivityReplay';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { resolveSelectedRunHelper } from '../../api/studioStore';
@@ -111,6 +112,7 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
 
   const selectedRun = resolveSelectedRunHelper(thread, selectedRunId);
   const [steerInput, setSteerInput] = useState('');
+  const [reconcileNote, setReconcileNote] = useState('');
   const [eventFilter, setEventFilter] = useState<EventFilter>('all');
   const [activityTab, setActivityTab] = useState<'steps' | 'replay'>('steps');
   const [copiedSessionFlag, triggerCopiedSession, clearCopiedSession] = useTransientValue<boolean>(1400);
@@ -136,8 +138,8 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
   const activeTab: 'steps' | 'replay' = activityTab === 'replay' && canReplay ? 'replay' : 'steps';
 
   const linkedHolds = useMemo(
-    () => (selectedRun ? executionHolds.filter((h) => h.threadId === thread.id && h.runId === selectedRun.runId) : []),
-    [executionHolds, selectedRun, thread.id],
+    () => (selectedRun ? executionHolds.filter((h) => matchesThreadIdentity(thread, h) && h.runId === selectedRun.runId) : []),
+    [executionHolds, selectedRun, thread],
   );
 
   const timings = useMemo(
@@ -296,12 +298,30 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
       {/* 2. Active Run Controls (promoted above summary for immediate access) */}
       {access.canTalk && selectedRun.status === 'running' && (
         <Tile className="cb-wb-card" data-runs-card="controls">
-          {selectedRun.deliveryStage === 'reconciling' && (
+          {access.canAdmin && selectedRun.deliveryStage === 'reconciling' && (
             <div className="cb-wb-stack">
               <InlineNotification kind="warning" lowContrast hideCloseButton title={tt('reconcileTitle')} subtitle={tt('reconcileHint')} />
+              <TextInput
+                id={`agent-run-reconcile-note-${selectedRun.runId}`}
+                size="sm"
+                labelText={tt('reconcileSummaryLabel')}
+                placeholder={tt('reconcileSummaryPlaceholder')}
+                value={reconcileNote}
+                onChange={(e) => setReconcileNote(e.target.value)}
+              />
               <div className="cb-wb-row-wrap">
                 {RECONCILE_ACTIONS.map(([outcome, kind, key]) => (
-                  <Button key={outcome} kind={kind} size="sm" onClick={() => actions.reconcileAgentRun(thread.id, selectedRun.runId, outcome)}>{tt(key)}</Button>
+                  <Button
+                    key={outcome}
+                    kind={kind}
+                    size="sm"
+                    onClick={() => {
+                      actions.reconcileAgentRun(thread.id, selectedRun.runId, outcome, reconcileNote.trim() || undefined);
+                      setReconcileNote('');
+                    }}
+                  >
+                    {tt(key)}
+                  </Button>
                 ))}
               </div>
             </div>

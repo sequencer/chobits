@@ -1,6 +1,6 @@
-import type {
-  ExecutionGateHold, Identity, RunToolEvent, RunUsageMetrics, Thread,
-  ThreadEventItem, ThreadPostItem, ThreadRunFrame, ThreadRunItem,
+import {
+  matchesThreadIdentity, type ExecutionGateHold, type Identity, type RunToolEvent, type RunUsageMetrics, type Thread,
+  type ThreadEventItem, type ThreadPostItem, type ThreadRunFrame, type ThreadRunItem,
 } from '../types/models';
 import { formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from './identityPrettifier';
 import { formatLocalTime } from './localTime';
@@ -338,7 +338,7 @@ export function buildSessionLogRows(thread: Thread, executionHolds: ExecutionGat
 
 /** Builds the Chat Group / Node hierarchy matching the main thread's Reddit comment tree. */
 export function buildChatNodeRows(thread: Thread, executionHolds: ExecutionGateHold[]): InspectorRowRecord[] {
-  const tree = buildRedditCommentTree(thread, executionHolds.filter((h) => h.threadId === thread.id));
+  const tree = buildRedditCommentTree(thread, executionHolds.filter((h) => matchesThreadIdentity(thread, h)));
   const col = createRowCollector();
   const postKey = (seq: number) => `chat:post:${seq}`;
 

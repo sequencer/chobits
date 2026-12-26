@@ -238,20 +238,32 @@ EOF
 
             page.wait_for_url(lambda u: u.startswith("https://${domain}/") and "/oauth2/" not in u, timeout=20000)
 
-            status, body = page.evaluate(
-                "() => fetch('/fed/v1/studio/bootstrap').then(r => r.text().then(t => [r.status, t]))"
-            )
-            if status not in (200, 401):
-                raise RuntimeError(f"Expected 200 or 401 unmapped_user from Chobits via Caddy+oauth2-proxy, got {status}: {body}")
-            if status == 401:
-                parsed = json.loads(body)
-                details = parsed.get("details") or {}
-                if details.get("code") != "unmapped_user":
-                    raise RuntimeError(f"Unexpected 401 payload (expected unmapped_user): {body}")
-                if not details.get("issuer", "").startswith("https://${idpDomain}/oauth2/openid/"):
-                    raise RuntimeError(f"Unexpected issuer in unmapped_user payload: {body}")
-                if not details.get("subject"):
-                    raise RuntimeError(f"Missing subject in unmapped_user payload: {body}")
+            # A new OIDC identity must onboard through the packaged Studio.
+            bootstrap = "https://${domain}/fed/v1/studio/bootstrap"
+            first = context.request.get(bootstrap, max_redirects=0)
+            assert first.status == 401, first.status
+            assert first.json()["details"]["code"] == "unmapped_user"
+            page.locator("#chobits-onboard-id").fill("alice")
+            page.locator("#chobits-onboard-display").fill("Alice")
+            with page.expect_response(lambda r: r.url.endswith("/fed/v1/users/map") and r.request.method == "POST") as mapped:
+                page.locator(".cb-auth-screen button[type=submit]").click()
+            assert mapped.value.status == 200, mapped.value.status
+            address = mapped.value.json()["address"]
+            assert address.startswith("alice@test-site~"), address
+            page.locator(".cb-auth-screen").wait_for(state="detached")
+            for headers in [{}, {"X-Auth-Subject": "someone-else", "X-Auth-Issuer": "untrusted",
+                                 "X-Auth-Request-User": "someone-else", "X-Chobits-Actor": "mallory@test-site"}]:
+                response = context.request.get(bootstrap, headers=headers, max_redirects=0)
+                assert response.status == 200, response.status
+                assert response.json()["viewer"] == address, "Proxy changed the authenticated identity"
+
+            # Persist through the real ingress, then require the rendered client to find the thread.
+            created = context.request.post("https://${domain}/fed/v1/threads", data={
+                "title": "Passkey integration check", "body": "First authenticated post",
+            })
+            assert created.ok, created.status
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_text("Passkey integration check", exact=True).first.wait_for(state="visible")
         except Exception:
             dump_debug(page, "LOGIN_FAIL")
             raise
@@ -593,7 +605,7 @@ EOF
     site.succeed("chobits status --json | jq -e '.healthy'")
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/health").strip() == "200"
     tcp_studio = site.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap").strip()
-    assert tcp_studio != "200", f"Expected non-200 on worker TCP listener, got {tcp_studio}"
+    assert tcp_studio == "404", f"Expected 404 on worker TCP listener, got {tcp_studio}"
 
     assert site.succeed("stat -c '%a %U:%G' /run/chobits/proxy").strip() == "2750 chobits:chobits-proxy"
     assert site.succeed("stat -c '%a' /run/chobits/proxy/http.sock").strip() == "660"
@@ -638,6 +650,6 @@ EOF
         "python3 ${createResetUrlScript} ${lib.escapeShellArg idmAdminPassword} alice"
     ).strip()
     assert reset_url.startswith("https://${idpDomain}/ui/reset?token="), reset_url
-    site.succeed(f"HOME=/root PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 python3 ${webauthnScript} '{reset_url}'")
+    site.succeed(f"HOME=/root NODE_EXTRA_CA_CERTS=/run/pebble-root.pem PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 python3 ${webauthnScript} '{reset_url}'")
   '';
 }

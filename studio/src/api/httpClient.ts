@@ -58,13 +58,19 @@ import {
   normalizeCreatePostResponse,
   normalizeCreateProjectResponse,
   normalizeCreateThreadResponse,
+  normalizeFuseCommitResult,
+  normalizeFuseDraft,
   normalizeInvitationEnvelope,
   normalizeListInvitationsResponse,
   normalizeListPostsResponse,
+  normalizePostFromWire,
   normalizeStudioBootstrap,
+  normalizeSummaryMutationResult,
   normalizeThread,
   toWireAttachments,
+  type FuseCommitResult,
   type NormalizedCreatePostResponse,
+  type SummaryMutationResult,
 } from './wireAdapters';
 
 export class ApiError extends Error {
@@ -223,11 +229,15 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return parsedRes;
 }
 
-function createIdempotencyKey(): string {
+export function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
   return `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function withIdempotencyKey(idempotencyKey?: string): RequestInit | undefined {
+  return idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined;
 }
 
 const send = <T>(method: string, path: string, body?: unknown, init?: RequestInit): Promise<T> =>
@@ -376,6 +386,7 @@ export const apiCreateThread = async (input: {
   spawnAgent?: SpawnAgentInput;
   attachments?: Attachment[];
   secretLeaseIds?: string[];
+  idempotencyKey?: string;
 }) => {
   const { attachRefs, attachments } = toWireAttachments(input.attachments);
   const body = {
@@ -388,11 +399,15 @@ export const apiCreateThread = async (input: {
     ...(attachRefs.length > 0 ? { attachRefs } : {}),
     ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
   };
-  return normalizeCreateThreadResponse(await post<unknown>('/fed/v1/threads', body));
+  return normalizeCreateThreadResponse(
+    await post<unknown>('/fed/v1/threads', body, withIdempotencyKey(input.idempotencyKey)),
+  );
 };
 
-export const apiGetThread = async (threadId: string): Promise<Thread> =>
-  normalizeThread(await get<unknown>(`/fed/v1/threads/${enc(threadId)}`));
+export const apiGetThread = async (threadId: string, options?: { includeFolded?: boolean }): Promise<Thread> => {
+  const qs = options?.includeFolded ? '?include_folded=true' : '';
+  return normalizeThread(await get<unknown>(`/fed/v1/threads/${enc(threadId)}${qs}`));
+};
 
 export const apiUpdateThread = async (
   threadId: string,
@@ -400,14 +415,41 @@ export const apiUpdateThread = async (
 ): Promise<Thread> =>
   normalizeThread(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}`, p));
 
-export const apiPinThread = async (threadId: string): Promise<Thread> =>
-  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/pin`));
-export const apiUnpinThread = async (threadId: string): Promise<Thread> =>
-  normalizeThread(await del<unknown>(`/fed/v1/threads/${enc(threadId)}/pin`));
+export const apiPinThread = (threadId: string): Promise<{ pinned: boolean }> =>
+  put<{ pinned: boolean }>(`/fed/v1/threads/${enc(threadId)}/pin`);
+export const apiUnpinThread = (threadId: string): Promise<{ pinned: boolean }> =>
+  del<{ pinned: boolean }>(`/fed/v1/threads/${enc(threadId)}/pin`);
 
-export const apiListThreadPosts = async (threadId: string, options?: { includeFolded?: boolean }): Promise<{ posts: ThreadPostItem[] }> => {
-  const qs = options?.includeFolded ? '?include_folded=true' : '';
-  return normalizeListPostsResponse(await get<unknown>(`/fed/v1/threads/${enc(threadId)}/posts${qs}`));
+export const apiListThreadPosts = async (
+  threadId: string,
+  options?: { before?: number; limit?: number; includeFolded?: boolean },
+): Promise<{ posts: ThreadPostItem[] }> => {
+  const params = new URLSearchParams();
+  if (typeof options?.before === 'number') params.set('before', String(options.before));
+  if (typeof options?.limit === 'number') params.set('limit', String(options.limit));
+  if (options?.includeFolded) params.set('include_folded', 'true');
+  const qs = params.toString();
+  return normalizeListPostsResponse(await get<unknown>(`/fed/v1/threads/${enc(threadId)}/posts${qs ? `?${qs}` : ''}`));
+};
+
+export const apiGetThreadPost = async (
+  threadId: string,
+  seq: number,
+  options?: { chain?: boolean; replies?: boolean; includeFolded?: boolean },
+): Promise<{ post: ThreadPostItem; chain: ThreadPostItem[]; replies: ThreadPostItem[] }> => {
+  const params = new URLSearchParams();
+  if (options?.chain) params.set('chain', 'true');
+  if (options?.replies) params.set('replies', 'true');
+  if (options?.includeFolded) params.set('include_folded', 'true');
+  const qs = params.toString();
+  const raw = await get<{ post?: unknown; chain?: unknown[]; replies?: unknown[] }>(
+    `/fed/v1/threads/${enc(threadId)}/posts/${seq}${qs ? `?${qs}` : ''}`,
+  );
+  return {
+    post: normalizePostFromWire(raw.post),
+    chain: Array.isArray(raw.chain) ? raw.chain.map(normalizePostFromWire) : [],
+    replies: Array.isArray(raw.replies) ? raw.replies.map(normalizePostFromWire) : [],
+  };
 };
 
 export const apiCreatePost = async (
@@ -418,6 +460,7 @@ export const apiCreatePost = async (
     attachments?: Attachment[];
     skippedTargets?: string[];
     secretLeaseIds?: string[];
+    idempotencyKey?: string;
   },
 ): Promise<NormalizedCreatePostResponse> => {
   const { attachRefs, attachments } = toWireAttachments(input.attachments);
@@ -430,45 +473,62 @@ export const apiCreatePost = async (
     ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
   };
   return normalizeCreatePostResponse(
-    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/posts`, payload),
+    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/posts`, payload, withIdempotencyKey(input.idempotencyKey)),
   );
 };
 
-export const apiSetThreadSummaryAgent = async (threadId: string, agentAddress: string | null): Promise<Thread> =>
-  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary-agent`, { summaryAgent: agentAddress }));
+export const apiSetThreadSummaryAgent = async (threadId: string, agentAddress: string | null): Promise<SummaryMutationResult> =>
+  normalizeSummaryMutationResult(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary-agent`, { summaryAgent: agentAddress }));
 
-export const apiRefreshThreadSummary = async (threadId: string): Promise<Thread> =>
-  normalizeThread(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/summary/refresh`));
+export const apiRefreshThreadSummary = async (threadId: string): Promise<SummaryMutationResult> =>
+  normalizeSummaryMutationResult(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/summary/refresh`));
 
-export const apiUpdateThreadSummary = async (threadId: string, summary: string): Promise<Thread> =>
-  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary`, { summary }));
+export const apiUpdateThreadSummary = async (threadId: string, summary: string): Promise<SummaryMutationResult> =>
+  normalizeSummaryMutationResult(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary`, { summary }));
 
-export const apiCreateFuseDraft = (
+export const apiListFuseDrafts = async (threadId: string): Promise<ThreadFuseDraft[]> => {
+  const raw = await get<unknown[]>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts`);
+  return Array.isArray(raw) ? raw.map(normalizeFuseDraft) : [];
+};
+
+export const apiCreateFuseDraft = async (
   threadId: string,
-  input: { sourceSeqs: number[]; agentAddress?: string | null; instruction?: string },
-) => post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts`, input);
+  input: { sourceSeqs: number[]; agentAddress?: string | null; draftMarkdown?: string; instruction?: string },
+): Promise<ThreadFuseDraft> =>
+  normalizeFuseDraft(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts`, input));
 
-export const apiUpdateFuseDraft = (
+export const apiUpdateFuseDraft = async (
   threadId: string,
   draftId: string,
-  input: { draftMarkdown?: string; comments?: FuseReviewComment[] },
-) => patch<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`, input);
+  input: { draftMarkdown?: string; comments?: FuseReviewComment[]; expectedVersion: number },
+): Promise<ThreadFuseDraft> =>
+  normalizeFuseDraft(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`, input));
 
-export const apiReviseFuseDraft = (
+export const apiReviseFuseDraft = async (
   threadId: string,
   draftId: string,
-  input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null },
-) => post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/revise`, input);
+  input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null; expectedVersion: number },
+): Promise<ThreadFuseDraft> =>
+  normalizeFuseDraft(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/revise`, input));
 
 export const apiCommitFuseDraft = async (
   threadId: string,
   draftId: string,
-  input?: { draftMarkdown?: string },
-): Promise<Thread> =>
-  normalizeThread(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`, input ?? {}));
+  input: { draftMarkdown?: string; expectedVersion: number; idempotencyKey?: string },
+): Promise<FuseCommitResult> =>
+  normalizeFuseCommitResult(
+    await post<unknown>(
+      `/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`,
+      {
+        ...(input.draftMarkdown !== undefined ? { draftMarkdown: input.draftMarkdown } : {}),
+        expectedVersion: input.expectedVersion,
+      },
+      withIdempotencyKey(input.idempotencyKey),
+    ),
+  );
 
-export const apiDiscardFuseDraft = (threadId: string, draftId: string) =>
-  post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/discard`);
+export const apiDiscardFuseDraft = async (threadId: string, draftId: string): Promise<ThreadFuseDraft> =>
+  normalizeFuseDraft(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/discard`));
 
 export const apiUpsertThreadParticipant = async (
   threadId: string,
@@ -580,12 +640,12 @@ export function apiGetTurnActivities(
 export const apiSteerStudioRun = (
   threadId: string,
   runId: string,
-  instruction: string,
-  options?: { postSeq?: number },
+  reason: string,
+  { postSeq }: { postSeq: number },
 ) =>
   post<unknown>(`/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/steer`, {
-    instruction,
-    ...(typeof options?.postSeq === 'number' ? { postSeq: options.postSeq, post_seq: options.postSeq } : {}),
+    postSeq,
+    ...(reason ? { reason } : {}),
   });
 
 export const apiCancelStudioRun = (threadId: string, runId: string, reason?: string) =>

@@ -1,6 +1,7 @@
 {
   lib,
   rustPlatform,
+  git,
   python3,
   zstd,
 }:
@@ -22,6 +23,7 @@ rustPlatform.buildRustPackage {
 
   doCheck = true;
   nativeCheckInputs = [
+    git
     python3
     zstd
   ];

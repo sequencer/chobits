@@ -12,7 +12,7 @@ use crate::federation::types::{
 };
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
@@ -45,12 +45,17 @@ struct OutboxRow {
 
 impl FederationEngine {
     /// Enqueue a signed v3 peer thread operation inside the caller's write transaction.
+    /// Verifies v3 peer capability support before persisting deliverable non-revocation ops (R18, S §8.3).
     pub(crate) async fn enqueue_peer_op_tx(
         &self,
         tx: &mut SqliteConnection,
         path: &str,
         op: ThreadOpPayload,
     ) -> FedResult<SignedThreadOp> {
+        if path != "/threads/changes" {
+            self.require_peer_supports_v3_tx(tx, &op.destination_site)
+                .await?;
+        }
         let signed = self.identity.sign_thread_op(op)?;
         let op_json = to_json(&signed)?;
         let now_ms = dt_to_ms(Utc::now());
@@ -83,6 +88,9 @@ impl FederationEngine {
         signed: &SignedThreadOp,
     ) -> FedResult<SignedThreadReceipt> {
         let dest = &signed.payload.destination_site;
+        if path != "/threads/changes" {
+            self.require_peer_supports_v3(dest).await?;
+        }
         let peer = self.require_pinned_peer(dest).await?;
         if peer.blocked {
             return Err(FedError::Forbidden(format!("Peer site '{dest}' is blocked")));
@@ -106,8 +114,22 @@ impl FederationEngine {
             .map_err(|e| FedError::Unavailable(format!("Peer request to {url} failed: {e}")))?;
 
         let status = resp.status();
-        let body_text = resp.text().await.map_err(|e| {
+        // Stream-read peer response with a strict 32 MiB byte cap to avoid unbounded allocation (R19).
+        const MAX_PEER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+        let mut resp = resp;
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             FedError::Unavailable(format!("Failed reading receipt from {url}: {e}"))
+        })? {
+            if buf.len().saturating_add(chunk.len()) > MAX_PEER_RESPONSE_BYTES {
+                return Err(FedError::BadRequest(format!(
+                    "Peer response from {url} exceeded {MAX_PEER_RESPONSE_BYTES} byte limit"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body_text = String::from_utf8(buf).map_err(|e| {
+            FedError::BadRequest(format!("Peer receipt from {url} is not valid UTF-8: {e}"))
         })?;
 
         if !status.is_success() {
@@ -180,10 +202,10 @@ impl FederationEngine {
         .fetch_all(self.db.pool())
         .await?;
 
-        let mut delivered = 0usize;
-        let mut retried = 0usize;
-        let mut failed = 0usize;
-
+        // Group ready outbox items by (destination_site, home_site, thread_id) to preserve
+        // strict per-thread FIFO order while dispatching independent groups concurrently (R19).
+        let mut groups: std::collections::BTreeMap<(String, String, String), Vec<OutboxRow>> =
+            std::collections::BTreeMap::new();
         for row in rows {
             let item = OutboxRow {
                 id: parse_uuid(&row.try_get::<String, _>("id")?)?,
@@ -195,107 +217,169 @@ impl FederationEngine {
                 signed_op_json: row.try_get("signed_op_json")?,
                 attempts: row.try_get("attempts")?,
             };
+            let key = (
+                item.destination_site.clone(),
+                item.home_site.clone(),
+                item.thread_id.clone(),
+            );
+            groups.entry(key).or_default().push(item);
+        }
 
-            if item.destination_site == self.site_id() {
-                let mut conn = self.db.pool().acquire().await?;
-                self.mark_outbox_failed(&mut conn, item.id, "refusing loopback outbox item")
-                    .await?;
-                failed += 1;
-                continue;
-            }
-
-            let signed: SignedThreadOp = match serde_json::from_str(&item.signed_op_json) {
-                Ok(s) => s,
-                Err(e) => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.mark_outbox_failed(&mut conn, item.id, &format!("invalid json: {e}"))
-                        .await?;
-                    failed += 1;
-                    continue;
-                }
-            };
-
-            match self.send_signed_peer_op(&item.path, &signed).await {
-                Ok(receipt) if receipt.payload.status == "pending" => {
-                    // Signed "pending" means queued at peer, NOT committed: retain operation_id & retry (Finding 27).
-                    let receipt_json = to_json(&receipt)?;
-                    let mut tx = self.db.begin_write().await?;
-                    sqlx::query(
-                        "UPDATE peer_outbox SET receipt_json = $2, updated_at = $3 WHERE id = $1",
-                    )
-                    .bind(item.id.to_string())
-                    .bind(&receipt_json)
-                    .bind(dt_to_ms(Utc::now()))
-                    .execute(&mut *tx)
-                    .await?;
-                    self.schedule_outbox_retry(&mut *tx, item.id, item.attempts, "peer receipt status=pending")
-                        .await?;
-                    tx.commit().await?;
-                    retried += 1;
-                }
-                Ok(receipt) if receipt.payload.status == "rejected" => {
-                    let receipt_json = to_json(&receipt)?;
-                    let msg = receipt
-                        .payload
-                        .result
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("rejected by peer")
-                        .to_owned();
-                    let mut tx = self.db.begin_write().await?;
-                    sqlx::query(
-                        "UPDATE peer_outbox SET status = 'failed_permanent', receipt_json = $2, last_error = $3, updated_at = $4 WHERE id = $1",
-                    )
-                    .bind(item.id.to_string())
-                    .bind(&receipt_json)
-                    .bind(&msg)
-                    .bind(dt_to_ms(Utc::now()))
-                    .execute(&mut *tx)
-                    .await?;
-                    let needs_admit = self
-                        .apply_outbox_receipt_tx(&mut *tx, &item, &signed.payload, &receipt)
-                        .await?;
-                    tx.commit().await?;
-                    if needs_admit {
-                        self.notify_wake_admission();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (_key, group_items) in groups {
+            let eng = self.clone();
+            let sem_c = sem.clone();
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let mut g_delivered = 0usize;
+                let mut g_retried = 0usize;
+                let mut g_failed = 0usize;
+                for item in group_items {
+                    if item.destination_site == eng.site_id() {
+                        if let Ok(mut conn) = eng.db.pool().acquire().await {
+                            let _ = eng
+                                .mark_outbox_failed(&mut conn, item.id, "refusing loopback outbox item")
+                                .await;
+                        }
+                        g_failed += 1;
+                        continue;
                     }
-                    failed += 1;
-                }
-                Ok(receipt) => {
-                    let receipt_json = to_json(&receipt)?;
-                    let mut tx = self.db.begin_write().await?;
-                    self.mark_outbox_delivered(&mut *tx, item.id, &receipt_json)
-                        .await?;
-                    let needs_admit = self
-                        .apply_outbox_receipt_tx(&mut *tx, &item, &signed.payload, &receipt)
-                        .await?;
-                    tx.commit().await?;
-                    if needs_admit {
-                        self.notify_wake_admission();
+                    let signed: SignedThreadOp = match serde_json::from_str(&item.signed_op_json) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if let Ok(mut conn) = eng.db.pool().acquire().await {
+                                let _ = eng
+                                    .mark_outbox_failed(&mut conn, item.id, &format!("invalid json: {e}"))
+                                    .await;
+                            }
+                            g_failed += 1;
+                            continue;
+                        }
+                    };
+                    match eng.send_signed_peer_op(&item.path, &signed).await {
+                        Ok(receipt) if receipt.payload.status == "pending" => {
+                            let Ok(receipt_json) = to_json(&receipt) else {
+                                g_retried += 1;
+                                break;
+                            };
+                            if let Ok(mut tx) = eng.db.begin_write().await {
+                                let _ = sqlx::query(
+                                    "UPDATE peer_outbox SET receipt_json = $2, updated_at = $3 WHERE id = $1",
+                                )
+                                .bind(item.id.to_string())
+                                .bind(&receipt_json)
+                                .bind(dt_to_ms(Utc::now()))
+                                .execute(&mut *tx)
+                                .await;
+                                let _ = eng
+                                    .schedule_outbox_retry(&mut *tx, item.id, item.attempts, "peer receipt status=pending")
+                                    .await;
+                                let _ = tx.commit().await;
+                            }
+                            g_retried += 1;
+                            // Preserve per-thread FIFO: pause remaining ops for this thread until committed.
+                            break;
+                        }
+                        Ok(receipt) if receipt.payload.status == "rejected" => {
+                            let Ok(receipt_json) = to_json(&receipt) else {
+                                g_failed += 1;
+                                continue;
+                            };
+                            let msg = receipt
+                                .payload
+                                .result
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("rejected by peer")
+                                .to_owned();
+                            if let Ok(mut tx) = eng.db.begin_write().await {
+                                let _ = sqlx::query(
+                                    "UPDATE peer_outbox SET status = 'failed_permanent', receipt_json = $2, last_error = $3, updated_at = $4 WHERE id = $1",
+                                )
+                                .bind(item.id.to_string())
+                                .bind(&receipt_json)
+                                .bind(&msg)
+                                .bind(dt_to_ms(Utc::now()))
+                                .execute(&mut *tx)
+                                .await;
+                                let needs_admit = eng
+                                    .apply_outbox_receipt_tx(&mut *tx, &item, &signed.payload, &receipt)
+                                    .await
+                                    .unwrap_or(false);
+                                let _ = tx.commit().await;
+                                if needs_admit {
+                                    eng.notify_wake_admission();
+                                }
+                            }
+                            g_failed += 1;
+                        }
+                        Ok(receipt) => {
+                            let Ok(receipt_json) = to_json(&receipt) else {
+                                g_delivered += 1;
+                                continue;
+                            };
+                            if let Ok(mut tx) = eng.db.begin_write().await {
+                                let _ = eng
+                                    .mark_outbox_delivered(&mut *tx, item.id, &receipt_json)
+                                    .await;
+                                let needs_admit = eng
+                                    .apply_outbox_receipt_tx(&mut *tx, &item, &signed.payload, &receipt)
+                                    .await
+                                    .unwrap_or(false);
+                                let _ = tx.commit().await;
+                                if needs_admit {
+                                    eng.notify_wake_admission();
+                                }
+                            }
+                            g_delivered += 1;
+                        }
+                        Err(FedError::BadRequest(msg))
+                        | Err(FedError::Forbidden(msg))
+                        | Err(FedError::Unauthorized(msg)) => {
+                            if let Ok(mut tx) = eng.db.begin_write().await {
+                                let _ = eng.mark_outbox_failed(&mut *tx, item.id, &msg).await;
+                                let _ = eng
+                                    .mark_pending_submission_rejected_tx(&mut *tx, item.operation_id, &msg)
+                                    .await;
+                                let _ = tx.commit().await;
+                            }
+                            g_failed += 1;
+                        }
+                        Err(FedError::Conflict { message, .. }) => {
+                            if let Ok(mut tx) = eng.db.begin_write().await {
+                                let _ = eng.mark_outbox_failed(&mut *tx, item.id, &message).await;
+                                let _ = eng
+                                    .mark_pending_submission_rejected_tx(&mut *tx, item.operation_id, &message)
+                                    .await;
+                                let _ = tx.commit().await;
+                            }
+                            g_failed += 1;
+                        }
+                        Err(err) => {
+                            if let Ok(mut conn) = eng.db.pool().acquire().await {
+                                let _ = eng
+                                    .schedule_outbox_retry(&mut conn, item.id, item.attempts, &err.to_string())
+                                    .await;
+                            }
+                            g_retried += 1;
+                            // Preserve per-thread FIFO order when a transient delivery error hits.
+                            break;
+                        }
                     }
-                    delivered += 1;
                 }
-                Err(FedError::BadRequest(msg))
-                | Err(FedError::Forbidden(msg))
-                | Err(FedError::Unauthorized(msg)) => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.mark_outbox_failed(&mut conn, item.id, &msg).await?;
-                    failed += 1;
-                }
-                Err(FedError::Conflict { message, .. }) => {
-                    let mut tx = self.db.begin_write().await?;
-                    self.mark_outbox_failed(&mut *tx, item.id, &message).await?;
-                    self.mark_pending_submission_rejected_tx(&mut *tx, item.operation_id, &message)
-                        .await?;
-                    tx.commit().await?;
-                    failed += 1;
-                }
-                Err(err) => {
-                    let mut conn = self.db.pool().acquire().await?;
-                    self.schedule_outbox_retry(&mut conn, item.id, item.attempts, &err.to_string())
-                        .await?;
-                    retried += 1;
-                }
+                (g_delivered, g_retried, g_failed)
+            });
+        }
+
+        let mut delivered = 0usize;
+        let mut retried = 0usize;
+        let mut failed = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((d, r, f)) = res {
+                delivered += d;
+                retried += r;
+                failed += f;
             }
         }
 
@@ -328,6 +412,18 @@ impl FederationEngine {
             .bind(&now_str)
             .execute(&mut *tx)
             .await?;
+
+            // Settle any local idempotency_keys row waiting on this peer operation (R12, S §4.4).
+            let settled_resp = json!({
+                "operationId": item.operation_id.to_string(),
+                "homeSite": item.home_site,
+                "status": "committed",
+                "revision": receipt.payload.revision,
+                "seq": committed_seq,
+                "result": receipt.payload.result,
+            });
+            self.settle_idempotency_key_tx(&mut *tx, item.operation_id, 200, &settled_resp)
+                .await?;
 
             // Reconcile /threads/decide invitation receipts.
             if op.kind == "decide"
@@ -554,6 +650,27 @@ impl FederationEngine {
         Ok(needs_admit)
     }
 
+    pub(crate) async fn settle_idempotency_key_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        operation_id: Uuid,
+        status_code: i64,
+        response_json: &Value,
+    ) -> FedResult<()> {
+        sqlx::query(
+            "UPDATE idempotency_keys
+             SET status_code = $3, response_json = $4
+             WHERE site_id = $1 AND peer_operation_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(operation_id.to_string())
+        .bind(status_code)
+        .bind(to_json(response_json)?)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+
     async fn mark_pending_submission_rejected_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -572,6 +689,13 @@ impl FederationEngine {
         .bind(&now_str)
         .execute(&mut *tx)
         .await?;
+        let rej_resp = json!({
+            "operationId": operation_id.to_string(),
+            "status": "rejected",
+            "error": err_msg,
+        });
+        self.settle_idempotency_key_tx(tx, operation_id, 409, &rej_resp)
+            .await?;
         Ok(())
     }
 

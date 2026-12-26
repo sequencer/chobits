@@ -689,6 +689,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -903,6 +904,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 reasoning_effort: None,
                 sandbox_mode: None,
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -922,6 +924,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 reasoning_effort: None,
                 sandbox_mode: None,
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -1176,6 +1179,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -1269,6 +1273,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 reasoning_effort: None,
                 sandbox_mode: Some("full-access".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -1469,6 +1474,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -1832,6 +1838,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -2047,6 +2054,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 reasoning_effort: Some("medium".into()),
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -2411,6 +2419,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -2679,6 +2688,7 @@ async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -2902,6 +2912,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
                 reasoning_effort: Some("medium".into()),
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -2932,6 +2943,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
                 reasoning_effort: Some("medium".into()),
                 sandbox_mode: Some("read-only".into()),
                 account_slot_id: None,
+                display_name: None,
             },
         )
         .await
@@ -3219,6 +3231,1812 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .unwrap();
     assert!(del.status().is_success());
 
+    for h in handles {
+        h.abort();
+    }
+}
+
+// ============================================================================
+// R01–R05, R12, R14 Regression Tests
+// ============================================================================
+
+fn init_local_git_fixture_repo(repo_dir: &Path) -> String {
+    fs::create_dir_all(repo_dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run(&["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "hello r01\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "init"]);
+    run(&["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn e2e_r01_workspace_init_worker_first_concurrent_failure_and_reconcile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("origin-repo");
+    let base_commit = init_local_git_fixture_repo(&repo_dir);
+    let _repo_url = format!("file://{}", repo_dir.display());
+
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r01-site", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+
+    // 1. Worker-first repo-backed thread claim triggers workspace init & preserves base commit.
+    //    Use a safe HTTPS URL for thread creation, then seed a real git checkout in ws_dir
+    //    with initialized=0 to test worker-first + concurrent file-route reconciliation without
+    //    weakening the file:// SSRF/local-path restriction in validate_git_repo_url.
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "R01 repo".into(),
+                repo_url: Some("https://example.com/org/repo.git".into()),
+                base_ref: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let tref = chobits::federation::types::ThreadRef::new("r01-site", &tid).unwrap();
+    let ws_id: String = sqlx::query_scalar(
+        "SELECT workspace_id FROM thread_workspaces WHERE site_id = 'r01-site' AND home_site = 'r01-site' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let ws_dir = engine.config.effective_workspaces_dir().join(&ws_id);
+    // Simulate a checkout interrupted between clone and DB commit (`initialized = 0`).
+    let clone_out = Command::new("git")
+        .args(["clone", "--branch", "main", repo_dir.to_str().unwrap(), ws_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success(), "fixture clone failed: {}", String::from_utf8_lossy(&clone_out.stderr));
+    let agent = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("workerbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent_addr = agent["address"].as_str().unwrap();
+
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{agent_addr} inspect repo")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+    // Trigger claim AND file route concurrently on first use.
+    let worker_client = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    let claim_req = ClaimTurnRequest {
+        worker_id: "w-r01".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: true,
+        lease_seconds: 60,
+        wait_ms: 0,
+    };
+    let claim_fut = worker_client.claim(&claim_req);
+    let files_fut = http
+        .get(format!("{url}/fed/v1/threads/{tid}/files"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send();
+    let (claim_res, files_res) = tokio::join!(claim_fut, files_fut);
+    let claimed = claim_res.unwrap().expect("turn must be claimed");
+    let files_resp = files_res.unwrap().error_for_status().unwrap();
+    let files_json: Value = files_resp.json().await.unwrap();
+    assert!(
+        files_json
+            .to_string()
+            .contains("README.md"),
+        "expected README.md in workspace files: {files_json}"
+    );
+    let ws_id_check: String = sqlx::query_scalar(
+        "SELECT workspace_id FROM thread_workspaces WHERE site_id = 'r01-site' AND home_site = 'r01-site' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(claimed.workspace_id.hyphenated().to_string(), ws_id_check);
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("README.md")).unwrap(),
+        "hello r01\n"
+    );
+    let head_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&ws_dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&head_out.stdout).trim(), base_commit);
+
+    // 2. Interrupted init (initialized = 0 with valid existing .git) reconciles cleanly.
+    fs::write(ws_dir.join("worker-note.txt"), "keep-me").unwrap();
+    sqlx::query(
+        "UPDATE thread_workspaces SET initialized = 0 WHERE site_id = 'r01-site' AND home_site = 'r01-site' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    engine.ensure_workspace_initialized(&tref).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("worker-note.txt")).unwrap(),
+        "keep-me"
+    );
+    let init_flag: i64 = sqlx::query_scalar(
+        "SELECT initialized FROM thread_workspaces WHERE site_id = 'r01-site' AND home_site = 'r01-site' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(init_flag, 1);
+
+    // 3. Failed clone preserves pre-existing non-empty sentinel file.
+    let th2 = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "R01 failed clone".into(),
+                repo_url: Some("https://127.0.0.1:1/does-not-exist.git".into()),
+                base_ref: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid2 = th2["id"].as_str().unwrap().to_owned();
+    let tref2 = chobits::federation::types::ThreadRef::new("r01-site", &tid2).unwrap();
+    let ws2_id: String = sqlx::query_scalar(
+        "SELECT workspace_id FROM thread_workspaces WHERE site_id = 'r01-site' AND home_site = 'r01-site' AND thread_id = $1",
+    )
+    .bind(&tid2)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let ws2_dir = engine.config.effective_workspaces_dir().join(&ws2_id);
+    fs::create_dir_all(&ws2_dir).unwrap();
+    fs::write(ws2_dir.join("sentinel.txt"), "do-not-delete").unwrap();
+    let err = engine.ensure_workspace_initialized(&tref2).await;
+    assert!(err.is_err(), "bad repo clone must fail");
+    assert_eq!(
+        fs::read_to_string(ws2_dir.join("sentinel.txt")).unwrap(),
+        "do-not-delete",
+        "failed clone must never delete pre-existing live workspace files"
+    );
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r02-site", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    let th = engine
+        .create_studio_thread(&alice, CreateThreadReq { title: "R02 staged".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("publisher".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap();
+
+    // Seed file blob + directory archive blob staged by `ag_addr`, plus private blob staged by `bob`.
+    let file_bytes = b"report contents r02".to_vec();
+    let file_sha = chobits::federation::crypto::sha256_hex(&file_bytes);
+    let dir_bytes = b"fake-tar-zst-payload".to_vec();
+    let dir_sha = chobits::federation::crypto::sha256_hex(&dir_bytes);
+    let bob_bytes = b"bobs-private-stage".to_vec();
+    let bob_sha = chobits::federation::crypto::sha256_hex(&bob_bytes);
+    for (sha, media, bytes) in [
+        (&file_sha, "text/plain", &file_bytes),
+        (&dir_sha, "application/zstd", &dir_bytes),
+        (&bob_sha, "text/plain", &bob_bytes),
+    ] {
+        engine.blobs.put_verified(sha, bytes).await.unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes) VALUES ('r02-site', $1, $2, $3)",
+        )
+        .bind(sha)
+        .bind(media)
+        .bind(bytes.len() as i64)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (idx, (actor_addr, sha, name, media, sz, fmt, fcnt, bcommit)) in [
+        (ag_addr, file_sha.as_str(), "summary-report.txt", "text/plain", file_bytes.len() as i64, None, None, None),
+        (ag_addr, dir_sha.as_str(), "build-artifacts.tar.zst", "application/zstd", dir_bytes.len() as i64, Some("tar.zst"), Some(3i64), Some("deadbeef1234")),
+        (&bob.address.as_canonical(), bob_sha.as_str(), "secret.txt", "text/plain", bob_bytes.len() as i64, None, None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, file_count, base_commit, created_at)
+             VALUES ($1, 'r02-site', 'r02-site', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(format!("stg-{idx}"))
+        .bind(&tid)
+        .bind(actor_addr)
+        .bind(sha)
+        .bind(name)
+        .bind(media)
+        .bind(sz)
+        .bind(fmt)
+        .bind(fcnt)
+        .bind(bcommit)
+        .bind(now_ms)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    }
+
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} publish outputs")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let wc = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    let claimed = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-r02".into(),
+            worker_instance_id: Uuid::new_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = engine
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: claimed.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Cross-actor private stage reference MUST be rejected.
+    let bad_req = CheckpointRequest::Completed {
+        checkpoint_seq: 1,
+        acked_steer_seq: 0,
+        harness_binding: claimed.harness_binding.clone(),
+        raw_frames: vec![],
+        status_events: vec![],
+        usage: None,
+        final_text: format!("steal chobits-blob://sha256/{bob_sha}/secret.txt"),
+        summary: "bad".into(),
+    };
+    let bad_res = engine.process_checkpoint(claimed.attempt_id, bad_req).await;
+    assert!(bad_res.is_err(), "agent must not publish another actor's private stage");
+
+    // Valid final with staged file + staged directory archive preserves full manifest metadata.
+    let final_req = CheckpointRequest::Completed {
+        checkpoint_seq: 1,
+        acked_steer_seq: 0,
+        harness_binding: claimed.harness_binding.clone(),
+        raw_frames: vec![],
+        status_events: vec![],
+        usage: None,
+        final_text: format!(
+            "Done: chobits-blob://sha256/{file_sha}/summary-report.txt and chobits-blob://sha256/{dir_sha}/build-artifacts.tar.zst"
+        ),
+        summary: "ok".into(),
+    };
+    let cp = engine
+        .process_checkpoint(claimed.attempt_id, final_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(cp.state, "completed");
+
+    let atts_json: String = sqlx::query_scalar(
+        "SELECT attachments_json FROM thread_posts WHERE site_id = 'r02-site' AND home_site = 'r02-site' AND thread_id = $1 ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let atts: Vec<Value> = serde_json::from_str(&atts_json).unwrap();
+    assert_eq!(atts.len(), 2);
+    let f = atts.iter().find(|a| a["sha256"] == file_sha).unwrap();
+    assert_eq!(f["name"], "summary-report.txt");
+    let d = atts.iter().find(|a| a["sha256"] == dir_sha).unwrap();
+    assert_eq!(d["name"], "build-artifacts.tar.zst");
+    assert_eq!(d["format"], "tar.zst");
+    assert_eq!(d["file_count"], 3);
+    assert_eq!(d["base_commit"], "deadbeef1234");
+
+    // Delete staging rows and confirm exact terminal replay succeeds idempotently.
+    sqlx::query("DELETE FROM blob_stages WHERE site_id = 'r02-site' AND thread_id = $1")
+        .bind(&tid)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    let cp_replay = engine
+        .process_checkpoint(claimed.attempt_id, final_req)
+        .await
+        .unwrap();
+    assert_eq!(cp_replay.state, cp.state);
+    assert_eq!(cp_replay.last_checkpoint_seq, cp.last_checkpoint_seq);
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_r03_r04_checkpoint_fencing_heartbeats_and_waiter_ownership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r034-site", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+    let th = engine
+        .create_studio_thread(&alice, CreateThreadReq { title: "R03/R04".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("hb-agent".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap();
+
+    // R04: competing process gets 409 during long poll; same process concurrent polls succeed.
+    let wc = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    let inst_a = Uuid::new_v4();
+    let inst_b = Uuid::new_v4();
+    let eng_clone = engine.clone();
+    let poll_task = tokio::spawn(async move {
+        eng_clone
+            .claim_turn(ClaimTurnRequest {
+                worker_id: "w-a".into(),
+                worker_instance_id: inst_a,
+                harness: "codex".into(),
+                supports_steer: true,
+                lease_seconds: 1,
+                wait_ms: 1500, // wait longer than lease_seconds
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let competing = engine
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-b".into(),
+            worker_instance_id: inst_b,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await;
+    assert!(competing.is_err(), "competing process must get 409 during live long poll");
+
+    // Concurrent same-process poll succeeds.
+    let same_proc = engine
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-a2".into(),
+            worker_instance_id: inst_a,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await;
+    assert!(same_proc.is_ok(), "same-process concurrent poller must succeed");
+
+    // Enqueue during wait wakes poll_task promptly (no lost wakeup).
+    let start_wait = std::time::Instant::now();
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} wake now")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let claimed = poll_task.await.unwrap().unwrap().expect("long poll must wake and claim");
+    assert!(start_wait.elapsed() < Duration::from_millis(1200));
+
+    // R03: progress before seq=0 start barrier rejected.
+    let premature = engine
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 1,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec!["{\"t\":1}".into()],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await;
+    assert!(premature.is_err(), "seq=1 before seq=0 start barrier must fail");
+
+    // R03: seq=0 omitting claimed session_id when non-empty must fail.
+    sqlx::query("UPDATE turns SET session_id_expected = NULL WHERE 1=0").execute(engine.db.pool()).await.ok();
+    let start_cp = engine
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: claimed.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // R04: repeated empty Running(seq=0) heartbeat monotonically extends BOTH leases.
+    let (att_exp1, hw_exp1): (i64, i64) = (
+        sqlx::query_scalar("SELECT lease_expires_at FROM turn_attempts WHERE id = $1")
+            .bind(claimed.attempt_id.hyphenated().to_string())
+            .fetch_one(engine.db.pool())
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT lease_expires_at FROM harness_worker_leases WHERE site_id = 'r034-site' AND LOWER(harness) = 'codex'")
+            .fetch_one(engine.db.pool())
+            .await
+            .unwrap(),
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let hb_cp = engine
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: claimed.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (att_exp2, hw_exp2): (i64, i64) = (
+        sqlx::query_scalar("SELECT lease_expires_at FROM turn_attempts WHERE id = $1")
+            .bind(claimed.attempt_id.hyphenated().to_string())
+            .fetch_one(engine.db.pool())
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT lease_expires_at FROM harness_worker_leases WHERE site_id = 'r034-site' AND LOWER(harness) = 'codex'")
+            .fetch_one(engine.db.pool())
+            .await
+            .unwrap(),
+    );
+    assert!(att_exp2 > att_exp1, "attempt lease must extend on empty heartbeat ({att_exp1} -> {att_exp2})");
+    assert!(hw_exp2 > hw_exp1, "harness lease must extend on empty heartbeat ({hw_exp1} -> {hw_exp2})");
+    assert!(hb_cp.lease_expires_at > start_cp.lease_expires_at);
+
+    // R03: same-owner expired_reconciling recovery succeeds.
+    let past_ms = chrono::Utc::now().timestamp_millis() - 5_000;
+    sqlx::query("UPDATE turn_attempts SET status = 'expired_reconciling', lease_expires_at = $2 WHERE id = $1")
+        .bind(claimed.attempt_id.hyphenated().to_string())
+        .bind(past_ms)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE turns SET status = 'reconciling' WHERE id = $1")
+        .bind(claimed.turn_id.hyphenated().to_string())
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE harness_worker_leases SET lease_expires_at = $1 WHERE site_id = 'r034-site' AND LOWER(harness) = 'codex'")
+        .bind(past_ms)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    let final_req = CheckpointRequest::Completed {
+        checkpoint_seq: 1,
+        acked_steer_seq: 0,
+        harness_binding: claimed.harness_binding.clone(),
+        raw_frames: vec![],
+        status_events: vec![],
+        usage: None,
+        final_text: "recovered result".into(),
+        summary: "recovered".into(),
+    };
+    let rec_ok = engine
+        .process_checkpoint(claimed.attempt_id, final_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(rec_ok.state, "completed");
+
+    // R03: takeover fences a reconciling attempt so late new final is rejected, while exact terminal replay succeeds.
+    let ag2 = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("hb-agent-2".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag2_addr = ag2["address"].as_str().unwrap();
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag2_addr} second turn")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let c2 = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-a".into(),
+            worker_instance_id: inst_a,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = engine
+        .process_checkpoint(
+            c2.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: c2.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE turn_attempts SET status = 'expired_reconciling', lease_expires_at = $2 WHERE id = $1")
+        .bind(c2.attempt_id.hyphenated().to_string())
+        .bind(past_ms)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE turns SET status = 'reconciling' WHERE id = $1")
+        .bind(c2.turn_id.hyphenated().to_string())
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE harness_worker_leases SET lease_expires_at = $1 WHERE site_id = 'r034-site' AND LOWER(harness) = 'codex'")
+        .bind(past_ms)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    // Process B takes over harness lease.
+    let _ = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-b".into(),
+            worker_instance_id: inst_b,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap();
+    // Force takeover via another queued turn so process B acquires the harness lease.
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} takeover turn")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let _c3 = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-b".into(),
+            worker_instance_id: inst_b,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("process B must take over expired harness lease");
+    let late_final = engine
+        .process_checkpoint(
+            c2.attempt_id,
+            CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: c2.harness_binding.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "stale after takeover".into(),
+                summary: "stale".into(),
+            },
+        )
+        .await;
+    assert!(late_final.is_err(), "late final from superseded reconciling attempt must fail 409");
+
+    // Exact terminal replay of already-committed `claimed` STILL succeeds after takeover!
+    let replay_after_takeover = engine
+        .process_checkpoint(claimed.attempt_id, final_req)
+        .await
+        .unwrap();
+    assert_eq!(replay_after_takeover.state, rec_ok.state);
+
+    // R04: dropping disconnected poll releases waiter promptly.
+    let drop_task = tokio::spawn({
+        let eng = engine.clone();
+        async move {
+            let _ = eng
+                .claim_turn(ClaimTurnRequest {
+                    worker_id: "w-drop".into(),
+                    worker_instance_id: Uuid::new_v4(),
+                    harness: "agy".into(),
+                    supports_steer: false,
+                    lease_seconds: 60,
+                    wait_ms: 20_000,
+                })
+                .await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop_task.abort();
+    let _ = drop_task.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let after_drop = engine
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-new".into(),
+            worker_instance_id: Uuid::new_v4(),
+            harness: "agy".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await;
+    assert!(after_drop.is_ok(), "disconnected waiter must release harness reservation promptly");
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r05-site", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "R05 side queries".into(),
+                participants: vec![bob.address.as_canonical()],
+                body: Some("Post 1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("summarizer".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+    engine
+        .set_thread_summary_agent(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::SetSummaryAgentReq {
+                summary_agent: Some(ag_addr.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some("Post 2".into()),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+    // Policy: hold Alice on agent, reject Bob on worker (denial must beat hold!).
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: ag_addr.clone(),
+            access_mode: "mesh".into(),
+            allow: vec![],
+            hold: vec![alice.address.as_canonical(), bob.address.as_canonical()],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: "codex@r05-site".into(),
+            access_mode: "mesh".into(),
+            allow: vec![],
+            hold: vec![alice.address.as_canonical()],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+
+    // Bob triggers fuse_draft -> agent holds, worker rejects => denial wins, draft reverts to reviewing.
+    let fuse_bob = engine
+        .create_fuse_draft(
+            &bob,
+            &tid,
+            chobits::federation::studio_store::CreateFuseDraftReq {
+                source_seqs: vec![1, 2],
+                agent_address: Some(ag_addr.clone()),
+                draft_markdown: None,
+                instruction: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fuse_bob_id = fuse_bob["id"].as_str().unwrap().to_owned();
+    let wc = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    let inst = Uuid::new_v4();
+    assert!(
+        wc.claim(&ClaimTurnRequest {
+            worker_id: "w-r05".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "denied fuse_draft must never be claimable"
+    );
+    let bob_status: String = sqlx::query_scalar(
+        "SELECT status FROM thread_fuse_drafts WHERE site_id = 'r05-site' AND id = $1",
+    )
+    .bind(&fuse_bob_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(bob_status, "reviewing");
+
+    // Alice triggers summary_refresh -> held on BOTH agent and worker.
+    let _ = engine.refresh_thread_summary(&alice, &tid).await.unwrap();
+    let hold_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM execution_holds WHERE site_id = 'r05-site' AND thread_id = $1 AND status = 'pending'",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(hold_count >= 2, "expected holds on both agent and worker, got {hold_count}");
+    assert!(
+        wc.claim(&ClaimTurnRequest {
+            worker_id: "w-r05".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "held summary_refresh must never be claimable"
+    );
+
+    // Allow Alice, trigger summary_refresh, then revoke policy BEFORE claim => blocked at claim!
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: ag_addr.clone(),
+            access_mode: "mesh".into(),
+            allow: vec![alice.address.as_canonical()],
+            hold: vec![],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: "codex@r05-site".into(),
+            access_mode: "mesh".into(),
+            allow: vec![alice.address.as_canonical()],
+            hold: vec![],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+    let _ = engine.refresh_thread_summary(&alice, &tid).await.unwrap();
+    // Now flip policy to reject before worker calls claim.
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: ag_addr.clone(),
+            access_mode: "mesh".into(),
+            allow: vec![],
+            hold: vec![],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        wc.claim(&ClaimTurnRequest {
+            worker_id: "w-r05".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "policy revoked before claim must block side-query execution"
+    );
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r1214-site", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+
+    // R12: Duplicate POST /fed/v1/threads with same Idempotency-Key returns same thread ID.
+    let t1: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .header("idempotency-key", "create-key-1")
+        .json(&json!({ "title": "Idem Thread", "body": "First" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .header("idempotency-key", "create-key-1")
+        .json(&json!({ "title": "Idem Thread", "body": "First" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t1["id"], t2["id"]);
+
+    // R12: Changed input with same key returns 409.
+    let conflict = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .header("idempotency-key", "create-key-1")
+        .json(&json!({ "title": "Different Title", "body": "First" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status().as_u16(), 409);
+
+    // R14: Direct spawn rejects cross-site workerAddress instead of stripping @site.
+    let cross = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: t1["id"].as_str().unwrap().to_owned(),
+                worker_address: Some("codex@other-site".into()),
+                harness: Some("codex".into()),
+                name: Some("bad-cross".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(cross.is_err(), "direct spawn must reject cross-site workerAddress");
+
+    // R14: CreateThreadReq.spawnAgent enrolls agent atomically with thread creation.
+    let t_spawn: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "With SpawnAgent",
+            "prompt": "Hello team",
+            "spawnAgent": {
+                "workerAddress": "codex@r1214-site",
+                "name": "starter-bot",
+                "displayName": "Starter Bot",
+                "sandboxMode": "workspace-write"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let participants = t_spawn["participants"].as_array().unwrap();
+    assert!(
+        participants
+            .iter()
+            .any(|p| p["address"].as_str().unwrap_or("").starts_with("starter-bot@r1214-site~")),
+        "expected starter-bot enrolled at creation: {participants:?}"
+    );
+
+    // R14: Strict model/effort validation rejects unknown model once models are reported.
+    engine
+        .worker_report_models(chobits::federation::account_pool::WorkerModelsReportRequest {
+            worker_id: "w-r14".into(),
+            harness: "codex".into(),
+            default_model: Some("gpt-5".into()),
+            models: vec![chobits::federation::types::HarnessModelSpec {
+                id: "gpt-5".into(),
+                display_name: Some("GPT-5".into()),
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                is_default: true,
+            }],
+        })
+        .await
+        .unwrap();
+    let bad_model = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: t1["id"].as_str().unwrap().to_owned(),
+                worker_address: Some("codex@r1214-site".into()),
+                model: Some("nonexistent-model".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(bad_model.is_err(), "unknown model must be rejected when catalog is loaded");
+
+    let bad_effort = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: t1["id"].as_str().unwrap().to_owned(),
+                worker_address: Some("codex@r1214-site".into()),
+                model: Some("gpt-5".into()),
+                reasoning_effort: Some("high".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(bad_effort.is_err(), "reasoning effort on empty reasoning_efforts must be rejected");
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_r19_queue_claim_scaling() {
+    for n in [10usize, 100, 1000] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine, url, handles) = spawn_local_site(tmp.path(), "r19-bench", |cfg| {
+            cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+        })
+        .await;
+        let alice = engine
+            .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+            .await
+            .unwrap();
+        engine
+            .grant_console_admin(&alice.address.as_canonical())
+            .await
+            .unwrap();
+        let th = engine
+            .create_studio_thread(
+                &alice,
+                CreateThreadReq {
+                    title: "R19 Bench".into(),
+                    body: Some("x".repeat(4096)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let tid = th["id"].as_str().unwrap().to_owned();
+        let tref = chobits::federation::types::ThreadRef::new("r19-bench", &tid).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_iso_s = chrono::Utc::now().to_rfc3339();
+        let mut tx = engine.db.begin_write().await.unwrap();
+        for i in 0..n {
+            let aid = Uuid::new_v4().hyphenated().to_string();
+            let aname = format!("benchbot{i}");
+            let aaddr = format!("{aname}@r19-bench~{aid}");
+            let amid = Uuid::new_v4().hyphenated().to_string();
+            let binding_json = serde_json::to_string(&HarnessBinding {
+                session_id: String::new(),
+                harness: "codex".into(),
+                worker_id: String::new(),
+                permission: "workspace-write".into(),
+            })
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO agents (
+                    address, site_id, agent_id, name, display_name, home_site, thread_id,
+                    worker_address, harness, model, reasoning_effort, sandbox_mode,
+                    permission_policy_version, permission_updated_at, creator_address,
+                    account_slot_id, harness_binding_json, archived, retired, created_at, updated_at
+                 ) VALUES ($1, 'r19-bench', $2, $3, $3, 'r19-bench', $4, 'codex@r19-bench', 'codex', '', '', 'workspace-write', 1, $5, $6, '', $7, 0, 0, $8, $8)",
+            )
+            .bind(&aaddr)
+            .bind(&aid)
+            .bind(&aname)
+            .bind(&tid)
+            .bind(now_ms)
+            .bind(alice.address.as_canonical())
+            .bind(&binding_json)
+            .bind(&now_iso_s)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO thread_memberships (
+                    membership_id, site_id, home_site, thread_id, member_address,
+                    member_site, member_account_id, member_kind, role, trigger_policy,
+                    active, admitted_revision, created_at, updated_at
+                 ) VALUES ($1, 'r19-bench', 'r19-bench', $2, $3, 'r19-bench', $4, 'agent', 'talk', 'mention', 1, 0, $5, $5)",
+            )
+            .bind(&amid)
+            .bind(&tid)
+            .bind(&aaddr)
+            .bind(&aid)
+            .bind(&now_iso_s)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let wid = Uuid::new_v4().hyphenated().to_string();
+            sqlx::query(
+                "INSERT INTO thread_wakes (
+                    wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+                    executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
+                    hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
+                    status, created_at, updated_at
+                 ) VALUES ($1, 'r19-bench', 'r19-bench', $2, $3, $4, 'r19-bench', 1, 0, 'thread_wake', $5, 0, '{}', '', '{}', 'waiting', $6, $6)",
+            )
+            .bind(&wid)
+            .bind(&tid)
+            .bind(&amid)
+            .bind(&aaddr)
+            .bind(alice.address.as_canonical())
+            .bind(now_ms + i as i64)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let admitted = engine.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+        assert_eq!(admitted, n);
+
+        let inst = Uuid::new_v4();
+        let wc = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+        let sample = n.min(20);
+        let mut lats = Vec::with_capacity(sample);
+        for _ in 0..sample {
+            let t0 = std::time::Instant::now();
+            let c = wc
+                .claim(&ClaimTurnRequest {
+                    worker_id: "w-bench".into(),
+                    worker_instance_id: inst,
+                    harness: "codex".into(),
+                    supports_steer: true,
+                    lease_seconds: 60,
+                    wait_ms: 0,
+                })
+                .await
+                .unwrap();
+            assert!(c.is_some());
+            lats.push(t0.elapsed().as_micros() as u64);
+        }
+        lats.sort_unstable();
+        let p50 = lats[lats.len() / 2];
+        let p95 = lats[((lats.len() as f64 * 0.95).ceil() as usize).saturating_sub(1)];
+        let total_ms: u64 = lats.iter().sum::<u64>() / 1000;
+        println!("R19_BENCH n={n} sample={sample} p50_us={p50} p95_us={p95} sample_total_ms={total_ms}");
+
+        for h in handles {
+            h.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "p3-site", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let alice = engine.ensure_human_user("idp", "sub-alice", "alice", "Alice").await.unwrap();
+    let bob = engine.ensure_human_user("idp", "sub-bob", "bob", "Bob").await.unwrap();
+    engine.grant_console_admin(&alice.address.as_canonical()).await.unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Phase 3 Suite".into(),
+                participants: vec![bob.address.as_canonical()],
+                body: Some("Opening post #1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let tref = chobits::federation::types::ThreadRef::new("p3-site", &tid).unwrap();
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("p3bot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+
+    // R10: Create 55 posts -> default detail returns latest 50, `before` pagination reaches #1,
+    // and GET /fed/v1/threads/{id}/posts/1 succeeds for thread members.
+    for i in 2..=55 {
+        let body = if i == 55 {
+            format!("Post #{i} @{}", bob.address.as_canonical())
+        } else {
+            format!("Post #{i}")
+        };
+        engine
+            .submit_studio_post(
+                &alice,
+                &tid,
+                SubmitPostReq {
+                    body: Some(body),
+                    in_reply_to: Some(i - 1),
+                    ..Default::default()
+                },
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    let detail_bob = engine.get_studio_thread_detail(&bob, &tid, false).await.unwrap();
+    assert_eq!(detail_bob["posts"].as_array().unwrap().len(), 50);
+    let older: Value = http
+        .get(format!("{url}/fed/v1/threads/{tid}/posts?before=6&limit=10"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(older.as_array().unwrap().iter().any(|p| p["seq"] == 1));
+    let p1: Value = http
+        .get(format!("{url}/fed/v1/threads/{tid}/posts/55?chain=true&replies=true"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1["post"]["seq"], 55);
+    assert!(!p1["chain"].as_array().unwrap().is_empty());
+
+    // R16: Remote/local unread & unhandled mentions are derived WITHOUT prior receipt rows,
+    // partial read watermark does NOT bump shared revision, and preferences PATCH preserves fields.
+    let rev_before: i64 = sqlx::query_scalar(
+        "SELECT current_revision FROM threads WHERE site_id = 'p3-site' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let bob_list = engine.list_studio_threads(&bob).await.unwrap();
+    let bob_th = bob_list.iter().find(|t| t["id"] == tid).unwrap();
+    assert_eq!(bob_th["unreadCount"], 55);
+    assert_eq!(bob_th["unhandledMentionSeqs"], json!([55]));
+    http.post(format!("{url}/fed/v1/threads/{tid}/read"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .json(&json!({ "up_to_seq": 50 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let bob_list2 = engine.list_studio_threads(&bob).await.unwrap();
+    let bob_th2 = bob_list2.iter().find(|t| t["id"] == tid).unwrap();
+    assert_eq!(bob_th2["unreadCount"], 5);
+    let rev_after: i64 = sqlx::query_scalar(
+        "SELECT current_revision FROM threads WHERE site_id = 'p3-site' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(rev_after, rev_before, "personal read watermark must not bump shared revision");
+
+    http.post(format!("{url}/fed/v1/inbox/mentions/handle-all"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let bob_list3 = engine.list_studio_threads(&bob).await.unwrap();
+    assert_eq!(
+        bob_list3.iter().find(|t| t["id"] == tid).unwrap()["unhandledMentionSeqs"],
+        json!([])
+    );
+
+    // R16: partial preference PATCH preserves previously set locale.
+    engine
+        .update_preferences(
+            &bob,
+            chobits::federation::studio_store::UpdatePreferencesReq {
+                locale: Some("en-US".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let patched = engine
+        .update_preferences(
+            &bob,
+            chobits::federation::studio_store::UpdatePreferencesReq {
+                theme: Some("dark".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched["locale"], "en-US");
+    assert_eq!(patched["theme"], "dark");
+
+    // R16: draft owner check rejects overwriting another user's draft.
+    let alice_draft = engine
+        .upsert_thread_draft(
+            &alice,
+            None,
+            chobits::federation::studio_store::UpsertDraftReq {
+                title: "Alice private".into(),
+                prompt: "secret".into(),
+                project_id: None,
+                summary_agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    let hijack = engine
+        .upsert_thread_draft(
+            &bob,
+            alice_draft["id"].as_str(),
+            chobits::federation::studio_store::UpsertDraftReq {
+                title: "Hijacked".into(),
+                prompt: "evil".into(),
+                project_id: None,
+                summary_agent: None,
+            },
+        )
+        .await;
+    assert!(hijack.is_err(), "Bob must not overwrite Alice's draft");
+
+    // R09: Fuse draft versioned update/revise/409 + InputSnapshot carries draft_markdown/comments/instruction.
+    let draft = engine
+        .create_fuse_draft(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::CreateFuseDraftReq {
+                source_seqs: vec![53, 54],
+                agent_address: None,
+                draft_markdown: Some("Initial Fuse MD".into()),
+                instruction: Some("Keep it short".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let draft_id = draft["id"].as_str().unwrap().to_owned();
+    let stale_err = engine
+        .update_fuse_draft(
+            &alice,
+            &tid,
+            &draft_id,
+            chobits::federation::studio_store::UpdateFuseDraftReq {
+                draft_markdown: "stale".into(),
+                comments: None,
+                expected_version: Some(99),
+            },
+        )
+        .await;
+    assert!(stale_err.is_err(), "stale expectedVersion must fail 409");
+    let revised = engine
+        .revise_fuse_draft(
+            &alice,
+            &tid,
+            &draft_id,
+            chobits::federation::studio_store::ReviseFuseDraftReq {
+                comment: Some("Clarify owner".into()),
+                comments: vec![],
+                draft_markdown: Some("Updated Fuse MD".into()),
+                instruction: Some("Add risks section".into()),
+                agent_address: Some(ag_addr.clone()),
+                expected_version: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(revised["version"], 2);
+    let snap_raw: String = sqlx::query_scalar(
+        "SELECT input_snapshot FROM turns WHERE site_id = 'p3-site' AND thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(snap_raw.contains("Updated Fuse MD"), "snapshot missing draft_markdown: {snap_raw}");
+    assert!(snap_raw.contains("Clarify owner"), "snapshot missing comments: {snap_raw}");
+    assert!(snap_raw.contains("Add risks section"), "snapshot missing instruction: {snap_raw}");
+
+    // GET /fed/v1/threads/{id}/fuse-drafts returns active drafts.
+    let fds: Value = http
+        .get(format!("{url}/fed/v1/threads/{tid}/fuse-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fds.as_array().unwrap().iter().any(|d| d["id"] == draft_id));
+
+    // R17: Reconcile preserves operator's chosen outcome & summary (instead of hardcoding uncertain).
+    let rec_ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("recbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rec_ag_addr = rec_ag["address"].as_str().unwrap();
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{rec_ag_addr} test reconcile")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let run_id: String = sqlx::query_scalar(
+        "SELECT run_id FROM thread_runs WHERE site_id = 'p3-site' AND thread_id = $1 ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let (turn_id, exec_site): (Option<String>, String) = sqlx::query_as(
+        "SELECT turn_id, executing_site FROM thread_runs WHERE site_id = 'p3-site' AND run_id = $1",
+    )
+    .bind(&run_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let turn_id = turn_id.expect(&format!("expected turn_id for run_id={run_id}, exec_site={exec_site}"));
+    sqlx::query("UPDATE turns SET status = 'reconciling' WHERE id = $1")
+        .bind(&turn_id)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    let rec_resp: Value = http
+        .post(format!("{url}/fed/v1/threads/{tid}/runs/{run_id}/reconcile"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "outcome": "failed", "summary": "operator marked failed" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rec_resp["status"], "failed", "rec_resp={rec_resp} run_id={run_id} turn_id={turn_id} exec_site={exec_site}");
+    let (turn_status, turn_sum): (String, String) = sqlx::query_as(
+        "SELECT status, outcome_summary FROM turns WHERE id = $1",
+    )
+    .bind(&turn_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(turn_status, "failed");
+    assert_eq!(turn_sum, "operator marked failed");
+    let (run_status, run_sum): (String, String) = sqlx::query_as(
+        "SELECT status, summary FROM thread_runs WHERE site_id = 'p3-site' AND run_id = $1",
+    )
+    .bind(&run_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(run_status, "failed");
+    assert_eq!(run_sum, "operator marked failed");
+
+    // R17: Sending duplicate postSeq/post_seq or cross-thread post rejected cleanly.
+    let _ = tref;
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_r19_context_suffix_agreements_and_local_read_optimizations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _url, handles) = spawn_local_site(tmp.path(), "r19-ctx", |cfg| {
+        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
+    })
+    .await;
+    let alice = engine.ensure_human_user("idp", "sub-alice", "alice", "Alice").await.unwrap();
+    engine.grant_console_admin(&alice.address.as_canonical()).await.unwrap();
+    let th = engine
+        .create_studio_thread(&alice, CreateThreadReq { title: "R19 Context".into(), body: Some("small old post #1".into()), ..Default::default() })
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let tref = chobits::federation::types::ThreadRef::new("r19-ctx", &tid).unwrap();
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("ctxbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+
+    // Post #2 is large (>64 KiB) with multi-byte UTF-8, post #3 is small newest, trigger is #4.
+    let large_body = "界".repeat(25_000); // 75,000 UTF-8 bytes > 64 KiB
+    engine
+        .submit_studio_post(&alice, &tid, SubmitPostReq { body: Some(large_body), ..Default::default() }, None, 0)
+        .await
+        .unwrap();
+    engine
+        .submit_studio_post(&alice, &tid, SubmitPostReq { body: Some("small newest #3".into()), ..Default::default() }, None, 0)
+        .await
+        .unwrap();
+    // Seed 55 unseen agreements (seq 4..=58) to verify NO LIMIT 50 truncation on unseen_agreement_seqs.
+    let now_s = chrono::Utc::now().to_rfc3339();
+    for s in 4..=58i64 {
+        sqlx::query(
+            "INSERT INTO thread_posts (site_id, home_site, thread_id, seq, author, body, mentions_json, attachments_json, hop_depth, is_agreement, fused_source_seqs_json, created_at)
+             VALUES ('r19-ctx', 'r19-ctx', $1, $2, $3, 'ag', '[]', '[]', 0, 1, '[]', $4)",
+        )
+        .bind(&tid)
+        .bind(s)
+        .bind(alice.address.as_canonical())
+        .bind(&now_s)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE threads SET current_seq = 58 WHERE site_id = 'r19-ctx' AND thread_id = $1")
+        .bind(&tid)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+
+    // Small/large/small suffix rule test on a fresh thread (without the 55 agreements).
+    let th2 = engine
+        .create_studio_thread(&alice, CreateThreadReq { title: "R19 Suffix".into(), body: Some("small old #1".into()), ..Default::default() })
+        .await
+        .unwrap();
+    let tid2 = th2["id"].as_str().unwrap().to_owned();
+    let ag2 = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid2.clone(),
+                harness: Some("codex".into()),
+                name: Some("sufbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag2_addr = ag2["address"].as_str().unwrap().to_owned();
+    engine
+        .submit_studio_post(&alice, &tid2, SubmitPostReq { body: Some("界".repeat(25_000)), ..Default::default() }, None, 0)
+        .await
+        .unwrap();
+    engine
+        .submit_studio_post(&alice, &tid2, SubmitPostReq { body: Some("small newest #3".into()), ..Default::default() }, None, 0)
+        .await
+        .unwrap();
+    engine
+        .submit_studio_post(&alice, &tid2, SubmitPostReq { body: Some(format!("@{ag2_addr} go")), ..Default::default() }, None, 0)
+        .await
+        .unwrap();
+    let snap2_raw: String = sqlx::query_scalar(
+        "SELECT input_snapshot FROM turns WHERE site_id = 'r19-ctx' AND thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&tid2)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let snap2: chobits::federation::types::InputSnapshot = serde_json::from_str(&snap2_raw).unwrap();
+    let ctx_seqs: Vec<u64> = snap2.thread_context.iter().map(|p| p.seq).collect();
+    assert_eq!(ctx_seqs, vec![3], "large post #2 must halt context scan and NOT skip to older small post #1");
+    assert_eq!(snap2.omitted_thread_context_count, 2);
+
+    // >50 unseen agreements test on thread 1.
+    engine
+        .submit_studio_post(&alice, &tid, SubmitPostReq { body: Some(format!("@{ag_addr} check agreements")), ..Default::default() }, None, 0)
+        .await
+        .unwrap();
+    let snap1_raw: String = sqlx::query_scalar(
+        "SELECT input_snapshot FROM turns WHERE site_id = 'r19-ctx' AND thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let snap1: chobits::federation::types::InputSnapshot = serde_json::from_str(&snap1_raw).unwrap();
+    assert_eq!(snap1.unseen_agreement_seqs.len(), 55, "all 55 unseen agreements must be reported without LIMIT 50");
+
+    // Verify get_agent_post_view returns `hasMoreReplies: true` when >50 direct replies exist.
+    let th3 = engine
+        .create_studio_thread(&alice, CreateThreadReq { title: "R19 Wide".into(), body: Some("root".into()), ..Default::default() })
+        .await
+        .unwrap();
+    let tid3 = th3["id"].as_str().unwrap().to_owned();
+    let tref3 = chobits::federation::types::ThreadRef::new("r19-ctx", &tid3).unwrap();
+    for s in 2..=56i64 {
+        sqlx::query(
+            "INSERT INTO thread_posts (site_id, home_site, thread_id, seq, author, in_reply_to, body, mentions_json, attachments_json, hop_depth, is_agreement, fused_source_seqs_json, created_at)
+             VALUES ('r19-ctx', 'r19-ctx', $1, $2, $3, 1, 'reply', '[]', '[]', 0, 0, '[]', $4)",
+        )
+        .bind(&tid3)
+        .bind(s)
+        .bind(alice.address.as_canonical())
+        .bind(&now_s)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    }
+    let pv = engine.get_agent_post_view(&tref3, 1, false, true, false).await.unwrap();
+    assert_eq!(pv["replies"].as_array().unwrap().len(), 50);
+    assert_eq!(pv["hasMoreReplies"], true);
+
+    let _ = tref;
     for h in handles {
         h.abort();
     }

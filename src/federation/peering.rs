@@ -2510,7 +2510,10 @@ impl FederationEngine {
                     site_uuid: Some(ack.site_uuid),
                     trust_domain: ack.trust_domain.clone(),
                     description: String::new(),
-                    features: SiteFeatures::default(),
+                    features: SiteFeatures {
+                        protocol_version: Some(crate::federation::types::PROTOCOL_VERSION),
+                        ..SiteFeatures::default()
+                    },
                     refreshed_at: Utc::now(),
                 }
             };
@@ -2590,11 +2593,19 @@ impl FederationEngine {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let peer_features: SiteFeatures = site_info
+        let mut peer_features: SiteFeatures = site_info
             .get("features")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
+        if peer_features.protocol_version.is_none()
+            && let Some(top_ver) = site_info
+                .get("protocol_version")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        {
+            peer_features.protocol_version = Some(top_ver);
+        }
         let peer_td = site_info
             .get("trust_domain")
             .and_then(Value::as_str)
@@ -2627,13 +2638,17 @@ impl FederationEngine {
         };
         let pair_nonce = Uuid::new_v4();
         let nonce_str = pair_nonce.to_string();
+        let mut local_features = self.config.features.clone();
+        if local_features.protocol_version.is_none() {
+            local_features.protocol_version = Some(crate::federation::types::PROTOCOL_VERSION);
+        }
         let payload = PeerPairRequestPayload {
             site_id: self.site_id().to_owned(),
             site_uuid: self.identity.site_uuid(),
             endpoint: self.config.endpoint.clone(),
             public_key_b64: self.identity.public_key_b64(),
             description: self.config.description.clone(),
-            features: self.config.features.clone(),
+            features: local_features,
             spiffe_id: local_spiffe_id,
             trust_domain: local_td,
             pair_nonce,

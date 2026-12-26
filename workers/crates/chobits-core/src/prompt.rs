@@ -991,6 +991,55 @@ pub fn build_btw_prompt(
         sections.push(format!("<quote>\n{}\n</quote>", xml_escape(quote_text.trim())));
     }
 
+    // 4b. <current_draft> & <reviewer_comments> for fuse_draft revisions (R09).
+    if req.purpose == "fuse_draft"
+        && let Some(meta) = snap.payload.metadata_map()
+    {
+        if let Some(draft_md) = meta_str(Some(meta), "draft_markdown").filter(|s| !s.trim().is_empty()) {
+            let rewritten = rewrite_turn_uris_for_cli(draft_md, &allowed_hashes, &names_by_sha);
+            sections.push(format!(
+                "<current_draft>\n{}\n</current_draft>",
+                xml_escape(rewritten.trim())
+            ));
+        }
+        if let Some(comments) = meta.get("comments").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            let mut comment_lines = Vec::with_capacity(comments.len());
+            for c in comments {
+                if let Some(obj) = c.as_object() {
+                    let author = obj.get("author").and_then(Value::as_str).unwrap_or("reviewer");
+                    let line_range = match (
+                        obj.get("lineStart").or_else(|| obj.get("line_start")).and_then(Value::as_u64),
+                        obj.get("lineEnd").or_else(|| obj.get("line_end")).and_then(Value::as_u64),
+                    ) {
+                        (Some(s), Some(e)) if s != e => format!(" lines=\"{s}-{e}\""),
+                        (Some(s), _) => format!(" line=\"{s}\""),
+                        _ => String::new(),
+                    };
+                    let text = obj
+                        .get("comment")
+                        .or_else(|| obj.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !text.trim().is_empty() {
+                        comment_lines.push(format!(
+                            "<comment author=\"{}\"{line_range}>{}</comment>",
+                            xml_escape_attr(author),
+                            xml_escape(text.trim())
+                        ));
+                    }
+                } else if let Some(s) = c.as_str().filter(|v| !v.trim().is_empty()) {
+                    comment_lines.push(format!("<comment>{}</comment>", xml_escape(s.trim())));
+                }
+            }
+            if !comment_lines.is_empty() {
+                sections.push(format!(
+                    "<reviewer_comments>\n{}\n</reviewer_comments>",
+                    comment_lines.join("\n")
+                ));
+            }
+        }
+    }
+
     // 5. <question>
     let question_text = rewrite_turn_uris_for_cli(&req.question, &allowed_hashes, &names_by_sha);
     if !question_text.trim().is_empty() {
@@ -1216,5 +1265,38 @@ mod tests {
         assert!(!prompt.contains("/fed/v1/secret-leases/"));
         assert!(!prompt.contains("agent-bearer-xyz"));
         assert!(prompt.contains("- $GITEA_TOKEN (run: `chobits-agent secret GITEA_TOKEN`)"));
+    }
+
+    #[test]
+    fn r09_fuse_draft_prompt_renders_current_draft_and_reviewer_comments() {
+        let claimed = sample_claimed_turn(
+            "Revise the Fuse draft addressing comments.",
+            json!({
+                "wake_mode": "fuse_draft",
+                "draft_id": "fd-1",
+                "draft_version": 2,
+                "draft_markdown": "### Agreed\n- Item A\n- Item B",
+                "comments": [
+                    {
+                        "author": "alice@site-a~1",
+                        "lineStart": 2,
+                        "lineEnd": 3,
+                        "comment": "Tighten wording on Item A"
+                    }
+                ]
+            }),
+            "tok-r09",
+        );
+        let prompt = build_btw_prompt("http://127.0.0.1:8080", &claimed, None);
+        assert!(
+            prompt.contains("<current_draft>") && prompt.contains("Item A"),
+            "expected <current_draft> in fuse_draft prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("<reviewer_comments>")
+                && prompt.contains("Tighten wording on Item A")
+                && prompt.contains("lines=\"2-3\""),
+            "expected <reviewer_comments> in fuse_draft prompt: {prompt}"
+        );
     }
 }

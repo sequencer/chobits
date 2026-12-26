@@ -45,6 +45,8 @@ EOF
     import json
     import os
     import pathlib
+    import re
+    import subprocess
     import sys
     import threading
     import time
@@ -78,7 +80,36 @@ EOF
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
 
-    def run_turn(thread_id, turn_id, prompt_text):
+    def agent_command(*args):
+        # stdin belongs to the app-server protocol. An omitted spawn prompt
+        # must see EOF instead of reading the harness's next RPC.
+        result = subprocess.run(["chobits-agent", *args], stdin=subprocess.DEVNULL,
+                                text=True, capture_output=True, timeout=15)
+        if result.returncode:
+            raise RuntimeError(result.stderr or result.stdout)
+        return json.loads(result.stdout)
+
+    def request_review(name, nonce, idle):
+        catalog = agent_command("harnesses", "--site", "site-b", "--json")
+        if len(catalog) != 1 or catalog[0]["site"] != "site-b":
+            raise ValueError(f"Unexpected remote catalog {catalog}")
+        worker = catalog[0]
+        default = next(m for m in worker["models"] if m["id"] == worker["defaultModel"])
+        if default["reasoningEfforts"] != [] or default["defaultReasoningEffort"] is not None:
+            raise ValueError(f"Unexpected default model capabilities {default}")
+        model = next((m for m in worker["models"] if "high" in m["reasoningEfforts"]), None)
+        if worker["status"] != "online" or worker["modelsLoading"] or not model:
+            raise ValueError(f"No online reviewer in {catalog}")
+        args = ("spawn", "--harness", worker["address"], "--model", model["id"], "--effort", "high",
+                "--permission", "workspace-write", "--name", name, "--reason", "Independent review",
+                "--idempotency-key", f"review-{nonce}", "--json")
+        if not idle:
+            args += (f"[REMOTE_TASK:{nonce}]",)
+        first = agent_command(*args)
+        retry = agent_command(*args)
+        return f"Review requests {first['id']} {retry['id']} {retry['status']}"
+
+    def run_turn(thread_id, turn_id, prompt_text, params):
         send({
             "method": "turn/started",
             "params": {"threadId": thread_id, "turn": {"id": turn_id}},
@@ -102,13 +133,30 @@ EOF
             turn_steers = list(steers.get(turn_id, []))
             native_compacted = bool(threads.get(thread_id, {}).get("compacted"))
 
-        if prompt_text.startswith("Summarize this conversation"):
+        task = re.search(r"\[REMOTE_TASK:([0-9a-f]{32})\]", prompt_text)
+        request = re.search(r"\[REQUEST_REVIEW:([a-z-]+):([0-9a-f]{32}):([a-z]+)\]", prompt_text)
+        if task:
+            # Generate the proof inside this harness. A cached prompt or a
+            # fabricated run record cannot give the home the matching value.
+            proof = uuid.uuid4().hex
+            record = {"proof": proof, "model": params.get("model"), "effort": params.get("effort"), "harness": harness_name}
+            with pathlib.Path(f"review-{task[1]}.jsonl").open("a") as out:
+                out.write(json.dumps(record) + "\n")
+            reply = f"Remote review {task[1]} {proof}"
+        elif request:
+            try:
+                reply = request_review(request[1], request[2], request[3] == "idle")
+            except Exception as exc:
+                reply = f"Review request failed: {exc}".replace("@", "[at]")
+        elif prompt_text.startswith("Summarize this conversation"):
             reply = f"[{harness_name}-plaintext-summary] Summary of conversation ({len(prompt_text)} chars)"
         else:
             tag = f"[{harness_name}]" + ("[native-compacted]" if native_compacted else "")
             if harness_name == "codex":
                 tag = "[codex-harness]" + ("[native-compacted]" if native_compacted else "")
-            reply = f"{tag} processed: {prompt_text}"
+            # A raw prompt echo turns mentions in the shared context into new
+            # instructions from the agent and can independently wake other agents.
+            reply = f"{tag} processed: {prompt_text}".replace("@", "[at]")
         if turn_steers:
             reply += " | steered: " + "; ".join(turn_steers)
 
@@ -146,6 +194,16 @@ EOF
             send({"id": req_id, "result": {"serverInfo": {"name": "mock-codex", "version": "0.1"}}})
         elif method == "initialized":
             pass
+        elif method == "model/list":
+            # A lost selection must be distinguishable from both defaults.
+            models = [{"id": "codex-demo", "model": "codex-demo", "displayName": "Demo", "isDefault": True}]
+            if harness_name == "codex":
+                models.append({
+                    "id": "reviewer-v1", "model": "reviewer-v1", "displayName": "Reviewer", "isDefault": False,
+                    "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e} for e in ("medium", "high")],
+                    "defaultReasoningEffort": "medium",
+                })
+            send({"id": req_id, "result": {"data": models, "nextCursor": None}})
         elif method == "thread/start":
             tid = f"codex-thread-{uuid.uuid4().hex[:8]}"
             threads[tid] = {"compacted": False, "codex_home": codex_home}
@@ -177,7 +235,7 @@ EOF
             parts = [p.get("text", "") for p in params.get("input", []) if p.get("type") == "text"]
             prompt_text = "\n".join(parts)
             send({"id": req_id, "result": {"turn": {"id": turn_id}}})
-            t = threading.Thread(target=run_turn, args=(tid, turn_id, prompt_text), daemon=True)
+            t = threading.Thread(target=run_turn, args=(tid, turn_id, prompt_text, params), daemon=True)
             t.start()
         elif method == "turn/steer":
             turn_id = params.get("turnId")
@@ -235,7 +293,7 @@ EOF
                 send({"id": req_id, "type": "response", "command": "switch_session", "success": True, "data": {"sessionId": active_sid}})
         elif cmd == "prompt":
             text = msg.get("message", "")
-            reply = f"[omp-harness] handled: {text}"
+            reply = f"[omp-harness] handled: {text}".replace("@", "[at]")
             sessions.setdefault(active_sid, []).append(text)
             send({"id": req_id, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
             send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
@@ -285,6 +343,7 @@ EOF
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
 
+      settings.sandbox.bwrap_bin = "${pkgs.bubblewrap}/bin/bwrap";
       settings.site.workers.entries =
         (pkgs.lib.mapAttrsToList (
           name: w: {
@@ -564,6 +623,8 @@ pkgs.testers.runNixOSTest {
     import hashlib
     import json
     import time
+    import shlex
+    import uuid
 
     def api(node, method, path, body=None, headers=None, expect_ok=True):
         default_sub = "admin-b-sub" if node is siteB else ("admin-c-sub" if node is siteC else "alice-sub")
@@ -587,7 +648,7 @@ pkgs.testers.runNixOSTest {
         ]
         # Quote safely via python on the guest to avoid shell escaping headaches.
         py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
-        out = node.succeed(f"python3 -c {json.dumps(py)}")
+        out = node.succeed(f"python3 -c {shlex.quote(py)}")
         body_text, status_str = out.rsplit("\n", 1)
         status = int(status_str.strip())
         if expect_ok:
@@ -632,18 +693,22 @@ pkgs.testers.runNixOSTest {
         request = json.loads(siteA.succeed(f"chobits peer pair https://{host}:8788 --admin-socket /run/chobits/admin.sock"))
         assert request["status"] == "approved", request
 
-    def agent(node, thread_id, name, worker, harness, description):
+    def publish(node, worker, harness, description):
         _, resource = api(node, "POST", "/fed/v1/directory/publish", {
             "address": worker, "kind": "service", "description": description,
             "capabilities": {"harness": harness, "permission": "workspace-write"},
         })
+        assert resource["address"] == worker, resource
+        return worker
+
+    def agent(node, thread_id, name, worker):
         _, result = api(node, "POST", "/fed/v1/studio/agents", {
             "threadId": thread_id,
             "name": name,
-            "workerAddress": resource["address"],
-            "harness": harness,
+            "workerAddress": worker,
             "sandboxMode": "workspace-write",
         })
+        assert result["workerAddress"] == worker and result["threadId"] == thread_id, result
         return result["address"]
 
     def create_thread(node, title, prompt=None, headers=None):
@@ -655,7 +720,7 @@ pkgs.testers.runNixOSTest {
 
     def invite(home_node, thread_id, invitee, role="talk", headers=None):
         _, inv = api(home_node, "POST", f"/fed/v1/threads/{thread_id}/invitations", {
-            "invitee": invitee,
+            "invitee": invitee, "discloseHistoryConfirmed": True,
             "role": role,
         }, headers=headers)
         return inv
@@ -677,11 +742,12 @@ pkgs.testers.runNixOSTest {
 
     def thread_posts(node, thread_id, headers=None):
         _, resp = api(node, "GET", f"/fed/v1/threads/{thread_id}/posts", headers=headers)
-        return resp if isinstance(resp, list) else []
+        assert isinstance(resp, list), resp
+        return resp
 
     def thread_runs(node, thread_id, headers=None):
         _, resp = api(node, "GET", f"/fed/v1/threads/{thread_id}", headers=headers)
-        return resp.get("runs", [])
+        return resp["runs"]
 
     def wait_for_reply(node, thread_id, author, in_reply_to=None, timeout=45):
         def found():
@@ -708,7 +774,7 @@ pkgs.testers.runNixOSTest {
             f"raw = base64.b64decode({base64.b64encode(data_bytes).decode()!r}); "
             f"sys.stdout.write(subprocess.check_output({cmd!r}, input=raw).decode())"
         )
-        return json.loads(node.succeed(f"python3 -c {json.dumps(py)}"))
+        return json.loads(node.succeed(f"python3 -c {shlex.quote(py)}"))
 
     alice = account(siteA, "alice")
     observer_hdrs = {"x-auth-subject": "observer-sub"}
@@ -716,106 +782,123 @@ pkgs.testers.runNixOSTest {
         siteA, "POST", "/fed/v1/users/map", {"name": "observer", "displayName": "Observer"},
         headers=observer_hdrs
     )[1]["address"]
-    account(siteB, "admin")
+    admin_b = account(siteB, "admin")
     pair(siteB, "siteB")
 
-    t1 = create_thread(siteA, "PR #42 review", "Opening thread for PR #42 review.")
-    t1_id = t1["id"]
-    t_held = create_thread(siteA, "Sensitive deploy review", "Security-gated thread.")
-    t_held_id = t_held["id"]
-    t_steer = create_thread(siteA, "Architecture notes", "Steering and binding isolation thread.")
-    t_steer_id = t_steer["id"]
-    t_b_review = create_thread(siteB, "Site B review anchor")
-    t_b_held = create_thread(siteB, "Site B held review anchor")
-    t_b_fast = create_thread(siteB, "Site B fast anchor")
+    def shared_post(post, viewer):
+        # Read and mention flags are private to the authenticated viewer.
+        shared = post.copy()
+        for field in ("unreadFor", "unhandledMentionFor"):
+            assert shared.pop(field, []) in ([], [viewer]), (viewer, post)
+        return shared
 
-    planner = agent(siteA, t_steer_id, "planner", "work@site-a", "codex-work", "Work account")
-    review = agent(siteB, t_b_review["id"], "reviewer", "review@site-b", "codex", "Code review service")
-    held_review = agent(siteB, t_b_held["id"], "held-reviewer", "held-review@site-b", "codex", "Gated review service")
-    fast = agent(siteB, t_b_fast["id"], "fast-agent", "fast@site-b", "codex", "Unheld service")
-    _, discovered = api(siteA, "GET", "/fed/v1/discover?q=review")
-    assert "review@site-b" in [r["address"] for r in discovered], discovered
+    # Bind each agent once at its home. A human at A joins and requests work
+    # through A's local proxy. Resolve the route from that viewer's actual list.
+    def join_from_a(home, target, address, role="talk", headers=None):
+        inv = invite(home, target["id"], address, role=role)
+        iid = inv["invitationId"]
+        assert inv["status"] == "pending", inv
+        wait_for("invitation delivered", lambda: any(
+            i["invitationId"] == iid and i["status"] == "pending"
+            for i in api(siteA, "GET", "/fed/v1/invitations", headers=headers)[1]
+        ))
 
-    print("=== Scene 2: Cross-site thread collaboration, attachment handoff, and observer read ===")
-    obs_inv = invite(siteA, t1_id, observer, role="read")
-    decide_invitation(siteA, obs_inv["invitationId"], "accept", headers=observer_hdrs)
-    rev_inv = invite(siteA, t1_id, review, role="talk")
-    assert rev_inv["status"] == "pending", rev_inv
-    patch_bytes = b"--- a/main.rs\n+++ b/main.rs\n+fn federation_works() {}\n"
+        def listed():
+            rows = api(siteA, "GET", "/fed/v1/studio/bootstrap", headers=headers)[1]["threads"]
+            return next((r for r in rows if (r["homeSite"], r["threadId"]) ==
+                         (inv["homeSite"], target["id"])), None)
+
+        assert listed() is None, "pending invitations must not disclose history"
+        accepted = decide_invitation(siteA, iid, headers=headers)
+        assert accepted["status"] == "accepted", accepted
+        row = wait_for("joined thread in viewer bootstrap", listed)
+        assert row["role"] == role and row["id"] == accepted["threadLocalId"], row
+        return row["id"]
+
+    def committed(home, tid, author, body):
+        def find():
+            matches = [p for p in thread_posts(home, tid) if p["author"] == author and p["body"] == body]
+            assert len(matches) <= 1, matches
+            return matches[0] if matches else None
+        return wait_for("canonical post at home", find)
+
+    def set_gate(node, enabled):
+        _, policy = api(node, "PATCH", "/fed/v1/gate/policy", {"gateCrossSite": enabled})
+        assert policy["gateCrossSite"] == enabled, policy
+
+    print("=== Scene 2: Remote post, artifact transfer and read-only observer ===")
+    review_worker = publish(siteB, "codex@site-b", "codex", "Code review service")
+    # Allow the directory's 30-second refresh cooldown to expire.
+    wait_for("worker discovery", lambda: any(r["address"] == review_worker for r in
+             api(siteA, "GET", "/fed/v1/discover?q=review")[1]), timeout=60)
+    set_gate(siteB, False)
+    t1 = create_thread(siteB, "PR #42 review", "Opening thread for PR #42 review.")
+    review = agent(siteB, t1["id"], "reviewer", review_worker)
+    t1_id = join_from_a(siteB, t1, alice)
+    observer_id = join_from_a(siteB, t1, observer, role="read", headers=observer_hdrs)
+    denied, _ = api(siteA, "POST", f"/fed/v1/threads/{observer_id}/posts",
+                    {"body": "observer cannot post"}, headers=observer_hdrs, expect_ok=False)
+    assert denied == 403, denied
+    patch_bytes = b"--- a/main.rs\n+++ b/main.rs\n+fn federation_works() {}\n" + uuid.uuid4().bytes
     blob = upload_blob(siteA, "pr42.diff", patch_bytes, thread_id=t1_id)
-    assert blob["sha256"] == hashlib.sha256(patch_bytes).hexdigest(), blob
-    p1 = post(
-        siteA,
-        t1_id,
-        f"@{review} Please review PR #42",
-        attachments=[{
-            "name": "pr42.diff",
-            "media_type": "text/plain",
-            "size_bytes": len(patch_bytes),
-            "sha256": blob["sha256"],
-        }],
-    )
-    p1_seq = p1["seq"]
-    reply_post = wait_for_reply(siteA, t1_id, review, in_reply_to=p1_seq)
-    reply = reply_post["body"]
-    assert "[codex-harness]" in reply and "Please review PR #42" in reply, reply
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+    assert blob["sha256"] == digest and blob["size_bytes"] == len(patch_bytes), blob
+    request = f"@{review} Please review PR #42 {uuid.uuid4().hex}"
+    retry_headers = {"Idempotency-Key": uuid.uuid4().hex}
+    for _ in range(2):
+        post(siteA, t1_id, request, attachments=[blob["ref"]], headers=retry_headers)
+    p1 = committed(siteB, t1["id"], alice, request)
+    assert [att["sha256"] for att in p1["attachments"]] == [digest], p1
+    reply_post = wait_for_reply(siteA, t1_id, review, in_reply_to=p1["seq"])
+    assert "[codex-harness]" in reply_post["body"] and request.split()[-1] in reply_post["body"], reply_post
+    observed = thread_posts(siteA, observer_id, headers=observer_hdrs)
+    home_posts = thread_posts(siteB, t1["id"])
+    assert [shared_post(p, observer) for p in observed] == [shared_post(p, admin_b) for p in home_posts]
 
-    observer_posts = thread_posts(siteA, t1_id, headers=observer_hdrs)
-    assert any(p.get("author") == alice and "Please review PR #42" in p.get("body", "") for p in observer_posts), observer_posts
-    assert any(p.get("author") == review and p.get("body") == reply for p in observer_posts), observer_posts
+    # The uploader is offline. The home must serve the actual bytes including binary data.
+    siteA.succeed("systemctl stop chobits.service")
+    siteB.succeed("curl -fsS --unix-socket /run/chobits/proxy/http.sock "
+                  "-H 'x-auth-issuer: https://keycloak.demo/realms/team' -H 'x-auth-subject: admin-b-sub' "
+                  f"http://localhost/fed/v1/blobs/{digest} -o /tmp/download")
+    assert siteB.succeed("sha256sum /tmp/download").split()[0] == digest
+    siteA.succeed("systemctl start chobits.service")
+    siteA.wait_for_file("/run/chobits/proxy/http.sock")
 
     print("=== Scene 3: Human Execution Gate hold while ordinary thread work keeps flowing ===")
-    admin_b_hdrs = {"x-auth-subject": "admin-b-sub"}
-    invite(siteA, t_held_id, held_review, role="talk")
-    invite(siteA, t_held_id, fast, role="talk")
-    p_held = post(siteA, t_held_id, f"@{held_review} Sensitive deployment review")
-    p_fast = post(siteA, t_held_id, f"@{fast} Ordinary unheld request")
-    assert "Ordinary unheld request" in wait_for_reply(siteA, t_held_id, fast, in_reply_to=p_fast["seq"])["body"]
-
-    holds = wait_for("pending execution gate hold on siteB", lambda: (
-        api(siteB, "GET", "/fed/v1/gate/holds?status=pending", headers=admin_b_hdrs)[1] or None
-    ))
-    assert len(holds) == 1, holds
-    hold = holds[0]
-
-    # Confirm held wake did NOT reply before release.
-    assert not any(p.get("author") == held_review for p in thread_posts(siteA, t_held_id)), thread_posts(siteA, t_held_id)
-
-    # Stale / mismatched authorized_input_hash decision MUST be rejected (409)!
-    bad_status, _ = api(
-        siteB,
-        "POST",
-        f"/fed/v1/gate/holds/{hold['id']}/decision",
-        {
-            "action": "release",
-            "wake_id": hold["wakeId"],
-            "authorized_input_hash": "tampered-hash",
-            "permission_ceiling": hold["permissionCeiling"],
-        },
-        headers=admin_b_hdrs,
-        expect_ok=False,
-    )
-    assert bad_status == 409, f"Expected 409 for mismatched release hash, got {bad_status}"
-
-    # Authenticated human release bound to exact wake_id & input hash releases the hold!
-    _, rel = api(
-        siteB,
-        "POST",
-        f"/fed/v1/gate/holds/{hold['id']}/decision",
-        {
-            "action": "release",
-            "wake_id": hold["wakeId"],
-            "authorized_input_hash": hold["authorizedInputHash"],
-            "permission_ceiling": hold["permissionCeiling"],
-        },
-        headers=admin_b_hdrs,
-    )
-    assert rel["status"] == "released" and hold["id"] in rel["releasedHoldIds"], rel
-    assert "Sensitive deployment review" in wait_for_reply(
-        siteA, t_held_id, held_review, in_reply_to=p_held["seq"]
-    )["body"]
+    set_gate(siteB, True)
+    held = create_thread(siteB, "Sensitive deploy review")
+    held_review = agent(siteB, held["id"], "held-reviewer", review_worker)
+    fast = agent(siteB, held["id"], "fast-agent", review_worker)
+    t_held_id = join_from_a(siteB, held, alice)
+    sensitive = f"@{held_review} Sensitive deployment review"
+    post(siteA, t_held_id, sensitive)
+    trigger = committed(siteB, held["id"], alice, sensitive)
+    holds = wait_for("pending execution gate holds", lambda:
+                     api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+    assert len(holds) == 2 and len({h["wakeId"] for h in holds}) == 1, holds
+    # The local administrator is allowed. Both authors use the same worker.
+    p_fast = post(siteB, held["id"], f"@{fast} Ordinary unheld request")
+    assert "Ordinary unheld request" in wait_for_reply(siteA, t_held_id, fast, p_fast["seq"])["body"]
+    assert shared_post(trigger, admin_b) in [shared_post(p, alice) for p in thread_posts(siteA, t_held_id)]
+    for hold in holds:
+        assert hold["requesterAddress"] == alice and hold["targetAddress"] == held_review, hold
+        assert hold["triggerPostSeq"] == trigger["seq"] and hold["thread"]["thread_id"] == held["id"]
+        before_release = thread_posts(siteB, held["id"])
+        assert not any(p["author"] == held_review for p in before_release), before_release
+        assert [r["triggeredBySeq"] for r in thread_runs(siteB, held["id"]) if r["agent"] == held_review] == [trigger["seq"]]
+        path = f"/fed/v1/gate/holds/{hold['id']}/decision"
+        decision = {"action": "release", "wakeId": hold["wakeId"], "permissionCeiling": hold["permissionCeiling"],
+                    "authorizedInputHash": hold["authorizedInputHash"]}
+        wrong = dict(decision, authorizedInputHash="0" * 64)
+        assert api(siteB, "POST", path, wrong, expect_ok=False)[0] == 409
+        _, rel = api(siteB, "POST", path, decision)
+        assert rel["status"] == "released" and rel["releasedHoldIds"] == [hold["id"]], rel
+    assert "Sensitive deployment review" in wait_for_reply(siteA, t_held_id, held_review, trigger["seq"])["body"]
 
     print("=== Scene 4: Steering (referencing a committed post) and separate immutable worker bindings ===")
+    t_steer_id = create_thread(siteA, "Architecture notes")["id"]
+    work = publish(siteA, "codex-work@site-a", "codex-work", "Work account")
+    planner = agent(siteA, t_steer_id, "planner", work)
     p_slow = post(siteA, t_steer_id, f"@{planner} [SLOW] Draft architecture notes")
     p_slow_seq = p_slow["seq"]
     running = wait_for(
@@ -833,16 +916,127 @@ pkgs.testers.runNixOSTest {
     assert "[codex-work]" in follow and "Follow up" in follow, follow
 
     t_personal = create_thread(siteA, "Personal task")
-    personal = agent(siteA, t_personal["id"], "personal", "personal-worker@site-a", "codex-personal", "Personal account")
+    personal_worker = publish(siteA, "codex-personal@site-a", "codex-personal", "Personal account")
+    personal = agent(siteA, t_personal["id"], "personal", personal_worker)
     p_personal = post(siteA, t_personal["id"], f"@{personal} Personal task")
     private = wait_for_reply(siteA, t_personal["id"], personal, in_reply_to=p_personal["seq"])["body"]
     assert "[codex-personal]" in private and "Draft architecture notes" not in private, private
 
     t_omp = create_thread(siteA, "Rollout checklist")
-    omp = agent(siteA, t_omp["id"], "helper", "omp@site-a", "omp", "OMP account")
+    omp_worker = publish(siteA, "omp@site-a", "omp", "OMP account")
+    omp = agent(siteA, t_omp["id"], "helper", omp_worker)
     p_omp = post(siteA, t_omp["id"], f"@{omp} Rollout checklist")
     other = wait_for_reply(siteA, t_omp["id"], omp, in_reply_to=p_omp["seq"])["body"]
     assert "[omp-harness]" in other and "Rollout checklist" in other and "Personal task" not in other, other
+
+    print("=== Scene 4b: Provision on B from an agent turn at A and execute on B ===")
+    # No prior member or replica at B. The request must go through the
+    # sandbox's agent bridge, and approval must use the human's home API.
+    spawn_path = "/fed/v1/studio/spawn-requests"
+    approve = {"decision": "approve"}
+
+    def evidence(node, nonce):
+        log = node.succeed(f"find /var/lib/chobits/workspaces -type f -name review-{nonce}.jsonl -exec cat {{}} +")
+        return [json.loads(line) for line in log.splitlines()]
+
+    def roster(remote_tid):
+        detail = api(siteA, "GET", f"/fed/v1/threads/{remote_tid}")[1]
+        return [p["address"] for p in detail["participants"]]
+
+    def pending_review(name, mode="task"):
+        remote_tid = create_thread(siteA, f"Review by {name}")["id"]
+        coordinator = agent(siteA, remote_tid, f"ask-{name}", work)
+        nonce = uuid.uuid4().hex
+        task = f"[REMOTE_TASK:{nonce}]" if mode == "task" else ""
+        ask = post(siteA, remote_tid, f"@{coordinator} [REQUEST_REVIEW:{name}:{nonce}:{mode}]")
+        ack = wait_for_reply(siteA, remote_tid, coordinator, ask["seq"])
+        requests = [r for r in api(siteA, "GET", spawn_path)[1] if r["threadId"] == remote_tid]
+        assert len(requests) == 1, (requests, ack)
+        pending = requests[0]
+        rid = pending["id"]
+        assert ack["body"] == f"Review requests {rid} {rid} pending", ack
+        expected = {
+            "homeSite": "site-a", "triggeredBySeq": ask["seq"], "requesterAddress": coordinator,
+            "workerAddress": review_worker, "targetSite": "site-b", "harness": "codex",
+            "model": "reviewer-v1", "reasoningEffort": "high", "sandboxMode": "workspace-write",
+            "requestedName": name, "reason": "Independent review", "initialPrompt": task,
+            "status": "pending", "spawnedAgentAddress": None, "initialPostSeq": None,
+        }
+        assert expected.items() <= pending.items(), pending
+        decide_path = f"{spawn_path}/{rid}/decision"
+        assert api(siteA, "POST", decide_path, approve, headers=observer_hdrs, expect_ok=False)[0] == 403
+        assert sorted(roster(remote_tid)) == sorted([alice, coordinator])
+        assert not any(task and task in p["body"] for p in thread_posts(siteA, remote_tid))
+        assert not evidence(siteA, nonce) and not evidence(siteB, nonce)
+
+        return pending, nonce, ack, decide_path
+
+    pending, nonce, ack, decide_path = pending_review("remote-reviewer")
+    remote_tid = pending["threadId"]
+    coordinator = pending["requesterAddress"]
+    task = pending["initialPrompt"]
+    approved = api(siteA, "POST", decide_path, approve)[1]
+    assert approved["status"] == "approved", approved
+    reviewer = approved["spawnedAgentAddress"]
+    seq = approved["initialPostSeq"]
+    assert reviewer.startswith("remote-reviewer@site-b~") and seq > ack["seq"], approved
+    assert sorted(roster(remote_tid)) == sorted([alice, coordinator, reviewer])
+    initial = next(p for p in thread_posts(siteA, remote_tid) if p["seq"] == seq)
+    assert initial["body"] == f"@{reviewer} {task}" and initial["author"] == coordinator, initial
+    assert initial["inReplyTo"] == pending["triggeredBySeq"] and initial["hopDepth"] == 1, initial
+    assert initial["sourceWakeId"] == ack["sourceWakeId"], initial
+
+    def reviewer_holds():
+        pending_holds = api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1]
+        return [h for h in pending_holds if h["targetAddress"] == reviewer]
+
+    approvals = wait_for("remote execution approval on site B", reviewer_holds)
+    assert len(approvals) == 2 and len({h["wakeId"] for h in approvals}) == 1, approvals
+    for h in approvals:
+        assert h["thread"] == {"home_site": "site-a", "thread_id": remote_tid}, h
+        assert h["triggerPostSeq"] == seq and h["requesterAddress"] == coordinator, h
+        assert not evidence(siteB, nonce)
+        api(siteB, "POST", f"/fed/v1/gate/holds/{h['id']}/decision", {
+            "action": "release", "wakeId": h["wakeId"], "permissionCeiling": h["permissionCeiling"],
+            "authorizedInputHash": h["authorizedInputHash"],
+        })
+    result = wait_for_reply(siteA, remote_tid, reviewer, seq)
+    replay = api(siteA, "POST", decide_path, approve)[1]
+    assert replay["spawnedAgentAddress"] == reviewer and replay["initialPostSeq"] == seq, replay
+    records = evidence(siteB, nonce)
+    assert len(records) == 1 and not evidence(siteA, nonce), records
+    proof = records[0]["proof"]
+    assert records[0] == {"proof": proof, "harness": "codex", "model": "reviewer-v1", "effort": "high"}, records
+    assert result["body"] == f"Remote review {nonce} {proof}", result
+    posts = thread_posts(siteA, remote_tid)
+    assert [p for p in posts if task in p["body"]] == [initial], posts
+    assert [p for p in posts if p["author"] == reviewer] == [result], posts
+    runs = [r for r in thread_runs(siteA, remote_tid) if r["agent"] == reviewer]
+    assert len(runs) == 1 and runs[0]["executingSite"] == "site-b", runs
+    assert runs[0]["wakeId"] == approvals[0]["wakeId"] and runs[0]["triggeredBySeq"] == seq, runs
+    assert runs[0]["status"] == "completed" and runs[0]["publicationStatus"] == "committed", runs
+    assert runs[0]["producedPostSeq"] == result["seq"] and result["sourceWakeId"] == runs[0]["wakeId"], runs
+
+    print("=== Scene 4c: Rejection and idle enrollment do not dispatch work ===")
+    for name, mode in [("declined", "task"), ("standby", "idle")]:
+        request_card, token, _, path = pending_review(name, mode)
+        tid, owner = request_card["threadId"], request_card["requesterAddress"]
+        before = thread_posts(siteA, tid)
+        if mode == "task":
+            reject = {"decision": "reject", "decisionNote": "No review needed"}
+            denied = api(siteA, "POST", path, reject)[1]
+            assert denied["status"] == "rejected" and denied["decisionNote"] == reject["decisionNote"], denied
+            assert denied["spawnedAgentAddress"] is None and denied["initialPostSeq"] is None, denied
+            assert sorted(roster(tid)) == sorted([alice, owner])
+        else:
+            idle = api(siteA, "POST", path, approve)[1]
+            assert idle["status"] == "approved" and idle["initialPostSeq"] is None, idle
+            standby = idle["spawnedAgentAddress"]
+            assert standby.startswith("standby@site-b~") and sorted(roster(tid)) == sorted([alice, owner, standby])
+        assert thread_posts(siteA, tid) == before
+        assert [r["agent"] for r in thread_runs(siteA, tid)] == [owner]
+        assert not evidence(siteB, token)
+        assert not any(h["thread"]["thread_id"] == tid for h in api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
 
     print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()
@@ -851,21 +1045,42 @@ pkgs.testers.runNixOSTest {
     siteC.wait_for_file("/run/chobits/proxy/http.sock")
     siteC.wait_for_file("/run/chobits/admin.sock")
     account(siteC, "carol")
-    pair(siteC, "siteC")
-    t_c_local = create_thread(siteC, "Site C analyzer anchor")
-    analyze = agent(siteC, t_c_local["id"], "analyzer", "analyze@site-c", "omp", "Benchmark analyzer")
-    wait_for("site C discovery", lambda: any(r["address"] == "analyze@site-c" for r in
-             api(siteA, "GET", "/fed/v1/discover?q=analyze")[1]), timeout=60)
-    t_c = create_thread(siteA, "Fleet benchmark", "Cross-site benchmark thread with siteC.")
-    invite(siteA, t_c["id"], analyze, role="talk")
-    p_c = post(siteA, t_c["id"], f"@{analyze} Benchmark fleet throughput")
-    reply = wait_for_reply(siteA, t_c["id"], analyze, in_reply_to=p_c["seq"])["body"]
-    assert "Benchmark fleet throughput" in reply, reply
+    # C initiates, so A's auto-accept rule for site-a cannot satisfy this case.
+    # Exercise both console decisions and verify the other side sees the same outcome.
+    def console(node, args):
+        return json.loads(node.succeed(f"chobits peer {args} --admin-socket /run/chobits/admin.sock"))
+
+    for action, expected in [("reject", "rejected"), ("approve", "approved")]:
+        req = console(siteC, "pair https://siteA:8788")
+        assert req["status"] == "pending" and req["peerSiteId"] == "site-a", req
+        pending = console(siteA, "list --status pending")
+        matching = [r for r in pending if r["peerSiteId"] == "site-c" and r["pairNonce"] == req["pairNonce"]]
+        assert len(matching) == 1 and matching[0]["direction"] == "inbound", pending
+        decision = console(siteA, f"{action} {matching[0]['id']}")
+        assert decision["status"] == expected, decision
+        wait_for(f"pairing {expected} acknowledged at C", lambda: any(
+            r["id"] == req["id"] and r["status"] == expected for r in console(siteC, "list")
+        ))
+
+    set_gate(siteC, False)
+    t_c = create_thread(siteC, "Fleet benchmark")
+    c_worker = publish(siteC, "omp@site-c", "omp", "Benchmark analyzer")
+    analyze = agent(siteC, t_c["id"], "analyzer", c_worker)
+    wait_for("site C discovery", lambda: any(r["address"] == c_worker for r in
+             api(siteA, "GET", "/fed/v1/discover?q=benchmark")[1]), timeout=60)
+    joined_c = join_from_a(siteC, t_c, alice)
+    body_c = f"@{analyze} Benchmark fleet throughput"
+    post(siteA, joined_c, body_c)
+    p_c = committed(siteC, t_c["id"], alice, body_c)
+    reply = wait_for_reply(siteA, joined_c, analyze, in_reply_to=p_c["seq"])["body"]
+    assert "[omp-harness]" in reply and "Benchmark fleet throughput" in reply, reply
 
     print("=== Scene 6: Restart siteA and verify durable recovery ===")
     runs_before = thread_runs(siteA, t_steer_id)
     posts_before = thread_posts(siteA, t1_id)
-    assert len(runs_before) >= 2, runs_before
+    assert sorted(r["triggeredBySeq"] for r in runs_before) == sorted([p_slow_seq, p_follow["seq"]]), runs_before
+    assert len([p for p in posts_before if p["author"] == alice and p["body"] == request]) == 1
+    assert len([p for p in posts_before if p["author"] == review and p["inReplyTo"] == p1["seq"]]) == 1
     siteA.succeed("systemctl restart chobits.service")
     siteA.wait_for_unit("chobits.service")
     siteA.wait_for_open_port(8787)
@@ -873,5 +1088,32 @@ pkgs.testers.runNixOSTest {
     siteA.wait_for_file("/run/chobits/admin.sock")
     assert thread_runs(siteA, t_steer_id) == runs_before
     assert thread_posts(siteA, t1_id) == posts_before
+
+    print("=== Scene 7: Fold a real reply chain and inspect the sources from the other site ===")
+    drafts_path = f"/fed/v1/threads/{t1['id']}/fuse-drafts"
+    sources = [p1["seq"], reply_post["seq"]]
+    markdown = f"Review complete by @{review}"
+    _, draft = api(siteB, "POST", drafts_path, {"sourceSeqs": sources, "draftMarkdown": markdown})
+    commit_path = f"{drafts_path}/{draft['id']}/commit"
+    stale, _ = api(siteB, "POST", commit_path, {"expectedVersion": draft["version"] + 1}, expect_ok=False)
+    assert stale == 409 and thread_posts(siteB, t1["id"]) == home_posts
+    _, outcome = api(siteB, "POST", commit_path, {"expectedVersion": draft["version"]})
+    assert outcome["status"] == "committed", outcome
+    agreement_seq = outcome["committedPostSeq"]
+    agreement = wait_for("replicated agreement", lambda: next((
+        p for p in thread_posts(siteA, observer_id, observer_hdrs) if p["seq"] == agreement_seq
+    ), None))
+    assert agreement["isAgreement"] and agreement["fusedSourceSeqs"] == sources, agreement
+    assert agreement["body"] == markdown and agreement["mentions"] == [], agreement
+    assert not any(p["seq"] in sources for p in thread_posts(siteA, t1_id))
+    _, originals = api(siteA, "GET",
+                       f"/fed/v1/threads/{observer_id}/posts?include_folded=true&before={agreement_seq}&limit=2",
+                       headers=observer_hdrs)
+    assert [p["seq"] for p in originals] == sources, originals
+    for current, original in zip(originals, [p1, reply_post]):
+        assert current["fusedIntoSeq"] == agreement_seq
+        for key in ("author", "body", "inReplyTo", "attachments"):
+            assert current[key] == original[key], (key, current)
+    assert [r["triggeredBySeq"] for r in thread_runs(siteB, t1["id"])] == [p1["seq"]]
   '';
 }

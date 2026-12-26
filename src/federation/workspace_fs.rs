@@ -2202,48 +2202,64 @@ pub fn validate_git_repo_url(raw: &str) -> FedResult<String> {
     )))
 }
 
-/// Initialize a thread workspace from a safe remote Git URL with hooks, prompts, and ext protocols disabled.
-pub async fn init_thread_workspace_git(
-    workspaces_dir: &Path,
-    workspace_id: uuid::Uuid,
-    repo_url: &str,
-    base_ref: Option<&str>,
-) -> FedResult<(String, Option<String>)> {
-    let url = validate_git_repo_url(repo_url)?;
-    let target_dir = ensure_workspace_uuid_dir_on_disk(workspaces_dir, workspace_id)?;
-    let mut cmd = Command::new("git");
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/bin/false")
-        .args([
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.fsmonitor=false",
-            "-c", "protocol.ext.allow=never",
-            "-c", "protocol.file.allow=never",
-            "clone", "--depth", "1",
-        ]);
-    if let Some(r) = base_ref.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')) {
-        cmd.args(["--branch", r]);
-    }
-    cmd.arg("--").arg(&url).arg(&target_dir);
+/// RAII guard that cleans up only the per-attempt staging directory on failure/drop.
+struct StageCleanupGuard {
+    path: PathBuf,
+    disarmed: bool,
+}
 
-    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| FedError::Unavailable("Git clone timed out".into()))?
-        .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed spawning git clone: {e}")))?;
-    if !out.status.success() {
-        // Clean up any partial checkout directory contents on clone failure (Finding 23).
-        let _ = std::fs::remove_dir_all(&target_dir);
-        let _ = ensure_workspace_uuid_dir_on_disk(workspaces_dir, workspace_id);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(FedError::BadRequest(format!("Git clone failed: {}", stderr.trim())));
+impl StageCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for StageCleanupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn dir_is_empty(path: &Path) -> FedResult<bool> {
+    let mut rd = std::fs::read_dir(path)
+        .map_err(|e| FedError::Internal(anyhow::anyhow!("Reading directory {}: {e}", path.display())))?;
+    Ok(rd.next().is_none())
+}
+
+async fn verify_git_head(dir: &Path) -> FedResult<String> {
+    let wt = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output(),
+    )
+    .await
+    .map_err(|_| FedError::Unavailable("git rev-parse timed out".into()))?
+    .map_err(|e| FedError::Internal(e.into()))?;
+    if !wt.status.success() || String::from_utf8_lossy(&wt.stdout).trim() != "true" {
+        let stderr = String::from_utf8_lossy(&wt.stderr);
+        return Err(FedError::BadRequest(format!(
+            "Workspace is not a valid git work tree: {}",
+            stderr.trim()
+        )));
     }
 
     let head = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         Command::new("git")
-            .current_dir(&target_dir)
+            .current_dir(dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(["rev-parse", "HEAD"])
@@ -2265,5 +2281,101 @@ pub async fn init_thread_workspace_git(
             "git rev-parse HEAD returned empty commit".into(),
         ));
     }
+    Ok(commit)
+}
+
+/// Initialize a thread workspace from a safe remote Git URL with hooks, prompts, and ext protocols disabled.
+/// Stages into a unique sibling directory and NEVER deletes contents of the live target directory (`server-spec.md` §7.1).
+pub async fn init_thread_workspace_git(
+    workspaces_dir: &Path,
+    workspace_id: uuid::Uuid,
+    repo_url: &str,
+    base_ref: Option<&str>,
+) -> FedResult<(String, Option<String>)> {
+    let url = validate_git_repo_url(repo_url)?;
+    ensure_dir_0700(workspaces_dir)?;
+    let target_dir = thread_workspace_dir_by_uuid(workspaces_dir, workspace_id);
+
+    // Reconcile interrupted initialization or protect existing non-empty live contents before cloning.
+    if target_dir.exists() {
+        if !target_dir.is_dir() {
+            return Err(FedError::conflict(format!(
+                "Workspace target '{}' exists and is not a directory",
+                target_dir.display()
+            )));
+        }
+        if !dir_is_empty(&target_dir)? {
+            if target_dir.join(".git").exists() {
+                let commit = verify_git_head(&target_dir).await?;
+                return Ok((commit, base_ref.map(ToOwned::to_owned)));
+            }
+            return Err(FedError::conflict(format!(
+                "Workspace target '{}' is non-empty and does not contain a valid Git checkout; refusing to overwrite or delete existing files",
+                target_dir.display()
+            )));
+        }
+    }
+
+    let stage_dir = workspaces_dir.join(format!(".init-stage-{}", crate::federation::types::new_uuid_v4().hyphenated()));
+    ensure_dir_0700(&stage_dir)?;
+    let mut stage_guard = StageCleanupGuard::new(stage_dir.clone());
+
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .args([
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "protocol.ext.allow=never",
+            "-c", "protocol.file.allow=never",
+            "clone", "--depth", "1",
+        ]);
+    if let Some(r) = base_ref.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')) {
+        cmd.args(["--branch", r]);
+    }
+    cmd.arg("--").arg(&url).arg(&stage_dir);
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| FedError::Unavailable("Git clone timed out".into()))?
+        .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed spawning git clone: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(FedError::BadRequest(format!("Git clone failed: {}", stderr.trim())));
+    }
+
+    let commit = verify_git_head(&stage_dir).await?;
+
+    // Publish staging into target safely without overwriting any concurrent non-empty contents.
+    if target_dir.exists() {
+        if !dir_is_empty(&target_dir)? {
+            if target_dir.join(".git").exists() {
+                let existing_commit = verify_git_head(&target_dir).await?;
+                return Ok((existing_commit, base_ref.map(ToOwned::to_owned)));
+            }
+            return Err(FedError::conflict(format!(
+                "Workspace target '{}' became non-empty during initialization; preserving existing files",
+                target_dir.display()
+            )));
+        }
+        // `remove_dir` strictly refuses to remove a non-empty directory.
+        std::fs::remove_dir(&target_dir).map_err(|e| {
+            FedError::conflict(format!(
+                "Workspace target '{}' could not be replaced safely: {e}",
+                target_dir.display()
+            ))
+        })?;
+    }
+
+    std::fs::rename(&stage_dir, &target_dir).map_err(|e| {
+        FedError::Internal(anyhow::anyhow!(
+            "Failed publishing staged workspace {} to {}: {e}",
+            stage_dir.display(),
+            target_dir.display()
+        ))
+    })?;
+    stage_guard.disarm();
     Ok((commit, base_ref.map(ToOwned::to_owned)))
 }

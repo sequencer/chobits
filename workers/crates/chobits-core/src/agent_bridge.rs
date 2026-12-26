@@ -257,6 +257,33 @@ impl AgentBridgeServer {
             stop: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
         });
+        // Bounded worker pool instead of unbounded thread::spawn per connection (R19).
+        const BRIDGE_WORKERS: usize = 8;
+        const BRIDGE_QUEUE_CAP: usize = 64;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::net::TcpStream>(BRIDGE_QUEUE_CAP);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..BRIDGE_WORKERS {
+            let rx_c = Arc::clone(&shared_rx);
+            let inner_w = Arc::clone(&inner);
+            let _ = thread::Builder::new()
+                .name(format!("chobits-agent-w{worker_idx}"))
+                .spawn(move || loop {
+                    let stream = {
+                        let guard = match rx_c.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        match guard.recv() {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        }
+                    };
+                    if inner_w.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    handle_connection(stream, &inner_w);
+                });
+        }
         let inner_bg = Arc::clone(&inner);
         let handle = thread::Builder::new()
             .name("chobits-agent-bridge".to_owned())
@@ -271,10 +298,7 @@ impl AgentBridgeServer {
                     if inner_bg.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let inner_conn = Arc::clone(&inner_bg);
-                    let _ = thread::Builder::new()
-                        .name("chobits-agent-conn".to_owned())
-                        .spawn(move || handle_connection(stream, &inner_conn));
+                    let _ = tx.try_send(stream);
                 }
             })?;
         Ok(Arc::new(Self {
@@ -1383,28 +1407,7 @@ fn handle_get_thread(
     }
     if let Some(posts) = val.get("posts").and_then(Value::as_array) {
         for p in posts {
-            let seq = p.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            let author = p.get("author").and_then(Value::as_str).unwrap_or("unknown");
-            let author_short = participants.short(author);
-            let reply_attr = p
-                .get("in_reply_to")
-                .or_else(|| p.get("inReplyTo"))
-                .and_then(Value::as_u64)
-                .map(|r| format!(" reply_to=\"{r}\""))
-                .unwrap_or_default();
-            let created_attr = p
-                .get("created_at")
-                .or_else(|| p.get("createdAt"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" created_at=\"{}\"", xml_escape_attr(s)))
-                .unwrap_or_default();
-            let body = p.get("body").and_then(Value::as_str).unwrap_or("");
-            lines.push(format!(
-                "<post seq=\"{seq}\" author=\"{}\"{reply_attr}{created_attr}>\n{}\n</post>",
-                xml_escape_attr(author_short),
-                xml_escape(body.trim()),
-            ));
+            lines.push(format_post_xml(p, 0, &participants));
         }
     }
     lines.push("</thread>".to_owned());
@@ -1424,11 +1427,108 @@ fn format_post_xml(p: &Value, fallback_seq: u64, participants: &ParticipantDirec
         .and_then(Value::as_u64)
         .map(|r| format!(" reply_to=\"{r}\""))
         .unwrap_or_default();
+    let created_attr = p
+        .get("created_at")
+        .or_else(|| p.get("createdAt"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" created_at=\"{}\"", xml_escape_attr(s)))
+        .unwrap_or_default();
+    let is_agreement = p
+        .get("is_agreement")
+        .or_else(|| p.get("isAgreement"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let agreement_attr = if is_agreement {
+        " is_agreement=\"true\"".to_owned()
+    } else {
+        String::new()
+    };
+    let reviewer_attr = p
+        .get("reviewer")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" reviewer=\"{}\"", xml_escape_attr(s)))
+        .unwrap_or_default();
+    let fused_into_attr = p
+        .get("fused_into_seq")
+        .or_else(|| p.get("fusedIntoSeq"))
+        .and_then(Value::as_u64)
+        .map(|s| format!(" fused_into_seq=\"{s}\""))
+        .unwrap_or_default();
+    let fused_sources = p
+        .get("fused_source_seqs")
+        .or_else(|| p.get("fusedSourceSeqs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let fused_sources_attr = if fused_sources.is_empty() {
+        String::new()
+    } else {
+        format!(" fused_source_seqs=\"{}\"", fused_sources.join(","))
+    };
     let body = p.get("body").and_then(Value::as_str).unwrap_or("");
+    let mut inner = xml_escape(body.trim());
+    if let Some(atts) = p.get("attachments").and_then(Value::as_array)
+        && !atts.is_empty()
+    {
+        let mut att_lines = Vec::with_capacity(atts.len() + 2);
+        att_lines.push("<attachments>".to_owned());
+        for a in atts {
+            let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+            let sha = a.get("sha256").and_then(Value::as_str).unwrap_or("");
+            let media = a
+                .get("media_type")
+                .or_else(|| a.get("mediaType"))
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            let size = a
+                .get("size_bytes")
+                .or_else(|| a.get("sizeBytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut extra = String::new();
+            if let Some(fmt) = a.get("format").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                extra.push_str(&format!(" format=\"{}\"", xml_escape_attr(fmt)));
+            }
+            if let Some(fc) = a
+                .get("file_count")
+                .or_else(|| a.get("fileCount"))
+                .and_then(Value::as_u64)
+            {
+                extra.push_str(&format!(" file_count=\"{fc}\""));
+            }
+            if let Some(bc) = a
+                .get("base_commit")
+                .or_else(|| a.get("baseCommit"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                extra.push_str(&format!(" base_commit=\"{}\"", xml_escape_attr(bc)));
+            }
+            att_lines.push(format!(
+                "<attachment name=\"{}\" sha256=\"{}\" media_type=\"{}\" size_bytes=\"{size}\"{extra} />",
+                xml_escape_attr(name),
+                xml_escape_attr(sha),
+                xml_escape_attr(media),
+            ));
+        }
+        att_lines.push("</attachments>".to_owned());
+        if inner.is_empty() {
+            inner = att_lines.join("\n");
+        } else {
+            inner.push('\n');
+            inner.push_str(&att_lines.join("\n"));
+        }
+    }
     format!(
-        "<post seq=\"{pseq}\" author=\"{}\"{reply_attr}>\n{}\n</post>",
+        "<post seq=\"{pseq}\" author=\"{}\"{reply_attr}{created_attr}{agreement_attr}{reviewer_attr}{fused_into_attr}{fused_sources_attr}>\n{inner}\n</post>",
         xml_escape_attr(participants.short(author)),
-        xml_escape(body.trim()),
     )
 }
 
@@ -2649,7 +2749,11 @@ fn handle_get_secret(
     if name.is_empty() {
         return BridgeResponse::err(400, "Secret name is required");
     }
-    if !active.secret_leases.contains_key(name) {
+    let has_lease = active
+        .secret_leases
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(name));
+    if !has_lease {
         return BridgeResponse::err(
             404,
             format!("Secret '{name}' is not leased in the current turn"),
@@ -3022,5 +3126,45 @@ mod tests {
         // Zero-byte attachment receiving non-empty payload must fail mismatch check
         let resp_empty = client.get(format!("{}/blob/{sha_empty}", guard.url())).send().unwrap();
         assert_eq!(resp_empty.status().as_u16(), 502);
+    }
+
+    #[test]
+    fn r10_format_post_xml_matches_json_fold_and_attachment_fields() {
+        let participants = ParticipantDirectory::from_addresses([
+            "alice@site-a~11111111-2222-4333-8444-555555555555",
+        ]);
+        let post = serde_json::json!({
+            "seq": 5,
+            "author": "alice@site-a~11111111-2222-4333-8444-555555555555",
+            "in_reply_to": 2,
+            "created_at": "2026-12-26T01:02:03Z",
+            "is_agreement": true,
+            "reviewer": "alice@site-a~11111111-2222-4333-8444-555555555555",
+            "fused_into_seq": 9,
+            "fused_source_seqs": [2, 3, 4],
+            "body": "Fused summary",
+            "attachments": [
+                {
+                    "name": "patch.tar.zst",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "media_type": "application/zstd",
+                    "size_bytes": 123,
+                    "format": "tar.zst",
+                    "file_count": 4,
+                    "base_commit": "deadbeef"
+                }
+            ]
+        });
+        let xml = format_post_xml(&post, 0, &participants);
+        assert!(xml.contains("created_at=\"2026-12-26T01:02:03Z\""), "{xml}");
+        assert!(xml.contains("is_agreement=\"true\""), "{xml}");
+        assert!(xml.contains("reviewer=\"alice@site-a~11111111-2222-4333-8444-555555555555\""), "{xml}");
+        assert!(xml.contains("fused_into_seq=\"9\""), "{xml}");
+        assert!(xml.contains("fused_source_seqs=\"2,3,4\""), "{xml}");
+        assert!(xml.contains("<attachments>"), "{xml}");
+        assert!(xml.contains("name=\"patch.tar.zst\""), "{xml}");
+        assert!(xml.contains("format=\"tar.zst\""), "{xml}");
+        assert!(xml.contains("file_count=\"4\""), "{xml}");
+        assert!(xml.contains("base_commit=\"deadbeef\""), "{xml}");
     }
 }

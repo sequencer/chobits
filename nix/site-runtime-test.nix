@@ -69,6 +69,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
     from shlex import quote
 
     site.wait_for_unit("chobits.service")
@@ -100,8 +101,23 @@ pkgs.testers.runNixOSTest {
     studio_html = site.succeed(
         "curl -fsS -H 'X-Auth-Issuer: https://idp.example.com' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/"
     )
-    assert "Chobits Studio bundle not mounted" not in studio_html, studio_html
-    assert "<div id=\"root\"></div>" in studio_html or "<!doctype html>" in studio_html.lower(), studio_html
+    assert '<div id="root"></div>' in studio_html, studio_html[:300]
+    entry = re.search(r'<script[^>]+type="module"[^>]+src="(/assets/[^"]+\.js)"', studio_html)
+    assert entry, studio_html[:300]
+    site.succeed(f"curl -fsS -D /tmp/js-headers -o /tmp/entry.js http://127.0.0.1:8789{quote(entry[1])}")
+    site.succeed("grep -iq '^content-type: .*javascript' /tmp/js-headers && test -s /tmp/entry.js")
+
+    # Loading the correct file alone does not prove the worker listener enforces its contents.
+    def claim_status(token):
+        payload = json.dumps(dict(worker_id="probe", worker_instance_id="11111111-1111-4111-8111-111111111111",
+                                  harness="codex", supports_steer=False, lease_seconds=30, wait_ms=0))
+        return site.succeed(
+            "curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' "
+            f"-H 'Authorization: Bearer {token}' -d {quote(payload)} http://127.0.0.1:8787/fed/v1/worker/claim"
+        ).strip()
+
+    assert claim_status("wrong-token") == "401"
+    assert claim_status("dummy-worker") == "204"
 
     # 3. Worker module bundles default harnesses and allows host-side harnessPackages override.
     assert site.succeed("codex").strip() == "host-override-codex"
@@ -123,6 +139,10 @@ pkgs.testers.runNixOSTest {
     site.succeed("systemctl restart chobits")
     site.wait_until_succeeds("curl -fsS http://127.0.0.1:8787/readyz", timeout=30)
     assert proxy_status() == "403"
+    assert site.succeed(
+        "curl -sS -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 127.0.0.1' "
+        "-H 'X-Auth-Issuer: demo' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/fed/v1/studio/bootstrap"
+    ).strip() == "403"
     site.succeed("chobits status --json | jq -e '.healthy'")
 
     # 5. Malformed configuration stops startup cleanly.

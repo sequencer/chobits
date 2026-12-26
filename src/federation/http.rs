@@ -37,7 +37,7 @@ use crate::federation::types::{
     Actor, Address, CheckpointRequest, ClaimTurnRequest, FedError, FedResult, new_uuid_v4,
 };
 use crate::federation::worker_api::AttemptTokenContext;
-use crate::federation::workspace_fs::{self, ensure_thread_workspace_tx, ensure_workspace_uuid_dir_on_disk};
+use crate::federation::workspace_fs;
 use crate::spiffe::PeerSpiffeId;
 use axum::{
     Extension, Json, Router,
@@ -334,8 +334,12 @@ fn human_routes_inner() -> Router<FederationEngine> {
             get(list_studio_posts).post(create_studio_post),
         )
         .route(
+            "/fed/v1/threads/{thread_id}/posts/{seq}",
+            get(get_studio_post),
+        )
+        .route(
             "/fed/v1/threads/{thread_id}/fuse-drafts",
-            post(create_thread_fuse_draft),
+            get(list_thread_fuse_drafts).post(create_thread_fuse_draft),
         )
         .route(
             "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}",
@@ -865,13 +869,17 @@ async fn version_info() -> Json<Value> {
 }
 
 async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
+    let mut features = engine.config.features.clone();
+    if features.protocol_version.is_none() {
+        features.protocol_version = Some(3);
+    }
     Json(json!({
         "site_id": engine.site_id(),
         "site_uuid": engine.identity.site_uuid(),
         "public_key_b64": engine.public_key_b64(),
         "endpoint": engine.config.endpoint,
         "description": engine.config.description,
-        "features": engine.config.features,
+        "features": features,
         "protocol_version": 3,
     }))
 }
@@ -1183,7 +1191,9 @@ async fn agent_get_spawn_request(
     Extension(ctx): Extension<AttemptTokenContext>,
     Path(request_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let req = engine.get_spawn_request_by_id(&request_id).await?;
+    let req = engine
+        .get_spawn_request_by_id_scoped(Some(&ctx.thread), &request_id)
+        .await?;
     if req.get("requesterAddress").and_then(Value::as_str)
         != Some(&ctx.conversation_address.as_canonical())
     {
@@ -2187,9 +2197,17 @@ async fn list_studio_threads(
 async fn create_studio_thread(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
     Json(req): Json<CreateThreadReq>,
 ) -> FedResult<Json<Value>> {
-    Ok(Json(engine.create_studio_thread(&actor, req).await?))
+    let ikey = validate_idempotency_key_header(
+        headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+    )?;
+    Ok(Json(
+        engine
+            .create_studio_thread_idempotent(&actor, req, ikey.as_deref())
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2270,10 +2288,15 @@ async fn create_thread_invitation(
 async fn decide_thread_invitation(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Path((_thread_id, inv_id)): Path<(String, String)>,
+    Path((thread_id, inv_id)): Path<(String, String)>,
     Json(req): Json<DecideInvitationReq>,
 ) -> FedResult<Json<Value>> {
-    Ok(Json(engine.decide_invitation(&actor, &inv_id, &req.decision).await?))
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    Ok(Json(
+        engine
+            .decide_invitation_scoped(&actor, Some(&tref), &inv_id, &req.decision)
+            .await?,
+    ))
 }
 
 async fn list_my_invitations(
@@ -2319,10 +2342,49 @@ async fn list_studio_posts(
     if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
         return Err(FedError::Forbidden("Not a member of this thread".into()));
     }
-    let posts = engine
+    let mut posts = engine
         .list_thread_posts_internal(&tref, q.before, q.limit.unwrap_or(50), q.include_folded)
         .await?;
+    engine
+        .decorate_posts_with_viewer_receipts(&tref, &actor.address, &mut posts)
+        .await?;
     Ok(Json(serde_json::to_value(posts)?))
+}
+
+#[derive(Deserialize, Default)]
+struct StudioPostQuery {
+    #[serde(default)]
+    chain: bool,
+    #[serde(default)]
+    replies: bool,
+    #[serde(default, alias = "includeFolded")]
+    include_folded: bool,
+}
+
+async fn get_studio_post(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, seq)): Path<(String, i64)>,
+    Query(q): Query<StudioPostQuery>,
+) -> FedResult<Json<Value>> {
+    let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
+    if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
+        return Err(FedError::Forbidden("Not a member of this thread".into()));
+    }
+    let view = engine
+        .get_agent_post_view(&tref, seq, q.chain, q.replies, q.include_folded)
+        .await?;
+    Ok(Json(view))
+}
+
+async fn list_thread_fuse_drafts(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(
+        engine.list_fuse_drafts(&actor, &thread_id).await?,
+    )?))
 }
 
 async fn create_studio_post(
@@ -2413,22 +2475,44 @@ async fn set_thread_summary_agent(
 }
 
 #[derive(Deserialize)]
-struct RunControlBody {
-    #[serde(default, alias = "postSeq")]
-    post_seq: Option<u64>,
+struct SteerRunBody {
+    #[serde(alias = "postSeq")]
+    post_seq: u64,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CancelRunBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ReconcileRunBody {
+    #[serde(default)]
+    outcome: Option<crate::federation::types::TurnOutcome>,
+    #[serde(default, alias = "reason")]
+    summary: Option<String>,
 }
 
 async fn steer_studio_run(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path((thread_id, run_id)): Path<(String, String)>,
-    Json(body): Json<RunControlBody>,
+    Json(body): Json<SteerRunBody>,
 ) -> FedResult<Json<Value>> {
     Ok(Json(
         engine
-            .control_thread_run(&actor, &thread_id, &run_id, "steer", body.post_seq, body.reason.as_deref())
+            .control_thread_run_with_outcome(
+                &actor,
+                &thread_id,
+                &run_id,
+                "steer",
+                Some(body.post_seq),
+                body.reason.as_deref(),
+                None,
+            )
             .await?,
     ))
 }
@@ -2437,12 +2521,20 @@ async fn cancel_studio_run(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path((thread_id, run_id)): Path<(String, String)>,
-    body: Option<Json<RunControlBody>>,
+    body: Option<Json<CancelRunBody>>,
 ) -> FedResult<Json<Value>> {
     let reason = body.and_then(|Json(b)| b.reason);
     Ok(Json(
         engine
-            .control_thread_run(&actor, &thread_id, &run_id, "cancel", None, reason.as_deref())
+            .control_thread_run_with_outcome(
+                &actor,
+                &thread_id,
+                &run_id,
+                "cancel",
+                None,
+                reason.as_deref(),
+                None,
+            )
             .await?,
     ))
 }
@@ -2451,12 +2543,23 @@ async fn reconcile_studio_run(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path((thread_id, run_id)): Path<(String, String)>,
-    body: Option<Json<RunControlBody>>,
+    body: Option<Json<ReconcileRunBody>>,
 ) -> FedResult<Json<Value>> {
-    let reason = body.and_then(|Json(b)| b.reason);
+    let (outcome, summary) = match body {
+        Some(Json(b)) => (b.outcome, b.summary),
+        None => (None, None),
+    };
     Ok(Json(
         engine
-            .control_thread_run(&actor, &thread_id, &run_id, "reconcile", None, reason.as_deref())
+            .control_thread_run_with_outcome(
+                &actor,
+                &thread_id,
+                &run_id,
+                "reconcile",
+                None,
+                summary.as_deref(),
+                outcome,
+            )
             .await?,
     ))
 }
@@ -2711,66 +2814,8 @@ async fn resolve_authorized_ws_key(
         ));
     }
 
-    let mut tx = engine.db.begin_write().await?;
-    let ws_id = ensure_thread_workspace_tx(&mut *tx, engine.site_id(), &tref).await?;
-    tx.commit().await?;
-    let ws_key = ws_id.hyphenated().to_string();
-    let ws_root = engine.config.effective_workspaces_dir();
-
-    // Perform optional one-time Git checkout OUTSIDE DB write lock under per-workspace mutex (Finding 23).
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    let ws_row = sqlx::query(
-        "SELECT repo_url, base_ref, initialized FROM thread_workspaces
-         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-    )
-    .bind(engine.site_id())
-    .bind(&tref.home_site)
-    .bind(&tref.thread_id)
-    .fetch_optional(engine.db.pool())
-    .await?;
-    if let Some(wr) = ws_row {
-        let initialized: i64 = wr.try_get("initialized")?;
-        let repo_url: Option<String> = wr.try_get("repo_url")?;
-        let base_ref: Option<String> = wr.try_get("base_ref")?;
-        if initialized == 0 {
-            if let Some(ref url) = repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
-                let (commit, resolved_ref) =
-                    workspace_fs::init_thread_workspace_git(&ws_root, ws_id, url, base_ref.as_deref())
-                        .await?;
-                sqlx::query(
-                    "UPDATE thread_workspaces SET base_commit = $4, base_ref = COALESCE($5, base_ref), initialized = 1,
-                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-                )
-                .bind(engine.site_id())
-                .bind(&tref.home_site)
-                .bind(&tref.thread_id)
-                .bind(&commit)
-                .bind(resolved_ref.as_deref())
-                .execute(engine.db.pool())
-                .await?;
-            } else {
-                let _ = ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
-                sqlx::query(
-                    "UPDATE thread_workspaces SET initialized = 1,
-                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-                )
-                .bind(engine.site_id())
-                .bind(&tref.home_site)
-                .bind(&tref.thread_id)
-                .execute(engine.db.pool())
-                .await?;
-            }
-        } else {
-            let _ = ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
-        }
-    } else {
-        let _ = ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
-    }
-
-    Ok(ws_key)
+    let ws_id = engine.ensure_workspace_initialized(&tref).await?;
+    Ok(ws_id.hyphenated().to_string())
 }
 
 async fn list_thread_files(
@@ -3078,10 +3123,13 @@ async fn withdraw_thread_invitation(
     }
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE thread_invitations SET status = 'withdrawn', decided_at = $3, updated_at = $3
-         WHERE site_id = $1 AND invitation_id = $2 AND status = 'pending'",
+        "UPDATE thread_invitations SET status = 'withdrawn', decided_at = $5, updated_at = $5
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+           AND invitation_id = $4 AND status = 'pending'",
     )
     .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
     .bind(&invitation_id)
     .bind(&now)
     .execute(engine.db.pool())
@@ -3089,28 +3137,65 @@ async fn withdraw_thread_invitation(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(Deserialize, Default)]
+struct MarkReadBody {
+    #[serde(default, alias = "upToSeq")]
+    up_to_seq: Option<i64>,
+}
+
 async fn mark_thread_read(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
+    body: Option<Json<MarkReadBody>>,
 ) -> FedResult<Json<Value>> {
     let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
     if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
         return Err(FedError::Forbidden("Not a member of this thread".into()));
     }
-    let now = chrono::Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE user_post_receipts SET unread = 0, read_at = $5
-         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND LOWER(viewer_address) = LOWER($4)",
+    let cur_seq: i64 = sqlx::query_scalar(
+        "SELECT current_seq FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
     )
     .bind(engine.site_id())
     .bind(&tref.home_site)
     .bind(&tref.thread_id)
-    .bind(actor.address.as_canonical())
+    .fetch_optional(engine.db.pool())
+    .await?
+    .unwrap_or(0);
+    let up_to = body
+        .and_then(|Json(b)| b.up_to_seq)
+        .map(|s| s.max(0).min(cur_seq))
+        .unwrap_or(cur_seq);
+    let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO user_thread_read_watermarks (site_id, home_site, thread_id, viewer_address, read_up_to_seq, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (site_id, home_site, thread_id, viewer_address)
+         DO UPDATE SET read_up_to_seq = MAX(read_up_to_seq, excluded.read_up_to_seq), updated_at = excluded.updated_at",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(&viewer_lc)
+    .bind(up_to)
     .bind(&now)
     .execute(engine.db.pool())
     .await?;
-    Ok(Json(json!({ "ok": true })))
+    sqlx::query(
+        "UPDATE user_post_receipts SET unread = 0, read_at = $5
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+           AND LOWER(viewer_address) = $4 AND post_seq <= $6",
+    )
+    .bind(engine.site_id())
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(&viewer_lc)
+    .bind(&now)
+    .bind(up_to)
+    .execute(engine.db.pool())
+    .await?;
+    Ok(Json(json!({ "ok": true, "readUpToSeq": up_to })))
 }
 
 async fn mark_mention_handled(
@@ -3122,6 +3207,7 @@ async fn mark_mention_handled(
     if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_none() {
         return Err(FedError::Forbidden("Not a member of this thread".into()));
     }
+    let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO user_post_receipts (site_id, home_site, thread_id, post_seq, viewer_address, unread, unhandled_mention, read_at, mention_handled_at)
@@ -3133,24 +3219,66 @@ async fn mark_mention_handled(
     .bind(&tref.home_site)
     .bind(&tref.thread_id)
     .bind(seq)
-    .bind(actor.address.as_canonical())
+    .bind(&viewer_lc)
     .bind(&now)
     .execute(engine.db.pool())
     .await?;
     Ok(Json(json!({ "ok": true, "seq": seq })))
 }
 
+#[derive(Deserialize, Default)]
+struct MarkAllReadBody {
+    #[serde(default)]
+    watermarks: std::collections::HashMap<String, i64>,
+}
+
 async fn mark_all_threads_read(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    body: Option<Json<MarkAllReadBody>>,
 ) -> FedResult<Json<Value>> {
+    let watermarks = body.map(|Json(b)| b.watermarks).unwrap_or_default();
+    let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
     let now = chrono::Utc::now().to_rfc3339();
+    let threads = engine.list_studio_threads(&actor).await?;
+    for th in threads {
+        let (Some(lid), Some(hs), Some(tid), Some(cur_seq)) = (
+            th.get("id").and_then(Value::as_str),
+            th.get("homeSite").and_then(Value::as_str),
+            th.get("threadId").and_then(Value::as_str),
+            th.get("currentSeq").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        let up_to = watermarks
+            .get(lid)
+            .or_else(|| watermarks.get(tid))
+            .copied()
+            .map(|s| s.max(0).min(cur_seq))
+            .unwrap_or(cur_seq);
+        if up_to > 0 {
+            sqlx::query(
+                "INSERT INTO user_thread_read_watermarks (site_id, home_site, thread_id, viewer_address, read_up_to_seq, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (site_id, home_site, thread_id, viewer_address)
+                 DO UPDATE SET read_up_to_seq = MAX(read_up_to_seq, excluded.read_up_to_seq), updated_at = excluded.updated_at",
+            )
+            .bind(engine.site_id())
+            .bind(hs)
+            .bind(tid)
+            .bind(&viewer_lc)
+            .bind(up_to)
+            .bind(&now)
+            .execute(engine.db.pool())
+            .await?;
+        }
+    }
     sqlx::query(
         "UPDATE user_post_receipts SET unread = 0, read_at = $3
-         WHERE site_id = $1 AND LOWER(viewer_address) = LOWER($2) AND unread != 0",
+         WHERE site_id = $1 AND LOWER(viewer_address) = $2 AND unread != 0",
     )
     .bind(engine.site_id())
-    .bind(actor.address.as_canonical())
+    .bind(&viewer_lc)
     .bind(&now)
     .execute(engine.db.pool())
     .await?;
@@ -3161,13 +3289,43 @@ async fn handle_all_mentions(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
+    let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
     let now = chrono::Utc::now().to_rfc3339();
+    let threads = engine.list_studio_threads(&actor).await?;
+    for th in threads {
+        let (Some(hs), Some(tid)) = (
+            th.get("homeSite").and_then(Value::as_str),
+            th.get("threadId").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if let Some(arr) = th.get("unhandledMentionSeqs").and_then(Value::as_array) {
+            for seq_val in arr {
+                if let Some(seq) = seq_val.as_i64() {
+                    sqlx::query(
+                        "INSERT INTO user_post_receipts (site_id, home_site, thread_id, post_seq, viewer_address, unread, unhandled_mention, read_at, mention_handled_at)
+                         VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $6)
+                         ON CONFLICT (site_id, home_site, thread_id, post_seq, viewer_address)
+                         DO UPDATE SET unhandled_mention = 0, mention_handled_at = $6",
+                    )
+                    .bind(engine.site_id())
+                    .bind(hs)
+                    .bind(tid)
+                    .bind(seq)
+                    .bind(&viewer_lc)
+                    .bind(&now)
+                    .execute(engine.db.pool())
+                    .await?;
+                }
+            }
+        }
+    }
     sqlx::query(
         "UPDATE user_post_receipts SET unhandled_mention = 0, mention_handled_at = $3
-         WHERE site_id = $1 AND LOWER(viewer_address) = LOWER($2) AND unhandled_mention != 0",
+         WHERE site_id = $1 AND LOWER(viewer_address) = $2 AND unhandled_mention != 0",
     )
     .bind(engine.site_id())
-    .bind(actor.address.as_canonical())
+    .bind(&viewer_lc)
     .bind(&now)
     .execute(engine.db.pool())
     .await?;

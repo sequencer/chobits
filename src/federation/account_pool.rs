@@ -3087,6 +3087,7 @@ impl FederationEngine {
         if harness.is_empty() {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
+        self.record_external_worker_seen(harness, 60);
 
         // Expire any timed-out sessions before polling so CancelLogin commands are delivered promptly.
         let expired_events = {
@@ -3544,6 +3545,7 @@ impl FederationEngine {
         if harness.is_empty() {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
+        self.record_external_worker_seen(harness, 60);
 
         let now_dt = Utc::now();
         let now_str = dt_to_iso(now_dt);
@@ -3736,6 +3738,7 @@ impl FederationEngine {
         if harness.is_empty() {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
+        self.record_external_worker_seen(harness, 60);
 
         let mut sanitized_models: Vec<HarnessModelSpec> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();

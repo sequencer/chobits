@@ -181,15 +181,34 @@ export interface ThreadInvitation {
 }
 
 export interface Thread {
-  id: string; iid: number; projectId: string | null; hostSite: string; localSiteId?: string;
+  id: string; threadId?: string; iid: number; projectId: string | null; hostSite: string; localSiteId?: string;
   title: string; status: 'open' | 'closed';
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
   detailLoaded?: boolean;
+  viewerRole?: ThreadRole;
+  unreadCount?: number;
+  unhandledMentionSeqs?: number[];
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;
   summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
   summaryPostSeq?: number; summaryRevision?: number;
   participants: ParticipantSubscription[]; items: ThreadTimelineItem[];
   fuseDrafts?: ThreadFuseDraft[];
+}
+
+export function threadCanonicalId(thread: Pick<Thread, 'id' | 'threadId'>): string {
+  return thread.threadId && thread.threadId.length > 0 ? thread.threadId : thread.id;
+}
+
+export function matchesThreadIdentity(
+  thread: Pick<Thread, 'id' | 'threadId' | 'hostSite'>,
+  item: { homeSite?: string | null; threadId?: string | null },
+): boolean {
+  if (!item.threadId) return false;
+  const canonicalId = threadCanonicalId(thread);
+  if (item.homeSite && thread.hostSite) {
+    return item.homeSite.toLowerCase() === thread.hostSite.toLowerCase() && item.threadId === canonicalId;
+  }
+  return item.threadId === thread.id || item.threadId === canonicalId;
 }
 
 export interface ProjectWikiPage {
@@ -232,6 +251,7 @@ export type AgentPermission = 'read-only' | 'workspace-write' | 'full-access';
 export interface AgentSpawnRequest {
   id: string;
   siteId: string;
+  homeSite?: string;
   threadId: string;
   triggeredBySeq?: number | null;
   requesterAddress: string;
@@ -432,4 +452,11 @@ export interface MintedSecretLease {
 
 export interface CreateUserSecretInput { name: string; description?: string; value: string; }
 export interface UpdateUserSecretInput { name?: string; description?: string; value?: string; }
-export interface MintSecretLeasesInput { secretIds: string[]; ttl: string; maxUses: number; }
+export interface MintSecretLeasesInput {
+  secretIds: string[];
+  ttl: string;
+  maxUses: number;
+  threadId?: string;
+  targetAgentAddress?: string;
+  wakeId?: string;
+}

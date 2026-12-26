@@ -1434,7 +1434,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
-    // Confirm leases persisted in `harness_worker_leases`.
+    // Empty 204 polls must NOT persist stale `harness_worker_leases` rows (R04).
     let lease_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM harness_worker_leases WHERE site_id = $1",
     )
@@ -1442,7 +1442,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
     .fetch_one(engine.db.pool())
     .await
     .unwrap();
-    assert_eq!(lease_count, 2);
+    assert_eq!(lease_count, 0);
 
     // Studio immediately sees both external workers without any static config!
     let workers: Value = http

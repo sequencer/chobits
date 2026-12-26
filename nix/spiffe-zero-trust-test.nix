@@ -32,7 +32,7 @@ let
     import json
     import os
     import pathlib
-    import subprocess
+    import socket
     import sys
     import threading
     import uuid
@@ -69,20 +69,20 @@ let
                 k for k in sorted(os.environ.keys())
                 if any(tok in k for tok in ("SPIFFE", "BAO_TOKEN", "CHOBITS_BAO", "CHOBITS_MCP", "CHOBITS_WORKER_TOKEN"))
             ]
-            spiffe_rc = -1
-            try:
-                proc = subprocess.run(
-                    ["spire-agent", "api", "fetch", "x509", "-output", "json", "-socketPath", "/run/spire/agent/public/api.sock"],
-                    capture_output=True,
-                    timeout=5,
-                )
-                spiffe_rc = proc.returncode
-            except Exception:
-                spiffe_rc = -2
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                try:
+                    client.connect("/run/spire/agent/public/api.sock")
+                except FileNotFoundError:
+                    hidden = True
+                else:
+                    hidden = False
             return json.dumps({
                 "spire_entries": spire_entries,
                 "leaked_envs": leaked,
-                "spiffe_fetch_rc": spiffe_rc,
+                "socket_hidden": hidden,
+                "canary_visible": os.path.exists("/run/openbao/probe"),
+                "probe_id": os.environ.get("PROBE_ID"),
             })
 
         return f"[{harness_name}] ok: {prompt_text}"
@@ -234,6 +234,8 @@ let
           extraEnvironment = {
             CHOBITS_CODEX_BIN = "${mockCodex}/bin/mock-codex";
             CODEX_HOME = "/var/tmp/mock-codex";
+            BAO_TOKEN = "test-only-canary";
+            PROBE_ID = "site-worker-${siteId}";
           };
         };
 
@@ -430,7 +432,10 @@ pkgs.testers.runNixOSTest {
           vm.wait_until_succeeds("spire-agent healthcheck -socketPath ${agentSocket}", timeout=45)
 
       # Unapproved workload on an attested node gets ZERO SVIDs before entry creation.
-      siteA.fail("su -s /bin/sh unregistered -c 'spire-agent api fetch x509 -socketPath ${agentSocket}'")
+      code, denied = siteA.execute(
+          "su -s /bin/sh unregistered -c 'spire-agent api fetch x509 -socketPath ${agentSocket}' 2>&1"
+      )
+      assert code != 0 and "PermissionDenied" in denied and "no identity issued" in denied.lower()
 
       agents_out = wait_for("3 attested sshpop agents in spire-server", lambda: (
           lambda lst: lst if len(lst) == 3 else None
@@ -495,14 +500,19 @@ pkgs.testers.runNixOSTest {
       siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
       siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
 
-      siteA.fail("curl -sS --cacert /tmp/spire-bundle.pem https://control:8700/fed/v1/directory/resources")
+      directory_url = "https://control:8700/fed/v1/directory/resources"
+      code, denial = siteA.execute(f"curl -sS --cacert /tmp/spire-bundle.pem {directory_url} 2>&1")
+      assert code != 0 and "certificate required" in denial.lower(), denial
+      authenticated, _ = https_api(siteA, "GET", directory_url,
+                                   cert="/tmp/roguesite/svid.0.pem", key="/tmp/roguesite/svid.0.key")
+      assert authenticated == 200
 
       st_dir, _ = https_api(
           siteA,
           "POST",
           "https://control:8700/fed/v1/directory/resources",
           {
-              "address": "deploy@site-b",
+              "address": "codex-deploy@site-b",
               "site_id": "site-b",
               "kind": "service",
               "description": "Spoofed",
@@ -549,8 +559,17 @@ pkgs.testers.runNixOSTest {
           expect_ok=False,
       )
       assert st_wk == 404, f"Expected 404 for worker claim on peer listener, got {st_wk}"
-      siteB.fail("curl -sS --max-time 2 http://siteA:8787/fed/v1/site")
+      siteA.succeed("curl -fsS http://127.0.0.1:8787/fed/v1/site")
+      code, _ = siteB.execute("curl -sS --max-time 2 http://siteA:8787/fed/v1/site")
+      assert code in (7, 28), f"Expected connection refused or timeout, got curl exit {code}"
       print("  [ok] Split-listener SPIFFE rejections passed")
+
+      # Positive controls in the same VM as the harness. A missing executable or an
+      # unrelated exception must never count as evidence of a masked socket.
+      siteB.succeed("test -S ${agentSocket} && test ${agentSocket} = /run/spire/agent/public/api.sock")
+      siteB.succeed("mkdir -p /run/openbao && touch /run/openbao/probe && runuser -u chobits -- test -r /run/openbao/probe")
+      siteB.succeed("pid=$(systemctl show -p MainPID --value chobits-worker@codex) && "
+                    "grep -zqx BAO_TOKEN=test-only-canary /proc/$pid/environ")
 
       print("=== Scene 3: Publish resources, cross-site Execution Gate release, & bwrap sandbox SPIRE isolation ===")
       _, ops = local_api(siteA, "POST", "/fed/v1/users/map", {
@@ -570,7 +589,7 @@ pkgs.testers.runNixOSTest {
       })
       siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin secadmin --non-interactive")
       local_api(siteB, "POST", "/fed/v1/directory/publish", {
-          "address": "deploy@site-b",
+          "address": "codex-deploy@site-b",
           "kind": "service",
           "description": "Privileged deploy service on Site B",
           "capabilities": {"harness": "codex-deploy"},
@@ -580,40 +599,49 @@ pkgs.testers.runNixOSTest {
       assert pairing["status"] == "approved", pairing
       admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/ops", "x-auth-subject": "sec-admin"}
       _, t_b_anchor = local_api(siteB, "POST", "/fed/v1/threads", {
-          "title": "Site B deploy anchor",
+          "title": "Sandbox isolation probe",
       }, headers=admin_b_hdrs)
       _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
           "threadId": t_b_anchor["id"],
           "name": "deployer",
-          "workerAddress": "deploy@site-b",
-          "harness": "codex-deploy",
+          "workerAddress": "codex-deploy@site-b",
           "sandboxMode": "workspace-write",
       }, headers=admin_b_hdrs)
-      _, t_probe = local_api(siteA, "POST", "/fed/v1/threads", {
-          "title": "Sandbox isolation probe",
-          "prompt": "Verify bwrap isolation and Execution Gate hold across sites.",
+      # The agent stays bound to the thread it was created in. The human joins from A.
+      home_id = t_b_anchor["id"]
+      assert deploy["threadId"] == home_id and deploy["homeSite"] == "site-b"
+      _, inv = local_api(siteB, "POST", f"/fed/v1/threads/{home_id}/invitations", {
+          "invitee": ops["address"], "role": "talk", "discloseHistoryConfirmed": True,
       })
-      thread_id = t_probe["id"]
-      local_api(siteA, "POST", f"/fed/v1/threads/{thread_id}/invitations", {
-          "invitee": deploy["address"],
-          "role": "talk",
-      })
-      _, p_probe = local_api(siteA, "POST", f"/fed/v1/threads/{thread_id}/posts", {
-          "body": f"@{deploy['address']} [PROBE_SANDBOX]",
-      })
-      probe_seq = p_probe["seq"]
-
-      hold_p = wait_for(
-          "execution gate hold for sandbox probe on siteB",
-          lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending", headers=admin_b_hdrs)[1] or None,
-      )[0]
-      _, rel_p = local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
-          "action": "release",
-          "wake_id": hold_p["wakeId"],
-          "authorized_input_hash": hold_p["authorizedInputHash"],
-          "permission_ceiling": hold_p["permissionCeiling"],
-      }, headers=admin_b_hdrs)
-      assert rel_p["status"] == "released" and hold_p["id"] in rel_p["releasedHoldIds"], rel_p
+      inv_id = inv["invitationId"]
+      wait_for("remote invitation", lambda: any(
+          i["invitationId"] == inv_id and i["status"] == "pending"
+          for i in local_api(siteA, "GET", "/fed/v1/invitations")[1]
+      ))
+      _, accepted = local_api(siteA, "POST", f"/fed/v1/invitations/{inv_id}/decide", {"decision": "accept"})
+      assert accepted["status"] == "accepted", accepted
+      thread_id = accepted["threadLocalId"]
+      body = f"@{deploy['address']} [PROBE_SANDBOX]"
+      local_api(siteA, "POST", f"/fed/v1/threads/{thread_id}/posts", {"body": body})
+      probe = wait_for("authenticated remote post at home", lambda: next((
+          p for p in local_api(siteB, "GET", f"/fed/v1/threads/{home_id}/posts")[1]
+          if p["author"] == ops["address"] and p["body"] == body
+      ), None))
+      probe_seq = probe["seq"]
+      holds = wait_for("independent agent and worker holds", lambda:
+                       local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+      assert len(holds) == 2 and len({h["wakeId"] for h in holds}) == 1, holds
+      for hold in holds:
+          assert hold["thread"] == {"home_site": "site-b", "thread_id": home_id}
+          assert hold["triggerPostSeq"] == probe_seq and hold["requesterAddress"] == ops["address"]
+          assert hold["targetAddress"] == deploy["address"] and hold["status"] == "pending"
+          assert not any(p["author"] == deploy["address"] for p in
+                         local_api(siteB, "GET", f"/fed/v1/threads/{home_id}/posts")[1])
+          _, decision = local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold['id']}/decision", {
+              "action": "release", "wakeId": hold["wakeId"],
+              "authorizedInputHash": hold["authorizedInputHash"], "permissionCeiling": hold["permissionCeiling"],
+          })
+          assert decision["status"] == "released" and decision["releasedHoldIds"] == [hold["id"]], decision
 
       def result_text():
           def found():
@@ -628,7 +656,8 @@ pkgs.testers.runNixOSTest {
       probe_json = json.loads(result_text())
       assert probe_json["spire_entries"] == [], f"SPIRE sockets leaked inside bwrap sandbox: {probe_json}"
       assert probe_json["leaked_envs"] == [], f"Secret env vars leaked inside bwrap sandbox: {probe_json}"
-      assert probe_json["spiffe_fetch_rc"] != 0, f"Sandbox should not reach spire-agent socket: {probe_json}"
+      assert probe_json["probe_id"] == "site-worker-site-b", probe_json
+      assert probe_json["socket_hidden"] and not probe_json["canary_visible"], probe_json
       print(f"  [ok] bwrap sandbox isolated `/run/spire` and secret envs: {probe_json}")
       print("=== SPIFFE NixOS multi-VM zero-trust suite passed! ===")
     '';

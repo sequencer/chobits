@@ -368,6 +368,17 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     if (Array.isArray(data.teams)) setTeams(data.teams);
     if (Array.isArray(data.cronjobs)) setCronjobs(data.cronjobs);
     if (Array.isArray(data.secrets)) setSecrets(data.secrets);
+    if (data.viewer) {
+      if (Array.isArray(data.userPinnedThreads)) {
+        setUserPinnedByViewer((p) => ({ ...p, [data.viewer]: data.userPinnedThreads! }));
+      }
+      if (Array.isArray(data.userArchivedThreads)) {
+        setUserArchivedByViewer((p) => ({ ...p, [data.viewer]: data.userArchivedThreads! }));
+      }
+      if (Array.isArray(data.userThreadDrafts)) {
+        setUserThreadDraftsByViewer((p) => ({ ...p, [data.viewer]: data.userThreadDrafts! }));
+      }
+    }
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
       setActiveProjectId((curPid) => {
@@ -1137,7 +1148,11 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body, mentions, attachments: [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
         setThreads((p) => [{ ...baseThread, participants, items: [post1] }, ...p]);
         userNavigatedRef.current = true; setActiveThreadId(id); setCenterView('thread'); setNewThreadModalOpen(false);
-        void api.apiCreateThread(buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent }, cur.identities)).then((res) => {
+        const idemKey = api.createIdempotencyKey();
+        void api.apiCreateThread({
+          ...buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent }, cur.identities),
+          idempotencyKey: idemKey,
+        }).then((res) => {
           if (!res?.thread) return;
           const srv = res.thread;
           setThreads((p) => [srv, ...p.filter((t) => t.id !== id && t.id !== srv.id)]);
@@ -1163,7 +1178,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         }));
         if (backendConnectedRef.current) {
           void (next ? api.apiPinThread(threadId) : api.apiUnpinThread(threadId))
-            .then((srv) => syncThread(threadId, srv))
+            .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {}))
             .catch((err) => handleMutationFailure(err));
         }
       },
@@ -1233,14 +1248,14 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         }));
         if (backendConnectedRef.current) {
           void api.apiSetThreadSummaryAgent(threadId, agentAddress)
-            .then((srv) => syncThread(threadId, srv))
+            .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {}))
             .catch((err) => handleMutationFailure(err));
         }
       },
       refreshThreadSummary(threadId) {
         if (!withCanTalk(threadId)) return;
         void api.apiRefreshThreadSummary(threadId)
-          .then((srv) => syncThread(threadId, srv))
+          .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {}))
           .catch((err) => handleMutationFailure(err, { reconcile: false }));
       },
       updateThreadSummaryManual(threadId, summary) {
@@ -1249,7 +1264,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         mapThread(threadId, (t) => ({ ...t, summary: trimmed, summaryUpdatedAt: trimmed ? nowTime() : null, summaryPostSeq: trimmed ? getMaxSeq(t.items) : 0 }));
         if (backendConnectedRef.current) {
           void api.apiUpdateThreadSummary(threadId, trimmed)
-            .then((srv) => syncThread(threadId, srv))
+            .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {}))
             .catch((err) => handleMutationFailure(err));
         }
       },
@@ -1303,15 +1318,28 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
             fuseDrafts: (t.fuseDrafts ?? []).map((d) => (d.id === draftId ? { ...d, ...patch, updatedAt: nowTime() } : d)),
           }));
         };
+        const currentDraft = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
+        const expectedVersion = input.expectedVersion ?? currentDraft?.version ?? 1;
         applyLocal({
           ...(input.draftMarkdown !== undefined ? { draftMarkdown: input.draftMarkdown } : {}),
           ...(input.comments !== undefined ? { comments: input.comments } : {}),
         });
         if (backendConnectedRef.current) {
           return runCatch(async () => {
-            const draft = await api.apiUpdateFuseDraft(threadId, draftId, input);
-            applyLocal(draft);
-            return { draft };
+            try {
+              const draft = await api.apiUpdateFuseDraft(threadId, draftId, {
+                draftMarkdown: input.draftMarkdown,
+                comments: input.comments,
+                expectedVersion,
+              });
+              applyLocal(draft);
+              return { draft };
+            } catch (err) {
+              if (err instanceof api.ApiError && err.status === 409) {
+                void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+              }
+              throw err;
+            }
           });
         }
         const local = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
@@ -1325,11 +1353,23 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
             fuseDrafts: (t.fuseDrafts ?? []).map((d) => (d.id === draft.id ? draft : d)),
           }));
         };
+        const currentDraft = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
+        const expectedVersion = input.expectedVersion ?? currentDraft?.version ?? 1;
         if (backendConnectedRef.current) {
           return runCatch(async () => {
-            const draft = await api.apiReviseFuseDraft(threadId, draftId, input);
-            upsertDraft(draft);
-            return { draft };
+            try {
+              const draft = await api.apiReviseFuseDraft(threadId, draftId, {
+                ...input,
+                expectedVersion,
+              });
+              upsertDraft(draft);
+              return { draft };
+            } catch (err) {
+              if (err instanceof api.ApiError && err.status === 409) {
+                void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+              }
+              throw err;
+            }
           });
         }
         const existing = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
@@ -1347,13 +1387,34 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         upsertDraft(nextDraft);
         return { draft: nextDraft };
       },
-      async commitFuseDraft(threadId, draftId, draftMarkdown) {
+      async commitFuseDraft(threadId, draftId, draftMarkdown, options) {
         if (!withCanTalk(threadId)) return { error: 'No talk permission' };
         if (backendConnectedRef.current) {
+          const currentDraft = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
+          const expectedVersion = options?.expectedVersion ?? currentDraft?.version ?? 1;
+          const idempotencyKey = options?.idempotencyKey ?? api.createIdempotencyKey();
           return runCatch(async () => {
-            const srv = await api.apiCommitFuseDraft(threadId, draftId, draftMarkdown !== undefined ? { draftMarkdown } : undefined);
-            syncThread(threadId, srv);
-            return { thread: srv };
+            try {
+              const receipt = await api.apiCommitFuseDraft(threadId, draftId, {
+                ...(draftMarkdown !== undefined ? { draftMarkdown } : {}),
+                expectedVersion,
+                idempotencyKey,
+              });
+              if (receipt.status === 'rejected') {
+                return { status: 'rejected' as const, error: receipt.error ?? 'Fuse commit rejected by home site' };
+              }
+              if (receipt.status === 'pending') {
+                return { status: 'pending' as const };
+              }
+              const detail = await api.apiGetThread(threadId);
+              syncThread(threadId, detail);
+              return { status: 'committed' as const, thread: detail };
+            } catch (err) {
+              if (err instanceof api.ApiError && err.status === 409) {
+                void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+              }
+              throw err;
+            }
           });
         }
         const cur = latestRef.current;
@@ -1380,6 +1441,73 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
           ],
         }));
         return { thread: latestRef.current.threadsById.get(threadId) };
+      },
+      async loadOlderThreadPosts(threadId) {
+        if (!backendConnectedRef.current) return { loaded: 0, hasMore: false };
+        const th = latestRef.current.threadsById.get(threadId);
+        if (!th) return { loaded: 0, hasMore: false, error: 'Thread not found' };
+        const minSeq = th.items.reduce((m, it) => (it.type === 'post' && it.seq < m ? it.seq : m), Infinity);
+        if (!Number.isFinite(minSeq) || minSeq <= 1) return { loaded: 0, hasMore: false };
+        return runCatch(async () => {
+          const { posts } = await api.apiListThreadPosts(threadId, { before: minSeq, limit: 50, includeFolded: false });
+          if (posts.length > 0) {
+            mapThread(threadId, (t) => {
+              const seen = new Set(t.items.filter((i): i is ThreadPostItem => i.type === 'post').map((i) => i.seq));
+              const add = posts.filter((p) => !seen.has(p.seq));
+              return add.length > 0 ? { ...t, items: [...add, ...t.items] } : t;
+            });
+          }
+          const nextMin = posts.reduce((m, p) => Math.min(m, p.seq), minSeq);
+          return { loaded: posts.length, hasMore: posts.length >= 50 && nextMin > 1 };
+        });
+      },
+      async loadThreadPostsIncludingFolded(threadId) {
+        if (!backendConnectedRef.current) return { loaded: 0 };
+        return runCatch(async () => {
+          const { posts } = await api.apiListThreadPosts(threadId, { limit: 50, includeFolded: true });
+          if (posts.length > 0) {
+            mapThread(threadId, (t) => {
+              const bySeq = new Map<number, ThreadPostItem>();
+              for (const p of posts) bySeq.set(p.seq, p);
+              const seen = new Set<number>();
+              const updated = t.items.map((it) => {
+                if (it.type !== 'post') return it;
+                seen.add(it.seq);
+                return bySeq.get(it.seq) ?? it;
+              });
+              const extra = posts.filter((p) => !seen.has(p.seq));
+              return { ...t, items: [...extra, ...updated] };
+            });
+          }
+          return { loaded: posts.length };
+        });
+      },
+      async loadThreadPostSources(threadId, seqs) {
+        if (!backendConnectedRef.current || seqs.length === 0) return { loaded: 0 };
+        return runCatch(async () => {
+          const fetched: ThreadPostItem[] = [];
+          for (const seq of Array.from(new Set(seqs))) {
+            try {
+              const res = await api.apiGetThreadPost(threadId, seq, { chain: true, replies: false, includeFolded: true });
+              fetched.push(res.post, ...res.chain);
+            } catch { /* skip unavailable source */ }
+          }
+          if (fetched.length > 0) {
+            mapThread(threadId, (t) => {
+              const bySeq = new Map<number, ThreadPostItem>();
+              for (const p of fetched) bySeq.set(p.seq, p);
+              const seen = new Set<number>();
+              const updated = t.items.map((it) => {
+                if (it.type !== 'post') return it;
+                seen.add(it.seq);
+                return bySeq.get(it.seq) ?? it;
+              });
+              const extra = Array.from(bySeq.values()).filter((p) => !seen.has(p.seq));
+              return { ...t, items: [...extra, ...updated] };
+            });
+          }
+          return { loaded: fetched.length };
+        });
       },
       async discardFuseDraft(threadId, draftId) {
         if (!withCanTalk(threadId)) return { error: 'No talk permission' };
@@ -1701,7 +1829,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
             setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
             setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
           }
-          void api.apiCreatePost(threadId, buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll }, cur.identities)).then((res) => {
+          void api.apiCreatePost(threadId, {
+            ...buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll }, cur.identities),
+            idempotencyKey: api.createIdempotencyKey(),
+          }).then((res) => {
             const durableOpId = res?.operationId ?? pendingOp.operationId;
             if (res?.thread?.id) {
               setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
@@ -1808,7 +1939,26 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
           )),
         }));
         if (backendConnectedRef.current) {
-          void api.apiSteerStudioRun(threadId, runId, trimmed, options).catch((err) => handleMutationFailure(err));
+          const sendSteer = async () => {
+            let pseq = options?.postSeq;
+            if (typeof pseq !== 'number') {
+              const created = await api.apiCreatePost(threadId, {
+                body: trimmed,
+                inReplyTo: null,
+                idempotencyKey: api.createIdempotencyKey(),
+              });
+              pseq = created.postSeq ?? created.post?.seq;
+              if (typeof pseq !== 'number') {
+                const detail = await api.apiGetThread(threadId);
+                syncThread(threadId, detail);
+                const ownPosts = detail.items.filter((i): i is ThreadPostItem => i.type === 'post' && sameIdentity(i.author, v));
+                pseq = ownPosts.reduce((m, p) => Math.max(m, p.seq), 0) || undefined;
+              }
+            }
+            if (typeof pseq !== 'number') return;
+            await api.apiSteerStudioRun(threadId, runId, trimmed, { postSeq: pseq });
+          };
+          void sendSteer().catch((err) => handleMutationFailure(err));
         }
       },
       cancelAgentRun(threadId, runId) {
@@ -1825,9 +1975,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         }
       },
       reconcileAgentRun(threadId, runId, outcome, summary) {
-        if (withCanTalk(threadId)) {
+        const th = latestRef.current.threadsById.get(threadId);
+        if (th && latestRef.current.getThreadAccess(th).canAdmin) {
           void api.apiReconcileStudioRun(threadId, runId, outcome, summary)
-            .then(() => refreshBootstrapFromBackend())
+            .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => refreshBootstrapFromBackend()))
             .catch((err) => handleMutationFailure(err));
         }
       },

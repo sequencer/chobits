@@ -15,7 +15,6 @@ use crate::federation::types::{
     ThreadContextPost, ThreadOpPayload, ThreadRef, TurnOutcome, TurnSteerDirective, min_perm,
     new_uuid_v4,
 };
-use crate::federation::workspace_fs::{ensure_thread_workspace_tx, ensure_workspace_uuid_dir_on_disk};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -56,35 +55,50 @@ fn generate_ephemeral_agent_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn extract_chobits_blob_shas(text: &str) -> Vec<String> {
-    let mut shas = Vec::new();
+fn extract_chobits_blob_refs(text: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut seen_shas = BTreeSet::new();
     let mut cursor = 0usize;
     while let Some(off) = text[cursor..].find(CHOBITS_BLOB_PREFIX) {
-        let start = cursor + off + CHOBITS_BLOB_PREFIX.len();
+        let ref_start = cursor + off;
+        let start = ref_start + CHOBITS_BLOB_PREFIX.len();
         let rest = &text[start..];
-        let sha_end = rest.find('/').unwrap_or(rest.len());
-        let sha = &rest[..sha_end];
+        let token_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | '"' | '\'' | ']' | '`'))
+            .unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        let sha_end = token.find('/').unwrap_or(token.len());
+        let sha = &token[..sha_end];
         if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             let lower = sha.to_ascii_lowercase();
-            if !shas.contains(&lower) {
-                shas.push(lower);
+            if seen_shas.insert(lower) {
+                let name_part = token.get(sha_end..).unwrap_or("");
+                let trimmed_name = name_part.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+                refs.push(format!("{CHOBITS_BLOB_PREFIX}{}{trimmed_name}", &sha.to_ascii_lowercase()));
             }
         }
-        cursor = start;
+        cursor = start + token_end;
     }
-    shas
+    refs
 }
 
 fn compute_wake_input_hash(
     wake_id: &str,
+    wake_mode: &str,
     trigger_seq: Option<i64>,
     trigger_from: &Address,
     trigger_text: &str,
     trigger_attachments: &[AttachmentManifest],
+    request_payload_json: &str,
 ) -> FedResult<String> {
+    let payload_part = if trigger_seq.is_none() {
+        request_payload_json
+    } else {
+        ""
+    };
     Ok(sha256_hex(
         format!(
-            "{wake_id}|{}|{}|{}|{}",
+            "{wake_id}|{wake_mode}|{}|{}|{}|{}|{payload_part}",
             trigger_seq.unwrap_or(0),
             trigger_from.as_canonical(),
             trigger_text,
@@ -98,6 +112,12 @@ fn compute_wake_input_hash(
 pub enum ExpiryScope {
     All,
     Harness(String),
+}
+
+enum ClaimAttemptOutcome {
+    Claimed(Box<ClaimedTurn>),
+    InitWorkspace(ThreadRef),
+    Empty,
 }
 
 #[derive(Debug, Clone)]
@@ -509,7 +529,7 @@ impl FederationEngine {
              WHERE a.site_id = $1 AND LOWER(a.harness) = LOWER($2)
                AND a.worker_instance_id != $3
                AND t.current_attempt_id = a.id
-               AND a.status IN ('claimed', 'running')",
+               AND a.status IN ('claimed', 'running', 'expired_reconciling')",
         )
         .bind(self.site_id())
         .bind(harness)
@@ -602,6 +622,38 @@ impl FederationEngine {
                     .execute(&mut *tx)
                     .await?;
                 }
+            } else if st == "expired_reconciling" {
+                // Takeover strictly fences previously expired reconciling attempts so the old process
+                // can no longer submit recovery checkpoints (R03, S §6.3).
+                sqlx::query(
+                    "UPDATE turn_attempts SET status = 'uncertain', agent_token_hash = NULL, finished_at = $2 WHERE id = $1",
+                )
+                .bind(&att_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE turns SET status = 'uncertain', current_attempt_id = NULL,
+                         outcome_summary = 'Superseded by worker takeover while reconciling',
+                         finished_at = $2, updated_at = $2 WHERE id = $1",
+                )
+                .bind(&turn_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE thread_runs SET status = 'uncertain',
+                         summary = 'Superseded by worker takeover while reconciling',
+                         finished_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&hs)
+                .bind(&tid)
+                .bind(&wid)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
             } else {
                 sqlx::query(
                     "UPDATE turn_attempts SET status = 'expired_reconciling', agent_token_hash = NULL, finished_at = $2 WHERE id = $1",
@@ -693,6 +745,17 @@ impl FederationEngine {
 
         // Reconcile policy versions for all configured local workers.
         let mut tx = self.db.begin_write().await?;
+        // On startup, invalidate cached remote sync readiness so no remote wake/turn executes
+        // on stale pre-restart authority before catch-up confirms with the home (R06, S §8.2).
+        self.clear_all_remote_threads_confirmed();
+        sqlx::query(
+            "UPDATE threads SET sync_state = 'stale', next_sync_at = COALESCE(next_sync_at, $2)
+             WHERE site_id = $1 AND home_site != $1 AND sync_state != 'revoked'",
+        )
+        .bind(self.site_id())
+        .bind(dt_to_ms(Utc::now()))
+        .execute(&mut *tx)
+        .await?;
         for entry in &self.config.worker_entries {
             let eff_h = entry
                 .harness
@@ -741,7 +804,8 @@ impl FederationEngine {
                 thread_id,
             };
             if home_site != self.site_id() {
-                let is_synced = sync_state.as_deref() == Some("synced");
+                let is_synced = sync_state.as_deref() == Some("synced")
+                    && self.is_remote_thread_confirmed(&tref);
                 let behind = cur_rev.unwrap_or(0) < max_min_rev;
                 if !is_synced || behind {
                     if let Err(err) = self.sync_remote_thread(&tref).await {
@@ -771,7 +835,7 @@ impl FederationEngine {
             .await?;
 
         let trow = sqlx::query(
-            "SELECT iid, title, status, current_revision, sync_state, summary, summary_updated_at
+            "SELECT iid, title, status, current_revision, sync_state, needs_snapshot, next_sync_at, summary, summary_updated_at
              FROM threads
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
@@ -789,11 +853,18 @@ impl FederationEngine {
         let thread_status: String = trow.try_get("status")?;
         let current_rev: i64 = trow.try_get("current_revision")?;
         let sync_state: String = trow.try_get("sync_state")?;
+        let needs_snapshot: i64 = trow.try_get("needs_snapshot")?;
+        let next_sync_at: Option<i64> = trow.try_get("next_sync_at")?;
         let thread_summary: String = trow.try_get("summary")?;
         let thread_summary_updated_at: Option<String> = trow.try_get("summary_updated_at")?;
 
-        // Remote threads must be synced before admitting wakes.
-        if thread.home_site != self.site_id() && sync_state != "synced" {
+        // Remote threads must have confirmed, gap-free catch-up before admitting wakes (R06).
+        if thread.home_site != self.site_id()
+            && (sync_state != "synced"
+                || needs_snapshot != 0
+                || next_sync_at.is_some()
+                || !self.is_remote_thread_confirmed(thread))
+        {
             tx.commit().await?;
             return Ok(0);
         }
@@ -1076,13 +1147,15 @@ impl FederationEngine {
             let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
             let input_hash = compute_wake_input_hash(
                 &wake_id,
+                &wake_mode,
                 trigger_seq,
                 &trigger_from,
                 &trigger_text,
                 &trigger_attachments,
+                &req_payload_str,
             )?;
 
-            // Evaluate Execution Gate independently per resource (Finding 6).
+            // Evaluate Execution Gate independently per resource for ALL wake modes (R05, S §6.1).
             let eval = self
                 .evaluate_wake_gate_detailed_tx(&mut *tx, &target_addr, &worker_addr, &trigger_from)
                 .await?;
@@ -1093,8 +1166,13 @@ impl FederationEngine {
             } else {
                 configured_perm
             };
+            let hold_perm_ceiling = if is_ephemeral {
+                PERM_READ_ONLY
+            } else {
+                configured_perm
+            };
 
-            if wake_mode == "thread_wake" {
+            {
                 let hold_rows = sqlx::query(
                     "SELECT id, resource_address, resource_kind, policy_version,
                             authorized_input_hash, permission_ceiling, status
@@ -1111,7 +1189,7 @@ impl FederationEngine {
                 // Any rejected/expired/invalidated hold blocks execution permanently.
                 let mut blocked_reason: Option<(&str, &str)> = None;
                 let mut has_pending = false;
-                let mut released_ceiling = configured_perm;
+                let mut released_ceiling = hold_perm_ceiling;
                 let mut released_count = 0usize;
                 let mut released_agent_ok = false;
                 let mut released_worker_ok = false;
@@ -1191,6 +1269,22 @@ impl FederationEngine {
                     .bind(&now_str)
                     .execute(&mut *tx)
                     .await?;
+                    if wake_mode == "fuse_draft"
+                        && let Some(did) = req_payload_val.get("draft_id").and_then(Value::as_str)
+                    {
+                        sqlx::query(
+                            "UPDATE thread_fuse_drafts SET status = 'reviewing', error_message = $5, updated_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4 AND status = 'drafting'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(did)
+                        .bind(msg)
+                        .bind(&now_str)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     continue;
                 }
                 if has_pending {
@@ -1228,6 +1322,22 @@ impl FederationEngine {
                     .bind(&now_str)
                     .execute(&mut *tx)
                     .await?;
+                    if wake_mode == "fuse_draft"
+                        && let Some(did) = req_payload_val.get("draft_id").and_then(Value::as_str)
+                    {
+                        sqlx::query(
+                            "UPDATE thread_fuse_drafts SET status = 'reviewing', error_message = $5, updated_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4 AND status = 'drafting'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(did)
+                        .bind(&reason)
+                        .bind(&now_str)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     continue;
                 }
 
@@ -1281,7 +1391,7 @@ impl FederationEngine {
                         .bind(rpver as i64)
                         .bind(trigger_from.as_canonical())
                         .bind(&input_hash)
-                        .bind(configured_perm)
+                        .bind(hold_perm_ceiling)
                         .bind(to_json(&approvers)?)
                         .bind(&reason)
                         .bind(truncate_valid_utf8(&trigger_text, 280))
@@ -1318,7 +1428,11 @@ impl FederationEngine {
 
                 if released_count > 0 {
                     gate_approved = true;
-                    effective_perm = released_ceiling;
+                    effective_perm = if is_ephemeral {
+                        min_perm(PERM_READ_ONLY, released_ceiling)
+                    } else {
+                        released_ceiling
+                    };
                 }
             }
 
@@ -1411,11 +1525,11 @@ impl FederationEngine {
                         cursor_after = seq;
                     }
                     let body: String = pr.try_get("body")?;
+                    // Enforce strict newest contiguous suffix (oldest-first eviction): stop at first cap hit (R19).
                     if kept.len() >= MAX_THREAD_CONTEXT_POSTS
                         || total_bytes + body.len() > MAX_THREAD_CONTEXT_BYTES
                     {
-                        omitted_count += 1;
-                        continue;
+                        break;
                     }
                     total_bytes += body.len();
                     let author = Address::from_str(&pr.try_get::<String, _>("author")?)
@@ -1440,32 +1554,36 @@ impl FederationEngine {
                         created_at,
                     });
                 }
-                if total_unseen > (kept.len() as i64) {
-                    omitted_count = omitted_count.max((total_unseen as u64) - (kept.len() as u64));
-                }
-                // Populate unseen_agreement_seqs even when >50 unseen posts exist.
-                if total_unseen > 50 {
-                    let ag_rows: Vec<i64> = sqlx::query_scalar(
-                        "SELECT seq FROM thread_posts
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                           AND seq > $4 AND fused_into_seq IS NULL AND is_agreement = 1
-                           AND seq != COALESCE($5, -1)
-                         ORDER BY seq DESC
-                         LIMIT 50",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(cursor_seq)
-                    .bind(trigger_seq)
-                    .fetch_all(&mut *tx)
-                    .await?;
-                    unseen_agreement_seqs = ag_rows
-                        .into_iter()
-                        .filter(|s| !consumed_set.contains(s))
-                        .map(|s| s as u64)
-                        .collect();
-                }
+                let consumed_unseen = if consumed_set.is_empty() {
+                    0u64
+                } else {
+                    consumed_set
+                        .iter()
+                        .filter(|&&s| s > cursor_seq && Some(s) != trigger_seq)
+                        .count() as u64
+                };
+                let eligible_unseen = (total_unseen as u64).saturating_sub(consumed_unseen);
+                omitted_count = eligible_unseen.saturating_sub(kept.len() as u64);
+                // Independently compute ALL unseen agreement seqs without LIMIT 50 truncation (R19).
+                let ag_rows: Vec<i64> = sqlx::query_scalar(
+                    "SELECT seq FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND seq > $4 AND fused_into_seq IS NULL AND is_agreement = 1
+                       AND seq != COALESCE($5, -1)
+                     ORDER BY seq DESC",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(cursor_seq)
+                .bind(trigger_seq)
+                .fetch_all(&mut *tx)
+                .await?;
+                unseen_agreement_seqs = ag_rows
+                    .into_iter()
+                    .filter(|s| !consumed_set.contains(s))
+                    .map(|s| s as u64)
+                    .collect();
                 kept.reverse();
                 unseen_agreement_seqs.reverse();
                 thread_context = kept;
@@ -1613,6 +1731,24 @@ impl FederationEngine {
                 if let Some(dv) = req_payload_val.get("draft_version") {
                     meta.insert("draft_version".into(), dv.clone());
                 }
+                if let Some(md) = req_payload_val.get("draft_markdown") {
+                    meta.insert("draft_markdown".into(), md.clone());
+                }
+                if let Some(cm) = req_payload_val.get("comments") {
+                    meta.insert("comments".into(), cm.clone());
+                }
+                if let Some(ins) = req_payload_val.get("instruction") {
+                    meta.insert("instruction".into(), ins.clone());
+                }
+                if let Some(ins_s) = req_payload_val
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !trigger_text.contains(ins_s)
+                {
+                    trigger_text = format!("{trigger_text}\n\n{ins_s}");
+                }
             }
 
             let snapshot = InputSnapshot {
@@ -1705,18 +1841,33 @@ impl FederationEngine {
         }
         let lease_secs = req.lease_seconds.clamp(1, 3600);
         let wait_ms = req.wait_ms.min(25_000);
+        // Track live waiter ownership for the exact lifetime of this request (R04).
+        let _waiter_guard = self.acquire_harness_waiter(harness, req.worker_instance_id)?;
+        // Record external worker presence separately from claimed `harness_worker_leases` (R04).
+        self.record_external_worker_seen(harness, lease_secs as u64);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let notifier = self.turn_notify_for_harness(harness);
 
         loop {
-            if let Some(claimed) = self.try_claim_once(&req, lease_secs).await? {
-                return Ok(Some(claimed));
+            // Register & enable notifier BEFORE querying DB so an enqueue at the boundary is never lost (R04).
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            match self.try_claim_once(&req, lease_secs).await? {
+                ClaimAttemptOutcome::Claimed(claimed) => return Ok(Some(*claimed)),
+                ClaimAttemptOutcome::InitWorkspace(tref) => {
+                    // Run workspace/Git initialization strictly outside the DB write lock (R01).
+                    self.ensure_workspace_initialized(&tref).await?;
+                    continue;
+                }
+                ClaimAttemptOutcome::Empty => {}
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(None);
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let _ = tokio::time::timeout(remaining, notifier.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -1724,7 +1875,7 @@ impl FederationEngine {
         &self,
         req: &ClaimTurnRequest,
         lease_secs: i64,
-    ) -> FedResult<Option<ClaimedTurn>> {
+    ) -> FedResult<ClaimAttemptOutcome> {
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
         let expires_at = now + ChronoDuration::seconds(lease_secs);
@@ -1763,7 +1914,7 @@ impl FederationEngine {
             takeover = true;
         }
 
-        // Fence any superseded worker_instance_id attempts on takeover (Finding 8).
+        // Fence any superseded worker_instance_id attempts on takeover (R03, Finding 8).
         if takeover {
             let fenced = self
                 .fence_superseded_harness_attempts_tx(&mut *tx, harness, &inst_id_str, now_ms)
@@ -1771,64 +1922,64 @@ impl FederationEngine {
             notify_harnesses.extend(fenced);
         }
 
-        // Update/acquire harness ownership lease (never shorten an existing lease for same instance).
-        sqlx::query(
-            "INSERT INTO harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (site_id, harness) DO UPDATE SET
-                worker_instance_id = excluded.worker_instance_id,
-                worker_id = excluded.worker_id,
-                lease_expires_at = CASE
-                    WHEN harness_worker_leases.worker_instance_id = excluded.worker_instance_id
-                         AND harness_worker_leases.lease_expires_at > excluded.lease_expires_at
-                    THEN harness_worker_leases.lease_expires_at
-                    ELSE excluded.lease_expires_at
-                END,
-                updated_at = excluded.updated_at",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .bind(&inst_id_str)
-        .bind(&req.worker_id)
-        .bind(expires_ms)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-
-        // Pick oldest eligible queued turn matching this harness.
-        let candidates = sqlx::query(
-            "SELECT t.id, t.home_site, t.thread_id, t.wake_id, t.membership_id,
-                    t.conversation_address, t.input_snapshot,
-                    a.harness_binding_json, a.account_slot_id, a.sandbox_mode,
-                    a.worker_address, a.permission_policy_version, a.home_site AS agent_home_site,
-                    a.thread_id AS agent_thread_id
-             FROM turns t
-             JOIN agents a ON a.site_id = t.site_id AND a.address = t.conversation_address
-             WHERE t.site_id = $1 AND t.status = 'queued'
-               AND LOWER(a.harness) = LOWER($2)
-               AND a.archived = 0 AND a.retired = 0
-             ORDER BY t.created_at ASC, t.id ASC",
-        )
-        .bind(self.site_id())
-        .bind(harness)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for trow in candidates {
-            let turn_id = parse_uuid(&trow.try_get::<String, _>("id")?)?;
-            let thread = ThreadRef {
-                home_site: trow.try_get("home_site")?,
-                thread_id: trow.try_get("thread_id")?,
-            };
-            let agent_hs: String = trow.try_get("agent_home_site")?;
-            let agent_tid: String = trow.try_get("agent_thread_id")?;
-            let wake_id = parse_uuid(&trow.try_get::<String, _>("wake_id")?)?;
-            let wake_id_str = wake_id.hyphenated().to_string();
-            let target_mid: String = trow.try_get("membership_id")?;
-            let conv_addr = Address::from_str(&trow.try_get::<String, _>("conversation_address")?)?;
-            let mut snapshot: InputSnapshot =
-                serde_json::from_str(&trow.try_get::<String, _>("input_snapshot")?)
-                    .map_err(|e| FedError::Internal(anyhow::anyhow!("Corrupt input_snapshot: {e}")))?;
+        // Page lightweight candidate keys via partial index `idx_turns_queued_claim`
+        // WITHOUT copying `t.input_snapshot` for skipped rows; fetch snapshot only for candidate (R19).
+        const CLAIM_PAGE_SIZE: i64 = 32;
+        let mut cursor_created_at: Option<i64> = None;
+        let mut cursor_id: Option<String> = None;
+        'pages: loop {
+            let candidates = sqlx::query(
+                "SELECT t.id, t.created_at AS turn_created_at, t.home_site, t.thread_id, t.wake_id, t.membership_id,
+                        t.conversation_address,
+                        a.harness_binding_json, a.account_slot_id, a.sandbox_mode,
+                        a.worker_address, a.permission_policy_version, a.home_site AS agent_home_site,
+                        a.thread_id AS agent_thread_id
+                 FROM turns t
+                 JOIN agents a ON a.site_id = t.site_id AND a.address = t.conversation_address
+                 WHERE t.site_id = $1 AND t.status = 'queued'
+                   AND LOWER(a.harness) = LOWER($2)
+                   AND a.archived = 0 AND a.retired = 0
+                   AND ($3 IS NULL OR t.created_at > $3 OR (t.created_at = $3 AND t.id > $4))
+                 ORDER BY t.created_at ASC, t.id ASC
+                 LIMIT $5",
+            )
+            .bind(self.site_id())
+            .bind(harness)
+            .bind(cursor_created_at)
+            .bind(cursor_id.as_deref())
+            .bind(CLAIM_PAGE_SIZE)
+            .fetch_all(&mut *tx)
+            .await?;
+            let page_len = candidates.len();
+            if page_len == 0 {
+                break 'pages;
+            }
+            for trow in candidates {
+                let row_created_at: i64 = trow.try_get("turn_created_at")?;
+                let row_id: String = trow.try_get("id")?;
+                cursor_created_at = Some(row_created_at);
+                cursor_id = Some(row_id.clone());
+                let turn_id = parse_uuid(&row_id)?;
+                let thread = ThreadRef {
+                    home_site: trow.try_get("home_site")?,
+                    thread_id: trow.try_get("thread_id")?,
+                };
+                let agent_hs: String = trow.try_get("agent_home_site")?;
+                let agent_tid: String = trow.try_get("agent_thread_id")?;
+                let wake_id = parse_uuid(&trow.try_get::<String, _>("wake_id")?)?;
+                let wake_id_str = wake_id.hyphenated().to_string();
+                let target_mid: String = trow.try_get("membership_id")?;
+                let conv_addr = Address::from_str(&trow.try_get::<String, _>("conversation_address")?)?;
+                let snap_raw: String = sqlx::query_scalar(
+                    "SELECT input_snapshot FROM turns WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(&row_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let mut snapshot: InputSnapshot =
+                    serde_json::from_str(&snap_raw)
+                        .map_err(|e| FedError::Internal(anyhow::anyhow!("Corrupt input_snapshot: {e}")))?;
 
             let wake_mode = snapshot
                 .payload
@@ -1839,15 +1990,35 @@ impl FederationEngine {
                 .to_owned();
             let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
 
-            // Revalidate agent binding, thread status, and active membership before issuing attempt.
-            let thread_status: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            // Revalidate agent binding, thread status, confirmed remote authority, and active membership before issuing attempt (R06).
+            let thread_row = sqlx::query(
+                "SELECT status, sync_state, needs_snapshot, next_sync_at FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
             .bind(&thread.home_site)
             .bind(&thread.thread_id)
             .fetch_optional(&mut *tx)
             .await?;
+            let (thread_status, remote_authority_ok) = match thread_row {
+                Some(tr) => {
+                    let st: String = tr.try_get("status")?;
+                    let sync_state: String = tr.try_get("sync_state")?;
+                    let needs_snapshot: i64 = tr.try_get("needs_snapshot")?;
+                    let next_sync_at: Option<i64> = tr.try_get("next_sync_at")?;
+                    let ok = thread.home_site == self.site_id()
+                        || (sync_state == "synced"
+                            && needs_snapshot == 0
+                            && next_sync_at.is_none()
+                            && self.is_remote_thread_confirmed(&thread));
+                    (Some(st), ok)
+                }
+                None => (None, false),
+            };
+            if !remote_authority_ok {
+                // Do not cancel or claim while remote catch-up is pending/stale; wait for confirmed sync (R06).
+                continue;
+            }
             let mem_active: i64 = if wake_mode == "summary_refresh" && target_mid == "summary" {
                 sqlx::query_scalar(
                     "SELECT active FROM thread_memberships
@@ -1930,7 +2101,7 @@ impl FederationEngine {
                 continue;
             }
 
-            // Revalidate gate & policy versions & released hold ceilings at claim (Finding 6).
+            // Revalidate gate & policy versions & released hold ceilings at claim for ALL wake modes (R05, Finding 6).
             let worker_addr = Address::from_str(&trow.try_get::<String, _>("worker_address")?)
                 .unwrap_or_else(|_| Address::new(harness, self.site_id()).unwrap());
             let (worker_perm_opt, _) = self.load_worker_permission_and_owners(&worker_addr);
@@ -1944,9 +2115,7 @@ impl FederationEngine {
                 self.config.default_worker_permission.as_deref(),
             );
 
-            let eff_perm = if is_ephemeral {
-                PERM_READ_ONLY
-            } else {
+            let eff_perm = {
                 let eval = self
                     .evaluate_wake_gate_detailed_tx(
                         &mut *tx,
@@ -1977,10 +2146,29 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
+                    if wake_mode == "fuse_draft"
+                        && let Some(did) = snapshot.payload.metadata.get("draft_id").and_then(Value::as_str)
+                    {
+                        sqlx::query(
+                            "UPDATE thread_fuse_drafts SET status = 'reviewing', error_message = 'Policy rejected before claim', updated_at = $5
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4 AND status = 'drafting'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(did)
+                        .bind(now_iso())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     continue;
                 }
 
-                let mut hold_ceiling = configured_perm;
+                let mut hold_ceiling = if is_ephemeral {
+                    PERM_READ_ONLY
+                } else {
+                    configured_perm
+                };
                 let mut released_agent = false;
                 let mut released_worker = false;
                 let hold_rows = sqlx::query(
@@ -2041,16 +2229,20 @@ impl FederationEngine {
                     .await?;
                     continue;
                 }
-                min_perm(
-                    resolve_authorized_permission(
-                        configured_perm,
-                        agent_pol_ver,
-                        worker_pol_ver,
-                        &snapshot.permission_auth,
-                        false,
-                    ),
-                    hold_ceiling,
-                )
+                if is_ephemeral {
+                    min_perm(PERM_READ_ONLY, hold_ceiling)
+                } else {
+                    min_perm(
+                        resolve_authorized_permission(
+                            configured_perm,
+                            agent_pol_ver,
+                            worker_pol_ver,
+                            &snapshot.permission_auth,
+                            false,
+                        ),
+                        hold_ceiling,
+                    )
+                }
             };
 
             snapshot.permission_auth.authorized_perm = eff_perm.to_owned();
@@ -2058,34 +2250,77 @@ impl FederationEngine {
                 obj.insert("permission".into(), json!(eff_perm));
             }
 
-            // Populate active bound secret leases for this attempt (Finding 5).
+            // Populate active bound secret leases using the EXACT same predicate as redemption (R07).
             let mut secret_leases = BTreeMap::new();
-            let lease_rows = sqlx::query(
-                "SELECT id, secret_name FROM secret_leases
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                   AND LOWER(target_agent_address) = LOWER($4)
-                   AND (wake_id IS NULL OR wake_id = $5)
-                   AND revoked = 0 AND expires_at_ms > $6
-                   AND used_count < max_uses
-                 ORDER BY created_at DESC",
+            let requester_addr_str = snapshot.permission_auth.requester.as_canonical();
+            let claim_post_seq = snapshot
+                .payload
+                .metadata
+                .get("post_seq")
+                .and_then(Value::as_i64);
+            let authorized_leases = self
+                .list_authorized_secret_leases_tx(
+                    &mut *tx,
+                    &thread,
+                    &conv_addr.as_canonical(),
+                    &wake_id_str,
+                    claim_post_seq,
+                    &requester_addr_str,
+                    None,
+                    now_ms,
+                )
+                .await?;
+            for (lid, _sid, sname, _owner, _ct, _nonce) in authorized_leases {
+                secret_leases.entry(sname).or_insert(lid);
+            }
+
+            // Check workspace initialization WITHOUT doing filesystem/Git work inside the DB write lock (R01).
+            let ws_state = sqlx::query(
+                "SELECT workspace_id, initialized FROM thread_workspaces
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
             .bind(&thread.home_site)
             .bind(&thread.thread_id)
-            .bind(conv_addr.as_canonical())
-            .bind(&wake_id_str)
-            .bind(now_ms)
-            .fetch_all(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            for sr in lease_rows {
-                let sname: String = sr.try_get("secret_name")?;
-                let lid: String = sr.try_get("id")?;
-                secret_leases.entry(sname).or_insert(lid);
-            }
+            let workspace_id = match ws_state {
+                Some(wsr) if wsr.try_get::<i64, _>("initialized")? != 0 => {
+                    parse_uuid(&wsr.try_get::<String, _>("workspace_id")?)?
+                }
+                _ => {
+                    // Release write lock so claim_turn runs the shared locked initializer outside tx.
+                    tx.commit().await?;
+                    for h in notify_harnesses {
+                        self.notify_turn_queued_for_harness(&h);
+                    }
+                    return Ok(ClaimAttemptOutcome::InitWorkspace(thread));
+                }
+            };
 
-            // Allocate/ensure local UUIDv4 thread workspace on disk.
-            let workspace_id = ensure_thread_workspace_tx(&mut *tx, self.site_id(), &thread).await?;
-            let _ = ensure_workspace_uuid_dir_on_disk(&self.config.effective_workspaces_dir(), workspace_id)?;
+            // Only persist/extend harness_worker_leases when actually issuing a claimed attempt (R04).
+            sqlx::query(
+                "INSERT INTO harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (site_id, harness) DO UPDATE SET
+                    worker_instance_id = excluded.worker_instance_id,
+                    worker_id = excluded.worker_id,
+                    lease_expires_at = CASE
+                        WHEN harness_worker_leases.worker_instance_id = excluded.worker_instance_id
+                             AND harness_worker_leases.lease_expires_at > excluded.lease_expires_at
+                        THEN harness_worker_leases.lease_expires_at
+                        ELSE excluded.lease_expires_at
+                    END,
+                    updated_at = excluded.updated_at",
+            )
+            .bind(self.site_id())
+            .bind(harness)
+            .bind(&inst_id_str)
+            .bind(&req.worker_id)
+            .bind(expires_ms)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
 
             let mut binding: HarnessBinding =
                 serde_json::from_str(&trow.try_get::<String, _>("harness_binding_json")?)
@@ -2165,7 +2400,7 @@ impl FederationEngine {
             }
             self.refresh_deadline_timer();
 
-            return Ok(Some(ClaimedTurn {
+            return Ok(ClaimAttemptOutcome::Claimed(Box::new(ClaimedTurn {
                 turn_id,
                 attempt_id,
                 conversation_address: conv_addr,
@@ -2178,17 +2413,24 @@ impl FederationEngine {
                 lease_expires_at: expires_at,
                 account_slot_id,
                 secret_leases,
-            }));
+            })));
+        }
+
+            if (page_len as i64) < CLAIM_PAGE_SIZE {
+                break 'pages;
+            }
         }
 
         tx.commit().await?;
         for h in notify_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
-        Ok(None)
+        Ok(ClaimAttemptOutcome::Empty)
     }
 
-    /// Stage workspace/blob attachments from a completed checkpoint outside any DB write lock (Finding 20, 25).
+    /// Stage workspace `chobits-file://` / markdown image attachments outside any DB write lock (R02, Finding 20, 25).
+    /// `chobits-blob://` references are strictly resolved & authorized inside the commit transaction
+    /// via the shared `validate_and_resolve_attachments_tx`.
     async fn prepare_completed_attachments(
         &self,
         attempt_id: Uuid,
@@ -2197,7 +2439,6 @@ impl FederationEngine {
     ) -> FedResult<(String, Vec<AttachmentManifest>)> {
         let mut published_text = final_text.to_owned();
         let mut published_attachments: Vec<AttachmentManifest> = Vec::new();
-        let mut seen_shas: BTreeSet<String> = BTreeSet::new();
 
         if final_text.contains("chobits-file://") || final_text.contains("![") {
             let ws_key: Option<String> = sqlx::query_scalar(
@@ -2226,58 +2467,7 @@ impl FederationEngine {
                 )
                 .await?;
                 published_text = staged.rewritten_text;
-                for att in atts {
-                    seen_shas.insert(att.sha256.to_ascii_lowercase());
-                    published_attachments.push(att);
-                }
-            }
-        }
-
-        // Resolve already-uploaded chobits-blob:// references scoped to THIS thread only.
-        let now_ms = dt_to_ms(Utc::now());
-        for sha in extract_chobits_blob_shas(&published_text) {
-            if seen_shas.contains(&sha) {
-                continue;
-            }
-            let allowed_in_thread: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM blob_post_refs
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4
-                 UNION ALL
-                 SELECT 1 FROM blob_stages
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4
-                   AND expires_at > $5
-                 LIMIT 1",
-            )
-            .bind(self.site_id())
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .bind(&sha)
-            .bind(now_ms)
-            .fetch_optional(self.db.pool())
-            .await?;
-            if allowed_in_thread.is_none() {
-                continue;
-            }
-            if let Some(row) = sqlx::query(
-                "SELECT media_type, size_bytes FROM blobs WHERE site_id = $1 AND sha256 = $2",
-            )
-            .bind(self.site_id())
-            .bind(&sha)
-            .fetch_optional(self.db.pool())
-            .await?
-            {
-                let media_type: String = row.try_get("media_type")?;
-                let size_bytes: i64 = row.try_get("size_bytes")?;
-                seen_shas.insert(sha.clone());
-                published_attachments.push(AttachmentManifest {
-                    name: format!("blob-{}", &sha[..12]),
-                    media_type,
-                    size_bytes: size_bytes.max(0) as u64,
-                    sha256: sha,
-                    format: None,
-                    file_count: None,
-                    base_commit: None,
-                });
+                published_attachments.extend(atts);
             }
         }
 
@@ -2298,17 +2488,18 @@ impl FederationEngine {
         let seq = req.checkpoint_seq();
         let acked_steer_seq = req.acked_steer_seq();
 
-        // Pre-stage blobs outside DB write transaction when this is a completed checkpoint (Finding 20, 25).
+        // Pre-stage workspace files outside DB write transaction ONLY for live non-replay
+        // completed checkpoints owned by this attempt (R02, Finding 20, 25).
         let prepared_atts = if let CheckpointRequest::Completed { final_text, .. } = &req {
             let trimmed = final_text.trim();
             if !trimmed.is_empty()
                 && trimmed != "[NO_REPLY]"
-                && (final_text.contains("chobits-file://")
-                    || final_text.contains("![")
-                    || final_text.contains(CHOBITS_BLOB_PREFIX))
+                && (final_text.contains("chobits-file://") || final_text.contains("!["))
             {
                 let meta_row = sqlx::query(
-                    "SELECT t.home_site, t.thread_id, t.input_snapshot
+                    "SELECT a.worker_instance_id, a.harness, a.status, a.last_checkpoint_seq,
+                            a.last_checkpoint_hash, t.current_attempt_id, t.status AS turn_status,
+                            t.home_site, t.thread_id, t.input_snapshot
                      FROM turn_attempts a
                      JOIN turns t ON t.id = a.turn_id
                      WHERE a.site_id = $1 AND a.id = $2",
@@ -2318,24 +2509,63 @@ impl FederationEngine {
                 .fetch_optional(self.db.pool())
                 .await?;
                 if let Some(mr) = meta_row {
-                    let snap: InputSnapshot =
-                        serde_json::from_str(&mr.try_get::<String, _>("input_snapshot")?)
-                            .map_err(|e| FedError::Internal(e.into()))?;
-                    let is_eph = snap
-                        .payload
-                        .metadata
-                        .get("wake_mode")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_ephemeral_wake_mode);
-                    if !is_eph {
-                        let tref = ThreadRef {
-                            home_site: mr.try_get("home_site")?,
-                            thread_id: mr.try_get("thread_id")?,
-                        };
-                        Some(
-                            self.prepare_completed_attachments(attempt_id, &tref, final_text)
-                                .await?,
-                        )
+                    let last_seq_pre: i64 = mr.try_get("last_checkpoint_seq")?;
+                    let last_hash_pre: String = mr.try_get("last_checkpoint_hash")?;
+                    let att_status_pre: String = mr.try_get("status")?;
+                    let cur_att_pre: Option<String> = mr.try_get("current_attempt_id")?;
+                    let att_inst_pre: String = mr.try_get("worker_instance_id")?;
+                    let harness_pre: String = mr.try_get("harness")?;
+                    let is_exact_replay = seq == (last_seq_pre as u64)
+                        && !last_hash_pre.is_empty()
+                        && req_hash == last_hash_pre;
+                    let is_terminal_pre =
+                        crate::federation::checkpoint_fsm::is_terminal_attempt_status(
+                            &att_status_pre,
+                        );
+                    let is_current_pre =
+                        cur_att_pre.as_deref() == Some(&attempt_id.hyphenated().to_string());
+                    let owner_pre = sqlx::query(
+                        "SELECT worker_instance_id, lease_expires_at FROM harness_worker_leases
+                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
+                    )
+                    .bind(self.site_id())
+                    .bind(&harness_pre)
+                    .fetch_optional(self.db.pool())
+                    .await?;
+                    let can_stage_owner = match owner_pre {
+                        Some(ref r) => {
+                            let oi: String = r.try_get("worker_instance_id")?;
+                            let oe: i64 = r.try_get("lease_expires_at")?;
+                            if oe > now_ms {
+                                oi == att_inst_pre
+                            } else {
+                                oi == att_inst_pre && att_status_pre == "expired_reconciling" && seq >= 1
+                            }
+                        }
+                        None => att_status_pre == "expired_reconciling" && seq >= 1,
+                    };
+                    if !is_exact_replay && !is_terminal_pre && is_current_pre && can_stage_owner {
+                        let snap: InputSnapshot =
+                            serde_json::from_str(&mr.try_get::<String, _>("input_snapshot")?)
+                                .map_err(|e| FedError::Internal(e.into()))?;
+                        let is_eph = snap
+                            .payload
+                            .metadata
+                            .get("wake_mode")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_ephemeral_wake_mode);
+                        if !is_eph {
+                            let tref = ThreadRef {
+                                home_site: mr.try_get("home_site")?,
+                                thread_id: mr.try_get("thread_id")?,
+                            };
+                            Some(
+                                self.prepare_completed_attachments(attempt_id, &tref, final_text)
+                                    .await?,
+                            )
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -2359,11 +2589,11 @@ impl FederationEngine {
             .await?;
 
         let arow = sqlx::query(
-            "SELECT a.turn_id, a.worker_instance_id, a.harness, a.status, a.lease_expires_at,
+            "SELECT a.turn_id, a.worker_instance_id, a.worker_id, a.harness, a.status, a.lease_expires_at,
                     a.last_checkpoint_seq, a.last_checkpoint_hash, a.claimed_session_id, a.session_id,
                     t.home_site, t.thread_id, t.wake_id, t.membership_id, t.conversation_address,
-                    t.current_attempt_id, t.cancel_requested_at, t.cancel_reason, t.input_snapshot,
-                    t.context_cursor_after, t.snapshot_revision
+                    t.status AS turn_status, t.current_attempt_id, t.cancel_requested_at, t.cancel_reason,
+                    t.input_snapshot, t.context_cursor_after, t.snapshot_revision
              FROM turn_attempts a
              JOIN turns t ON t.id = a.turn_id
              WHERE a.site_id = $1 AND a.id = $2",
@@ -2376,17 +2606,17 @@ impl FederationEngine {
 
         let turn_id = parse_uuid(&arow.try_get::<String, _>("turn_id")?)?;
         let cur_att_id: Option<String> = arow.try_get("current_attempt_id")?;
-        if cur_att_id.as_deref() != Some(&attempt_id.hyphenated().to_string()) {
-            return Err(FedError::conflict("Attempt has been superseded"));
-        }
-
+        let is_current_attempt = cur_att_id.as_deref() == Some(&attempt_id.hyphenated().to_string());
         let att_worker_inst: String = arow.try_get("worker_instance_id")?;
+        let att_worker_id: String = arow.try_get("worker_id")?;
         let att_status: String = arow.try_get("status")?;
+        let turn_status: String = arow.try_get("turn_status")?;
         let last_seq: i64 = arow.try_get("last_checkpoint_seq")?;
         let last_hash: String = arow.try_get("last_checkpoint_hash")?;
         let claimed_sid: String = arow.try_get("claimed_session_id")?;
         let cur_sid: String = arow.try_get("session_id")?;
-        let lease_exp = ms_to_dt(arow.try_get("lease_expires_at")?);
+        let lease_exp_ms: i64 = arow.try_get("lease_expires_at")?;
+        let lease_exp = ms_to_dt(lease_exp_ms);
         let cancel_requested = arow.try_get::<Option<i64>, _>("cancel_requested_at")?.is_some();
         let cancel_reason: Option<String> = arow.try_get("cancel_reason")?;
         let thread = ThreadRef {
@@ -2417,8 +2647,126 @@ impl FederationEngine {
             .await?;
         }
 
-        // Exact replay check BEFORE terminal/lease checks (handles retries after response loss).
-        if seq == (last_seq as u64) && !last_hash.is_empty() && req_hash == last_hash {
+        let wake_mode = snapshot
+            .payload
+            .metadata
+            .get("wake_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("thread_wake")
+            .to_owned();
+        let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
+
+        let owner_row = sqlx::query(
+            "SELECT worker_instance_id, lease_expires_at FROM harness_worker_leases
+             WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
+        )
+        .bind(self.site_id())
+        .bind(&harness)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (live_owner_instance_id, recorded_owner_instance_id) = match owner_row {
+            Some(ref r) => {
+                let owner_inst: String = r.try_get("worker_instance_id")?;
+                let owner_exp: i64 = r.try_get("lease_expires_at")?;
+                (
+                    if owner_exp > now_ms {
+                        Some(owner_inst.clone())
+                    } else {
+                        None
+                    },
+                    Some(owner_inst),
+                )
+            }
+            None => (None, None),
+        };
+
+        let att_snap = crate::federation::checkpoint_fsm::AttemptSnapshot {
+            is_current_attempt,
+            turn_status,
+            attempt_status: att_status.clone(),
+            worker_instance_id: att_worker_inst.clone(),
+            harness: harness.clone(),
+            last_seq: last_seq.max(0) as u64,
+            last_hash: last_hash.clone(),
+            claimed_session_id: claimed_sid.clone(),
+            session_id: cur_sid.clone(),
+            lease_expires_at_ms: lease_exp_ms,
+            cancel_requested,
+            is_ephemeral,
+            session_recovery_count: snapshot.session_recovery_count as u64,
+        };
+        let owner_snap = crate::federation::checkpoint_fsm::OwnerSnapshot {
+            live_owner_instance_id,
+            recorded_owner_instance_id,
+        };
+        let (fsm_sid, fsm_harness, fsm_lost_sid, fsm_frames_empty, fsm_events_empty, fsm_usage_none) =
+            match &req {
+                CheckpointRequest::Running {
+                    session_id,
+                    raw_frames,
+                    status_events,
+                    usage,
+                    ..
+                } => (
+                    session_id.as_str(),
+                    harness.as_str(),
+                    "",
+                    raw_frames.is_empty(),
+                    status_events.is_empty(),
+                    usage.is_none(),
+                ),
+                CheckpointRequest::Completed {
+                    harness_binding,
+                    raw_frames,
+                    status_events,
+                    usage,
+                    ..
+                }
+                | CheckpointRequest::Failed {
+                    harness_binding,
+                    raw_frames,
+                    status_events,
+                    usage,
+                    ..
+                }
+                | CheckpointRequest::Cancelled {
+                    harness_binding,
+                    raw_frames,
+                    status_events,
+                    usage,
+                    ..
+                } => (
+                    harness_binding.session_id.as_str(),
+                    harness_binding.harness.as_str(),
+                    "",
+                    raw_frames.is_empty(),
+                    status_events.is_empty(),
+                    usage.is_none(),
+                ),
+                CheckpointRequest::SessionLost {
+                    lost_session_id, ..
+                } => ("", harness.as_str(), lost_session_id.as_str(), true, true, true),
+            };
+        let fsm_input = crate::federation::checkpoint_fsm::CheckpointInput {
+            state: req.state_str(),
+            checkpoint_seq: seq,
+            req_hash: &req_hash,
+            session_id: fsm_sid,
+            harness: fsm_harness,
+            lost_session_id: fsm_lost_sid,
+            frames_empty: fsm_frames_empty,
+            status_events_empty: fsm_events_empty,
+            usage_none: fsm_usage_none,
+            now_ms,
+        };
+        let fsm_decision =
+            crate::federation::checkpoint_fsm::evaluate_checkpoint(&att_snap, &owner_snap, &fsm_input)?;
+
+        // Handle exact replay early return (without renewing leases or replaying effects).
+        if matches!(
+            fsm_decision,
+            crate::federation::checkpoint_fsm::CheckpointDecision::ReplayCommitted
+        ) {
             let steers = self
                 .load_unacked_steers_tx(&mut *tx, attempt_id, acked_steer_seq)
                 .await?;
@@ -2438,75 +2786,31 @@ impl FederationEngine {
             });
         }
 
-        // Reject writes to already-terminal attempts.
-        if matches!(
-            att_status.as_str(),
-            "completed" | "failed" | "cancelled" | "session_lost" | "uncertain" | "expired_requeued"
-        ) {
-            return Err(FedError::conflict(format!(
-                "Attempt '{attempt_id}' is already terminal ('{att_status}')"
-            )));
-        }
-
-        // Enforce live harness_worker_leases owner (including expired_reconciling recovery at seq >= 1).
-        let owner_row = sqlx::query(
-            "SELECT worker_instance_id, lease_expires_at FROM harness_worker_leases
-             WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
-        )
-        .bind(self.site_id())
-        .bind(&harness)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let owner_ok = match owner_row {
-            Some(ref r) => {
-                let owner_inst: String = r.try_get("worker_instance_id")?;
-                let owner_exp: i64 = r.try_get("lease_expires_at")?;
-                owner_inst == att_worker_inst && owner_exp > now_ms
-            }
-            None => false,
+        let sse_raw_frames: Vec<String> = match &req {
+            CheckpointRequest::Running { raw_frames, .. }
+            | CheckpointRequest::Completed { raw_frames, .. }
+            | CheckpointRequest::Failed { raw_frames, .. }
+            | CheckpointRequest::Cancelled { raw_frames, .. } => raw_frames.clone(),
+            CheckpointRequest::SessionLost { .. } => Vec::new(),
         };
-        if !owner_ok && !(att_status == "expired_reconciling" && seq >= 1) {
-            return Err(FedError::conflict(
-                "Worker instance no longer owns harness lease",
-            ));
-        }
-
-        let wake_mode = snapshot
-            .payload
-            .metadata
-            .get("wake_mode")
-            .and_then(Value::as_str)
-            .unwrap_or("thread_wake")
-            .to_owned();
-        let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
-
-        // Enforce immutable harness binding on non-ephemeral checkpoints.
-        if let CheckpointRequest::Completed { harness_binding, .. }
-        | CheckpointRequest::Failed { harness_binding, .. }
-        | CheckpointRequest::Cancelled { harness_binding, .. } = &req
-        {
-            if !harness_binding.harness.is_empty()
-                && !harness_binding.harness.eq_ignore_ascii_case(&harness)
-            {
-                return Err(FedError::conflict("Cannot change bound harness"));
-            }
-            if !is_ephemeral
-                && !cur_sid.is_empty()
-                && !harness_binding.session_id.trim().is_empty()
-                && harness_binding.session_id.trim() != cur_sid
-            {
-                return Err(FedError::conflict(
-                    "Cannot change already-bound native session_id",
-                ));
-            }
-        }
-
-        let raw_outcome = req.state_str();
+        let sse_summary: String = match &req {
+            CheckpointRequest::Completed { summary, .. }
+            | CheckpointRequest::Failed { summary, .. }
+            | CheckpointRequest::Cancelled { summary, .. }
+            | CheckpointRequest::SessionLost { summary, .. } => summary.clone(),
+            CheckpointRequest::Running { .. } => String::new(),
+        };
+        let sse_usage = match &req {
+            CheckpointRequest::Running { usage, .. }
+            | CheckpointRequest::Completed { usage, .. }
+            | CheckpointRequest::Failed { usage, .. }
+            | CheckpointRequest::Cancelled { usage, .. } => usage.clone(),
+            CheckpointRequest::SessionLost { .. } => None,
+        };
         let (resp_state, resp_seq, resp_exp) = match req {
             CheckpointRequest::Running {
                 checkpoint_seq,
                 lease_seconds,
-                session_id,
                 raw_frames,
                 status_events,
                 ..
@@ -2515,184 +2819,189 @@ impl FederationEngine {
                 let final_exp = if new_exp > lease_exp { new_exp } else { lease_exp };
                 let final_exp_ms = dt_to_ms(final_exp);
 
-                // Seq=0 start barrier moves claimed -> running and advances agent context cursor (Finding 8, 26).
-                if checkpoint_seq == 0 && att_status == "claimed" {
-                    if !raw_frames.is_empty() {
-                        return Err(FedError::BadRequest(
-                            "seq=0 start barrier must not contain raw_frames".into(),
-                        ));
-                    }
-                    if !cur_sid.is_empty()
-                        && !session_id.trim().is_empty()
-                        && session_id.trim() != cur_sid
-                    {
-                        return Err(FedError::conflict(
-                            "seq=0 session_id conflicts with bound session_id",
-                        ));
-                    }
-                    sqlx::query(
-                        "UPDATE turn_attempts
-                         SET status = 'running', lease_expires_at = $2, last_checkpoint_seq = 0, last_checkpoint_hash = $3
-                         WHERE id = $1",
-                    )
-                    .bind(attempt_id.hyphenated().to_string())
-                    .bind(final_exp_ms)
-                    .bind(&req_hash)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE harness_worker_leases
-                         SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
-                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
-                    )
-                    .bind(self.site_id())
-                    .bind(&harness)
-                    .bind(final_exp_ms)
-                    .bind(now_ms)
-                    .bind(&att_worker_inst)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE turns SET status = 'running', updated_at = $2 WHERE id = $1",
-                    )
-                    .bind(turn_id.hyphenated().to_string())
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    if !is_ephemeral {
+                match fsm_decision {
+                    crate::federation::checkpoint_fsm::CheckpointDecision::StartBarrier => {
                         sqlx::query(
-                            "UPDATE agents SET context_cursor_seq = MAX(context_cursor_seq, $2),
-                                 context_cursor_revision = MAX(context_cursor_revision, $3)
-                             WHERE site_id = $1 AND address = $4",
+                            "UPDATE turn_attempts
+                             SET status = 'running', lease_expires_at = $2, last_checkpoint_seq = 0, last_checkpoint_hash = $3
+                             WHERE id = $1",
                         )
-                        .bind(self.site_id())
-                        .bind(cursor_after)
-                        .bind(snapshot_rev)
-                        .bind(&conv_addr_str)
+                        .bind(attempt_id.hyphenated().to_string())
+                        .bind(final_exp_ms)
+                        .bind(&req_hash)
                         .execute(&mut *tx)
                         .await?;
-                    }
-                    ("running".to_owned(), 0u64, final_exp)
-                } else if checkpoint_seq == (last_seq as u64)
-                    && raw_frames.is_empty()
-                    && status_events.is_empty()
-                    && (session_id.is_empty() || session_id == cur_sid)
-                {
-                    // Empty heartbeat extends BOTH attempt and harness lease monotonically.
-                    sqlx::query(
-                        "UPDATE turn_attempts SET lease_expires_at = $2 WHERE id = $1",
-                    )
-                    .bind(attempt_id.hyphenated().to_string())
-                    .bind(final_exp_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE harness_worker_leases
-                         SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
-                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
-                    )
-                    .bind(self.site_id())
-                    .bind(&harness)
-                    .bind(final_exp_ms)
-                    .bind(now_ms)
-                    .bind(&att_worker_inst)
-                    .execute(&mut *tx)
-                    .await?;
-                    (att_status.clone(), last_seq as u64, final_exp)
-                } else if checkpoint_seq == (last_seq as u64) + 1 {
-                    let bound_sid = if !session_id.trim().is_empty() && !is_ephemeral {
-                        if !cur_sid.is_empty() && cur_sid != session_id.trim() {
-                            return Err(FedError::conflict(
-                                "Cannot change already-bound native session_id",
-                            ));
+                        sqlx::query(
+                            "UPDATE harness_worker_leases
+                             SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
+                             WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
+                        )
+                        .bind(self.site_id())
+                        .bind(&harness)
+                        .bind(final_exp_ms)
+                        .bind(now_ms)
+                        .bind(&att_worker_inst)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE turns SET status = 'running', updated_at = $2 WHERE id = $1",
+                        )
+                        .bind(turn_id.hyphenated().to_string())
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await?;
+                        if !is_ephemeral {
+                            sqlx::query(
+                                "UPDATE agents SET context_cursor_seq = MAX(context_cursor_seq, $2),
+                                     context_cursor_revision = MAX(context_cursor_revision, $3)
+                                 WHERE site_id = $1 AND address = $4",
+                            )
+                            .bind(self.site_id())
+                            .bind(cursor_after)
+                            .bind(snapshot_rev)
+                            .bind(&conv_addr_str)
+                            .execute(&mut *tx)
+                            .await?;
                         }
-                        session_id.trim().to_owned()
-                    } else {
-                        cur_sid.clone()
-                    };
-                    self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
-                        .await?;
-                    self.store_status_events_tx(&mut *tx, attempt_id, &status_events)
-                        .await?;
-                    sqlx::query(
-                        "UPDATE turn_attempts
-                         SET status = 'running', lease_expires_at = $2,
-                             last_checkpoint_seq = $3, last_checkpoint_hash = $4, session_id = $5
-                         WHERE id = $1",
-                    )
-                    .bind(attempt_id.hyphenated().to_string())
-                    .bind(final_exp_ms)
-                    .bind(checkpoint_seq as i64)
-                    .bind(&req_hash)
-                    .bind(&bound_sid)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE harness_worker_leases
-                         SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
-                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
-                    )
-                    .bind(self.site_id())
-                    .bind(&harness)
-                    .bind(final_exp_ms)
-                    .bind(now_ms)
-                    .bind(&att_worker_inst)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE turns SET status = 'running', updated_at = $2 WHERE id = $1",
-                    )
-                    .bind(turn_id.hyphenated().to_string())
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    if !is_ephemeral && !bound_sid.is_empty() {
-                        let b = HarnessBinding {
-                            session_id: bound_sid,
-                            harness: harness.clone(),
-                            worker_id: String::new(),
-                            permission: snapshot.permission_auth.authorized_perm.clone(),
-                        };
+                        ("running".to_owned(), 0u64, final_exp)
+                    }
+                    crate::federation::checkpoint_fsm::CheckpointDecision::HeartbeatRenew {
+                        reacquire_lease,
+                    } => {
+                        // Empty heartbeat extends BOTH attempt and harness lease monotonically
+                        // without changing last_checkpoint_hash or replaying effects (R04).
                         sqlx::query(
-                            "UPDATE agents SET harness_binding_json = $2 WHERE site_id = $1 AND address = $3",
+                            "UPDATE turn_attempts SET lease_expires_at = MAX(lease_expires_at, $2) WHERE id = $1",
                         )
-                        .bind(self.site_id())
-                        .bind(to_json(&b)?)
-                        .bind(&conv_addr_str)
+                        .bind(attempt_id.hyphenated().to_string())
+                        .bind(final_exp_ms)
                         .execute(&mut *tx)
                         .await?;
+                        if reacquire_lease {
+                            sqlx::query(
+                                "INSERT INTO harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
+                                 VALUES ($1, $2, $3, $4, $5, $6)
+                                 ON CONFLICT (site_id, harness) DO UPDATE SET
+                                    worker_instance_id = excluded.worker_instance_id,
+                                    worker_id = excluded.worker_id,
+                                    lease_expires_at = MAX(harness_worker_leases.lease_expires_at, excluded.lease_expires_at),
+                                    updated_at = excluded.updated_at",
+                            )
+                            .bind(self.site_id())
+                            .bind(&harness)
+                            .bind(&att_worker_inst)
+                            .bind(&att_worker_id)
+                            .bind(final_exp_ms)
+                            .bind(now_ms)
+                            .execute(&mut *tx)
+                            .await?;
+                        } else {
+                            sqlx::query(
+                                "UPDATE harness_worker_leases
+                                 SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
+                                 WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
+                            )
+                            .bind(self.site_id())
+                            .bind(&harness)
+                            .bind(final_exp_ms)
+                            .bind(now_ms)
+                            .bind(&att_worker_inst)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        (att_status.clone(), last_seq as u64, final_exp)
                     }
-                    ("running".to_owned(), checkpoint_seq, final_exp)
-                } else if checkpoint_seq == (last_seq as u64) {
-                    return Err(FedError::conflict(
-                        "Conflicting checkpoint payload at current sequence",
-                    ));
-                } else {
-                    return Err(FedError::BadRequest(format!(
-                        "Checkpoint sequence gap: got {checkpoint_seq}, expected {}",
-                        last_seq + 1
-                    )));
+                    crate::federation::checkpoint_fsm::CheckpointDecision::Progress {
+                        bound_session_id,
+                        reacquire_lease,
+                    } => {
+                        self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
+                            .await?;
+                        self.store_status_events_tx(&mut *tx, attempt_id, &status_events)
+                            .await?;
+                        sqlx::query(
+                            "UPDATE turn_attempts
+                             SET status = 'running', lease_expires_at = $2,
+                                 last_checkpoint_seq = $3, last_checkpoint_hash = $4, session_id = $5
+                             WHERE id = $1",
+                        )
+                        .bind(attempt_id.hyphenated().to_string())
+                        .bind(final_exp_ms)
+                        .bind(checkpoint_seq as i64)
+                        .bind(&req_hash)
+                        .bind(&bound_session_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        if reacquire_lease {
+                            sqlx::query(
+                                "INSERT INTO harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
+                                 VALUES ($1, $2, $3, $4, $5, $6)
+                                 ON CONFLICT (site_id, harness) DO UPDATE SET
+                                    worker_instance_id = excluded.worker_instance_id,
+                                    worker_id = excluded.worker_id,
+                                    lease_expires_at = MAX(harness_worker_leases.lease_expires_at, excluded.lease_expires_at),
+                                    updated_at = excluded.updated_at",
+                            )
+                            .bind(self.site_id())
+                            .bind(&harness)
+                            .bind(&att_worker_inst)
+                            .bind(&att_worker_id)
+                            .bind(final_exp_ms)
+                            .bind(now_ms)
+                            .execute(&mut *tx)
+                            .await?;
+                        } else {
+                            sqlx::query(
+                                "UPDATE harness_worker_leases
+                                 SET lease_expires_at = MAX(lease_expires_at, $3), updated_at = $4
+                                 WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND worker_instance_id = $5",
+                            )
+                            .bind(self.site_id())
+                            .bind(&harness)
+                            .bind(final_exp_ms)
+                            .bind(now_ms)
+                            .bind(&att_worker_inst)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        sqlx::query(
+                            "UPDATE turns SET status = 'running', updated_at = $2 WHERE id = $1",
+                        )
+                        .bind(turn_id.hyphenated().to_string())
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await?;
+                        if !is_ephemeral && !bound_session_id.is_empty() {
+                            let b = HarnessBinding {
+                                session_id: bound_session_id,
+                                harness: harness.clone(),
+                                worker_id: String::new(),
+                                permission: snapshot.permission_auth.authorized_perm.clone(),
+                            };
+                            sqlx::query(
+                                "UPDATE agents SET harness_binding_json = $2 WHERE site_id = $1 AND address = $3",
+                            )
+                            .bind(self.site_id())
+                            .bind(to_json(&b)?)
+                            .bind(&conv_addr_str)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        ("running".to_owned(), checkpoint_seq, final_exp)
+                    }
+                    other => {
+                        return Err(FedError::Internal(anyhow::anyhow!(
+                            "Unexpected FSM decision for running checkpoint: {other:?}"
+                        )));
+                    }
                 }
             }
             CheckpointRequest::SessionLost {
-                checkpoint_seq,
-                lost_session_id,
+                checkpoint_seq: _,
+                lost_session_id: _,
                 summary,
                 ..
             } => {
-                // Strictly seq=1, unexpired, no prior data checkpoint, matching claimed nonempty session_id, <= 1 recovery.
-                if checkpoint_seq != 1
-                    || last_seq != 0
-                    || claimed_sid.is_empty()
-                    || lost_session_id.trim() != claimed_sid
-                    || snapshot.session_recovery_count >= 1
-                    || is_ephemeral
-                    || lease_exp <= now
-                {
-                    return Err(FedError::conflict(
-                        "session_lost not eligible for this attempt",
-                    ));
-                }
                 if cancel_requested {
                     sqlx::query(
                         "UPDATE turn_attempts SET status = 'cancelled', agent_token_hash = NULL,
@@ -3069,23 +3378,38 @@ impl FederationEngine {
                 summary,
                 ..
             } => {
-                if checkpoint_seq != (last_seq as u64) + 1 {
-                    return Err(FedError::BadRequest(format!(
-                        "Terminal checkpoint sequence mismatch: got {checkpoint_seq}, expected {}",
-                        last_seq + 1
-                    )));
-                }
-                // Reject Completed straight from claimed without seq=0 start barrier (Finding 8).
-                if raw_outcome == "completed" && att_status == "claimed" {
-                    return Err(FedError::conflict(
-                        "Cannot complete attempt before seq=0 start barrier",
-                    ));
-                }
-                let final_state = if cancel_requested {
-                    "cancelled"
-                } else {
-                    raw_outcome
+                let (final_state, bound_sid, reacquire_lease) = match fsm_decision {
+                    crate::federation::checkpoint_fsm::CheckpointDecision::Terminal {
+                        final_state,
+                        bound_session_id,
+                        reacquire_lease,
+                    } => (final_state, bound_session_id, reacquire_lease),
+                    other => {
+                        return Err(FedError::Internal(anyhow::anyhow!(
+                            "Unexpected FSM decision for terminal checkpoint: {other:?}"
+                        )));
+                    }
                 };
+                if reacquire_lease {
+                    let final_exp_ms = dt_to_ms(now + ChronoDuration::seconds(30)).max(lease_exp_ms);
+                    sqlx::query(
+                        "INSERT INTO harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6)
+                         ON CONFLICT (site_id, harness) DO UPDATE SET
+                            worker_instance_id = excluded.worker_instance_id,
+                            worker_id = excluded.worker_id,
+                            lease_expires_at = MAX(harness_worker_leases.lease_expires_at, excluded.lease_expires_at),
+                            updated_at = excluded.updated_at",
+                    )
+                    .bind(self.site_id())
+                    .bind(&harness)
+                    .bind(&att_worker_inst)
+                    .bind(&att_worker_id)
+                    .bind(final_exp_ms)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
 
                 self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
                     .await?;
@@ -3102,7 +3426,7 @@ impl FederationEngine {
                 .bind(final_state)
                 .bind(checkpoint_seq as i64)
                 .bind(&req_hash)
-                .bind(&harness_binding.session_id)
+                .bind(&bound_sid)
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
@@ -3117,12 +3441,14 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
 
-                if !is_ephemeral && !harness_binding.session_id.trim().is_empty() {
+                if !is_ephemeral && !bound_sid.is_empty() {
+                    let mut hb = harness_binding;
+                    hb.session_id = bound_sid;
                     sqlx::query(
                         "UPDATE agents SET harness_binding_json = $2 WHERE site_id = $1 AND address = $3",
                     )
                     .bind(self.site_id())
-                    .bind(to_json(&harness_binding)?)
+                    .bind(to_json(&hb)?)
                     .bind(&conv_addr_str)
                     .execute(&mut *tx)
                     .await?;
@@ -3135,7 +3461,7 @@ impl FederationEngine {
                 if final_state == "completed" && !is_ephemeral {
                     let trimmed = final_text.trim();
                     let silent = trimmed.is_empty() || trimmed == "[NO_REPLY]";
-                    let (published_text, published_attachments) = if silent {
+                    let (published_text, mut published_attachments) = if silent {
                         (String::new(), Vec::new())
                     } else if let Some((pt, pa)) = prepared_atts {
                         for att in &pa {
@@ -3154,6 +3480,35 @@ impl FederationEngine {
                     } else {
                         (final_text.clone(), Vec::new())
                     };
+                    // Resolve and strictly authorize any `chobits-blob://` references from the ORIGINAL
+                    // `final_text` INSIDE the commit transaction using the shared actor+thread-scoped
+                    // resolver (R02, S §§6.4, 7.2). Refs freshly promoted from `chobits-file://` by
+                    // `prepare_completed_attachments` live only in `published_text`/`published_attachments`
+                    // and do not require a prior `blob_stages` row.
+                    if !silent && final_text.contains(CHOBITS_BLOB_PREFIX) {
+                        let blob_refs = extract_chobits_blob_refs(&final_text);
+                        if !blob_refs.is_empty() {
+                            let author_addr = Address::from_str(&conv_addr_str)?;
+                            let mut seen_shas: BTreeSet<String> = published_attachments
+                                .iter()
+                                .map(|a| a.sha256.to_ascii_lowercase())
+                                .collect();
+                            let resolved = self
+                                .validate_and_resolve_attachments_tx(
+                                    &mut *tx,
+                                    &thread,
+                                    &author_addr,
+                                    &blob_refs,
+                                    &[],
+                                )
+                                .await?;
+                            for att in resolved {
+                                if seen_shas.insert(att.sha256.to_ascii_lowercase()) {
+                                    published_attachments.push(att);
+                                }
+                            }
+                        }
+                    }
 
                     if silent && published_attachments.is_empty() {
                         pub_status = "silent";
@@ -3497,6 +3852,102 @@ impl FederationEngine {
         }
 
         tx.commit().await?;
+
+        // Emit authorized Studio SSE notifications after commit so live views update without reload (R08).
+        {
+            let run_row = sqlx::query(
+                "SELECT run_id, produced_post_seq, summary FROM thread_runs
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&wake_id_str)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten();
+            let local_tid: String = sqlx::query_scalar(
+                "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| thread.thread_id.clone());
+            let mut produced_post_seq_sse: Option<i64> = None;
+            if let Some(rr) = run_row {
+                let rid: String = rr.get(0);
+                produced_post_seq_sse = rr.get(1);
+                let db_summary: String = rr.get(2);
+                let eff_summary = if !sse_summary.is_empty() {
+                    sse_summary.as_str()
+                } else {
+                    db_summary.as_str()
+                };
+                let mut payload = json!({
+                    "runId": rid,
+                    "turnId": turn_id.hyphenated().to_string(),
+                    "attemptId": attempt_id.hyphenated().to_string(),
+                    "homeSite": thread.home_site,
+                    "threadId": thread.thread_id,
+                    "localThreadId": local_tid,
+                    "status": resp_state,
+                    "lastCheckpointSeq": resp_seq,
+                });
+                if !eff_summary.is_empty() {
+                    payload["summary"] = json!(eff_summary);
+                }
+                if let Some(seq) = produced_post_seq_sse {
+                    payload["producedPostSeq"] = json!(seq);
+                }
+                if let Some(u) = sse_usage.as_ref() {
+                    payload["usage"] = json!(u);
+                }
+                self.publish_studio_event_with_audience(
+                    "run_updated",
+                    Some(&local_tid),
+                    None,
+                    &payload,
+                    crate::federation::EventAudience::Thread(thread.clone()),
+                );
+                if !sse_raw_frames.is_empty() {
+                    self.publish_studio_event_with_audience(
+                        "run_frames",
+                        Some(&local_tid),
+                        None,
+                        &json!({
+                            "runId": rid,
+                            "turnId": turn_id.hyphenated().to_string(),
+                            "attemptId": attempt_id.hyphenated().to_string(),
+                            "homeSite": thread.home_site,
+                            "threadId": thread.thread_id,
+                            "rawFrames": sse_raw_frames,
+                        }),
+                        crate::federation::EventAudience::Thread(thread.clone()),
+                    );
+                }
+            }
+            if produced_post_seq_sse.is_some()
+                && matches!(resp_state.as_str(), "completed" | "failed" | "cancelled")
+            {
+                self.publish_studio_event_with_audience(
+                    "post_created",
+                    Some(&local_tid),
+                    None,
+                    &json!({
+                        "homeSite": thread.home_site,
+                        "threadId": thread.thread_id,
+                        "localThreadId": local_tid,
+                        "seq": produced_post_seq_sse,
+                    }),
+                    crate::federation::EventAudience::Thread(thread.clone()),
+                );
+            }
+        }
 
         for h in expired_harnesses {
             self.notify_turn_queued_for_harness(&h);
@@ -4043,7 +4494,10 @@ impl FederationEngine {
         }
         let wake_id: String = trow.try_get("wake_id")?;
         sqlx::query(
-            "UPDATE thread_runs SET status = $5, finished_at = $6
+            "UPDATE thread_runs
+             SET status = $5,
+                 summary = CASE WHEN COALESCE($7, '') != '' THEN $7 ELSE summary END,
+                 finished_at = $6
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
         )
         .bind(self.site_id())
@@ -4052,6 +4506,7 @@ impl FederationEngine {
         .bind(&wake_id)
         .bind(outcome)
         .bind(now_iso())
+        .bind(req.summary.as_deref())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

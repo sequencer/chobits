@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react';
-import type {
-  AgentSpawnRequest, ExecutionGateHold, Identity, Project, Thread, ThreadAccessInfo, ThreadInvitation, ThreadPostItem, WakePlan,
+import {
+  threadCanonicalId,
+  type AgentSpawnRequest, type ExecutionGateHold, type Identity, type Project, type Thread, type ThreadAccessInfo, type ThreadInvitation, type ThreadPostItem, type WakePlan,
 } from '../types/models';
 import {
   EMPTY_HOLDS, EMPTY_INVITATIONS, EMPTY_SPAWN_REQUESTS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
@@ -61,6 +62,9 @@ export function useStudioDerived({
   const projectsById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads]);
 
+  const canonicalThreadKey = (homeSite: string | undefined, tid: string) =>
+    homeSite ? `${homeSite.toLowerCase()}::${tid}` : tid;
+
   const pendingHoldsIndex = useMemo(() => {
     const byThread = new Map<string, ExecutionGateHold[]>();
     const pending: ExecutionGateHold[] = [];
@@ -68,9 +72,10 @@ export function useStudioDerived({
       if (h.status !== 'pending') continue;
       pending.push(h);
       if (h.threadId) {
-        const list = byThread.get(h.threadId);
+        const k = canonicalThreadKey(h.homeSite, h.threadId);
+        const list = byThread.get(k);
         if (list) list.push(h);
-        else byThread.set(h.threadId, [h]);
+        else byThread.set(k, [h]);
       }
     }
     return { byThread, pending };
@@ -81,9 +86,10 @@ export function useStudioDerived({
     const incomingForViewer: ThreadInvitation[] = [];
     for (const inv of invitations) {
       if (inv.status !== 'pending') continue;
-      const list = byThread.get(inv.threadId);
+      const k = canonicalThreadKey(inv.homeSite, inv.threadId);
+      const list = byThread.get(k);
       if (list) list.push(inv);
-      else byThread.set(inv.threadId, [inv]);
+      else byThread.set(k, [inv]);
       if (sameIdentity(inv.inviteeAddress, viewer)) incomingForViewer.push(inv);
     }
     return { byThread, incomingForViewer };
@@ -96,9 +102,10 @@ export function useStudioDerived({
       if (req.status !== 'pending') continue;
       pending.push(req);
       if (req.threadId) {
-        const list = byThread.get(req.threadId);
+        const k = canonicalThreadKey(req.homeSite, req.threadId);
+        const list = byThread.get(k);
         if (list) list.push(req);
-        else byThread.set(req.threadId, [req]);
+        else byThread.set(k, [req]);
       }
     }
     return { byThread, pending };
@@ -198,13 +205,21 @@ export function useStudioDerived({
   );
 
   const getPendingExecutionHoldsForThread = useCallback(
-    (threadId: string) => pendingHoldsIndex.byThread.get(threadId) ?? EMPTY_HOLDS,
-    [pendingHoldsIndex],
+    (threadId: string) => {
+      const th = threadsById.get(threadId);
+      const k = th ? canonicalThreadKey(th.hostSite, threadCanonicalId(th)) : threadId;
+      return pendingHoldsIndex.byThread.get(k) ?? pendingHoldsIndex.byThread.get(threadId) ?? EMPTY_HOLDS;
+    },
+    [pendingHoldsIndex, threadsById],
   );
 
   const getPendingInvitationsForThread = useCallback(
-    (threadId: string) => pendingInvitationsIndex.byThread.get(threadId) ?? EMPTY_INVITATIONS,
-    [pendingInvitationsIndex],
+    (threadId: string) => {
+      const th = threadsById.get(threadId);
+      const k = th ? canonicalThreadKey(th.hostSite, threadCanonicalId(th)) : threadId;
+      return pendingInvitationsIndex.byThread.get(k) ?? pendingInvitationsIndex.byThread.get(threadId) ?? EMPTY_INVITATIONS;
+    },
+    [pendingInvitationsIndex, threadsById],
   );
 
   const getPendingInvitationsForViewer = useCallback(
@@ -245,8 +260,12 @@ export function useStudioDerived({
   );
 
   const getPendingSpawnRequestsForThread = useCallback(
-    (threadId: string) => pendingSpawnRequestsIndex.byThread.get(threadId) ?? EMPTY_SPAWN_REQUESTS,
-    [pendingSpawnRequestsIndex],
+    (threadId: string) => {
+      const th = threadsById.get(threadId);
+      const k = th ? canonicalThreadKey(th.hostSite, threadCanonicalId(th)) : threadId;
+      return pendingSpawnRequestsIndex.byThread.get(k) ?? pendingSpawnRequestsIndex.byThread.get(threadId) ?? EMPTY_SPAWN_REQUESTS;
+    },
+    [pendingSpawnRequestsIndex, threadsById],
   );
 
   const computePendingSpawnRequestsFor = useCallback(
@@ -317,9 +336,12 @@ export function useStudioDerived({
       ) {
         return 0;
       }
+      if (!thread.detailLoaded && typeof thread.unreadCount === 'number' && sameIdentity(target, viewer)) {
+        return thread.unreadCount;
+      }
       let count = 0;
       for (const item of thread.items) {
-        if (item.type === 'post' && item.author !== target && item.unreadFor?.includes(target)) count++;
+        if (item.type === 'post' && !sameIdentity(item.author, target) && item.unreadFor?.some((a) => sameIdentity(a, target))) count++;
       }
       return count;
     },
@@ -342,7 +364,7 @@ export function useStudioDerived({
           continue;
         }
         for (const item of thread.items) {
-          if (item.type === 'post' && item.author !== target && item.unhandledMentionFor?.includes(target)) {
+          if (item.type === 'post' && !sameIdentity(item.author, target) && item.unhandledMentionFor?.some((a) => sameIdentity(a, target))) {
             results.push({ thread, post: item });
           }
         }

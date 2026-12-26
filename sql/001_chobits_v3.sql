@@ -422,6 +422,7 @@ CREATE TABLE agent_spawn_requests (
     initial_prompt TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'provisioning', 'approved', 'rejected', 'cancelled', 'failed')),
     provision_operation_id TEXT,
+    provision_payload_json TEXT,
     spawned_agent_address TEXT,
     spawned_membership_id TEXT,
     initial_post_seq INTEGER,
@@ -749,6 +750,10 @@ CREATE TABLE idempotency_keys (
 CREATE INDEX idx_idempotency_keys_expires
     ON idempotency_keys (site_id, expires_at);
 
+CREATE INDEX idx_idempotency_keys_peer_op
+    ON idempotency_keys (site_id, peer_operation_id)
+    WHERE peer_operation_id IS NOT NULL;
+
 -- Content-addressed blobs, private actor+thread staging, post refs, and operation-scoped peer grants.
 CREATE TABLE blobs (
     site_id TEXT NOT NULL,
@@ -839,6 +844,17 @@ CREATE TABLE user_post_receipts (
     read_at TEXT,
     mention_handled_at TEXT,
     PRIMARY KEY (site_id, home_site, thread_id, post_seq, viewer_address)
+);
+
+-- Per-viewer durable read watermark independent of shared thread revisions (R16).
+CREATE TABLE user_thread_read_watermarks (
+    site_id TEXT NOT NULL,
+    home_site TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    viewer_address TEXT NOT NULL,
+    read_up_to_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, home_site, thread_id, viewer_address)
 );
 
 CREATE TABLE user_pins (
@@ -1062,6 +1078,11 @@ CREATE TABLE secret_access_logs (
 
 CREATE INDEX idx_secret_access_logs_secret
     ON secret_access_logs (site_id, secret_id, accessed_at DESC);
+
+-- Partial covering index for stable oldest-first queued turn claiming (R19).
+CREATE INDEX IF NOT EXISTS idx_turns_queued_claim
+    ON turns (site_id, status, created_at ASC, id ASC)
+    WHERE status = 'queued';
 
 -- Stamp schema_version last so an interrupted initialization never looks like a complete v3 baseline.
 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3');

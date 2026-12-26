@@ -6,6 +6,7 @@
 
 pub mod account_pool;
 pub mod blobs;
+pub mod checkpoint_fsm;
 pub mod cronjob;
 pub mod crypto;
 pub mod db;
@@ -256,6 +257,34 @@ fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
     }
 }
 
+/// Tracks live in-flight `/worker/claim` waiters per harness so ownership persists
+/// across waits longer than `lease_seconds` and drops promptly on disconnect/204 (R04).
+#[derive(Debug, Clone)]
+pub(crate) struct HarnessWaiterEntry {
+    pub(crate) owner_instance_id: String,
+    pub(crate) waiters: usize,
+}
+
+pub(crate) struct HarnessWaiterGuard {
+    map: Arc<Mutex<HashMap<String, HarnessWaiterEntry>>>,
+    key: String,
+    owner_instance_id: String,
+}
+
+impl Drop for HarnessWaiterGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if let Some(entry) = map.get_mut(&self.key)
+            && entry.owner_instance_id == self.owner_instance_id
+        {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Site-scoped federation engine: owns this site's SQLite access, ML-DSA-44 identity,
 /// durable outbox notifications, long-poll turn wakeups, deadline timer, and Studio SSE events.
 #[derive(Clone)]
@@ -275,6 +304,9 @@ pub struct FederationEngine {
     sync_notify: Arc<Notify>,
     workspace_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    harness_waiters: Arc<Mutex<HashMap<String, HarnessWaiterEntry>>>,
+    seen_external_workers: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
+    boot_confirmed_remote_threads: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
     deadline_notify: Arc<Notify>,
     pub(crate) cronjob_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_replay::ReplayRecord>,
@@ -403,6 +435,9 @@ impl FederationEngine {
             sync_notify: Arc::new(Notify::new()),
             workspace_locks: Arc::new(Mutex::new(HashMap::new())),
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
+            harness_waiters: Arc::new(Mutex::new(HashMap::new())),
+            seen_external_workers: Arc::new(Mutex::new(HashMap::new())),
+            boot_confirmed_remote_threads: Arc::new(Mutex::new(std::collections::HashSet::new())),
             deadline_notify: Arc::new(Notify::new()),
             cronjob_notify: Arc::new(Notify::new()),
             studio_events,
@@ -664,11 +699,174 @@ impl FederationEngine {
         self.sync_notify.notify_one();
     }
 
+    pub(crate) fn acquire_harness_waiter(
+        &self,
+        harness: &str,
+        worker_instance_id: Uuid,
+    ) -> FedResult<HarnessWaiterGuard> {
+        let key = harness.trim().to_ascii_lowercase();
+        let inst = worker_instance_id.hyphenated().to_string();
+        let mut map = self.harness_waiters.lock().unwrap();
+        match map.get_mut(&key) {
+            Some(entry) if entry.owner_instance_id != inst && entry.waiters > 0 => {
+                Err(FedError::conflict(format!(
+                    "Another live worker process is polling harness '{}'",
+                    harness.trim()
+                )))
+            }
+            Some(entry) => {
+                entry.owner_instance_id = inst.clone();
+                entry.waiters += 1;
+                Ok(HarnessWaiterGuard {
+                    map: self.harness_waiters.clone(),
+                    key,
+                    owner_instance_id: inst,
+                })
+            }
+            None => {
+                map.insert(
+                    key.clone(),
+                    HarnessWaiterEntry {
+                        owner_instance_id: inst.clone(),
+                        waiters: 1,
+                    },
+                );
+                Ok(HarnessWaiterGuard {
+                    map: self.harness_waiters.clone(),
+                    key,
+                    owner_instance_id: inst,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn record_external_worker_seen(&self, harness: &str, ttl_secs: u64) {
+        let trimmed = harness.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        let expires_at =
+            std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs.clamp(1, 3600));
+        let mut map = self.seen_external_workers.lock().unwrap();
+        let entry = map
+            .entry(key)
+            .or_insert_with(|| (trimmed.to_owned(), expires_at));
+        entry.0 = trimmed.to_owned();
+        if expires_at > entry.1 {
+            entry.1 = expires_at;
+        }
+    }
+
+    pub(crate) fn active_external_worker_harnesses(&self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut map = self.seen_external_workers.lock().unwrap();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.values().map(|(h, _)| h.clone()).collect()
+    }
+
+    pub(crate) fn mark_remote_thread_confirmed(&self, tref: &crate::federation::types::ThreadRef) {
+        if tref.home_site != self.site_id() {
+            let mut set = self.boot_confirmed_remote_threads.lock().unwrap();
+            set.insert((tref.home_site.clone(), tref.thread_id.clone()));
+        }
+    }
+
+    pub(crate) fn clear_remote_thread_confirmed(&self, tref: &crate::federation::types::ThreadRef) {
+        let mut set = self.boot_confirmed_remote_threads.lock().unwrap();
+        set.remove(&(tref.home_site.clone(), tref.thread_id.clone()));
+    }
+
+    pub(crate) fn clear_all_remote_threads_confirmed(&self) {
+        let mut set = self.boot_confirmed_remote_threads.lock().unwrap();
+        set.clear();
+    }
+
+    pub(crate) fn is_remote_thread_confirmed(&self, tref: &crate::federation::types::ThreadRef) -> bool {
+        if tref.home_site == self.site_id() {
+            return true;
+        }
+        let set = self.boot_confirmed_remote_threads.lock().unwrap();
+        set.contains(&(tref.home_site.clone(), tref.thread_id.clone()))
+    }
+
     pub(crate) fn workspace_lock(&self, workspace_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.workspace_locks.lock().unwrap();
         map.entry(workspace_id.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// Unified locked workspace initializer shared by HTTP file routes and worker claims (R01, S §7.1).
+    /// All filesystem/Git I/O executes strictly outside SQLite write transactions.
+    pub async fn ensure_workspace_initialized(
+        &self,
+        tref: &crate::federation::types::ThreadRef,
+    ) -> FedResult<Uuid> {
+        let mut tx = self.db.begin_write().await?;
+        let ws_id = workspace_fs::ensure_thread_workspace_tx(&mut *tx, self.site_id(), tref).await?;
+        tx.commit().await?;
+        let ws_key = ws_id.hyphenated().to_string();
+        let ws_root = self.config.effective_workspaces_dir();
+
+        let lock = self.workspace_lock(&ws_key);
+        let _guard = lock.lock().await;
+        let ws_row = sqlx::query(
+            "SELECT repo_url, base_ref, initialized FROM thread_workspaces
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        if let Some(wr) = ws_row {
+            let initialized: i64 = wr.try_get("initialized")?;
+            let repo_url: Option<String> = wr.try_get("repo_url")?;
+            let base_ref: Option<String> = wr.try_get("base_ref")?;
+            if initialized == 0 {
+                if let Some(url) = repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let (commit, resolved_ref) = workspace_fs::init_thread_workspace_git(
+                        &ws_root,
+                        ws_id,
+                        url,
+                        base_ref.as_deref(),
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_workspaces SET base_commit = $4, base_ref = COALESCE($5, base_ref), initialized = 1,
+                             updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&tref.home_site)
+                    .bind(&tref.thread_id)
+                    .bind(&commit)
+                    .bind(resolved_ref.as_deref())
+                    .execute(self.db.pool())
+                    .await?;
+                } else {
+                    let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
+                    sqlx::query(
+                        "UPDATE thread_workspaces SET initialized = 1,
+                             updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                    )
+                    .bind(self.site_id())
+                    .bind(&tref.home_site)
+                    .bind(&tref.thread_id)
+                    .execute(self.db.pool())
+                    .await?;
+                }
+            } else {
+                let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
+            }
+        } else {
+            let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
+        }
+
+        Ok(ws_id)
     }
 
     pub(crate) fn turn_notify_for_harness(&self, harness: &str) -> Arc<Notify> {

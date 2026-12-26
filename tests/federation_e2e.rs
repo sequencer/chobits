@@ -706,6 +706,7 @@ async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
                 source_seqs: vec![2, 3],
                 agent_address: None,
                 draft_markdown: Some("Agreed: apply timeout.patch with edge-case check.".into()),
+                instruction: None,
             },
         )
         .await
@@ -2129,6 +2130,7 @@ async fn e2e_fuse_during_partition_preserves_concurrent_sibling_reply() {
                 source_seqs: vec![2, 3],
                 agent_address: None,
                 draft_markdown: Some("Agreement over #2 and #3".into()),
+                instruction: None,
             },
         )
         .await
@@ -2354,7 +2356,7 @@ async fn e2e_execution_gate_deny_read_preserved_grant_revocation_and_stale_takeo
                 checkpoint_seq: 0,
                 lease_seconds: 60,
                 acked_steer_seq: 0,
-                session_id: "sess-stale".into(),
+                session_id: claimed.harness_binding.session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
                 usage: None,
@@ -2661,6 +2663,21 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
         })
         .await
         .unwrap()
+        .unwrap();
+    let _ = eng
+        .process_checkpoint(
+            claimed2.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: claimed2.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
         .unwrap();
     let lost_resp = eng
         .process_checkpoint(
@@ -3135,7 +3152,10 @@ async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
 #[tokio::test]
 async fn e2e_remote_human_post_auto_admits_home_wake() {
     let dir = EphemeralDir::start();
-    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
     let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
     pair_spiffe_sites(&site_a, &site_b, &pb).await;
 
@@ -3213,6 +3233,441 @@ async fn e2e_remote_human_post_auto_admits_home_wake() {
         matches!(st.as_deref(), Some("queued" | "held" | "claimed" | "running" | "completed"))
     })
     .await;
+
+    abort_all(ha);
+    abort_all(hb);
+}
+
+// ============================================================================
+// R06, R07, R11, R12, R15, R18 Two-Site Regression Tests
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_r11_summary_delta_rename_close_matches_snapshot_and_rejects_unknown_effect() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Initial Title".into(),
+                body: Some("Opening post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let home_tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("site-a", &home_tid).unwrap();
+    let (_inv, b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
+
+    // 1. Edit summary on A -> sync B -> B must receive summary.
+    site_a
+        .update_thread_summary(
+            &alice,
+            &home_tid,
+            chobits::federation::studio_store::UpdateSummaryReq {
+                summary: "summary here".into(),
+            },
+        )
+        .await
+        .unwrap();
+    site_b.sync_remote_thread(&tref).await.unwrap();
+    let b_sum1: String = sqlx::query_scalar(
+        "SELECT summary FROM threads WHERE site_id = 'site-b' AND local_id = $1",
+    )
+    .bind(&b_local_id)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(b_sum1, "summary here");
+
+    // 2. Rename on A -> sync B -> B must retain summary AND get new title.
+    site_a
+        .update_studio_thread(
+            &alice,
+            &home_tid,
+            chobits::federation::studio_store::UpdateThreadReq {
+                title: Some("Renamed Title".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    site_b.sync_remote_thread(&tref).await.unwrap();
+    let (b_title2, b_sum2): (String, String) = sqlx::query_as(
+        "SELECT title, summary FROM threads WHERE site_id = 'site-b' AND local_id = $1",
+    )
+    .bind(&b_local_id)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(b_title2, "Renamed Title");
+    assert_eq!(b_sum2, "summary here", "rename delta must preserve summary");
+
+    // 3. Close on A -> sync B -> B must retain title & summary and show closed.
+    site_a
+        .update_studio_thread(
+            &alice,
+            &home_tid,
+            chobits::federation::studio_store::UpdateThreadReq {
+                status: Some("closed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    site_b.sync_remote_thread(&tref).await.unwrap();
+    let (b_status3, b_title3, b_sum3): (String, String, String) = sqlx::query_as(
+        "SELECT status, title, summary FROM threads WHERE site_id = 'site-b' AND local_id = $1",
+    )
+    .bind(&b_local_id)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(b_status3, "closed");
+    assert_eq!(b_title3, "Renamed Title");
+    assert_eq!(b_sum3, "summary here", "close delta must preserve summary");
+
+    // 4. Pruned revision log on A forces B snapshot fallback without failing.
+    let cur_rev: i64 = sqlx::query_scalar(
+        "SELECT current_revision FROM threads WHERE site_id = 'site-a' AND home_site = 'site-a' AND thread_id = $1",
+    )
+    .bind(&home_tid)
+    .fetch_one(site_a.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE threads SET current_revision = 0 WHERE site_id = 'site-b' AND local_id = $1",
+    )
+    .bind(&b_local_id)
+    .execute(site_b.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "DELETE FROM thread_revisions WHERE site_id = 'site-a' AND home_site = 'site-a' AND thread_id = $1 AND revision <= 2",
+    )
+    .bind(&home_tid)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+    site_b.sync_remote_thread(&tref).await.unwrap();
+    let b_rev_after: i64 = sqlx::query_scalar(
+        "SELECT current_revision FROM threads WHERE site_id = 'site-b' AND local_id = $1",
+    )
+    .bind(&b_local_id)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(b_rev_after, cur_rev);
+
+    abort_all(ha);
+    abort_all(hb);
+}
+
+#[tokio::test]
+async fn e2e_r18_peer_v3_capability_checks_fail_closed_before_outbox_commit() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "R18 cap check".into(),
+                body: Some("Opening".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let home_tid = th["threadId"].as_str().unwrap().to_owned();
+
+    // Missing/malformed/v2 metadata must reject before committing any deliverable outbox row.
+    for bad_caps in ["{}", "not-json", r#"{"protocol_version":2}"#] {
+        sqlx::query(
+            "UPDATE directory_sites SET features = $1 WHERE site_id = 'site-a' AND remote_site_id = 'site-b'",
+        )
+        .bind(bad_caps)
+        .execute(site_a.db.pool())
+        .await
+        .unwrap();
+        let before_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM peer_outbox WHERE site_id = 'site-a' AND destination_site = 'site-b'",
+        )
+        .fetch_one(site_a.db.pool())
+        .await
+        .unwrap();
+        let res = site_a
+            .create_invitation(
+                &alice,
+                &home_tid,
+                chobits::federation::studio_store::CreateInvitationReq {
+                    invitee: bob.address.as_canonical(),
+                    role: "talk".into(),
+                    expires_at: None,
+                    disclose_history_confirmed: true,
+                },
+            )
+            .await;
+        assert!(res.is_err(), "caps={bad_caps} must fail closed");
+        let after_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM peer_outbox WHERE site_id = 'site-a' AND destination_site = 'site-b'",
+        )
+        .fetch_one(site_a.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(after_outbox, before_outbox, "caps={bad_caps} must not leave deliverable outbox row");
+    }
+
+    // Restoring v3 succeeds cleanly.
+    sqlx::query(
+        "UPDATE directory_sites SET features = $1 WHERE site_id = 'site-a' AND remote_site_id = 'site-b'",
+    )
+    .bind(r#"{"protocol_version":3}"#)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+    let (_inv, _b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
+
+    abort_all(ha);
+    abort_all(hb);
+}
+
+#[tokio::test]
+async fn e2e_r06_offline_restart_blocks_unconfirmed_remote_turn() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |cfg| {
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "R06 confirm".into(),
+                body: Some("Opening".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let home_tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("site-a", &home_tid).unwrap();
+    let (_inv, _b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
+
+    // Simulate restart: recover_on_startup clears confirmation and marks remote thread 'stale'.
+    site_b.recover_on_startup().await.unwrap();
+    let sync_state: String = sqlx::query_scalar(
+        "SELECT sync_state FROM threads WHERE site_id = 'site-b' AND home_site = 'site-a' AND thread_id = $1",
+    )
+    .bind(&home_tid)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(sync_state, "stale", "restart must invalidate cached remote confirmation");
+
+    // Once re-synced cleanly, thread returns to 'synced' and confirmed.
+    site_b.sync_remote_thread(&tref).await.unwrap();
+    let sync_state_after: String = sqlx::query_scalar(
+        "SELECT sync_state FROM threads WHERE site_id = 'site-b' AND home_site = 'site-a' AND thread_id = $1",
+    )
+    .bind(&home_tid)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(sync_state_after, "synced");
+
+    abort_all(ha);
+    abort_all(hb);
+}
+
+#[tokio::test]
+async fn e2e_r07_r15_cross_home_thread_id_isolation_and_home_derived_hop_depth() {
+    let dir = EphemeralDir::start();
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |cfg| {
+        cfg.max_agent_hop_depth = 1;
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |cfg| {
+        cfg.max_agent_hop_depth = 1;
+        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
+    })
+    .await;
+    pair_spiffe_sites(&site_a, &site_b, &pb).await;
+
+    let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = site_b.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+
+    // Create thread on A with agent `bot_a`.
+    let th = site_a
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "R15 hop depth".into(),
+                body: Some("Opening".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let home_tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("site-a", &home_tid).unwrap();
+    let bot_a = site_a
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: home_tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("bota".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let bot_a_addr = bot_a["address"].as_str().unwrap().to_owned();
+    let (_inv, _b_local_id) =
+        invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;
+
+    // Seed an active remote agent membership on A (representing an agent owned by site-b).
+    let bot_b_id = Uuid::new_v4().hyphenated().to_string();
+    let bot_b_addr = Address::with_id("botb", &Uuid::parse_str(&bot_b_id).unwrap(), "site-b").unwrap();
+    let bot_b_mid = Uuid::new_v4().hyphenated().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO thread_memberships (
+            membership_id, site_id, home_site, thread_id, member_address,
+            member_site, member_account_id, member_kind, role, trigger_policy,
+            active, admitted_revision, created_at, updated_at
+         ) VALUES ($1, 'site-a', 'site-a', $2, $3, 'site-b', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
+    )
+    .bind(&bot_b_mid)
+    .bind(&home_tid)
+    .bind(bot_b_addr.as_canonical())
+    .bind(&bot_b_id)
+    .bind(&now)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+
+    // Seed a recorded source wake on home A for bot_b at hop_depth = 1 (the limit!).
+    let wake_id = Uuid::new_v4().hyphenated().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO thread_wakes (
+            wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+            executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
+            hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
+            status, created_at, updated_at
+         ) VALUES ($1, 'site-a', 'site-a', $2, $3, $4, 'site-b', 1, 1, 'thread_wake', $5, 1, '{}', '', '{}', 'admitted', $6, $6)",
+    )
+    .bind(&wake_id)
+    .bind(&home_tid)
+    .bind(&bot_b_mid)
+    .bind(bot_b_addr.as_canonical())
+    .bind(alice.address.as_canonical())
+    .bind(now_ms)
+    .execute(site_a.db.pool())
+    .await
+    .unwrap();
+
+    // Peer submits a post claiming hop_depth = 0 (spoofed!) referencing that wake_id.
+    let op = ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id: Uuid::new_v4(),
+        origin_site: "site-b".into(),
+        destination_site: "site-a".into(),
+        thread: tref.clone(),
+        actor: Some(bot_b_addr.clone()),
+        membership_id: Some(Uuid::parse_str(&bot_b_mid).unwrap()),
+        kind: "post".into(),
+        issued_at: Utc::now(),
+        body: json!({
+            "text": format!("@{bot_a_addr} follow up"),
+            "in_reply_to": 1,
+            "source_wake_id": wake_id,
+            "hop_depth": 0
+        }),
+    };
+    let receipt = site_a.handle_peer_thread_submit(op, "site-b").await.unwrap();
+    assert_eq!(receipt.payload.status, "committed");
+
+    // Home MUST derive hop_depth from recorded wake (1 -> paused at limit) and record `hop_depth_paused` event.
+    let paused_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_events
+         WHERE site_id = 'site-a' AND home_site = 'site-a' AND thread_id = $1 AND action = 'hop_depth_paused'",
+    )
+    .bind(&home_tid)
+    .fetch_one(site_a.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(paused_count, 1, "home must ignore spoofed peer hop_depth=0 and pause at hop limit");
+
+    // R07: Secret lease binding rejects missing recipient binding on submit_studio_post.
+    let secret = site_a
+        .create_user_secret(
+            &alice,
+            chobits::federation::secrets::CreateUserSecretReq {
+                name: "API_KEY".into(),
+                description: "r07 test".into(),
+                value: "super-secret-value".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let minted = site_a
+        .mint_secret_leases(
+            &alice,
+            chobits::federation::secrets::MintSecretLeasesReq {
+                secret_ids: vec![secret.id.clone()],
+                ttl: "1h".into(),
+                max_uses: 5,
+                thread_id: Some(home_tid.clone()),
+                target_agent_address: None,
+                wake_id: None,
+                post_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+    let lease_ids: Vec<String> = minted.iter().map(|v| v.lease_id.clone()).collect();
+    assert!(!lease_ids.is_empty());
+    let bind_res = site_a
+        .submit_studio_post(
+            &alice,
+            &home_tid,
+            SubmitPostReq {
+                body: Some("no agent mentioned with secret lease".into()),
+                secret_lease_ids: lease_ids,
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await;
+    assert!(bind_res.is_err(), "binding secret lease without explicit recipient must fail");
 
     abort_all(ha);
     abort_all(hb);

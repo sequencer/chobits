@@ -1168,9 +1168,10 @@ pub struct HarnessModelSpec {
     pub display_name: Option<String>,
     #[serde(default)]
     pub is_default: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // The catalog distinguishes no selectable effort ([]) and no default (null).
+    #[serde(default)]
     pub reasoning_efforts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub default_reasoning_effort: Option<String>,
 }
 

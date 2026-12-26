@@ -351,9 +351,27 @@ export function normalizeThread(raw: unknown): Thread {
     : undefined;
   const detailLoaded =
     typeof obj.detailLoaded === 'boolean' ? obj.detailLoaded : hasItems || hasPosts;
+  const localId = typeof obj.id === 'string' && obj.id.length > 0
+    ? obj.id
+    : typeof obj.threadId === 'string'
+      ? obj.threadId
+      : '';
+  const canonicalThreadId = typeof obj.threadId === 'string' && obj.threadId.length > 0
+    ? obj.threadId
+    : localId;
+  const viewerRole =
+    obj.role === 'creator' || obj.role === 'admin' || obj.role === 'talk' || obj.role === 'read'
+      ? obj.role
+      : obj.viewerRole === 'creator' || obj.viewerRole === 'admin' || obj.viewerRole === 'talk' || obj.viewerRole === 'read'
+        ? obj.viewerRole
+        : undefined;
+  const unhandledMentionSeqs = Array.isArray(obj.unhandledMentionSeqs)
+    ? obj.unhandledMentionSeqs.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+    : undefined;
 
   return {
-    id: typeof obj.id === 'string' ? obj.id : typeof obj.threadId === 'string' ? obj.threadId : '',
+    id: localId,
+    threadId: canonicalThreadId,
     iid: typeof obj.iid === 'number' ? obj.iid : 0,
     projectId: typeof obj.projectId === 'string' ? obj.projectId : null,
     hostSite,
@@ -364,6 +382,9 @@ export function normalizeThread(raw: unknown): Thread {
     ...(syncStatus ? { syncStatus } : {}),
     ...(pendingSubmissions ? { pendingSubmissions } : {}),
     detailLoaded,
+    ...(viewerRole ? { viewerRole } : {}),
+    ...(typeof obj.unreadCount === 'number' ? { unreadCount: obj.unreadCount } : {}),
+    ...(unhandledMentionSeqs ? { unhandledMentionSeqs } : {}),
     ...(typeof obj.pinned === 'boolean' ? { pinned: obj.pinned } : {}),
     ...(typeof obj.pinnedAt === 'string' ? { pinnedAt: obj.pinnedAt } : {}),
     ...(typeof obj.pinnedBy === 'string' ? { pinnedBy: obj.pinnedBy } : {}),
@@ -382,7 +403,183 @@ export function normalizeThread(raw: unknown): Thread {
     ...(typeof obj.summaryRevision === 'number' ? { summaryRevision: obj.summaryRevision } : {}),
     participants,
     items,
-    ...(Array.isArray(obj.fuseDrafts) ? { fuseDrafts: obj.fuseDrafts as Thread['fuseDrafts'] } : {}),
+    ...(Array.isArray(obj.fuseDrafts) ? { fuseDrafts: obj.fuseDrafts.map(normalizeFuseDraft) } : {}),
+  };
+}
+
+export function normalizeExecutionHold(raw: unknown): ExecutionGateHold {
+  const obj = isRecord(raw) ? raw : {};
+  const nestedThread = isRecord(obj.thread) ? obj.thread : undefined;
+  const homeSite =
+    typeof obj.homeSite === 'string' && obj.homeSite.length > 0
+      ? obj.homeSite
+      : typeof nestedThread?.home_site === 'string'
+        ? nestedThread.home_site
+        : typeof nestedThread?.homeSite === 'string'
+          ? nestedThread.homeSite
+          : '';
+  const threadId =
+    typeof obj.threadId === 'string' && obj.threadId.length > 0
+      ? obj.threadId
+      : typeof nestedThread?.thread_id === 'string'
+        ? nestedThread.thread_id
+        : typeof nestedThread?.threadId === 'string'
+          ? nestedThread.threadId
+          : '';
+  const attachmentsRaw = Array.isArray(obj.attachmentPaths)
+    ? obj.attachmentPaths
+    : Array.isArray(obj.attachments)
+      ? obj.attachments
+      : [];
+  const attachmentPaths = attachmentsRaw
+    .map((a) => (typeof a === 'string' ? a : isRecord(a) && typeof a.name === 'string' ? a.name : ''))
+    .filter((s) => s.length > 0);
+  return {
+    id: typeof obj.id === 'string' ? obj.id : '',
+    wakeId: typeof obj.wakeId === 'string' ? obj.wakeId : typeof obj.wake_id === 'string' ? obj.wake_id : '',
+    homeSite,
+    threadId,
+    triggerPostSeq: typeof obj.triggerPostSeq === 'number' ? obj.triggerPostSeq : 0,
+    ...(typeof obj.runId === 'string' ? { runId: obj.runId } : {}),
+    targetMembershipId: typeof obj.targetMembershipId === 'string' ? obj.targetMembershipId : '',
+    targetAddress: typeof obj.targetAddress === 'string' ? obj.targetAddress : '',
+    ...(typeof obj.targetHarness === 'string' ? { targetHarness: obj.targetHarness } : {}),
+    ...(typeof obj.targetSite === 'string' ? { targetSite: obj.targetSite } : {}),
+    requesterAddress: typeof obj.requesterAddress === 'string' ? obj.requesterAddress : '',
+    ...(typeof obj.requesterHarness === 'string' ? { requesterHarness: obj.requesterHarness } : {}),
+    ...(typeof obj.requesterSite === 'string' ? { requesterSite: obj.requesterSite } : {}),
+    authorizedInputHash: typeof obj.authorizedInputHash === 'string' ? obj.authorizedInputHash : '',
+    permissionCeiling: typeof obj.permissionCeiling === 'string' ? obj.permissionCeiling : 'read-only',
+    payloadPreview: typeof obj.payloadPreview === 'string' ? obj.payloadPreview : '',
+    attachmentPaths,
+    revision: typeof obj.revision === 'number' ? obj.revision : 0,
+    reason: typeof obj.reason === 'string' ? obj.reason : '',
+    status: (typeof obj.status === 'string' ? obj.status : 'pending') as ExecutionGateHold['status'],
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+    ...(obj.expiresAt !== undefined ? { expiresAt: typeof obj.expiresAt === 'string' ? obj.expiresAt : null } : {}),
+    ...(typeof obj.decidedBy === 'string' ? { decidedBy: obj.decidedBy } : {}),
+    ...(typeof obj.decidedAt === 'string' ? { decidedAt: obj.decidedAt } : {}),
+    ...(Array.isArray(obj.approvers) ? { approvers: obj.approvers.filter((x): x is string => typeof x === 'string') } : {}),
+  };
+}
+
+export function normalizeSpawnRequest(raw: unknown): StudioBootstrapResponse['spawnRequests'] extends (infer T)[] | undefined ? T : never {
+  const obj = isRecord(raw) ? raw : {};
+  const homeSite = typeof obj.homeSite === 'string' ? obj.homeSite : typeof obj.home_site === 'string' ? obj.home_site : '';
+  const siteId = typeof obj.siteId === 'string' && obj.siteId.length > 0 ? obj.siteId : homeSite;
+  return {
+    id: typeof obj.id === 'string' ? obj.id : '',
+    siteId,
+    ...(homeSite ? { homeSite } : {}),
+    threadId: typeof obj.threadId === 'string' ? obj.threadId : typeof obj.thread_id === 'string' ? obj.thread_id : '',
+    triggeredBySeq: typeof obj.triggeredBySeq === 'number' ? obj.triggeredBySeq : null,
+    requesterAddress: typeof obj.requesterAddress === 'string' ? obj.requesterAddress : '',
+    workerAddress: typeof obj.workerAddress === 'string' ? obj.workerAddress : null,
+    targetSite: typeof obj.targetSite === 'string' ? obj.targetSite : null,
+    harness: typeof obj.harness === 'string' ? obj.harness : '',
+    model: typeof obj.model === 'string' ? obj.model : null,
+    reasoningEffort: typeof obj.reasoningEffort === 'string' ? obj.reasoningEffort : null,
+    sandboxMode: typeof obj.sandboxMode === 'string' ? obj.sandboxMode : null,
+    requestedName: typeof obj.requestedName === 'string' ? obj.requestedName : null,
+    reason: typeof obj.reason === 'string' ? obj.reason : '',
+    initialPrompt: typeof obj.initialPrompt === 'string' ? obj.initialPrompt : null,
+    status: (typeof obj.status === 'string' ? obj.status : 'pending') as 'pending' | 'provisioning' | 'approved' | 'rejected' | 'cancelled' | 'failed',
+    spawnedAgentAddress: typeof obj.spawnedAgentAddress === 'string' ? obj.spawnedAgentAddress : null,
+    initialPostSeq: typeof obj.initialPostSeq === 'number' ? obj.initialPostSeq : null,
+    decidedBy: typeof obj.decidedBy === 'string' ? obj.decidedBy : null,
+    decidedAt: typeof obj.decidedAt === 'string' ? obj.decidedAt : null,
+    decisionNote: typeof obj.decisionNote === 'string' ? obj.decisionNote : null,
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+  };
+}
+
+export interface FuseDraftDto {
+  id: string;
+  threadId: string;
+  sourceSeqs: number[];
+  version: number;
+  status: 'drafting' | 'reviewing' | 'committed' | 'discarded' | 'superseded';
+  round: number;
+  agentAddress: string | null;
+  draftMarkdown: string;
+  comments: unknown[];
+  errorMessage: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function normalizeFuseDraft(raw: unknown): NonNullable<Thread['fuseDrafts']>[number] {
+  const obj = isRecord(raw) ? raw : {};
+  const sourceSeqs = Array.isArray(obj.sourceSeqs)
+    ? obj.sourceSeqs.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+    : [];
+  const comments = Array.isArray(obj.comments) ? obj.comments : [];
+  return {
+    id: typeof obj.id === 'string' ? obj.id : '',
+    threadId: typeof obj.threadId === 'string' ? obj.threadId : '',
+    sourceSeqs,
+    version: typeof obj.version === 'number' ? obj.version : 1,
+    status: (typeof obj.status === 'string' ? obj.status : 'reviewing') as NonNullable<Thread['fuseDrafts']>[number]['status'],
+    round: typeof obj.round === 'number' ? obj.round : 1,
+    agentAddress: typeof obj.agentAddress === 'string' ? obj.agentAddress : null,
+    draftMarkdown: typeof obj.draftMarkdown === 'string' ? obj.draftMarkdown : '',
+    comments: comments as NonNullable<Thread['fuseDrafts']>[number]['comments'],
+    ...(typeof obj.errorMessage === 'string' ? { errorMessage: obj.errorMessage } : {}),
+    createdBy: typeof obj.createdBy === 'string' ? obj.createdBy : '',
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+  };
+}
+
+export interface FuseCommitResult {
+  id: string;
+  threadId: string;
+  status: 'committed' | 'pending' | 'rejected';
+  committedPostSeq?: number | null;
+  revision?: number | null;
+  error?: string;
+}
+
+export function normalizeFuseCommitResult(raw: unknown): FuseCommitResult {
+  if (!isRecord(raw)) throw new Error('Invalid Fuse commit receipt: expected object');
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const threadId = typeof raw.threadId === 'string' ? raw.threadId : '';
+  const status = raw.status === 'committed' || raw.status === 'pending' || raw.status === 'rejected'
+    ? raw.status
+    : 'pending';
+  return {
+    id,
+    threadId,
+    status,
+    ...(typeof raw.committedPostSeq === 'number' ? { committedPostSeq: raw.committedPostSeq } : {}),
+    ...(typeof raw.revision === 'number' ? { revision: raw.revision } : {}),
+    ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
+  };
+}
+
+export interface SummaryMutationResult {
+  threadId: string;
+  summary?: string;
+  summaryAgent?: string | null;
+  updatedAt?: string;
+  wakeId?: string;
+  runId?: string;
+  status?: string;
+}
+
+export function normalizeSummaryMutationResult(raw: unknown): SummaryMutationResult {
+  if (!isRecord(raw)) throw new Error('Invalid summary mutation receipt: expected object');
+  const threadId = typeof raw.threadId === 'string' ? raw.threadId : '';
+  return {
+    threadId,
+    ...(typeof raw.summary === 'string' ? { summary: raw.summary } : {}),
+    ...(raw.summaryAgent === null || typeof raw.summaryAgent === 'string' ? { summaryAgent: raw.summaryAgent } : {}),
+    ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+    ...(typeof raw.wakeId === 'string' ? { wakeId: raw.wakeId } : {}),
+    ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
+    ...(typeof raw.status === 'string' ? { status: raw.status } : {}),
   };
 }
 
@@ -470,7 +667,7 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     projects: Array.isArray(obj.projects) ? obj.projects.map(normalizeProject) : [],
     threads: Array.isArray(obj.threads) ? obj.threads.map(normalizeThread) : [],
     ...(isRecord(obj.wikiByProject) ? { wikiByProject: obj.wikiByProject as Record<string, ProjectWikiPage[]> } : {}),
-    ...(Array.isArray(obj.executionHolds) ? { executionHolds: obj.executionHolds as ExecutionGateHold[] } : {}),
+    ...(Array.isArray(obj.executionHolds) ? { executionHolds: obj.executionHolds.map(normalizeExecutionHold) } : {}),
     ...(isRecord(obj.executionGatePolicy) ? { executionGatePolicy: obj.executionGatePolicy as StudioBootstrapResponse['executionGatePolicy'] } : {}),
     invitations: Array.isArray(obj.invitations) ? obj.invitations.map(normalizeInvitation) : [],
     ...(Array.isArray(obj.userPinnedThreads) ? { userPinnedThreads: obj.userPinnedThreads as string[] } : {}),
@@ -481,7 +678,7 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     ...(isRecord(obj.userThreadDraftsByViewer) ? { userThreadDraftsByViewer: obj.userThreadDraftsByViewer as StudioBootstrapResponse['userThreadDraftsByViewer'] } : {}),
     ...(Array.isArray(obj.resourceShares) ? { resourceShares: obj.resourceShares as StudioBootstrapResponse['resourceShares'] } : {}),
     ...(Array.isArray(obj.approvalHistory) ? { approvalHistory: obj.approvalHistory as StudioBootstrapResponse['approvalHistory'] } : {}),
-    ...(Array.isArray(obj.spawnRequests) ? { spawnRequests: obj.spawnRequests as StudioBootstrapResponse['spawnRequests'] } : {}),
+    ...(Array.isArray(obj.spawnRequests) ? { spawnRequests: obj.spawnRequests.map(normalizeSpawnRequest) } : {}),
     ...(Array.isArray(obj.cronjobs) ? { cronjobs: obj.cronjobs as StudioBootstrapResponse['cronjobs'] } : {}),
     ...(Array.isArray(obj.secrets) ? { secrets: obj.secrets as StudioBootstrapResponse['secrets'] } : {}),
     ...(isRecord(obj.preferences) ? { preferences: obj.preferences as StudioBootstrapResponse['preferences'] } : {}),

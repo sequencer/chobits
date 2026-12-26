@@ -1,5 +1,5 @@
 import { parseIdentityAddress } from '../api/wakePlan';
-import type { ExecutionGateHold, Identity, Thread, ThreadRunItem } from '../types/models';
+import { matchesThreadIdentity, type ExecutionGateHold, type Identity, type Thread, type ThreadRunItem } from '../types/models';
 
 export const AUTO_SUMMARY_SETTLE_MS = 450;
 export interface ResolvedSummaryAgent { mode: 'auto' | 'pinned'; address: string | null; identity: Identity | null; }
@@ -55,7 +55,7 @@ export function isThreadSummaryRefreshing(thread: Thread): boolean {
 export function hasActiveThreadTurn(thread: Thread, executionHolds: readonly ExecutionGateHold[] = []): boolean {
   return (
     thread.items.some((it): it is ThreadRunItem => it.type === 'run' && it.status === 'running') ||
-    executionHolds.some((h) => h.threadId === thread.id && h.status === 'pending')
+    executionHolds.some((h) => matchesThreadIdentity(thread, h) && h.status === 'pending')
   );
 }
 

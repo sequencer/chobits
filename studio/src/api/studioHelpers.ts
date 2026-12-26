@@ -53,12 +53,19 @@ export function isRelatedHoldWarningDetails(details: unknown): details is Relate
 
 export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, nextThread: Thread): Thread {
   if (!prevThread) return nextThread;
+  const sameHostAndCanon =
+    prevThread.hostSite.toLowerCase() === nextThread.hostSite.toLowerCase() &&
+    (prevThread.threadId ?? prevThread.id) === (nextThread.threadId ?? nextThread.id);
   const prevRunsById = new Map<string, ThreadRunItem>();
   for (const item of prevThread.items) if (item.type === 'run') prevRunsById.set(item.runId, item);
-  if (prevRunsById.size === 0) return nextThread;
 
   let changed = false;
+  const nextPostSeqs = new Set<number>();
   const mergedItems = nextThread.items.map((item) => {
+    if (item.type === 'post') {
+      nextPostSeqs.add(item.seq);
+      return item;
+    }
     if (item.type !== 'run') return item;
     const prevRun = prevRunsById.get(item.runId);
     if (!prevRun) return item;
@@ -107,7 +114,45 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
       usage: mergedUsage,
     };
   });
-  return changed ? { ...nextThread, items: mergedItems } : nextThread;
+
+  // Preserve already-loaded older or folded posts when refreshing latest detail (R08, R10).
+  const finalItems = [...mergedItems];
+  if (sameHostAndCanon && nextThread.detailLoaded) {
+    const olderOrFolded: Thread['items'] = [];
+    for (const prevItem of prevThread.items) {
+      if (prevItem.type === 'post' && !nextPostSeqs.has(prevItem.seq)) {
+        olderOrFolded.push(prevItem);
+      }
+    }
+    if (olderOrFolded.length > 0) {
+      changed = true;
+      finalItems.unshift(...olderOrFolded);
+    }
+  }
+
+  // Preserve canonical identity, viewerRole, summary unread counters, and fuseDrafts if omitted (R08, R09, R16).
+  const threadId = nextThread.threadId ?? prevThread.threadId;
+  const viewerRole = nextThread.viewerRole ?? prevThread.viewerRole;
+  const unreadCount = nextThread.unreadCount ?? prevThread.unreadCount;
+  const unhandledMentionSeqs = nextThread.unhandledMentionSeqs ?? prevThread.unhandledMentionSeqs;
+  const fuseDrafts = nextThread.fuseDrafts ?? prevThread.fuseDrafts;
+  const metaChanged =
+    threadId !== nextThread.threadId ||
+    viewerRole !== nextThread.viewerRole ||
+    unreadCount !== nextThread.unreadCount ||
+    unhandledMentionSeqs !== nextThread.unhandledMentionSeqs ||
+    fuseDrafts !== nextThread.fuseDrafts;
+
+  if (!changed && !metaChanged) return nextThread;
+  return {
+    ...nextThread,
+    ...(threadId !== undefined ? { threadId } : {}),
+    ...(viewerRole !== undefined ? { viewerRole } : {}),
+    ...(unreadCount !== undefined ? { unreadCount } : {}),
+    ...(unhandledMentionSeqs !== undefined ? { unhandledMentionSeqs } : {}),
+    ...(fuseDrafts !== undefined ? { fuseDrafts } : {}),
+    items: changed ? finalItems : nextThread.items,
+  };
 }
 
 export function computeExpiryIso(policy: ResourceSharePolicy): string | undefined {

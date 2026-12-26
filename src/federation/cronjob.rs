@@ -2078,13 +2078,16 @@ impl FederationEngine {
             .evaluate_and_dispatch_cronjob(&job, started_dt, force_prompt, &occurrence_id)
             .await;
 
-        let _ = sqlx::query(
-            "UPDATE cronjobs SET active_occurrence_id = NULL WHERE site_id = $1 AND id = $2",
-        )
-        .bind(self.site_id())
-        .bind(job_id)
-        .execute(self.db.pool())
-        .await;
+        // Keep active_occurrence_id on uncertain error so retries reuse the same idempotency key (R12).
+        if outcome_res.is_ok() {
+            let _ = sqlx::query(
+                "UPDATE cronjobs SET active_occurrence_id = NULL WHERE site_id = $1 AND id = $2",
+            )
+            .bind(self.site_id())
+            .bind(job_id)
+            .execute(self.db.pool())
+            .await;
+        }
 
         let finished_dt = Utc::now();
         let finished_ms = dt_to_ms(finished_dt);
@@ -2715,7 +2718,7 @@ impl FederationEngine {
                 render_template_str(&job.thread_title_template, vars)
             };
             let resp = self
-                .create_studio_thread(
+                .create_studio_thread_idempotent(
                     owner,
                     CreateThreadReq {
                         title,
@@ -2724,6 +2727,7 @@ impl FederationEngine {
                         summary_agent: None,
                         ..Default::default()
                     },
+                    Some(occurrence_id),
                 )
                 .await?;
             let tid = resp

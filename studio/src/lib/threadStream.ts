@@ -1,4 +1,4 @@
-import type { AgentSpawnRequest, ExecutionGateHold, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem } from '../types/models';
+import { matchesThreadIdentity, type AgentSpawnRequest, type ExecutionGateHold, type Thread, type ThreadEventItem, type ThreadPostItem, type ThreadRunItem } from '../types/models';
 import { formatVisibleAddress, prettifyPlainTextMentions } from './identityPrettifier';
 
 export const DEFAULT_VISIBLE_TAIL_TURNS = 8;
@@ -234,12 +234,12 @@ export function buildThreadStreamData(
     }
   }
   for (const hold of holds) {
-    if (hold.threadId !== thread.id) continue;
+    if (!matchesThreadIdentity(thread, hold)) continue;
     if (activeSeqSet.has(hold.triggerPostSeq)) pushToMap(holdsBySeq, hold.triggerPostSeq, hold);
     else if (!foldedSeqSet.has(hold.triggerPostSeq) || hold.status === 'pending') orphanHolds.push(hold);
   }
   for (const req of spawnRequests) {
-    if (req.threadId !== thread.id) continue;
+    if (!matchesThreadIdentity(thread, req)) continue;
     if (req.triggeredBySeq != null && activeSeqSet.has(req.triggeredBySeq)) pushToMap(spawnReqsBySeq, req.triggeredBySeq, req);
     else if (req.triggeredBySeq == null || !foldedSeqSet.has(req.triggeredBySeq) || req.status === 'pending') orphanSpawnRequests.push(req);
   }

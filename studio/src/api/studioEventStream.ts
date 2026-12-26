@@ -26,6 +26,7 @@ import type { AuthenticatedSession } from './sessionStore';
 import { createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
 import { mergeThreadPreservingLiveRuns, upsertById } from './studioHelpers';
 import { sameIdentity } from './studioPermissions';
+import { normalizeFuseDraft, normalizeInvitation, normalizeThread } from './wireAdapters';
 
 export interface EventStreamLatest {
   activeThreadId: string;
@@ -145,14 +146,21 @@ export function useStudioEventStream({
 
       let innerPayload: unknown = evt.payload;
       let eventThreadId: string | null = null;
+      let eventHomeSite: string | null = null;
       let eventEmittedAt: string | undefined;
       if (evt.payload && typeof evt.payload === 'object') {
-        const env = evt.payload as { seq?: number; threadId?: string | null; emittedAt?: string; payload?: unknown };
+        const env = evt.payload as { seq?: number; threadId?: string | null; homeSite?: string | null; emittedAt?: string; payload?: unknown };
         if (typeof env.seq === 'number') cursor.currentSeq = Math.max(cursor.currentSeq ?? 0, env.seq);
         if (typeof env.threadId === 'string') eventThreadId = env.threadId;
+        if (typeof env.homeSite === 'string') eventHomeSite = env.homeSite;
         if (typeof env.emittedAt === 'string') eventEmittedAt = env.emittedAt;
         if ('payload' in env && env.payload !== undefined) innerPayload = env.payload;
       }
+      const matchThread = (t: Thread, tid: string | null, hs: string | null): boolean => {
+        if (!tid) return true;
+        if (hs) return t.hostSite.toLowerCase() === hs.toLowerCase() && (t.threadId ?? t.id) === tid;
+        return t.id === tid || (t.threadId ?? t.id) === tid;
+      };
 
       if (evt.type === 'run_frames' && innerPayload && typeof innerPayload === 'object') {
         const rf = innerPayload as {
@@ -194,19 +202,18 @@ export function useStudioEventStream({
       if (evt.type === 'run_updated' && innerPayload && typeof innerPayload === 'object') {
         const ru = innerPayload as Partial<ThreadRunItem> & {
           threadId?: string;
+          homeSite?: string;
           streamPreview?: string | null;
           hopBudgetPaused?: boolean;
         };
         const targetThreadId = ru.threadId ?? eventThreadId;
-        const matchedRun = latestRef.current.threads.some(
-          (th) =>
-            (!targetThreadId || th.id === targetThreadId) &&
-            th.items.some((item) => item.type === 'run' && item.runId === ru.runId),
-        );
+        const targetHomeSite = ru.homeSite ?? eventHomeSite;
+        const matchedThread = latestRef.current.threads.find((th) => matchThread(th, targetThreadId, targetHomeSite));
+        const matchedRun = Boolean(matchedThread?.items.some((item) => item.type === 'run' && item.runId === ru.runId));
         if (ru.runId) {
           setThreads((prev) =>
             prev.map((t) => {
-              if (targetThreadId && t.id !== targetThreadId) return t;
+              if (!matchThread(t, targetThreadId, targetHomeSite)) return t;
               let touched = false;
               const nextItems = t.items.map((item) => {
                 if (item.type !== 'run' || item.runId !== ru.runId || isStaleRunUpdate(item, ru)) return item;
@@ -254,8 +261,7 @@ export function useStudioEventStream({
           );
         }
         if (!matchedRun || (ru.status !== undefined && ru.status !== 'running') || ru.hopBudgetPaused) {
-          const knownThread = targetThreadId ? latestRef.current.threadsById.has(targetThreadId) : false;
-          recovery.refresh(knownThread ? targetThreadId! : undefined);
+          recovery.refresh(matchedThread?.id);
         }
         return;
       }
@@ -325,41 +331,61 @@ export function useStudioEventStream({
       }
 
       if ((evt.type === 'invitation_created' || evt.type === 'invitation_updated') && innerPayload && typeof innerPayload === 'object') {
-        const p = innerPayload as { invitation?: ThreadInvitation; thread?: Thread };
-        const inv = p.invitation ?? ('inviteeAddress' in innerPayload ? (innerPayload as ThreadInvitation) : undefined);
-        if (inv?.id) {
+        const p = innerPayload as { invitation?: unknown; thread?: unknown };
+        const rawInv = p.invitation ?? innerPayload;
+        const inv = normalizeInvitation(rawInv);
+        if (inv.id) {
           setInvitations((prev) => upsertById(prev, inv, evt.type === 'invitation_created'));
         }
-        if (p.thread?.id) {
-          const u = p.thread;
-          setThreads((prev) =>
-            prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
-          );
+        if (p.thread && typeof p.thread === 'object') {
+          const u = normalizeThread(p.thread);
+          if (u.id) {
+            setThreads((prev) =>
+              prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
+            );
+          }
         }
         return;
       }
 
       if (evt.type === 'thread_sync_updated' && innerPayload && typeof innerPayload === 'object') {
         const p = innerPayload as {
+          homeSite?: string;
           threadId?: string;
           syncStatus?: ThreadSyncStatus;
+          syncState?: ThreadSyncStatus;
+          finalRevocation?: boolean;
           revision?: number;
           pendingSubmissions?: Thread['pendingSubmissions'];
         };
         const tid = p.threadId ?? eventThreadId;
+        const hs = p.homeSite?.toLowerCase();
+        const nextSync: ThreadSyncStatus | undefined =
+          p.finalRevocation
+            ? 'revoked'
+            : (p.syncState ?? p.syncStatus);
         if (tid) {
+          let matchedLocalId: string | undefined;
           setThreads((prev) =>
-            prev.map((t) =>
-              t.id === tid
-                ? {
-                    ...t,
-                    ...(p.syncStatus !== undefined ? { syncStatus: p.syncStatus } : {}),
-                    ...(typeof p.revision === 'number' ? { revision: p.revision } : {}),
-                    ...(p.pendingSubmissions !== undefined ? { pendingSubmissions: p.pendingSubmissions } : {}),
-                  }
-                : t,
-            ),
+            prev.map((t) => {
+              const hit = hs
+                ? t.hostSite.toLowerCase() === hs && (t.threadId ?? t.id) === tid
+                : t.id === tid || (t.threadId ?? t.id) === tid;
+              if (!hit) return t;
+              matchedLocalId = t.id;
+              return {
+                ...t,
+                ...(nextSync !== undefined ? { syncStatus: nextSync } : {}),
+                ...(typeof p.revision === 'number' ? { revision: p.revision } : {}),
+                ...(p.pendingSubmissions !== undefined ? { pendingSubmissions: p.pendingSubmissions } : {}),
+              };
+            }),
           );
+          if (p.finalRevocation) {
+            recovery.refresh(undefined);
+          } else if (nextSync === 'synced' || nextSync === undefined) {
+            recovery.refresh(matchedLocalId ?? tid);
+          }
         }
         return;
       }
@@ -400,19 +426,29 @@ export function useStudioEventStream({
         return;
       }
       if (evt.type === 'thread_fuse_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) {
-        const draft = innerPayload as ThreadFuseDraft;
+        const draft = normalizeFuseDraft(innerPayload);
         const targetThreadId = draft.threadId || eventThreadId;
         if (targetThreadId) {
           setThreads((prev) =>
             prev.map((t) => {
-              if (t.id !== targetThreadId) return t;
+              if (t.id !== targetThreadId && (t.threadId ?? t.id) !== targetThreadId) return t;
               const existing = t.fuseDrafts ?? [];
+              const merged = existing.find((d) => d.id === draft.id);
+              const nextDraft: ThreadFuseDraft = merged
+                ? {
+                    ...merged,
+                    ...draft,
+                    sourceSeqs: draft.sourceSeqs.length > 0 ? draft.sourceSeqs : merged.sourceSeqs,
+                    createdBy: draft.createdBy || merged.createdBy,
+                    createdAt: draft.createdAt || merged.createdAt,
+                  }
+                : draft;
               const nextDrafts =
-                draft.status === 'committed' || draft.status === 'discarded'
-                  ? existing.filter((d) => d.id !== draft.id)
-                  : existing.some((d) => d.id === draft.id)
-                    ? existing.map((d) => (d.id === draft.id ? draft : d))
-                    : [draft, ...existing];
+                nextDraft.status === 'committed' || nextDraft.status === 'discarded'
+                  ? existing.filter((d) => d.id !== nextDraft.id)
+                  : existing.some((d) => d.id === nextDraft.id)
+                    ? existing.map((d) => (d.id === nextDraft.id ? nextDraft : d))
+                    : [nextDraft, ...existing];
               return { ...t, fuseDrafts: nextDrafts };
             }),
           );
@@ -520,9 +556,11 @@ export function useStudioEventStream({
         if (p.resourceShare?.id) setResourceShares((prev) => upsertById(prev, p.resourceShare!));
       }
 
-      const knownPost =
-        evt.type === 'post_created' && Boolean(eventThreadId && latestRef.current.threadsById.has(eventThreadId));
-      recovery.refresh(knownPost ? eventThreadId! : undefined);
+      const knownTarget = eventThreadId
+        ? latestRef.current.threads.find((t) => matchThread(t, eventThreadId, eventHomeSite))
+        : undefined;
+      const knownPost = (evt.type === 'post_created' || evt.type === 'thread_updated' || evt.type === 'thread_summary_updated') && Boolean(knownTarget);
+      recovery.refresh(knownPost ? knownTarget!.id : undefined);
     }, recovery.disconnected, session.bootstrap);
 
     return () => {

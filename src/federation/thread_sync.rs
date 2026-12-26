@@ -112,8 +112,13 @@ pub async fn verify_incoming_thread_op(
 }
 
 impl FederationEngine {
-    /// Ensure a pinned peer does not advertise an incompatible protocol version (< 3).
-    pub(crate) async fn require_peer_supports_v3(&self, peer_site: &str) -> FedResult<()> {
+    /// Ensure a pinned peer explicitly advertises v3 protocol support inside an existing tx (R18, S §8.3).
+    /// Fails closed on missing directory row, malformed JSON, unversioned capabilities, or version < 3.
+    pub(crate) async fn require_peer_supports_v3_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        peer_site: &str,
+    ) -> FedResult<()> {
         if peer_site == self.site_id() {
             return Ok(());
         }
@@ -122,23 +127,72 @@ impl FederationEngine {
         )
         .bind(self.site_id())
         .bind(peer_site)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await?;
-        if let Some(raw) = features_raw
-            && let Ok(features) = serde_json::from_str::<crate::federation::types::SiteFeatures>(&raw)
-            && let Some(ver) = features.protocol_version
-            && ver < PROTOCOL_VERSION
-        {
+        let Some(raw) = features_raw else {
             return Err(FedError::with_code(
+                426,
+                "unsupported_protocol_version",
+                format!(
+                    "Peer site '{peer_site}' has no recorded v{PROTOCOL_VERSION} capability metadata"
+                ),
+                json!({ "reason": "missing_capabilities", "peer_site": peer_site })
+                    .as_object()
+                    .cloned(),
+            ));
+        };
+        let features: crate::federation::types::SiteFeatures = match serde_json::from_str(&raw) {
+            Ok(f) => f,
+            Err(err) => {
+                return Err(FedError::with_code(
+                    426,
+                    "unsupported_protocol_version",
+                    format!(
+                        "Peer site '{peer_site}' has malformed capability metadata: {err}"
+                    ),
+                    json!({ "reason": "malformed_capabilities", "peer_site": peer_site })
+                        .as_object()
+                        .cloned(),
+                ));
+            }
+        };
+        match features.protocol_version {
+            Some(ver) if ver >= PROTOCOL_VERSION => Ok(()),
+            Some(ver) => Err(FedError::with_code(
                 426,
                 "unsupported_protocol_version",
                 format!(
                     "Peer site '{peer_site}' advertises protocol_version {ver}, requiring v{PROTOCOL_VERSION}"
                 ),
-                None,
-            ));
+                json!({
+                    "reason": "protocol_too_old",
+                    "peer_site": peer_site,
+                    "peer_protocol_version": ver,
+                    "required_protocol_version": PROTOCOL_VERSION,
+                })
+                .as_object()
+                .cloned(),
+            )),
+            None => Err(FedError::with_code(
+                426,
+                "unsupported_protocol_version",
+                format!(
+                    "Peer site '{peer_site}' does not declare protocol_version (requiring v{PROTOCOL_VERSION})"
+                ),
+                json!({ "reason": "unversioned_capabilities", "peer_site": peer_site })
+                    .as_object()
+                    .cloned(),
+            )),
         }
-        Ok(())
+    }
+
+    /// Ensure a pinned peer explicitly advertises v3 protocol support (R18, S §8.3).
+    pub(crate) async fn require_peer_supports_v3(&self, peer_site: &str) -> FedResult<()> {
+        if peer_site == self.site_id() {
+            return Ok(());
+        }
+        let mut conn = self.db.pool().acquire().await?;
+        self.require_peer_supports_v3_tx(&mut conn, peer_site).await
     }
 
     /// Background sync catch-up sweep for remote threads needing snapshots or retries (Finding 17).
@@ -856,7 +910,7 @@ impl FederationEngine {
                      SET title = $2, status = $3, labels_json = $4, current_seq = MAX(current_seq, $5),
                          summary_agent = $6, summary = $7, summary_updated_at = $8,
                          summary_revision = $9, summary_post_seq = $10,
-                         created_at = $11, updated_at = $12, sync_state = 'synced',
+                         created_at = $11, updated_at = $12,
                          last_synced_at = $13
                      WHERE local_id = $1",
                 )
@@ -875,6 +929,12 @@ impl FederationEngine {
                 .bind(&now)
                 .execute(&mut *tx)
                 .await?;
+                if status == "closed" {
+                    let now_ms = dt_to_ms(Utc::now());
+                    let _ = self
+                        .retire_thread_work_on_close_tx(tx, thread, &now, now_ms)
+                        .await?;
+                }
             }
             "memberships" => {
                 let now_ms = dt_to_ms(Utc::now());
@@ -893,48 +953,9 @@ impl FederationEngine {
                     .bind(&now)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
-                        "UPDATE thread_wakes
-                         SET status = 'cancelled', updated_at = $5
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                           AND target_membership_id = $4
-                           AND status IN ('held', 'waiting', 'admitted')",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&effect.key)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE turns
-                         SET status = 'cancelled', cancel_requested_at = $5,
-                             cancel_reason = 'Membership revoked', finished_at = $5, updated_at = $5
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                           AND membership_id = $4
-                           AND status IN ('queued', 'claimed', 'running', 'reconciling')",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&effect.key)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE execution_holds
-                         SET status = 'invalidated', decided_at = $5
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                           AND target_membership_id = $4 AND status = 'pending'",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&effect.key)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
+                    let _ = self
+                        .retire_membership_work_tx(tx, thread, &effect.key, &now, now_ms)
+                        .await?;
                     return Ok(());
                 }
                 let v = &effect.value;
@@ -1205,7 +1226,11 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
             }
-            _ => {}
+            other => {
+                return Err(FedError::BadRequest(format!(
+                    "Unknown revision effect collection '{other}'"
+                )));
+            }
         }
         Ok(())
     }
@@ -1463,7 +1488,7 @@ impl FederationEngine {
             if gap_or_conflict {
                 let next_at = dt_to_ms(Utc::now()) + 250;
                 sqlx::query(
-                    "UPDATE threads SET needs_snapshot = 1, next_sync_at = $4
+                    "UPDATE threads SET sync_state = 'stale', needs_snapshot = 1, next_sync_at = $4
                      WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
                 )
                 .bind(self.site_id())
@@ -1473,6 +1498,7 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                self.clear_remote_thread_confirmed(thread);
                 self.notify_sync_catchup();
                 return Err(FedError::conflict("Gap or hash conflict in sync delta; scheduled snapshot"));
             }
@@ -1504,22 +1530,23 @@ impl FederationEngine {
             }
 
             let now = now_iso();
-            let next_at = if schedule_more {
-                Some(dt_to_ms(Utc::now()))
+            let (next_state, next_at) = if schedule_more {
+                ("syncing", Some(dt_to_ms(Utc::now())))
             } else {
-                None
+                ("synced", None)
             };
             sqlx::query(
                 "UPDATE threads
-                 SET current_revision = $4, sync_state = 'synced',
-                     needs_snapshot = 0, next_sync_at = $5,
-                     sync_generation = sync_generation + 1, last_synced_at = $6
+                 SET current_revision = $4, sync_state = $5,
+                     needs_snapshot = 0, next_sync_at = $6,
+                     sync_generation = sync_generation + 1, last_synced_at = $7
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
             .bind(&thread.home_site)
             .bind(&thread.thread_id)
             .bind(cur as i64)
+            .bind(next_state)
             .bind(next_at)
             .bind(&now)
             .execute(&mut *tx)
@@ -1533,21 +1560,36 @@ impl FederationEngine {
 
         let rev = new_rev_out.unwrap_or(0);
         if schedule_more {
+            self.clear_remote_thread_confirmed(thread);
             self.notify_sync_catchup();
+            self.publish_studio_event_with_audience(
+                "thread_sync_updated",
+                None,
+                None,
+                &json!({
+                    "homeSite": thread.home_site,
+                    "threadId": thread.thread_id,
+                    "revision": rev,
+                    "syncState": "syncing",
+                }),
+                EventAudience::Thread(thread.clone()),
+            );
+        } else {
+            self.mark_remote_thread_confirmed(thread);
+            self.publish_studio_event_with_audience(
+                "thread_sync_updated",
+                None,
+                None,
+                &json!({
+                    "homeSite": thread.home_site,
+                    "threadId": thread.thread_id,
+                    "revision": rev,
+                    "syncState": "synced",
+                }),
+                EventAudience::Thread(thread.clone()),
+            );
+            self.notify_wake_admission();
         }
-        self.publish_studio_event_with_audience(
-            "thread_sync_updated",
-            None,
-            None,
-            &json!({
-                "homeSite": thread.home_site,
-                "threadId": thread.thread_id,
-                "revision": rev,
-                "syncState": "synced",
-            }),
-            EventAudience::Thread(thread.clone()),
-        );
-        self.notify_wake_admission();
         Ok(Some(rev))
     }
 
@@ -2024,11 +2066,17 @@ impl FederationEngine {
                 });
             }
 
-            if contiguous && (after as i64) <= current_rev {
+            let last_delivered = changes.last().map(|c| c.revision).unwrap_or(after);
+            let complete_page = if has_more {
+                changes.len() == DELTA_PAGE_LIMIT as usize && last_delivered < current_rev as u64
+            } else {
+                last_delivered == current_rev as u64
+            };
+            if contiguous && (after as i64) <= current_rev && complete_page {
                 json!({
                     "mode": "delta",
                     "after_revision": after,
-                    "revision": current_rev as u64,
+                    "revision": last_delivered,
                     "has_more": has_more,
                     "changes": changes,
                 })
@@ -2118,6 +2166,12 @@ impl FederationEngine {
                     }
                     applied_rev = Some(ch.revision);
                 }
+                // Sweep ALL remaining local work for the revoked thread on final_revocation (R06).
+                let rev_now = now_iso();
+                let rev_now_ms = dt_to_ms(Utc::now());
+                let _ = self
+                    .retire_thread_work_on_close_tx(&mut *tx, &op.thread, &rev_now, rev_now_ms)
+                    .await?;
                 sqlx::query(
                     "UPDATE threads
                      SET sync_state = 'revoked',
@@ -2203,7 +2257,7 @@ impl FederationEngine {
 
             if needs_resync {
                 sqlx::query(
-                    "UPDATE threads SET needs_snapshot = 1, next_sync_at = $4
+                    "UPDATE threads SET sync_state = 'stale', needs_snapshot = 1, next_sync_at = $4
                      WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
                 )
                 .bind(self.site_id())
@@ -2278,8 +2332,8 @@ impl FederationEngine {
         tx.commit().await?;
 
         if needs_resync {
+            self.clear_remote_thread_confirmed(&op.thread);
             self.notify_sync_catchup();
-        } else {
             self.publish_studio_event_with_audience(
                 "thread_sync_updated",
                 None,
@@ -2288,11 +2342,32 @@ impl FederationEngine {
                     "homeSite": op.thread.home_site,
                     "threadId": op.thread.thread_id,
                     "revision": applied_rev,
-                    "finalRevocation": final_revocation && !stale_revocation_ignored,
+                    "syncState": "stale",
+                    "finalRevocation": false,
                 }),
                 EventAudience::Thread(op.thread.clone()),
             );
-            if !final_revocation || stale_revocation_ignored {
+        } else {
+            let is_final_rev = final_revocation && !stale_revocation_ignored;
+            if is_final_rev {
+                self.clear_remote_thread_confirmed(&op.thread);
+            } else if applied_rev.is_some() {
+                self.mark_remote_thread_confirmed(&op.thread);
+            }
+            self.publish_studio_event_with_audience(
+                "thread_sync_updated",
+                None,
+                None,
+                &json!({
+                    "homeSite": op.thread.home_site,
+                    "threadId": op.thread.thread_id,
+                    "revision": applied_rev,
+                    "syncState": if is_final_rev { "revoked" } else { "synced" },
+                    "finalRevocation": is_final_rev,
+                }),
+                EventAudience::Thread(op.thread.clone()),
+            );
+            if !is_final_rev {
                 self.notify_wake_admission();
             }
         }
@@ -2658,7 +2733,11 @@ impl FederationEngine {
                     .get("outcome")
                     .and_then(Value::as_str)
                     .unwrap_or("uncertain");
-                let summary = op.body.get("summary").and_then(Value::as_str);
+                let summary = op
+                    .body
+                    .get("summary")
+                    .or_else(|| op.body.get("reason"))
+                    .and_then(Value::as_str);
                 sqlx::query(
                     "UPDATE turns SET status = $5, outcome_summary = COALESCE($6, outcome_summary),
                          finished_at = $7, updated_at = $7
@@ -2672,6 +2751,37 @@ impl FederationEngine {
                 .bind(outcome)
                 .bind(summary)
                 .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE turn_attempts SET status = $5, summary = COALESCE($6, summary),
+                         finished_at = $7
+                     WHERE site_id = $1 AND turn_id IN (
+                         SELECT id FROM turns WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                     ) AND status IN ('claimed', 'running', 'expired_reconciling')",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .bind(outcome)
+                .bind(summary)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE thread_runs SET status = $5,
+                         summary = CASE WHEN COALESCE($6, '') != '' THEN $6 ELSE summary END,
+                         finished_at = COALESCE(finished_at, $7)
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .bind(wake_id)
+                .bind(outcome)
+                .bind(summary)
+                .bind(crate::federation::db::ms_to_dt(now_ms).to_rfc3339())
                 .execute(&mut *tx)
                 .await?;
             }
@@ -2897,13 +3007,11 @@ impl FederationEngine {
             return Ok(receipt);
         }
 
-        // Enforce requester policy on target worker resource (Finding 18).
+        // Enforce requester policy fail-closed on target worker resource (R14, Finding 18).
         let worker_addr = format!("{harness}@{}", self.site_id());
-        if let (Ok(req_a), Ok(w_a)) = (Address::from_str(requester_addr), Address::from_str(&worker_addr)) {
-            let (dec, _) = self
-                .evaluate_single_resource_policy_tx(&mut *tx, &w_a, &req_a, req_a.site == self.site_id())
-                .await?;
-            if let AgentAccessDecision::Reject { reason } = dec {
+        let (req_a, w_a) = match (Address::from_str(requester_addr), Address::from_str(&worker_addr)) {
+            (Ok(ra), Ok(wa)) => (ra, wa),
+            _ => {
                 let receipt = self
                     .commit_and_sign_receipt_tx(
                         &mut *tx,
@@ -2912,42 +3020,44 @@ impl FederationEngine {
                         req_hash,
                         "rejected",
                         None,
-                        json!({ "request_id": request_id, "error": reason }),
+                        json!({
+                            "request_id": request_id,
+                            "error": "Invalid or missing requester or worker identity",
+                        }),
                         true,
                     )
                     .await?;
                 tx.commit().await?;
                 return Ok(receipt);
             }
+        };
+        let (dec, _) = self
+            .evaluate_single_resource_policy_tx(&mut *tx, &w_a, &req_a, req_a.site == self.site_id())
+            .await?;
+        if let AgentAccessDecision::Reject { reason } = dec {
+            let receipt = self
+                .commit_and_sign_receipt_tx(
+                    &mut *tx,
+                    &op.origin_site,
+                    op.operation_id,
+                    req_hash,
+                    "rejected",
+                    None,
+                    json!({ "request_id": request_id, "error": reason }),
+                    true,
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(receipt);
         }
 
-        let cap_err = match catalog.iter().find(|w| w.harness.eq_ignore_ascii_case(harness)) {
-            None => Some(format!("Worker harness '{harness}' is not available on {}", self.site_id())),
-            Some(w) if w.models_loading => Some(format!("Worker '{harness}' models are still loading")),
-            Some(w) if !w.allowed_permissions.iter().any(|p| p == sandbox_mode) => Some(format!(
-                "Permission '{sandbox_mode}' exceeds allowed ceiling for '{harness}'"
-            )),
-            Some(w) if !model.is_empty() && !w.models.is_empty() && !w.models.iter().any(|m| m.id == model) => {
-                Some(format!("Model '{model}' is not advertised by '{harness}'"))
-            }
-            Some(w) if !reasoning_effort.is_empty() => {
-                w.models
-                    .iter()
-                    .find(|m| m.id == model)
-                    .and_then(|mspec| {
-                        if !mspec.reasoning_efforts.is_empty()
-                            && !mspec.reasoning_efforts.iter().any(|e| e == reasoning_effort)
-                        {
-                            Some(format!(
-                                "Reasoning effort '{reasoning_effort}' is not supported by model '{model}'"
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-            }
-            Some(_) => None,
-        };
+        let cap_err = crate::federation::studio_store::validate_worker_selection_against_catalog(
+            &catalog,
+            harness,
+            model,
+            (!reasoning_effort.trim().is_empty()).then_some(reasoning_effort),
+            sandbox_mode,
+        );
         if let Some(reason) = cap_err {
             let receipt = self
                 .commit_and_sign_receipt_tx(
@@ -3619,6 +3729,62 @@ impl FederationEngine {
             )
             .await?;
         tx.commit().await?;
+        // Emit authorized Studio SSE notifications on home run/post commit (R08).
+        {
+            let local_tid: String = sqlx::query_scalar(
+                "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| op.thread.thread_id.clone());
+            let run_id_opt: Option<String> = sqlx::query_scalar(
+                "SELECT run_id FROM thread_runs WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(wake_id_str)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten();
+            if let Some(rid) = run_id_opt {
+                self.publish_studio_event_with_audience(
+                    "run_updated",
+                    Some(&local_tid),
+                    None,
+                    &json!({
+                        "runId": rid,
+                        "homeSite": op.thread.home_site,
+                        "threadId": op.thread.thread_id,
+                        "localThreadId": local_tid,
+                        "status": status,
+                        "summary": summary,
+                        "producedPostSeq": published_seq,
+                    }),
+                    crate::federation::EventAudience::Thread(op.thread.clone()),
+                );
+            }
+            if let Some(seq) = published_seq {
+                self.publish_studio_event_with_audience(
+                    "post_created",
+                    Some(&local_tid),
+                    None,
+                    &json!({
+                        "homeSite": op.thread.home_site,
+                        "threadId": op.thread.thread_id,
+                        "localThreadId": local_tid,
+                        "seq": seq,
+                    }),
+                    crate::federation::EventAudience::Thread(op.thread.clone()),
+                );
+            }
+        }
         self.notify_outbox();
         self.notify_wake_admission();
         Ok(receipt)
@@ -3678,9 +3844,15 @@ impl FederationEngine {
             }
         }
 
-        // Delegate spawn_decision and run_control to home Studio methods after auth check.
+        // Delegate spawn_decision and run_control to home Studio methods AFTER peer idempotency + auth checks (R12, R15).
         if matches!(op.kind.as_str(), "spawn_decision" | "run_control") {
-            let mut rtx = self.db.pool().begin().await?;
+            let mut rtx = self.db.begin_write().await?;
+            if let Some(cached) = self
+                .check_peer_idempotency_tx(&mut *rtx, &op.origin_site, op.operation_id, req_hash)
+                .await?
+            {
+                return Ok(cached);
+            }
             let role = self
                 .require_active_membership_tx(&mut *rtx, &op.thread, membership_id, actor)
                 .await?;
@@ -3722,8 +3894,9 @@ impl FederationEngine {
                 let req_id = op.body.get("request_id").and_then(Value::as_str).unwrap_or("");
                 let decision = op.body.get("decision").and_then(Value::as_str).unwrap_or("");
                 let note = op.body.get("decision_note").and_then(Value::as_str).map(ToOwned::to_owned);
-                self.decide_spawn_request(
+                self.decide_spawn_request_scoped(
                     &home_actor,
+                    Some(&op.thread),
                     req_id,
                     crate::federation::studio_store::DecideSpawnRequestReq {
                         decision: decision.to_owned(),
@@ -3740,11 +3913,27 @@ impl FederationEngine {
                 let run_id = op.body.get("run_id").and_then(Value::as_str).unwrap_or("");
                 let action = op.body.get("action").and_then(Value::as_str).unwrap_or("");
                 let post_seq = op.body.get("post_seq").and_then(Value::as_u64);
-                let reason = op.body.get("reason").and_then(Value::as_str);
-                self.control_thread_run(&home_actor, &local_id, run_id, action, post_seq, reason)
-                    .await?
+                let reason = op
+                    .body
+                    .get("summary")
+                    .or_else(|| op.body.get("reason"))
+                    .and_then(Value::as_str);
+                let outcome = op
+                    .body
+                    .get("outcome")
+                    .and_then(|v| serde_json::from_value::<crate::federation::types::TurnOutcome>(v.clone()).ok());
+                self.control_thread_run_with_outcome(
+                    &home_actor, &local_id, run_id, action, post_seq, reason, outcome,
+                )
+                .await?
             };
             let mut tx = self.db.begin_write().await?;
+            if let Some(cached) = self
+                .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+                .await?
+            {
+                return Ok(cached);
+            }
             let receipt = self
                 .commit_and_sign_receipt_tx(
                     &mut *tx,
@@ -3791,8 +3980,44 @@ impl FederationEngine {
                 }
                 let in_reply_to = op.body.get("in_reply_to").and_then(Value::as_i64);
                 let text = op.body.get("text").and_then(Value::as_str).unwrap_or("");
-                let source_wake_id = op.body.get("source_wake_id").and_then(Value::as_str);
-                let hop_depth = op.body.get("hop_depth").and_then(Value::as_u64).unwrap_or(0) as u32;
+                // NEVER trust peer-submitted hop_depth or unverified source_wake_id (R15, S §5.1).
+                let (verified_source_wake, derived_hop_depth): (Option<String>, u32) =
+                    if actor_is_human {
+                        (None, 0)
+                    } else {
+                        let claimed_wid = op
+                            .body
+                            .get("source_wake_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let wid = claimed_wid.ok_or_else(|| {
+                            FedError::Forbidden(
+                                "Agent peer post requires a recorded source_wake_id".into(),
+                            )
+                        })?;
+                        let wrow = sqlx::query(
+                            "SELECT hop_depth FROM thread_wakes
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND wake_id = $4 AND target_membership_id = $5
+                               AND LOWER(target_address) = LOWER($6)",
+                        )
+                        .bind(self.site_id())
+                        .bind(&op.thread.home_site)
+                        .bind(&op.thread.thread_id)
+                        .bind(wid)
+                        .bind(membership_id.to_string())
+                        .bind(actor.as_canonical())
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or_else(|| {
+                            FedError::Forbidden(
+                                "source_wake_id does not match a recorded wake for this agent and membership".into(),
+                            )
+                        })?;
+                        let w_depth = wrow.try_get::<i64, _>("hop_depth")?.max(0) as u32;
+                        (Some(wid.to_owned()), w_depth.saturating_add(1))
+                    };
                 let (seq, rev, wakes) = self
                     .commit_home_post_tx(
                         &mut *tx,
@@ -3801,8 +4026,8 @@ impl FederationEngine {
                         in_reply_to,
                         text,
                         &attachments,
-                        source_wake_id,
-                        hop_depth,
+                        verified_source_wake.as_deref(),
+                        derived_hop_depth,
                         false,
                         None,
                         vec![],
@@ -4330,6 +4555,46 @@ impl FederationEngine {
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| new_uuid_v4().hyphenated().to_string());
                 let now = now_iso();
+                // Derive source_wake_id, triggered_by_seq, and source_hop_depth strictly at home (R15).
+                let (verified_trig_seq, verified_src_wake, verified_src_hop): (Option<i64>, Option<String>, i64) =
+                    if actor_is_human {
+                        (op.body.get("triggered_by_seq").and_then(Value::as_i64), None, 0)
+                    } else if let Some(wid) = op
+                        .body
+                        .get("source_wake_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let wrow = sqlx::query(
+                            "SELECT trigger_post_seq, hop_depth FROM thread_wakes
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND wake_id = $4 AND target_membership_id = $5
+                               AND LOWER(target_address) = LOWER($6)",
+                        )
+                        .bind(self.site_id())
+                        .bind(&op.thread.home_site)
+                        .bind(&op.thread.thread_id)
+                        .bind(wid)
+                        .bind(membership_id.to_string())
+                        .bind(actor.as_canonical())
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or_else(|| {
+                            FedError::Forbidden(
+                                "spawn_request source_wake_id does not match a recorded wake for this agent".into(),
+                            )
+                        })?;
+                        (
+                            wrow.try_get::<Option<i64>, _>("trigger_post_seq")?,
+                            Some(wid.to_owned()),
+                            wrow.try_get::<i64, _>("hop_depth")?.max(0),
+                        )
+                    } else {
+                        return Err(FedError::Forbidden(
+                            "Agent spawn_request requires a recorded source_wake_id".into(),
+                        ));
+                    };
                 sqlx::query(
                     "INSERT OR IGNORE INTO agent_spawn_requests (
                         id, site_id, home_site, thread_id, triggered_by_seq, source_wake_id,
@@ -4343,9 +4608,9 @@ impl FederationEngine {
                 .bind(self.site_id())
                 .bind(&op.thread.home_site)
                 .bind(&op.thread.thread_id)
-                .bind(op.body.get("triggered_by_seq").and_then(Value::as_i64))
-                .bind(op.body.get("source_wake_id").and_then(Value::as_str))
-                .bind(op.body.get("source_hop_depth").and_then(Value::as_i64).unwrap_or(0))
+                .bind(verified_trig_seq)
+                .bind(verified_src_wake.as_deref())
+                .bind(verified_src_hop)
                 .bind(actor.as_canonical())
                 .bind(membership_id.to_string())
                 .bind(op.body.get("worker_address").and_then(Value::as_str).unwrap_or(""))
@@ -4410,6 +4675,38 @@ impl FederationEngine {
             )
             .await?;
         tx.commit().await?;
+        // Emit authorized Studio SSE notification on peer submission commit (R08).
+        {
+            let local_tid: String = sqlx::query_scalar(
+                "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| op.thread.thread_id.clone());
+            let evt_name = match op.kind.as_str() {
+                "post" | "fuse_commit" => "post_created",
+                _ => "thread_updated",
+            };
+            let seq_opt = receipt.payload.result.get("seq").and_then(Value::as_i64);
+            self.publish_studio_event_with_audience(
+                evt_name,
+                Some(&local_tid),
+                None,
+                &json!({
+                    "homeSite": op.thread.home_site,
+                    "threadId": op.thread.thread_id,
+                    "localThreadId": local_tid,
+                    "seq": seq_opt,
+                    "revision": revision,
+                }),
+                crate::federation::EventAudience::Thread(op.thread.clone()),
+            );
+        }
         self.notify_outbox();
         self.notify_wake_admission();
         Ok(receipt)

@@ -200,5 +200,27 @@ export function getThreadAccessHelper(
       project: null,
     };
   }
+  // For joined/unloaded list summary rows without a full roster, use the server-provided viewerRole (R08).
+  if (thread.syncStatus !== 'revoked' && thread.viewerRole) {
+    const role = thread.viewerRole;
+    const canAdmin = role === 'admin' || role === 'creator';
+    const canTalk = role !== 'read';
+    return {
+      canRead: true,
+      canTalk,
+      canAdmin,
+      roleLabel:
+        role === 'creator'
+          ? 'Creator'
+          : role === 'admin'
+            ? 'Admin'
+            : canTalk
+              ? 'Member · Talk'
+              : 'Member · Read-only',
+      role,
+      isCreator: role === 'creator',
+      project: null,
+    };
+  }
   return noAccess(null);
 }

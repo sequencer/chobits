@@ -204,7 +204,7 @@ describe('httpClient v2 wire contracts', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     await apiGetTurnFrames('turn-uuid-1', { attemptId: 'att-1', afterSeq: 12 });
-    await apiSteerStudioRun('th-1', 'r-1', 'check logs');
+    await apiSteerStudioRun('th-1', 'r-1', 'check logs', { postSeq: 7 });
     await apiCancelStudioRun('th-1', 'r-1', 'stop');
     await apiReconcileStudioRun('th-1', 'r-1', 'uncertain', 'worker lost');
     await apiRenameWorkspaceEntry('th-1', 'src/a.ts', 'src/b.ts');
@@ -248,7 +248,7 @@ describe('httpClient v2 wire contracts', () => {
     expect(calls[1]).toEqual({
       url: '/fed/v1/threads/th-1/runs/r-1/steer',
       method: 'POST',
-      body: { instruction: 'check logs' },
+      body: { postSeq: 7, reason: 'check logs' },
     });
     expect(calls[2]).toEqual({
       url: '/fed/v1/threads/th-1/runs/r-1/cancel',

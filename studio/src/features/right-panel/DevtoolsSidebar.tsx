@@ -8,6 +8,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { matchesThreadIdentity } from '../../types/models';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import {
   CenterCircle, Checkmark, ChevronDown, ChevronRight, Close, Code, Copy, Debug,
@@ -381,7 +382,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
       id: thread.id, iid: thread.iid, hostSite: thread.hostSite, status: thread.status,
       participantsCount: thread.participants.length, itemsCount: thread.items.length,
     },
-    pendingExecutionHolds: executionHolds.filter((h) => h.threadId === thread.id && h.status === 'pending').length,
+    pendingExecutionHolds: executionHolds.filter((h) => matchesThreadIdentity(thread, h) && h.status === 'pending').length,
     workers: workerResources,
     runs: threadRuns.map((r) => ({ ...buildRunMeta(r), agent: r.agent, loadedFrames: r.rawFrames?.length ?? 0 })),
     workspace: { filesCount: threadFilesCount, branch: threadGitBranch },

@@ -1259,7 +1259,7 @@ pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
                     &sock,
                     "POST",
                     "/admin/v1/peers/pair",
-                    Some(&json!({ "peerEndpoint": endpoint })),
+                    Some(&json!({ "endpoint": endpoint })),
                 )
                 .await?;
                 if !(200..300).contains(&status) {
@@ -1297,7 +1297,7 @@ pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
                     &sock,
                     "POST",
                     &path,
-                    Some(&json!({ "approved": true })),
+                    Some(&json!({ "approve": true })),
                 )
                 .await?;
                 if !(200..300).contains(&status) {
@@ -1317,7 +1317,7 @@ pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
                     &sock,
                     "POST",
                     &path,
-                    Some(&json!({ "approved": false })),
+                    Some(&json!({ "approve": false })),
                 )
                 .await?;
                 if !(200..300).contains(&status) {

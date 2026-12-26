@@ -111,7 +111,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     setLineCommentInput('');
     setActiveLine(null);
     setLocalError(null);
-    const res = await actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText });
+    const res = await actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText, expectedVersion: draft.version });
     if (res.error) setLocalError(res.error);
   };
 
@@ -119,7 +119,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     const nextComments = comments.filter((c) => c.id !== commentId);
     setComments(nextComments);
     setLocalError(null);
-    const res = await actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText });
+    const res = await actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText, expectedVersion: draft.version });
     if (res.error) setLocalError(res.error);
   };
 
@@ -148,6 +148,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
       draftMarkdown: draftText,
       comments,
       instruction: generalNote.trim() || undefined,
+      expectedVersion: draft.version,
     });
     setBusy(false);
     if (res.error) setLocalError(res.error);
@@ -157,10 +158,12 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     if (!canCommit) return;
     setBusy(true);
     setLocalError(null);
-    const res = await actions.commitFuseDraft(threadId, draft.id, draftText);
+    const res = await actions.commitFuseDraft(threadId, draft.id, draftText, { expectedVersion: draft.version });
     setBusy(false);
     if (res.error) {
       setLocalError(res.error);
+    } else if (res.status === 'pending') {
+      setLocalError(t('fuseCommitPending'));
     } else {
       onCommitted();
     }
@@ -225,7 +228,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                     toggled={rawEditMode}
                     onToggle={async (checked) => {
                       if (!checked && draftText !== draft.draftMarkdown) {
-                        const res = await actions.updateFuseDraft(threadId, draft.id, { draftMarkdown: draftText, comments });
+                        const res = await actions.updateFuseDraft(threadId, draft.id, { draftMarkdown: draftText, comments, expectedVersion: draft.version });
                         if (res.error) setLocalError(res.error);
                       }
                       setRawEditMode(checked);

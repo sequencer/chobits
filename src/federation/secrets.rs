@@ -874,22 +874,8 @@ impl FederationEngine {
         if let Some(ref raw_tid) = req.thread_id {
             let trimmed_tid = raw_tid.trim();
             if !trimmed_tid.is_empty() {
-                let row = sqlx::query(
-                    "SELECT home_site, thread_id FROM threads
-                     WHERE site_id = $1 AND (local_id = $2 OR thread_id = $2)
-                     LIMIT 1",
-                )
-                .bind(self.site_id())
-                .bind(trimmed_tid)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| FedError::NotFound(format!("Thread '{trimmed_tid}' not found")))?;
-                let hs: String = row.get(0);
-                let tid: String = row.get(1);
-                let tref = crate::federation::types::ThreadRef {
-                    home_site: hs.clone(),
-                    thread_id: tid.clone(),
-                };
+                // Use unified ThreadRef resolver (handles URIs & home-scoped IDs without bare LIMIT 1 collisions, R07).
+                let (_lid, tref) = self.resolve_thread_ref_tx(&mut *tx, trimmed_tid).await?;
                 if self
                     .get_actor_thread_role_tx(&mut *tx, &tref, actor)
                     .await?
@@ -899,8 +885,8 @@ impl FederationEngine {
                         "Cannot bind a secret lease to a thread you cannot access".into(),
                     ));
                 }
-                bound_home_site = Some(hs);
-                bound_thread_id = Some(tid);
+                bound_home_site = Some(tref.home_site);
+                bound_thread_id = Some(tref.thread_id);
             }
         }
         let target_agent = req
@@ -1104,7 +1090,7 @@ impl FederationEngine {
         let lease_row = sqlx::query(
             "SELECT l.id, l.secret_id, l.owner_address, l.max_uses, l.used_count,
                     l.expires_at_ms, l.revoked, l.home_site, l.thread_id,
-                    l.target_agent_address, l.wake_id,
+                    l.target_agent_address, l.wake_id, l.post_seq,
                     s.value_ciphertext_b64, s.nonce_b64
              FROM secret_leases l
              JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
@@ -1127,8 +1113,9 @@ impl FederationEngine {
         let bound_tid: Option<String> = lease_row.get(8);
         let bound_agent: Option<String> = lease_row.get(9);
         let bound_wake: Option<String> = lease_row.get(10);
-        let ct: &str = lease_row.get(11);
-        let nonce: &str = lease_row.get(12);
+        let bound_post_seq: Option<i64> = lease_row.get(11);
+        let ct: &str = lease_row.get(12);
+        let nonce: &str = lease_row.get(13);
 
         if revoked {
             return Err(FedError::Gone("Secret lease has been revoked".into()));
@@ -1141,7 +1128,7 @@ impl FederationEngine {
                 "Secret lease access count limit has been reached".into(),
             ));
         }
-        // Strictly bind redemption to the authorized ThreadRef, target agent, and wake (Finding 5).
+        // Unified strict recipient, owner, ThreadRef, and trigger binding (R07, S §§1.1, 2.1).
         match (bound_home.as_deref(), bound_tid.as_deref()) {
             (Some(hs), Some(tid))
                 if hs == attempt.thread.home_site && tid == attempt.thread.thread_id => {}
@@ -1151,18 +1138,71 @@ impl FederationEngine {
                 ));
             }
         }
-        if let Some(ref req_agent) = bound_agent
-            && !req_agent.eq_ignore_ascii_case(&attempt.conversation_address.as_canonical())
-        {
+        let Some(ref req_agent) = bound_agent else {
+            return Err(FedError::Forbidden(
+                "Secret lease must specify an explicit target agent recipient".into(),
+            ));
+        };
+        if !req_agent.eq_ignore_ascii_case(&attempt.conversation_address.as_canonical()) {
             return Err(FedError::Forbidden(
                 "Secret lease is not authorized for this executing agent".into(),
             ));
         }
+        let wake_str = attempt.wake_id.hyphenated().to_string();
+        if bound_wake.is_none() && bound_post_seq.is_none() {
+            return Err(FedError::Forbidden(
+                "Secret lease is not bound to a concrete triggering wake or post".into(),
+            ));
+        }
         if let Some(ref req_wake) = bound_wake
-            && req_wake != &attempt.wake_id.hyphenated().to_string()
+            && req_wake != &wake_str
         {
             return Err(FedError::Forbidden(
                 "Secret lease is not bound to this wake".into(),
+            ));
+        }
+        if let Some(req_seq) = bound_post_seq
+            && attempt.post_seq != Some(req_seq)
+        {
+            return Err(FedError::Forbidden(
+                "Secret lease is not bound to this triggering post".into(),
+            ));
+        }
+        let requester_addr: String = sqlx::query_scalar(
+            "SELECT requester_address FROM thread_wakes
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&attempt.thread.home_site)
+        .bind(&attempt.thread.thread_id)
+        .bind(&wake_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::Forbidden("Originating wake not found".into()))?;
+        if !owner_address.eq_ignore_ascii_case(&requester_addr) {
+            return Err(FedError::Forbidden(
+                "Secret lease owner does not match the triggering post author".into(),
+            ));
+        }
+        let active_member: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(member_address) = lower($4) AND active = 1
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&attempt.thread.home_site)
+        .bind(&attempt.thread.thread_id)
+        .bind(attempt.conversation_address.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active_member.is_none()
+            || !self
+                .owner_has_active_thread_access_tx(&mut *tx, &attempt.thread, &owner_address)
+                .await?
+        {
+            return Err(FedError::Forbidden(
+                "Secret lease owner or agent no longer has active thread access".into(),
             ));
         }
 
@@ -1242,8 +1282,174 @@ impl FederationEngine {
         Ok(raw_secret)
     }
 
-    /// Redeem an active secret lease bound to the calling execution's `(ThreadRef, agent, wake)`
-    /// by secret name, without ever exposing raw lease tokens in shared history (Finding 5).
+    /// Check whether `owner_address` currently holds active thread access (creator, active member,
+    /// or home project role) without relying on cached grants (R07).
+    pub(crate) async fn owner_has_active_thread_access_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        thread: &crate::federation::types::ThreadRef,
+        owner_address: &str,
+    ) -> FedResult<bool> {
+        let active_mem: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(member_address) = lower($4) AND active = 1
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(owner_address)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active_mem.is_some() {
+            return Ok(true);
+        }
+        if thread.home_site == self.site_id() {
+            let trow = sqlx::query(
+                "SELECT creator, project_id FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(tr) = trow {
+                let creator: String = tr.try_get("creator")?;
+                if creator.eq_ignore_ascii_case(owner_address) {
+                    return Ok(true);
+                }
+                let pid: Option<String> = tr.try_get("project_id")?;
+                if let Some(pid) = pid.filter(|s| !s.trim().is_empty()) {
+                    let pm: Option<i64> = sqlx::query_scalar(
+                        "SELECT 1 FROM project_members
+                         WHERE project_id = $1 AND lower(address) = lower($2)
+                         LIMIT 1",
+                    )
+                    .bind(&pid)
+                    .bind(owner_address)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if pm.is_some() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Single shared authorization predicate for BOTH listing secret leases on `/worker/claim`
+    /// AND redeeming secret leases via `/agent/secrets/*` (R07, S §§1.1, 2.1).
+    /// Requires explicit recipient (`target_agent_address` non-null, NO wildcard), matching owner
+    /// (triggering requester), active owner & agent membership, and concrete trigger binding
+    /// (`wake_id` or `post_seq`).
+    pub(crate) async fn list_authorized_secret_leases_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        thread: &crate::federation::types::ThreadRef,
+        agent_address: &str,
+        wake_id: &str,
+        post_seq: Option<i64>,
+        requester_address: &str,
+        name_filter: Option<&str>,
+        now_ms: i64,
+    ) -> FedResult<Vec<(String, String, String, String, String, String)>> {
+        let active_member: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(member_address) = lower($4) AND active = 1
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(agent_address)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active_member.is_none() {
+            return Ok(Vec::new());
+        }
+        if !self
+            .owner_has_active_thread_access_tx(tx, thread, requester_address)
+            .await?
+        {
+            return Ok(Vec::new());
+        }
+
+        let rows = if let Some(name) = name_filter {
+            sqlx::query(
+                "SELECT l.id, l.secret_id, l.secret_name, l.owner_address, s.value_ciphertext_b64, s.nonce_b64
+                 FROM secret_leases l
+                 JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
+                 WHERE l.site_id = $1
+                   AND l.home_site = $2 AND l.thread_id = $3
+                   AND lower(l.secret_name) = lower($4)
+                   AND l.revoked = 0 AND l.expires_at_ms > $5 AND l.used_count < l.max_uses
+                   AND l.target_agent_address IS NOT NULL
+                   AND lower(l.target_agent_address) = lower($6)
+                   AND lower(l.owner_address) = lower($7)
+                   AND (l.wake_id IS NOT NULL OR l.post_seq IS NOT NULL)
+                   AND (l.wake_id IS NULL OR l.wake_id = $8)
+                   AND (l.post_seq IS NULL OR ($9 IS NOT NULL AND l.post_seq = $9))
+                 ORDER BY l.created_at DESC",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(name)
+            .bind(now_ms)
+            .bind(agent_address)
+            .bind(requester_address)
+            .bind(wake_id)
+            .bind(post_seq)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT l.id, l.secret_id, l.secret_name, l.owner_address, s.value_ciphertext_b64, s.nonce_b64
+                 FROM secret_leases l
+                 JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
+                 WHERE l.site_id = $1
+                   AND l.home_site = $2 AND l.thread_id = $3
+                   AND l.revoked = 0 AND l.expires_at_ms > $4 AND l.used_count < l.max_uses
+                   AND l.target_agent_address IS NOT NULL
+                   AND lower(l.target_agent_address) = lower($5)
+                   AND lower(l.owner_address) = lower($6)
+                   AND (l.wake_id IS NOT NULL OR l.post_seq IS NOT NULL)
+                   AND (l.wake_id IS NULL OR l.wake_id = $7)
+                   AND (l.post_seq IS NULL OR ($8 IS NOT NULL AND l.post_seq = $8))
+                 ORDER BY l.created_at DESC",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(now_ms)
+            .bind(agent_address)
+            .bind(requester_address)
+            .bind(wake_id)
+            .bind(post_seq)
+            .fetch_all(&mut *tx)
+            .await?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get("id")?,
+                r.try_get("secret_id")?,
+                r.try_get("secret_name")?,
+                r.try_get("owner_address")?,
+                r.try_get("value_ciphertext_b64")?,
+                r.try_get("nonce_b64")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Redeem an active secret lease strictly bound to `(ThreadRef, agent, owner/requester, trigger)`
+    /// by secret name, using the exact same authorization predicate as `/worker/claim` (R07).
     pub async fn redeem_bound_secret_by_name(
         &self,
         secret_name: &str,
@@ -1262,61 +1468,49 @@ impl FederationEngine {
         let agent_canon = attempt.conversation_address.as_canonical();
 
         let mut tx = self.db.begin_write().await?;
-        let active_member: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM thread_memberships
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND lower(member_address) = lower($4) AND active = 1
-             LIMIT 1",
+        let requester_addr: String = sqlx::query_scalar(
+            "SELECT requester_address FROM thread_wakes
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
         )
         .bind(self.site_id())
         .bind(&attempt.thread.home_site)
         .bind(&attempt.thread.thread_id)
-        .bind(&agent_canon)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if active_member.is_none() {
-            return Err(FedError::Forbidden(
-                "Agent is not an active member of this thread".into(),
-            ));
-        }
-
-        let lease_row = sqlx::query(
-            "SELECT l.id, l.secret_id, l.owner_address, l.max_uses, l.used_count,
-                    l.expires_at_ms, l.revoked, s.value_ciphertext_b64, s.nonce_b64
-             FROM secret_leases l
-             JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
-             WHERE l.site_id = $1
-               AND l.home_site = $2 AND l.thread_id = $3
-               AND lower(l.secret_name) = lower($4)
-               AND l.revoked = 0 AND l.expires_at_ms > $5 AND l.used_count < l.max_uses
-               AND (l.target_agent_address IS NULL OR lower(l.target_agent_address) = lower($6))
-               AND (l.wake_id IS NULL OR l.wake_id = $7)
-             ORDER BY l.created_at DESC
-             LIMIT 1",
-        )
-        .bind(self.site_id())
-        .bind(&attempt.thread.home_site)
-        .bind(&attempt.thread.thread_id)
-        .bind(name)
-        .bind(now_ms)
-        .bind(&agent_canon)
         .bind(&wake_str)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| {
-            FedError::Forbidden(format!(
-                "No active secret lease for '{name}' is bound to this execution"
-            ))
-        })?;
+        .ok_or_else(|| FedError::Forbidden("Originating wake not found".into()))?;
 
-        let lease_id: String = lease_row.get(0);
-        let secret_id: String = lease_row.get(1);
-        let owner_address: String = lease_row.get(2);
-        let ct: &str = lease_row.get(7);
-        let nonce: &str = lease_row.get(8);
+        let matches = self
+            .list_authorized_secret_leases_tx(
+                &mut *tx,
+                &attempt.thread,
+                &agent_canon,
+                &wake_str,
+                attempt.post_seq,
+                &requester_addr,
+                Some(name),
+                now_ms,
+            )
+            .await?;
+
+        if matches.is_empty() {
+            return Err(FedError::Forbidden(format!(
+                "No active secret lease for '{name}' is bound to this execution"
+            )));
+        }
+        if matches.len() > 1 {
+            return Err(FedError::with_code(
+                409,
+                "ambiguous_secret_name",
+                format!("Multiple active secret leases match '{name}' for this execution"),
+                None,
+            ));
+        }
+
+        let (lease_id, secret_id, _sname, owner_address, ct, nonce) = matches.into_iter().next().unwrap();
 
         let aad = secret_aad(self.site_id(), &secret_id, &owner_address);
-        let raw_bytes = self.secrets_key.decrypt(ct, nonce, &aad).map_err(|_| {
+        let raw_bytes = self.secrets_key.decrypt(&ct, &nonce, &aad).map_err(|_| {
             FedError::conflict(
                 "Secret cannot be decrypted with the current site secrets key; owner must rotate its value",
             )

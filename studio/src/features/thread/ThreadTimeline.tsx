@@ -7,6 +7,7 @@ import {
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs } from '../../components/FastCarbon';
+import { matchesThreadIdentity } from '../../types/models';
 import {
   Branch, Checkmark, ChevronDown, ChevronRight, Close, Code, Download,
   Image as ImageIcon, Launch, Layers, Quotes, Reply, StopFilled,
@@ -669,8 +670,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [includeFolded, setIncludeFolded] = useState(false);
   const [selectedFuseSeqs, setSelectedFuseSeqs] = useState<number[]>([]);
 
-  const threadHolds = useMemo(() => executionHolds.filter((h) => h.threadId === thread.id), [executionHolds, thread.id]);
-  const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => r.threadId === thread.id), [spawnRequests, thread.id]);
+  const threadHolds = useMemo(() => executionHolds.filter((h) => matchesThreadIdentity(thread, h)), [executionHolds, thread]);
+  const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => matchesThreadIdentity(thread, r)), [spawnRequests, thread]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
   const streamData = useMemo(
     () => buildThreadStreamData(thread, threadHolds, threadSpawnRequests, { includeFolded }),
@@ -1284,10 +1285,24 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
                 size="sm"
                 aria-pressed={includeFolded}
                 data-testid="toggle-include-folded"
-                onClick={() => setIncludeFolded((v) => !v)}
+                onClick={() => {
+                  const next = !includeFolded;
+                  setIncludeFolded(next);
+                  if (next) void actions.loadThreadPostsIncludingFolded(thread.id);
+                }}
               >
                 {t('fuseIncludeFoldedLabel')}
               </Button>
+              {streamData.entries.length > 0 && streamData.entries[0]!.post.seq > 1 && (
+                <Button
+                  kind="ghost"
+                  size="sm"
+                  data-testid="load-earlier-posts-btn"
+                  onClick={() => void actions.loadOlderThreadPosts(thread.id)}
+                >
+                  {t('loadEarlierPostsBtn')}
+                </Button>
+              )}
               {hasFoldedUnits && <Button kind="ghost" size="sm" onClick={() => setExpandAll(true)}>{t('expandAllTurns')}</Button>}
               {canFoldBack && <Button kind="ghost" size="sm" onClick={() => { setExpandAll(false); setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS); setPinnedSeqs([]); }}>{t('foldEarlierTurns')}</Button>}
               <div className="cb-activity-switcher">

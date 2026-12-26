@@ -137,11 +137,11 @@ export function resolveThreadFromRef(threads: readonly Thread[], threadRef: stri
   if (!threadRef) return undefined;
   const parsedUri = parseChobitsThreadUri(threadRef);
   if (parsedUri) {
-    // Strictly match (homeSite, threadId); never fall back to bare #iid for remote links.
+    // Strictly match canonical (homeSite, threadId); never compare canonical ID with local `rth-…` key (R08).
     return threads.find(
       (t) =>
         t.hostSite.toLowerCase() === parsedUri.homeSite &&
-        t.id === parsedUri.threadId,
+        (t.threadId ?? t.id) === parsedUri.threadId,
     );
   }
   const exact = threads.find((t) => t.id === threadRef);
