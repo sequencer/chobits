@@ -106,7 +106,7 @@ const SUPERSEDED_WORKER_SUMMARY: &str =
     "Worker was replaced before reporting a result. Outcome unknown; not replayed.";
 
 #[derive(Default)]
-struct PostCommitEffects {
+pub(crate) struct PostCommitEffects {
     notify_outbox: bool,
     notify_turns_all: bool,
     notify_harnesses: Vec<String>,
@@ -134,7 +134,7 @@ impl PostCommitEffects {
         ));
     }
 
-    fn apply(self, engine: &FederationEngine) {
+    pub(crate) fn apply(self, engine: &FederationEngine) {
         for (kind, tid, pid, payload) in self.studio_events {
             engine.publish_studio_event(&kind, tid.as_deref(), pid.as_deref(), &payload);
         }
@@ -1167,7 +1167,7 @@ impl FederationEngine {
         Ok(admitted)
     }
 
-    async fn admit_next_turn_with_effects_tx(
+    pub(crate) async fn admit_next_turn_with_effects_tx(
         &self,
         tx: &mut SqliteConnection,
         conv_address: &Address,
@@ -1461,7 +1461,7 @@ impl FederationEngine {
             if studio_ctx.is_some() {
                 sqlx::query(
                     "UPDATE studio_thread_runs
-                     SET turn_id = $2
+                     SET turn_id = $2, stream_preview = NULL
                      WHERE pending_request_id = $1 AND status = 'running'",
                 )
                 .bind(&pr_id_str)

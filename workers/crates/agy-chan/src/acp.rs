@@ -680,6 +680,9 @@ struct AcpTurnTracker {
     last_message_id: Option<String>,
     pending_thought_id: Option<String>,
     pending_thought_text: String,
+    pending_thought_started: Option<Instant>,
+    pending_thought_emitted: bool,
+    thought_seq: u64,
     open_tools: HashMap<String, (String, String, Instant)>,
     saw_tool_call: bool,
     saw_usage: bool,
@@ -693,6 +696,9 @@ impl AcpTurnTracker {
             last_message_id: None,
             pending_thought_id: None,
             pending_thought_text: String::new(),
+            pending_thought_started: None,
+            pending_thought_emitted: false,
+            thought_seq: 0,
             open_tools: HashMap::new(),
             saw_tool_call: false,
             saw_usage: false,
@@ -703,13 +709,16 @@ impl AcpTurnTracker {
     fn flush_thought(&mut self, ctx: &TurnContext) {
         let text = std::mem::take(&mut self.pending_thought_text);
         let id = self.pending_thought_id.take();
+        let started = self.pending_thought_started.take();
+        let emitted = std::mem::take(&mut self.pending_thought_emitted);
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && !emitted {
             return;
         }
         let ev_id = id
             .filter(|s| !s.is_empty())
             .map(|s| format!("agy-thought-{s}"));
+        let duration_ms = started.map(|s| s.elapsed().as_millis() as u64);
         ctx.emit_status_event(make_status_event(
             ev_id.as_deref(),
             "thought",
@@ -717,7 +726,7 @@ impl AcpTurnTracker {
             "thinking",
             trimmed,
             None,
-            None,
+            duration_ms,
         ));
     }
 
@@ -742,9 +751,33 @@ impl AcpTurnTracker {
                         self.flush_thought(ctx);
                     }
                     if self.pending_thought_id.is_none() {
-                        self.pending_thought_id = msg_id.or_else(|| Some("thought".to_owned()));
+                        let resolved_id = msg_id.unwrap_or_else(|| {
+                            self.thought_seq += 1;
+                            format!("seq-{}", self.thought_seq)
+                        });
+                        self.pending_thought_id = Some(resolved_id);
+                        self.pending_thought_started = Some(Instant::now());
+                        self.pending_thought_emitted = false;
                     }
                     self.pending_thought_text.push_str(chunk);
+                    let trimmed = self.pending_thought_text.trim();
+                    if !self.pending_thought_emitted && !trimmed.is_empty() {
+                        let ev_id = self
+                            .pending_thought_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("agy-thought-{s}"));
+                        ctx.emit_status_event(make_status_event(
+                            ev_id.as_deref(),
+                            "thought",
+                            "running",
+                            "thinking",
+                            trimmed,
+                            None,
+                            None,
+                        ));
+                        self.pending_thought_emitted = true;
+                    }
                 }
             }
             "agent_message_chunk" => {

@@ -2723,7 +2723,7 @@ impl FederationEngine {
 
                     sqlx::query(
                         "UPDATE studio_thread_runs
-                         SET hop_depth = 0
+                         SET hop_depth = 0, stream_preview = NULL
                          WHERE pending_request_id = $1 AND status = 'running'",
                     )
                     .bind(&pr_id_str)
@@ -2907,14 +2907,16 @@ impl FederationEngine {
 
         let is_slot_hold =
             crate::federation::account_pool::parse_slot_resource_address(&target_conv).is_some();
+        let mut admit_effects = crate::federation::worker_api::PostCommitEffects::default();
         let admitted_turn_id: Option<Uuid> = if is_slot_hold {
             None
         } else {
-            self.admit_next_turn_tx(&mut *tx, &target_conv, now)
+            self.admit_next_turn_with_effects_tx(&mut *tx, &target_conv, now, &mut admit_effects)
                 .await?
         };
 
         tx.commit().await?;
+        admit_effects.apply(self);
         if is_slot_hold {
             self.publish_studio_event("worker_accounts_updated", None, None, &json!({}));
         }

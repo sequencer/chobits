@@ -5353,6 +5353,31 @@ async fn e2e_lazy_context_hold_created_after_wake_persists_across_ancestor_confi
         "post #4 should not yet be materialized in fed_holds before decide_hold"
     );
 
+    let th_held: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let held_run = th_held["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "run" && it["triggeredBySeq"] == 3)
+        .expect("expected held run for post #3");
+    assert!(
+        held_run["streamPreview"]
+            .as_str()
+            .is_some_and(|s| s.contains("Held at Mail Gate")),
+        "expected Held at Mail Gate streamPreview before release: {held_run}"
+    );
+
     // Step 1: Approving wake_hold without confirmation returns 409 listing BOTH #2 and newly materialized #4.
     let warn_err = engine
         .decide_hold(
@@ -5428,6 +5453,32 @@ async fn e2e_lazy_context_hold_created_after_wake_persists_across_ancestor_confi
         vec![bindings[0].hold_id, bindings[1].hold_id, wake_hold.id]
     );
     assert!(released.admitted_turn_id.is_some());
+
+    // Immediately after release (before any worker status_events arrive), stale "Held at Mail Gate"
+    // streamPreview MUST be cleared so the UI doesn't look stuck at the gate while thinking.
+    let th_released: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let released_run = th_released["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "run" && it["triggeredBySeq"] == 3)
+        .expect("expected admitted run for post #3");
+    assert!(
+        released_run.get("streamPreview").is_none() || released_run["streamPreview"].is_null(),
+        "stale Held at Mail Gate streamPreview must be cleared upon hold release: {released_run}"
+    );
+    assert_eq!(released_run["deliveryStage"], "queued");
 
     let c2 = worker_client
         .claim(&ClaimTurnRequest {

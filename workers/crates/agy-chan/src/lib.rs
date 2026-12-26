@@ -4108,7 +4108,11 @@ for raw in sys.stdin:
         sid = params["sessionId"]
         send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
             "sessionId": sid,
-            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "Analyzing workspace"}}}}
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "Analyzing "}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "workspace"}}}}
         }}}})
         send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
             "sessionId": sid,
@@ -4204,11 +4208,27 @@ for raw in sys.stdin:
             .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
             .flatten()
             .collect();
-        assert!(
-            status_events
-                .iter()
-                .any(|e| e["kind"] == "thought" && e["detail"] == "Analyzing workspace")
+        let running_thought_count = status_events
+            .iter()
+            .filter(|e| {
+                e["id"] == "agy-thought-t-1"
+                    && e["kind"] == "thought"
+                    && e["status"] == "running"
+                    && e["label"] == "thinking"
+                    && e["detail"] == "Analyzing"
+            })
+            .count();
+        assert_eq!(
+            running_thought_count, 1,
+            "first non-empty thought chunk should emit exactly one running thinking status event"
         );
+        assert!(status_events.iter().any(|e| {
+            e["id"] == "agy-thought-t-1"
+                && e["kind"] == "thought"
+                && e["status"] == "done"
+                && e["detail"] == "Analyzing workspace"
+                && e["durationMs"].is_u64()
+        }));
         let running_tool_count = status_events
             .iter()
             .filter(|e| e["kind"] == "tool" && e["status"] == "running" && e["label"] == "run_command")
