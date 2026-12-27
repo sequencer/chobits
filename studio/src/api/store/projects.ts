@@ -3,7 +3,7 @@ import { UNCATEGORIZED_PROJECT_ID } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { tStore, type StoreMessageKey } from '../../i18n/storeMessages';
-import { canDeleteProjectHelper, canMoveThreadToProjectHelper, sameIdentity } from '../studioPermissions';
+import { canDeleteProjectHelper, canMoveThreadToProjectHelper, projectPlanOwners, sameIdentity } from '../studioPermissions';
 import {
   deleteProjectFromStateHelper, makeEventItem, nowTime, shortHex, toggleProjectFolderCollapsedHelper,
   updateProjectStyleHelper,
@@ -24,7 +24,7 @@ type Dependencies = Pick<ActionServices,
   | 'setWikiDraftMode' | 'setCollapsedProjectsByViewer' | 'setUserThreadDraftsByViewer'
   | 'setNewProjectModalOpenState'
 > & ReadState<
-  | 'activeProjectId' | 'centerView' | 'getProject' | 'identities' | 'isSiteAdmin' | 'projects'
+  | 'activeProjectId' | 'centerView' | 'getIdentity' | 'getProject' | 'identities' | 'isSiteAdmin' | 'projects'
   | 'projectsById' | 'threads' | 'threadsById' | 'userThreadDraftsByViewer' | 'viewer'
 >;
 
@@ -175,6 +175,8 @@ export function createProjectActions({
       const proj = withCanManageProject(projectId);
       if (!proj || sameIdentity(address, proj.creator) || !proj.members.some((m) => sameIdentity(m.address, address))) return;
       mapProject(projectId, (p) => ({ ...p, members: p.members.filter((m) => !sameIdentity(m.address, address)) }));
+      setThreads((prev) => prev.map((t) => t.projectId === projectId && t.plan && sameIdentity(t.plan.owner, address)
+        ? { ...t, plan: { ...t.plan, owner: null } } : t));
       appendProjectEvent(
         projectId,
         read().viewer,
@@ -191,6 +193,19 @@ export function createProjectActions({
       if (connected) {
         void api.apiUpdateProject(projectId, { description: clean }).catch((err) => handleMutationFailure(err));
       }
+    },
+    async updateThreadPlan(projectId, threadId, plan) {
+      const project = withCanManageProject(projectId);
+      const cur = read();
+      const thread = cur.threadsById.get(threadId);
+      if (!project || !thread || thread.projectId !== projectId || thread.status !== 'open' || isRemoteThread(thread)
+        || (plan.owner !== null && !projectPlanOwners(project, cur.getIdentity).includes(plan.owner))) {
+        return { error: tStore(loc(), 'planUnavailable') };
+      }
+      const saved = connected ? await runCatch(() => api.apiUpdateThreadPlan(projectId, threadId, plan)) : plan;
+      if ('error' in saved) return saved;
+      mapThread(threadId, (t) => t.projectId === projectId ? { ...t, plan: saved } : t);
+      return {};
     },
     async moveThreadToProject(threadId, projectId) {
       const cur = read();
@@ -214,7 +229,7 @@ export function createProjectActions({
           ? tStore(loc(), 'evMovedToProject', { project: nextProj.name })
           : tStore(loc(), 'evMovedOutOfProject'));
         mapThread(threadId, (t) => ({
-          ...t, projectId, pinned: false, pinnedBy: undefined, pinnedAt: undefined,
+          ...t, projectId, plan: undefined, pinned: false, pinnedBy: undefined, pinnedAt: undefined,
           updatedAt: event.createdAt, items: [...t.items, event],
         }));
       }

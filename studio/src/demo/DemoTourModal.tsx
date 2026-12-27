@@ -9,7 +9,7 @@ import type { DemoCatalog, DemoScenarioCopy } from './demoMessages';
 import '../styles/carbon-modal.scss';
 
 export interface DemoTourModalProps {
-  hostTheme: 'white' | 'g100';
+  hostTheme: 'g10' | 'g100';
   copy: DemoCatalog;
   onClose: () => void;
   onToggleLocale: () => void;

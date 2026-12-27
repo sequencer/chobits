@@ -241,13 +241,19 @@ impl FedDb {
                 .execute(&mut *tx)
                 .await
                 .context("Applying sql/001_chobits_v3.sql")?;
+            sqlx::raw_sql(include_str!("../../sql/002_project_plans.sql"))
+                .execute(&mut *tx)
+                .await?;
             tx.commit()
                 .await
                 .context("Committing atomic v3 schema initialization transaction")?;
-            return Ok(());
+        } else {
+            Self::verify_schema_compatible(&self.pool, false).await?;
+            sqlx::raw_sql(include_str!("../../sql/002_project_plans.sql"))
+                .execute(&self.pool)
+                .await?;
         }
-
-        Self::verify_schema_compatible(&self.pool, false).await
+        Ok(())
     }
 }
 
@@ -278,6 +284,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ver2, "3");
+    }
+
+    #[tokio::test]
+    async fn existing_v3_gains_project_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("site.db");
+        let url = db_path.to_str().unwrap();
+        let pool = open_sqlite_pool(url).await.unwrap();
+        sqlx::raw_sql(include_str!("../../sql/001_chobits_v3.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let db = FedDb::open(url).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_thread_plans")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]

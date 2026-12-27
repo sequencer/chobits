@@ -96,7 +96,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   };
 
   const handleCloseConfirm = () => { setDraftConfirmOpen(false); mentionWizard.scheduleCaret(); };
-  const carbonTheme = theme === 'dark' ? 'g100' : 'white';
+  const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
   const blockingOverlay = Boolean(mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen);
 
   const mainModalNode = (

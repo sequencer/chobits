@@ -17,7 +17,7 @@ import type {
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
-import { normalizeTriggerPolicy } from '../types/models';
+import { isThreadPlan, normalizeTriggerPolicy } from '../types/models';
 import type { StudioBootstrapResponse } from './httpClient';
 
 type UnknownRecord = Record<string, unknown>;
@@ -375,6 +375,8 @@ export function normalizeThread(raw: unknown): Thread {
     threadId: canonicalThreadId,
     iid: typeof obj.iid === 'number' ? obj.iid : 0,
     projectId: typeof obj.projectId === 'string' ? obj.projectId : null,
+    ...(typeof obj.currentSeq === 'number' ? { currentSeq: obj.currentSeq } : {}),
+    ...(isThreadPlan(obj.plan) ? { plan: obj.plan } : {}),
     hostSite,
     ...(typeof obj.localSiteId === 'string' ? { localSiteId: obj.localSiteId } : {}),
     title: typeof obj.title === 'string' ? obj.title : '',

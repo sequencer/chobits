@@ -5,7 +5,6 @@ import {
   apiCancelStudioRun,
   apiDecideExecutionHold,
   apiGetTurnFrames,
-  apiGetTurnActivities,
   apiHandleAllMentions,
   apiMarkAllRead,
   apiMarkThreadRead,
@@ -178,18 +177,6 @@ describe('httpClient v2 wire contracts', () => {
     unsubscribe();
     vi.advanceTimersByTime(60000);
     expect(streams).toHaveLength(2);
-  });
-
-  it('requests activity pages with the attempt and its own exclusive cursor', async () => {
-    const page = { turn_id: 'turn', attempt_id: 'att', activities: [], has_more: false };
-    const fetchPage = vi.fn().mockResolvedValue(Response.json(page));
-    globalThis.fetch = fetchPage;
-    const { signal } = new AbortController();
-    expect(await apiGetTurnActivities('turn', 'att', 100, signal)).toEqual(page);
-    expect(fetchPage).toHaveBeenCalledWith(
-      '/fed/v1/turns/turn/activities?attempt_id=att&after_seq=100',
-      expect.objectContaining({ signal }),
-    );
   });
 
   it('calls v2 run, turn frames, read watermarks, files-rename, agent patch, and snake_case hold decision routes', async () => {

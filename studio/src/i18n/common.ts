@@ -31,6 +31,13 @@ export function interpolate(template: string, params?: TranslationParams): strin
   });
 }
 
+export const DROPDOWN_MESSAGES = definePairs({
+  'open.menu': ['打开菜单', 'Open menu'],
+  'close.menu': ['关闭菜单', 'Close menu'],
+  'clear.selection': ['清除所选项', 'Clear selected item'],
+  'clear.all': ['清除全部所选项', 'Clear selected items'],
+});
+
 export const COMMON_MESSAGES = definePairs({
   roleCreator: ["创建者", "Creator"], roleAdmin: ["管理员", "Admin"], roleMemberTalk: ["成员 · 可发言", "Member · Talk"],
   roleMemberRead: ["成员 · 只读", "Member · Read-only"], rolePublicTalk: ["公开 · 可发言", "Public · Talk"], roleNoAccess: ["无权限", "No access"],

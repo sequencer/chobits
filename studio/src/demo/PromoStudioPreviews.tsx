@@ -744,7 +744,7 @@ export function StudioWorkbenchPreview({
   const zh = locale === 'zh-CN';
 
   return (
-    <Theme theme={themeMode === 'dark' ? 'g100' : 'white'}>
+    <Theme theme={themeMode === 'dark' ? 'g100' : 'g10'}>
       <div
         className="cb-preview-studio"
         aria-hidden="true"

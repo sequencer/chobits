@@ -23,6 +23,10 @@ or decides which participants receive a post.
 | Turn | Execute a server-authorized input snapshot for one wake. |
 | Attempt | Operate under a fresh lease. Stop on cancellation, loss of ownership, or protocol rejection. |
 
+The project board is a human planning view. Stage, priority and ownership
+do not enter the worker claim or affect scheduling. The worker receives
+instructions through the thread and publishes results there.
+
 A claim establishes the current attempt. Until the server acknowledges the
 running checkpoint at sequence zero, the worker must withhold the prompt.
 The server may requeue an expired unstarted attempt. Once running, the
@@ -1136,6 +1140,9 @@ interface TurnContext:
   non-default local API port. Verify the derived URL, explicit URL and token
   file precedence, and rejection of missing credentials before polling.
   Verify `--check` exits without claiming work.
+- Move a thread into review and change its human owner while a worker runs.
+  Verify the same attempt continues, no extra wake appears and the final
+  reply leaves the board stage unchanged.
 - Restart the site while the worker stays alive. Verify idle discovery resumes,
   live attempts keep their instance ID, and a retried checkpoint commits once.
   Repeat with logging disabled.

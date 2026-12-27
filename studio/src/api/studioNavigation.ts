@@ -1,12 +1,13 @@
-import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, type CenterViewMode } from '../types/models';
+import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, type CenterViewMode, type ProjectSection } from '../types/models';
 
 interface NavigationState {
   centerView: CenterViewMode;
   activeProjectId: string | null;
+  projectSection?: ProjectSection;
 }
 
 export type NavigationAction =
-  | { type: 'navigate'; view: CenterViewMode; projectId?: string }
+  | { type: 'navigate'; view: CenterViewMode; projectId?: string; projectSection?: ProjectSection }
   | { type: 'replaceProject'; from: string; to: string }
   | { type: 'refreshProjects'; projects: readonly { id: string }[] };
 
@@ -14,9 +15,9 @@ export function navigationReducer(state: NavigationState, action: NavigationActi
   switch (action.type) {
     case 'navigate': {
       const activeProjectId = action.projectId ?? null;
-      return state.centerView === action.view && state.activeProjectId === activeProjectId
+      return state.centerView === action.view && state.activeProjectId === activeProjectId && state.projectSection === action.projectSection
         ? state
-        : { centerView: action.view, activeProjectId };
+        : { centerView: action.view, activeProjectId, projectSection: action.projectSection };
     }
     case 'replaceProject':
       return state.activeProjectId === action.from ? { ...state, activeProjectId: action.to } : state;

@@ -21,6 +21,7 @@ pub(crate) mod studio_replay;
 pub use studio_replay::EventAudience;
 pub mod studio_extras;
 pub mod studio_store;
+mod project_dashboard;
 pub mod thread_sync;
 pub mod types;
 pub mod worker_api;

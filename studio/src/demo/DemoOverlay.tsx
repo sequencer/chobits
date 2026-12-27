@@ -37,8 +37,8 @@ const SCENARIO_ROUTES: Record<DemoScenarioCopy['id'], Partial<StudioUrlState> & 
   'wiki-governance': { centerView: 'project-wiki', projectId: 'proj-axi' },
 };
 
-const readDocTheme = (): 'white' | 'g100' =>
-  typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'g100' : 'white';
+const readDocTheme = (): 'g10' | 'g100' =>
+  typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'g100' : 'g10';
 const readDocLocale = (): DemoLocale =>
   typeof document !== 'undefined' && document.documentElement.lang === 'en' ? 'en' : 'zh-CN';
 const getParams = (): URLSearchParams | null =>
@@ -105,7 +105,7 @@ function isDemoEmbedCommand(data: unknown): data is DemoEmbedCommand {
 
 export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOverlayProps): JSX.Element | null {
   const [snap, setSnap] = useState<DemoInspectorSnapshot>(() => server.getInspectorSnapshot());
-  const [hostTheme, setHostTheme] = useState<'white' | 'g100'>(readDocTheme);
+  const [hostTheme, setHostTheme] = useState<'g10' | 'g100'>(readDocTheme);
   const [locale, setLocale] = useState<DemoLocale>(readDocLocale);
   const [hidden, setHidden] = useState(() => {
     const p = getParams();

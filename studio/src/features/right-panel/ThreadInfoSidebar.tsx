@@ -5,7 +5,7 @@ import {
 import { FastIconButton as IconButton } from '../../components/FastCarbon';
 import { Edit, EventSchedule } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { sameIdentity } from '../../api/studioPermissions';
+import { isViewerSubscribed } from '../../api/studioPermissions';
 import { useI18n, useSliceT } from '../../i18n';
 import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -37,7 +37,7 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
     setError(result.error ?? '');
     setUpdating(false);
   };
-  const viewerIsSubscribed = thread.viewerSubscribed ?? thread.participants.some((p) => sameIdentity(p.address, viewer) && p.subscribed);
+  const viewerIsSubscribed = isViewerSubscribed(thread, viewer);
 
   return (
     <div className="cb-wb-stack">

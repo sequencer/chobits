@@ -24,6 +24,7 @@ import { PanelResizeHandle } from './components/PanelResizeHandle';
 import { StudioFeatureFlags } from './components/StudioFeatureFlags';
 import { ActivityDashboard } from './features/dashboard/ActivityDashboard';
 import { Topbar } from './features/shell/Topbar';
+import { BrowserNotifications } from './features/shell/BrowserNotifications';
 import { LeftSidebar } from './features/sidebar/LeftSidebar';
 import {
   computeEffectiveShellWidths,
@@ -79,9 +80,6 @@ const AgentRunsSidebar = lazy(() =>
 );
 const DevtoolsSidebar = lazy(() =>
   import('./features/right-panel/DevtoolsSidebar').then((m) => ({ default: m.DevtoolsSidebar })),
-);
-const ProjectMembersSidebar = lazy(() =>
-  import('./features/right-panel/ProjectMembersSidebar').then((m) => ({ default: m.ProjectMembersSidebar })),
 );
 const RightRailSwitcher = lazy(() =>
   import('./features/right-panel/RightRailSwitcher').then((m) => ({ default: m.RightRailSwitcher })),
@@ -162,7 +160,7 @@ function StudioWorkspaceShell(): JSX.Element {
   const { dismissActionError, toggleRightPanelMode } = useStudioActions();
   const { registerCenterContainer, registerScrollContainer } = useStudioDom();
 
-  const carbonTheme = theme === 'dark' ? 'g100' : 'white';
+  const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
   const { tc } = useI18n();
   const tp = useSliceT(PANEL_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
@@ -173,7 +171,7 @@ function StudioWorkspaceShell(): JSX.Element {
   const isMobile = isMobileViewport(viewportWidth);
   const isPhone = isPhoneViewport(viewportWidth);
   const [panel, setPanel] = useState<{
-    kind: 'navigation' | 'members' | 'dashboard';
+    kind: 'navigation' | 'wiki-toc' | 'dashboard';
     closingRight?: boolean;
     view: typeof centerView;
     project: typeof activeProjectId;
@@ -181,13 +179,8 @@ function StudioWorkspaceShell(): JSX.Element {
   } | null>(null);
   const panelRoute = { view: centerView, project: activeProjectId, thread: activeThreadId };
 
-  const isUncategorizedOverview =
-    centerView === 'project' && isUncategorizedProjectId(activeProjectId);
   const isThreadView = centerView === 'thread' && Boolean(activeThread);
-  const isProjectOverview =
-    centerView === 'project' && (Boolean(activeProject) || isUncategorizedOverview);
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
-  const hasAuxRightTarget = (centerView === 'project' || isProjectWikiView) && Boolean(activeProject);
   const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
   const modalOpen = directoryOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || cronjobModalOpen;
   // Discard transient panels when their route or available space changes.
@@ -202,10 +195,10 @@ function StudioWorkspaceShell(): JSX.Element {
     setPanel({ ...panel, closingRight: false });
   }
   const mobileNavOpen = panel?.kind === 'navigation';
-  const mobileAuxRightOpen = panel?.kind === 'members';
+  const mobileAuxRightOpen = panel?.kind === 'wiki-toc';
   const dashboardNavExpanded = panel?.kind === 'dashboard';
-  const isMobileRightOpen = isThreadView ? hasThreadRightOpen : hasAuxRightTarget && mobileAuxRightOpen;
-  const hasRightPane = hasThreadRightOpen || (hasAuxRightTarget && (!isMobile || mobileAuxRightOpen));
+  const isMobileRightOpen = isThreadView ? hasThreadRightOpen : isProjectWikiView && mobileAuxRightOpen;
+  const hasRightPane = hasThreadRightOpen || (isProjectWikiView && (!isMobile || mobileAuxRightOpen));
   const hasRightEditor = isThreadView && rightPanelOpen && rightPanelMode === 'editor';
   const hasRightDevtools = isThreadView && rightPanelOpen && rightPanelMode === 'devtools';
   const hasRightWide = hasRightEditor || hasRightDevtools;
@@ -299,17 +292,15 @@ function StudioWorkspaceShell(): JSX.Element {
     '--gl-right-width': `${rightWidth}px`,
   } as CSSProperties;
 
-  const mobileSheetTitle = isProjectOverview
-    ? ts('topbarProjectMembersTitle')
-    : isProjectWikiView
-      ? ts('topbarWikiTocTitle')
-      : rightPanelMode === 'editor'
-        ? tp('tabStudioEditor')
-        : rightPanelMode === 'devtools'
-          ? tp('dtTitle')
-          : rightPanelMode === 'runs'
-            ? tp('tabAgentRuns')
-            : tp('tabThreadInfo');
+  const mobileSheetTitle = isProjectWikiView
+    ? ts('topbarWikiTocTitle')
+    : rightPanelMode === 'editor'
+      ? tp('tabStudioEditor')
+      : rightPanelMode === 'devtools'
+        ? tp('dtTitle')
+        : rightPanelMode === 'runs'
+          ? tp('tabAgentRuns')
+          : tp('tabThreadInfo');
 
   const mobileSheetBar = isMobile ? (
     <div className="gl-mobile-sheet-bar">
@@ -338,8 +329,8 @@ function StudioWorkspaceShell(): JSX.Element {
     if (isThreadView && activeThread) {
       setPanel(null);
       toggleRightPanelMode(rightPanelMode, activeThread.id);
-    } else if (hasAuxRightTarget) {
-      setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'members' });
+    } else if (isProjectWikiView) {
+      setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'wiki-toc' });
     }
   };
 
@@ -370,7 +361,7 @@ function StudioWorkspaceShell(): JSX.Element {
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
         onToggleMobileNav={handleToggleMobileNav}
-        mobileRightAvailable={isMobile && ((isThreadView && Boolean(activeThread)) || hasAuxRightTarget)}
+        mobileRightAvailable={isMobile && ((isThreadView && Boolean(activeThread)) || isProjectWikiView)}
         mobileRightOpen={isMobile && isMobileRightOpen}
         onToggleMobileRight={handleToggleMobileRight}
       />
@@ -445,18 +436,6 @@ function StudioWorkspaceShell(): JSX.Element {
                 </div>
               )}
             </Suspense>
-          )}
-
-          {hasRightPane && isProjectOverview && activeProject && (
-            <aside className="gl-right">
-              {rightResizeHandle}
-              {mobileSheetBar}
-              <div className="gl-right-scroll">
-                <Suspense fallback={null}>
-                  <ProjectMembersSidebar key={activeProject.id} project={activeProject} />
-                </Suspense>
-              </div>
-            </aside>
           )}
 
           {hasRightPane && isProjectWikiView && activeProject && (
@@ -579,6 +558,7 @@ export function AuthGate(): JSX.Element {
           session={state.session}
           onSessionSwitch={switchSession}
         >
+          <BrowserNotifications />
           <StudioWorkspaceShell />
         </StudioProvider>
       );

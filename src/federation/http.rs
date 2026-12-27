@@ -231,6 +231,11 @@ fn human_routes_inner() -> Router<FederationEngine> {
     Router::new()
         // Studio bootstrap, live SSE, personal preferences & activity dashboard
         .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
+        .route("/fed/v1/studio/project-activity", get(project_activity))
+        .route(
+            "/fed/v1/projects/{project_id}/threads/{thread_id}/plan",
+            put(update_thread_plan),
+        )
         .route("/fed/v1/studio/events", get(studio_events_sse))
         .route("/fed/v1/studio/predict/complete", post(studio_predict_complete))
         .route("/fed/v1/me/preferences", patch(update_my_preferences))
@@ -294,7 +299,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route(
             "/fed/v1/threads/{thread_id}/pin",
-            put(pin_user_thread).delete(unpin_user_thread),
+            put(set_project_thread_pin).delete(set_project_thread_pin),
         )
         .route("/fed/v1/threads/{thread_id}/read", post(mark_thread_read))
         .route(
@@ -1863,6 +1868,29 @@ async fn decide_peer_request(
 // Human Studio Handlers
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityQuery {
+    project_id: Option<String>,
+}
+
+async fn project_activity(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Query(query): Query<ActivityQuery>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.project_activity(&actor, query.project_id.as_deref()).await?))
+}
+
+async fn update_thread_plan(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((project_id, thread_id)): Path<(String, String)>,
+    Json(plan): Json<super::project_dashboard::ThreadPlan>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(engine.update_thread_plan(&actor, &project_id, &thread_id, plan).await?))
+}
+
 async fn studio_bootstrap(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
@@ -2015,6 +2043,43 @@ async fn get_activity_dashboard(
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
     Ok(Json(engine.get_activity_dashboard(&actor).await?))
+}
+
+async fn set_project_thread_pin(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(local_id): Path<String>,
+    method: axum::http::Method,
+) -> FedResult<Json<Value>> {
+    let pinned = method == axum::http::Method::PUT;
+    let mut tx = engine.db.begin_write().await?;
+    let project_id = sqlx::query_scalar::<_, String>(
+        "SELECT project_id FROM threads WHERE site_id = $1 AND home_site = $1
+         AND local_id = $2 AND project_id IS NOT NULL",
+    )
+    .bind(engine.site_id())
+    .bind(&local_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| FedError::NotFound("Project thread not found".into()))?;
+    if !engine.get_project_permission_tx(&mut tx, &project_id, &actor).await?
+        .is_some_and(|role| role.can_admin())
+    {
+        return Err(FedError::Forbidden("Project admin permission required".into()));
+    }
+    sqlx::query("UPDATE threads SET pinned = $2, pinned_at = $3, pinned_by = $4 WHERE local_id = $1")
+        .bind(&local_id)
+        .bind(pinned)
+        .bind(pinned.then(|| chrono::Utc::now().to_rfc3339()))
+        .bind(pinned.then(|| actor.address.as_canonical()))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    engine.publish_studio_event_with_audience(
+        "thread_pinned", Some(&local_id), Some(&project_id), &json!({ "pinned": pinned }),
+        super::EventAudience::Project(project_id.clone()),
+    );
+    Ok(Json(json!({ "pinned": pinned })))
 }
 
 async fn pin_user_thread(
@@ -3002,10 +3067,18 @@ async fn delete_studio_project(
     .fetch_optional(&mut *tx)
     .await?;
     let creator = creator.ok_or_else(|| FedError::NotFound(format!("Project '{project_id}' not found")))?;
-    let is_admin = engine.is_site_admin_async(&actor).await?;
+    let is_admin = engine.is_site_admin_tx(&mut tx, &actor).await?;
     if !creator.eq_ignore_ascii_case(&actor.address.as_canonical()) && !is_admin {
         return Err(FedError::Forbidden("Only project owner or admin may delete project".into()));
     }
+    sqlx::query(
+        "UPDATE threads SET project_id = NULL, pinned = 0, pinned_at = NULL, pinned_by = NULL
+         WHERE site_id = $1 AND home_site = $1 AND project_id = $2",
+    )
+    .bind(engine.site_id())
+    .bind(&project_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM projects WHERE site_id = $1 AND id = $2")
         .bind(engine.site_id())
         .bind(&project_id)
@@ -3085,7 +3158,19 @@ async fn delete_studio_project_member(
     .bind(&addr)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "UPDATE project_thread_plans SET owner = NULL
+         WHERE project_id = $1 AND lower(owner) = lower($2)",
+    )
+    .bind(&project_id)
+    .bind(&addr)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    engine.publish_studio_event_with_audience(
+        "project_member_updated", None, Some(&project_id), &json!({}),
+        super::EventAudience::Project(project_id.clone()),
+    );
     Ok(Json(json!({ "deleted": true })))
 }
 

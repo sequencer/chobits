@@ -36,14 +36,13 @@ export const Topbar = memo(function Topbar({
   const actions = useStudioActions();
   const {
     viewer, streamReconnecting, centerView, directoryOpen,
-    actionableCount, enabledCronjobsCount, totalWikiPages,
+    enabledCronjobsCount, totalWikiPages,
   } = useStudioSelector(
     (s) => ({
       viewer: s.viewer,
       streamReconnecting: s.streamReconnecting,
       centerView: s.centerView,
       directoryOpen: s.directoryOpen,
-      actionableCount: s.getDashboardActionableCount(),
       enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
       totalWikiPages: s.getVisibleProjects().reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
     }),
@@ -64,7 +63,6 @@ export const Topbar = memo(function Topbar({
         <HeaderNavigation aria-label={t('topbarNavAria')}>
           <HeaderMenuItem href="#" isActive={centerView === 'dashboard'} onClick={navClick(() => actions.openDashboard())}>
             <span>{t('topbarDashboard')}</span>
-            {actionableCount > 0 && <Tag size="sm" type="blue" className="cb-header-badge">{actionableCount}</Tag>}
           </HeaderMenuItem>
 
           <HeaderMenuItem href="#" isActive={centerView === 'wiki'} title={t('topbarWikiTitle')} onClick={navClick(() => actions.openGlobalWiki())}>

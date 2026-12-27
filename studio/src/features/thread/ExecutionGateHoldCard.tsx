@@ -1,8 +1,9 @@
 import { memo, useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
-  Button, InlineNotification, Layer, Select, SelectItem, Tile,
+  Button, InlineNotification, Layer, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { DropdownField } from '../../components/DropdownField';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { ChevronDown, ChevronRight, Document } from '@carbon/icons-react';
 import type { HoldHashBinding, RelatedHoldWarningDetails } from '../../api/httpClient';
@@ -177,9 +178,9 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
           {activeConfirm === 'release' && (
             <Layer>
               <div className="cb-hold-policy-select">
-                <Select id={`hold-policy-${hold.id}`} labelText={ts('inboxGateApprovePolicyAria')} hideLabel size="sm" inline value={grantPolicy} onChange={(e) => setGrantPolicy(e.target.value as '' | ResourceSharePolicy)}>
-                  {POLICY_OPTIONS.map(([val, key]) => <SelectItem key={val || 'once'} value={val} text={ts(key)} />)}
-                </Select>
+                <DropdownField id={`hold-policy-${hold.id}`} label={ts('inboxGateApprovePolicyAria')} hideLabel size="sm" type="inline" value={grantPolicy} onChange={setGrantPolicy}
+                  options={POLICY_OPTIONS.map(([val, key]) => [val, ts(key)])}
+                />
               </div>
             </Layer>
           )}

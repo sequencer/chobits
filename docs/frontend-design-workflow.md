@@ -4,7 +4,7 @@ Chobits Studio (`studio/`) is built on the **IBM Carbon Design System v11** ente
 
 | Package | Role |
 | --- | --- |
-| `@carbon/react` | Core Carbon v11 UI components, `GlobalTheme` / `Theme` (`white` + `g100`), UI Shell (`Header`, `Content`), 16-column `Grid`, `Layer`, forms, modals, tables, and `preview__IconIndicator` |
+| `@carbon/react` | Core Carbon v11 UI components, `GlobalTheme` / `Theme` (`g10` + `g100`), UI Shell (`Header`, `Content`), 16-column `Grid`, `Layer`, forms, modals, tables, and `preview__IconIndicator` |
 | `@carbon/ibm-products` | Enterprise patterns (`PageHeader`, `Tearsheet`, `TearsheetNarrow`, `SidePanel`, `ProductiveCard`, `NoDataEmptyState`, `NotFoundEmptyState`) |
 | `@carbon/charts-react` | Data visualization (`DonutChart`, `MeterChart`, `SimpleBarChart`, `StackedBarChart`) wrapped in [`studio/src/components/CarbonCharts.tsx`](../studio/src/components/CarbonCharts.tsx) |
 | `@carbon/icons-react` | Carbon icon library across all navigation, toolbar, editor, thread, and telemetry controls |
@@ -66,7 +66,7 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
 ## 2. Design & Implementation Rules
 
 ### A. Carbon Theme Pairing & Tokens (No Hardcoded Colors or Inline Styles)
-- **Light Mode (`:root`, `html[data-theme="light"]`):** Carbon `white` (`themes.$white`) via `<GlobalTheme theme="white">`.
+- **Light Mode (`:root`, `html[data-theme="light"]`):** Carbon Gray 10 (`themes.$g10`) via `<GlobalTheme theme="g10">`. Use the gray background for the page and the white first layer for tiles and feeds.
 - **Dark Mode (`html[data-theme="dark"]`):** Carbon `g100` (`themes.$g100`) via `<GlobalTheme theme="g100">`.
 - **Top UI Shell Header:** Classic IBM Carbon `<Theme theme="g100"><Header>` in both light and dark modes, paired with `<Content>` for automatic `3rem` (`48px`) top offset.
 - Consume Carbon CSS custom properties (`var(--cds-background)`, `var(--cds-layer-01)`, `var(--cds-layer-02)`, `var(--cds-border-subtle-01)`, `var(--cds-text-primary)`, `var(--cds-interactive)`, etc.), `$spacing-*` tokens, and `@include type.type-style(...)` in SCSS files. Avoid raw hex colors and avoid inline `style={{ ... }}` except for dynamic runtime dimensions/coordinates.
@@ -108,8 +108,8 @@ When `studio/package-lock.json` changes, update `npmDepsHash` in [`pkgs/studio/p
 | `02 · Shell & Navigation` | `Topbar` (`g100` Carbon `Header`), `App` (`GlobalTheme` + `Content`) | `studio/src/features/shell/Topbar.tsx`, `studio/src/App.tsx` |
 | `02 · Shell & Navigation` | `LeftSidebar`, `WikiLeftSidebar`, `RightRailSwitcher` | `studio/src/features/sidebar/`, `studio/src/features/right-panel/RightRailSwitcher.tsx` |
 | `03 · Thread collaboration` | `ThreadHeader`, `ThreadSummaryBox`, `ThreadTimeline` (`SidePanel` / `ComposedModal` chain viewer), `AgentSpawnRequestCard`, `FuseReviewModal`, `ExecutionGateHoldCard`, `Composer` + `thread.scss` | `studio/src/features/thread/` |
-| `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `ProjectMembersSidebar`, `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
+| `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
 | `04 · Right Workbench & Editor` | `StudioEditorPane`, `MonacoSurface` (`IBM Plex Mono`), `FileBrowser`, `FileTree`, `GitBranchPopover`, `LanguagePicker`, `LineCounts` + `editor.scss` | `studio/src/features/editor/` |
 | `05 · Tearsheets & Modals` | `NewThreadModal` (`Tearsheet`), `SpawnAgentModal` (`TearsheetNarrow`), `NewProjectModal` (`Modal`) + `modals.scss` | `studio/src/features/modals/` |
 | `05 · Tearsheets & Modals` | `DirectoryModal` (`Tearsheet` + `Tabs`), `WorkerAccountsSection` (`CarbonQuotaMeter`), `TeamsSection`, `WebCliLoginModal` (`ComposedModal` PTY), `IdentityPopover` (cached Superformula image) | `studio/src/components/` |
-| `06 · Screens & Dashboards` | `ActivityDashboard`, `ProjectDashboard`, `ProjectWikiPage`, `GlobalWikiDashboard`, `UserSettingsPage` + `dashboard.scss` | `studio/src/features/{dashboard,projects,settings}/` |
+| `06 · Screens & Dashboards` | `ActivityDashboard`, `ProjectDashboard`, `ProjectSettings`, `ProjectWikiPage`, `GlobalWikiDashboard`, `UserSettingsPage` + `dashboard.scss` | `studio/src/features/{dashboard,projects,settings}/` |

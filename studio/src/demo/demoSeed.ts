@@ -10,7 +10,7 @@ import {
 import type {
   AgentSpawnRequest, ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
   Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretLease, SiteInfo, StudioTeam, Thread,
-  ThreadInvitation, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
+  ThreadInvitation, ThreadPlan, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
   WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
@@ -80,7 +80,7 @@ function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
         step_update: {
           step_index: idx + 1, step_type: stepType,
           state: ev.status === 'running' ? 'running' : ev.status === 'error' ? 'failed' : 'completed',
-          duration_seconds: ev.durationMs ? ev.durationMs / 1000 : 1.35 + idx * 0.6,
+          duration_seconds: ev.durationMs === undefined ? undefined : ev.durationMs / 1000,
           ...(stepType === 'tool' ? { tool_name: ev.label, detail: ev.detail } : {}),
           ...(stepType === 'thought' ? { thought: ev.detail || ev.label } : {}),
           ...(stepType === 'agent_response' ? { response: ev.detail } : {}),
@@ -110,8 +110,14 @@ function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
 }
 
 function enrichSeedThreads(threads: Thread[], identities: readonly Identity[]): Thread[] {
+  const plans: Record<string, ThreadPlan> = {
+    'th-42': { stage: 'in_progress', priority: 'high', owner: 'alice@laptop' },
+    'th-58': { stage: 'in_review', priority: 'medium', owner: 'bob@laptop' },
+    'th-41': { stage: 'planned', priority: 'high', owner: 'carol@idc' },
+  };
   return threads.map((thread) => ({
     ...thread,
+    plan: plans[thread.id],
     items: thread.items.map((item, idx) => {
       if (item.type !== 'run') return item;
       const agentId = identities.find((id) => sameDemoIdentity(id.address, item.agent));
@@ -120,6 +126,10 @@ function enrichSeedThreads(threads: Thread[], identities: readonly Identity[]): 
       const outputTokens = item.status === 'running' ? 680 : 1_420 + (idx % 4) * 380;
       const enriched: ThreadRunItem = {
         ...item,
+        // Use the same sample timings in the activity panel and the demo frames.
+        events: item.events.map((event, index) => ({
+          ...event, durationMs: event.durationMs ?? 1350 + index * 600,
+        })),
         turnId: item.turnId ?? `turn-${thread.iid}-${item.runId}`,
         attemptId: item.attemptId ?? `att-${item.runId}-1`,
         harness,

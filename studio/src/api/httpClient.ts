@@ -23,7 +23,6 @@ import type {
   ProjectWikiPage,
   ResourceShare,
   ResourceSharePolicy,
-  RunToolEvent,
   SecretAccessDetail,
   SecretLease,
   SiteInfo,
@@ -33,11 +32,11 @@ import type {
   SpawnAgentInput,
   StudioTeam,
   Thread,
+  ThreadPlan,
   ThreadFuseDraft,
   ThreadInvitation,
   ThreadPostItem,
   ThreadRole,
-  ThreadRunItem,
   UpdateAgentInput,
   UpdateUserSecretInput,
   UserPreferences,
@@ -268,6 +267,12 @@ const SSE_EVENTS = [
 export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> =>
   normalizeStudioBootstrap(await get<unknown>('/fed/v1/studio/bootstrap'));
 
+export async function apiGetProjectActivity(projectId: string | null, signal: AbortSignal) {
+  const query = projectId === null ? '' : `?projectId=${enc(projectId)}`;
+  const data = await get<Record<string, unknown[]>>(`/fed/v1/studio/project-activity${query}`, { signal });
+  return new Map(Object.entries(data).map(([id, items]) => [id, normalizeThread({ items }).items]));
+}
+
 export function openStudioEventStream(
   onEvent: (event: StudioStreamEvent) => void,
   onError?: (err: Event) => void,
@@ -359,6 +364,9 @@ export const apiUpdateProjectMember = (
 
 export const apiRemoveProjectMember = (projectId: string, addr: string) =>
   del<void>(`/fed/v1/projects/${enc(projectId)}/members/${enc(addr)}`);
+
+export const apiUpdateThreadPlan = (projectId: string, threadId: string, plan: ThreadPlan) =>
+  put<ThreadPlan>(`/fed/v1/projects/${enc(projectId)}/threads/${enc(threadId)}/plan`, plan);
 
 // Project Wiki
 export const apiCreateWikiPage = (
@@ -615,26 +623,6 @@ export function apiGetTurnFrames(
   return get<TurnFramesResponse>(`/fed/v1/turns/${enc(turnId)}/frames${qs ? `?${qs}` : ''}`, {
     signal: options?.signal,
   });
-}
-
-export interface ActivityPage {
-  turn_id: string;
-  attempt_id: string;
-  activities: {
-    activity_seq: number;
-    event: RunToolEvent | { kind: 'run'; status: ThreadRunItem['status']; time: string };
-  }[];
-  has_more: boolean;
-}
-
-export function apiGetTurnActivities(
-  turnId: string,
-  attemptId: string,
-  afterSeq: number,
-  signal?: AbortSignal,
-): Promise<ActivityPage> {
-  const params = new URLSearchParams({ attempt_id: attemptId, after_seq: String(afterSeq) });
-  return get<ActivityPage>(`/fed/v1/turns/${enc(turnId)}/activities?${params}`, { signal });
 }
 
 export const apiSteerStudioRun = (

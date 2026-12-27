@@ -1,0 +1,119 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+.cb-project-board {
+  container-type: inline-size;
+  color: var(--cds-text-primary);
+
+  h2 { @include type.type-style('heading-compact-02'); }
+  h3, h4 { @include type.type-style('heading-compact-01'); }
+  h3 {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: $spacing-03;
+    padding: $spacing-03;
+  }
+}
+
+.cb-board-guidance {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin-block: $spacing-02 $spacing-05;
+}
+
+.cb-board-announcement {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+// The page grid accounts for the shell. Adapt the lanes to the remaining panel width.
+.cb-board-stages {
+  display: grid;
+  gap: $spacing-04;
+  grid-template-columns: minmax(0, 1fr);
+
+  @container (min-width: 26rem) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @container (min-width: 53rem) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+.cb-board-stage {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  padding: $spacing-03;
+  background: var(--cds-layer-01);
+  border-block-start: $spacing-02 solid var(--cds-border-strong-01);
+
+  &[data-stage='planned'] { border-block-start-color: var(--cds-tag-color-purple); }
+  &[data-stage='in_progress'] { border-block-start-color: var(--cds-interactive); }
+  &[data-stage='in_review'] { border-block-start-color: var(--cds-tag-color-teal); }
+  &.is-target { outline: 2px dashed var(--cds-focus); outline-offset: -2px; }
+}
+
+.cb-board-empty {
+  @include type.type-style('body-compact-01');
+  padding: $spacing-05 $spacing-03;
+  text-align: center;
+  color: var(--cds-text-secondary);
+}
+
+.cb-project-board .cb-board-card {
+  padding: $spacing-04;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+  overflow-wrap: anywhere;
+
+  &[draggable='true'] { cursor: grab; }
+}
+
+.cb-board-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  display: block;
+  text-decoration: none;
+  min-block-size: $spacing-06;
+  max-inline-size: 100%;
+  text-align: start;
+  cursor: pointer;
+
+  &:hover { text-decoration: underline; color: var(--cds-link-primary); }
+  &:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: 2px; }
+}
+
+.cb-board-meta, .cb-board-owner {
+  @include type.type-style('label-01');
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: $spacing-02;
+  color: var(--cds-text-secondary);
+}
+
+.cb-board-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-02;
+
+  .cb-board-edit { margin-inline-end: -$spacing-03; }
+}
+
+.cb-board-owner {
+  gap: $spacing-03;
+  padding-block-start: $spacing-03;
+  border-block-start: 1px solid var(--cds-border-subtle-02);
+}
+
+.cb-board-fields {
+  display: grid;
+  gap: $spacing-05;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}

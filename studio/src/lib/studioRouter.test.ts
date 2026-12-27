@@ -274,3 +274,15 @@ describe('studioRouter URL parsing & building', () => {
     ).toBe('/studio-demo/threads/th-58?panel=runs#post-2');
   });
 });
+
+it('round trips project sections under the Studio base path', () => {
+  for (const projectSection of ['threads', 'board', 'settings'] as const) {
+    const pathname = buildStudioUrl({
+      centerView: 'project', projectId: 'chip core', projectSection, threadId: null, wikiSlug: null,
+      rightPanelOpen: false, rightPanelMode: 'info', fileBrowserOpen: false,
+    }, { basePath: '/app/' });
+    expect(pathname).toBe('/app/projects/chip%20core/' + projectSection);
+    expect(parseStudioLocation({ pathname, search: '', hash: '' }, { basePath: '/app/' }))
+      .toMatchObject({ centerView: 'project', projectId: 'chip core', projectSection });
+  }
+});

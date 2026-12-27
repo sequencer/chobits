@@ -88,4 +88,16 @@ describe('runMetrics utilities', () => {
     expect(computeCacheHitPct({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 10, reasoningTokens: 0 })).toBeNull();
     expect(computeCacheHitPct({ inputTokens: 200, cachedInputTokens: 800, outputTokens: 50, reasoningTokens: 0 })).toBe(80);
   });
+
+  it('ranks measured time across all tools even when a slow tool is rarely called', () => {
+    const step = { time: '10:00:01', kind: 'tool' as const, detail: '' };
+    const events = Array.from({ length: 8 }, (_, i) => ({ ...step, label: `tool-${i}`, durationMs: i }));
+    const stats = computeRunEventStats(makeRun({
+      events: [...events, ...events, { ...step, label: 'build', durationMs: 5000 }],
+    }));
+    expect(stats.topTools).toHaveLength(8);
+    expect(stats.topTools.some((tool) => tool.name === 'build')).toBe(false);
+    expect(stats.topToolsByTime).toHaveLength(8);
+    expect(stats.topToolsByTime[0]).toMatchObject({ name: 'build', measuredDurationMs: 5000 });
+  });
 });

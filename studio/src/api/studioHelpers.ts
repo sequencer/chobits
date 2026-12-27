@@ -216,7 +216,7 @@ export function deleteProjectFromStateHelper(
 ): { projects: Project[]; threads: Thread[]; drafts: NewThreadDraft[] } {
   return {
     projects: projects.filter((p) => p.id !== projectId),
-    threads: threads.map((t) => (t.projectId === projectId ? { ...t, projectId: null, pinned: false, pinnedAt: undefined, pinnedBy: undefined } : t)),
+    threads: threads.map((t) => (t.projectId === projectId ? { ...t, projectId: null, plan: undefined, pinned: false, pinnedAt: undefined, pinnedBy: undefined } : t)),
     drafts: drafts.map((d) => (d.projectId === projectId ? { ...d, projectId: null } : d)),
   };
 }

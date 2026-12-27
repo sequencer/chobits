@@ -9,10 +9,10 @@ import type {
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
   CronjobTriggerKind, DecideSpawnRequestInput, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, Identity, IdentityPopoverState,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
-  ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
+  ProjectSection, ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
   SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo, ThreadFuseDraft,
-  ThreadInvitation, ThreadPostItem, ThreadRole, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
+  ThreadInvitation, ThreadPlan, ThreadPostItem, ThreadRole, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
@@ -42,7 +42,7 @@ export interface StudioApi {
   fetchUserSecretAccesses(secretId: string): Promise<{ detail?: SecretAccessDetail; error?: string }>;
   mintSecretLeases(input: MintSecretLeasesInput): Promise<{ leases?: MintedSecretLease[]; error?: string }>;
   revokeSecretLease(leaseId: string): Promise<{ lease?: SecretLease; error?: string }>;
-  openUserSettings(section?: SettingsSection): void; openProjectDashboard(projectId: string): void;
+  openUserSettings(section?: SettingsSection): void; openProjectDashboard(projectId: string, section?: ProjectSection): void;
   openProjectWiki(projectId: string, slug?: string): void; openThread(threadId: string, scrollToSeq?: number): void;
   setThreadFocusSeq(seq: number | null, options?: { replace?: boolean }): void;
   openSpawnAgentModal(originThreadId?: string | null): void; closeSpawnAgentModal(): void;
@@ -63,6 +63,7 @@ export interface StudioApi {
   createProject(input: { name: string; description: string; icon?: ProjectIconKey; color?: ProjectColorKey | null; initialMembers?: { address: string; permission: ProjectPermission }[] }): string | null;
   renameProject(projectId: string, name: string): void;
   updateProjectStyle(projectId: string, patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null }): void;
+  updateThreadPlan(projectId: string, threadId: string, plan: ThreadPlan): Promise<{ error?: string }>;
   deleteProject(projectId: string): void; toggleProjectFolderCollapsed(projectId: string): void;
   addProjectMember(projectId: string, address: string, permission: ProjectPermission): void;
   updateProjectMemberPermission(projectId: string, address: string, permission: ProjectPermission): void;
@@ -154,7 +155,7 @@ export interface StudioContextValue extends StudioApi {
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];
   cronjobModalState: CronjobModalState; secrets: UserSecret[]; theme: ThemeMode; viewer: string;
   sites: SiteInfo[]; identities: Identity[]; projects: Project[]; threads: Thread[];
-  centerView: CenterViewMode; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
+  centerView: CenterViewMode; projectSection?: ProjectSection; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null; threadFocusSeq: number | null;
   sidebarSearch: string; timelineFilter: TimelineFilter;
   rightPanelOpen: boolean; rightPanelMode: RightPanelMode; fileBrowserOpen: boolean;

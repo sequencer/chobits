@@ -19,7 +19,7 @@
 @use '@carbon/styles/scss/layout';
 @use '@carbon/styles/scss/zone' with (
   $zones: (
-    white: themes.$white,
+    g10: themes.$g10,
     g100: themes.$g100,
   )
 );
@@ -48,8 +48,8 @@
 
 @mixin focus-inset($offset: -2px) { outline: 2px solid var(--cds-focus); outline-offset: $offset; }
 
-// 1. IBM Carbon v11 Theme Pairing: White (Light) & Gray 100 (Dark)
-:root, html[data-theme='light'] { @include theme.theme(themes.$white); color-scheme: light; }
+// 1. IBM Carbon v11 Theme Pairing: Gray 10 (Light) & Gray 100 (Dark)
+:root, html[data-theme='light'] { @include theme.theme(themes.$g10); color-scheme: light; }
 html[data-theme='dark'] { @include theme.theme(themes.$g100); color-scheme: dark; }
 html { scroll-padding-top: 4rem; }
 

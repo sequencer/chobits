@@ -1,5 +1,6 @@
 import { memo, useId, useMemo, useState } from 'react';
-import { InlineNotification, NumberInput, Select, SelectItem, TextArea, TextInput, Toggle } from '@carbon/react';
+import { InlineNotification, NumberInput, TextArea, TextInput, Toggle } from '@carbon/react';
+import { DropdownField } from '../../components/DropdownField';
 import { Tearsheet } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useI18n, useSliceT } from '../../i18n';
@@ -78,16 +79,6 @@ function buildInitialForm(editJob: Cronjob | null, modalState: CronjobModalState
     projectId: editJob?.projectId ?? '', threadTitleTemplate: editJob?.threadTitleTemplate || '',
     agentAddress: editJob ? (targetMode === 'new_thread' ? '' : (editJob.agentAddress ?? '')) : scopedDefaultAgent, promptTemplate: editJob?.promptTemplate ?? '',
   };
-}
-
-function SelectField({ id, label, value, onChange, options }: {
-  id: string; label: string; value: string; onChange: (v: string) => void; options: readonly [string, string][];
-}) {
-  return (
-    <Select id={id} labelText={label} value={value} onChange={(e) => onChange(e.target.value)}>
-      {options.map(([v, text]) => <SelectItem key={v} value={v} text={text} />)}
-    </Select>
-  );
 }
 
 const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalState: CronjobModalState }) {
@@ -184,24 +175,24 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
 
         <div className="cb-cron-modal-section">
           <h3 className="cb-cron-modal-section-title">{t('sectionScheduleTitle')}</h3>
-          <SelectField id={`${uid}-trigger-kind`} label={t('fieldTriggerKindLabel')} value={form.triggerKind} onChange={(v) => patch({ triggerKind: v as CronjobTriggerKind })} options={[['cron', t('triggerKindCronOption')], ['url_poll', t('triggerKindUrlPollOption')]]} />
+          <DropdownField id={`${uid}-trigger-kind`} label={t('fieldTriggerKindLabel')} value={form.triggerKind} onChange={(v) => patch({ triggerKind: v as CronjobTriggerKind })} options={[['cron', t('triggerKindCronOption')], ['url_poll', t('triggerKindUrlPollOption')]]} />
 
           {form.triggerKind === 'cron' ? (
             <div className="cb-cron-modal-row">
-              <SelectField id={`${uid}-cron-preset`} label={t('fieldCronPresetLabel')} value={matchedPreset} onChange={(v) => v !== '__custom__' && patch({ cronExpr: v })} options={[...CRON_PRESETS.map(([k, expr]): [string, string] => [expr, t(k)]), ['__custom__', t('presetCustom')]]} />
+              <DropdownField id={`${uid}-cron-preset`} label={t('fieldCronPresetLabel')} value={matchedPreset} onChange={(v) => v !== '__custom__' && patch({ cronExpr: v })} options={[...CRON_PRESETS.map(([k, expr]): [string, string] => [expr, t(k)]), ['__custom__', t('presetCustom')]]} />
               {textField('cron-expr', 'cronExpr', 'fieldCronExprLabel', 'fieldCronExprPlaceholder')}
-              <SelectField id={`${uid}-timezone`} label={t('fieldTimezoneLabel')} value={form.timezone} onChange={(timezone) => patch({ timezone })} options={timezoneChoices.map((tz) => [tz, tz])} />
+              <DropdownField id={`${uid}-timezone`} label={t('fieldTimezoneLabel')} value={form.timezone} onChange={(timezone) => patch({ timezone })} options={timezoneChoices.map((tz) => [tz, tz])} />
             </div>
           ) : (
             <>
               <div className="cb-cron-modal-row">
                 {textField('poll-url', 'pollUrl', 'fieldPollUrlLabel', 'fieldPollUrlPlaceholder')}
-                <SelectField id={`${uid}-poll-method`} label={t('fieldPollMethodLabel')} value={form.pollMethod} onChange={(v) => patch({ pollMethod: v === 'POST' ? 'POST' : 'GET' })} options={[['GET', 'GET'], ['POST', 'POST']]} />
+                <DropdownField id={`${uid}-poll-method`} label={t('fieldPollMethodLabel')} value={form.pollMethod} onChange={(v) => patch({ pollMethod: v === 'POST' ? 'POST' : 'GET' })} options={[['GET', 'GET'], ['POST', 'POST']]} />
               </div>
               <div className="cb-cron-modal-row">
                 <NumberInput id={`${uid}-interval-secs`} label={t('fieldIntervalSecsLabel')} min={5} max={2592000} step={15} value={form.intervalSecs} onChange={(_e, s) => Number.isFinite(Number(s.value)) && patch({ intervalSecs: Number(s.value) })} />
                 <NumberInput id={`${uid}-poll-timeout`} label={t('fieldPollTimeoutLabel')} min={1} max={120} step={5} value={form.pollTimeoutSecs} onChange={(_e, s) => Number.isFinite(Number(s.value)) && patch({ pollTimeoutSecs: Number(s.value) })} />
-                <SelectField id={`${uid}-poll-cond`} label={t('fieldPollConditionLabel')} value={form.pollCondition} onChange={(v) => patch({ pollCondition: v as CronjobPollCondition })} options={POLL_CONDITIONS.map(([v, k]) => [v, t(k)])} />
+                <DropdownField id={`${uid}-poll-cond`} label={t('fieldPollConditionLabel')} value={form.pollCondition} onChange={(v) => patch({ pollCondition: v as CronjobPollCondition })} options={POLL_CONDITIONS.map(([v, k]) => [v, t(k)])} />
               </div>
               {form.pollCondition === 'on_change' && (
                 <Toggle id={`${uid}-fire-initial`} size="sm" labelText={t('fieldFireOnInitialLabel')} labelA={tc('no')} labelB={tc('yes')} toggled={form.pollFireOnInitial} onToggle={(pollFireOnInitial) => patch({ pollFireOnInitial })} />
@@ -222,7 +213,7 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
         <div className="cb-cron-modal-section">
           <h3 className="cb-cron-modal-section-title">{t('sectionTargetTitle')}</h3>
           <div className="cb-cron-modal-row">
-            <SelectField
+            <DropdownField
               id={`${uid}-target-mode`}
               label={t('fieldTargetModeLabel')}
               value={form.targetMode}
@@ -233,7 +224,7 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
               options={[['existing_thread', t('targetModeExistingOption')], ['new_thread', t('targetModeNewOption')]]}
             />
             {form.targetMode === 'existing_thread' && (
-              <SelectField
+              <DropdownField
                 id={`${uid}-target-agent`}
                 label={t('fieldTargetAgentLabel')}
                 value={form.agentAddress}
@@ -246,7 +237,7 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
           {form.targetMode === 'existing_thread' ? (
             writableThreads.length > 0
               ? (
-                <SelectField
+                <DropdownField
                   id={`${uid}-target-thread`}
                   label={t('fieldTargetThreadLabel')}
                   value={form.threadId}
@@ -260,7 +251,7 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
               : <InlineNotification kind="warning" lowContrast hideCloseButton title={t('fieldTargetThreadEmpty')} />
           ) : (
             <div className="cb-cron-modal-row">
-              <SelectField id={`${uid}-target-project`} label={t('fieldTargetProjectLabel')} value={form.projectId} onChange={(projectId) => patch({ projectId })} options={[['', t('fieldTargetProjectNone')], ...writableProjects.map((p): [string, string] => [p.id, p.name])]} />
+              <DropdownField id={`${uid}-target-project`} label={t('fieldTargetProjectLabel')} value={form.projectId} onChange={(projectId) => patch({ projectId })} options={[['', t('fieldTargetProjectNone')], ...writableProjects.map((p): [string, string] => [p.id, p.name])]} />
               {textField('thread-title-tpl', 'threadTitleTemplate', 'fieldThreadTitleTemplateLabel', 'fieldThreadTitleTemplatePlaceholder')}
             </div>
           )}

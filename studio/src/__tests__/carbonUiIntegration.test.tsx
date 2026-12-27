@@ -29,7 +29,7 @@ import { DevtoolsSidebar } from '../features/right-panel/DevtoolsSidebar';
 import { computeWakePlan } from '../api/wakePlan';
 import type { AgentSpawnRequest, Identity, Thread } from '../types/models';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
-import { ProjectMembersSidebar } from '../features/right-panel/ProjectMembersSidebar';
+import { ProjectSettings } from '../features/projects/ProjectSettings';
 import { WikiTocSidebar } from '../features/right-panel/WikiTocSidebar';
 import { StudioEditorPane } from '../features/editor/StudioEditorPane';
 import { ProjectIconStylePicker } from '../components/ProjectIcon';
@@ -76,7 +76,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(html).not.toContain('cds--header');
   });
 
-  it('renders App shell with Carbon g100 Header, Content, and White GlobalTheme', () => {
+  it('renders the Carbon g100 header and g10 light dashboard in the app shell', () => {
     const html = renderToStaticMarkup(<App initialBootstrap={FULL_BOOTSTRAP} />);
     expect(html).toContain('cds--header');
     expect(html).toContain('cds--content');
@@ -84,7 +84,8 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(html).toContain('Studio');
     expect(html).toContain('has-left-rail');
     expect(html).toContain('gl-left is-rail');
-    expect(html).toContain('cds--g10');
+    expect(html).toMatch(/\bcds--g100\b/);
+    expect(html).toMatch(/\bcds--g10\b/);
     expect(html).toContain('cb-central-2x-matrix');
     expect(html).toContain('cb-poster-new-thread-btn');
     expect(html).toContain('cb-directory-black-btn');
@@ -114,7 +115,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
               detailHeight={220}
               onDetailHeightChange={() => {}}
             />
-            <ProjectMembersSidebar project={project} />
+            <ProjectSettings project={project} />
             <WikiTocSidebar project={project} />
             <StudioEditorPane thread={thread} />
           </StudioProvider>
@@ -132,8 +133,8 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(html).toContain('cb-central-cell--projects');
     expect(html).toContain('cb-central-cell--agents');
     expect(html).toContain('cb-anim-feed-item');
-    expect(html).toContain(`data-project-customize-icon-btn="${project.id}"`);
-    expect(html).toContain(`data-project-rename-btn="${project.id}"`);
+    expect(html).toContain('cb-project-settings');
+    expect(html).toContain(`data-project-danger-zone="${project.id}"`);
   });
 
   it('renders unified LeftSidebar with collapsible project folders, only new-thread row action, and Uncategorized folder', () => {

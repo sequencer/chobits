@@ -26,6 +26,7 @@ export type CronjobTargetMode = 'existing_thread' | 'new_thread';
 export type CronjobPollCondition = 'on_change' | 'non_empty_2xx' | 'contains' | 'json_match';
 export type SecretLeaseStatus = 'active' | 'expired' | 'exhausted' | 'revoked';
 
+export type ProjectSection = 'threads' | 'board' | 'settings';
 export const UNCATEGORIZED_PROJECT_ID = 'uncategorized';
 
 export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy {
@@ -181,10 +182,29 @@ export interface ThreadInvitation {
   updatedAt?: string;
 }
 
+export const PLAN_STAGES = ['backlog', 'planned', 'in_progress', 'in_review'] as const;
+export const PLAN_PRIORITIES = ['none', 'low', 'medium', 'high'] as const;
+
+export interface ThreadPlan {
+  stage: typeof PLAN_STAGES[number];
+  priority: typeof PLAN_PRIORITIES[number];
+  owner: string | null;
+}
+
+export function isThreadPlan(value: unknown): value is ThreadPlan {
+  if (!value || typeof value !== 'object') return false;
+  const plan = value as Partial<ThreadPlan>;
+  return PLAN_STAGES.some((stage) => stage === plan.stage)
+    && PLAN_PRIORITIES.some((priority) => priority === plan.priority)
+    && (plan.owner === null || (typeof plan.owner === 'string' && plan.owner.length > 0));
+}
+
 export interface Thread {
   id: string; threadId?: string; iid: number; projectId: string | null; hostSite: string; localSiteId?: string;
   title: string; status: 'open' | 'closed';
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
+  currentSeq?: number;
+  plan?: ThreadPlan;
   detailLoaded?: boolean;
   // Studio-only paging state. An end sequence separates history from the live tail.
   postHistory?: { hasEarlier: boolean; includeFolded: boolean; endSeq?: number };

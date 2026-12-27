@@ -50,31 +50,12 @@
 .cb-section-actions, .cb-wiki-topbar-actions, .cb-profile-name-row { @include row($spacing-03); }
 .cb-empty-tile { padding: $spacing-06; border: 1px solid var(--cds-border-subtle-01); }
 
-// KPI Metric Tiles & Charts
-.cb-kpi-tile, .cb-chart-tile, .cb-settings-card {
+.cb-settings-card {
+  @include col($spacing-04);
   height: 100%;
   padding: $spacing-05;
   border: 1px solid var(--cds-border-subtle-01);
 }
-.cb-kpi-tile { @include col($spacing-03); justify-content: space-between; }
-.cb-chart-tile, .cb-settings-card { @include col($spacing-04); }
-.cb-kpi-header { @include row($spacing-03, center, nowrap); justify-content: space-between; }
-.cb-kpi-label { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
-.cb-kpi-icon {
-  color: var(--cds-icon-secondary);
-  flex-shrink: 0;
-  &.is-interactive { color: var(--cds-interactive); }
-  &.is-info { color: var(--cds-support-info); }
-  &.is-success { color: var(--cds-support-success); }
-}
-.cb-kpi-value, .cb-wiki-article-title { @include type.type-style('heading-05'); color: var(--cds-text-primary); margin: 0; }
-.cb-kpi-footer { @include row($spacing-03); justify-content: space-between; @include type.type-style('helper-text-01'); color: var(--cds-text-secondary); }
-.cb-chart-heading { @include type.type-style('heading-02'); color: var(--cds-text-primary); margin: 0; }
-.cb-chart-body { min-width: 0; width: 100%; }
-
-// Action Tiles, Project Cards & Project Dashboard Feed
-.cb-action-tile { @include row($spacing-05, flex-start); justify-content: space-between; padding: $spacing-05; border: 1px solid var(--cds-border-subtle-01); }
-.cb-action-tile-controls { @include row($spacing-03); flex-shrink: 0; }
 
 .cb-thread-title-btn {
   @include irow($spacing-02, baseline);
@@ -91,34 +72,10 @@
   &:focus-visible { @include focus-ring(2px); }
 }
 
-.cb-project-card { height: 100%; border: 1px solid var(--cds-border-subtle-01); }
 .cb-project-card-desc { @include type.type-style('body-compact-01'); color: var(--cds-text-secondary); margin: 0; @include clamp(3); }
-.cb-project-ident { @include row($spacing-03, center, nowrap); min-width: 0; }
-.cb-feed-toolbar { @include row($spacing-04); justify-content: space-between; border-bottom: 1px solid var(--cds-border-subtle-01); }
-.cb-feed-switcher { width: auto; max-width: 100%; margin-bottom: -1px; }
-
-.cb-thread-card {
-  @include col($spacing-03);
-  padding: $spacing-05;
-  border: 1px solid var(--cds-border-subtle-01);
-  border-left: 3px solid var(--cds-border-subtle-01);
-  &.is-pinned { border-left-color: var(--cds-interactive); }
-  &.is-closed { padding: $spacing-04 $spacing-05; background: var(--cds-layer-01); border-left-color: var(--cds-border-strong-01); }
-}
-
-.cb-thread-closed-row { @include row($spacing-04); justify-content: space-between; }
-.cb-thread-closed-main { @include row($spacing-03); min-width: 0; flex: 1 1 16rem; }
 .cb-thread-meta-row, .cb-wiki-article-meta { @include row($spacing-03); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
-.cb-thread-heading {
-  margin: 0;
-  @include type.type-style('heading-03');
-  &.is-closed { @include type.type-style('heading-01'); color: var(--cds-text-secondary); }
-}
-.cb-thread-tags-row { @include row($spacing-03); }
-.cb-thread-excerpt { @include type.type-style('body-compact-01'); color: var(--cds-text-secondary); margin: 0; max-width: 72ch; }
-.cb-thread-footer { @include row($spacing-04); justify-content: space-between; padding-top: $spacing-03; border-top: 1px solid var(--cds-border-subtle-00); }
-.cb-thread-stats { @include row($spacing-05); }
-.cb-thread-stat, .cb-wiki-pager-label { @include irow($spacing-02); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
+.cb-wiki-article-title { @include type.type-style('heading-05'); color: var(--cds-text-primary); margin: 0; }
+.cb-wiki-pager-label { @include irow($spacing-02); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
 
 // Global Wiki Directory & Project Wiki Page
 .cb-gwiki-project-card { border: 1px solid var(--cds-border-subtle-01); }

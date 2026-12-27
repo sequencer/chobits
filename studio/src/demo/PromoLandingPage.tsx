@@ -151,7 +151,7 @@ export function PromoLandingPage({
   ];
 
   return (
-    <GlobalTheme theme={themeMode === 'dark' ? 'g100' : 'white'}>
+    <GlobalTheme theme={themeMode === 'dark' ? 'g100' : 'g10'}>
       <div className="cb-promo-root" data-promo-page="true">
         <Theme theme="g100">
           <Header aria-label="Chobits Studio">

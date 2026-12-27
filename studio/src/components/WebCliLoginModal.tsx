@@ -2,9 +2,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX, type
 import { createPortal } from 'react-dom';
 import {
   Button, Checkbox, ComposedModal, InlineLoading, InlineNotification, Layer, ModalBody, ModalFooter,
-  PasswordInput, ProgressIndicator, ProgressStep, Select, SelectItem, TextInput,
+  PasswordInput, ProgressIndicator, ProgressStep, TextInput,
   Theme, Tooltip, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { DropdownField } from './DropdownField';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Checkmark, Close, Copy, Information, Launch, Renew, Time } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
@@ -74,9 +75,7 @@ function ConnectSelect({
 }: { id: string; label: string; tooltip: string; value: string; disabled?: boolean; onChange: (v: string) => void; options: readonly [string, string][] }): JSX.Element {
   return (
     <ConnectField label={label} tooltip={tooltip}>
-      <Select id={id} hideLabel labelText={label} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
-        {options.map(([v, text]) => <SelectItem key={v} value={v} text={text} />)}
-      </Select>
+      <DropdownField id={id} hideLabel label={label} value={value} disabled={disabled} onChange={onChange} options={options} />
     </ConnectField>
   );
 }
@@ -431,7 +430,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
         : [tc('close'), busy, handleCancelOrClose, undefined, t('webLoginConnectBtn'), busy, handleFinishConnect, 'web-login-connect-btn'];
 
   const modalNode = (
-    <Theme theme={theme === 'dark' ? 'g100' : 'white'}>
+    <Theme theme={theme === 'dark' ? 'g100' : 'g10'}>
       <ComposedModal
         open size="lg" isFullWidth className="cb-stacked-modal" containerClassName="cb-connect-modal-container"
         preventCloseOnClickOutside={isSessionActive || busy}

@@ -4,6 +4,7 @@ import {
   isUncategorizedProjectId,
   type CenterViewMode,
   type Project,
+  type ProjectSection,
   type RightPanelMode,
   type SettingsSection,
   type Thread,
@@ -29,6 +30,7 @@ export interface UseStudioHistorySyncInput {
   settingsSection: SettingsSection;
   activeThreadId: string;
   activeProjectId: string | null;
+  projectSection?: ProjectSection;
   activeWikiSlugByProject: Record<string, string>;
   wikiByProject: Record<string, readonly { slug: string }[]>;
   rightPanelOpen: boolean;
@@ -59,6 +61,7 @@ export function useStudioHistorySync({
   settingsSection,
   activeThreadId,
   activeProjectId,
+  projectSection,
   activeWikiSlugByProject,
   wikiByProject,
   rightPanelOpen,
@@ -142,7 +145,7 @@ export function useStudioHistorySync({
       if (route.centerView === 'project' || route.centerView === 'project-wiki') {
         if (isUncategorizedProjectId(route.projectId)) {
           setWikiDraftMode('view');
-          dispatchNavigation({ type: 'navigate', view: 'project', projectId: UNCATEGORIZED_PROJECT_ID });
+          dispatchNavigation({ type: 'navigate', view: 'project', projectId: UNCATEGORIZED_PROJECT_ID, projectSection: route.projectSection });
           return;
         }
         const proj = route.projectId ? cur.projectsById.get(route.projectId) : undefined;
@@ -155,7 +158,7 @@ export function useStudioHistorySync({
         if (resolvedId) {
           if (route.wikiSlug) setActiveWikiSlugByProject((p) => ({ ...p, [resolvedId]: route.wikiSlug! }));
           setWikiDraftMode('view');
-          dispatchNavigation({ type: 'navigate', view: route.centerView, projectId: resolvedId });
+          dispatchNavigation({ type: 'navigate', view: route.centerView, projectId: resolvedId, projectSection: route.projectSection });
         } else {
           dispatchNavigation({ type: 'navigate', view: 'dashboard' });
         }
@@ -195,6 +198,7 @@ export function useStudioHistorySync({
       settingsSection,
       threadId: activeThreadId,
       projectId: activeProjectId,
+      projectSection,
       wikiSlug: projectWikiSlug,
       rightPanelOpen,
       rightPanelMode,
@@ -241,6 +245,7 @@ export function useStudioHistorySync({
   }, [
     activeFileByThread,
     activeProjectId,
+    projectSection,
     activeThreadId,
     activeWikiSlugByProject,
     bootstrapSettled,

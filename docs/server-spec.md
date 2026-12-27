@@ -293,12 +293,41 @@ the viewer. Omit it when updating roles or wake policies. DELETE ends
 explicit membership.
 Native frames and debugging tools remain on the executing site.
 
-Include both open and closed threads in Studio bootstrap. The sidebar,
-its search and counts, recent threads, and project activity chart use only
-open threads. Project totals include both states. Each project, including
-Uncategorized, starts with open threads and lists closed threads only on
-its **Closed** tab. Closing preserves membership, pins, and direct links.
-Reopening restores the thread to open lists.
+Include both open and closed threads in Studio bootstrap. Only open threads
+appear in the sidebar, its search results and counts, the project overview,
+and the board. Project totals include both states. Each project, including
+Uncategorized, starts with open threads and lists closed threads only under
+**Threads → Closed**. Closing preserves membership, pins, planning fields and
+direct links. Reopening restores the thread to open lists.
+
+Studio bootstrap groups authorized wiki pages in `wikiByProject`. Project
+administrators can
+pin threads for the project with `PUT` or `DELETE /fed/v1/threads/{id}/pin`.
+Personal pins use `/fed/v1/me/pinned-threads/{id}`.
+
+`GET /fed/v1/studio/project-activity?projectId={id}` requires project access.
+Omit the parameter to list visible Uncategorized activity. Each local thread
+ID maps to previews of up to six recent unfolded posts and any running agents.
+Post bodies over 600 characters are excerpted. These previews never mark
+posts read or replace full thread detail.
+
+`PUT /fed/v1/projects/{id}/threads/{localId}/plan` replaces and returns the
+shared plan of an open thread hosted in that project. Require project admin
+rights. Reject a closed thread with 409 and an unrelated local ID with 404.
+For example, a coordinator can place a thread into review with this request.
+
+```json
+{"stage":"in_review","priority":"high","owner":null}
+```
+
+Stages are `backlog`, `planned`, `in_progress` and `in_review`. Priorities are
+`none`, `low`, `medium` and `high`. The optional owner must be an active local
+human project member. An absent plan displays as backlog with no priority or
+owner. Unset the owner on membership removal. Clear the plan and project pin
+on project change or deletion. Return plan and pin metadata to project viewers
+in Studio lists and detail. Publish project-scoped updates without changing
+the thread revision, post sequence, wakes, approvals or access grants.
+Uncategorized has no shared board.
 
 For `GET /fed/v1/studio/events`, sample `bootId` and `currentSeq` before the
 first bootstrap read. Connect with `?after=<bootId>:<currentSeq>`. On reconnect
@@ -903,6 +932,7 @@ Do not expose peer credentials to browsers or harnesses.
 |---|---|
 | `GET /studio/bootstrap`, `GET /studio/events`, `/me/*`, `/inbox/*` | Authorized views, activity, personal preferences and receipts |
 | `/users/map`, `/peers/{site_id}/health`, `/directory/*`, `GET /discover` | Identity, peer health, publication, discovery |
+| `GET /studio/project-activity`, `PUT /projects/{id}/threads/{localId}/plan`, `/threads/{id}/pin` | Project previews, planning and shared pins |
 | `/projects`, `/projects/{id}/members`, `/projects/{id}/wiki`, `/wikis` | Home project governance and knowledge |
 | `GET, POST /threads`, `GET, PATCH /threads/{id}` | List, create, inspect, change lifecycle and metadata |
 | `/threads/{id}/invitations`, `/threads/{id}/participants/{addr}` | Invite, decide, change role or policy, leave, remove |
@@ -1003,6 +1033,11 @@ cases both locally and across a peer link.
   disjoint histories, wake keys, artifact grants, and working directories.
 - Deliver a wake before its revision, duplicate it, drop an acknowledgment,
   then reconnect from a stale snapshot. Observe one run and at most one final reply.
+- Move an open thread to **In review** and give it a human owner. Check a
+  read-only member sees the plan and cannot change it. Verify a thread-only
+  participant cannot read project planning data. Remove the owner and verify
+  the stage persists. Move the issue to another project and back and verify
+  it has no plan. A closed issue contributes no dashboard activity.
 - Pin a thread and close it. Check both sidebar modes and project feeds at
   each site. Only **Closed** lists it. Follow its link, reopen it, and verify
   the sidebar pin returns. Repeat with an uncategorized thread.

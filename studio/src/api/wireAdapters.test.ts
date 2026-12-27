@@ -62,6 +62,13 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
     expect(normalizeThreadParticipants(populated.threads)[0]!.participants).toEqual([]);
   });
 
+  it('reads the post sequence and accepts only valid optional thread plans', () => {
+    const plan = { stage: 'planned', priority: 'none', owner: null };
+    expect(normalizeThread({ currentSeq: 8, plan })).toMatchObject({ currentSeq: 8, plan });
+    expect(normalizeThread({ plan: { ...plan, stage: 'running' } }).plan).toBeUndefined();
+    expect(normalizeThread({ plan: null }).plan).toBeUndefined();
+  });
+
   it('normalizes bare project, thread detail, posts array, and snake_case attachments', () => {
     const proj = normalizeCreateProjectResponse({
       id: 'proj-1',

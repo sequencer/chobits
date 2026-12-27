@@ -13,7 +13,7 @@ function ErrorFallback({ message }: { message: string }): JSX.Element {
   const theme =
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark'
       ? 'g100'
-      : 'white';
+      : 'g10';
 
   return (
     <GlobalTheme theme={theme}>

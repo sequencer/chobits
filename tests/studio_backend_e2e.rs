@@ -330,6 +330,48 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         200
     );
 
+    // Planning is home project metadata. It neither posts nor changes execution.
+    let as_user = |request: reqwest::RequestBuilder, subject: &str| {
+        request.header("x-auth-issuer", "idp").header("x-auth-subject", subject)
+    };
+    let plan_url = format!("{url}/fed/v1/projects/{proj_id}/threads/{th_proj_id}/plan");
+    let plan = json!({"stage":"in_review", "priority":"high", "owner":bob.as_canonical()});
+    let put_plan = |subject: &str, body: &Value| as_user(http.put(&plan_url), subject).json(body);
+    assert_eq!(put_plan("sub-bob", &plan).send().await.unwrap().status(), 403);
+    for invalid in [
+        json!({"stage":"done", "priority":"high"}),
+        json!({"stage":"planned", "priority":"urgent"}),
+        json!({"stage":"planned", "priority":"none", "owner":admin.as_canonical()}),
+    ] {
+        assert_eq!(put_plan("sub-alice", &invalid).send().await.unwrap().status(), 400);
+    }
+    let saved: Value = put_plan("sub-alice", &plan).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(saved, plan);
+    let thread_url = format!("{url}/fed/v1/threads/{th_proj_id}");
+    let pin_url = format!("{thread_url}/pin");
+    assert_eq!(as_user(http.put(&pin_url), "sub-bob").send().await.unwrap().status(), 403);
+    as_user(http.put(&pin_url), "sub-alice").send().await.unwrap().error_for_status().unwrap();
+    let detail: Value = as_user(http.get(&thread_url), "sub-bob").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(detail["plan"], plan);
+    assert_eq!(detail["pinned"], true);
+    assert_eq!(detail["currentSeq"], th_proj["currentSeq"]);
+    assert_eq!(detail["revision"], th_proj["revision"]);
+    let activity_url = format!("{url}/fed/v1/studio/project-activity");
+    let scope = format!("{activity_url}?projectId={proj_id}");
+    let activity: Value = as_user(http.get(&scope), "sub-bob").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(activity[&th_proj_id][0]["body"], "Initial post");
+    assert_eq!(activity[&th_proj_id][0]["type"], "post");
+    let unrelated: Value = as_user(http.get(&activity_url), "sub-bob").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(unrelated, json!({}));
+    let own: Value = as_user(http.get(&activity_url), "sub-alice").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(own[&th_priv_id][0]["body"], "Private");
+    assert!(own.get(&th_proj_id).is_none());
+
     // 4. Closed thread rejects new posts (409 Conflict).
     http.patch(format!("{url}/fed/v1/threads/{th_priv_id}"))
         .header("x-auth-issuer", "idp")
@@ -367,12 +409,40 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
             .json()
             .await
             .unwrap();
+        assert_eq!(bootstrap["wikiByProject"][&proj_id][0]["group"], "Design");
+        assert_eq!(bootstrap["userPinnedThreads"], json!([]));
+        assert!(bootstrap["threads"].as_array().unwrap().iter().any(|thread| {
+            thread["id"] == th_proj_id && thread["plan"] == plan && thread["pinned"] == true
+        }));
         assert!(bootstrap.get("userArchivedThreads").is_none());
         assert!(bootstrap["threads"].as_array().unwrap().iter().any(|thread| {
             thread["id"] == th_priv_id && thread["status"] == "closed"
         }));
     }
 
+    let hidden: Value = as_user(http.get(&activity_url), "sub-alice").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert!(hidden.get(&th_priv_id).is_none());
+    let member_url = format!("{url}/fed/v1/projects/{proj_id}/members/{}", bob.as_canonical());
+    as_user(http.delete(member_url), "sub-alice").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(as_user(http.get(&scope), "sub-bob").send().await.unwrap().status(), 403);
+    let patch_thread = |body: Value| as_user(http.patch(&thread_url), "sub-alice").json(&body);
+    let closed: Value = patch_thread(json!({"status":"closed"})).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert!(closed["plan"]["owner"].is_null());
+    assert_eq!(closed["plan"]["stage"], "in_review");
+    assert_eq!(put_plan("sub-alice", &plan).send().await.unwrap().status(), 409);
+    let reopened: Value = patch_thread(json!({"status":"open"})).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(reopened["plan"]["stage"], "in_review");
+    let moved: Value = patch_thread(json!({"projectId":""})).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert!(moved["plan"].is_null());
+    assert_eq!(moved["pinned"], false);
+    assert_eq!(put_plan("sub-alice", &plan).send().await.unwrap().status(), 404);
+    let returned: Value = patch_thread(json!({"projectId":proj_id})).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert!(returned["plan"].is_null());
     let _ = alice;
     for h in handles {
         h.abort();

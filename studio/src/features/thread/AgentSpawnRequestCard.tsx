@@ -1,8 +1,9 @@
 import { memo, useEffect, useId, useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
-  Button, InlineNotification, Layer, Select, SelectItem, TextInput, Tile,
+  Button, InlineNotification, Layer, TextInput, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { DropdownField } from '../../components/DropdownField';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { ChevronDown, ChevronRight, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -349,43 +350,35 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
           <div className="cb-spawn-req-customize" onClick={stop()}>
             <div className="cb-spawn-req-grid">
               {matchingWorkers.length > 0 && (
-                <Select
+                <DropdownField
                   id={`${uid}-worker`}
                   size="sm"
-                  labelText={tt('spawnReqWorkerLabel')}
+                  label={tt('spawnReqWorkerLabel')}
                   value={workerAddress}
-                  onChange={(e) => {
-                    const nextAddr = e.target.value;
+                  onChange={(nextAddr) => {
                     const nextW = workerResources.find((w) => w.address === nextAddr);
                     setWorkerAddress(nextAddr);
                     setAccountSlotId('');
                     if (nextW?.defaultModel && !model) setModel(nextW.defaultModel);
                   }}
-                >
-                  {matchingWorkers.map((w) => (
-                    <SelectItem key={w.address} value={w.address} text={`${w.name} (${w.harness}@${w.site})`} />
-                  ))}
-                </Select>
+                  options={matchingWorkers.map((w) => [w.address, `${w.name} (${w.harness}@${w.site})`])}
+                />
               )}
 
               {matchingSlots.length > 0 && (
-                <Select
+                <DropdownField
                   id={`${uid}-slot`}
                   size="sm"
-                  labelText={tt('spawnReqAccountSlotLabel')}
+                  label={tt('spawnReqAccountSlotLabel')}
                   value={accountSlotId}
-                  onChange={(e) => setAccountSlotId(e.target.value)}
-                >
-                  <SelectItem value="" text={ts('spawnAgentAccountSlotAuto', { count: readySlotCount })} />
-                  {matchingSlots.map((slot) => (
-                    <SelectItem
-                      key={slot.id}
-                      value={slot.id}
-                      disabled={!isSlotSelectableForSpawn(slot)}
-                      text={`${slot.label} (${Math.round(slot.remainingPct)}%)`}
-                    />
-                  ))}
-                </Select>
+                  onChange={setAccountSlotId}
+                  options={[
+                    ['', ts('spawnAgentAccountSlotAuto', { count: readySlotCount })],
+                    ...matchingSlots.map((slot): [string, string, boolean] => [
+                      slot.id, `${slot.label} (${Math.round(slot.remainingPct)}%)`, !isSlotSelectableForSpawn(slot),
+                    ]),
+                  ]}
+                />
               )}
 
               <TextInput
@@ -397,47 +390,44 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
                 onChange={(e) => setName(e.target.value)}
               />
 
-              <Select
+              <DropdownField
                 id={`${uid}-model`}
                 size="sm"
-                labelText={tt('spawnReqModelLabel')}
+                label={tt('spawnReqModelLabel')}
                 value={model}
-                onChange={(e) => {
-                  setModel(e.target.value);
+                onChange={(value) => {
+                  setModel(value);
                   setReasoningEffort('');
                 }}
-              >
-                <SelectItem value="" text={tt('spawnReqDefaultModelOption')} />
-                {supportedModels.map((m) => (
-                  <SelectItem key={m.id} value={m.id} text={m.displayName || m.id} />
-                ))}
-              </Select>
+                options={[
+                  ['', tt('spawnReqDefaultModelOption')],
+                  ...supportedModels.map((m): [string, string] => [m.id, m.displayName || m.id]),
+                ]}
+              />
 
-              <Select
+              <DropdownField
                 id={`${uid}-effort`}
                 size="sm"
-                labelText={tt('spawnReqEffortLabel')}
+                label={tt('spawnReqEffortLabel')}
                 value={reasoningEffort}
-                onChange={(e) => setReasoningEffort(e.target.value)}
-              >
-                <SelectItem value="" text={tt('spawnReqDefaultEffortOption')} />
-                {effortOptions.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value} text={opt.value} />
-                ))}
-              </Select>
+                onChange={setReasoningEffort}
+                options={[
+                  ['', tt('spawnReqDefaultEffortOption')],
+                  ...effortOptions.map((opt): [string, string] => [opt.value, opt.value]),
+                ]}
+              />
 
-              <Select
+              <DropdownField
                 id={`${uid}-perm`}
                 size="sm"
-                labelText={tt('spawnReqPermissionLabel')}
+                label={tt('spawnReqPermissionLabel')}
                 value={sandboxMode}
-                onChange={(e) => setSandboxMode(e.target.value)}
-              >
-                <SelectItem value="" text={tt('spawnReqDefaultPermOption')} />
-                {allowedSandboxModes.map(([val, key]) => (
-                  <SelectItem key={val} value={val} text={ts(key)} />
-                ))}
-              </Select>
+                onChange={setSandboxMode}
+                options={[
+                  ['', tt('spawnReqDefaultPermOption')],
+                  ...allowedSandboxModes.map(([val, key]): [string, string] => [val, ts(key)]),
+                ]}
+              />
             </div>
 
             <TextInput

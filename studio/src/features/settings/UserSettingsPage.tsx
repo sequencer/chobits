@@ -1,13 +1,14 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
-  Select, SelectItem, StructuredListBody, StructuredListCell, StructuredListHead,
+  StructuredListBody, StructuredListCell, StructuredListHead,
   StructuredListRow, StructuredListWrapper,
   Table, TableBody, TableCell, TableContainer, TableExpandHeader, TableExpandRow,
   TableExpandedRow, TableHead, TableHeader, TableRow, TableToolbar, TableToolbarContent,
-  TableToolbarSearch, TextArea, TextInput, Tile, TileGroup,
+  TableToolbarSearch, TextArea, TextInput, Tile, TileGroup, Toggle,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { DropdownField } from '../../components/DropdownField';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, Restart, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
@@ -22,6 +23,7 @@ import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
+import { setBrowserNotifications, useBrowserNotificationStatus } from '../shell/BrowserNotifications';
 import type { Identity, ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
 import '../../styles/carbon-data-table.scss';
 import '../../styles/carbon-empty-states.scss';
@@ -72,6 +74,41 @@ function SectionHeader({ id, title, count, subtitle, action }: { id: string; tit
       </div>
       {action && <div className="cb-section-actions">{action}</div>}
     </div>
+  );
+}
+
+function BrowserNotificationSettings({ viewer }: { viewer: string }) {
+  const t = useSliceT(SHELL_MESSAGES);
+  const status = useBrowserNotificationStatus(viewer);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<'browserDismissed' | 'browserFailed'>();
+  const toggle = async (enabled: boolean) => {
+    setPending(true);
+    setNotice(undefined);
+    const result = await setBrowserNotifications(viewer, enabled);
+    if (result === 'default') setNotice('browserDismissed');
+    if (result === 'failed') setNotice('browserFailed');
+    setPending(false);
+  };
+  const hint = status === 'unsupported' ? 'browserUnsupported'
+    : status === 'denied' ? 'browserDenied'
+    : status === 'unavailable' ? 'browserFailed' : notice;
+
+  return (
+    <Tile className="cb-settings-card">
+      <div>
+        <h2 className="cb-section-title">{t('browserNotifications')}</h2>
+        <p id="browser-notifications-description" className="cb-section-subtitle">{t('browserNotificationsDesc')}</p>
+      </div>
+      <Toggle
+        id="browser-notifications" labelText={t('browserNotificationsToggle')}
+        labelA={t('browserOff')} labelB={t('browserOn')} toggled={status === 'on'}
+        aria-describedby="browser-notifications-description browser-notifications-hint"
+        disabled={pending || (status !== 'on' && status !== 'off')}
+        onToggle={(enabled) => void toggle(enabled)}
+      />
+      <div id="browser-notifications-hint" role="status" className="cb-text-secondary">{hint && t(hint)}</div>
+    </Tile>
   );
 }
 
@@ -370,6 +407,12 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
 
               <Grid fullWidth className="cb-grid-default">
                 <Column sm={4} md={8} lg={16}>
+                  <BrowserNotificationSettings key={viewer} viewer={viewer} />
+                </Column>
+              </Grid>
+
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
                   <section aria-labelledby="settings-agents-heading">
                     <SectionHeader
                       id="settings-agents-heading"
@@ -601,16 +644,15 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                         <StructuredListCell>
                                           <Layer>
                                             <div className="cb-policy-select-wrap">
-                                              <Select
+                                              <DropdownField
                                                 id={`share-policy-${encodeURIComponent(`${share.resourceAddress}-${share.granteeAddress}`)}`}
                                                 size="sm"
                                                 hideLabel
-                                                labelText={`${t('settingsResPolicyLabel')} · ${share.granteeAddress}`}
+                                                label={`${t('settingsResPolicyLabel')} · ${share.granteeAddress}`}
                                                 value={share.policy}
-                                                onChange={(e) => setResourceSharePolicy(share.resourceAddress, share.granteeAddress, e.target.value as ResourceSharePolicy)}
-                                              >
-                                                {SHARE_POLICIES.map((pol) => <SelectItem key={pol} value={pol} text={policyLabel(pol)} />)}
-                                              </Select>
+                                                onChange={(value) => setResourceSharePolicy(share.resourceAddress, share.granteeAddress, value)}
+                                                options={SHARE_POLICIES.map((pol) => [pol, policyLabel(pol)])}
+                                              />
                                             </div>
                                           </Layer>
                                         </StructuredListCell>

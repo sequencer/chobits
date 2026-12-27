@@ -1,5 +1,6 @@
 import { memo, useId, useMemo } from 'react';
-import { InlineLoading, InlineNotification, Select, SelectItem, TextInput } from '@carbon/react';
+import { InlineLoading, InlineNotification, TextInput } from '@carbon/react';
+import { DropdownField, SuggestionField } from '../../components/DropdownField';
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useSliceT } from '../../i18n';
@@ -102,65 +103,61 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
 
   return (
     <div className="cb-spawn-fields">
-      <Select
+      <DropdownField
         id={`${uid}-worker`}
-        labelText={t('spawnAgentWorkerLabel')}
+        label={t('spawnAgentWorkerLabel')}
         size="sm"
         value={workerAddress}
         disabled={workerReadOnly}
-        onChange={(e) => {
-          onWorkerAddressChange(e.target.value);
+        onChange={(address) => {
+          onWorkerAddressChange(address);
           onAccountSlotIdChange?.('');
-          const nextW = workerResources.find((w) => w.address === e.target.value);
+          const nextW = workerResources.find((w) => w.address === address);
           if (nextW?.defaultModel) onModelChange(nextW.defaultModel);
         }}
-      >
-        {workerResources.map((w) => (
-          <SelectItem
-            key={w.address}
-            value={w.address}
-            text={`${w.name} (${w.harness}@${w.site})${w.defaultModel ? ` · ${w.defaultModel}` : ''}`}
-          />
-        ))}
-      </Select>
+        options={workerResources.map((w) => [
+          w.address, `${w.name} (${w.harness}@${w.site})${w.defaultModel ? ` · ${w.defaultModel}` : ''}`,
+        ])}
+      />
 
       {onAccountSlotIdChange && matchingSlots.length > 0 && (
-        <Select
+        <DropdownField
           id={`${uid}-account-slot`}
-          labelText={t('spawnAgentAccountSlotLabel')}
+          label={t('spawnAgentAccountSlotLabel')}
           size="sm"
           data-testid="agent-account-slot-select"
           value={accountSlotId}
-          onChange={(e) => onAccountSlotIdChange(e.target.value)}
-        >
-          <SelectItem value="" text={t('spawnAgentAccountSlotAuto', { count: readyAllowedCount })} />
-          {matchingSlots.map((slot) => {
-            const selectable = isSlotSelectableForSpawn(slot);
-            const reason = selectable
-              ? null
-              : slot.health === 'logged_out'
-                ? t('spawnAgentSlotReasonLoggedOut')
-                : slot.health === 'loading'
-                  ? t('spawnAgentSlotReasonLoading')
-                  : slot.health === 'unavailable'
-                    ? t('spawnAgentSlotReasonUnavailable')
-                    : slot.health === 'auth_expired'
-                      ? t('spawnAgentSlotReasonAuthExpired')
-                      : slot.health === 'exhausted' || slot.remainingPct <= 0
-                        ? t('spawnAgentSlotReasonExhausted')
-                        : slot.viewerAccess === 'borrowable'
-                          ? t('spawnAgentSlotReasonBorrow')
-                          : slot.viewerAccess === 'denied'
-                            ? t('spawnAgentSlotReasonOwnerOnly')
-                            : null;
-            const base = t('spawnAgentAccountSlotOption', {
-              label: slot.label,
-              pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
-              owner: parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress,
-            });
-            return <SelectItem key={slot.id} value={slot.id} disabled={!selectable} text={reason ? `${base} ${reason}` : base} />;
-          })}
-        </Select>
+          onChange={onAccountSlotIdChange}
+          options={[
+            ['', t('spawnAgentAccountSlotAuto', { count: readyAllowedCount })],
+            ...matchingSlots.map((slot): [string, string, boolean] => {
+              const selectable = isSlotSelectableForSpawn(slot);
+              const reason = selectable
+                ? null
+                : slot.health === 'logged_out'
+                  ? t('spawnAgentSlotReasonLoggedOut')
+                  : slot.health === 'loading'
+                    ? t('spawnAgentSlotReasonLoading')
+                    : slot.health === 'unavailable'
+                      ? t('spawnAgentSlotReasonUnavailable')
+                      : slot.health === 'auth_expired'
+                        ? t('spawnAgentSlotReasonAuthExpired')
+                        : slot.health === 'exhausted' || slot.remainingPct <= 0
+                          ? t('spawnAgentSlotReasonExhausted')
+                          : slot.viewerAccess === 'borrowable'
+                            ? t('spawnAgentSlotReasonBorrow')
+                            : slot.viewerAccess === 'denied'
+                              ? t('spawnAgentSlotReasonOwnerOnly')
+                              : null;
+              const base = t('spawnAgentAccountSlotOption', {
+                label: slot.label,
+                pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
+                owner: parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress,
+              });
+              return [slot.id, reason ? `${base} ${reason}` : base, !selectable];
+            }),
+          ]}
+        />
       )}
 
       <TextInput
@@ -174,39 +171,30 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
       />
 
       <div className="cb-spawn-two-col">
-        <div>
-          <TextInput
-            id={`${uid}-model`}
-            list={`${uid}-model-list`}
-            size="sm"
-            labelText={t('spawnAgentModelLabel')}
-            value={model}
-            disabled={supportedModels.length === 0}
-            onChange={(e) => onModelChange(e.target.value)}
-            placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
-          />
-          <datalist id={`${uid}-model-list`}>
-            {supportedModels.map((opt) => (
-              <option key={opt.id} value={opt.id} label={opt.displayName ?? opt.id} />
-            ))}
-          </datalist>
-        </div>
+        <SuggestionField
+          id={`${uid}-model`}
+          size="sm"
+          label={t('spawnAgentModelLabel')}
+          value={model}
+          disabled={supportedModels.length === 0}
+          onChange={onModelChange}
+          placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
+          options={supportedModels.map((opt) => [opt.id, opt.displayName ?? opt.id])}
+        />
         {effortOptions.length > 0 && (
-          <Select
+          <DropdownField
             id={`${uid}-effort`}
             size="sm"
-            labelText={t('spawnAgentEffortLabel')}
+            label={t('spawnAgentEffortLabel')}
             value={reasoningEffort}
-            onChange={(e) => onReasoningEffortChange(e.target.value)}
-          >
-            <SelectItem value="" text={t('spawnAgentEffortDefault')} />
-            {effortOptions.map((opt) => (
-              <SelectItem key={opt.value} value={opt.value} text={opt.value} />
-            ))}
-            {reasoningEffort && !effortOptions.some((o) => o.value === reasoningEffort) && (
-              <SelectItem value={reasoningEffort} text={reasoningEffort} />
-            )}
-          </Select>
+            onChange={onReasoningEffortChange}
+            options={[
+              ['', t('spawnAgentEffortDefault')],
+              ...effortOptions.map((opt): [string, string] => [opt.value, opt.value]),
+              ...(reasoningEffort && !effortOptions.some((o) => o.value === reasoningEffort)
+                ? [[reasoningEffort, reasoningEffort] as [string, string]] : []),
+            ]}
+          />
         )}
       </div>
       {supportedModels.length === 0 && (
@@ -222,22 +210,20 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
         )
       )}
 
-      <Select
+      <DropdownField
         id={`${uid}-permission`}
         size="sm"
-        labelText={t('spawnAgentPermissionLabel')}
+        label={t('spawnAgentPermissionLabel')}
         data-testid="agent-permission-select"
         value={sandboxMode}
-        onChange={(e) => onSandboxModeChange?.(e.target.value)}
-      >
-        <SelectItem value="" text={t('spawnAgentPermissionDefault')} />
-        {SANDBOX_MODES.map(([val, key]) => (
-          <SelectItem key={val} value={val} text={t(key)} />
-        ))}
-        {sandboxMode && !SANDBOX_MODES.some(([val]) => val === sandboxMode) && (
-          <SelectItem value={sandboxMode} text={sandboxMode} />
-        )}
-      </Select>
+        onChange={(value) => onSandboxModeChange?.(value)}
+        options={[
+          ['', t('spawnAgentPermissionDefault')],
+          ...SANDBOX_MODES.map(([val, key]): [string, string] => [val, t(key)]),
+          ...(sandboxMode && !SANDBOX_MODES.some(([val]) => val === sandboxMode)
+            ? [[sandboxMode, sandboxMode] as [string, string]] : []),
+        ]}
+      />
 
       {error && <InlineNotification kind="error" lowContrast hideCloseButton title={error} />}
     </div>

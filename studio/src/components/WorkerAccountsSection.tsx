@@ -1,9 +1,10 @@
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
 import {
-  Button, Checkbox, DismissibleTag, InlineLoading, InlineNotification, Layer, Select, SelectItem,
+  Button, Checkbox, DismissibleTag, InlineLoading, InlineNotification, Layer,
   TextInput, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { DropdownField } from './DropdownField';
 import { FastTag as Tag } from './FastCarbon';
 import { Login, Logout, Renew, Send, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
@@ -12,7 +13,7 @@ import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { formatLocalDateTime } from '../lib/localTime';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
-import type { SlotExternalPolicy, SlotHealth, SlotLocalPolicy, WorkerAccountSlot } from '../types/models';
+import type { SlotHealth, SlotLocalPolicy, WorkerAccountSlot } from '../types/models';
 import { CarbonQuotaMeter } from './CarbonCharts';
 import { IdentityBadge } from './IdentityBadge';
 import '../features/modals/modals.scss';
@@ -161,9 +162,9 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
         <Layer>
           <form onSubmit={handleLoginSubmit} className="cb-wa-toolbar">
             <div className="cb-dir-inline-field">
-              <Select id="cb-wa-login-worker" size="sm" hideLabel labelText={t('workerAccountsWorkerAria')} value={effectiveWorkerAddr} onChange={(e) => setSelectedWorkerAddr(e.target.value)}>
-                {localWorkers.map((w) => <SelectItem key={w.address} value={w.address} text={`${w.name} (${w.harness}@${w.site})`} />)}
-              </Select>
+              <DropdownField id="cb-wa-login-worker" size="sm" hideLabel label={t('workerAccountsWorkerAria')} value={effectiveWorkerAddr} onChange={setSelectedWorkerAddr}
+                options={localWorkers.map((w) => [w.address, `${w.name} (${w.harness}@${w.site})`])}
+              />
             </div>
             <div className="cb-dir-inline-field-wide">
               <TextInput id="cb-wa-login-label" size="sm" hideLabel labelText={t('workerAccountsLabelAria')} placeholder={t('workerAccountsLabelPlaceholder')} value={newLabel} onChange={(e) => setNewLabel(e.target.value)} />
@@ -270,18 +271,15 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
 
                   {slot.canManagePolicy && (
                     <Layer withBackground className="cb-wa-controls">
-                      <Select
+                      <DropdownField
                         id={`cb-wa-local-policy-${slot.id}`}
                         size="sm"
-                        labelText={t('workerAccountsLocalPolicyLabel')}
+                        label={t('workerAccountsLocalPolicyLabel')}
                         data-testid={`slot-local-policy-${slot.id}`}
                         value={slot.localPolicy}
-                        onChange={(e) => void runSlotAction(slot.id, () => updateWorkerAccountSlot(slot.id, { localPolicy: e.target.value as SlotLocalPolicy }))}
-                      >
-                        {(['owner_only', 'allow_borrow', 'allow_team', 'allow_global'] as const).map((p) => (
-                          <SelectItem key={p} value={p} text={t(POLICY_KEY[p])} />
-                        ))}
-                      </Select>
+                        onChange={(value) => void runSlotAction(slot.id, () => updateWorkerAccountSlot(slot.id, { localPolicy: value }))}
+                        options={(['owner_only', 'allow_borrow', 'allow_team', 'allow_global'] as const).map((p) => [p, t(POLICY_KEY[p])])}
+                      />
 
                       {slot.localPolicy === 'allow_team' && (
                         <div className="cb-modal-stack-sm">
@@ -312,20 +310,20 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
 
                       {isHomeSite && canShowFederationControls && (
                         <div className="cb-modal-stack-sm">
-                          <Select
+                          <DropdownField
                             id={`cb-wa-ext-policy-${slot.id}`}
                             size="sm"
-                            labelText={t('workerAccountsExternalPolicyLabel')}
+                            label={t('workerAccountsExternalPolicyLabel')}
                             data-testid={`slot-external-policy-${slot.id}`}
                             value={slot.externalPolicy}
-                            onChange={(e) => {
-                              const nextExternal = e.target.value as SlotExternalPolicy;
+                            onChange={(nextExternal) => {
                               void runSlotAction(slot.id, () => updateWorkerAccountSlot(slot.id, { externalPolicy: nextExternal, ...(nextExternal === 'local_only' ? { delegations: [] } : {}) }));
                             }}
-                          >
-                            <SelectItem value="local_only" text={t('workerAccountsExternalLocalOnly')} />
-                            <SelectItem value="share_control" text={t('workerAccountsExternalShareControl')} />
-                          </Select>
+                            options={[
+                              ['local_only', t('workerAccountsExternalLocalOnly')],
+                              ['share_control', t('workerAccountsExternalShareControl')],
+                            ]}
+                          />
 
                           {slot.externalPolicy === 'share_control' && (
                             <div className="cb-modal-stack-sm">
@@ -352,16 +350,15 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                               <div className="cb-dir-inline-form">
                                 <div className="cb-dir-inline-field">
                                   {remotePeerSiteIds.length > 0 ? (
-                                    <Select
+                                    <DropdownField
                                       id={`cb-wa-del-site-${slot.id}`}
                                       size="sm"
                                       hideLabel
-                                      labelText={t('workerAccountsPeerSitePlaceholder')}
+                                      label={t('workerAccountsPeerSitePlaceholder')}
                                       value={draft.peerSiteId}
-                                      onChange={(e) => setDelegationDraftBySlot((prev) => ({ ...prev, [slot.id]: { peerSiteId: e.target.value, custodianAddress: '' } }))}
-                                    >
-                                      {remotePeerSiteIds.map((siteId) => <SelectItem key={siteId} value={siteId} text={siteId} />)}
-                                    </Select>
+                                      onChange={(value) => setDelegationDraftBySlot((prev) => ({ ...prev, [slot.id]: { peerSiteId: value, custodianAddress: '' } }))}
+                                      options={remotePeerSiteIds.map((siteId) => [siteId, siteId])}
+                                    />
                                   ) : (
                                     <TextInput
                                       id={`cb-wa-del-site-${slot.id}`}
@@ -377,16 +374,15 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
 
                                 <div className="cb-dir-inline-field">
                                   {draftRemoteHumans.length > 0 ? (
-                                    <Select
+                                    <DropdownField
                                       id={`cb-wa-del-custodian-${slot.id}`}
                                       size="sm"
                                       hideLabel
-                                      labelText={t('workerAccountsCustodianPlaceholder')}
+                                      label={t('workerAccountsCustodianPlaceholder')}
                                       value={draft.custodianAddress || draftRemoteHumans[0]?.address || ''}
-                                      onChange={(e) => setDelegationDraftBySlot((prev) => ({ ...prev, [slot.id]: { ...draft, custodianAddress: e.target.value } }))}
-                                    >
-                                      {draftRemoteHumans.map((h) => <SelectItem key={h.address} value={h.address} text={`${h.displayName} (@${parseIdentityAddress(h.address).shortAtSite})`} />)}
-                                    </Select>
+                                      onChange={(value) => setDelegationDraftBySlot((prev) => ({ ...prev, [slot.id]: { ...draft, custodianAddress: value } }))}
+                                      options={draftRemoteHumans.map((h) => [h.address, `${h.displayName} (@${parseIdentityAddress(h.address).shortAtSite})`])}
+                                    />
                                   ) : (
                                     <TextInput
                                       id={`cb-wa-del-custodian-${slot.id}`}

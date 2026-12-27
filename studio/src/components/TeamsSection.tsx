@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
-import { Button, DismissibleTag, InlineNotification, Layer, Modal, Select, SelectItem, TextInput, Tile } from '@carbon/react';
+import { Button, DismissibleTag, InlineNotification, Layer, Modal, TextInput, Tile } from '@carbon/react';
+import { DropdownField } from './DropdownField';
 import { FastTag as Tag } from './FastCarbon';
 import { Add, TrashCan } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
@@ -182,23 +183,18 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                       <Layer>
                         <div className="cb-dir-inline-form">
                           <div className="cb-dir-inline-field">
-                            <Select
+                            <DropdownField
                               id={`cb-team-add-member-${team.id}`}
                               size="sm"
                               hideLabel
-                              labelText={t('teamsAddMemberAria', { name: team.name })}
+                              label={t('teamsAddMemberAria', { name: team.name })}
                               value={selectedAddr}
                               disabled={availableHumans.length === 0}
-                              onChange={(e) => setSelectedMemberByTeam((prev) => ({ ...prev, [team.id]: e.target.value }))}
-                            >
-                              {availableHumans.length > 0 ? (
-                                availableHumans.map((h) => (
-                                  <SelectItem key={h.address} value={h.address} text={`${h.displayName} (@${parseIdentityAddress(h.address).shortAtSite})`} />
-                                ))
-                              ) : (
-                                <SelectItem value="" text={t('teamsAllHumansInTeam')} />
-                              )}
-                            </Select>
+                              onChange={(value) => setSelectedMemberByTeam((prev) => ({ ...prev, [team.id]: value }))}
+                              options={availableHumans.length > 0
+                                ? availableHumans.map((h) => [h.address, `${h.displayName} (@${parseIdentityAddress(h.address).shortAtSite})`])
+                                : [['', t('teamsAllHumansInTeam')]]}
+                            />
                           </div>
                           <Button
                             kind="tertiary"

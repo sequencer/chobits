@@ -1,0 +1,25 @@
+import { definePairs } from './common';
+
+export const PROJECT_BOARD_MESSAGES = definePairs({
+  heading: ['项目计划', 'Project plan'],
+  guidance: ['拖动卡片或编辑计划即可调整阶段。计划变更不会启动或停止智能体。', 'Drag a card or edit its plan to change stages. Planning changes never start or stop agents.'],
+  readOnly: ['项目管理员可调整阶段、优先级和负责人。', 'Project administrators can change stages, priorities and owners.'],
+  backlog: ['待安排', 'Backlog'],
+  planned: ['已计划', 'Planned'],
+  in_progress: ['进行中', 'In progress'],
+  in_review: ['评审中', 'In review'],
+  empty: ['暂无话题', 'No threads'],
+  none: ['未设优先级', 'No priority'],
+  low: ['低优先级', 'Low priority'],
+  medium: ['中优先级', 'Medium priority'],
+  high: ['高优先级', 'High priority'],
+  edit: ['编辑话题 #{iid} 的计划', 'Edit plan for thread #{iid}'],
+  stage: ['阶段', 'Stage'],
+  priority: ['优先级', 'Priority'],
+  owner: ['负责人', 'Owner'],
+  ownerHint: ['设置负责人不会邀请成员或发送提醒。', 'Choosing an owner sends no invitations or notifications.'],
+  unassigned: ['未指定负责人', 'Unassigned'],
+  saving: ['正在保存计划', 'Saving plan'],
+  failed: ['未能保存计划', 'Could not save the plan'],
+  saved: ['话题 #{iid} 已保存至「{stage}」', 'Saved thread #{iid} in {stage}'],
+});

@@ -21,6 +21,7 @@ export interface CarbonDonutBreakdownProps {
 }
 
 export interface CarbonSimpleBarChartProps {
+  formatValue?: (value: number) => string;
   title?: string;
   data: { group: string; key: string; value: number }[];
   height?: string;

@@ -53,9 +53,10 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   const [projects, setProjects] = useState<Project[]>(() => seedBootstrap.projects ?? []);
   const [threads, setThreads] = useState<Thread[]>(() => normalizedInitialThreads);
 
-  const [{ centerView, activeProjectId }, dispatchNavigation] = useReducer(navigationReducer, {
+  const [{ centerView, activeProjectId, projectSection }, dispatchNavigation] = useReducer(navigationReducer, {
     centerView: reconciledInit.centerView,
     activeProjectId: reconciledInit.projectId,
+    projectSection: reconciledInit.centerView === 'project' ? initialRoute.projectSection : undefined,
   });
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => initialRoute.settingsSection ?? 'general');
   const [activeThreadId, setActiveThreadId] = useState(reconciledInit.threadId);
@@ -152,7 +153,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     state: {
       streamReconnecting, peeringEnabled, isSiteAdmin, actionError, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
-      identities, projects, threads, centerView, activeProjectId, settingsSection, activeThreadId,
+      identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,
       foldersByThread, gitByThread, compareFileByThread, languageOverridesByThread, markdownPreviewByThread,

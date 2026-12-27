@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react';
-import { Checkbox, FormGroup, Layer, Modal, Select, SelectItem, Stack, TextArea, TextInput } from '@carbon/react';
+import { Checkbox, FormGroup, Layer, Modal, Stack, TextArea, TextInput } from '@carbon/react';
+import { DropdownField } from '../../components/DropdownField';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -86,16 +87,13 @@ const NewProjectModalBody = memo(function NewProjectModalBody() {
                       />
                       {selectedPerm !== undefined && (
                         <div className="cb-member-perm-select">
-                          <Select
+                          <DropdownField
                             id={`cb-new-project-perm-${idx}`} size="sm" hideLabel
-                            labelText={t('newProjectMemberPermAria', { address: formatVisibleAddress(identity.address) })}
+                            label={t('newProjectMemberPermAria', { address: formatVisibleAddress(identity.address) })}
                             value={selectedPerm}
-                            onChange={(e) => setMemberPermissions((p) => ({ ...p, [identity.address]: e.target.value as ProjectPermission }))}
-                          >
-                            <SelectItem value="admin" text={tc('permAdmin')} />
-                            <SelectItem value="talk" text={tc('permTalk')} />
-                            <SelectItem value="read" text={tc('permRead')} />
-                          </Select>
+                            onChange={(value) => setMemberPermissions((p) => ({ ...p, [identity.address]: value }))}
+                            options={[['admin', tc('permAdmin')], ['talk', tc('permTalk')], ['read', tc('permRead')]]}
+                          />
                         </div>
                       )}
                     </li>

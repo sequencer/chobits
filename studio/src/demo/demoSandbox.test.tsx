@@ -8,10 +8,11 @@ import {
   apiDecideExecutionHold,
   apiDeleteProject,
   apiDeleteThreadDraft,
-  apiGetTurnActivities,
   apiGetTurnFrames,
+  apiRemoveProjectMember,
   apiUpdateProject,
   apiUpdateThread,
+  apiUpdateThreadPlan,
   completeWordPrediction,
   fetchStudioBootstrap,
   mapHumanUser,
@@ -37,7 +38,7 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     server = null;
   });
 
-  it('serves full federated bootstrap with accounts, teams, peers, and replay frames through unmodified httpClient', async () => {
+  it('serves full federated bootstrap with accounts, teams, peers, and turn frames through unmodified httpClient', async () => {
     server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
     transport = installDemoTransport(server, { latencyMs: 0 });
 
@@ -52,13 +53,6 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     if (firstRun && firstRun.type === 'run' && firstRun.turnId) {
       const frames = await apiGetTurnFrames(firstRun.turnId);
       expect(frames.frames.length).toBeGreaterThan(0);
-
-      const activities = await apiGetTurnActivities(
-        firstRun.turnId,
-        firstRun.attemptId ?? 'att-1',
-        0,
-      );
-      expect(activities.activities.length).toBeGreaterThan(1);
     }
   });
 
@@ -72,6 +66,29 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect((await fetchStudioBootstrap()).threads.find((t) => t.id === closed.id)?.status).toBe('closed');
     const reopened = await apiUpdateThread('th-42', { status: 'open' });
     expect(reopened.items.at(-1)).toMatchObject({ type: 'run', status: 'cancelled' });
+  });
+
+  it('shares project plans without changing thread activity, membership or execution', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+    const getThread = async () => (await fetchStudioBootstrap()).threads.find((t) => t.id === 'th-42')!;
+    const before = await getThread();
+    const plan = { stage: 'in_review', priority: 'medium', owner: 'bob@laptop' } as const;
+    const save = () => apiUpdateThreadPlan('proj-axi', before.id, plan);
+    await expect(save()).resolves.toEqual(plan);
+    expect(await getThread()).toEqual({ ...before, plan });
+    server.setPersona('bob@laptop');
+    expect((await getThread()).plan).toEqual(plan);
+    await expect(save()).rejects.toMatchObject({ status: 403 });
+    server.setPersona('alice@laptop');
+    await expect(apiUpdateThreadPlan('proj-fed', before.id, plan)).rejects.toMatchObject({ status: 404 });
+    await apiUpdateThread(before.id, { status: 'closed' });
+    await expect(save()).rejects.toMatchObject({ status: 409 });
+    expect((await apiUpdateThread(before.id, { status: 'open' })).plan).toEqual(plan);
+    await apiRemoveProjectMember('proj-axi', plan.owner);
+    expect((await getThread()).plan).toEqual({ ...plan, owner: null });
+    await expect(save()).rejects.toMatchObject({ status: 400 });
+    expect((await apiUpdateThread(before.id, { projectId: 'proj-fed' })).plan).toBeUndefined();
   });
 
   it('streams SSE hello, agent run_frames, run_updated, and reply post_created when mentioning an agent', async () => {

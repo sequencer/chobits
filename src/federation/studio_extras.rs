@@ -2210,6 +2210,7 @@ impl FederationEngine {
             "projectId": project_id,
             "slug": slug,
             "groupName": group,
+            "group": group,
             "title": req.title,
             "body": req.body,
             "updatedAt": now,

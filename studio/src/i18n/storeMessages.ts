@@ -18,6 +18,7 @@ export const STORE_MESSAGES = definePairs({
   agentNotFound: ['未找到智能体 {address}', 'Agent {address} not found'],
   updateAgentFailed: ['更新智能体失败', 'Failed to update agent'],
   defaultProjectName: ['未命名项目', 'Untitled project'],
+  planUnavailable: ['此话题的计划已无法编辑，请刷新项目后重试。', 'You can no longer edit this plan. Refresh the project and try again.'],
   defaultProjectDesc: ['由 {owner} 管理的共享协作工作区', 'Shared collaborative workspace managed by {owner}'],
   defaultWikiGroup: ['概览与入门', 'Overview & Getting Started'],
   defaultWikiTitle: ['{name} · Wiki 首页', '{name} · Wiki Home'],

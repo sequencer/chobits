@@ -18,11 +18,11 @@ export function isValidUserId(raw: string): boolean {
   return USER_ID_PATTERN.test(raw.trim());
 }
 
-function resolveAuthTheme(): 'white' | 'g100' {
+function resolveAuthTheme(): 'g10' | 'g100' {
   if (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark') {
     return 'g100';
   }
-  return 'white';
+  return 'g10';
 }
 
 export interface BootScreenProps {

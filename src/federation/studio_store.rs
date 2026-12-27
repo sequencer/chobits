@@ -346,7 +346,7 @@ pub struct UpsertMemberReq {
 pub struct UpsertWikiPageReq {
     #[serde(default)]
     pub slug: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "group")]
     pub group_name: Option<String>,
     pub title: String,
     #[serde(default)]
@@ -2588,7 +2588,10 @@ impl FederationEngine {
                     t.summary_revision, t.summary_post_seq, t.created_at, t.updated_at,
                     tm.role AS explicit_role, COALESCE(sub.subscribed, 0) AS viewer_subscribed,
                     pm.permission AS project_role,
-                    p.creator AS project_creator
+                    p.creator AS project_creator, t.pinned, t.pinned_by, t.pinned_at,
+                    CASE WHEN plan.local_id IS NOT NULL THEN
+                        json_object('stage', plan.stage, 'priority', plan.priority, 'owner', plan.owner)
+                    END AS plan
              FROM threads t
              LEFT JOIN thread_memberships tm
                ON tm.site_id = t.site_id AND tm.home_site = t.home_site AND tm.thread_id = t.thread_id
@@ -2600,6 +2603,8 @@ impl FederationEngine {
                ON t.home_site = $1 AND p.site_id = $1 AND p.id = t.project_id
              LEFT JOIN project_members pm
                ON t.home_site = $1 AND pm.project_id = t.project_id AND lower(pm.address) = lower($4)
+             LEFT JOIN project_thread_plans plan
+               ON plan.local_id = t.local_id AND plan.project_id = p.id
              WHERE t.site_id = $1 AND t.sync_state != 'revoked'
                AND (
                  tm.membership_id IS NOT NULL
@@ -2628,7 +2633,11 @@ impl FederationEngine {
                 .try_get::<Option<String>, _>("explicit_role")?
                 .and_then(|s| ThreadRole::from_str(&s).ok());
             let mut effective = explicit_role;
+            let mut can_view_project = false;
             if home_site == self.site_id() && actor.is_human {
+                can_view_project = is_admin || r.try_get::<Option<&str>, _>("project_role")?.is_some()
+                    || r.try_get::<Option<&str>, _>("project_creator")?
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&actor_canon));
                 if is_admin {
                     effective = Some(effective.map_or(ThreadRole::Admin, |e| e.max(ThreadRole::Admin)));
                 }
@@ -2676,6 +2685,10 @@ impl FederationEngine {
                 "createdAt": r.try_get::<String, _>("created_at")?,
                 "updatedAt": r.try_get::<String, _>("updated_at")?,
                 "role": effective.unwrap_or(ThreadRole::Read).as_str(),
+                "plan": if can_view_project { r.try_get::<Option<&str>, _>("plan")?.map(parse_json).transpose()? } else { None },
+                "pinned": can_view_project && r.try_get::<bool, _>("pinned")?,
+                "pinnedAt": r.try_get::<Option<String>, _>("pinned_at")?.filter(|_| can_view_project),
+                "pinnedBy": r.try_get::<Option<String>, _>("pinned_by")?.filter(|_| can_view_project),
                 "viewerSubscribed": r.try_get::<i64, _>("viewer_subscribed")? != 0,
                 "unreadCount": unread_count,
                 "unhandledMentionSeqs": unhandled_mention_seqs,
@@ -2703,6 +2716,23 @@ impl FederationEngine {
         .bind(self.site_id())
         .fetch_one(self.db.pool())
         .await?;
+
+        let mut plan: Option<String> = None;
+        let mut can_view_project = false;
+        if tref.home_site == self.site_id()
+            && let Some(pid) = trow.try_get::<Option<&str>, _>("project_id")?
+            && self.get_project_permission_pool(pid, actor).await?.is_some()
+        {
+            can_view_project = true;
+            plan = sqlx::query_scalar(
+                "SELECT json_object('stage', stage, 'priority', priority, 'owner', owner)
+                 FROM project_thread_plans WHERE local_id = $1 AND project_id = $2",
+            )
+            .bind(&local_id)
+            .bind(pid)
+            .fetch_optional(self.db.pool())
+            .await?;
+        }
 
         let viewer_subscribed: bool = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT subscribed FROM user_thread_subscriptions
@@ -2852,6 +2882,10 @@ impl FederationEngine {
             "createdAt": trow.try_get::<String, _>("created_at")?,
             "updatedAt": trow.try_get::<String, _>("updated_at")?,
             "role": effective_role.as_str(),
+            "plan": plan.as_deref().map(parse_json).transpose()?,
+            "pinned": can_view_project && trow.try_get::<bool, _>("pinned")?,
+            "pinnedAt": trow.try_get::<Option<String>, _>("pinned_at")?.filter(|_| can_view_project),
+            "pinnedBy": trow.try_get::<Option<String>, _>("pinned_by")?.filter(|_| can_view_project),
             "viewerSubscribed": viewer_subscribed,
             "participants": participants,
             "posts": posts,
@@ -3615,6 +3649,14 @@ impl FederationEngine {
                         ));
                     }
                 }
+                sqlx::query("DELETE FROM project_thread_plans WHERE local_id = $1")
+                    .bind(&local_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("UPDATE threads SET pinned = 0, pinned_at = NULL, pinned_by = NULL WHERE local_id = $1")
+                    .bind(&local_id)
+                    .execute(&mut *tx)
+                    .await?;
                 project_id = new_proj;
                 changed_meta = true;
             }
@@ -5710,6 +5752,13 @@ impl FederationEngine {
             })
             .collect();
         let projects = self.list_projects(actor).await?;
+        let mut wiki_by_project: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for mut page in self.list_project_wiki(actor, None).await? {
+            if let Some(pid) = page["projectId"].as_str().map(str::to_owned) {
+                page["group"] = page.as_object_mut().unwrap().remove("groupName").unwrap_or_default();
+                wiki_by_project.entry(pid).or_default().push(page);
+            }
+        }
         let workers = self.build_local_worker_catalog(None).await?;
 
         let site_rows = sqlx::query(
@@ -5859,6 +5908,7 @@ impl FederationEngine {
             "sites": sites,
             "identities": identities,
             "projects": projects,
+            "wikiByProject": wiki_by_project,
             "threads": threads,
             "invitations": invitations,
             "executionHolds": holds,

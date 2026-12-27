@@ -12,6 +12,10 @@ export function sameIdentity(a?: string | null, b?: string | null): boolean {
   return pa.shortAtSite.toLowerCase() === pb.shortAtSite.toLowerCase() && pa.shortAtSite.includes('@');
 }
 
+export function isViewerSubscribed(thread: Thread, viewer: string): boolean {
+  return thread.viewerSubscribed ?? thread.participants.some((p) => sameIdentity(p.address, viewer) && p.subscribed);
+}
+
 export function getSameSiteShareTargetsHelper(identities: readonly Identity[], viewerAddress: string): Identity[] {
   const parsedViewer = parseIdentityAddress(viewerAddress);
   const viewerCanonical = parsedViewer.canonical;
@@ -78,6 +82,14 @@ export function canManageProjectHelper(project: Project, viewerAddr: string, isS
     sameIdentity(project.creator, viewerAddr) ||
     project.members.some((m) => sameIdentity(m.address, viewerAddr) && m.permission === 'admin')
   );
+}
+
+export function projectPlanOwners(project: Project, getIdentity: (address: string) => Identity | undefined): string[] {
+  const members = new Set([project.creator, ...project.members.map((m) => m.address)]);
+  return [...members].filter((address) => {
+    const identity = getIdentity(address);
+    return identity?.kind === 'human' && !identity.archived && identity.status !== 'archived';
+  });
 }
 
 export function canPinProjectThreadHelper(

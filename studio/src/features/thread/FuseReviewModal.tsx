@@ -37,7 +37,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const theme = useStudioSelector((s) => s.theme);
-  const carbonTheme = theme === 'dark' ? 'g90' : 'white';
+  const carbonTheme = theme === 'dark' ? 'g90' : 'g10';
 
   const [draftText, setDraftText] = useState('');
   const [comments, setComments] = useState<FuseReviewComment[]>([]);

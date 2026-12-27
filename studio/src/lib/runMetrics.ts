@@ -24,6 +24,7 @@ export interface RunEventStats {
   runningCount: number;
   errorCount: number;
   topTools: RunToolSummary[];
+  topToolsByTime: (RunToolSummary & { measuredDurationMs: number })[];
 }
 
 /** Parses human duration strings (`"840ms"`, `"4.2s"`, `"1m 12s"`). Returns `null` when unparseable. */
@@ -140,14 +141,17 @@ export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
     }
   }
 
-  const topTools: RunToolSummary[] = [...toolMap.entries()]
+  const tools: RunToolSummary[] = [...toolMap.entries()]
     .map(([name, st]) => ({
       name,
       count: st.count,
       errorCount: st.errorCount,
       measuredDurationMs: st.hasDur ? Math.round(st.durSum) : null,
     }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const topToolsByTime = tools
+    .filter((tool): tool is RunToolSummary & { measuredDurationMs: number } => tool.measuredDurationMs !== null)
+    .sort((a, b) => b.measuredDurationMs - a.measuredDurationMs)
     .slice(0, 8);
 
   return {
@@ -158,7 +162,8 @@ export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
     responseCount,
     runningCount,
     errorCount,
-    topTools,
+    topTools: tools.slice(0, 8),
+    topToolsByTime,
   };
 }
 

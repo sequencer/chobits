@@ -1,5 +1,8 @@
+// @vitest-environment happy-dom
+import { act, type ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { isAgentReadyToMention } from '../api/wakePlan';
 import { StudioProvider } from '../api/studioStore';
 import { I18nProvider } from '../i18n';
@@ -284,15 +287,38 @@ const BASE_BOOTSTRAP = {
   threads: [],
 };
 
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+async function mount(content: ReactNode) {
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  onTestFinished(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+  await act(async () => root.render(content));
+  return container;
+}
+
+async function openDropdown(content: ReactNode, testId: string) {
+  const container = await mount(content);
+  const trigger = container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"] [role="combobox"]`)!;
+  await act(async () => trigger.click());
+  const options = Array.from(container.querySelectorAll<HTMLElement>('[role="option"]'));
+  return { container, trigger, options };
+}
+
 describe('WorkerAccountsSection & TeamsSection', () => {
-  it('renders account slots with remainingPct meters, owner/custodian badges, 4-tier policy selector, and strict borrow button visibility', () => {
-    const html = renderToStaticMarkup(
+  it('renders account slots with remainingPct meters, owner/custodian badges, 4-tier policy selector, and strict borrow button visibility', async () => {
+    const { container, options } = await openDropdown(
       <I18nProvider>
         <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
           <WorkerAccountsSection query="" onOpenLogin={vi.fn()} />
         </StudioProvider>
       </I18nProvider>,
+      'slot-local-policy-slot-owned-team',
     );
+    const html = container.innerHTML;
 
     // Login account bar for local workers
     expect(html).toContain('data-testid="login-account-btn"');
@@ -300,15 +326,12 @@ describe('WorkerAccountsSection & TeamsSection', () => {
 
     // Owned slot: remainingPct, CarbonQuotaMeter, IconIndicator, 4-tier policy selector, team checkbox, federation policy & delegation
     expect(html).toContain('data-testid="worker-account-card-slot-owned-team"');
-    expect(html).toContain('chart-holder');
+    expect(html).toContain('cb-chart-placeholder');
     expect(html).toContain('cds--icon-indicator');
     expect(html).toContain('84%');
     expect(html).toContain('5h: 84% · 7d: 92%');
     expect(html).toContain('data-testid="slot-local-policy-slot-owned-team"');
-    expect(html).toContain('value="owner_only"');
-    expect(html).toContain('value="allow_borrow"');
-    expect(html).toContain('value="allow_team"');
-    expect(html).toContain('value="allow_global"');
+    expect(options.map((item) => item.textContent)).toEqual(['仅限本人', '允许借用审批', '允许团队共享', '允许全站共享']);
     expect(html).toContain('rtl-core');
     expect(html).toContain('data-testid="slot-external-policy-slot-owned-team"');
     expect(html).toContain('site-b');
@@ -400,8 +423,8 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
     expect(harnessSupportsApiKey('agy')).toBe(false);
   });
 
-  it('renders Step 1 IBM Security Connect split sidebar, vertical ProgressIndicator, and configuration fields', () => {
-    const html = renderToStaticMarkup(
+  it('renders Step 1 IBM Security Connect split sidebar, vertical ProgressIndicator, and configuration fields', async () => {
+    await mount(
       <I18nProvider>
         <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
           <WebCliLoginModal
@@ -413,6 +436,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
         </StudioProvider>
       </I18nProvider>,
     );
+    const html = document.body.innerHTML;
 
     expect(html).toContain('data-testid="web-cli-login-modal"');
     expect(html).toContain('data-testid="web-login-sidebar"');
@@ -424,7 +448,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
     expect(html).not.toContain('role="application"');
   });
 
-  it('renders Step 2 sanitized OAuth device-code challenge without exposing any terminal screen', () => {
+  it('renders Step 2 sanitized OAuth device-code challenge without exposing any terminal screen', async () => {
     const session: WorkerLoginSession = {
       id: 'login-1',
       workerAddress: 'codex@site-a',
@@ -447,7 +471,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
       expiresAt: '2026-12-23T00:10:00Z',
     };
 
-    const html = renderToStaticMarkup(
+    await mount(
       <I18nProvider>
         <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
           <WebCliLoginModal
@@ -459,6 +483,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
         </StudioProvider>
       </I18nProvider>,
     );
+    const html = document.body.innerHTML;
 
     expect(html).toContain('data-testid="web-cli-login-modal"');
     expect(html).toContain('cds--icon-indicator');
@@ -471,7 +496,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
     expect(html).not.toContain('role="application"');
   });
 
-  it('renders Step 3 access control view when session has committed a verified slot', () => {
+  it('renders Step 3 access control view when session has committed a verified slot', async () => {
     const session: WorkerLoginSession = {
       id: 'login-2',
       workerAddress: 'codex@site-a',
@@ -493,7 +518,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
       expiresAt: '2026-12-23T00:10:00Z',
     };
 
-    const html = renderToStaticMarkup(
+    await mount(
       <I18nProvider>
         <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
           <WebCliLoginModal
@@ -505,6 +530,7 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
         </StudioProvider>
       </I18nProvider>,
     );
+    const html = document.body.innerHTML;
 
     expect(html).toContain('data-testid="web-login-verified-slot"');
     expect(html).toContain('slot-slot-owned-team@site-a');
@@ -524,15 +550,16 @@ describe('SpawnAgentFields Account Slot Picker', () => {
     expect(matched.filter(isSlotSelectableForSpawn).map((s) => s.id)).toEqual(['slot-owned-team']);
   });
 
-  it('renders Auto-balance default with ready count and disables unavailable/unapproved slots', () => {
-    const html = renderToStaticMarkup(
+  it('renders Auto-balance default with ready count and disables unavailable/unapproved slots', async () => {
+    const onAccountSlotIdChange = vi.fn();
+    const { trigger, options } = await openDropdown(
       <I18nProvider>
         <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
           <SpawnAgentFields
             workerAddress="codex@site-a"
             onWorkerAddressChange={vi.fn()}
             accountSlotId="slot-owned-team"
-            onAccountSlotIdChange={vi.fn()}
+            onAccountSlotIdChange={onAccountSlotIdChange}
             name=""
             onNameChange={vi.fn()}
             model="gpt-5.3-codex"
@@ -542,26 +569,28 @@ describe('SpawnAgentFields Account Slot Picker', () => {
           />
         </StudioProvider>
       </I18nProvider>,
+      'agent-account-slot-select',
     );
 
-    expect(html).toContain('data-testid="agent-account-slot-select"');
-    // Auto-balance option shows 1 ready allowed slot
-    expect(html).toContain('1 个可用');
-    // Selectable slot is selected and NOT disabled
-    expect(html).toContain('value="slot-owned-team" selected=""');
-    expect(html).toContain('alice-pro · 剩余 84% · @alice');
-    // Borrowable, owner_only, and exhausted slots are disabled with concise reasons
-    expect(html).toContain('value="slot-borrowable" disabled=""');
-    expect(html).toContain('[需在目录中申请借用审批]');
-    expect(html).toContain('value="slot-owner-only" disabled=""');
-    expect(html).toContain('[仅限所有者]');
-    expect(html).toContain('value="slot-exhausted" disabled=""');
-    expect(html).toContain('[限额耗尽]');
+    expect(trigger.title).toContain('alice-pro · 剩余 84% · @alice');
+    expect(options[0]?.textContent).toContain('1 个可用');
+    expect(options[1]?.getAttribute('aria-selected')).toBe('true');
+    expect(options[1]?.getAttribute('aria-disabled')).not.toBe('true');
+    const disabled = options.filter((item) => item.getAttribute('aria-disabled') === 'true');
+    expect(disabled.map((item) => item.textContent)).toEqual([
+      expect.stringContaining('[仅限所有者]'),
+      expect.stringContaining('[需在目录中申请借用审批]'),
+      expect.stringContaining('[限额耗尽]'),
+    ]);
+    await act(async () => disabled[0]!.click());
+    expect(onAccountSlotIdChange).not.toHaveBeenCalled();
+    await act(async () => options[0]!.click());
+    expect(onAccountSlotIdChange).toHaveBeenCalledWith('');
   });
 });
 
 describe('Loading/Unavailable slots and unready agent mention gating', () => {
-  it('renders loading spinner for loading slots and error banner + Recheck button for unavailable slots', () => {
+  it('renders loading spinner for loading slots and error banner + Recheck button for unavailable slots', async () => {
     const loadingSlot: WorkerAccountSlot = {
       ...TEST_SLOTS[0]!,
       id: 'slot-loading',
@@ -598,7 +627,7 @@ describe('Loading/Unavailable slots and unready agent mention gating', () => {
     expect(acctHtml).toContain('Timed out waiting for agy interactive prompt');
     expect(acctHtml).toContain('data-testid="recheck-slot-btn-slot-unavailable"');
 
-    const spawnHtml = renderToStaticMarkup(
+    const { options } = await openDropdown(
       <I18nProvider>
         <StudioProvider initialBootstrap={bootstrap}>
           <SpawnAgentFields
@@ -615,12 +644,13 @@ describe('Loading/Unavailable slots and unready agent mention gating', () => {
           />
         </StudioProvider>
       </I18nProvider>,
+      'agent-account-slot-select',
     );
-
-    expect(spawnHtml).toContain('value="slot-loading" disabled=""');
-    expect(spawnHtml).toContain('[正在加载模型与额度]');
-    expect(spawnHtml).toContain('value="slot-unavailable" disabled=""');
-    expect(spawnHtml).toContain('[不可用]');
+    const disabled = options.filter((item) => item.getAttribute('aria-disabled') === 'true');
+    expect(disabled.map((item) => item.textContent)).toEqual([
+      expect.stringContaining('[正在加载模型与额度]'),
+      expect.stringContaining('[不可用]'),
+    ]);
   });
 
   it('blocks unready agents from being mentioned via isAgentReadyToMention', () => {

@@ -1,16 +1,17 @@
-import type { CenterViewMode, RightPanelMode, SettingsSection, Thread } from '../types/models';
+import { isUncategorizedProjectId } from '../types/models';
+import type { ProjectSection, CenterViewMode, RightPanelMode, SettingsSection, Thread } from '../types/models';
 
 export interface StudioLocationLike { pathname: string; search: string; hash: string; }
 
 export interface ParsedStudioRoute {
   centerView: CenterViewMode; threadRef: string | null; projectId: string | null; wikiSlug: string | null;
-  settingsSection?: SettingsSection; rightPanelOpen?: boolean; rightPanelMode?: RightPanelMode;
+  projectSection?: ProjectSection; settingsSection?: SettingsSection; rightPanelOpen?: boolean; rightPanelMode?: RightPanelMode;
   fileBrowserOpen?: boolean; editorFile?: string | null; postSeq?: number; focusSeq?: number;
 }
 
 export interface StudioUrlState {
   centerView: CenterViewMode; threadId: string | null; projectId: string | null; wikiSlug: string | null;
-  settingsSection?: SettingsSection; rightPanelOpen: boolean; rightPanelMode: RightPanelMode;
+  projectSection?: ProjectSection; settingsSection?: SettingsSection; rightPanelOpen: boolean; rightPanelMode: RightPanelMode;
   fileBrowserOpen: boolean; activeEditorFile?: string | null; scrollPostSeq?: number; focusPostSeq?: number;
 }
 
@@ -110,6 +111,10 @@ export function parseStudioLocation(
   }
   if (head === 'projects' && s1) {
     if (s2 === 'wiki') return route('project-wiki', { projectId: s1, wikiSlug: s3 ?? null });
+    if (segments.length === 3 && (s2 === 'threads' || s2 === 'board' || s2 === 'settings')) {
+      if (isUncategorizedProjectId(s1) && s2 !== 'threads') return route('project', { projectId: s1 });
+      return route('project', { projectId: s1, projectSection: s2 });
+    }
     if (segments.length === 2) return route('project', { projectId: s1 });
   }
   if ((head === 'threads' || head === 't') && s1) {
@@ -160,7 +165,7 @@ export function buildStudioUrl(input: StudioUrlState, options?: { basePath?: str
     case 'wiki': return withBasePath('/wiki', base);
     case 'cronjobs': return withBasePath('/cronjobs', base);
     case 'settings': return withBasePath(SETTINGS_PATHS[input.settingsSection ?? 'general'] ?? '/settings', base);
-    case 'project': return withBasePath(input.projectId ? `/projects/${encodeURIComponent(input.projectId)}` : '/', base);
+    case 'project': return withBasePath(input.projectId ? `/projects/${encodeURIComponent(input.projectId)}${input.projectSection ? '/' + input.projectSection : ''}` : '/', base);
     case 'project-wiki':
       return withBasePath(input.projectId ? `/projects/${encodeURIComponent(input.projectId)}/wiki${input.wikiSlug ? `/${encodeURIComponent(input.wikiSlug)}` : ''}` : '/', base);
     case 'thread': {

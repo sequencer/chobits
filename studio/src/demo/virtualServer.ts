@@ -1,13 +1,14 @@
 import type {
-  ActivityPage, BorrowWorkerAccountResponse, HoldDecisionRequest, StartWorkerLoginSessionInput,
+  BorrowWorkerAccountResponse, HoldDecisionRequest, StartWorkerLoginSessionInput,
   SubmitWorkerLoginInput, TurnFramesResponse, UpdateWorkerAccountSlotPatch,
 } from '../api/httpClient';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
+import { canManageProjectHelper, projectPlanOwners } from '../api/studioPermissions';
 import { COMMON_MESSAGES } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import {
-  normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Attachment, type Cronjob,
+  isThreadPlan, normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Attachment, type Cronjob,
   type CronjobPollCondition, type CronjobRun, type DecideSpawnRequestInput, type ExecutionGateHold, type FuseReviewComment, type Identity, type NewThreadDraft,
   type ThreadInvitation, type ThreadRole,
   type Project, type ProjectColorKey, type ProjectIconKey, type ProjectPermission, type ProjectWikiPage,
@@ -250,7 +251,7 @@ export class DemoVirtualServer {
       `已完成对 **#${triggeredBySeq}**（${cleanExcerpt ? `“${cleanExcerpt}”` : '当前任务'}）的核查与回归验证：`, '',
       `- **工作区产物：** 已复核 \`${firstFile}\` 的状态机边界与不变量约束，无组合逻辑环路残留。`,
       `- **执行引擎：** \`${agent?.harness ?? 'codex'}\` · 模型 \`${agent?.model ?? 'gpt-5.3-codex'}\`（站点 \`${agent?.site ?? 'laptop'}\`）。`,
-      `- **回归结果：** 关联测试套件全部通过，可在右侧 **Editor** 对比变更或在 **Runs / DevTools** 查看完整帧回放。${steerNote}`,
+      `- **回归结果：** 关联测试套件全部通过，可在右侧 **Editor** 对比变更或在 **DevTools** 查看运行帧。${steerNote}`,
     ].join('\n');
     Object.assign(run, {
       status: 'completed', deliveryStage: undefined, turnStatus: 'completed', attemptStatus: 'completed',
@@ -366,6 +367,20 @@ export class DemoVirtualServer {
     }
     const project = sub[0] ? this.state.projects.find((p) => p.id === sub[0]) : undefined;
     if (!project) return err(404, 'Project not found');
+    if (method === 'PUT' && sub.length === 4 && sub[1] === 'threads' && sub[3] === 'plan') {
+      const { viewer, preferencesByViewer } = this.state;
+      const unavailable = tStore(preferencesByViewer[viewer]?.locale ?? 'zh-CN', 'planUnavailable');
+      if (!canManageProjectHelper(project, viewer, isDemoViewerSiteAdmin(viewer))) return err(403, unavailable);
+      const thread = this.findThread(sub[2]);
+      if (!thread || thread.projectId !== project.id) return err(404, unavailable);
+      if (thread.status === 'closed') return err(409, unavailable);
+      if (!isThreadPlan(body) || (body.owner !== null && !projectPlanOwners(project, this.findIdentity).includes(body.owner))) {
+        return err(400, unavailable);
+      }
+      thread.plan = { stage: body.stage, priority: body.priority, owner: body.owner };
+      this.emitSse('project_updated', { projectId: project.id });
+      return ok(thread.plan);
+    }
     if (sub.length === 1 && method === 'PATCH') {
       if (typeof body.name === 'string') project.name = body.name; if (typeof body.description === 'string') project.description = body.description;
       if (body.status === 'active' || body.status === 'archived') project.status = body.status;
@@ -376,7 +391,7 @@ export class DemoVirtualServer {
     if (sub.length === 1 && method === 'DELETE') {
       if (!isDemoViewerSiteAdmin(this.state.viewer) && !sameDemoIdentity(project.creator, this.state.viewer)) return err(403, 'Only project creator or site_admin may delete a project');
       this.state.projects = this.state.projects.filter((p) => p.id !== project.id); delete this.state.wikiByProject[project.id];
-      this.state.threads = this.state.threads.map((t) => t.projectId === project.id ? { ...t, projectId: null, pinned: false, pinnedAt: undefined, pinnedBy: undefined } : t);
+      this.state.threads = this.state.threads.map((t) => t.projectId === project.id ? { ...t, projectId: null, plan: undefined, pinned: false, pinnedAt: undefined, pinnedBy: undefined } : t);
       for (const [k, drafts] of Object.entries(this.state.userThreadDraftsByViewer)) this.state.userThreadDraftsByViewer[k] = drafts.map((d) => (d.projectId === project.id ? { ...d, projectId: null } : d));
       return this.persistNoContent();
     }
@@ -387,7 +402,13 @@ export class DemoVirtualServer {
         return this.persistOk(project);
       }
       if (sub[2] && method === 'PATCH') { project.members = project.members.map((m) => (sameDemoIdentity(m.address, sub[2]) ? { ...m, permission: (body.permission as ProjectPermission) ?? 'talk' } : m)); return this.persistOk(project); }
-      if (sub[2] && method === 'DELETE') { project.members = project.members.filter((m) => !sameDemoIdentity(m.address, sub[2])); return this.persistNoContent(); }
+      if (sub[2] && method === 'DELETE') {
+        project.members = project.members.filter((m) => !sameDemoIdentity(m.address, sub[2]));
+        for (const thread of this.state.threads) {
+          if (thread.projectId === project.id && thread.plan && sameDemoIdentity(thread.plan.owner, sub[2])) thread.plan.owner = null;
+        }
+        return this.persistNoContent();
+      }
     }
     if (sub[1] === 'wiki') {
       const pages = this.state.wikiByProject[project.id] ?? [];
@@ -409,14 +430,6 @@ export class DemoVirtualServer {
     if (action === 'frames') {
       const frames = (run.rawFrames ?? []).filter((f) => f.frameSeq > afterSeq).map((f) => ({ frame_seq: f.frameSeq, raw_json: f.rawJson, created_at: f.createdAt }));
       return ok({ turn_id: turnId, attempt_id: run.attemptId ?? null, last_frame_seq: run.lastFrameSeq ?? frames.length, frames } satisfies TurnFramesResponse);
-    }
-    if (action === 'activities') {
-      const all: ActivityPage['activities'] = [
-        { activity_seq: 1, event: { kind: 'run' as const, status: 'running' as const, time: run.startedAt } },
-        ...run.events.map((ev, i) => ({ activity_seq: i + 2, event: ev })),
-        ...(run.status !== 'running' ? [{ activity_seq: run.events.length + 2, event: { kind: 'run' as const, status: run.status, time: run.finishedAt ?? run.startedAt } }] : []),
-      ];
-      return ok({ turn_id: turnId, attempt_id: parsedUrl.searchParams.get('attempt_id') ?? run.attemptId ?? 'att-1', activities: all.filter((a) => a.activity_seq > afterSeq), has_more: false } satisfies ActivityPage);
     }
     return ok();
   }
@@ -454,7 +467,16 @@ export class DemoVirtualServer {
     if (sub.length === 1 && method === 'PATCH') {
       if (body.status === 'closed' && thread.status === 'open') this.cancelThreadWork(thread);
       if (body.status === 'open' || body.status === 'closed') thread.status = body.status;
-      if ('projectId' in body) thread.projectId = (body.projectId as string) || null;
+      if ('projectId' in body) {
+        const destination = (body.projectId as string) || null;
+        if (thread.projectId !== destination) {
+          delete thread.plan;
+          thread.pinned = false;
+          delete thread.pinnedAt;
+          delete thread.pinnedBy;
+        }
+        thread.projectId = destination;
+      }
       if (typeof body.title === 'string') thread.title = body.title;
       thread.updatedAt = nowShortClock();
       this.emitSse('thread_updated', { thread }, thread.id);

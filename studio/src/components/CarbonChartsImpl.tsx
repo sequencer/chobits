@@ -1,5 +1,5 @@
 import '@carbon/charts-react/styles.css';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   ChartTheme,
   DonutChart as RawDonutChart,
@@ -46,7 +46,10 @@ function withChartCleanup<T extends abstract new (...args: never[]) => CarbonBas
         if (listener) origAdd.call(this, type, listener, opts);
       } as typeof document.addEventListener;
       try {
-        return super.createChart(el, data, options);
+        // Carbon removes its holder on destroy. Keep React's node intact for
+        // Strict Mode remounts and for unmounting a chart as live data changes.
+        const holder = el.appendChild(document.createElement('div'));
+        return super.createChart(holder, data, options);
       } finally {
         document.addEventListener = origAdd;
       }
@@ -143,38 +146,65 @@ export function CarbonDonutBreakdownImpl({
 export function CarbonSimpleBarChartImpl({
   title,
   data,
+  formatValue,
   height = '180px',
   horizontal = false,
 }: CarbonSimpleBarChartProps) {
   const chartTheme = useCarbonChartTheme();
-  const valueAxis = useMemo(() => {
-    const allIntegers = data.every((d) => Number.isInteger(d.value));
-    const maxVal = data.reduce((m, d) => Math.max(m, d.value), 0);
-    if (allIntegers && maxVal > 0 && maxVal <= 6) {
-      return {
-        mapsTo: 'value',
-        domain: [0, maxVal] as [number, number],
-        ticks: { values: Array.from({ length: maxVal + 1 }, (_, i) => i) },
-      };
-    }
-    return { mapsTo: 'value' };
-  }, [data]);
-  const options = useMemo<BarChartOptions>(
-    () => ({
+  const ref = useRef<RawSimpleBarChart>(null);
+  // Carbon's internal observer stays attached after destroy. Disconnect ours
+  // when switching runs and ignore height changes caused by the chart itself.
+  useEffect(() => {
+    const element = ref.current?.chartRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    let width = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === element.clientWidth) return;
+      width = element.clientWidth;
+      ref.current?.chart?.update(false);
+    });
+    // A dropdown can mount the chart during a resize notification.
+    const frame = requestAnimationFrame(() => observer.observe(element));
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, []);
+  const options = useMemo<BarChartOptions>(() => {
+    const max = data.reduce((m, d) => Math.max(m, d.value), 0);
+    const smallIntegers = max > 0 && max <= 6 && data.every((d) => Number.isInteger(d.value));
+    const values = smallIntegers && !formatValue ? Array.from({ length: max + 1 }, (_, i) => i) : undefined;
+    const valueAxis = {
+      mapsTo: 'value',
+      domain: values ? [0, max] : undefined,
+      ticks: {
+        values,
+        number: horizontal ? 3 : undefined,
+        formatter: formatValue ? (tick: number | Date) => formatValue(Number(tick)) : undefined,
+      },
+    };
+    const labels = { mapsTo: 'key', scaleType: ScaleTypes.LABELS };
+    return {
       title,
       theme: chartTheme,
-      resizable: true,
+      resizable: false,
       height,
       toolbar: { enabled: false },
       legend: { enabled: false },
-      axes: horizontal
-        ? { left: { mapsTo: 'key', scaleType: ScaleTypes.LABELS }, bottom: valueAxis }
-        : { bottom: { mapsTo: 'key', scaleType: ScaleTypes.LABELS }, left: valueAxis },
-    }),
-    [chartTheme, height, horizontal, title, valueAxis],
-  );
+      tooltip: {
+        customHTML: (_, fallback, datum) => {
+          if (typeof datum?.value !== 'number' || !datum.key) return fallback;
+          const label = document.createElement('span');
+          label.textContent = `${datum.key} · ${formatValue ? formatValue(datum.value) : datum.value}`;
+          return label.innerHTML;
+        },
+      },
+      grid: horizontal ? { x: { numberOfTicks: values ? max : 3 }, y: { enabled: false } } : undefined,
+      axes: horizontal ? { left: labels, bottom: valueAxis } : { bottom: labels, left: valueAxis },
+    };
+  }, [chartTheme, data, formatValue, height, horizontal, title]);
   if (data.length === 0) return null;
-  return <SimpleBarChart data={data} options={options} />;
+  return <SimpleBarChart ref={ref} data={data} options={options} />;
 }
 
 export function CarbonStackedBarChartImpl({

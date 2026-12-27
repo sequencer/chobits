@@ -24,12 +24,12 @@ export function createNavigationActions({
     openGlobalWiki() { navigate({ type: 'navigate', view: 'wiki' }); setWikiDraftMode('view'); },
     openCronjobsPage() { navigate({ type: 'navigate', view: 'cronjobs' }); },
     openUserSettings(section = 'general') { setSettingsSection(section); navigate({ type: 'navigate', view: 'settings' }); },
-    openProjectDashboard(projectId) {
+    openProjectDashboard(projectId, projectSection) {
       const cur = read();
-      if (isUncategorizedProjectId(projectId)) { setWikiDraftMode('view'); navigate({ type: 'navigate', view: 'project', projectId: UNCATEGORIZED_PROJECT_ID }); return; }
+      if (isUncategorizedProjectId(projectId)) { setWikiDraftMode('view'); navigate({ type: 'navigate', view: 'project', projectId: UNCATEGORIZED_PROJECT_ID, projectSection: projectSection === 'threads' ? projectSection : undefined }); return; }
       const proj = cur.projectsById.get(projectId);
       if (!proj || !canViewProjectHelper(proj, cur.viewer, cur.isSiteAdmin)) return;
-      setWikiDraftMode('view'); navigate({ type: 'navigate', view: 'project', projectId });
+      setWikiDraftMode('view'); navigate({ type: 'navigate', view: 'project', projectId, projectSection });
     },
     openProjectWiki(projectId, slug) {
       const cur = read();

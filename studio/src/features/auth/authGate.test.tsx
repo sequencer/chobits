@@ -17,6 +17,8 @@ import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/stu
 import { StudioProvider } from '../../api/studioStore';
 import { AppErrorBoundary } from '../../components/AppErrorBoundary';
 import { I18nProvider } from '../../i18n';
+import { BrowserNotifications, setBrowserNotifications } from '../shell/BrowserNotifications';
+import { UserSettingsPage } from '../settings/UserSettingsPage';
 import type { ThreadAccessInfo } from '../../types/models';
 import {
   clearMintedSecretLeases,
@@ -282,6 +284,128 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     expect(switchBtn().textContent).toBe('switch:bob@laptop');
     expect(probeBtn().textContent).toBe('count:0');
+  });
+
+  it('requests notification permission only on opt-in and explains a blocked request', async () => {
+    class BlockedNotification {
+      static permission = 'default';
+      static requestPermission = vi.fn(async () => (BlockedNotification.permission = 'denied'));
+    }
+    vi.stubGlobal('Notification', BlockedNotification);
+    const previous = window.location.href;
+    try {
+      window.history.replaceState(null, '', '/settings');
+      root = createRoot(container);
+      await act(async () => root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={makeBootstrap('alice@laptop')}>
+            <UserSettingsPage />
+          </StudioProvider>
+        </I18nProvider>,
+      ));
+      const toggle = container.querySelector<HTMLButtonElement>('#browser-notifications')!;
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      expect(BlockedNotification.requestPermission).not.toHaveBeenCalled();
+      await act(async () => toggle.click());
+      expect(BlockedNotification.requestPermission).toHaveBeenCalledOnce();
+      expect(toggle.disabled).toBe(true);
+      expect(container.textContent).toContain('浏览器已阻止通知');
+    } finally {
+      window.history.replaceState(null, '', previous);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('notifies the opted-in viewer of new background mentions and subscribed posts once, with a link to the post', async () => {
+    const viewer = 'alice@laptop';
+    const bootstrap = makeBootstrap(viewer);
+    const thread = { ...bootstrap.threads[0]!, currentSeq: 10, viewerSubscribed: false };
+    bootstrap.threads = [thread];
+    const stream = new EventTarget();
+    class Stream {
+      addEventListener = stream.addEventListener.bind(stream);
+      close() {}
+    }
+    globalThis.EventSource = Stream as unknown as typeof EventSource;
+    const alerts: FakeNotification[] = [];
+    class FakeNotification {
+      static permission = 'granted';
+      static requestPermission = vi.fn();
+      onclick: (() => void) | null = null;
+      close = vi.fn();
+      constructor(public title: string) { alerts.push(this); }
+    }
+    vi.stubGlobal('Notification', FakeNotification);
+    const focus = vi.spyOn(window, 'focus').mockImplementation(() => {});
+    const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    globalThis.fetch = vi.fn(async () => Response.json({}));
+    function Target() {
+      const destination = useStudioSelector((s) => `${s.activeThreadId}#${s.scrollTargetSeq?.seq}`);
+      return <output>{destination}</output>;
+    }
+    const update = async (seq: number, mention = false, subscribed = false, author = 'bob@laptop') => {
+      const post = { type: 'post', seq, author, unreadFor: [viewer], unhandledMentionFor: mention ? [viewer] : [] };
+      const next = { ...thread, currentSeq: seq, items: [post], viewerSubscribed: subscribed };
+      await act(async () => {
+        const data = JSON.stringify({ threadId: thread.id, payload: { thread: next } });
+        stream.dispatchEvent(new MessageEvent('post_created', { data }));
+      });
+    };
+    const updateSummary = async (id: string, createdAt: string, status = 'open') => {
+      const summary = { ...thread, id, status, createdAt, detailLoaded: false, currentSeq: 1, items: [], unhandledMentionSeqs: [1] };
+      const post = { seq: 1, author: 'carol@idc', unreadFor: [viewer], unhandledMentionFor: [viewer] };
+      globalThis.fetch = vi.fn(async () => Response.json({ ...summary, detailLoaded: true, items: undefined, posts: [post] }));
+      await act(async () => {
+        const data = JSON.stringify({ threadId: id, payload: { thread: summary } });
+        stream.dispatchEvent(new MessageEvent('thread_updated', { data }));
+      });
+    };
+    try {
+      root = createRoot(container);
+      await act(async () => root!.render(
+        <I18nProvider>
+          <StudioProvider session={{ viewer, bootstrap, sessionKey: viewer, isSiteAdmin: false }}>
+            <BrowserNotifications /><Target />
+          </StudioProvider>
+        </I18nProvider>,
+      ));
+      await update(11, true);
+      await act(async () => { await setBrowserNotifications(viewer, true); });
+      await update(11, true);
+      await update(12);
+      await update(13, true, true, viewer);
+      focused.mockReturnValue(true);
+      await update(14, true);
+      focused.mockReturnValue(false);
+      expect(alerts).toHaveLength(0);
+      await update(15, true);
+      await update(14, true);
+      await update(15, true);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]!.title).toContain('bob@laptop');
+      await act(async () => alerts[0]!.onclick!());
+      expect(focus).toHaveBeenCalledOnce();
+      expect(container.textContent).toBe(`${thread.id}#15`);
+      await update(16, false, true);
+      expect(alerts).toHaveLength(2);
+      await updateSummary('old', '2020-01-01T00:00:00Z');
+      expect(alerts).toHaveLength(2);
+      const createdAt = new Date().toISOString();
+      await updateSummary('new', createdAt);
+      expect(alerts).toHaveLength(3);
+      expect(alerts[2]!.title).toContain('carol@idc');
+      await updateSummary('new', createdAt, 'closed');
+      expect(alerts[2]!.close).toHaveBeenCalledOnce();
+      await updateSummary('new', createdAt);
+      expect(alerts).toHaveLength(3);
+      await act(async () => { await setBrowserNotifications(viewer, false); });
+      expect(alerts[1]!.close).toHaveBeenCalledOnce();
+      await update(17, true);
+      expect(alerts).toHaveLength(3);
+    } finally {
+      await act(async () => { await setBrowserNotifications(viewer, false); });
+      vi.unstubAllGlobals();
+    }
   });
 
   it('throws when StudioProvider is rendered without session or initialBootstrap', () => {
