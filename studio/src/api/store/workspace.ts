@@ -1,12 +1,14 @@
 import { parseFileLink } from '../../files/paths';
 import { nowTime } from '../studioHelpers';
 import { remapPath } from '../editorTabs';
+import { tStore } from '../../i18n/storeMessages';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
+import type { WorkspaceFile } from '../../types/models';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'handleMutationFailure' | 'reportError' | 'loadThreadWorkspace' | 'showThread'
+  | 'connected' | 'loc' | 'handleMutationFailure' | 'reportError' | 'loadThreadWorkspace' | 'showThread'
   | 'withCanTalk' | 'setRightPanelOpen' | 'setRightPanelMode' | 'setFileBrowserOpenState' | 'dispatchTabs'
   | 'setFilesByThread' | 'setFoldersByThread' | 'setGitByThread' | 'setCompareFileByThread'
   | 'setLanguageOverridesByThread' | 'setMarkdownPreviewByThread' | 'setRevealFileRequest'
@@ -26,12 +28,18 @@ type Actions = Pick<StudioApi,
 >;
 
 export function createWorkspaceActions({
-  read, connected, handleMutationFailure, reportError, loadThreadWorkspace, showThread, withCanTalk,
+  read, connected, loc, handleMutationFailure, reportError, loadThreadWorkspace, showThread, withCanTalk,
   setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState, dispatchTabs, setFilesByThread,
   setFoldersByThread, setGitByThread, setCompareFileByThread, setLanguageOverridesByThread,
   setMarkdownPreviewByThread, setRevealFileRequest, setEditorWordWrapState, setCompareSideBySideState,
 }: Dependencies): Actions {
   const stripSlashes = (p: string) => p.trim().replace(/^\/+|\/+$/g, '');
+  const saves = new Set<string>();
+  const saveKey = (threadId: string, path: string) => `${threadId}\0${path}`;
+  const refreshAfterFailure = (threadId: string, err: unknown) => {
+    handleMutationFailure(err, { reconcile: false });
+    void loadThreadWorkspace(threadId, true);
+  };
 
   const actions: Actions = {
     loadThreadWorkspace,
@@ -96,34 +104,36 @@ export function createWorkspaceActions({
     saveWorkspaceFile(threadId, filePath) {
       if (!withCanTalk(threadId)) return;
       const target = (read().filesByThread[threadId] ?? []).find((f) => f.path === filePath);
-      if (!target) return;
-      const previousSaved = target.savedContent;
-      const updatedAt = nowTime();
-      setFilesByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).map((f) => (f.path === filePath ? { ...f, savedContent: f.content, updatedAt } : f)) }));
-      if (connected) {
-        void api.apiPutWorkspaceFile(threadId, filePath, target.content, target.etag ? { ifMatch: target.etag, expectedVersion: target.etag } : undefined)
-          .then((srv) => {
-            if (srv?.etag) {
-              setFilesByThread((prev) => ({
-                ...prev,
-                [threadId]: (prev[threadId] ?? []).map((f) => (f.path === filePath ? { ...f, etag: srv.etag } : f)),
-              }));
-            }
-            return loadThreadWorkspace(threadId, true);
-          })
-          .catch((err) => {
-            if (err instanceof api.ApiError && err.status === 409) {
-              setFilesByThread((prev) => ({
-                ...prev,
-                [threadId]: (prev[threadId] ?? []).map((f) => (f.path === filePath ? { ...f, savedContent: previousSaved } : f)),
-              }));
-              reportError(`Conflict saving ${filePath}: file was modified on disk (409). Reloaded latest version.`);
-              void loadThreadWorkspace(threadId, true);
-              return;
-            }
-            handleMutationFailure(err);
-          });
+      if (!target || target.content === target.savedContent) return;
+      const key = saveKey(threadId, filePath);
+      if (saves.has(key)) return;
+      if (!connected) {
+        setFilesByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).map((f) => f.path === filePath ? { ...f, savedContent: target.content, updatedAt: nowTime() } : f) }));
+        return;
       }
+      const updateSavedVersion = (serverFile: typeof target) => {
+        setFilesByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).map((f) => f.path === filePath ? { ...serverFile, content: f.content } : f) }));
+      };
+      saves.add(key);
+      void (async () => {
+        try {
+          if (!target.etag) {
+            updateSavedVersion(await api.apiGetWorkspaceFile(threadId, filePath));
+            reportError(tStore(loc(), 'workspaceVersionChanged', { path: filePath }));
+            return;
+          }
+          updateSavedVersion(await api.apiPutWorkspaceFile(threadId, filePath, target.content, { ifMatch: target.etag }));
+        } catch (err) {
+          // A failed request can still have written the file. Keep the editor's draft and check disk.
+          const latest = await api.apiGetWorkspaceFile(threadId, filePath).catch(() => undefined);
+          if (latest) updateSavedVersion(latest);
+          if (err instanceof api.ApiError && err.status === 409) reportError(tStore(loc(), 'workspaceVersionChanged', { path: filePath }));
+          else handleMutationFailure(err, { reconcile: false });
+        } finally {
+          saves.delete(key);
+          void loadThreadWorkspace(threadId, true);
+        }
+      })();
     },
     createWorkspaceFile(threadId, filePath, initialContent) {
       const clean = stripSlashes(filePath);
@@ -132,25 +142,29 @@ export function createWorkspaceActions({
       if (!exists) {
         const content = initialContent ?? '';
         const updatedAt = nowTime();
-        setFilesByThread((prev) => ({ ...prev, [threadId]: [...(prev[threadId] ?? []), { path: clean, content, savedContent: content, updatedAt }] }));
+        const addFile = (file: WorkspaceFile) => {
+          setFilesByThread((prev) => ({ ...prev, [threadId]: [...(prev[threadId] ?? []).filter((f) => f.path !== clean), file] }));
+          actions.openWorkspaceFile(threadId, clean, { preview: false });
+        };
         if (connected) {
-          void api.apiPutWorkspaceFile(threadId, clean, content)
-            .then(() => loadThreadWorkspace(threadId, true))
-            .catch((err) => handleMutationFailure(err));
-        }
+          void api.apiPutWorkspaceFile(threadId, clean, content, { createOnly: true })
+            .then((file) => { addFile(file); return loadThreadWorkspace(threadId, true); })
+            .catch((err) => refreshAfterFailure(threadId, err));
+        } else addFile({ path: clean, content, savedContent: content, updatedAt });
+      } else {
+        actions.openWorkspaceFile(threadId, clean, { preview: false });
       }
-      actions.openWorkspaceFile(threadId, clean, { preview: false });
       return !exists;
     },
     createWorkspaceFolder(threadId, folderPath) {
       const clean = stripSlashes(folderPath);
       if (!withCanTalk(threadId) || !clean) return false;
-      setFoldersByThread((prev) => { const list = prev[threadId] ?? []; return list.includes(clean) ? prev : { ...prev, [threadId]: [...list, clean] }; });
+      const addFolder = () => setFoldersByThread((prev) => { const list = prev[threadId] ?? []; return list.includes(clean) ? prev : { ...prev, [threadId]: [...list, clean] }; });
       if (connected) {
         void api.apiCreateWorkspaceFolder(threadId, clean)
-          .then(() => loadThreadWorkspace(threadId, true))
-          .catch((err) => handleMutationFailure(err));
-      }
+          .then(() => { addFolder(); return loadThreadWorkspace(threadId, true); })
+          .catch((err) => refreshAfterFailure(threadId, err));
+      } else addFolder();
       return true;
     },
     renameWorkspaceEntry(threadId, fromPath, toPath) {
@@ -160,25 +174,28 @@ export function createWorkspaceActions({
       const existingFiles = read().filesByThread[threadId] ?? [];
       if (existingFiles.some((f) => f.path === to || (f.path.startsWith(`${to}/`) && !f.path.startsWith(`${from}/`)))) return false;
       const remap = (path: string) => remapPath(path, from, to);
+      if (existingFiles.some((file) => remap(file.path) !== file.path && saves.has(saveKey(threadId, file.path)))) return false;
       const updatedAt = nowTime();
-      setFilesByThread((p) => ({ ...p, [threadId]: (p[threadId] ?? []).map((f) => { const n = remap(f.path); return n === f.path ? f : { ...f, path: n, updatedAt }; }) }));
-      setFoldersByThread((p) => (p[threadId]?.length ? { ...p, [threadId]: p[threadId]!.map(remap) } : p));
-      setGitByThread((p) => {
-        const repo = p[threadId];
-        if (!repo) return p;
-        const nextRenamed = { ...(repo.renamedFrom ?? {}) };
-        for (const f of existingFiles) {
-          const n = remap(f.path);
-          if (n !== f.path) { const orig = nextRenamed[f.path] ?? (repo.headFiles[f.path] !== undefined ? f.path : undefined); delete nextRenamed[f.path]; if (orig && orig !== n) nextRenamed[n] = orig; }
-        }
-        return { ...p, [threadId]: { ...repo, renamedFrom: nextRenamed } };
-      });
-      dispatchTabs({ type: 'rename', threadId, from, to });
+      const applyRename = () => {
+        setFilesByThread((p) => ({ ...p, [threadId]: (p[threadId] ?? []).map((f) => { const n = remap(f.path); return n === f.path ? f : { ...f, path: n, updatedAt }; }) }));
+        setFoldersByThread((p) => (p[threadId]?.length ? { ...p, [threadId]: p[threadId]!.map(remap) } : p));
+        setGitByThread((p) => {
+          const repo = p[threadId];
+          if (!repo) return p;
+          const nextRenamed = { ...(repo.renamedFrom ?? {}) };
+          for (const f of existingFiles) {
+            const n = remap(f.path);
+            if (n !== f.path) { const orig = nextRenamed[f.path] ?? (repo.headFiles[f.path] !== undefined ? f.path : undefined); delete nextRenamed[f.path]; if (orig && orig !== n) nextRenamed[n] = orig; }
+          }
+          return { ...p, [threadId]: { ...repo, renamedFrom: nextRenamed } };
+        });
+        dispatchTabs({ type: 'rename', threadId, from, to });
+      };
       if (connected) {
         void api.apiRenameWorkspaceEntry(threadId, from, to)
-          .then(() => loadThreadWorkspace(threadId, true))
-          .catch((err) => handleMutationFailure(err));
-      }
+          .then(() => { applyRename(); return loadThreadWorkspace(threadId, true); })
+          .catch((err) => refreshAfterFailure(threadId, err));
+      } else applyRename();
       return true;
     },
     deleteWorkspaceEntries(threadId, paths) {
@@ -186,14 +203,17 @@ export function createWorkspaceActions({
       if (!withCanTalk(threadId) || !targets.length) return false;
       const matches = (c: string) => targets.some((t) => c === t || c.startsWith(`${t}/`));
       const removed = (read().filesByThread[threadId] ?? []).filter((f) => matches(f.path)).map((f) => f.path);
-      setFilesByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((f) => !matches(f.path)) }));
-      setFoldersByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((d) => !matches(d)) }));
-      if (removed.length) actions.closeEditorTabs(threadId, removed);
+      if (removed.some((path) => saves.has(saveKey(threadId, path)))) return false;
+      const applyDeletion = () => {
+        setFilesByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((f) => !matches(f.path)) }));
+        setFoldersByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((d) => !matches(d)) }));
+        if (removed.length) actions.closeEditorTabs(threadId, removed);
+      };
       if (connected) {
         void api.apiDeleteWorkspaceEntries(threadId, targets)
-          .then(() => loadThreadWorkspace(threadId, true))
-          .catch((err) => handleMutationFailure(err));
-      }
+          .then(() => { applyDeletion(); return loadThreadWorkspace(threadId, true); })
+          .catch((err) => refreshAfterFailure(threadId, err));
+      } else applyDeletion();
       return true;
     },
     setEditorWordWrap(wrap) {

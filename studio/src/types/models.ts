@@ -53,8 +53,8 @@ export interface PendingThreadSubmission {
 }
 
 export interface SiteInfo {
-  id: string; label: string; trustDomain: string; subnet: string; endpoint?: string; transport: string;
-  status: 'online' | 'degraded' | 'offline';
+  id: string; label: string; trustDomain?: string | null; subnet?: string; endpoint?: string; transport?: string | null; isLocal?: boolean;
+  status: 'online' | 'degraded' | 'offline' | 'unknown';
 }
 
 export interface Identity {
@@ -62,7 +62,7 @@ export interface Identity {
   harness?: string; model?: string; contextWindow?: number; sandboxMode?: string; reasoningEffort?: string;
   status: 'online' | 'idle' | 'busy' | 'offline' | 'archived';
   workerAddress?: string; accountSlotId?: string; workspaceId?: string; permissionPolicyVersion?: number;
-  creator?: string; archived?: boolean; archivedAt?: string;
+  creator?: string; archived?: boolean; archivedAt?: string; canManage?: boolean; canRename?: boolean;
   originThreadId?: string; originThreadIid?: number; originThreadTitle?: string;
   readyToMention?: boolean; readinessState?: 'ready' | 'loading' | 'unavailable'; readinessReason?: string;
   slotHealth?: SlotHealth; slotRemainingPct?: number;
@@ -76,11 +76,11 @@ export interface WorkerResource {
   id: string; address: string; name: string; site: string; harness: string;
   defaultModel?: string | null; models?: WorkerModelOption[]; modelsLoading?: boolean;
   permission?: AgentPermission | string; allowedPermissions?: AgentPermission[];
-  status: 'online' | 'idle' | 'offline'; description: string; owners: string[]; sharable: boolean;
+  status: 'online' | 'idle' | 'offline' | 'unknown'; description?: string; owners: string[]; sharable?: boolean; isLocal?: boolean;
 }
 
 export interface ApprovalHistoryItem {
-  id: string; holdId: string; threadId?: string; threadIid?: number; threadTitle?: string;
+  id: string; holdId: string; homeSite?: string; threadId?: string; threadIid?: number; threadTitle?: string;
   resourceAddress: string; requesterAddress: string; approverAddress: string;
   decision: 'approved' | 'rejected'; policyApplied?: string; reason?: string; createdAt: string;
 }
@@ -139,7 +139,7 @@ export interface ThreadEventItem {
 }
 
 export interface RunUsageMetrics {
-  inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningTokens: number;
+  inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningTokens?: number;
   contextUsedTokens?: number; contextLimitTokens?: number; costUsd?: number;
 }
 
@@ -153,7 +153,7 @@ export interface ThreadRunItem {
   turnStatus?: string; attemptStatus?: string; workerId?: string; harness?: string; sessionId?: string;
   lastCheckpointSeq?: number; startedAt: string; claimedAt?: string; finishedAt?: string;
   leaseExpiresAt?: string; cancelRequestedAt?: string; duration: string; summary: string; streamPreview?: string;
-  events: RunToolEvent[]; producedPostSeq?: number; lastFrameSeq?: number; rawFrames?: ThreadRunFrame[];
+  events: RunToolEvent[]; lastActivitySeq?: number; producedPostSeq?: number; lastFrameSeq?: number; rawFrames?: ThreadRunFrame[];
   usage?: RunUsageMetrics;
 }
 
@@ -212,6 +212,9 @@ export interface Thread {
   viewerSubscribed?: boolean;
   unreadCount?: number;
   unhandledMentionSeqs?: number[];
+  unhandledMentions?: ThreadPostItem[];
+  runningAgents?: string[];
+  postCount?: number;
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;
   summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
   summaryPostSeq?: number; summaryRevision?: number;
@@ -240,6 +243,7 @@ export interface ProjectWikiPage {
 }
 
 export interface ExecutionGateHold {
+  accountBorrow?: boolean;
   id: string;
   wakeId: string;
   homeSite: string;
@@ -301,7 +305,6 @@ export interface AgentSpawnRequest {
 export interface DecideSpawnRequestInput {
   action: 'approve' | 'reject';
   workerAddress?: string;
-  accountSlotId?: string;
   name?: string;
   model?: string;
   reasoningEffort?: string;
@@ -368,6 +371,7 @@ export interface ThreadAccessInfo {
 }
 
 export interface NewThreadDraft {
+  spawnAgent?: SpawnAgentInput | null;
   id: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; updatedAt: string;
 }
 

@@ -338,27 +338,11 @@ const PostAttachments = memo(function PostAttachments({ post, displayBody, threa
               {att.baseCommit && <Tag size="sm" type="teal">{t('snapshotBaseCommitLabel', { commit: att.baseCommit.slice(0, 7) })}</Tag>}
             </>
           );
-          if (att.isText) {
+          if (att.isText && !blobUrl) {
             return (
-              <span key={att.uri} className="cb-inline-flex">
-                <button type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
-                  <Code size={14} aria-hidden="true" />{label}
-                </button>
-                {blobUrl && (
-                  <a
-                    href={blobUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    download={att.name}
-                    className="gl-att-chip"
-                    title={`${t('attachmentDownloadLabel')}: ${att.name}`}
-                    aria-label={`${t('attachmentDownloadLabel')} ${att.name}`}
-                    data-blob-download={att.sha256 ?? blobUrl}
-                  >
-                    <Download size={14} aria-hidden="true" />
-                  </a>
-                )}
-              </span>
+              <button key={att.uri} type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
+                <Code size={14} aria-hidden="true" />{label}
+              </button>
             );
           }
           if (blobUrl) {

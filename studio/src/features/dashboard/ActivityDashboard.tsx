@@ -1,3 +1,4 @@
+import { runningAgentsFor } from '../../lib/threadActivity';
 import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type JSX } from 'react';
 import { durationFast01, durationFast02, durationModerate01, durationModerate02 } from '@carbon/motion';
 import { Button, Column, Grid, Theme, preview__IconIndicator as IconIndicator } from '@carbon/react';
@@ -144,7 +145,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const t = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
   const {
-    theme, viewer, sites, identities, openThreads,
+    theme, viewer, sites, identities, openThreads, workerAccounts,
     wikiByProject, centerView,
     getIdentity, getProject, getProjectRole,
     getVisibleProjects, getVisiblePendingExecutionHolds, getPendingInvitationsForViewer,
@@ -152,7 +153,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
-      openThreads: s.openThreads,
+      openThreads: s.openThreads, workerAccounts: s.workerAccounts,
       wikiByProject: s.wikiByProject, centerView: s.centerView,
       getIdentity: s.getIdentity, getProject: s.getProject, getProjectRole: s.getProjectRole,
       getVisibleProjects: s.getVisibleProjects,
@@ -167,9 +168,10 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const {
     openThread, openProjectDashboard, openProjectWiki, openNewThreadModal, setNewProjectModalOpen,
     setDirectoryOpen, decideExecutionHold, canDecideExecutionHold, decideSpawnRequest, canDecideSpawnRequest,
-    decideInvitation, markMentionHandled, markAllMentionsHandled, markThreadRead,
+    decideInvitation, markMentionHandled, markAllMentionsHandled,
   } = useStudioActions();
 
+  const [holdError, setHoldError] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [mentionBatchBusy, setMentionBatchBusy] = useState(false);
   const [exitingHoldDelays, setExitingHoldDelays] = useState<Record<string, number>>({});
@@ -205,7 +207,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const derived = useMemo(() => {
     if (!isDash) return null;
     const pendingExecutionHolds = getVisiblePendingExecutionHolds();
-    const decidableHolds = pendingExecutionHolds.filter(({ hold }) => canDecideExecutionHold(hold));
+    const decidableHolds = pendingExecutionHolds.filter(({ hold }) => !hold.accountBorrow && canDecideExecutionHold(hold));
     const pendingSpawnRequests = getVisiblePendingSpawnRequests();
     const decidableSpawnRequests = pendingSpawnRequests.filter(({ request }) => canDecideSpawnRequest(request));
     const pendingInvitations = getPendingInvitationsForViewer();
@@ -216,11 +218,9 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     const runningThreadIds = new Set<string>();
     for (const th of openThreads) {
       if (th.projectId !== null && !isRemoteThread(th)) threadCountByProject.set(th.projectId, (threadCountByProject.get(th.projectId) ?? 0) + 1);
-      for (const item of th.items) {
-        if (item.type === 'run' && item.status === 'running') {
-          runningThreadIds.add(th.id);
-          if (!runningThreadByAgent.has(item.agent)) runningThreadByAgent.set(item.agent, th);
-        }
+      for (const agent of runningAgentsFor(th)) {
+        runningThreadIds.add(th.id);
+        if (!runningThreadByAgent.has(agent)) runningThreadByAgent.set(agent, th);
       }
     }
     const recentThreads = [...openThreads]
@@ -264,11 +264,14 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
 
   const handleQuickHoldDecision = async (holdId: string, threadId: string, triggerPostSeq: number, action: 'release' | 'reject') => {
     if (batchBusy || Object.prototype.hasOwnProperty.call(exitingHoldDelays, holdId)) return;
+    const borrow = pendingExecutionHolds.some(({ hold }) => hold.id === holdId && hold.accountBorrow);
+    setHoldError(null);
     setExitingHoldDelays((prev) => ({ ...prev, [holdId]: 0 }));
     try {
       await waitForAnimation(ITEM_EXIT_TOTAL_MS);
-      const res = await decideExecutionHold(holdId, action);
-      if (!res.ok) openThread(threadId, triggerPostSeq);
+      const res = await decideExecutionHold(holdId, action, borrow && action === 'release' ? '1d' : undefined);
+      if (!res.ok && 'error' in res) setHoldError(res.error);
+      if (!res.ok && !borrow) openThread(threadId, triggerPostSeq);
     } finally {
       setExitingHoldDelays((prev) => { const next = { ...prev }; delete next[holdId]; return next; });
     }
@@ -300,9 +303,9 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     let conflictTarget: { threadId: string; seq?: number } | null = null;
     try {
       await waitForAnimation((holdTargets.length - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
-      for (const { hold } of holdTargets) {
+      for (const { hold, thread } of holdTargets) {
         const res = await decideExecutionHold(hold.id, action);
-        if (!res.ok && !conflictTarget) conflictTarget = { threadId: hold.threadId, seq: hold.triggerPostSeq };
+        if (!res.ok && thread && !conflictTarget) conflictTarget = { threadId: thread.id, seq: hold.triggerPostSeq };
       }
       if (conflictTarget) openThread(conflictTarget.threadId, conflictTarget.seq);
     } finally {
@@ -335,11 +338,13 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     const delays: Record<string, number> = {};
     targets.forEach(({ thread, post }, idx) => { delays[`${thread.id}:${post.id}`] = idx * stepMs; });
     setExitingMentionDelays((prev) => ({ ...prev, ...delays }));
-    const uniqueThreadIds = new Set(unhandledMentions.map(({ thread }) => thread.id));
+    const watermarks: Record<string, number> = {};
+    for (const { thread, post } of targets) {
+      watermarks[thread.id] = Math.max(watermarks[thread.id] ?? 0, post.seq);
+    }
     try {
       await waitForAnimation((targets.length - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
-      markAllMentionsHandled();
-      for (const threadId of uniqueThreadIds) markThreadRead(threadId);
+      markAllMentionsHandled(watermarks);
     } finally {
       setExitingMentionDelays((prev) => { const next = { ...prev }; for (const { thread, post } of targets) delete next[`${thread.id}:${post.id}`]; return next; });
       setMentionBatchBusy(false);
@@ -350,7 +355,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const isMentionsExpanded = expandedPane === 'mentions';
   const approvalsToggleLabel = isApprovalsExpanded ? t('homeCollapseApprovalsAria') : t('homeExpandApprovalsAria');
   const mentionsToggleLabel = isMentionsExpanded ? t('homeCollapseMentionsAria') : t('homeExpandMentionsAria');
-  const siteKind = (s: SiteInfo['status']) => (s === 'online' ? 'succeeded' : s === 'degraded' ? 'caution-minor' : 'failed');
+  const siteKind = (s: SiteInfo['status']) => (s === 'online' ? 'succeeded' : s === 'degraded' ? 'caution-minor' : s === 'unknown' ? 'unknown' : 'failed');
   const agentKind = (status: Identity['status'], running: boolean) => (running || status === 'busy' ? 'in-progress' : status === 'online' ? 'succeeded' : status === 'idle' ? 'caution-minor' : 'informative');
 
   return (
@@ -429,6 +434,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                     </IconButton>
                   </div>
 
+                  {holdError && <p role="alert">{holdError}</p>}
                   <div className={`cb-fluid-batch-bar${isApprovalsExpanded ? ' is-open' : ''}`} aria-hidden={!isApprovalsExpanded}>
                     <div className="cb-fluid-batch-inner">
                       <span className="cb-fluid-batch-label">{t('homeExpandedBatchSummary', { count: totalDecidableCount })}</span>
@@ -493,7 +499,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                             >
                               <div className="cb-anim-feed-clip">
                                 <div className="cb-fluid-feed-card">
-                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(request.threadId, request.triggeredBySeq ?? undefined)}>
+                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(reqThread.id, request.triggeredBySeq ?? undefined)}>
                                     <div className="cb-fluid-card-top">
                                       <span className="cb-2x-hold-actors">
                                         <Avatar address={request.requesterAddress} size="xs" disablePopover />
@@ -510,10 +516,10 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                                     <span className="cb-2x-mono">{formatLocalDateTime(request.createdAt)}</span>
                                     {canDecide ? (
                                       <div className="cb-2x-hold-actions">
-                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleRejectSpawn(request.id, request.threadId, request.triggeredBySeq)}>
+                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleRejectSpawn(request.id, reqThread.id, request.triggeredBySeq)}>
                                           {t('homeSpawnRejectBtn')}
                                         </Button>
-                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => openThread(request.threadId, request.triggeredBySeq ?? undefined)}>
+                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => openThread(reqThread.id, request.triggeredBySeq ?? undefined)}>
                                           {t('activityReviewSpawnBtn')}
                                         </Button>
                                       </div>
@@ -528,6 +534,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                         })}
                         {pendingExecutionHolds.map(({ hold, thread: holdThread }) => {
                           const canDecide = canDecideExecutionHold(hold);
+                          const slot = hold.accountBorrow ? workerAccounts.find((s) => s.resourceAddress === hold.targetAddress) : undefined;
                           const summary = prettifyPlainTextMentions(hold.payloadPreview.trim() || hold.reason, { mode: 'name-only' });
                           const exitDelay = exitingHoldDelays[hold.id];
                           const isExiting = exitDelay !== undefined;
@@ -540,15 +547,15 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                             >
                               <div className="cb-anim-feed-clip">
                                 <div className="cb-fluid-feed-card">
-                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(hold.threadId, hold.triggerPostSeq)}>
+                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => holdThread ? openThread(holdThread.id, hold.triggerPostSeq) : setDirectoryOpen(true)}>
                                     <div className="cb-fluid-card-top">
                                       <span className="cb-2x-hold-actors">
                                         <Avatar address={hold.requesterAddress} size="xs" disablePopover />
                                         <span className="cb-2x-actor-name">{formatVisibleName(hold.requesterAddress)}</span>
                                         <ArrowRight size={12} aria-hidden="true" />
-                                        <span className="cb-2x-actor-target">{formatVisibleName(hold.targetAddress)}</span>
+                                        <span className="cb-2x-actor-target">{slot?.label || formatVisibleName(hold.targetAddress)}</span>
                                       </span>
-                                      <span className="cb-2x-mono">#{holdThread.iid}</span>
+                                      <span className="cb-2x-mono">{holdThread ? `#${holdThread.iid}` : t('inboxBorrowRequest')}</span>
                                     </div>
                                     <p className="cb-fluid-card-excerpt" title={summary}>{summary}</p>
                                   </button>
@@ -556,11 +563,11 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                                     <span className="cb-2x-mono">{formatLocalDateTime(hold.createdAt)}</span>
                                     {canDecide ? (
                                       <div className="cb-2x-hold-actions">
-                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, hold.threadId, hold.triggerPostSeq, 'reject')}>
+                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, holdThread?.id ?? hold.threadId, hold.triggerPostSeq, 'reject')}>
                                           {t('inboxGateRejectBtn')}
                                         </Button>
-                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, hold.threadId, hold.triggerPostSeq, 'release')}>
-                                          {t('inboxGateApproveBtn')}
+                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, holdThread?.id ?? hold.threadId, hold.triggerPostSeq, 'release')}>
+                                          {t(hold.accountBorrow ? 'inboxApproveBorrowDay' : 'inboxGateApproveBtn')}
                                         </Button>
                                       </div>
                                     ) : (
@@ -670,7 +677,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                         {recentThreads.map((th) => {
                           const proj = isRemoteThread(th) ? null : getProject(th.projectId);
                           const unread = getUnreadCountForThread(th);
-                          const isRunning = th.items.some((i) => i.type === 'run' && i.status === 'running');
+                          const isRunning = runningAgentsFor(th).length > 0;
                           return (
                             <li key={th.id}>
                               <button type="button" className="cb-2x-thread-btn" title={th.title} onClick={() => openThread(th.id)}>

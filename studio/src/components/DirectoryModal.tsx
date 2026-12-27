@@ -28,8 +28,8 @@ import '../styles/carbon-tooltip.scss';
 import '../features/modals/modals.scss';
 
 
-const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed'> = {
-  online: 'succeeded', degraded: 'caution-minor', offline: 'failed',
+const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed' | 'unknown'> = {
+  online: 'succeeded', degraded: 'caution-minor', offline: 'failed', unknown: 'unknown',
 };
 const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative' | 'not-started'> = {
   online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative',
@@ -121,7 +121,7 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
         </div>
 
         <div className="cb-dir-card-subtitle">
-          <div><strong>{id.displayName}</strong> &mdash; {id.role}</div>
+          <div><strong>{id.displayName}</strong>{id.role && <> &mdash; {id.role}</>}</div>
         </div>
 
         {canTalkInThread && activeThread && (
@@ -192,8 +192,8 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
                         <IconIndicator kind={SITE_KIND[s.status] ?? 'failed'} label={translateSiteStatus(s.status, tc)} />
                       </div>
                       <div className="cb-dir-card-title">{s.label}</div>
-                      <div className="cb-dir-card-subtitle">{t('subnetLabel')}: {s.endpoint ?? s.subnet} &middot; {s.transport}</div>
-                      <div className="cb-modal-mono cb-modal-helper">{t('trustDomainLabel')}: {s.trustDomain}</div>
+                      <div className="cb-dir-card-subtitle">{t('subnetLabel')}: {[s.endpoint ?? s.subnet, s.transport].filter(Boolean).join(' · ')}</div>
+                      {s.trustDomain && <div className="cb-modal-mono cb-modal-helper">{t('trustDomainLabel')}: {s.trustDomain}</div>}
                     </Tile>
                   </li>
                 ))}

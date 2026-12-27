@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ThreadRunItem } from '../types/models';
-import { contiguousFrameSeq, isStaleRunUpdate, mergeRunFrames, needsRunFrames } from './runStream';
+import { appendRunActivity, contiguousFrameSeq, isStaleRunUpdate, mergeRunFrames, needsRunFrames } from './runStream';
 import { createFrameRequests, createStreamRecovery, needsSnapshot } from './streamRecovery';
 
 function frames(...sequences: number[]) {
@@ -174,4 +174,14 @@ describe('frame requests', () => {
     expect(load).toHaveBeenCalledTimes(2);
     pending.clear();
   });
+});
+
+it('settles repeated tool IDs once while tracking replay and gaps by sequence', () => {
+  const start = { id: 'tool', kind: 'tool', status: 'running', time: '', detail: '', label: 'Read' } as const;
+  const done = { ...start, status: 'done' } as const;
+  const current = appendRunActivity({ events: [] }, 1, [start, done])!;
+  expect(current).toEqual({ events: [done], lastActivitySeq: 2 });
+  expect(appendRunActivity(current, 2, [done])).toBe(current);
+  expect(appendRunActivity(current, 4, [start])).toBeUndefined();
+  expect(appendRunActivity(current, 3, [{ ...start, id: 'next' }])!.events).toHaveLength(2);
 });

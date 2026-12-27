@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
-import { Button, InlineLoading, Layer, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Button, InlineLoading, Layer, TextInput, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
@@ -19,8 +19,8 @@ const SpawnAgentFields = lazy(() =>
   import('../features/modals/SpawnAgentFields').then((m) => ({ default: m.SpawnAgentFields })),
 );
 
-const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed'> = {
-  online: 'succeeded', degraded: 'caution-minor', offline: 'failed',
+const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed' | 'unknown'> = {
+  online: 'succeeded', degraded: 'caution-minor', offline: 'failed', unknown: 'unknown',
 };
 const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative' | 'not-started'> = {
   online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative',
@@ -30,7 +30,7 @@ const ROLE_TAG: Partial<Record<ThreadAccessInfo['roleLabel'], 'blue' | 'teal' | 
 };
 
 interface AgentEditState {
-  worker: string; name: string; model: string; effort: string; sandboxMode: string;
+  worker: string; name: string; displayName: string; model: string; effort: string; sandboxMode: string;
   error: string | null; saving: boolean;
 }
 
@@ -116,7 +116,8 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const isAgent = (participant?.kind ?? info?.kind) === 'agent';
   const logo = isAgent ? getHarnessLogo(info?.harness) : undefined;
   const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
-  const canEditAgent = isAgent && !isArchivedAgent && workerResources.length > 0 && Boolean(info?.workerAddress);
+  const canManageAgent = isAgent && Boolean(info) && (info?.canManage ?? true);
+  const canEditAgent = canManageAgent && !isArchivedAgent && Boolean(info?.workerAddress);
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
   const canMention = !isArchivedAgent && (!isAgent || !info || isAgentReadyToMention(info)) && centerView === 'thread' && activeThread?.status === 'open' && Boolean(viewerAccess?.canTalk);
   const hasRunning =
@@ -130,7 +131,8 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
     if (!cleanName) return patchEdit({ error: t('unknownValue') });
     patchEdit({ saving: true, error: null });
     const res = await actions.updateAgent(info.address, {
-      name: cleanName, model: edit.model.trim(), reasoningEffort: edit.effort, sandboxMode: edit.sandboxMode,
+      name: info.canRename === false ? undefined : cleanName, displayName: edit.displayName.trim(),
+      model: edit.model.trim(), reasoningEffort: edit.effort, sandboxMode: edit.sandboxMode,
     });
     if (res.error) patchEdit({ saving: false, error: res.error });
     else setEdit(null);
@@ -211,8 +213,8 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                       <span className="cb-modal-mono cb-modal-helper">({siteInfo.id})</span>
                       <IconIndicator kind={SITE_KIND[siteInfo.status] ?? 'failed'} label={translateSiteStatus(siteInfo.status, tc)} />
                     </div>
-                    <div className="cb-identity-popover-sub cb-modal-mono">{siteInfo.trustDomain}</div>
-                    <div className="cb-identity-popover-sub">{siteInfo.subnet} &middot; {siteInfo.transport}</div>
+                    {siteInfo.trustDomain && <div className="cb-identity-popover-sub cb-modal-mono">{siteInfo.trustDomain}</div>}
+                    <div className="cb-identity-popover-sub">{[siteInfo.endpoint ?? siteInfo.subnet, siteInfo.transport].filter(Boolean).join(" · ")}</div>
                   </>
                 ) : (parsed.site || t('unknownValue'))}
               </InfoRow>
@@ -241,16 +243,17 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
               <div className="cb-identity-edit-section">
                 <Button
                   kind="ghost" size="sm" data-testid="agent-profile-edit-toggle" aria-expanded={Boolean(edit)} renderIcon={edit ? ChevronDown : ChevronRight}
-                  onClick={() => setEdit((cur) => cur || !info ? null : { worker: info.workerAddress ?? workerResources[0]?.address ?? '', name: info.name || parsed.name, model: info.model ?? '', effort: info.reasoningEffort ?? '', sandboxMode: info.sandboxMode ?? '', error: null, saving: false })}
+                  onClick={() => setEdit((cur) => cur || !info ? null : { worker: info.workerAddress ?? workerResources[0]?.address ?? '', name: info.name || parsed.name, displayName: info.displayName || info.name, model: info.model ?? '', effort: info.reasoningEffort ?? '', sandboxMode: info.sandboxMode ?? '', error: null, saving: false })}
                 >
                   {t('editAgentToggle')}
                 </Button>
                 {edit && (
                   <Layer withBackground className="cb-identity-edit-panel">
+                    <TextInput id="agent-profile-display-name" size="sm" labelText={t('displayNameLabel')} value={edit.displayName} onChange={(e) => patchEdit({ displayName: e.target.value })} />
                     <Suspense fallback={null}>
                       <SpawnAgentFields
                         workerAddress={edit.worker} onWorkerAddressChange={(worker) => patchEdit({ worker })} workerReadOnly
-                        name={edit.name} onNameChange={(name) => patchEdit({ name })} model={edit.model} onModelChange={(model) => patchEdit({ model })}
+                        name={edit.name} nameReadOnly={info?.canRename === false} onNameChange={(name) => patchEdit({ name })} model={edit.model} onModelChange={(model) => patchEdit({ model })}
                         reasoningEffort={edit.effort} onReasoningEffortChange={(effort) => patchEdit({ effort })}
                         sandboxMode={edit.sandboxMode} onSandboxModeChange={(sandboxMode) => patchEdit({ sandboxMode })} error={edit.error}
                       />
@@ -273,7 +276,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                   {t('mentionButton')}
                 </Button>
               )}
-              {isAgent && info && !isArchivedAgent && (
+              {canManageAgent && info && !isArchivedAgent && (
                 <Button kind="danger--tertiary" size="sm" renderIcon={Archive} onClick={() => actions.archiveAgent(info.address)}>{t('archiveAgentBtn')}</Button>
               )}
             </div>

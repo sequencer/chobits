@@ -1,5 +1,39 @@
 # Studio API audit
 
+## Follow-up verification on 28 December 2026
+
+The fixes address the findings recorded below. The original reproductions
+describe the earlier build and are retained for regression testing.
+
+- With two local development identities, the production client created a
+  project with an initial member, changed that member's permission, reset
+  its color and created a thread. A saved draft retained its selected agent
+  and submitting it provisioned the agent in the new thread.
+- The client received a minted lease, rejected a stale workspace save with
+  HTTP 409 and published a renamed workspace file as a blob attachment.
+  Silent Note produced no runnable work. Separate tests covered selective
+  suppression across two local federated sites and on snapshot recovery.
+- A fresh Chromium session showed a real mention before opening the thread.
+  The agent count excluded queued work and increased after a claim.
+  During the bulk action animation, the second identity submitted another
+  mention. The browser acknowledged through post 5 and post 7 stayed unread
+  and visible after reload.
+  The worker's two checkpoint batches streamed frame ranges 1–1 and 2–2.
+  A reload restored the trace and settled the repeated tool ID.
+- An account owner granted one day of borrowing in Chromium. The requester
+  subsequently received `already_allowed`. After restart, bootstrap returned
+  one worker account, team, cronjob, secret, resource share and approval.
+  Automations showed the saved job and the sidebar showed six messages.
+- The production build and typecheck passed. Studio passed 296 tests and
+  Rust passed 163 tests with one ignored benchmark.
+
+These checks used temporary data and controlled worker protocol traffic.
+They did not exercise a deployed peer, provider authentication, live model
+inference or every UI interaction. The related-hold conflict was checked
+against the wire contract.
+
+## Original audit
+
 28 December 2026 · Working tree based on `3b27ad9`, including uncommitted changes
 
 **Studio uses a real backend. Several features fail or display misleading results.**

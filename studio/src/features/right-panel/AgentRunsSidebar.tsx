@@ -281,7 +281,7 @@ const TurnActivity = memo(function TurnActivity({ run }: { run: ThreadRunItem })
 
 function ReportedUsage({ usage }: { usage: RunUsageMetrics }) {
   const tp = useSliceT(PANEL_MESSAGES);
-  const tokens = (count: number) => `${formatCompactTokens(count)} ${tp('tokensUnit')}`;
+  const tokens = (count?: number) => count === undefined ? '—' : `${formatCompactTokens(count)} ${tp('tokensUnit')}`;
   const cacheHit = computeCacheHitPct(usage);
   const rows: [string, string][] = [
     [tp('dtInputLabel'), tokens(usage.inputTokens)],
@@ -289,7 +289,7 @@ function ReportedUsage({ usage }: { usage: RunUsageMetrics }) {
     [tp('cacheHit'), cacheHit === null ? '—' : `${cacheHit}%`],
     [tp('dtOutputLabel'), tokens(usage.outputTokens)],
   ];
-  if (usage.reasoningTokens > 0) rows.push([tp('runReasoningLabel'), tokens(usage.reasoningTokens)]);
+  if (usage.reasoningTokens !== undefined && usage.reasoningTokens > 0) rows.push([tp('runReasoningLabel'), tokens(usage.reasoningTokens)]);
   if (usage.contextUsedTokens !== undefined) {
     const limit = usage.contextLimitTokens === undefined ? '' : ` / ${formatCompactTokens(usage.contextLimitTokens)}`;
     rows.push([tp('runContextLabel'), formatCompactTokens(usage.contextUsedTokens) + limit]);

@@ -9,6 +9,15 @@ use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use uuid::Uuid;
 
+/// For PATCH fields, distinguish an absent key from an explicit JSON null.
+pub(super) fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Current version of the Chobits v3 federation thread protocol.
 pub const PROTOCOL_VERSION: u32 = 3;
 

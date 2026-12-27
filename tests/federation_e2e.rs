@@ -3761,3 +3761,332 @@ async fn e2e_r07_r15_cross_home_thread_id_isolation_and_home_derived_hop_depth()
     abort_all(ha);
     abort_all(hb);
 }
+
+#[tokio::test]
+async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_sites() {
+    use chobits::federation::studio_store::UpdateParticipantReq;
+
+    let dir = EphemeralDir::start();
+    let (home, home_url, _, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (remote, remote_url, peer, hr) =
+        spawn_federation_site_split("remote", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&home, &remote, &peer).await;
+    poll_idle_worker(&home, "codex").await;
+    poll_idle_worker(&remote, "codex").await;
+
+    let alice = home
+        .ensure_human_user("iss", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = remote
+        .ensure_human_user("iss", "bob", "bob", "Bob")
+        .await
+        .unwrap();
+    let thread = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Attention suppression".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = thread["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("home", &tid).unwrap();
+    let (_, remote_id) = invite_and_accept_remote(&home, &alice, &tid, &remote, &bob, "talk").await;
+
+    let mut agents = Vec::new();
+    for name in ["explicit", "automatic"] {
+        let agent = home
+            .spawn_direct_agent(
+                &alice,
+                SpawnAgentDirectReq {
+                    thread_id: tid.clone(),
+                    harness: Some("codex".into()),
+                    name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        agents.push(agent["address"].as_str().unwrap().to_owned());
+    }
+    let explicit = &agents[0];
+    let automatic = &agents[1];
+
+    remote
+        .worker_report_models(WorkerModelsReportRequest {
+            worker_id: "test-codex".into(),
+            harness: "codex".into(),
+            default_model: Some("fixture".into()),
+            models: vec![HarnessModelSpec {
+                id: "fixture".into(),
+                display_name: None,
+                is_default: true,
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+            }],
+        })
+        .await
+        .unwrap();
+    remote
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: "codex@remote".into(),
+            access_mode: "public".into(),
+            allow: vec![alice.address.as_canonical(), bob.address.as_canonical()],
+            hold: vec![],
+            approvers: vec![bob.address.as_canonical()],
+            sharable: true,
+            unmatched_action: "hold".into(),
+        })
+        .await
+        .unwrap();
+    let request = home
+        .create_agent_spawn_request(
+            &alice,
+            &tref,
+            None,
+            None,
+            0,
+            false,
+            None,
+            CreateAgentSpawnReq {
+                worker_address: Some("codex@remote".into()),
+                name: Some("remote-auto".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let decision = home
+        .decide_spawn_request(
+            &alice,
+            request["id"].as_str().unwrap(),
+            DecideSpawnRequestReq {
+                decision: "approve".into(),
+                decision_note: None,
+                worker_address: None,
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision["status"], "approved", "{decision}");
+    let remote_auto = decision["spawnedAgentAddress"].as_str().unwrap().to_owned();
+    for address in [automatic, &remote_auto] {
+        home.upsert_thread_participant(
+            &alice,
+            &tid,
+            address,
+            UpdateParticipantReq {
+                role: None,
+                trigger_policy: Some("auto".into()),
+                subscribed: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let client = reqwest::Client::new();
+    let local_silent: Value = client
+        .post(format!("{home_url}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .json(&json!({
+            "body": format!("@{explicit} @{} local silent note", bob.address.as_canonical()),
+            "silent": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local_silent["seq"], 1);
+    assert!(local_silent["wakes"].as_array().unwrap().is_empty());
+    poll_idle_worker(&home, "codex").await;
+    poll_idle_worker(&remote, "codex").await;
+
+    // Studio's actual camelCase request: skip an explicit mention, an automatic
+    // agent at another site, and a human, while permitting the remaining auto wake.
+    let body = json!({
+        "body": format!("@{explicit} @{} selective note", bob.address.as_canonical()),
+        "skippedTargets": [explicit, &remote_auto, &bob.address.as_canonical()],
+    });
+    let local_post = client
+        .post(format!("{home_url}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .header("Idempotency-Key", "selective-local");
+    let first: Value = local_post
+        .try_clone()
+        .unwrap()
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["seq"], 2);
+    assert_eq!(first["wakes"].as_array().unwrap().len(), 1);
+    let duplicate: Value = local_post
+        .try_clone()
+        .unwrap()
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(duplicate, first);
+    let mut changed = body.clone();
+    changed["skippedTargets"] = json!([]);
+    let conflict = local_post.json(&changed).send().await.unwrap();
+    assert_eq!(conflict.status().as_u16(), 409);
+
+    // The remote Studio sends a signed submission to the home. The skipped
+    // human and local auto agent remain suppressed, while the remote auto
+    // agent still receives one wake.
+    let remote_post = client
+        .post(format!("{remote_url}/fed/v1/threads/{remote_id}/posts"))
+        .header("x-chobits-actor", bob.address.as_canonical());
+    let second_body = json!({
+        "body": format!("@{explicit} @{} selective reply", alice.address.as_canonical()),
+        "skippedTargets": [explicit, automatic, &alice.address.as_canonical()],
+    });
+    let second: Value = remote_post
+        .try_clone()
+        .unwrap()
+        .header("Idempotency-Key", "selective-remote")
+        .json(&second_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["seq"], 3);
+    let duplicate: Value = remote_post
+        .try_clone()
+        .unwrap()
+        .header("Idempotency-Key", "selective-remote")
+        .json(&second_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(duplicate, second);
+
+    // Explicit Silent Note is authoritative even if the client omitted every
+    // individual target from its list.
+    let silent: Value = remote_post
+        .json(&json!({
+            "body": format!("@{explicit} @{} silent note", alice.address.as_canonical()),
+            "silent": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(silent["seq"], 4);
+
+    let normal: Value = client.post(format!("{home_url}/fed/v1/threads/{tid}/posts"))
+        .header("x-chobits-actor", alice.address.as_canonical())
+        .json(&json!({ "body": format!("@{explicit} @{} normal request", bob.address.as_canonical()) }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(normal["seq"], 5);
+    assert_eq!(normal["wakes"].as_array().unwrap().len(), 3);
+
+    let wake_targets: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT trigger_post_seq, target_address FROM thread_wakes
+         WHERE site_id = 'home' AND thread_id = $1 ORDER BY trigger_post_seq, target_address",
+    )
+    .bind(&tid)
+    .fetch_all(home.db.pool())
+    .await
+    .unwrap();
+    let mut expected = vec![
+        (2, automatic.clone()),
+        (3, remote_auto.clone()),
+        (5, explicit.clone()),
+        (5, automatic.clone()),
+        (5, remote_auto.clone()),
+    ];
+    expected.sort();
+    assert_eq!(wake_targets, expected);
+    let runs: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT triggered_by_seq, agent FROM thread_runs
+         WHERE site_id = 'home' AND thread_id = $1 ORDER BY triggered_by_seq, agent",
+    )
+    .bind(&tid)
+    .fetch_all(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(runs, expected);
+
+    // Both ordinary delta sync and forced snapshot preserve the choices and
+    // distinguish post visibility from the viewer's attention markers.
+    for force_snapshot in [false, true] {
+        remote
+            .sync_remote_thread_with_mode(&tref, force_snapshot)
+            .await
+            .unwrap();
+        for (site, actor, thread_id, expected_attention) in [
+            (&home, &alice, &tid, vec![]),
+            (&remote, &bob, &remote_id, vec![5]),
+        ] {
+            let detail = site
+                .get_studio_thread_detail(actor, thread_id, false)
+                .await
+                .unwrap();
+            let posts = detail["posts"].as_array().unwrap();
+            assert_eq!(posts.len(), 5);
+            assert_eq!(
+                posts[0]["mentions"],
+                json!([explicit, bob.address.as_canonical().as_str()])
+            );
+            assert_eq!(posts[0]["silent"], true);
+            assert_eq!(posts[3]["silent"], true);
+            assert_eq!(posts[1]["skippedTargets"], body["skippedTargets"]);
+            for field in ["unreadFor", "unhandledMentionFor"] {
+                let marked: Vec<i64> = posts
+                    .iter()
+                    .filter(|post| post[field].as_array().is_some_and(|list| !list.is_empty()))
+                    .map(|post| post["seq"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(marked, expected_attention, "{field} for {}", actor.address);
+            }
+            let list = site.list_studio_threads(actor).await.unwrap();
+            let row = list
+                .iter()
+                .find(|item| item["id"].as_str() == Some(thread_id))
+                .unwrap();
+            assert_eq!(row["unreadCount"], expected_attention.len());
+            assert_eq!(row["unhandledMentionSeqs"], json!(expected_attention));
+        }
+    }
+
+    abort_all(hh);
+    abort_all(hr);
+}

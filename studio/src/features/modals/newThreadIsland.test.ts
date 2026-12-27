@@ -13,6 +13,7 @@ import {
   fuzzyMatchScore,
   getSupportedModelsForHarness,
   getThinkingEffortsForModel,
+  prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress,
   NT_AUTO_GROW_LINES,
   NT_DEFAULT_HEIGHT,
   NT_DEFAULT_WIDTH,
@@ -23,6 +24,19 @@ import {
 } from './newThreadIsland';
 
 describe('newThreadIsland helpers', () => {
+  it('prepares a named new-thread agent without creating an account until the opening post is submitted', () => {
+    const pending = prepareThreadAgent({ workerAddress: 'codex@laptop', model: 'reviewer-v1', reasoningEffort: 'medium' }, []);
+    expect(pending.name).toMatch(/^codex-[a-f0-9]{10}$/);
+    expect(pending.originThreadId).toBeUndefined();
+    const address = threadAgentDraftAddress(pending);
+    expect(address).toBe(`${pending.name}@laptop`);
+    expect(selectedThreadAgent(`@${address} Review this patch.`, pending)).toEqual(pending);
+    expect(selectedThreadAgent(`@${pending.name} Review this patch.`, pending)).toEqual(pending);
+    expect(selectedThreadAgent('Review this patch without an agent.', pending)).toBeUndefined();
+    expect(selectedThreadAgent(`\`@${address}\` is just an example.`, pending)).toBeUndefined();
+    expect(selectedThreadAgent(`@${address}-other Review this patch.`, pending)).toBeUndefined();
+  });
+
   it('centers and clamps island geometry across normal and small viewports', () => {
     const normal = computeCenteredIslandRect(NT_DEFAULT_WIDTH, NT_DEFAULT_HEIGHT, 1280, 800);
     expect(normal).toEqual({

@@ -34,21 +34,22 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
     shallowEqual,
   );
 
+  const firstWorker = workerResources.find((w) => w.isLocal !== false && w.status !== 'offline' && w.status !== 'unknown');
   const [form, setForm] = useState(() => ({
-    workerAddress: workerResources[0]?.address ?? '', accountSlotId: '', name: '',
-    model: workerResources[0]?.defaultModel ?? '', reasoningEffort: '', sandboxMode: '',
+    workerAddress: firstWorker?.address ?? '', accountSlotId: '', name: '',
+    model: firstWorker?.defaultModel ?? '', reasoningEffort: '', sandboxMode: '',
   }));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!form.workerAddress && workerResources[0]) {
-      setForm((f) => ({ ...f, workerAddress: workerResources[0]!.address, model: f.model || workerResources[0]!.defaultModel || '' }));
+    if (!form.workerAddress && firstWorker) {
+      setForm((f) => ({ ...f, workerAddress: firstWorker.address, model: f.model || firstWorker.defaultModel || '' }));
     }
-  }, [form.workerAddress, workerResources]);
+  }, [form.workerAddress, firstWorker]);
 
   const selectedWorker = workerResources.find((w) => w.address === form.workerAddress) ?? null;
-  const workerHasModels = getSupportedModelsForHarness(selectedWorker?.harness ?? '', selectedWorker?.defaultModel, [], selectedWorker?.models).length > 0;
+  const workerHasModels = selectedWorker?.isLocal !== false && selectedWorker?.status !== 'offline' && selectedWorker?.status !== 'unknown' && !selectedWorker?.modelsLoading && getSupportedModelsForHarness(selectedWorker?.harness ?? '', selectedWorker?.defaultModel, [], selectedWorker?.models).length > 0;
 
   const handleSubmit = async () => {
     if (submitting || workerResources.length === 0) return;

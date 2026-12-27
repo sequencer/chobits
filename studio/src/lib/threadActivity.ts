@@ -13,6 +13,8 @@ interface ThreadActivity {
   postCount: number;
   runIndexes: number[];
   runningCount: number;
+  runningAgents: string[];
+  activeTurn: boolean;
   refreshing: boolean;
   completedTurn: boolean;
   // The last position preserves the order used to choose an automatic summary agent.
@@ -37,7 +39,7 @@ export function threadActivity(items: readonly ThreadTimelineItem[]): ThreadActi
   const cached = snapshots.get(items);
   if (cached) return cached;
   const activity: ThreadActivity = {
-    maxPostSeq: 0, postCount: 0, runIndexes: [], runningCount: 0, refreshing: false, completedTurn: false,
+    maxPostSeq: 0, postCount: 0, runIndexes: [], runningCount: 0, runningAgents: [], activeTurn: false, refreshing: false, completedTurn: false,
     authors: new Map(), runAgents: new Map(), flagged: [],
   };
   for (let i = 0; i < items.length; i++) {
@@ -45,7 +47,13 @@ export function threadActivity(items: readonly ThreadTimelineItem[]): ThreadActi
     if (item.type === 'post') addPost(activity, item, i);
     if (item.type !== 'run') continue;
     activity.runIndexes.push(i);
-    if (item.status === 'running') activity.runningCount++;
+    if (item.status === 'running') {
+      activity.activeTurn = true;
+      if (item.deliveryStage !== 'queued' && item.deliveryStage !== 'reconciling') {
+        activity.runningCount++;
+        activity.runningAgents.push(item.agent);
+      }
+    }
     if (item.kind === 'summary_refresh') {
       if (item.status === 'running') activity.refreshing = true;
     } else {
@@ -55,6 +63,11 @@ export function threadActivity(items: readonly ThreadTimelineItem[]): ThreadActi
   }
   snapshots.set(items, activity);
   return activity;
+}
+
+export function runningAgentsFor(thread: Thread): string[] {
+  if (!thread.detailLoaded && thread.runningAgents) return thread.runningAgents;
+  return threadActivity(thread.items).runningAgents;
 }
 
 export function mentionAddressKey(raw: string): string {
@@ -116,7 +129,7 @@ export function threadAttention(items: readonly ThreadTimelineItem[], viewer: st
 export function updateThreadActivity(
   items: ThreadTimelineItem[],
   viewer: string,
-  change: { read?: boolean; handleMentions?: 'all' | number; reply?: ThreadPostItem; events?: ThreadEventItem[] },
+  change: { read?: boolean; upToSeq?: number; handleMentions?: 'all' | number; reply?: ThreadPostItem; events?: ThreadEventItem[] },
 ): ThreadTimelineItem[] {
   const prev = threadActivity(items);
   let next = items;
@@ -124,9 +137,13 @@ export function updateThreadActivity(
   for (const i of prev.flagged) {
     const item = items[i]!;
     if (item.type !== 'post') continue;
-    const read = change.read && item.unreadFor?.includes(viewer);
+    if (change.upToSeq !== undefined && item.seq > change.upToSeq) {
+      flagged.push(i);
+      continue;
+    }
     const handle = (change.handleMentions === 'all' || change.handleMentions === item.seq)
       && item.unhandledMentionFor?.includes(viewer);
+    const read = (change.read || handle) && item.unreadFor?.includes(viewer);
     let post = item;
     if (read || handle) {
       if (next === items) next = items.slice();

@@ -1,4 +1,4 @@
-import type { DecideSpawnRequestInput } from '../../types/models';
+import { matchesThreadIdentity, type DecideSpawnRequestInput } from '../../types/models';
 import type { ExecutionGateDecisionResult, StudioApi } from '../studioContext';
 import { sameIdentity } from '../studioPermissions';
 import { errMessage, isRelatedHoldWarningDetails, upsertById } from '../studioHelpers';
@@ -10,7 +10,7 @@ type Dependencies = Pick<ActionServices,
   | 'setApprovalHistory' | 'setIdentities' | 'setExecutionHolds' | 'setSpawnRequests'
   | 'setExecutionGatePolicy'
 > & ReadState<
-  | 'executionHolds' | 'getThreadAccess' | 'isSiteAdmin' | 'spawnRequests' | 'threadsById' | 'viewer'
+  | 'executionHolds' | 'getThreadAccess' | 'isSiteAdmin' | 'spawnRequests' | 'threads' | 'viewer'
 >;
 
 type Actions = Pick<StudioApi,
@@ -28,37 +28,39 @@ export function createApprovalActions({
       const target = viewerAddr ?? cur.viewer;
       if (hold.status !== 'pending') return false;
       if (cur.isSiteAdmin && sameIdentity(target, cur.viewer)) return true;
-      if (hold.approvers?.length) return hold.approvers.some((a) => sameIdentity(a, target));
-      const thread = hold.threadId ? cur.threadsById.get(hold.threadId) : undefined;
+      if (hold.approvers) return hold.approvers.some((a) => sameIdentity(a, target));
+      const thread = cur.threads.find((t) => matchesThreadIdentity(t, hold));
       return Boolean(thread && cur.getThreadAccess(thread, target).canAdmin);
     },
     async decideExecutionHold(holdId, action, grantPolicy, options): Promise<ExecutionGateDecisionResult> {
       const cur = read();
       const hold = cur.executionHolds.find((h) => h.id === holdId);
       if (!hold || !actions.canDecideExecutionHold(hold, cur.viewer)) return { ok: false, error: 'Unauthorized or hold not found' };
-      if (!hold.threadId || !cur.threadsById.has(hold.threadId)) return { ok: false, error: 'Thread not found' };
+      if (!hold.accountBorrow && !cur.threads.some((t) => matchesThreadIdentity(t, hold))) return { ok: false, error: 'Thread not found' };
       try {
         const res = await api.apiDecideExecutionHold(holdId, {
           action,
-          revision: hold.revision,
+          wake_id: hold.wakeId,
+          permission_ceiling: hold.permissionCeiling,
           authorized_input_hash: hold.authorizedInputHash,
           grant_policy: grantPolicy ?? null,
-          confirm_related_approval: options?.confirmRelatedApproval ?? false,
+          confirm_related_holds: Boolean(options?.confirmedRelatedHolds?.length),
           confirmed_related_holds: options?.confirmedRelatedHolds ?? [],
-          confirm_rejected_related: options?.confirmRejectedRelated ?? false,
         });
         if (res?.hold?.id) setExecutionHolds((p) => p.map((h) => (h.id === holdId ? res.hold! : h)));
         if (res?.thread?.id) syncThread(res.thread.id, res.thread);
         void refreshBootstrapFromBackend();
         return { ok: true };
       } catch (err) {
-        if (err instanceof api.ApiError && err.status === 409 && isRelatedHoldWarningDetails(err.details)) return { ok: false, conflict: err.details };
+        if (err instanceof api.ApiError && err.status === 409 && isRelatedHoldWarningDetails(err.details) && err.details.target_hold_id === holdId) return { ok: false, conflict: err.details };
         return { ok: false, error: errMessage(err, 'Hold decision failed') };
       }
     },
     canDecideSpawnRequest(req, viewerAddr) {
-      const cur = read(), target = viewerAddr ?? cur.viewer, thread = req.threadId ? cur.threadsById.get(req.threadId) : undefined;
-      return Boolean(thread && cur.getThreadAccess(thread, target).canAdmin);
+      const cur = read();
+      const target = viewerAddr ?? cur.viewer;
+      const thread = cur.threads.find((t) => matchesThreadIdentity(t, req));
+      return req.status === 'pending' && Boolean(thread && cur.getThreadAccess(thread, target).canAdmin);
     },
     async decideSpawnRequest(requestId, input: DecideSpawnRequestInput) {
       const cur = read();

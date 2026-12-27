@@ -1,3 +1,4 @@
+import { matchesThreadIdentity } from '../../types/models';
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
@@ -118,13 +119,13 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const tp = useSliceT(PANEL_MESSAGES);
   const {
     centerView, settingsSection, theme, viewer, isSiteAdmin, sites, identities, workerResources,
-    resourceShares, approvalHistory, secrets, getIdentity,
+    resourceShares, approvalHistory, secrets, getIdentity, threads,
   } = useStudioSelector(
     (s) => ({
       centerView: s.centerView, settingsSection: s.settingsSection, theme: s.theme, viewer: s.viewer,
       isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities, workerResources: s.workerResources,
       resourceShares: s.resourceShares, approvalHistory: s.approvalHistory, secrets: s.secrets,
-      getIdentity: s.getIdentity,
+      getIdentity: s.getIdentity, threads: s.threads,
     }),
     shallowEqual,
   );
@@ -256,7 +257,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const myAgents = identities.filter(
     (id) =>
       id.kind === 'agent' &&
-      (sameAddr(id.creator, viewer) || (!id.creator && id.site === siteId) || (isSiteAdmin && id.site === siteId)),
+      (id.canManage ?? (sameAddr(id.creator, viewer) || (!id.creator && id.site === siteId) || (isSiteAdmin && id.site === siteId))),
   );
   const filteredAgents = aq
     ? myAgents.filter((ag) =>
@@ -704,41 +705,44 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                             </StructuredListRow>
                           </StructuredListHead>
                           <StructuredListBody>
-                            {sortedApprovals.map((rec) => (
-                              <StructuredListRow key={rec.id}>
-                                <StructuredListCell>
-                                  <div className="cb-profile-info">
-                                    <IconIndicator
-                                      kind={rec.decision === 'approved' ? 'succeeded' : 'failed'}
-                                      label={rec.decision === 'approved' ? t('settingsApprovalApprovedBadge') : t('settingsApprovalRejectedBadge')}
-                                    />
-                                    <time className="cb-mono-meta">{formatLocalDateTime(rec.createdAt)}</time>
-                                  </div>
-                                </StructuredListCell>
-                                <StructuredListCell>
-                                  <div className="cb-profile-info">
-                                    <span className="cb-inline-flex">
-                                      <IdentityBadge address={rec.requesterAddress} alwaysFull />
-                                      <span className="cb-text-helper">{t('inboxGateWantsToAccess')}</span>
-                                      <IdentityBadge address={rec.resourceAddress} alwaysFull />
-                                    </span>
-                                    {rec.reason && <span className="cb-text-helper">{prettifyPlainTextMentions(rec.reason, { mode: 'name-only' })}</span>}
-                                  </div>
-                                </StructuredListCell>
-                                <StructuredListCell>
-                                  {rec.threadId ? (
-                                    <Button kind="ghost" size="sm" onClick={() => openThread(rec.threadId!)}>
-                                      #{rec.threadIid ?? '?'}{rec.threadTitle ? ` ${rec.threadTitle}` : ''}
-                                    </Button>
-                                  ) : <span className="cb-text-helper">—</span>}
-                                </StructuredListCell>
-                                <StructuredListCell>
-                                  {rec.policyApplied ? (
-                                    <span className="cb-text-secondary">{t('settingsApprovalPolicyMeta', { policy: policyLabel(rec.policyApplied) })}</span>
-                                  ) : <span className="cb-text-helper">—</span>}
-                                </StructuredListCell>
-                              </StructuredListRow>
-                            ))}
+                            {sortedApprovals.map((rec) => {
+                              const thread = threads.find((item) => matchesThreadIdentity(item, rec));
+                              return (
+                                <StructuredListRow key={rec.id}>
+                                  <StructuredListCell>
+                                    <div className="cb-profile-info">
+                                      <IconIndicator
+                                        kind={rec.decision === 'approved' ? 'succeeded' : 'failed'}
+                                        label={rec.decision === 'approved' ? t('settingsApprovalApprovedBadge') : t('settingsApprovalRejectedBadge')}
+                                      />
+                                      <time className="cb-mono-meta">{formatLocalDateTime(rec.createdAt)}</time>
+                                    </div>
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    <div className="cb-profile-info">
+                                      <span className="cb-inline-flex">
+                                        <IdentityBadge address={rec.requesterAddress} alwaysFull />
+                                        <span className="cb-text-helper">{t('inboxGateWantsToAccess')}</span>
+                                        <IdentityBadge address={rec.resourceAddress} alwaysFull />
+                                      </span>
+                                      {rec.reason && <span className="cb-text-helper">{prettifyPlainTextMentions(rec.reason, { mode: 'name-only' })}</span>}
+                                    </div>
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    {thread ? (
+                                      <Button kind="ghost" size="sm" onClick={() => openThread(thread.id)}>
+                                        #{thread.iid} {thread.title}
+                                      </Button>
+                                    ) : <span className="cb-text-helper">—</span>}
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    {rec.policyApplied ? (
+                                      <span className="cb-text-secondary">{t('settingsApprovalPolicyMeta', { policy: policyLabel(rec.policyApplied) })}</span>
+                                    ) : <span className="cb-text-helper">—</span>}
+                                  </StructuredListCell>
+                                </StructuredListRow>
+                              );
+                            })}
                           </StructuredListBody>
                         </StructuredListWrapper>
                       </div>

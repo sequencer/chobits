@@ -252,6 +252,36 @@ impl FedDb {
             sqlx::raw_sql(include_str!("../../sql/002_project_plans.sql"))
                 .execute(&self.pool)
                 .await?;
+
+            let mut tx = self.begin_write().await?;
+            let columns: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_table_info('thread_posts')")
+                    .fetch_all(&mut *tx)
+                    .await?;
+            if !columns.iter().any(|name| name == "silent") {
+                sqlx::query("ALTER TABLE thread_posts ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if !columns.iter().any(|name| name == "skipped_targets_json") {
+                sqlx::query(
+                    "ALTER TABLE thread_posts ADD COLUMN skipped_targets_json TEXT NOT NULL DEFAULT '[]'",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            let draft_column: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('user_thread_drafts')
+                 WHERE name = 'spawn_agent_json')",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if !draft_column {
+                sqlx::query("ALTER TABLE user_thread_drafts ADD COLUMN spawn_agent_json TEXT")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
         }
         Ok(())
     }
@@ -303,6 +333,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn existing_v3_posts_gain_default_attention_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("site.db");
+        let url = db_path.to_str().unwrap();
+        let pool = open_sqlite_pool(url).await.unwrap();
+        let old_schema = include_str!("../../sql/001_chobits_v3.sql")
+            .replace("    spawn_agent_json TEXT,\n", "")
+            .replace("    silent INTEGER NOT NULL DEFAULT 0,\n", "")
+            .replace("    skipped_targets_json TEXT NOT NULL DEFAULT '[]',\n", "");
+        sqlx::raw_sql(&old_schema).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO thread_posts
+            (site_id, home_site, thread_id, seq, author, body, created_at)
+            VALUES ('home', 'home', 'example', 1, 'alice', 'Existing post', '2026-12-28')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        for _ in 0..2 {
+            let db = FedDb::open(url).await.unwrap();
+            let post: (String, bool, String) =
+                sqlx::query_as("SELECT body, silent, skipped_targets_json FROM thread_posts")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(post, ("Existing post".into(), false, "[]".into()));
+            db.pool().close().await;
+        }
     }
 
     #[tokio::test]

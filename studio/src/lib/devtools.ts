@@ -678,10 +678,10 @@ export function buildProfilerSnapshot(
       let contextDeltaTokens: number | null = null;
       if (usage) {
         hasUsage = true;
-        tokInput += usage.inputTokens;
-        tokOutput += usage.outputTokens;
-        tokCacheRead += usage.cachedInputTokens;
-        tokReasoning += usage.reasoningTokens;
+        tokInput += usage.inputTokens ?? 0;
+        tokOutput += usage.outputTokens ?? 0;
+        tokCacheRead += usage.cachedInputTokens ?? 0;
+        tokReasoning += usage.reasoningTokens ?? 0;
         if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)) {
           costSum += usage.costUsd;
           hasCost = true;
@@ -709,10 +709,10 @@ export function buildProfilerSnapshot(
         usage,
         contextTokens,
         contextDeltaTokens,
-        inputTokens: usage ? usage.inputTokens : null,
-        cachedTokens: usage ? usage.cachedInputTokens : null,
-        outputTokens: usage ? usage.outputTokens : null,
-        reasoningTokens: usage ? usage.reasoningTokens : null,
+        inputTokens: usage?.inputTokens ?? null,
+        cachedTokens: usage?.cachedInputTokens ?? null,
+        outputTokens: usage?.outputTokens ?? null,
+        reasoningTokens: usage?.reasoningTokens ?? null,
         cacheReusePct: usage ? computeCacheHitPct(usage) : null,
         costUsd: usage && typeof usage.costUsd === 'number' ? usage.costUsd : null,
         laneCount: packed.laneCount,

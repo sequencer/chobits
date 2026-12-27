@@ -1,6 +1,7 @@
 import { definePairs } from './common';
 
 export const IDENTITY_MESSAGES = definePairs({
+  displayNameLabel: ["显示名称", "Display name"],
   popoverAriaLabel: ["身份信息", "Identity information"],
   signedInBadge: ["当前登录", "Signed in"], unregisteredBadge: ["未注册身份", "Unregistered"], closePopoverAriaLabel: ["关闭身份弹窗", "Close identity popup"],
   roleLabel: ["角色职责", "Role"], defaultRoleCollaborator: ["协作者", "Collaborator"], harnessLabel: ["接入环境", "Harness"], modelPrefix: ["模型", "model"],

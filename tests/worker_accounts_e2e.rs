@@ -1384,6 +1384,9 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
     assert_eq!(b_codex["models"][0]["id"], "gpt-6.3-astra");
     assert_eq!(b_codex["models"][1]["id"], "gpt-6.2-sol");
     assert_eq!(b_codex["models"][2]["id"], "gpt-6-luna");
+    assert_eq!(b_codex["status"], "unknown");
+    assert_eq!(b_codex["allowedPermissions"], json!([]));
+    assert_eq!(b_codex["isLocal"], false);
 }
 
 #[tokio::test]

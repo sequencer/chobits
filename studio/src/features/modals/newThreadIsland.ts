@@ -1,5 +1,32 @@
 import { mentionAddressKey as normalizeAddrKey, mentionAttendees } from '../../lib/threadActivity';
-import type { Identity, Thread, WorkerModelOption } from '../../types/models';
+import { extractMentions, parseIdentityAddress } from '../../api/wakePlan';
+import { shortHex } from '../../api/studioHelpers';
+import type { Identity, SpawnAgentInput, Thread, WorkerModelOption } from '../../types/models';
+
+// The draft only selects an agent. The thread and its membership are
+// created together by POST /threads when the finished draft is submitted.
+export function prepareThreadAgent(input: SpawnAgentInput, identities: readonly Identity[]): SpawnAgentInput {
+  const worker = parseIdentityAddress(input.workerAddress);
+  const name = `${worker.name}-${shortHex(10)}`;
+  if (identities.some((id) => id.site === worker.site && id.name.toLowerCase() === name.toLowerCase())) {
+    return prepareThreadAgent(input, identities);
+  }
+  return { ...input, name };
+}
+
+export function threadAgentDraftAddress(input: SpawnAgentInput): string {
+  return `${input.name}@${parseIdentityAddress(input.workerAddress).site}`;
+}
+
+export function selectedThreadAgent(prompt: string, input: SpawnAgentInput | null): SpawnAgentInput | undefined {
+  if (!input?.name) return undefined;
+  const address = threadAgentDraftAddress(input);
+  const identity: Identity = {
+    address, name: input.name, displayName: input.name,
+    kind: 'agent', role: '', site: parseIdentityAddress(address).site, status: 'offline',
+  };
+  return extractMentions(prompt, [identity]).includes(address) ? input : undefined;
+}
 
 export const NT_LINE_HEIGHT = 22;
 export const NT_MIN_WIDTH = 300;

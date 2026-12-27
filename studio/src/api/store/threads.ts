@@ -31,10 +31,10 @@ export function createThreadActions({
       const cur = read();
       const existingId = input.id || cur.userThreadDraftsByViewer[cur.viewer]?.[0]?.id || null;
       const id = existingId || `draft-${shortHex(6)}`;
-      const draft: NewThreadDraft = { id, title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, updatedAt: nowTime() };
+      const payload = { title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent };
+      const draft: NewThreadDraft = { id, ...payload, updatedAt: nowTime() };
       setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], draft) }));
       if (connected) {
-        const payload = { title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent };
         void (existingId ? api.apiUpdateThreadDraft(existingId, payload) : api.apiCreateThreadDraft(payload))
           .then((srv) => { if (srv?.id) setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], srv) })); })
           .catch((err) => handleMutationFailure(err));
@@ -80,13 +80,21 @@ export function createThreadActions({
       void api.apiCreateThread({
         ...buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent }, cur.identities),
         idempotencyKey: idemKey,
-      }).then((res) => {
+      }).then(async (res) => {
         if (!res?.thread) return;
         const srv = res.thread;
         setThreads((p) => [srv, ...p.filter((t) => t.id !== id && t.id !== srv.id)]);
         replaceThreadId(id, srv.id);
         if (res.files) setFilesByThread((p) => { const n = { ...p }; if (id !== srv.id) delete n[id]; n[srv.id] = res.files!; return n; });
         if (res.git) setGitByThread((p) => { const n = { ...p }; if (id !== srv.id) delete n[id]; n[srv.id] = res.git!; return n; });
+        if (input.draftId) {
+          const draftId = input.draftId;
+          await api.apiDeleteThreadDraft(draftId).then(() => {
+            setUserThreadDraftsByViewer((prev) => ({
+              ...prev, [cur.viewer]: (prev[cur.viewer] ?? []).filter((draft) => draft.id !== draftId),
+            }));
+          }).catch((err) => handleMutationFailure(err));
+        }
         if (input.spawnAgent) void refreshBootstrapFromBackend();
       }).catch((err) => handleMutationFailure(err));
       return id;

@@ -279,6 +279,8 @@ CREATE TABLE thread_posts (
     in_reply_to INTEGER,
     body TEXT NOT NULL,
     mentions_json TEXT NOT NULL DEFAULT '[]',
+    silent INTEGER NOT NULL DEFAULT 0,
+    skipped_targets_json TEXT NOT NULL DEFAULT '[]',
     attachments_json TEXT NOT NULL DEFAULT '[]',
     source_wake_id TEXT,
     hop_depth INTEGER NOT NULL DEFAULT 0,
@@ -874,6 +876,7 @@ CREATE TABLE user_thread_drafts (
     prompt TEXT NOT NULL DEFAULT '',
     project_id TEXT,
     summary_agent TEXT,
+    spawn_agent_json TEXT,
     updated_at TEXT NOT NULL
 );
 

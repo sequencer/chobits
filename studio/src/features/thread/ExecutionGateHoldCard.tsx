@@ -6,7 +6,7 @@ import {
 import { DropdownField } from '../../components/DropdownField';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { ChevronDown, ChevronRight, Document } from '@carbon/icons-react';
-import type { HoldHashBinding, RelatedHoldWarningDetails } from '../../api/httpClient';
+import type { RelatedHoldWarningDetails } from '../../api/httpClient';
 import { useStudioActions, useStudioSelector, type ExecutionGateDecisionOptions } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -59,10 +59,9 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<RelatedHoldWarningDetails | null>(null);
   const [pendingDecision, setPendingDecision] = useState<{ action: 'release' | 'reject'; grantPolicy?: ResourceSharePolicy } | null>(null);
-  const [confirmedRelated, setConfirmedRelated] = useState<HoldHashBinding[]>([]);
 
   const resetDecisionUi = () => {
-    setConfirmAction(null); setGrantPolicy(''); setPendingConflict(null); setPendingDecision(null); setConfirmedRelated([]);
+    setConfirmAction(null); setGrantPolicy(''); setPendingConflict(null); setPendingDecision(null);
   };
 
   useEffect(() => { resetDecisionUi(); setSubmitting(false); setErrorMessage(null); }, [hold.id, hold.status]);
@@ -197,36 +196,30 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
         <div className="cb-hold-conflict" role="group" onClick={stop()}>
           <InlineNotification
             kind="warning" lowContrast hideCloseButton
-            title={pendingConflict.code === 'unapproved_related_holds' ? tt('mailGateAncestorUnapprovedTitle') : tt('mailGateAncestorRejectedTitle')}
+            title={tt('mailGateAncestorUnapprovedTitle')}
             subtitle={tt('mailGateAncestorDesc', { count: pendingConflict.related_holds.length })}
           />
           <ul className="cb-hold-conflict-list">
             {pendingConflict.related_holds.map((rel) => (
               <li key={rel.hold_id}>
-                <strong>{formatVisibleAddress(rel.requester_address)}</strong> ({rel.reason}): {prettifyPlainTextMentions(rel.payload_preview, { mode: 'name-only' })}
+                <strong>{formatVisibleAddress(rel.requester)}</strong> ({rel.reason}): {prettifyPlainTextMentions(rel.payload_preview, { mode: 'name-only' })}
               </li>
             ))}
           </ul>
           <div className="cb-hold-conflict-actions">
-            <Button kind="secondary" size="sm" disabled={submitting} onClick={stop(() => { setPendingConflict(null); setPendingDecision(null); setConfirmedRelated([]); })}>
+            <Button kind="secondary" size="sm" disabled={submitting} onClick={stop(() => { setPendingConflict(null); setPendingDecision(null); })}>
               {tt('mailGateAncestorCancelBtn')}
             </Button>
             <Button
               kind="primary" size="sm" disabled={submitting}
               onClick={stop(() => {
                 if (!pendingDecision) return;
-                const merged = new Map<string, HoldHashBinding>(confirmedRelated.map((b) => [b.hold_id, b]));
-                if (pendingConflict.code === 'unapproved_related_holds') {
-                  for (const { hold_id, revision, authorized_input_hash } of pendingConflict.related_holds) {
-                    merged.set(hold_id, { hold_id, revision, authorized_input_hash });
-                  }
-                }
-                const nextBindings = Array.from(merged.values());
-                setConfirmedRelated(nextBindings);
+                const confirmedRelatedHolds = pendingConflict.related_holds.map(
+                  ({ hold_id, wake_id, authorized_input_hash, permission_ceiling }) =>
+                    ({ hold_id, wake_id, authorized_input_hash, permission_ceiling }),
+                );
                 void submitDecision(pendingDecision.action, pendingDecision.grantPolicy, {
-                  confirmRelatedApproval: nextBindings.length > 0,
-                  confirmedRelatedHolds: nextBindings,
-                  confirmRejectedRelated: pendingConflict.code === 'rejected_related_holds',
+                  confirmedRelatedHolds,
                 });
               })}
             >{tt('mailGateAncestorConfirmBtn')}</Button>

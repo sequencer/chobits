@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import type { NewThreadDraft } from '../../types/models';
+import type { NewThreadDraft, WorkspaceFile } from '../../types/models';
 import type { StudioBootstrapResponse } from '../httpClient';
 import { useOptionalI18n } from '../../i18n';
 import { tStore } from '../../i18n/storeMessages';
@@ -8,20 +8,34 @@ import { errMessage, mergeThreadPreservingLiveRuns, normalizeThreadParticipants 
 import * as api from '../httpClient';
 import type { StudioUpdates } from './state';
 
+export function mergeWorkspaceFiles(previous: WorkspaceFile[], serverFiles: WorkspaceFile[]): WorkspaceFile[] {
+  const drafts = new Map(previous.filter((file) => file.content !== file.savedContent).map((file) => [file.path, file]));
+  const merged = serverFiles.map((file) => {
+    const draft = drafts.get(file.path);
+    drafts.delete(file.path);
+    // The version the user actually edited must remain the precondition for their save.
+    return draft ?? file;
+  });
+  return [...merged, ...drafts.values()];
+}
+
 function useWorkspaceLoader(connected: boolean, { setFilesByThread, setFoldersByThread, setGitByThread }: StudioUpdates) {
-  const loadedWorkspacesRef = useRef<Set<string>>(new Set());
+  const loadedWorkspacesRef = useRef(new Set<string>());
+  const requestByThread = useRef(new Map<string, number>());
   return useCallback(async (threadId: string, force = false) => {
     if (!connected || !threadId) return;
     if (!force && loadedWorkspacesRef.current.has(threadId)) return;
+    const request = (requestByThread.current.get(threadId) ?? 0) + 1;
+    requestByThread.current.set(threadId, request);
     loadedWorkspacesRef.current.add(threadId);
     const [filesRes, gitRes] = await Promise.allSettled([api.apiListWorkspaceFiles(threadId), api.apiGetWorkspaceGitStatus(threadId)]);
+    if (requestByThread.current.get(threadId) !== request) return;
     if (filesRes.status === 'fulfilled' && filesRes.value) {
       const serverFiles = filesRes.value.files ?? [];
-      setFilesByThread((prev) => {
-        const dirtyMap = new Map((prev[threadId] ?? []).filter((f) => f.content !== f.savedContent).map((f) => [f.path, f]));
-        return { ...prev, [threadId]: serverFiles.map((sf) => { const d = dirtyMap.get(sf.path); return d ? { ...sf, content: d.content } : sf; }) };
-      });
+      setFilesByThread((prev) => ({ ...prev, [threadId]: mergeWorkspaceFiles(prev[threadId] ?? [], serverFiles) }));
       if (filesRes.value.folders) setFoldersByThread((prev) => ({ ...prev, [threadId]: filesRes.value.folders! }));
+    } else {
+      loadedWorkspacesRef.current.delete(threadId);
     }
     if (gitRes.status === 'fulfilled' && gitRes.value) setGitByThread((prev) => ({ ...prev, [threadId]: gitRes.value }));
   }, [connected, setFilesByThread, setFoldersByThread, setGitByThread]);
@@ -109,7 +123,11 @@ export function useStudioBackend(
     if (data.executionGatePolicy) setExecutionGatePolicy(data.executionGatePolicy);
     if (data.resourceShares) setResourceShares(data.resourceShares);
     if (Array.isArray(data.approvalHistory)) setApprovalHistory(data.approvalHistory);
-    if (data.filesByThread) setFilesByThread((prev) => ({ ...prev, ...data.filesByThread }));
+    if (data.filesByThread) setFilesByThread((prev) => {
+      const next = { ...prev };
+      for (const [threadId, files] of Object.entries(data.filesByThread!)) next[threadId] = mergeWorkspaceFiles(prev[threadId] ?? [], files);
+      return next;
+    });
     if (data.foldersByThread) setFoldersByThread((prev) => ({ ...prev, ...data.foldersByThread }));
     if (data.gitByThread) setGitByThread((prev) => ({ ...prev, ...data.gitByThread }));
     if (data.userPinnedByViewer) setUserPinnedByViewer(data.userPinnedByViewer);

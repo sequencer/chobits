@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_THREADS } from '../__tests__/fixtures';
 import type { Thread, ThreadPostItem, ThreadRunItem, ThreadTimelineItem } from '../types/models';
-import { mentionAttendees, threadActivity, threadAttention, updateThreadActivity } from './threadActivity';
+import { runningAgentsFor, mentionAttendees, threadActivity, threadAttention, updateThreadActivity } from './threadActivity';
 import {
   computeSummaryRefreshAnchor, hasActiveThreadTurn, isThreadSummaryRefreshing, resolveEffectiveSummaryAgent,
 } from './threadSummaryController';
@@ -133,4 +133,20 @@ it('ranks mention candidates by the most recent post alias or run, including sum
   const replied = updateThreadActivity(t.items, alice, { reply: post(4, alice) });
   expect(threadActivity(replied).postCount).toBe(4);
   expect(threadActivity(t.items).postCount).toBe(3);
+});
+
+it('counts live agents without treating queued work as running', () => {
+  const queued = thread([{ ...run('running'), deliveryStage: 'queued' }]);
+  expect(hasActiveThreadTurn(queued)).toBe(true);
+  expect(runningAgentsFor(queued)).toEqual([]);
+  expect(runningAgentsFor({ ...queued, detailLoaded: false, runningAgents: [agent] })).toEqual([agent]);
+  expect(runningAgentsFor({ ...queued, detailLoaded: true, runningAgents: [agent] })).toEqual([]);
+});
+
+it('preserves later mentions and unread flags past the clicked watermark', () => {
+  const next = updateThreadActivity([post(4, bob, [alice]), post(5, bob, [alice])], alice, {
+    handleMentions: 'all', upToSeq: 4,
+  });
+  expect(threadAttention(next, alice).mentions.map((p) => p.seq)).toEqual([5]);
+  expect(threadAttention(next, alice).unreadCount).toBe(1);
 });

@@ -69,14 +69,14 @@ export function installDemoTransport(
     let parsedBody: unknown;
     if (typeof init?.body === 'string' && init.body.trim()) {
       try { parsedBody = JSON.parse(init.body); } catch { parsedBody = init.body; }
-    }
+    } else if (init?.body instanceof Blob) parsedBody = init.body;
     if (latencyMs > 0) {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(resolve, latencyMs);
         init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('The operation was aborted.', 'AbortError')); }, { once: true });
       });
     }
-    const { status, body } = await server.handleRequest(method, rawUrl, parsedBody);
+    const { status, body } = await server.handleRequest(method, rawUrl, parsedBody, new Headers(init?.headers));
     return status === 204 || body === undefined
       ? new Response(null, { status })
       : new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });

@@ -8,6 +8,8 @@ import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBin
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyComposerChange, replaceAgentMentionHandles } from '../../lib/identityPrettifier';
+import type { SpawnAgentInput } from '../../types/models';
+import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
 import '../../styles/carbon-modal.scss';
 
@@ -15,9 +17,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { theme, viewer, projects, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
+  const { theme, viewer, projects, identities, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
     (s) => ({
-      theme: s.theme, viewer: s.viewer, projects: s.projects, defaultProjectId: s.newThreadDefaultProjectId,
+      theme: s.theme, viewer: s.viewer, projects: s.projects, identities: s.identities, defaultProjectId: s.newThreadDefaultProjectId,
       savedDraft: (s.userThreadDraftsByViewer[s.viewer] ?? [])[0] ?? null, lastAgentRename: s.lastAgentRename,
       canTalkInProject: s.canTalkInProject,
     }),
@@ -29,10 +31,10 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     [canTalkInProject, projects],
   );
   const [prompt, setPrompt] = useState(() => savedDraft?.prompt ?? '');
-  const resolvedProjectId = useMemo(
-    () => (defaultProjectId && talkableProjects.some((p) => p.id === defaultProjectId) ? defaultProjectId : null),
-    [defaultProjectId, talkableProjects],
-  );
+  const [agentDraft, setAgentDraft] = useState<SpawnAgentInput | null>(savedDraft?.spawnAgent ?? null);
+  const spawnAgent = selectedThreadAgent(prompt, agentDraft);
+  const preferredProject = defaultProjectId ?? savedDraft?.projectId;
+  const resolvedProjectId = preferredProject && talkableProjects.some((p) => p.id === preferredProject) ? preferredProject : null;
   const [draftConfirmOpen, setDraftConfirmOpen] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -43,6 +45,12 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const mentionWizard = useMentionCompletionWizard({
     text: prompt, onChangeText: setPrompt, textareaRef: promptRef, anchorContainerRef: canvasRef,
     placement: 'below-caret', originThread: null, active: true, paused: draftConfirmOpen,
+    allowCreateAgent: !spawnAgent,
+    onPrepareAgent: (input) => {
+      const prepared = prepareThreadAgent(input, identities);
+      setAgentDraft(prepared);
+      return threadAgentDraftAddress(prepared);
+    },
     onBeforeOpen: () => { closeSlashRef.current(); ghostRef.current?.clearGhost(); },
     onCaretRestored: () => ghostRef.current?.handleSelect(),
   });
@@ -89,8 +97,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     const trimmed = prompt.trim();
     if (!trimmed || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
-    const createdId = actions.createThread({ title: '', prompt: trimmed, projectId: resolvedProjectId, summaryAgent: null });
-    if (createdId && savedDraft) actions.deleteThreadDraft(savedDraft.id);
+    const createdId = actions.createThread({
+      title: '', prompt: trimmed, projectId: resolvedProjectId, summaryAgent: null, spawnAgent, draftId: savedDraft?.id,
+    });
     actions.closeNewThreadModal();
     if (createdId) actions.openThread(createdId);
   };
@@ -131,6 +140,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="nt-completion" />
             <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="nt-slash" />
           </div>
+          {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
           <div className="cb-nt-actions-bar">
             <Button kind="secondary" size="2xl" className="cb-nt-action-btn" onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
             <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={handleSubmit} data-testid="new-thread-create-btn">{t('newThreadCreateBtn')}</Button>
@@ -148,7 +158,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
         <ModalFooter>
           <Button kind="danger--tertiary" data-testid="new-thread-draft-discard-btn" onClick={() => { if (savedDraft) actions.deleteThreadDraft(savedDraft.id); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadDraftDiscard')}</Button>
           <Button kind="secondary" data-testid="new-thread-draft-keep-btn" onClick={handleCloseConfirm}>{t('newThreadDraftKeep')}</Button>
-          <Button kind="primary" disabled={!prompt.trim()} data-testid="new-thread-draft-save-btn" onClick={() => { actions.saveThreadDraft({ id: savedDraft?.id ?? null, title: '', prompt, projectId: resolvedProjectId, summaryAgent: null }); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadSaveDraftBtn')}</Button>
+          <Button kind="primary" disabled={!prompt.trim()} data-testid="new-thread-draft-save-btn" onClick={() => { actions.saveThreadDraft({ id: savedDraft?.id ?? null, title: '', prompt, projectId: resolvedProjectId, summaryAgent: null, spawnAgent }); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadSaveDraftBtn')}</Button>
         </ModalFooter>
       </ComposedModal>
     </Theme>

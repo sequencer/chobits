@@ -5,7 +5,7 @@
 use crate::federation::FederationEngine;
 use crate::federation::blobs::markdown_code_ranges;
 use crate::federation::crypto::sha256_hex;
-use crate::federation::db::{dt_to_ms, parse_json, to_json};
+use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, to_json};
 use crate::federation::types::{
     Actor, Address, AttachmentManifest, FedError, FedResult, HarnessBinding, HarnessModelSpec,
     PROTOCOL_VERSION, RevisionEffect, ThreadOpPayload, ThreadRef, ThreadRole, WorkerCatalogEntry,
@@ -61,6 +61,10 @@ pub struct ThreadTimelineItemDto {
     pub in_reply_to: Option<i64>,
     pub body: String,
     pub mentions: Vec<String>,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub skipped_targets: Vec<String>,
     pub attachments: Vec<AttachmentManifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_wake_id: Option<String>,
@@ -147,6 +151,10 @@ pub struct SubmitPostReq {
     pub attach_refs: Vec<String>,
     #[serde(default, alias = "secret_lease_ids")]
     pub secret_lease_ids: Vec<String>,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default, alias = "skipped_targets")]
+    pub skipped_targets: Vec<String>,
 }
 
 impl SubmitPostReq {
@@ -316,6 +324,8 @@ pub struct CreateProjectReq {
     pub icon: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub initial_members: Vec<UpsertMemberReq>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -327,8 +337,8 @@ pub struct UpdateProjectReq {
     pub description: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
-    #[serde(default)]
-    pub color: Option<String>,
+    #[serde(default, deserialize_with = "super::types::deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub color: Option<Option<String>>,
     #[serde(default)]
     pub status: Option<String>,
 }
@@ -377,6 +387,8 @@ pub struct UpsertDraftReq {
     pub project_id: Option<String>,
     #[serde(default)]
     pub summary_agent: Option<String>,
+    #[serde(default)]
+    pub spawn_agent: Option<SpawnAgentDirectReq>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,7 +477,25 @@ fn resolve_mention_membership<'a>(
     }
 }
 
-fn validate_agent_name(raw: &str) -> FedResult<String> {
+fn post_attention_suppressed(silent: bool, skipped_targets: &[String], viewer: &Address) -> bool {
+    silent
+        || skipped_targets.iter().any(|target| {
+            Address::from_str(target).is_ok_and(|addr| same_account_id(&addr, viewer))
+        })
+}
+
+fn validate_skipped_targets(targets: &[String]) -> FedResult<()> {
+    for target in targets {
+        if !Address::from_str(target).is_ok_and(|addr| addr.is_account()) {
+            return Err(FedError::BadRequest(
+                "skippedTargets must contain canonical account addresses".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_agent_name(raw: &str) -> FedResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -1392,6 +1422,8 @@ impl FederationEngine {
                     false,
                     None,
                     vec![],
+                    false,
+                    &[],
                 )
                 .await?;
             first_seq = Some(seq);
@@ -1486,7 +1518,10 @@ impl FederationEngine {
         is_agreement: bool,
         reviewer: Option<&str>,
         fused_source_seqs: Vec<i64>,
+        silent: bool,
+        skipped_targets: &[String],
     ) -> FedResult<(i64, Vec<RevisionEffect>, Vec<(Uuid, String, Address)>)> {
+        validate_skipped_targets(skipped_targets)?;
         let trow = sqlx::query(
             "SELECT status, current_seq FROM threads
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
@@ -1564,14 +1599,21 @@ impl FederationEngine {
                         mentioned_addrs.push(canon);
                     }
                     // Exclude self-mentions for execution.
-                    if mkind == "agent" && !same_account_id(maddr, author) {
+                    if mkind == "agent"
+                        && !same_account_id(maddr, author)
+                        && !post_attention_suppressed(silent, skipped_targets, maddr)
+                    {
                         wake_targets.insert(mid.clone(), (mid.clone(), maddr.clone()));
                     }
                 }
             }
             // Add agents with automatic trigger policy.
             for (mid, maddr, mkind, tpol) in &active_members {
-                if mkind == "agent" && tpol == "auto" && !same_account_id(maddr, author) {
+                if mkind == "agent"
+                    && tpol == "auto"
+                    && !same_account_id(maddr, author)
+                    && !post_attention_suppressed(silent, skipped_targets, maddr)
+                {
                     wake_targets.insert(mid.clone(), (mid.clone(), maddr.clone()));
                 }
             }
@@ -1581,8 +1623,9 @@ impl FederationEngine {
             "INSERT INTO thread_posts (
                 site_id, home_site, thread_id, seq, author, in_reply_to, body,
                 mentions_json, attachments_json, source_wake_id, hop_depth,
-                is_agreement, reviewer, fused_into_seq, fused_source_seqs_json, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, $14, $15)",
+                is_agreement, reviewer, fused_into_seq, fused_source_seqs_json, created_at,
+                silent, skipped_targets_json
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, $14, $15, $16, $17)",
         )
         .bind(self.site_id())
         .bind(&thread.home_site)
@@ -1599,6 +1642,8 @@ impl FederationEngine {
         .bind(reviewer)
         .bind(to_json(&fused_source_seqs)?)
         .bind(&now)
+        .bind(silent)
+        .bind(to_json(&skipped_targets)?)
         .execute(&mut *tx)
         .await?;
 
@@ -1639,6 +1684,8 @@ impl FederationEngine {
                 "in_reply_to": in_reply_to,
                 "body": body,
                 "mentions": mentioned_addrs,
+                "silent": silent,
+                "skipped_targets": skipped_targets,
                 "attachments": attachments,
                 "source_wake_id": source_wake_id,
                 "hop_depth": hop_depth,
@@ -1852,6 +1899,8 @@ impl FederationEngine {
         is_agreement: bool,
         reviewer: Option<&str>,
         fused_source_seqs: Vec<i64>,
+        silent: bool,
+        skipped_targets: &[String],
     ) -> FedResult<(i64, u64, Vec<String>)> {
         let (seq, effects, scheduled_wakes) = self
             .plan_and_insert_home_post_tx(
@@ -1866,6 +1915,8 @@ impl FederationEngine {
                 is_agreement,
                 reviewer,
                 fused_source_seqs,
+                silent,
+                skipped_targets,
             )
             .await?;
         let change = self
@@ -2564,6 +2615,8 @@ impl FederationEngine {
                 true,
                 Some(&reviewer.as_canonical()),
                 sorted,
+                false,
+                &[],
             )
             .await?;
         Ok((seq, rev))
@@ -2591,7 +2644,10 @@ impl FederationEngine {
                     p.creator AS project_creator, t.pinned, t.pinned_by, t.pinned_at,
                     CASE WHEN plan.local_id IS NOT NULL THEN
                         json_object('stage', plan.stage, 'priority', plan.priority, 'owner', plan.owner)
-                    END AS plan
+                    END AS plan,
+                    (SELECT json_group_array(DISTINCT r.agent) FROM thread_runs r
+                     WHERE r.site_id = t.site_id AND r.home_site = t.home_site
+                       AND r.thread_id = t.thread_id AND r.status = 'running') AS running_agents
              FROM threads t
              LEFT JOIN thread_memberships tm
                ON tm.site_id = t.site_id AND tm.home_site = t.home_site AND tm.thread_id = t.thread_id
@@ -2658,10 +2714,9 @@ impl FederationEngine {
                 home_site: home_site.clone(),
                 thread_id: thread_id.clone(),
             };
-            let (unread_count, unhandled_mention_seqs) = self
+            let (unread_count, post_count, mentions) = self
                 .compute_viewer_thread_unread_and_mentions(&tref_item, &actor.address)
-                .await
-                .unwrap_or((0, Vec::new()));
+                .await?;
             out.push(json!({
                 "id": local_id,
                 "localSiteId": self.site_id(),
@@ -2691,7 +2746,10 @@ impl FederationEngine {
                 "pinnedBy": r.try_get::<Option<String>, _>("pinned_by")?.filter(|_| can_view_project),
                 "viewerSubscribed": r.try_get::<i64, _>("viewer_subscribed")? != 0,
                 "unreadCount": unread_count,
-                "unhandledMentionSeqs": unhandled_mention_seqs,
+                "postCount": post_count,
+                "runningAgents": parse_json(&r.try_get::<String, _>("running_agents")?)?,
+                "unhandledMentionSeqs": mentions.iter().map(|p| &p["seq"]).collect::<Vec<_>>(),
+                "unhandledMentions": mentions,
             }));
         }
         Ok(out)
@@ -2782,11 +2840,21 @@ impl FederationEngine {
         let rrows = sqlx::query(
             "SELECT r.run_id, r.wake_id, r.kind, r.agent, r.executing_site, r.triggered_by_seq,
                     r.hop_depth, r.status, r.publication_status, r.started_at, r.finished_at,
-                    r.duration, r.summary, r.produced_post_seq, t.id AS turn_id
+                    r.duration, r.summary, r.produced_post_seq, t.id AS turn_id,
+                    t.status AS turn_status, a.id AS attempt_id, a.created_at AS claimed_at,
+                    a.status AS attempt_status, a.worker_id, a.harness, a.last_checkpoint_seq,
+                    a.lease_expires_at, r.stream_preview, r.usage_json,
+                    (SELECT COALESCE(MAX(frame_seq), 0) FROM turn_frames WHERE attempt_id = a.id) AS last_frame_seq,
+                    CASE WHEN a.id IS NULL THEN r.events_json ELSE
+                        (SELECT json_group_array(json(event_json) ORDER BY activity_seq)
+                         FROM run_activities WHERE attempt_id = a.id)
+                    END AS events
              FROM thread_runs r
              LEFT JOIN turns t
                ON t.site_id = r.site_id AND t.home_site = r.home_site
               AND t.thread_id = r.thread_id AND t.wake_id = r.wake_id
+             LEFT JOIN turn_attempts a
+               ON a.site_id = t.site_id AND a.turn_id = t.id AND a.id = t.current_attempt_id
              WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3
              ORDER BY r.started_at DESC",
         )
@@ -2798,7 +2866,7 @@ impl FederationEngine {
         let runs: Vec<Value> = rrows
             .into_iter()
             .map(|r| {
-                json!({
+                Ok(json!({
                     "runId": r.get::<String, _>(0),
                     "wakeId": r.get::<Option<String>, _>(1),
                     "turnId": r.get::<Option<String>, _>(14),
@@ -2814,9 +2882,21 @@ impl FederationEngine {
                     "duration": r.get::<String, _>(11),
                     "summary": r.get::<String, _>(12),
                     "producedPostSeq": r.get::<Option<i64>, _>(13),
-                })
+                    "turnStatus": r.get::<Option<String>, _>("turn_status"),
+                    "attemptId": r.get::<Option<String>, _>("attempt_id"),
+                    "attemptStatus": r.get::<Option<String>, _>("attempt_status"),
+                    "workerId": r.get::<Option<String>, _>("worker_id"),
+                    "harness": r.get::<Option<String>, _>("harness"),
+                    "lastCheckpointSeq": r.get::<Option<i64>, _>("last_checkpoint_seq"),
+                    "claimedAt": r.get::<Option<i64>, _>("claimed_at").map(|ms| ms_to_dt(ms).to_rfc3339()),
+                    "leaseExpiresAt": r.get::<Option<i64>, _>("lease_expires_at").map(|ms| ms_to_dt(ms).to_rfc3339()),
+                    "streamPreview": r.get::<Option<String>, _>("stream_preview"),
+                    "usage": r.get::<Option<&str>, _>("usage_json").map(parse_json).transpose()?,
+                    "lastFrameSeq": r.get::<i64, _>("last_frame_seq"),
+                    "events": parse_json(r.get("events"))?,
+                }))
             })
-            .collect();
+            .collect::<FedResult<_>>()?;
 
         // Scope pending & rejected submissions strictly to their author (Finding 13).
         let prows = sqlx::query(
@@ -2858,7 +2938,14 @@ impl FederationEngine {
         .fetch_optional(self.db.pool())
         .await?;
 
+        let (unread_count, post_count, mentions) = self
+            .compute_viewer_thread_unread_and_mentions(&tref, &actor.address)
+            .await?;
         Ok(json!({
+            "unreadCount": unread_count,
+            "postCount": post_count,
+            "unhandledMentionSeqs": mentions.iter().map(|p| &p["seq"]).collect::<Vec<_>>(),
+            "unhandledMentions": mentions,
             "id": local_id,
             "localSiteId": self.site_id(),
             "homeSite": tref.home_site,
@@ -2899,7 +2986,7 @@ impl FederationEngine {
         &self,
         tref: &ThreadRef,
         viewer: &Address,
-    ) -> FedResult<(i64, Vec<i64>)> {
+    ) -> FedResult<(i64, usize, Vec<Value>)> {
         let viewer_lc = viewer.as_canonical().to_ascii_lowercase();
         let watermark: i64 = sqlx::query_scalar::<_, i64>(
             "SELECT read_up_to_seq FROM user_thread_read_watermarks
@@ -2914,7 +3001,9 @@ impl FederationEngine {
         .unwrap_or(0);
 
         let rows = sqlx::query(
-            "SELECT p.seq, p.author, p.mentions_json, r.unread, r.unhandled_mention, r.read_at, r.mention_handled_at
+            "SELECT p.seq, p.author, p.mentions_json, p.created_at,
+                    CASE WHEN p.mentions_json != '[]' THEN substr(p.body, 1, 300) END AS preview,
+                    p.silent, p.skipped_targets_json, r.unread, r.unhandled_mention, r.read_at, r.mention_handled_at
              FROM thread_posts p
              LEFT JOIN user_post_receipts r
                ON r.site_id = p.site_id AND r.home_site = p.home_site
@@ -2931,12 +3020,19 @@ impl FederationEngine {
         .fetch_all(self.db.pool())
         .await?;
 
+        let post_count = rows.len();
         let mut unread = 0i64;
         let mut mentions = Vec::new();
         for r in rows {
             let seq: i64 = r.try_get("seq")?;
             let author: String = r.try_get("author")?;
             if author.eq_ignore_ascii_case(&viewer_lc) {
+                continue;
+            }
+            let skipped_targets: Vec<String> =
+                serde_json::from_str(&r.try_get::<String, _>("skipped_targets_json")?)
+                    .unwrap_or_default();
+            if post_attention_suppressed(r.try_get("silent")?, &skipped_targets, viewer) {
                 continue;
             }
             let read_at: Option<String> = r.try_get("read_at")?;
@@ -2955,10 +3051,18 @@ impl FederationEngine {
             });
             let is_handled = handled_at.is_some() || row_mention == Some(0);
             if is_mentioned && !is_handled {
-                mentions.push(seq);
+                mentions.push(json!({
+                    "seq": seq,
+                    "author": author,
+                    "createdAt": r.try_get::<String, _>("created_at")?,
+                    "body": r.try_get::<String, _>("preview")?,
+                    "mentions": mentions_vec,
+                    "unhandledMentionFor": [viewer.as_canonical()],
+                    "unreadFor": if is_read { vec![] } else { vec![viewer.as_canonical()] },
+                }));
             }
         }
-        Ok((unread, mentions))
+        Ok((unread, post_count, mentions))
     }
 
     pub async fn decorate_posts_with_viewer_receipts(
@@ -3009,7 +3113,9 @@ impl FederationEngine {
             );
         }
         for p in posts.iter_mut() {
-            if p.author.eq_ignore_ascii_case(&viewer_lc) {
+            if p.author.eq_ignore_ascii_case(&viewer_lc)
+                || post_attention_suppressed(p.silent, &p.skipped_targets, viewer)
+            {
                 continue;
             }
             let rec = by_seq.get(&p.seq);
@@ -3058,7 +3164,7 @@ impl FederationEngine {
             None => ("<", "DESC", before.unwrap_or(i64::MAX)),
         };
         let query = format!(
-            "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json,
+            "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json, silent, skipped_targets_json,
                     source_wake_id, hop_depth, is_agreement, reviewer, fused_into_seq,
                     fused_source_seqs_json, created_at
              FROM thread_posts
@@ -3089,6 +3195,9 @@ impl FederationEngine {
                 in_reply_to: r.try_get("in_reply_to")?,
                 body: r.try_get("body")?,
                 mentions: serde_json::from_str(&r.try_get::<String, _>("mentions_json")?)
+                    .unwrap_or_default(),
+                silent: r.try_get("silent")?,
+                skipped_targets: serde_json::from_str(&r.try_get::<String, _>("skipped_targets_json")?)
                     .unwrap_or_default(),
                 attachments: serde_json::from_str(&r.try_get::<String, _>("attachments_json")?)
                     .unwrap_or_default(),
@@ -3139,16 +3248,21 @@ impl FederationEngine {
         Self::reject_raw_secret_uris(&body)?;
 
         // Canonical intent hash for transactional idempotency (Finding 14).
-        let intent_hash = sha256_hex(
-            to_json(&json!({
-                "body": body,
-                "in_reply_to": req.in_reply_to,
-                "attach_refs": attach_refs,
-                "attachments": raw_manifests,
-                "source_wake_id": source_wake_id,
-            }))?
-            .as_bytes(),
-        );
+        validate_skipped_targets(&req.skipped_targets)?;
+        let mut intent = json!({
+            "body": body,
+            "in_reply_to": req.in_reply_to,
+            "attach_refs": attach_refs,
+            "attachments": raw_manifests,
+            "source_wake_id": source_wake_id,
+        });
+        if req.silent {
+            intent["silent"] = json!(true);
+        }
+        if !req.skipped_targets.is_empty() {
+            intent["skipped_targets"] = json!(req.skipped_targets);
+        }
+        let intent_hash = sha256_hex(to_json(&intent)?.as_bytes());
         let route_key = if source_wake_id.is_some() { "agent-reply" } else { "post" };
         let actor_canon = actor.address.as_canonical();
 
@@ -3226,6 +3340,8 @@ impl FederationEngine {
                     false,
                     None,
                     vec![],
+                    req.silent,
+                    &req.skipped_targets,
                 )
                 .await?;
             if !req.secret_lease_ids.is_empty() {
@@ -3379,6 +3495,8 @@ impl FederationEngine {
                 "attachments": validated_atts,
                 "source_wake_id": source_wake_id,
                 "hop_depth": hop_depth,
+                "silent": req.silent,
+                "skipped_targets": req.skipped_targets,
             }),
         };
         let signed = self.enqueue_peer_op_tx(&mut *tx, "/threads/submit", op).await?;
@@ -4222,7 +4340,7 @@ impl FederationEngine {
     // Worker Catalog & Agent Spawn Requests (`server-spec.md` §5.2)
     // -----------------------------------------------------------------------
 
-    fn catalog_permissions(&self, harness: &str) -> (String, Vec<String>) {
+    pub(crate) fn catalog_permissions(&self, harness: &str) -> (String, Vec<String>) {
         let ceiling = crate::federation::gate::resolve_worker_ceiling(
             self.harness_permission(harness),
             self.config.default_worker_permission.as_deref(),
@@ -4282,6 +4400,115 @@ impl FederationEngine {
         }
 
         Ok(out)
+    }
+
+    /// Studio's directory includes mirrored services for discovery, even when
+    /// their current availability and permissions have not been verified.
+    pub async fn studio_worker_catalog(&self, actor: &Actor) -> FedResult<Vec<Value>> {
+        let local = self.build_local_worker_catalog_for_requester(Some(&actor.address), None).await?;
+        let mut workers: Vec<Value> = local.into_iter().map(|entry| {
+            let mut value = json!(entry);
+            value["id"] = json!(entry.address);
+            value["name"] = json!(entry.harness);
+            value["owners"] = json!([]);
+            value["isLocal"] = json!(true);
+            value
+        }).collect();
+        let rows = sqlx::query(
+            "SELECT address, resource_site, description, capabilities
+             FROM directory_resources
+             WHERE site_id = $1 AND resource_site != $1 AND kind = 'service' AND blocked = 0
+             ORDER BY address ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        for row in rows {
+            let address: String = row.get(0);
+            let site: String = row.get(1);
+            let capabilities: Value = serde_json::from_str(&row.get::<String, _>(3)).unwrap_or_default();
+            let harness = capabilities.get("harness").and_then(Value::as_str)
+                .unwrap_or_else(|| address.split('@').next().unwrap_or(&address));
+            let models: Vec<HarnessModelSpec> = capabilities.get("models").cloned()
+                .and_then(|m| serde_json::from_value(m).ok()).unwrap_or_default();
+            let default_model = capabilities.get("defaultModel").or_else(|| capabilities.get("default_model"))
+                .or_else(|| capabilities.get("model")).and_then(Value::as_str)
+                .filter(|id| models.iter().any(|m| m.id == *id));
+            workers.push(json!({
+                "id": address, "address": address, "name": harness, "harness": harness,
+                "site": site, "description": row.get::<String, _>(2), "owners": [],
+                "status": "unknown", "modelsLoading": models.is_empty(), "models": models,
+                "defaultModel": default_model, "allowedPermissions": [], "isLocal": false,
+            }));
+        }
+        Ok(workers)
+    }
+
+    /// Serialize local agents consistently for bootstrap and mutation responses.
+    pub(crate) async fn studio_agent_identities(&self, actor: &Actor, address: Option<&str>) -> FedResult<Vec<Value>> {
+        let is_admin = self.is_site_admin_async(actor).await?;
+        let workers = self.build_local_worker_catalog(None).await?;
+        let rows = sqlx::query(
+            "SELECT a.*, t.local_id, t.iid, t.title,
+                    EXISTS(SELECT 1 FROM turns r JOIN turn_attempts x ON x.id = r.current_attempt_id
+                        WHERE r.site_id = a.site_id AND r.conversation_address = a.address
+                        AND r.status IN ('claimed', 'running') AND x.lease_expires_at > $3) AS busy
+             FROM agents a LEFT JOIN threads t
+               ON t.site_id = a.site_id AND t.home_site = a.home_site AND t.thread_id = a.thread_id
+             WHERE a.site_id = $1 AND a.retired = 0
+               AND ($2 IS NULL OR lower(a.address) = lower($2))
+               AND (a.provision_request_id IS NULL OR EXISTS(
+                   SELECT 1 FROM thread_memberships m WHERE m.site_id = a.site_id
+                   AND m.home_site = a.home_site AND m.thread_id = a.thread_id
+                   AND m.member_account_id = a.agent_id AND m.member_site = a.site_id))
+             ORDER BY lower(a.name)",
+        )
+        .bind(self.site_id())
+        .bind(address)
+        .bind(dt_to_ms(Utc::now()))
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut identities = Vec::new();
+        for r in rows {
+            let tref = ThreadRef { home_site: r.get("home_site"), thread_id: r.get("thread_id") };
+            let role = self.get_actor_thread_role_pool(&tref, actor).await?;
+            let creator: String = r.get("creator_address");
+            let is_creator = Address::from_str(&creator).ok().is_some_and(|a| same_account_id(&a, &actor.address))
+                || creator.eq_ignore_ascii_case(&actor.address.as_canonical());
+            if !is_admin && !is_creator && role.is_none() {
+                continue;
+            }
+            let archived = r.get::<i64, _>("archived") != 0;
+            let worker_address: String = r.get("worker_address");
+            let worker_online = workers.iter().any(|w| w.address.eq_ignore_ascii_case(&worker_address));
+            let status = if archived { "archived" } else if r.get::<i64, _>("busy") != 0 { "busy" }
+                else if worker_online { "idle" } else { "offline" };
+            let display_name: String = r.get("display_name");
+            let name: String = r.get("name");
+            let can_manage = actor.is_human && (is_admin || is_creator || role.is_some_and(|(_, r)| r.can_admin()));
+            identities.push(json!({
+                "address": r.get::<String, _>("address"), "name": name,
+                "displayName": if display_name.is_empty() { name } else { display_name },
+                "kind": "agent", "site": self.site_id(), "status": status,
+                "harness": r.get::<String, _>("harness"), "workerAddress": worker_address,
+                "model": r.get::<String, _>("model"), "reasoningEffort": r.get::<String, _>("reasoning_effort"),
+                "sandboxMode": r.get::<String, _>("sandbox_mode"),
+                "accountSlotId": r.get::<String, _>("account_slot_id"),
+                "permissionPolicyVersion": r.get::<i64, _>("permission_policy_version"),
+                "homeSite": tref.home_site, "threadId": tref.thread_id,
+                "originThreadId": r.get::<Option<String>, _>("local_id"),
+                "originThreadIid": r.get::<Option<i64>, _>("iid"),
+                "originThreadTitle": r.get::<Option<String>, _>("title"),
+                "creator": creator, "archived": archived, "archivedAt": r.get::<Option<String>, _>("archived_at"),
+                "canManage": can_manage, "canRename": can_manage && tref.home_site == self.site_id(),
+            }));
+        }
+        Ok(identities)
+    }
+
+    pub(crate) async fn studio_agent_identity(&self, actor: &Actor, address: &str) -> FedResult<Value> {
+        self.studio_agent_identities(actor, Some(address)).await?.pop()
+            .ok_or_else(|| FedError::NotFound(format!("Agent '{address}' not found")))
     }
 
     pub async fn list_agent_workers(
@@ -5098,6 +5325,11 @@ impl FederationEngine {
                     "request_id": request_id,
                     "decision": req.decision,
                     "decision_note": req.decision_note,
+                    "worker_address": req.worker_address,
+                    "model": req.model,
+                    "reasoning_effort": req.reasoning_effort,
+                    "sandbox_mode": req.sandbox_mode,
+                    "name": req.name,
                 }),
             };
             let signed = self.enqueue_peer_op_tx(&mut *tx, "/threads/submit", op).await?;
@@ -5153,11 +5385,38 @@ impl FederationEngine {
         let requester_str: String = r.try_get("requester_address")?;
         let requester_membership_id: Option<String> = r.try_get("requester_membership_id")?;
         let target_site: String = r.try_get("target_site")?;
+        let worker_address: String = r.try_get("worker_address")?;
+        if req.worker_address.as_ref().is_some_and(|worker| !worker.eq_ignore_ascii_case(&worker_address)) {
+            return Err(FedError::BadRequest("The selected worker cannot change during approval".into()));
+        }
         let harness: String = r.try_get("harness")?;
-        let model: String = r.try_get("model")?;
-        let effort: Option<String> = r.try_get("reasoning_effort")?;
-        let sandbox_mode: String = r.try_get("sandbox_mode")?;
-        let requested_name: Option<String> = r.try_get("requested_name")?;
+        let mut model: String = r.try_get("model")?;
+        let mut effort: Option<String> = r.try_get("reasoning_effort")?;
+        let mut sandbox_mode: String = r.try_get("sandbox_mode")?;
+        let mut requested_name: Option<String> = r.try_get("requested_name")?;
+        if status == "pending" {
+            if let Some(ref selected_model) = req.model {
+                if selected_model != &model {
+                    effort = None;
+                }
+                model = selected_model.trim().to_owned();
+            }
+            if let Some(ref selected_effort) = req.reasoning_effort {
+                effort = (!selected_effort.trim().is_empty()).then(|| selected_effort.trim().to_owned());
+            }
+            if let Some(ref selected_permission) = req.sandbox_mode {
+                sandbox_mode = selected_permission.trim().to_owned();
+            }
+            if let Some(ref selected_name) = req.name {
+                requested_name = if selected_name.trim().is_empty() { None } else { Some(validate_agent_name(selected_name)?) };
+            }
+        } else if req.model.as_ref().is_some_and(|value| value != &model)
+            || req.reasoning_effort.as_deref().is_some_and(|value| Some(value) != effort.as_deref())
+            || req.sandbox_mode.as_ref().is_some_and(|value| value != &sandbox_mode)
+            || req.name.as_deref().is_some_and(|value| Some(value) != requested_name.as_deref())
+        {
+            return Err(FedError::conflict("Provisioning configuration is already fixed"));
+        }
         let initial_prompt: String = r.try_get("initial_prompt")?;
         let existing_prov_op_id: Option<String> = r.try_get("provision_operation_id")?;
         let existing_prov_payload_json: Option<String> = r.try_get("provision_payload_json")?;
@@ -5204,7 +5463,8 @@ impl FederationEngine {
                 "UPDATE agent_spawn_requests
                  SET status = 'provisioning', provision_operation_id = $5,
                      provision_payload_json = NULLIF($6, ''),
-                     decided_by = COALESCE(decided_by, $7), decided_at = COALESCE(decided_at, $8), updated_at = $8
+                     decided_by = COALESCE(decided_by, $7), decided_at = COALESCE(decided_at, $8), updated_at = $8,
+                     model = $9, reasoning_effort = $10, sandbox_mode = $11, requested_name = $12, decision_note = $13
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4
                    AND status = 'pending'",
             )
@@ -5216,6 +5476,11 @@ impl FederationEngine {
             .bind(&prov_payload_json)
             .bind(approver.address.as_canonical())
             .bind(&now)
+            .bind(&model)
+            .bind(&effort)
+            .bind(&sandbox_mode)
+            .bind(&requested_name)
+            .bind(req.decision_note.as_deref())
             .execute(&mut *tx)
             .await?;
             if upd.rows_affected() == 0 {
@@ -5652,6 +5917,8 @@ impl FederationEngine {
                     false,
                     None,
                     vec![],
+                    false,
+                    &[],
                 )
                 .await?;
             initial_post_seq = Some(pseq);
@@ -5662,7 +5929,7 @@ impl FederationEngine {
         let upd = sqlx::query(
             "UPDATE agent_spawn_requests
              SET status = 'approved', spawned_agent_address = $5, spawned_membership_id = $6,
-                 initial_post_seq = $7, decision_note = $8, updated_at = $9
+                 initial_post_seq = $7, decision_note = COALESCE($8, decision_note), updated_at = $9
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4
                AND status = 'provisioning'",
         )
@@ -5759,29 +6026,37 @@ impl FederationEngine {
                 wiki_by_project.entry(pid).or_default().push(page);
             }
         }
-        let workers = self.build_local_worker_catalog(None).await?;
+        let workers = self.studio_worker_catalog(actor).await?;
 
+        let local = self.local_site_entry();
+        let mut sites = vec![json!({
+            "id": local.site_id, "label": local.site_id, "endpoint": local.endpoint,
+            "description": local.description, "trustDomain": local.trust_domain,
+            "transport": if self.config.spiffe_svid.is_some() { Some("SPIFFE mTLS") } else { None },
+            "status": "online", "isLocal": true,
+        })];
         let site_rows = sqlx::query(
-            "SELECT remote_site_id, endpoint, description, blocked FROM directory_sites WHERE site_id = $1 ORDER BY remote_site_id ASC",
+            "SELECT d.remote_site_id, d.endpoint, d.description, d.blocked, COALESCE(p.trust_domain, d.trust_domain),
+                    p.remote_site_id IS NOT NULL AS paired
+             FROM directory_sites d LEFT JOIN site_pins p
+               ON p.site_id = d.site_id AND p.remote_site_id = d.remote_site_id
+             WHERE d.site_id = $1 AND d.remote_site_id != $1 ORDER BY d.remote_site_id ASC",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
         .await?;
-        let sites: Vec<Value> = site_rows
-            .into_iter()
-            .map(|r| {
-                let sid: String = r.get(0);
-                let blocked = r.get::<i64, _>(3) != 0;
-                json!({
-                    "id": sid,
-                    "name": sid,
-                    "endpoint": r.get::<String, _>(1),
-                    "description": r.get::<String, _>(2),
-                    "status": if sid == self.site_id() { "online" } else if blocked { "offline" } else { "online" },
-                    "isLocal": sid == self.site_id(),
-                })
-            })
-            .collect();
+        for r in site_rows {
+            let sid: String = r.get(0);
+            let blocked = r.get::<i64, _>(3) != 0;
+            let paired = r.get::<bool, _>(5);
+            let status = if blocked { "offline".to_owned() }
+                else if paired { self.resolve_peer_site_status(&sid, false).await } else { "unknown".to_owned() };
+            sites.push(json!({
+                "id": sid, "label": sid, "endpoint": r.get::<String, _>(1),
+                "description": r.get::<String, _>(2), "status": status,
+                "trustDomain": r.get::<Option<String>, _>(4), "isLocal": false,
+            }));
+        }
 
         let user_rows = sqlx::query(
             "SELECT address, name, display_name, is_admin FROM users
@@ -5804,33 +6079,7 @@ impl FederationEngine {
                 })
             })
             .collect();
-        let agent_rows = sqlx::query(
-            "SELECT address, name, display_name, harness, model, reasoning_effort, sandbox_mode, home_site, thread_id
-             FROM agents WHERE site_id = $1 AND archived = 0 AND retired = 0 ORDER BY lower(name) ASC",
-        )
-        .bind(self.site_id())
-        .fetch_all(self.db.pool())
-        .await?;
-        for r in agent_rows {
-            let hs: String = r.get(7);
-            let tid: String = r.get(8);
-            if !is_admin && !visible_thread_keys.contains(&(hs.clone(), tid.clone())) {
-                continue;
-            }
-            identities.push(json!({
-                "address": r.get::<String, _>(0),
-                "name": r.get::<String, _>(1),
-                "displayName": r.get::<String, _>(2),
-                "kind": "agent",
-                "site": self.site_id(),
-                "harness": r.get::<String, _>(3),
-                "model": r.get::<String, _>(4),
-                "reasoningEffort": r.get::<String, _>(5),
-                "sandboxMode": r.get::<String, _>(6),
-                "homeSite": hs,
-                "threadId": tid,
-            }));
-        }
+        identities.extend(self.studio_agent_identities(actor, None).await?);
 
         let prefs = sqlx::query(
             "SELECT theme, locale, editor_word_wrap, compare_side_by_side FROM user_preferences
@@ -5865,7 +6114,7 @@ impl FederationEngine {
         .unwrap_or_default();
         let user_pinned_threads: Vec<String> = pin_rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
         let draft_rows = sqlx::query(
-            "SELECT id, title, prompt, project_id, summary_agent, updated_at
+            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json
              FROM user_thread_drafts
              WHERE site_id = $1 AND LOWER(viewer_address) = $2
              ORDER BY updated_at DESC",
@@ -5873,23 +6122,37 @@ impl FederationEngine {
         .bind(self.site_id())
         .bind(&viewer_lc)
         .fetch_all(self.db.pool())
-        .await
-        .unwrap_or_default();
+        .await?;
         let user_thread_drafts: Vec<Value> = draft_rows
             .into_iter()
             .map(|r| {
-                json!({
+                Ok(json!({
                     "id": r.get::<String, _>(0),
                     "title": r.get::<String, _>(1),
                     "prompt": r.get::<String, _>(2),
                     "projectId": r.get::<Option<String>, _>(3),
                     "summaryAgent": r.get::<Option<String>, _>(4),
                     "updatedAt": r.get::<String, _>(5),
-                })
+                    "spawnAgent": r.get::<Option<&str>, _>(6).map(parse_json).transpose()?,
+                }))
             })
-            .collect();
+            .collect::<FedResult<_>>()?;
 
+        let (accounts, teams, cronjobs, secrets, shares, history) = tokio::try_join!(
+            self.list_worker_account_slots(actor),
+            self.list_studio_teams(actor),
+            self.list_cronjobs(actor),
+            self.list_user_secrets(actor),
+            self.list_resource_shares(actor),
+            self.list_approval_history(actor),
+        )?;
         Ok(json!({
+            "workerAccounts": accounts,
+            "teams": teams,
+            "cronjobs": cronjobs,
+            "secrets": secrets,
+            "resourceShares": shares,
+            "approvalHistory": history,
             "bootId": boot_id,
             "currentSeq": current_seq,
             "eventSeq": current_seq,
@@ -6011,21 +6274,10 @@ impl FederationEngine {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
+        for member in req.initial_members {
+            Self::write_project_member_tx(&mut tx, &id, &actor.address.as_canonical(), &member).await?;
+        }
         tx.commit().await?;
-        Ok(json!({
-            "id": id,
-            "name": req.name.trim(),
-            "description": req.description,
-            "icon": req.icon,
-            "color": req.color,
-            "status": "active",
-            "creator": actor.address.as_canonical(),
-            "createdAt": now,
-            "members": [{
-                "address": actor.address.as_canonical(),
-                "permission": "admin",
-                "addedAt": now,
-            }],
-        }))
+        self.get_project(actor, &id).await
     }
 }

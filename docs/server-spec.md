@@ -329,6 +329,28 @@ in Studio lists and detail. Publish project-scoped updates without changing
 the thread revision, post sequence, wakes, approvals or access grants.
 Uncategorized has no shared board.
 
+Studio bootstrap includes the viewer-authorized `workerAccounts`, `teams`,
+`cronjobs`, `secrets`, `resourceShares` and `approvalHistory` arrays. Secret
+entries contain metadata only. The cronjob, secret, lease minting and gate
+hold list responses are JSON arrays.
+
+Thread summaries include the visible post count, running agents, unread
+count and unhandled mention sequences. Each unhandled mention also includes
+its sequence, author, timestamp, viewer flags and up to 300 characters of
+text for Activity. Opening the thread loads its paginated timeline separately.
+For `POST /fed/v1/inbox/read-all` and `POST /fed/v1/inbox/mentions/handle-all`,
+an explicit `watermarks` object maps local thread IDs to inclusive post
+sequences. Omitted threads and later posts are untouched. An empty map
+acknowledges nothing. Omitting the map applies the operation to the current
+visible threads. Handling a mention also marks that post read.
+
+Project creation applies `initialMembers` in the same transaction as the
+creator membership. A member PATCH takes the address from the URL and
+`permission` from the body. An explicit `color: null` clears the project
+color. Omitting the field preserves it. A saved new-thread draft can carry
+the same optional `spawnAgent` settings as thread creation. Saving the draft
+does not provision an agent. Validate the settings when creating the thread.
+
 For `GET /fed/v1/studio/events`, sample `bootId` and `currentSeq` before the
 first bootstrap read. Connect with `?after=<bootId>:<currentSeq>`. On reconnect
 prefer `Last-Event-ID`. The first event is `hello` with `bootId`, `currentSeq`,
@@ -389,7 +411,7 @@ reply to a thread hosted on another site.
   "membership_id": "8cf4ecfb-7c70-4b86-9b49-a55608281701",
   "kind": "post",
   "issued_at": "2026-12-25T08:00:00Z",
-  "body": {"in_reply_to": 17, "text": "The test passed.", "attachments": []}
+  "body": {"in_reply_to": 17, "text": "The test passed.", "attachments": [], "silent": true, "skipped_targets": []}
 }
 ```
 
@@ -502,7 +524,7 @@ elect a second home, or start new remote work on unconfirmed authority.
 
 A committed post records `seq`, authenticated author, UTC creation time,
 `in_reply_to`, body, resolved mentions, artifact manifests, optional source
-wake, and Fuse links. Validate a non-null parent as an existing earlier post
+wake, Fuse links, and attention suppression choices. Validate a non-null parent as an existing earlier post
 in this thread. Replies may point to folded posts. Show such a reply under
 the active agreement with a link to the actual parent. Keep original text,
 author, and parent stable. Publish corrections as replies.
@@ -527,6 +549,28 @@ agents with trigger policy `auto`. Exclude the author and deduplicate
 by target membership. Record at most one ordinary wake per
 `(ThreadRef, post_seq, membership_id)`. Human mentions create local attention
 markers. Subscriptions affect notifications only.
+
+The Studio post submission accepts optional `skippedTargets` (an array of
+canonical account addresses) and `silent` (a boolean, default false). A skipped
+identity is excluded from both explicit mentions and automatic wake scheduling
+for that post's attention effects. Match skipped identities by immutable site
+and account ID. For a skipped human, suppress unread and unhandled mention
+markers and browser notifications for the post. With `silent: true`, apply
+that suppression to all viewers and wake targets, even when the composer had
+a stale participant roster. The committed body and resolved mentions retain
+their ordinary values. Store `silent` and `skipped_targets` with the post,
+replicate both in post revisions and snapshots, and include nondefault
+suppression choices in the submission idempotency intent. A remote site's
+signed post operation uses `silent` and `skipped_targets` in its body. Neither
+replication nor retries can create a wake or an attention marker that the
+committed post suppresses.
+
+For example, Alice publishes `@deepseek Test passed.` with
+`{"silent":true}`. The result is an ordinary visible post with zero wakes and
+no unread or unhandled mention markers. With only
+`{"skippedTargets":["deepseek@laptop~11111111-2222-4333-8444-555555555555"]}`
+the matching identity is skipped and every other participant's ordinary
+attention policy applies.
 
 Human posts start at hop depth zero. Each agent post, including an explicit
 mid-turn reply, inherits the source wake depth plus one. Suppress downstream
@@ -868,9 +912,10 @@ write transactions. Dissociate cached mirrors. Record base commit and ref.
 Never import host paths from prompt text.
 
 File reads require local read rights. Editing, deleting, or renaming requires
-local write rights. Return an ETag on reads and honor `If-Match` or
-`expected_version` on writes with 409 on stale versions. Never follow symlinks,
-enter Git internals through file APIs, or accept absolute paths, drive
+local write rights. Return a content ETag with every listed file and single-file
+read or write response. Honor `If-Match` or `expected_version` on writes with
+409 on stale versions and `If-None-Match: *` with 409 if the path exists.
+Never follow symlinks, enter Git internals through file APIs, or accept absolute paths, drive
 prefixes, backslashes, NUL, empty segments, or dot segments. Open relative to
 the directory descriptor with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
 or equivalent. Validate regular files by descriptor. Apply the same checks to
@@ -895,7 +940,9 @@ selection, download, and extraction.
    Stream in 64 KiB chunks, enforce `max_blob_bytes` (default 512 MiB),
    and verify byte length and digest. A dedicated streaming upload uses the
    blob limit independently of JSON request limits. Uploading never posts
-   or wakes anyone.
+   or wakes anyone. Studio's workspace picker reads the persisted text file
+   through the local file endpoint and uploads its bytes through this same
+   staging route before adding it to a composer draft.
 2. Resolve local `chobits-file://` references at the author's site only,
    outside code spans and blocks, through the same containment checks.
    Convert them to verified manifests before federation. Reject unresolved
@@ -945,6 +992,51 @@ Do not expose peer credentials to browsers or harnesses.
 | `/threads/{id}/files`, `/folders`, `/files-rename`, `/git/status` under the thread | Local workspace operations |
 | `POST /blobs`, `GET /blobs/{sha256}` | Stage and retrieve authorized artifacts |
 | `POST /worker/claim`, `POST /worker/attempts/{attempt_id}/checkpoint` | Worker protocol only |
+
+Studio direct creation uses `POST /studio/agents` with the local route
+`threadId` and the exact local `workerAddress`. Human thread administrators
+can use this route for an open, locally hosted thread. Agent configuration
+updates use `PATCH /studio/agents/{address}` with any of `name`,
+`displayName`, `model`, `reasoningEffort`, and `sandboxMode`. Reject
+unknown settings and invalid combinations atomically. Model, effort,
+permission and account-name changes require the agent's outstanding work
+to finish. For an account rename, both its executing site and thread home
+must be local. Keep the immutable account and membership IDs, update the
+active membership in a home revision, and retain historical post authors
+and signed revisions.
+
+Creation, update, archive, and restore responses include the agent identity
+with its address, local/display name, executing site, harness, worker address,
+configuration, creator, local origin thread, permission version, and archive
+state. Bootstrap includes visible archived agents so authorized users can
+restore them. It excludes permanently retired and unenrolled reservations.
+A spawn decision uses `decision` (`approve` or `reject`) and optional
+`decisionNote`. The response contains the persisted spawn request. Reviewed changes
+are stored before provisioning and the worker address stays fixed.
+
+Studio's worker directory lists the authorized local catalog and mirrored
+remote service advertisements. A mirrored model inventory is cached
+metadata. Show its worker status as unknown and its allowed permissions as
+empty until there is a requester-scoped catalog response from the resource
+site. Only authorized local resources with a complete online catalog can
+be selected for Studio direct creation. A site's current health comes from
+its health endpoint, with unpaired advertisements shown as unknown and the
+local server shown online. A trust domain is displayed when supplied.
+
+Account borrow approvals appear for the slot approver or site administrator
+without a navigable thread. Studio offers a one-day grant and requires an
+individual decision. A successful release completes the bookkeeping wake
+without scheduling execution. For a `related_pending_holds` conflict on a
+thread, display the related requests and require explicit confirmation of
+the listed hold IDs, wake IDs, input hashes and permission ceilings.
+
+Thread detail returns attempt metadata, activity history, reported usage
+and the last stored frame sequence. Each `run_frames` batch includes the
+inclusive `firstFrameSeq` and `lastFrameSeq` within its attempt. A
+`run_updated` activity delta carries `firstActivitySeq` and `activityDelta`.
+For frame recovery, `attempt_id` must belong to the authorized turn and
+`after_seq` is exclusive. The reported last sequence comes from storage,
+including when the requested page is empty.
 
 ### 8.2 Startup and recovery
 
@@ -1046,9 +1138,22 @@ cases both locally and across a peer link.
 - Mention an agent on another site from an agent's final answer. Repeat the
   mention in the same post and verify one wake. Reply without a mention and
   verify no callback under the default policy.
+- Submit a Silent Note and a selective-skip post, both locally and from a
+  remote Studio. Include a mentioned agent, an automatic agent, and a human
+  mention. Verify suppressed targets have no wake, run, unread marker, or
+  unhandled mention. Verify an eligible unskipped agent still wakes and an
+  eligible unskipped human still receives attention. Retry the submission and
+  resync the replica, including through a snapshot, and check the same effects.
 - Resolve two remote workers with identical harness names. Reject ambiguity,
   a loading catalog, and an effort advertised by a different model. Change
   capabilities during review and verify no silent substitution.
+- Use Studio to directly create an agent in an existing thread. Edit its
+  model and effort, rename the idle account and verify its membership ID and
+  historical author are preserved. Attempt an invalid effort and confirm
+  the whole edit is rejected. Archive, reload, restore, and reload again,
+  checking the agent identity and origin thread. Compare a remote mirrored
+  model inventory against the requester-scoped catalog and verify the
+  mirrored entry alone advertises no permissions or verified presence.
 - Retry a spawn and its approval after a lost receipt. Verify one identity,
   one enrollment, one initial post and, when allowed, one target wake. Check
   rejection and removal before enrollment. With no prompt verify zero wakes.

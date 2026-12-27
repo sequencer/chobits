@@ -290,7 +290,7 @@ impl FederationEngine {
             Some(&local_id),
             None,
             &dto,
-            crate::federation::EventAudience::Thread(tref),
+            crate::federation::EventAudience::Thread(tref.clone()),
         );
         Ok(dto)
     }
@@ -449,7 +449,7 @@ impl FederationEngine {
             Some(&local_id),
             None,
             &dto,
-            crate::federation::EventAudience::Thread(tref),
+            crate::federation::EventAudience::Thread(tref.clone()),
         );
         Ok(dto)
     }
@@ -628,7 +628,7 @@ impl FederationEngine {
             Some(&local_id),
             None,
             &dto,
-            crate::federation::EventAudience::Thread(tref),
+            crate::federation::EventAudience::Thread(tref.clone()),
         );
         Ok(dto)
     }
@@ -715,7 +715,7 @@ impl FederationEngine {
                 Some(&local_id),
                 None,
                 &dto,
-                crate::federation::EventAudience::Thread(tref),
+                crate::federation::EventAudience::Thread(tref.clone()),
             );
             return Ok(dto);
         }
@@ -769,7 +769,7 @@ impl FederationEngine {
                     Some(&local_id),
                     None,
                     &dto,
-                    crate::federation::EventAudience::Thread(tref),
+                    crate::federation::EventAudience::Thread(tref.clone()),
                 );
                 Ok(dto)
             }
@@ -864,7 +864,7 @@ impl FederationEngine {
             Some(&local_id),
             None,
             &dto,
-            crate::federation::EventAudience::Thread(tref),
+            crate::federation::EventAudience::Thread(tref.clone()),
         );
         Ok(dto)
     }
@@ -1720,6 +1720,14 @@ impl FederationEngine {
         }
         Ok(json!({
             "address": addr.as_canonical(),
+            "site": self.site_id(),
+            "kind": "agent",
+            "status": "idle",
+            "archived": false,
+            "creator": actor.address.as_canonical(),
+            "canManage": true,
+            "canRename": true,
+            "originThreadId": tref.thread_id,
             "name": prepared.name,
             "displayName": prepared.display_name,
             "harness": prepared.harness,
@@ -1769,7 +1777,175 @@ impl FederationEngine {
             .await?;
         tx.commit().await?;
         self.notify_outbox();
-        Ok(out)
+        let address = out["address"].as_str().unwrap_or_default();
+        self.publish_studio_event_with_audience(
+            "agent_spawned", Some(&tref.thread_id), None,
+            &json!({ "homeSite": tref.home_site, "address": address }),
+            crate::federation::studio_replay::EventAudience::Thread(tref.clone()),
+        );
+        let mut identity = self.studio_agent_identity(actor, address).await?;
+        identity["membershipId"] = out["membershipId"].clone();
+        Ok(identity)
+    }
+
+    pub async fn update_studio_agent(&self, actor: &Actor, raw_addr: &str, body: Value) -> FedResult<Value> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden("Only human administrators may edit an agent".into()));
+        }
+        let fields = body.as_object().ok_or_else(|| FedError::BadRequest("Expected agent settings object".into()))?;
+        for (key, value) in fields {
+            if !matches!(key.as_str(), "name" | "displayName" | "display_name" | "model" |
+                "reasoningEffort" | "reasoning_effort" | "sandboxMode" | "sandbox_mode")
+                || !value.is_string()
+            {
+                return Err(FedError::BadRequest(format!("Unsupported or invalid agent setting '{key}'")));
+            }
+        }
+        let field = |camel: &str, snake: &str| fields.get(camel).or_else(|| fields.get(snake))
+            .and_then(Value::as_str).map(str::trim);
+
+        let catalog = self.build_local_worker_catalog_for_requester(Some(&actor.address), None).await?;
+        let mut tx = self.db.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT * FROM agents WHERE site_id = $1 AND lower(address) = lower($2) AND retired = 0",
+        )
+        .bind(self.site_id())
+        .bind(raw_addr)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Agent '{raw_addr}' not found")))?;
+        let old_address: String = row.get("address");
+        let creator: String = row.get("creator_address");
+        let tref = ThreadRef { home_site: row.get("home_site"), thread_id: row.get("thread_id") };
+        let is_creator = Address::from_str(&creator).ok().is_some_and(|a| same_account_id(&a, &actor.address))
+            || creator.eq_ignore_ascii_case(&actor.address.as_canonical());
+        if !is_creator && !self.is_site_admin_tx(&mut *tx, actor).await?
+            && !self.get_actor_thread_role_tx(&mut *tx, &tref, actor).await?.is_some_and(|(_, role)| role.can_admin())
+        {
+            return Err(FedError::Forbidden("Agent creator or administrator authority required".into()));
+        }
+        if row.get::<i64, _>("archived") != 0 {
+            return Err(FedError::conflict("Restore this agent before editing it"));
+        }
+
+        let old_name: String = row.get("name");
+        let old_model: String = row.get("model");
+        let old_effort: String = row.get("reasoning_effort");
+        let old_sandbox: String = row.get("sandbox_mode");
+        let harness: String = row.get("harness");
+        let worker: String = row.get("worker_address");
+        let old_display: String = row.get("display_name");
+        let name = field("name", "name").map(crate::federation::studio_store::validate_agent_name).transpose()?
+            .unwrap_or_else(|| old_name.clone());
+        let display_name = field("displayName", "display_name").map(str::to_owned).unwrap_or_else(|| {
+            if old_display == old_name { name.clone() } else { old_display }
+        });
+        let model = field("model", "model").unwrap_or(&old_model);
+        let entry = catalog.iter().find(|w| w.address.eq_ignore_ascii_case(&worker));
+        let effort = field("reasoningEffort", "reasoning_effort").map(str::to_owned).unwrap_or_else(|| {
+            if model == old_model { old_effort.clone() } else {
+                entry.and_then(|w| w.models.iter().find(|m| m.id == model))
+                    .and_then(|m| m.default_reasoning_effort.clone()).unwrap_or_default()
+            }
+        });
+        let (default_permission, allowed_permissions) = self.catalog_permissions(&harness);
+        let sandbox = field("sandboxMode", "sandbox_mode").map(|v| if v.is_empty() { default_permission.as_str() } else { v })
+            .unwrap_or(&old_sandbox);
+        let changes_config = model != old_model || effort != old_effort || sandbox != old_sandbox;
+        if model != old_model || effort != old_effort {
+            if let Some(error) = crate::federation::studio_store::validate_worker_selection_against_catalog(
+                &catalog, &harness, model, (!effort.is_empty()).then_some(effort.as_str()), sandbox,
+            ) {
+                return Err(FedError::BadRequest(error));
+            }
+        }
+        if sandbox != old_sandbox && !allowed_permissions.iter().any(|p| p == sandbox) {
+            return Err(FedError::BadRequest(format!("Permission '{sandbox}' is not allowed for '{worker}'")));
+        }
+
+        let renamed = name != old_name;
+        if renamed || changes_config {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE site_id = $1 AND conversation_address = $2
+                         AND status IN ('queued','claimed','running','reconciling'))
+                    OR EXISTS(SELECT 1 FROM thread_wakes WHERE site_id = $1 AND target_address = $2
+                         AND status IN ('held','waiting','admitted'))
+                    OR EXISTS(SELECT 1 FROM agent_spawn_requests WHERE site_id = $1 AND requester_address = $2
+                         AND status IN ('pending','provisioning'))",
+            ).bind(self.site_id()).bind(&old_address).fetch_one(&mut *tx).await?;
+            if active != 0 {
+                return Err(FedError::conflict("Wait for the agent's outstanding work before changing its configuration"));
+            }
+        }
+        let mut address = old_address.clone();
+        let now = now_iso();
+        if renamed {
+            if tref.home_site != self.site_id() {
+                return Err(FedError::conflict("Account names can be changed at the thread home when the agent is local"));
+            }
+            self.ensure_local_name_unique_tx(&mut tx, &name, Some(&old_address)).await?;
+            let agent_id: String = row.get("agent_id");
+            address = Address::with_id(&name, &Uuid::parse_str(&agent_id)
+                .map_err(|_| FedError::BadRequest("Invalid agent account ID".into()))?, self.site_id())?.as_canonical();
+            // Change mutable references while preserving signed revisions, posts,
+            // completed work and all immutable account and membership IDs.
+            let membership = sqlx::query(
+                "SELECT * FROM thread_memberships WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                 AND member_site = $1 AND member_account_id = $4 AND active = 1",
+            ).bind(self.site_id()).bind(&tref.home_site).bind(&tref.thread_id).bind(&agent_id)
+                .fetch_optional(&mut *tx).await?
+                .ok_or_else(|| FedError::conflict("Agent must be an active member to rename it"))?;
+            let mid: String = membership.get("membership_id");
+            sqlx::query("UPDATE thread_memberships SET member_address = $3, updated_at = $4 WHERE site_id = $1 AND membership_id = $2")
+                .bind(self.site_id()).bind(&mid).bind(&address).bind(&now).execute(&mut *tx).await?;
+            for statement in [
+                "UPDATE threads SET summary_agent = $3 WHERE site_id = $1 AND summary_agent = $2",
+                "UPDATE agent_policies SET agent_address = $3 WHERE site_id = $1 AND agent_address = $2",
+                "UPDATE resource_shares SET resource_address = $3 WHERE site_id = $1 AND resource_address = $2",
+                "UPDATE resource_shares SET grantor_address = $3 WHERE site_id = $1 AND grantor_address = $2",
+                "UPDATE resource_shares SET grantee_address = $3 WHERE site_id = $1 AND grantee_address = $2",
+                "UPDATE cronjobs SET agent_address = $3 WHERE site_id = $1 AND agent_address = $2",
+                "UPDATE secret_leases SET target_agent_address = $3 WHERE site_id = $1 AND target_agent_address = $2 AND revoked = 0",
+            ] {
+                sqlx::query(statement).bind(self.site_id()).bind(&old_address).bind(&address).execute(&mut *tx).await?;
+            }
+            // Directory publication is a signed operation. A renamed agent is
+            // rediscovered through its active membership and must be republished.
+            self.unpublish_directory_resources_tx(&mut *tx, &old_address).await?;
+            let meta = self.build_thread_meta_effect_value_tx(&mut *tx, &tref).await?;
+            self.append_home_revision_tx(&mut *tx, &tref, vec![
+                RevisionEffect { collection: "memberships".into(), key: mid.clone(), value: json!({
+                    "membership_id": mid, "member_address": address, "member_site": self.site_id(),
+                    "member_account_id": agent_id, "member_kind": "agent",
+                    "role": membership.get::<String, _>("role"),
+                    "trigger_policy": membership.get::<String, _>("trigger_policy"),
+                    "active": true, "admitted_revision": membership.get::<i64, _>("admitted_revision"),
+                    "revoked_revision": null, "created_at": membership.get::<String, _>("created_at"),
+                    "updated_at": now,
+                }) },
+                RevisionEffect { collection: "thread".into(), key: "meta".into(), value: meta },
+            ], &[]).await?;
+        }
+        sqlx::query(
+            "UPDATE agents SET address = $3, name = $4, display_name = $5, model = $6,
+              reasoning_effort = $7, sandbox_mode = $8, updated_at = $9,
+              permission_policy_version = permission_policy_version + $10,
+              permission_updated_at = CASE WHEN $10 != 0 THEN $11 ELSE permission_updated_at END
+             WHERE site_id = $1 AND address = $2",
+        ).bind(self.site_id()).bind(&old_address).bind(&address).bind(&name).bind(&display_name)
+            .bind(model).bind(&effort).bind(sandbox).bind(&now).bind(i64::from(changes_config))
+            .bind(dt_to_ms(Utc::now())).execute(&mut *tx).await?;
+        tx.commit().await?;
+        if renamed {
+            self.notify_outbox();
+            let _ = self.sync_directory_unpublication(&Address::from_str(&old_address)?).await;
+        }
+        self.publish_studio_event_with_audience(
+            "agent_updated", Some(&tref.thread_id), None,
+            &json!({ "homeSite": tref.home_site, "address": address }),
+            crate::federation::studio_replay::EventAudience::Thread(tref.clone()),
+        );
+        self.studio_agent_identity(actor, &address).await
     }
 
     pub async fn archive_or_delete_agent(
@@ -1826,6 +2002,17 @@ impl FederationEngine {
             return Err(FedError::conflict(
                 "Cannot restore a permanently retired/deleted agent ID",
             ));
+        }
+
+        if !archive && !retire {
+            let membership: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM thread_memberships WHERE site_id = $1
+                 AND home_site = $2 AND thread_id = $3 AND member_site = $1 AND member_account_id = $4 AND active = 1)",
+            ).bind(self.site_id()).bind(&tref.home_site).bind(&tref.thread_id).bind(&agent_id_s)
+                .fetch_one(&mut *tx).await?;
+            if !membership {
+                return Err(FedError::conflict("Agent no longer has an active thread membership"));
+            }
         }
 
         let new_archived = if archive || retire { 1 } else { 0 };
@@ -1902,6 +2089,35 @@ impl FederationEngine {
             .execute(&mut *tx)
             .await?;
         }
+        if archive && !retire && arow.get::<i64, _>("archived") == 0 && tref.home_site == self.site_id() {
+            let run_ids: Vec<String> = sqlx::query_scalar(
+                "UPDATE thread_runs SET status = 'cancelled', summary = 'Agent archived', finished_at = $3
+                 WHERE site_id = $1 AND lower(agent) = lower($2)
+                   AND status IN ('held', 'waiting', 'running', 'reconciling') RETURNING run_id",
+            ).bind(self.site_id()).bind(&canon_addr).bind(&now).fetch_all(&mut *tx).await?;
+            let spawn_ids: Vec<String> = sqlx::query_scalar(
+                "UPDATE agent_spawn_requests SET status = 'cancelled', decision_note = 'Requester archived',
+                   decided_at = $3, updated_at = $3
+                 WHERE site_id = $1 AND lower(requester_address) = lower($2)
+                   AND status IN ('pending', 'provisioning') RETURNING id",
+            ).bind(self.site_id()).bind(&canon_addr).bind(&now).fetch_all(&mut *tx).await?;
+            let mut effects = Vec::new();
+            for id in run_ids {
+                if let Some(effect) = self.build_run_effect_tx(&mut *tx, &tref, &id).await? {
+                    effects.push(effect);
+                }
+            }
+            for id in spawn_ids {
+                if let Some(effect) = self.build_spawn_effect_tx(&mut *tx, &tref, &id).await? {
+                    effects.push(effect);
+                }
+            }
+            effects.push(RevisionEffect {
+                collection: "thread".into(), key: "meta".into(),
+                value: self.build_thread_meta_effect_value_tx(&mut *tx, &tref).await?,
+            });
+            self.append_home_revision_tx(&mut *tx, &tref, effects, &[]).await?;
+        }
         if retire {
             // Remove standing resource grants for retired agent (Finding 2).
             sqlx::query(
@@ -1934,9 +2150,7 @@ impl FederationEngine {
                 if mtref.home_site == self.site_id()
                     && let Ok(mid_uuid) = Uuid::parse_str(&mid_s)
                 {
-                    let _ = self
-                        .remove_membership_home_tx(&mut *tx, &mtref, mid_uuid, &actor.address)
-                        .await;
+                    self.remove_membership_home_tx(&mut *tx, &mtref, mid_uuid, &actor.address).await?;
                 } else {
                     let now_ms = dt_to_ms(Utc::now());
                     sqlx::query(
@@ -1958,12 +2172,16 @@ impl FederationEngine {
         }
         tx.commit().await?;
         self.notify_outbox();
-        Ok(json!({
-            "ok": true,
-            "address": canon_addr,
-            "archived": new_archived != 0,
-            "retired": new_retired != 0,
-        }))
+        self.publish_studio_event_with_audience(
+            "agent_updated", Some(&tref.thread_id), None,
+            &json!({ "homeSite": tref.home_site, "address": canon_addr }),
+            crate::federation::studio_replay::EventAudience::Thread(tref.clone()),
+        );
+        if new_retired == 0 {
+            self.studio_agent_identity(actor, &canon_addr).await
+        } else {
+            Ok(json!({ "ok": true, "address": canon_addr, "archived": true, "retired": true }))
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2014,7 +2232,7 @@ impl FederationEngine {
                 name = COALESCE($3, name),
                 description = COALESCE($4, description),
                 icon = COALESCE($5, icon),
-                color = COALESCE($6, color),
+                color = CASE WHEN $9 THEN $6 ELSE color END,
                 status = COALESCE($7, status),
                 updated_at = $8
              WHERE site_id = $1 AND id = $2",
@@ -2024,9 +2242,10 @@ impl FederationEngine {
         .bind(req.name.as_deref())
         .bind(req.description.as_deref())
         .bind(req.icon.as_deref())
-        .bind(req.color.as_deref())
+        .bind(req.color.as_ref().and_then(|color| color.as_deref()))
         .bind(req.status.as_deref())
         .bind(dt_to_ms(Utc::now()))
+        .bind(req.color.is_some())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2069,13 +2288,6 @@ impl FederationEngine {
         project_id: &str,
         req: UpsertMemberReq,
     ) -> FedResult<Value> {
-        if !matches!(req.permission.as_str(), "read" | "talk" | "admin") {
-            return Err(FedError::BadRequest(
-                "permission must be 'read', 'talk', or 'admin'".into(),
-            ));
-        }
-        let target_addr = Address::from_str(req.address.trim())
-            .map_err(|e| FedError::BadRequest(format!("Invalid member address: {e}")))?;
         let mut tx = self.db.begin_write().await?;
         let perm = self.get_project_permission_tx(&mut *tx, project_id, actor).await?;
         if !perm.is_some_and(|r| r.can_admin()) {
@@ -2088,6 +2300,24 @@ impl FederationEngine {
         .bind(project_id)
         .fetch_one(&mut *tx)
         .await?;
+        let member = Self::write_project_member_tx(&mut tx, project_id, &creator, &req).await?;
+        tx.commit().await?;
+        Ok(member)
+    }
+
+    pub(super) async fn write_project_member_tx(
+        tx: &mut sqlx::SqliteConnection,
+        project_id: &str,
+        creator: &str,
+        req: &UpsertMemberReq,
+    ) -> FedResult<Value> {
+        if !matches!(req.permission.as_str(), "read" | "talk" | "admin") {
+            return Err(FedError::BadRequest(
+                "permission must be 'read', 'talk', or 'admin'".into(),
+            ));
+        }
+        let target_addr = Address::from_str(req.address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid member address: {e}")))?;
         if creator.eq_ignore_ascii_case(&target_addr.as_canonical()) && req.permission != "admin" {
             return Err(FedError::Forbidden("Cannot demote project creator".into()));
         }
@@ -2103,7 +2333,6 @@ impl FederationEngine {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(json!({ "projectId": project_id, "address": target_addr.as_canonical(), "permission": req.permission }))
     }
 
@@ -2369,12 +2598,12 @@ impl FederationEngine {
             ));
         }
         sqlx::query(
-            "INSERT INTO user_thread_drafts (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "INSERT INTO user_thread_drafts (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (id) DO UPDATE SET
                 title = excluded.title, prompt = excluded.prompt,
                 project_id = excluded.project_id, summary_agent = excluded.summary_agent,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at, spawn_agent_json = excluded.spawn_agent_json
              WHERE user_thread_drafts.site_id = excluded.site_id
                AND LOWER(user_thread_drafts.viewer_address) = LOWER(excluded.viewer_address)",
         )
@@ -2386,6 +2615,7 @@ impl FederationEngine {
         .bind(req.project_id.as_deref())
         .bind(req.summary_agent.as_deref())
         .bind(&now)
+        .bind(req.spawn_agent.as_ref().map(to_json).transpose()?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2395,6 +2625,7 @@ impl FederationEngine {
             "prompt": req.prompt,
             "projectId": req.project_id,
             "summaryAgent": req.summary_agent,
+            "spawnAgent": req.spawn_agent,
             "updatedAt": now,
         }))
     }
@@ -2515,7 +2746,7 @@ impl FederationEngine {
         // Direct indexed lookup by (site_id, home_site, thread_id, seq) — no 50-post cap (Finding 20).
         let fetch_one_post = |target_seq: i64| async move {
             let r = sqlx::query(
-                "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json,
+                "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json, silent, skipped_targets_json,
                         source_wake_id, hop_depth, is_agreement, reviewer, fused_into_seq,
                         fused_source_seqs_json, created_at
                  FROM thread_posts
@@ -2535,6 +2766,9 @@ impl FederationEngine {
                         in_reply_to: r.try_get("in_reply_to")?,
                         body: r.try_get("body")?,
                         mentions: serde_json::from_str(&r.try_get::<String, _>("mentions_json")?)
+                            .unwrap_or_default(),
+                        silent: r.try_get("silent")?,
+                        skipped_targets: serde_json::from_str(&r.try_get::<String, _>("skipped_targets_json")?)
                             .unwrap_or_default(),
                         attachments: serde_json::from_str(&r.try_get::<String, _>("attachments_json")?)
                             .unwrap_or_default(),
@@ -2573,7 +2807,7 @@ impl FederationEngine {
                     JOIN anc a ON p.seq = a.in_reply_to
                     WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND a.depth < 256
                  )
-                 SELECT p.seq, p.author, p.in_reply_to, p.body, p.mentions_json, p.attachments_json,
+                 SELECT p.seq, p.author, p.in_reply_to, p.body, p.mentions_json, p.attachments_json, p.silent, p.skipped_targets_json,
                         p.source_wake_id, p.hop_depth, p.is_agreement, p.reviewer, p.fused_into_seq,
                         p.fused_source_seqs_json, p.created_at
                  FROM anc a
@@ -2594,6 +2828,9 @@ impl FederationEngine {
                     in_reply_to: r.try_get("in_reply_to")?,
                     body: r.try_get("body")?,
                     mentions: serde_json::from_str(&r.try_get::<String, _>("mentions_json")?)
+                        .unwrap_or_default(),
+                    silent: r.try_get("silent")?,
+                    skipped_targets: serde_json::from_str(&r.try_get::<String, _>("skipped_targets_json")?)
                         .unwrap_or_default(),
                     attachments: serde_json::from_str(&r.try_get::<String, _>("attachments_json")?)
                         .unwrap_or_default(),
@@ -2618,7 +2855,7 @@ impl FederationEngine {
         let mut has_more_replies = false;
         let direct_replies = if replies {
             let rrows = sqlx::query(
-                "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json,
+                "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json, silent, skipped_targets_json,
                         source_wake_id, hop_depth, is_agreement, reviewer, fused_into_seq,
                         fused_source_seqs_json, created_at
                  FROM thread_posts
@@ -2648,6 +2885,9 @@ impl FederationEngine {
                     in_reply_to: r.try_get("in_reply_to")?,
                     body: r.try_get("body")?,
                     mentions: serde_json::from_str(&r.try_get::<String, _>("mentions_json")?)
+                        .unwrap_or_default(),
+                    silent: r.try_get("silent")?,
+                    skipped_targets: serde_json::from_str(&r.try_get::<String, _>("skipped_targets_json")?)
                         .unwrap_or_default(),
                     attachments: serde_json::from_str(&r.try_get::<String, _>("attachments_json")?)
                         .unwrap_or_default(),

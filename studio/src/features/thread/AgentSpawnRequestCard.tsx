@@ -8,7 +8,6 @@ import { FastTag as Tag } from '../../components/FastCarbon';
 import { ChevronDown, ChevronRight, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
-import { getMatchingWorkerAccountSlots, isSlotSelectableForSpawn } from '../modals/SpawnAgentFields';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../modals/newThreadIsland';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
@@ -52,28 +51,19 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   const { tc } = useI18n();
   const ts = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
-  const { allowedToDecide, workerResources, workerAccounts, identities } = useStudioSelector(
+  const { allowedToDecide, workerResources, identities, localThreadId } = useStudioSelector(
     (s) => ({
       allowedToDecide: canDecide && s.canDecideSpawnRequest(request),
       workerResources: s.workerResources,
-      workerAccounts: s.workerAccounts,
       identities: s.identities,
+      localThreadId: thread?.id ?? s.threads.find((t) => (t.threadId ?? t.id) === request.threadId
+        && (!request.homeSite || t.hostSite === request.homeSite))?.id ?? request.threadId,
     }),
     shallowEqual,
   );
 
-  const matchingWorkers = useMemo(() => {
-    const reqH = request.harness.toLowerCase();
-    const byHarness = workerResources.filter((w) => w.harness.toLowerCase() === reqH);
-    return byHarness.length > 0 ? byHarness : workerResources;
-  }, [request.harness, workerResources]);
-
-  const defaultWorkerAddr = useMemo(() => {
-    if (request.workerAddress && matchingWorkers.some((w) => w.address === request.workerAddress)) {
-      return request.workerAddress;
-    }
-    return matchingWorkers[0]?.address ?? request.workerAddress ?? '';
-  }, [matchingWorkers, request.workerAddress]);
+  const workerAddress = request.workerAddress ?? '';
+  const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
 
   const [expanded, setExpanded] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
@@ -81,8 +71,6 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [workerAddress, setWorkerAddress] = useState(defaultWorkerAddr);
-  const [accountSlotId, setAccountSlotId] = useState('');
   const [name, setName] = useState(request.requestedName ?? '');
   const [model, setModel] = useState(request.model ?? '');
   const [reasoningEffort, setReasoningEffort] = useState(request.reasoningEffort ?? '');
@@ -90,8 +78,6 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   const [note, setNote] = useState('');
 
   useEffect(() => {
-    setWorkerAddress(defaultWorkerAddr);
-    setAccountSlotId('');
     setName(request.requestedName ?? '');
     setModel(request.model ?? '');
     setReasoningEffort(request.reasoningEffort ?? '');
@@ -101,11 +87,10 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
     setConfirmReject(false);
     setSubmitting(false);
     setErrorMessage(null);
-  }, [request.id, request.status, defaultWorkerAddr, request.requestedName, request.model, request.reasoningEffort, request.sandboxMode]);
+  }, [request.id, request.status, workerAddress, request.requestedName, request.model, request.reasoningEffort, request.sandboxMode]);
 
-  const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
   const isWorkerOffline = selectedWorker?.status === 'offline';
-  const isModelsLoading = Boolean(selectedWorker?.modelsLoading);
+  const isModelsLoading = selectedWorker?.status !== 'unknown' && Boolean(selectedWorker?.modelsLoading);
   const approvalBlockedReason = isWorkerOffline
     ? tt('spawnWorkerOfflineHint')
     : isModelsLoading
@@ -114,9 +99,7 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
 
   const allowedSandboxModes = useMemo(() => {
     const allowed = selectedWorker?.allowedPermissions;
-    if (!allowed || allowed.length === 0) return SANDBOX_MODES;
-    const filtered = SANDBOX_MODES.filter(([perm]) => allowed.includes(perm));
-    return filtered.length > 0 ? filtered : SANDBOX_MODES;
+    return SANDBOX_MODES.filter(([perm]) => allowed?.includes(perm));
   }, [selectedWorker?.allowedPermissions]);
 
   const promptMentions = useMemo(() => {
@@ -128,14 +111,6 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   }, [identities, request.initialPrompt]);
 
   const targetSiteDisplay = request.targetSite || selectedWorker?.site || (request.workerAddress?.includes('@') ? request.workerAddress.split('@')[1] : request.siteId);
-  const matchingSlots = useMemo(
-    () => getMatchingWorkerAccountSlots(workerAccounts, workerAddress, workerResources),
-    [workerAccounts, workerAddress, workerResources],
-  );
-  const readySlotCount = useMemo(
-    () => matchingSlots.filter(isSlotSelectableForSpawn).length,
-    [matchingSlots],
-  );
   const supportedModels = useMemo(
     () => getSupportedModelsForHarness(selectedWorker?.harness ?? request.harness, selectedWorker?.defaultModel ?? request.model ?? undefined, [], selectedWorker?.models),
     [request.harness, request.model, selectedWorker],
@@ -153,12 +128,10 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
       ? { action: 'reject', note: note.trim() || undefined }
       : {
           action: 'approve',
-          workerAddress: workerAddress || undefined,
-          accountSlotId: accountSlotId || undefined,
-          name: name.trim() || undefined,
-          model: model.trim() || undefined,
-          reasoningEffort: reasoningEffort || undefined,
-          sandboxMode: (sandboxMode as AgentPermission) || undefined,
+          name: name.trim() !== (request.requestedName ?? '') ? name.trim() : undefined,
+          model: model.trim() !== (request.model ?? '') ? model.trim() : undefined,
+          reasoningEffort: reasoningEffort !== (request.reasoningEffort ?? '') || model !== request.model ? reasoningEffort : undefined,
+          sandboxMode: sandboxMode !== (request.sandboxMode ?? '') ? sandboxMode : undefined,
           note: note.trim() || undefined,
         };
     try {
@@ -194,8 +167,8 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
   ].filter(Boolean).join(' · ');
 
   const handleMainClick = () => {
-    if (isDashboard && request.triggeredBySeq != null) actions.openThread(request.threadId, request.triggeredBySeq);
-    else if (isDashboard) actions.openThread(request.threadId);
+    if (isDashboard && request.triggeredBySeq != null) actions.openThread(localThreadId, request.triggeredBySeq);
+    else if (isDashboard) actions.openThread(localThreadId);
     else if (isDecided) setExpanded((prev) => !prev);
   };
   const handleMainKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -255,7 +228,7 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
               <Button
                 kind="ghost"
                 size="sm"
-                onClick={stop(() => actions.openThread(request.threadId, request.initialPostSeq!))}
+                onClick={stop(() => actions.openThread(localThreadId, request.initialPostSeq!))}
               >
                 {tt('spawnInitialPostLink', { seq: request.initialPostSeq })}
               </Button>
@@ -349,38 +322,6 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
         <Layer>
           <div className="cb-spawn-req-customize" onClick={stop()}>
             <div className="cb-spawn-req-grid">
-              {matchingWorkers.length > 0 && (
-                <DropdownField
-                  id={`${uid}-worker`}
-                  size="sm"
-                  label={tt('spawnReqWorkerLabel')}
-                  value={workerAddress}
-                  onChange={(nextAddr) => {
-                    const nextW = workerResources.find((w) => w.address === nextAddr);
-                    setWorkerAddress(nextAddr);
-                    setAccountSlotId('');
-                    if (nextW?.defaultModel && !model) setModel(nextW.defaultModel);
-                  }}
-                  options={matchingWorkers.map((w) => [w.address, `${w.name} (${w.harness}@${w.site})`])}
-                />
-              )}
-
-              {matchingSlots.length > 0 && (
-                <DropdownField
-                  id={`${uid}-slot`}
-                  size="sm"
-                  label={tt('spawnReqAccountSlotLabel')}
-                  value={accountSlotId}
-                  onChange={setAccountSlotId}
-                  options={[
-                    ['', ts('spawnAgentAccountSlotAuto', { count: readySlotCount })],
-                    ...matchingSlots.map((slot): [string, string, boolean] => [
-                      slot.id, `${slot.label} (${Math.round(slot.remainingPct)}%)`, !isSlotSelectableForSpawn(slot),
-                    ]),
-                  ]}
-                />
-              )}
-
               <TextInput
                 id={`${uid}-name`}
                 size="sm"
@@ -399,8 +340,9 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
                   setModel(value);
                   setReasoningEffort('');
                 }}
+                disabled={!supportedModels.length}
                 options={[
-                  ['', tt('spawnReqDefaultModelOption')],
+                  ...(model && !supportedModels.some((m) => m.id === model) ? [[model, model] as [string, string]] : []),
                   ...supportedModels.map((m): [string, string] => [m.id, m.displayName || m.id]),
                 ]}
               />
@@ -411,6 +353,7 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
                 label={tt('spawnReqEffortLabel')}
                 value={reasoningEffort}
                 onChange={setReasoningEffort}
+                disabled={!supportedModels.length}
                 options={[
                   ['', tt('spawnReqDefaultEffortOption')],
                   ...effortOptions.map((opt): [string, string] => [opt.value, opt.value]),
@@ -423,8 +366,9 @@ export const AgentSpawnRequestCard = memo(function AgentSpawnRequestCard({
                 label={tt('spawnReqPermissionLabel')}
                 value={sandboxMode}
                 onChange={setSandboxMode}
+                disabled={!allowedSandboxModes.length}
                 options={[
-                  ['', tt('spawnReqDefaultPermOption')],
+                  ...(sandboxMode && !allowedSandboxModes.some(([value]) => value === sandboxMode) ? [[sandboxMode, sandboxMode] as [string, string]] : []),
                   ...allowedSandboxModes.map(([val, key]): [string, string] => [val, ts(key)]),
                 ]}
               />

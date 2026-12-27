@@ -169,6 +169,7 @@ export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
 
 /** Returns cache hit percentage (`0..100`) rounded to 1 decimal, or `null` when prompt tokens are zero. */
 export function computeCacheHitPct(usage: RunUsageMetrics): number | null {
+  if (usage.inputTokens === undefined || usage.cachedInputTokens === undefined) return null;
   const denom = usage.inputTokens + usage.cachedInputTokens;
   if (denom <= 0) return null;
   return Math.round((usage.cachedInputTokens / denom) * 1000) / 10;

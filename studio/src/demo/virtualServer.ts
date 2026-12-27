@@ -282,7 +282,7 @@ export class DemoVirtualServer {
     };
   }
 
-  async handleRequest(method: string, rawUrl: string, rawBody?: unknown): Promise<VirtualHttpResponse> {
+  async handleRequest(method: string, rawUrl: string, rawBody?: unknown, headers = new Headers()): Promise<VirtualHttpResponse> {
     const parsedUrl = new URL(rawUrl, 'http://demo.chobits.local'), idx = parsedUrl.pathname.indexOf('/fed/v1/');
     const segments = (idx >= 0 ? parsedUrl.pathname.slice(idx + 7) : parsedUrl.pathname).split('/').filter(Boolean).map((s) => decodeURIComponent(s));
     const upper = method.toUpperCase(), body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>, root = segments[0], sub = segments.slice(1);
@@ -292,12 +292,12 @@ export class DemoVirtualServer {
     if (root === 'inbox') return this.handleInboxRoute(upper, sub);
     if (root === 'projects') return this.handleProjectsRoute(upper, sub, body);
     if (root === 'turns' && upper === 'GET' && segments[1]) return this.handleTurnsRoute(segments[1], segments[2], parsedUrl);
-    if (root === 'threads') return this.handleThreadsRoute(upper, sub, body, parsedUrl.searchParams);
+    if (root === 'threads') return this.handleThreadsRoute(upper, sub, body, parsedUrl.searchParams, headers);
     if (root === 'blobs' && upper === 'POST') {
       const name = parsedUrl.searchParams.get('name') || 'upload.bin';
       const sha256 = randomHex(64);
-      const sizeBytes = typeof rawBody === 'string' ? rawBody.length : rawBody instanceof ArrayBuffer ? rawBody.byteLength : 128;
-      return ok({ name, media_type: 'application/octet-stream', size_bytes: sizeBytes, sha256 });
+      const sizeBytes = rawBody instanceof Blob ? rawBody.size : typeof rawBody === 'string' ? rawBody.length : rawBody instanceof ArrayBuffer ? rawBody.byteLength : 128;
+      return ok({ name, media_type: headers.get('Content-Type') ?? 'application/octet-stream', size_bytes: sizeBytes, sha256 });
     }
     if (root === 'gate' || (root === 'resources' && segments[1] === 'shares')) return this.handleGateAndSharesRoute(upper, segments, body);
     if (root === 'cronjobs') return this.handleCronjobsRoute(upper, sub, body);
@@ -332,7 +332,7 @@ export class DemoVirtualServer {
     }
     if (sub[0] === 'thread-drafts') {
       if ((method === 'POST' && sub.length === 1) || (method === 'PUT' && sub[1])) {
-        const draft: NewThreadDraft = { id: sub[1] ?? `draft-${randomHex(6)}`, title: String(body.title ?? ''), prompt: String(body.prompt ?? ''), projectId: (body.projectId as string | null) ?? null, summaryAgent: (body.summaryAgent as string | null) ?? null, updatedAt: nowShortClock() };
+        const draft: NewThreadDraft = { spawnAgent: body.spawnAgent as NewThreadDraft['spawnAgent'], id: sub[1] ?? `draft-${randomHex(6)}`, title: String(body.title ?? ''), prompt: String(body.prompt ?? ''), projectId: (body.projectId as string | null) ?? null, summaryAgent: (body.summaryAgent as string | null) ?? null, updatedAt: nowShortClock() };
         this.state.userThreadDraftsByViewer[viewer] = [draft]; return this.persistOk(draft);
       }
       if (method === 'DELETE' && sub[1]) { this.state.userThreadDraftsByViewer[viewer] = []; return this.persistNoContent(); }
@@ -459,7 +459,7 @@ export class DemoVirtualServer {
     }
   }
 
-  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, query: URLSearchParams): VirtualHttpResponse {
+  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, query: URLSearchParams, headers: Headers): VirtualHttpResponse {
     if (method === 'POST' && sub.length === 0) return this.handleCreateThread(body);
     const thread = this.findThread(sub[0]);
     if (!thread) return err(404, 'Thread not found');
@@ -667,20 +667,32 @@ export class DemoVirtualServer {
       if (sub[3] === 'cancel') { this.cancelRun(run); this.emitSse('run_updated', { threadId: thread.id, runId: run.runId, status: 'cancelled', streamPreview: null }, thread.id); return ok(); }
       if (sub[3] === 'reconcile') { this.clearRunTimer(run.runId); run.status = (body.outcome as ThreadRunItem['status']) || 'completed'; run.deliveryStage = undefined; if (typeof body.summary === 'string' && body.summary.trim()) run.summary = body.summary.trim(); return this.persistOk(); }
     }
-    if (sub[1] === 'files' && sub.length === 2 && method === 'GET') return ok({ files: this.state.filesByThread[thread.id] ?? [], folders: this.state.foldersByThread[thread.id] ?? [] });
+    if (sub[1] === 'files' && method === 'GET') {
+      const files = this.state.filesByThread[thread.id] ?? [];
+      for (const file of files) file.etag ??= `"${randomHex(64)}"`;
+      if (sub.length === 2) return ok({ files, folders: this.state.foldersByThread[thread.id] ?? [] });
+      const file = files.find((f) => f.path === sub.slice(2).join('/'));
+      return file ? ok(file) : err(404, 'File not found');
+    }
     if (sub[1] === 'files' && sub[2] && method === 'PUT') {
-      const filePath = sub.slice(2).join('/'), content = String(body.content ?? ''), files = this.state.filesByThread[thread.id] ?? [], updatedFile: WorkspaceFile = { path: filePath, content, savedContent: content, updatedAt: nowShortClock() };
+      const filePath = sub.slice(2).join('/'), content = String(body.content ?? ''), files = this.state.filesByThread[thread.id] ?? [], updatedFile: WorkspaceFile = { path: filePath, content, savedContent: content, updatedAt: nowShortClock(), etag: `"${randomHex(64)}"` };
+      const existing = files.find((file) => file.path === filePath);
+      const expected = headers.get('If-Match') ?? body.expected_version;
+      if ((expected && expected !== existing?.etag) || (headers.get('If-None-Match') === '*' && existing)) return err(409, 'File version conflict');
       this.state.filesByThread[thread.id] = files.some((f) => f.path === filePath) ? files.map((f) => (f.path === filePath ? updatedFile : f)) : [...files, updatedFile]; return this.persistOk(updatedFile);
     }
     if (sub[1] === 'folders' && method === 'POST') { const folderPath = String(body.path ?? '').trim(), cur = this.state.foldersByThread[thread.id] ?? []; if (folderPath && !cur.includes(folderPath)) this.state.foldersByThread[thread.id] = [...cur, folderPath].sort(); return this.persistOk({ path: folderPath }); }
     if (sub[1] === 'files-rename' && method === 'POST') {
-      const fromPath = String(body.fromPath ?? ''), toPath = String(body.toPath ?? '');
+      const fromPath = String(body.from ?? ''), toPath = String(body.to ?? '');
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).map((f) => f.path === fromPath ? { ...f, path: toPath } : f.path.startsWith(`${fromPath}/`) ? { ...f, path: `${toPath}${f.path.slice(fromPath.length)}` } : f);
-      return this.persistOk({ fromPath, toPath });
+      this.state.foldersByThread[thread.id] = (this.state.foldersByThread[thread.id] ?? []).map((path) => path === fromPath ? toPath : path.startsWith(`${fromPath}/`) ? `${toPath}${path.slice(fromPath.length)}` : path);
+      return this.persistOk();
     }
     if (sub[1] === 'files' && sub.length === 2 && method === 'DELETE') {
       const paths = Array.isArray(body.paths) ? body.paths.map(String) : [];
-      this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => !paths.some((p) => f.path === p || f.path.startsWith(`${p}/`))); return this.persistNoContent();
+      this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => !paths.some((p) => f.path === p || f.path.startsWith(`${p}/`)));
+      this.state.foldersByThread[thread.id] = (this.state.foldersByThread[thread.id] ?? []).filter((path) => !paths.some((p) => path === p || path.startsWith(`${p}/`)));
+      return this.persistNoContent();
     }
     if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') return ok(this.state.gitByThread[thread.id] ?? ({ isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] } satisfies WorkspaceGitRepo));
     return ok();
@@ -689,7 +701,7 @@ export class DemoVirtualServer {
   private handleGateAndSharesRoute(method: string, segments: string[], body: Record<string, unknown>): VirtualHttpResponse {
     if (segments[0] === 'gate') {
       if (segments[1] === 'holds' && segments.length === 2 && method === 'GET') {
-        return ok({ holds: this.state.executionHolds });
+        return ok(this.state.executionHolds);
       }
       if (segments[1] === 'holds' && segments[2] && segments[3] === 'decision' && method === 'POST') {
         return this.handleHoldDecision(segments[2], body as unknown as HoldDecisionRequest);
@@ -727,11 +739,11 @@ export class DemoVirtualServer {
       if (this.state.authMode.kind === 'unmapped') return err(401, 'OIDC subject is not mapped to a local Chobits handle', { code: 'unmapped_user', issuer: this.state.authMode.issuer, subject: this.state.authMode.subject });
       return ok(buildBootstrapForWorld(this.state));
     }
-    if (sub[0] === 'spawn-requests' && sub[1] && sub[2] === 'decision' && method === 'POST') return this.handleSpawnRequestDecision(sub[1], body as unknown as DecideSpawnRequestInput);
+    if (sub[0] === 'spawn-requests' && sub[1] && sub[2] === 'decision' && method === 'POST') return this.handleSpawnRequestDecision(sub[1], { ...body, action: body.decision, note: body.decisionNote } as unknown as DecideSpawnRequestInput);
     if (sub[0] === 'workers' && method === 'GET') return ok(this.state.workerResources);
     if (sub[0] === 'predict' && sub[1] === 'complete' && method === 'POST') return this.handleWordPredictComplete(body);
     if (sub[0] === 'agents') {
-      if (method === 'POST' && sub.length === 1) return this.handleSpawnAgent(body as unknown as SpawnAgentInput);
+      if (method === 'POST' && sub.length === 1) return this.handleSpawnAgent({ ...body, originThreadId: body.threadId } as unknown as SpawnAgentInput);
       if (sub[1] && sub.length === 2 && method === 'PATCH') return this.handleUpdateAgent(sub[1], body as unknown as UpdateAgentInput);
       if (sub[1] && sub.length === 2 && method === 'DELETE') {
         const idx = this.state.identities.findIndex((id) => id.kind === 'agent' && sameDemoIdentity(id.address, sub[1]));
@@ -793,6 +805,11 @@ export class DemoVirtualServer {
     const readme = `# ${title}\n\n由 @${this.state.viewer} 在 Chobits Studio 交互演示中创建。\n`;
     const files: WorkspaceFile[] = [{ path: 'README.md', content: readme, savedContent: readme, updatedAt: createdAt }];
     const git: WorkspaceGitRepo = { isGitRepo: true, branch: 'main', commit: randomHex(7), headFiles: { 'README.md': `# ${title}\n` } };
+    if (spawnedAgent) {
+      spawnedAgent.originThreadId = threadId;
+      spawnedAgent.originThreadIid = nextIid;
+      spawnedAgent.originThreadTitle = title;
+    }
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
     for (const m of mentions) {
       const id = this.findIdentity(m);
@@ -810,17 +827,18 @@ export class DemoVirtualServer {
     const skippedMap: Record<string, boolean> = {};
     if (Array.isArray(body.skippedTargets)) for (const s of body.skippedTargets) skippedMap[String(s)] = true;
     const plan = computeWakePlan(thread, postBody, this.state.viewer, this.state.identities, skippedMap);
+    const silent = body.silent === true;
     const nextSeq = getMaxPostSeq(thread) + 1, createdAt = nowShortClock();
     const newPost: ThreadPostItem = {
       type: 'post', id: `msg-${randomHex(6)}`, seq: nextSeq, author: this.state.viewer, createdAt,
       inReplyTo: typeof body.inReplyTo === 'number' ? body.inReplyTo : null, body: postBody, mentions: extractMentions(postBody, this.state.identities), attachments, triggeredRuns: [],
-      unreadFor: plan.humans.filter((h) => !h.skipped).map((h) => h.address),
-      unhandledMentionFor: plan.humans.filter((h) => !h.skipped && h.reason === 'mention').map((h) => h.address),
+      unreadFor: silent ? [] : plan.humans.filter((h) => !h.skipped).map((h) => h.address),
+      unhandledMentionFor: silent ? [] : plan.humans.filter((h) => !h.skipped && h.reason === 'mention').map((h) => h.address),
     };
     if (!thread.participants.some((p) => sameDemoIdentity(p.address, this.state.viewer))) thread.participants.push({ address: this.state.viewer, subscribed: true, role: 'talk' });
     const createdRuns: ThreadRunItem[] = [], createdHolds: ExecutionGateHold[] = [];
     for (const wakeAgent of plan.agents) {
-      if (wakeAgent.skipped) continue;
+      if (silent || wakeAgent.skipped) continue;
       const agent = this.findIdentity(wakeAgent.address); if (!agent || agent.kind !== 'agent') continue;
       if (!thread.participants.some((p) => sameDemoIdentity(p.address, agent.address))) continue;
       const gateCheck = this.shouldHoldAgentWake(this.state.viewer, agent);
@@ -918,7 +936,6 @@ export class DemoVirtualServer {
       reasoningEffort: (input.reasoningEffort || req.reasoningEffort || 'high') as Identity['reasoningEffort'],
       status: 'online',
       workerAddress: worker.address,
-      accountSlotId: input.accountSlotId,
       creator: this.state.viewer,
       archived: false,
       originThreadId: thread?.id,
@@ -1147,7 +1164,7 @@ export class DemoVirtualServer {
     const viewer = this.state.viewer, isAdmin = isDemoViewerSiteAdmin(viewer);
     const jobs = Array.isArray(this.state.cronjobs) ? this.state.cronjobs : (this.state.cronjobs = []);
     const runsByJob = this.state.cronjobRunsByJob ?? (this.state.cronjobRunsByJob = {});
-    if (method === 'GET' && sub.length === 0) return ok({ cronjobs: jobs.filter((j) => isAdmin || sameDemoIdentity(j.ownerAddress, viewer)) });
+    if (method === 'GET' && sub.length === 0) return ok(jobs.filter((j) => isAdmin || sameDemoIdentity(j.ownerAddress, viewer)));
     if (method === 'POST' && sub.length === 0) {
       const name = String(body.name ?? '').trim(), promptTemplate = String(body.promptTemplate ?? '').trim();
       if (!name || !promptTemplate) return err(400, 'Name and promptTemplate are required');
@@ -1212,7 +1229,7 @@ export class DemoVirtualServer {
       return err(404, 'Secret lease not found');
     }
     if (sub[0] !== 'secrets') return err(404, 'Not found');
-    if (method === 'GET' && sub.length === 1) return ok({ secrets: secrets.filter((s) => sameDemoIdentity(s.ownerAddress, viewer)).sort((a, b) => a.name.localeCompare(b.name)) });
+    if (method === 'GET' && sub.length === 1) return ok(secrets.filter((s) => sameDemoIdentity(s.ownerAddress, viewer)).sort((a, b) => a.name.localeCompare(b.name)));
     if (method === 'POST' && sub.length === 1) {
       const name = String(body.name ?? '').trim();
       if (!SECRET_NAME_RE.test(name)) return err(400, 'Invalid secret name');
@@ -1236,7 +1253,7 @@ export class DemoVirtualServer {
         this.emitSse('secret_updated', sec);
         minted.push({ leaseId, secretId: sec.id, secretName: sec.name, uri: `chobits-secret-ref://${sec.name}`, ttlSpec: ttl, maxUses, expiresAt });
       }
-      return this.persistOk({ leases: minted }, 201);
+      return this.persistOk(minted, 201);
     }
     const sec = sub[1] ? secrets.find((s) => s.id === sub[1] && sameDemoIdentity(s.ownerAddress, viewer)) : undefined;
     if (!sec) return err(404, 'Secret not found');

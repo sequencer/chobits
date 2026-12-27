@@ -20,7 +20,6 @@ use crate::federation::blobs::{
     BlobStore, format_blob_uri, guess_media_type, sanitize_attachment_name,
 };
 use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
-use crate::federation::crypto::sha256_hex;
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
 use crate::federation::gate::HoldDecisionRequest;
 use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, UpdateUserSecretReq};
@@ -2669,61 +2668,11 @@ async fn reconcile_studio_run(
 }
 
 // Workers, agents, spawn requests
-async fn list_studio_workers(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
-    let mut workers = engine.build_local_worker_catalog(None).await?;
-    // Include mirrored remote delegated worker services (with models synced via PeerSlotSync).
-    let rows = sqlx::query(
-        "SELECT address, resource_site, capabilities
-         FROM directory_resources
-         WHERE site_id = $1 AND resource_site != $1 AND kind = 'service' AND blocked = 0
-         ORDER BY address ASC",
-    )
-    .bind(engine.site_id())
-    .fetch_all(engine.db.pool())
-    .await
-    .unwrap_or_default();
-    for r in rows {
-        let addr: String = r.get(0);
-        if workers.iter().any(|w| w.address.eq_ignore_ascii_case(&addr)) {
-            continue;
-        }
-        let site: String = r.get(1);
-        let caps_str: String = r.get(2);
-        let caps: Value = serde_json::from_str(&caps_str).unwrap_or_else(|_| json!({}));
-        let harness = caps
-            .get("harness")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| addr.split('@').next().unwrap_or(&addr).to_owned());
-        let default_model = caps
-            .get("defaultModel")
-            .or_else(|| caps.get("default_model"))
-            .or_else(|| caps.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let models = caps
-            .get("models")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let perm = caps
-            .get("permission")
-            .and_then(Value::as_str)
-            .unwrap_or("workspace-write")
-            .to_owned();
-        workers.push(crate::federation::types::WorkerCatalogEntry {
-            address: addr,
-            site,
-            harness,
-            status: "online".into(),
-            models_loading: false,
-            permission: perm.clone(),
-            allowed_permissions: vec!["read-only".into(), "workspace-write".into(), "full-access".into()],
-            default_model,
-            models,
-        });
-    }
-    Ok(Json(serde_json::to_value(workers)?))
+async fn list_studio_workers(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    Ok(Json(Value::Array(engine.studio_worker_catalog(&actor).await?)))
 }
 
 async fn spawn_studio_agent(
@@ -2928,6 +2877,8 @@ async fn list_thread_files(
     Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
     let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
     Ok(Json(serde_json::to_value(
         workspace_fs::list_workspace_tree(&engine.config.effective_workspaces_dir(), &ws_key).await?,
     )?))
@@ -2939,13 +2890,15 @@ async fn read_thread_file(
     Path((thread_id, rel)): Path<(String, String)>,
 ) -> FedResult<Response> {
     let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
+    let lock = engine.workspace_lock(&ws_key);
+    let _guard = lock.lock().await;
     let dto = workspace_fs::read_workspace_file(
         &engine.config.effective_workspaces_dir(),
         &ws_key,
         &rel,
     )
     .await?;
-    let etag = format!("\"{}\"", sha256_hex(dto.content.as_bytes()));
+    let etag = dto.etag.clone();
     Ok((
         StatusCode::OK,
         [(header::ETAG, etag)],
@@ -2973,8 +2926,12 @@ async fn put_thread_file(
     let expected = headers
         .get(header::IF_MATCH)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().trim_matches('"').to_owned())
-        .or(body.expected_version);
+        .map(str::to_owned)
+        .or(body.expected_version)
+        .map(|s| s.trim().trim_matches('"').to_owned());
+    let create_only = headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|value| value == "*");
     // Serialize conditional check + write under per-workspace lock; never ignore read errors (Finding 23).
     let lock = engine.workspace_lock(&ws_key);
     let _guard = lock.lock().await;
@@ -2990,21 +2947,22 @@ async fn put_thread_file(
                 "Cannot verify conditional write version '{exp}' for '{rel}': {err}"
             ))
         })?;
-        let cur_etag = sha256_hex(existing.content.as_bytes());
+        let cur_etag = existing.etag.trim_matches('"');
         if exp != cur_etag {
             return Err(FedError::conflict(format!(
                 "File version conflict: expected {exp}, current {cur_etag}"
             )));
         }
     }
-    let dto = workspace_fs::write_workspace_file(
+    let dto = workspace_fs::write_workspace_file_with_mode(
         &engine.config.effective_workspaces_dir(),
         &ws_key,
         &rel,
         &body.content,
+        create_only,
     )
     .await?;
-    let new_etag = format!("\"{}\"", sha256_hex(dto.content.as_bytes()));
+    let new_etag = dto.etag.clone();
     Ok((
         StatusCode::OK,
         [(header::ETAG, new_etag)],
@@ -3088,39 +3046,18 @@ async fn delete_studio_project(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(Deserialize)]
+struct ProjectMemberPatch {
+    permission: String,
+}
+
 async fn update_studio_project_member(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path((project_id, addr)): Path<(String, String)>,
-    Json(mut req): Json<UpsertMemberReq>,
+    Json(patch): Json<ProjectMemberPatch>,
 ) -> FedResult<Json<Value>> {
-    let mut conn = engine.db.pool().acquire().await?;
-    let creator: Option<String> = sqlx::query_scalar(
-        "SELECT creator FROM projects WHERE site_id = $1 AND id = $2",
-    )
-    .bind(engine.site_id())
-    .bind(&project_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let creator = creator.ok_or_else(|| FedError::NotFound(format!("Project '{project_id}' not found")))?;
-    let member_perm: Option<String> = sqlx::query_scalar(
-        "SELECT permission FROM project_members WHERE project_id = $1 AND LOWER(address) = LOWER($2)",
-    )
-    .bind(&project_id)
-    .bind(actor.address.as_canonical())
-    .fetch_optional(&mut *conn)
-    .await?;
-    drop(conn);
-    let is_admin = engine.is_site_admin_async(&actor).await?;
-    let authorized = is_admin
-        || creator.eq_ignore_ascii_case(&actor.address.as_canonical())
-        || member_perm.as_deref() == Some("admin");
-    if !authorized {
-        return Err(FedError::Forbidden(
-            "Only project owner, project admin, or site admin may update project members".into(),
-        ));
-    }
-    req.address = addr;
+    let req = UpsertMemberReq { address: addr, permission: patch.permission };
     upsert_studio_project_member(State(engine), Extension(actor), Path(project_id), Json(req)).await
 }
 
@@ -3267,6 +3204,45 @@ struct MarkReadBody {
     up_to_seq: Option<i64>,
 }
 
+async fn write_read_watermark(
+    tx: &mut sqlx::SqliteConnection,
+    site: &str,
+    home_site: &str,
+    thread_id: &str,
+    viewer_lc: &str,
+    up_to: i64,
+    now: &str,
+) -> FedResult<()> {
+    sqlx::query(
+        "INSERT INTO user_thread_read_watermarks (site_id, home_site, thread_id, viewer_address, read_up_to_seq, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (site_id, home_site, thread_id, viewer_address)
+         DO UPDATE SET read_up_to_seq = MAX(read_up_to_seq, excluded.read_up_to_seq), updated_at = excluded.updated_at",
+    )
+    .bind(site)
+    .bind(home_site)
+    .bind(thread_id)
+    .bind(viewer_lc)
+    .bind(up_to)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE user_post_receipts SET unread = 0, read_at = $5
+         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+           AND LOWER(viewer_address) = $4 AND post_seq <= $6",
+    )
+    .bind(site)
+    .bind(home_site)
+    .bind(thread_id)
+    .bind(viewer_lc)
+    .bind(now)
+    .bind(up_to)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 async fn mark_thread_read(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
@@ -3290,35 +3266,12 @@ async fn mark_thread_read(
         .and_then(|Json(b)| b.up_to_seq)
         .map(|s| s.max(0).min(cur_seq))
         .unwrap_or(cur_seq);
-    let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
-    let now = chrono::Utc::now().to_rfc3339();
-    sqlx::query(
-        "INSERT INTO user_thread_read_watermarks (site_id, home_site, thread_id, viewer_address, read_up_to_seq, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (site_id, home_site, thread_id, viewer_address)
-         DO UPDATE SET read_up_to_seq = MAX(read_up_to_seq, excluded.read_up_to_seq), updated_at = excluded.updated_at",
-    )
-    .bind(engine.site_id())
-    .bind(&tref.home_site)
-    .bind(&tref.thread_id)
-    .bind(&viewer_lc)
-    .bind(up_to)
-    .bind(&now)
-    .execute(engine.db.pool())
-    .await?;
-    sqlx::query(
-        "UPDATE user_post_receipts SET unread = 0, read_at = $5
-         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-           AND LOWER(viewer_address) = $4 AND post_seq <= $6",
-    )
-    .bind(engine.site_id())
-    .bind(&tref.home_site)
-    .bind(&tref.thread_id)
-    .bind(&viewer_lc)
-    .bind(&now)
-    .bind(up_to)
-    .execute(engine.db.pool())
-    .await?;
+    let mut tx = engine.db.begin_write().await?;
+    write_read_watermark(
+        &mut tx, engine.site_id(), &tref.home_site, &tref.thread_id,
+        &actor.address.as_canonical().to_ascii_lowercase(), up_to, &chrono::Utc::now().to_rfc3339(),
+    ).await?;
+    tx.commit().await?;
     Ok(Json(json!({ "ok": true, "readUpToSeq": up_to })))
 }
 
@@ -3337,7 +3290,7 @@ async fn mark_mention_handled(
         "INSERT INTO user_post_receipts (site_id, home_site, thread_id, post_seq, viewer_address, unread, unhandled_mention, read_at, mention_handled_at)
          VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $6)
          ON CONFLICT (site_id, home_site, thread_id, post_seq, viewer_address)
-         DO UPDATE SET unhandled_mention = 0, mention_handled_at = $6",
+         DO UPDATE SET unread = 0, read_at = COALESCE(read_at, $6), unhandled_mention = 0, mention_handled_at = $6",
     )
     .bind(engine.site_id())
     .bind(&tref.home_site)
@@ -3353,7 +3306,7 @@ async fn mark_mention_handled(
 #[derive(Deserialize, Default)]
 struct MarkAllReadBody {
     #[serde(default)]
-    watermarks: std::collections::HashMap<String, i64>,
+    watermarks: Option<std::collections::HashMap<String, i64>>,
 }
 
 async fn mark_all_threads_read(
@@ -3361,10 +3314,11 @@ async fn mark_all_threads_read(
     Extension(actor): Extension<Actor>,
     body: Option<Json<MarkAllReadBody>>,
 ) -> FedResult<Json<Value>> {
-    let watermarks = body.map(|Json(b)| b.watermarks).unwrap_or_default();
+    let watermarks = body.and_then(|Json(b)| b.watermarks);
     let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
     let now = chrono::Utc::now().to_rfc3339();
     let threads = engine.list_studio_threads(&actor).await?;
+    let mut tx = engine.db.begin_write().await?;
     for th in threads {
         let (Some(lid), Some(hs), Some(tid), Some(cur_seq)) = (
             th.get("id").and_then(Value::as_str),
@@ -3374,63 +3328,55 @@ async fn mark_all_threads_read(
         ) else {
             continue;
         };
-        let up_to = watermarks
-            .get(lid)
-            .or_else(|| watermarks.get(tid))
-            .copied()
-            .map(|s| s.max(0).min(cur_seq))
-            .unwrap_or(cur_seq);
+        let up_to = match &watermarks {
+            None => cur_seq,
+            Some(bounds) => match bounds.get(lid) {
+                Some(seq) => (*seq).clamp(0, cur_seq),
+                None => continue,
+            },
+        };
         if up_to > 0 {
-            sqlx::query(
-                "INSERT INTO user_thread_read_watermarks (site_id, home_site, thread_id, viewer_address, read_up_to_seq, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (site_id, home_site, thread_id, viewer_address)
-                 DO UPDATE SET read_up_to_seq = MAX(read_up_to_seq, excluded.read_up_to_seq), updated_at = excluded.updated_at",
-            )
-            .bind(engine.site_id())
-            .bind(hs)
-            .bind(tid)
-            .bind(&viewer_lc)
-            .bind(up_to)
-            .bind(&now)
-            .execute(engine.db.pool())
-            .await?;
+            write_read_watermark(&mut tx, engine.site_id(), hs, tid, &viewer_lc, up_to, &now).await?;
         }
     }
-    sqlx::query(
-        "UPDATE user_post_receipts SET unread = 0, read_at = $3
-         WHERE site_id = $1 AND LOWER(viewer_address) = $2 AND unread != 0",
-    )
-    .bind(engine.site_id())
-    .bind(&viewer_lc)
-    .bind(&now)
-    .execute(engine.db.pool())
-    .await?;
+    tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn handle_all_mentions(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    body: Option<Json<MarkAllReadBody>>,
 ) -> FedResult<Json<Value>> {
+    let watermarks = body.and_then(|Json(b)| b.watermarks);
     let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
     let now = chrono::Utc::now().to_rfc3339();
     let threads = engine.list_studio_threads(&actor).await?;
+    let mut tx = engine.db.begin_write().await?;
     for th in threads {
-        let (Some(hs), Some(tid)) = (
+        let (Some(lid), Some(hs), Some(tid), Some(cur_seq)) = (
+            th.get("id").and_then(Value::as_str),
             th.get("homeSite").and_then(Value::as_str),
             th.get("threadId").and_then(Value::as_str),
+            th.get("currentSeq").and_then(Value::as_i64),
         ) else {
             continue;
         };
+        let up_to = match &watermarks {
+            None => cur_seq,
+            Some(bounds) => match bounds.get(lid) {
+                Some(seq) => (*seq).clamp(0, cur_seq),
+                None => continue,
+            },
+        };
         if let Some(arr) = th.get("unhandledMentionSeqs").and_then(Value::as_array) {
             for seq_val in arr {
-                if let Some(seq) = seq_val.as_i64() {
+                if let Some(seq) = seq_val.as_i64().filter(|seq| *seq <= up_to) {
                     sqlx::query(
                         "INSERT INTO user_post_receipts (site_id, home_site, thread_id, post_seq, viewer_address, unread, unhandled_mention, read_at, mention_handled_at)
                          VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $6)
                          ON CONFLICT (site_id, home_site, thread_id, post_seq, viewer_address)
-                         DO UPDATE SET unhandled_mention = 0, mention_handled_at = $6",
+                         DO UPDATE SET unread = 0, read_at = COALESCE(read_at, $6), unhandled_mention = 0, mention_handled_at = $6",
                     )
                     .bind(engine.site_id())
                     .bind(hs)
@@ -3438,21 +3384,13 @@ async fn handle_all_mentions(
                     .bind(seq)
                     .bind(&viewer_lc)
                     .bind(&now)
-                    .execute(engine.db.pool())
+                    .execute(&mut *tx)
                     .await?;
                 }
             }
         }
     }
-    sqlx::query(
-        "UPDATE user_post_receipts SET unhandled_mention = 0, mention_handled_at = $3
-         WHERE site_id = $1 AND LOWER(viewer_address) = $2 AND unhandled_mention != 0",
-    )
-    .bind(engine.site_id())
-    .bind(&viewer_lc)
-    .bind(&now)
-    .execute(engine.db.pool())
-    .await?;
+    tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3462,68 +3400,12 @@ async fn update_studio_agent(
     Path(addr): Path<String>,
     Json(body): Json<Value>,
 ) -> FedResult<Json<Value>> {
-    let mut conn = engine.db.pool().acquire().await?;
-    let row = sqlx::query(
-        "SELECT creator_address, home_site, thread_id FROM agents
-         WHERE site_id = $1 AND LOWER(address) = LOWER($2)",
-    )
-    .bind(engine.site_id())
-    .bind(&addr)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(row) = row else {
-        return Err(FedError::NotFound(format!("Agent '{addr}' not found")));
-    };
-    let creator: String = row.try_get("creator_address")?;
-    let home_site: Option<String> = row.try_get("home_site")?;
-    let thread_id: Option<String> = row.try_get("thread_id")?;
-    let is_thread_admin = if let (Some(hs), Some(tid)) = (home_site, thread_id) {
-        let tref = crate::federation::types::ThreadRef {
-            home_site: hs,
-            thread_id: tid,
-        };
-        engine
-            .get_actor_thread_role_tx(&mut conn, &tref, &actor)
-            .await?
-            .is_some_and(|(_, r)| r.can_admin())
-    } else {
-        false
-    };
-    drop(conn);
-    let is_admin = engine.is_site_admin_async(&actor).await?;
-    if !is_admin && !is_thread_admin && !creator.eq_ignore_ascii_case(&actor.address.as_canonical()) {
-        return Err(FedError::Forbidden(
-            "Only the agent creator, a thread admin/creator, or a site admin may update this agent".into(),
-        ));
-    }
-    let now = chrono::Utc::now().to_rfc3339();
-    if let Some(dn) = body.get("displayName").or_else(|| body.get("display_name")).and_then(Value::as_str) {
-        sqlx::query(
-            "UPDATE agents SET display_name = $3, updated_at = $4 WHERE site_id = $1 AND LOWER(address) = LOWER($2)",
-        )
-        .bind(engine.site_id())
-        .bind(&addr)
-        .bind(dn.trim())
-        .bind(&now)
-        .execute(engine.db.pool())
-        .await?;
-    }
-    if let Some(sm) = body.get("sandboxMode").or_else(|| body.get("sandbox_mode")).and_then(Value::as_str) {
-        sqlx::query(
-            "UPDATE agents SET sandbox_mode = $3, permission_policy_version = permission_policy_version + 1, updated_at = $4 WHERE site_id = $1 AND LOWER(address) = LOWER($2)",
-        )
-        .bind(engine.site_id())
-        .bind(&addr)
-        .bind(sm.trim())
-        .bind(&now)
-        .execute(engine.db.pool())
-        .await?;
-    }
-    Ok(Json(json!({ "address": addr, "updated": true })))
+    Ok(Json(engine.update_studio_agent(&actor, &addr, body).await?))
 }
 
 #[derive(Deserialize)]
 struct FramesQuery {
+    attempt_id: Option<uuid::Uuid>,
     #[serde(default)]
     after_seq: u64,
 }
@@ -3561,7 +3443,7 @@ async fn get_turn_frames_http(
 ) -> FedResult<Json<Value>> {
     check_turn_viewer_access(&engine, &actor, turn_id).await?;
     Ok(Json(serde_json::to_value(
-        engine.get_turn_frames(turn_id, q.after_seq).await?,
+        engine.get_attempt_frames(turn_id, q.attempt_id, q.after_seq).await?,
     )?))
 }
 

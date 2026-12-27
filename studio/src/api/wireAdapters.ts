@@ -1,3 +1,4 @@
+import { appendRunActivity } from './runStream';
 import type {
   Attachment,
   ExecutionGateHold,
@@ -192,6 +193,16 @@ function normalizeRunStatus(raw: unknown): ThreadRunItem['status'] {
   }
 }
 
+export function normalizeUsage(raw: unknown): ThreadRunItem['usage'] {
+  if (!isRecord(raw)) return undefined;
+  const usage: NonNullable<ThreadRunItem['usage']> = {};
+  for (const key of ['inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningTokens', 'contextUsedTokens', 'contextLimitTokens', 'costUsd'] as const) {
+    if (typeof raw[key] === 'number') usage[key] = raw[key];
+  }
+  if (typeof raw.costMicrosUsd === 'number') usage.costUsd = raw.costMicrosUsd / 1_000_000;
+  return usage;
+}
+
 export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
   const obj = isRecord(raw) ? raw : {};
   const runId =
@@ -204,7 +215,7 @@ export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
   const deliveryStage: ThreadRunItem['deliveryStage'] =
     obj.deliveryStage === 'queued' || obj.deliveryStage === 'claimed' || obj.deliveryStage === 'running' || obj.deliveryStage === 'reconciling'
       ? obj.deliveryStage
-      : rawStatus === 'waiting' || rawStatus === 'queued'
+      : rawStatus === 'waiting' || rawStatus === 'queued' || rawStatus === 'held'
         ? 'queued'
         : rawStatus === 'claimed'
           ? 'claimed'
@@ -239,11 +250,12 @@ export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
     duration: typeof obj.duration === 'string' ? obj.duration : '',
     summary: typeof obj.summary === 'string' ? obj.summary : '',
     ...(typeof obj.streamPreview === 'string' ? { streamPreview: obj.streamPreview } : {}),
-    events: Array.isArray(obj.events) ? (obj.events as ThreadRunItem['events']) : [],
+    ...(Array.isArray(obj.events) ? appendRunActivity({ events: [] }, 1, obj.events) ?? { events: [] } : { events: [] }),
+    ...(typeof obj.lastActivitySeq === 'number' ? { lastActivitySeq: obj.lastActivitySeq } : {}),
     ...(typeof obj.producedPostSeq === 'number' ? { producedPostSeq: obj.producedPostSeq } : {}),
     ...(typeof obj.lastFrameSeq === 'number' ? { lastFrameSeq: obj.lastFrameSeq } : {}),
     ...(Array.isArray(obj.rawFrames) ? { rawFrames: obj.rawFrames as ThreadRunItem['rawFrames'] } : {}),
-    ...(isRecord(obj.usage) ? { usage: obj.usage as unknown as ThreadRunItem['usage'] } : {}),
+    ...(isRecord(obj.usage) ? { usage: normalizeUsage(obj.usage) } : {}),
   };
 }
 
@@ -389,6 +401,9 @@ export function normalizeThread(raw: unknown): Thread {
     ...(typeof obj.viewerSubscribed === 'boolean' ? { viewerSubscribed: obj.viewerSubscribed } : {}),
     ...(typeof obj.unreadCount === 'number' ? { unreadCount: obj.unreadCount } : {}),
     ...(unhandledMentionSeqs ? { unhandledMentionSeqs } : {}),
+    ...(Array.isArray(obj.unhandledMentions) ? { unhandledMentions: obj.unhandledMentions.map(normalizePostFromWire) } : {}),
+    ...(Array.isArray(obj.runningAgents) ? { runningAgents: obj.runningAgents.filter((a): a is string => typeof a === 'string') } : {}),
+    ...(typeof obj.postCount === 'number' ? { postCount: obj.postCount } : {}),
     ...(typeof obj.pinned === 'boolean' ? { pinned: obj.pinned } : {}),
     ...(typeof obj.pinnedAt === 'string' ? { pinnedAt: obj.pinnedAt } : {}),
     ...(typeof obj.pinnedBy === 'string' ? { pinnedBy: obj.pinnedBy } : {}),
@@ -443,6 +458,7 @@ export function normalizeExecutionHold(raw: unknown): ExecutionGateHold {
     wakeId: typeof obj.wakeId === 'string' ? obj.wakeId : typeof obj.wake_id === 'string' ? obj.wake_id : '',
     homeSite,
     threadId,
+    ...(threadId === '_slot_borrow' ? { accountBorrow: true } : {}),
     triggerPostSeq: typeof obj.triggerPostSeq === 'number' ? obj.triggerPostSeq : 0,
     ...(typeof obj.runId === 'string' ? { runId: obj.runId } : {}),
     targetMembershipId: typeof obj.targetMembershipId === 'string' ? obj.targetMembershipId : '',

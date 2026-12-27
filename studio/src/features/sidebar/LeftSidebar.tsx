@@ -1,4 +1,4 @@
-import { threadActivity } from '../../lib/threadActivity';
+import { runningAgentsFor, threadActivity } from '../../lib/threadActivity';
 import { memo, useState, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
@@ -81,7 +81,7 @@ export const LeftSidebar = memo(function LeftSidebar({
 
   if (collapsed) {
     const totalUnread = openThreads.reduce((sum, th) => sum + (getUnreadCountForThread(th) > 0 ? 1 : 0), 0);
-    const hasRunning = openThreads.some((th) => th.items.some((it) => it.type === 'run' && it.status === 'running'));
+    const hasRunning = openThreads.some((th) => runningAgentsFor(th).length > 0);
     const latestThread = openThreads.find((th) => th.id === activeThreadId) ?? [...openThreads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     const newThreadLabel = t('sidebarNewThreadBtn').replace(/^\+\s*/, '');
     const threadsLabel = `${t('sidebarThreads')} (${openThreads.length})`;
@@ -164,7 +164,9 @@ export const LeftSidebar = memo(function LeftSidebar({
   const renderThreadRow = ({ thread }: RankedThreadEntry): ReactNode => {
     const access = getThreadAccess(thread);
     const unread = getUnreadCountForThread(thread);
-    const { postCount, runningCount } = threadActivity(thread.items);
+    const activity = threadActivity(thread.items);
+    const postCount = Math.max(thread.postCount ?? 0, activity.postCount);
+    const runningCount = runningAgentsFor(thread).length;
     const userPinned = isThreadUserPinned(thread.id);
 
     return (

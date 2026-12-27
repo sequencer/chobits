@@ -950,8 +950,10 @@ impl FederationEngine {
                 .fetch_one(&mut *tx)
                 .await?;
                 if blocking == 0 {
+                    // An account grant is complete at decision time. It never schedules a turn.
                     sqlx::query(
-                        "UPDATE thread_wakes SET status = 'waiting', updated_at = $5
+                        "UPDATE thread_wakes SET status = CASE WHEN thread_id = '_slot_borrow'
+                            THEN 'completed' ELSE 'waiting' END, updated_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'held'",
                     )
                     .bind(self.site_id())

@@ -135,7 +135,8 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
 
     const decisionRes = await apiDecideExecutionHold(hold.id, {
       action: 'release',
-      revision: hold.revision,
+      wake_id: hold.wakeId,
+      permission_ceiling: hold.permissionCeiling,
       authorized_input_hash: hold.authorizedInputHash,
       grant_policy: '1w',
     });

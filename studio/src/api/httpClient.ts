@@ -54,6 +54,7 @@ import {
   recordSseFrame,
 } from './devtoolsRecorder';
 import {
+  normalizeExecutionHold,
   normalizeCreatePostResponse,
   normalizeCreateProjectResponse,
   normalizeCreateThreadResponse,
@@ -64,6 +65,7 @@ import {
   normalizeListPostsResponse,
   normalizePostFromWire,
   normalizeStudioBootstrap,
+  normalizeSpawnRequest,
   normalizeSummaryMutationResult,
   normalizeThread,
   toWireAttachments,
@@ -152,7 +154,7 @@ export interface StudioStreamEvent {
 
 const enc = encodeURIComponent;
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(path: string, init?: RequestInit, transform?: (value: T, headers: Headers) => T): Promise<T> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
   const method = (init?.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -223,7 +225,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const parsedRes = JSON.parse(text) as T;
   recordHttpSuccess(captureId, res.status, parsedRes);
-  return parsedRes;
+  return transform ? transform(parsedRes, res.headers) : parsedRes;
 }
 
 export function createIdempotencyKey(): string {
@@ -248,7 +250,7 @@ const del = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('DE
 
 const SSE_EVENTS = [
   'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
-  'hold_created', 'hold_decided', 'gate_policy_updated',
+  'hold_created', 'hold_updated', 'hold_decided', 'gate_policy_updated',
   'spawn_request_created', 'spawn_request_decided',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
   'thread_fuse_updated', 'thread_sync_updated',
@@ -351,16 +353,18 @@ export const apiUpdateProject = (
 export const apiDeleteProject = (projectId: string) =>
   del<void>(`/fed/v1/projects/${enc(projectId)}`);
 
+type ProjectMemberResult = { projectId: string; address: string; permission: ProjectPermission };
+
 export const apiAddProjectMember = (
   projectId: string,
   input: { address: string; permission: ProjectPermission },
-) => post<Project>(`/fed/v1/projects/${enc(projectId)}/members`, input);
+) => post<ProjectMemberResult>(`/fed/v1/projects/${enc(projectId)}/members`, input);
 
 export const apiUpdateProjectMember = (
   projectId: string,
   addr: string,
   input: { permission: ProjectPermission },
-) => patch<Project>(`/fed/v1/projects/${enc(projectId)}/members/${enc(addr)}`, input);
+) => patch<ProjectMemberResult>(`/fed/v1/projects/${enc(projectId)}/members/${enc(addr)}`, input);
 
 export const apiRemoveProjectMember = (projectId: string, addr: string) =>
   del<void>(`/fed/v1/projects/${enc(projectId)}/members/${enc(addr)}`);
@@ -467,6 +471,7 @@ export const apiCreatePost = async (
     inReplyTo: number | null;
     attachments?: Attachment[];
     skippedTargets?: string[];
+    silent?: boolean;
     secretLeaseIds?: string[];
     idempotencyKey?: string;
   },
@@ -478,6 +483,7 @@ export const apiCreatePost = async (
     ...(attachRefs.length > 0 ? { attachRefs } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),
+    ...(input.silent ? { silent: true } : {}),
     ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
   };
   return normalizeCreatePostResponse(
@@ -579,7 +585,10 @@ export const apiWithdrawThreadInvitation = (threadId: string, invitationId: stri
   del<void>(`/fed/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}`);
 
 export const apiListWorkerResources = () => get<WorkerResource[]>('/fed/v1/studio/workers');
-export const apiSpawnStudioAgent = (input: SpawnAgentInput) => post<Identity>('/fed/v1/studio/agents', input);
+export const apiSpawnStudioAgent = (input: SpawnAgentInput) => {
+  const { originThreadId, ...settings } = input;
+  return post<Identity>('/fed/v1/studio/agents', { ...settings, threadId: originThreadId });
+};
 export const apiUpdateStudioAgent = (addr: string, input: UpdateAgentInput) => {
   const { workerAddress: _w, ...rest } = input as UpdateAgentInput & { workerAddress?: string };
   return patch<Identity>(`/fed/v1/studio/agents/${enc(addr)}`, rest);
@@ -590,11 +599,16 @@ export const apiUnarchiveStudioAgent = (addr: string) =>
   post<Identity>(`/fed/v1/studio/agents/${enc(addr)}/unarchive`);
 export const apiDeleteStudioAgent = (addr: string) =>
   del<{ deleted?: boolean; address?: string }>(`/fed/v1/studio/agents/${enc(addr)}`);
-export const apiDecideSpawnRequest = (requestId: string, input: DecideSpawnRequestInput) =>
-  post<{ spawnRequest: AgentSpawnRequest; agent?: Identity; thread?: Thread; approvalRecord?: ApprovalHistoryItem }>(
+export const apiDecideSpawnRequest = async (requestId: string, input: DecideSpawnRequestInput) => {
+  const { action, note, ...settings } = input;
+  const response = await post<AgentSpawnRequest | { spawnRequest: AgentSpawnRequest; agent?: Identity; thread?: Thread; approvalRecord?: ApprovalHistoryItem }>(
     `/fed/v1/studio/spawn-requests/${enc(requestId)}/decision`,
-    input,
+    { ...settings, decision: action, decisionNote: note },
   );
+  return 'spawnRequest' in response
+    ? { ...response, spawnRequest: normalizeSpawnRequest(response.spawnRequest) }
+    : { spawnRequest: normalizeSpawnRequest(response), agent: undefined, thread: undefined, approvalRecord: undefined };
+};
 export const apiListApprovalHistory = () => get<ApprovalHistoryItem[]>('/fed/v1/me/approval-history');
 
 export interface TurnFrameEntry {
@@ -669,77 +683,58 @@ export const apiHandleAllMentions = (watermarks?: Record<string, number>) =>
 export const apiPinUserThread = (threadId: string) => put<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`);
 export const apiUnpinUserThread = (threadId: string) => del<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`);
 
-export const apiCreateThreadDraft = (input: {
-  title: string;
-  prompt: string;
-  projectId: string | null;
-  summaryAgent: string | null;
-}) => post<NewThreadDraft>('/fed/v1/me/thread-drafts', input);
+type ThreadDraftInput = Omit<NewThreadDraft, 'id' | 'updatedAt'>;
 
-export const apiUpdateThreadDraft = (
-  draftId: string,
-  input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null },
-) => put<NewThreadDraft>(`/fed/v1/me/thread-drafts/${enc(draftId)}`, input);
+export const apiCreateThreadDraft = (input: ThreadDraftInput) =>
+  post<NewThreadDraft>('/fed/v1/me/thread-drafts', input);
+
+export const apiUpdateThreadDraft = (draftId: string, input: ThreadDraftInput) =>
+  put<NewThreadDraft>(`/fed/v1/me/thread-drafts/${enc(draftId)}`, input);
 
 export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/fed/v1/me/thread-drafts/${enc(draftId)}`);
 
 // Execution Gate Policy & Holds
 export const apiListGateHolds = () =>
-  get<{ holds: ExecutionGateHold[] }>('/fed/v1/gate/holds');
+  get<unknown[]>('/fed/v1/gate/holds').then((holds) => holds.map(normalizeExecutionHold));
 
 export interface HoldHashBinding {
   hold_id: string;
-  revision: number;
+  wake_id: string;
   authorized_input_hash: string;
+  permission_ceiling: string;
 }
 
-export interface RelatedHoldSummary {
-  hold_id: string;
-  wake_id: string;
-  home_site: string;
-  thread_id?: string | null;
+export interface RelatedHoldSummary extends HoldHashBinding {
+  thread: { home_site: string; thread_id: string };
   trigger_post_seq?: number | null;
-  requester_address: string;
+  requester: string;
   target_address: string;
-  revision: number;
-  authorized_input_hash: string;
   reason: string;
   payload_preview: string;
 }
 
 export interface RelatedHoldWarningDetails {
-  code: 'unapproved_related_holds' | 'rejected_related_holds';
-  requires_confirmation: boolean;
+  code: 'related_pending_holds';
+  requires_confirmation: true;
   target_hold_id: string;
+  target_address: string;
   related_holds: RelatedHoldSummary[];
 }
 
 export interface HoldDecisionRequest {
   action: 'release' | 'reject';
-  revision: number;
+  wake_id: string;
+  permission_ceiling: string;
   authorized_input_hash: string;
   grant_policy?: ResourceSharePolicy | null;
-  confirm_related_approval?: boolean;
+  confirm_related_holds?: boolean;
   confirmed_related_holds?: HoldHashBinding[];
-  confirm_rejected_related?: boolean;
 }
 
-export const apiDecideExecutionHold = (holdId: string, req: HoldDecisionRequest) =>
-  post<{ hold?: ExecutionGateHold; thread?: Thread }>(`/fed/v1/gate/holds/${enc(holdId)}/decision`, {
-    action: req.action,
-    revision: req.revision,
-    authorized_input_hash: req.authorized_input_hash,
-    ...(req.grant_policy !== undefined ? { grant_policy: req.grant_policy } : {}),
-    ...(req.confirm_related_approval !== undefined
-      ? { confirm_related_approval: req.confirm_related_approval }
-      : {}),
-    ...(req.confirmed_related_holds !== undefined
-      ? { confirmed_related_holds: req.confirmed_related_holds }
-      : {}),
-    ...(req.confirm_rejected_related !== undefined
-      ? { confirm_rejected_related: req.confirm_rejected_related }
-      : {}),
-  });
+export const apiDecideExecutionHold = async (holdId: string, req: HoldDecisionRequest) => {
+  const res = await post<{ hold?: unknown; thread?: Thread }>(`/fed/v1/gate/holds/${enc(holdId)}/decision`, req);
+  return { ...res, hold: res.hold ? normalizeExecutionHold(res.hold) : undefined };
+};
 
 // Resource Shares & Workspace Files
 export const apiCreateResourceShare = (input: { resourceAddress: string; granteeAddress: string }) =>
@@ -757,28 +752,39 @@ export const apiSetResourceSharePolicy = (input: {
 export const apiListWorkspaceFiles = (threadId: string) =>
   get<{ files: WorkspaceFile[]; folders?: string[] }>(`/fed/v1/threads/${enc(threadId)}/files`);
 
+function withWorkspaceEtag(file: WorkspaceFile, headers: Headers): WorkspaceFile {
+  return { ...file, etag: headers.get('ETag') ?? file.etag };
+}
+
+export const apiGetWorkspaceFile = (threadId: string, filePath: string) =>
+  requestJson<WorkspaceFile>(`/fed/v1/threads/${enc(threadId)}/files/${enc(filePath)}`, undefined, withWorkspaceEtag);
+
 export const apiPutWorkspaceFile = (
   threadId: string,
   filePath: string,
   content: string,
-  options?: { ifMatch?: string; expectedVersion?: string },
+  options?: { ifMatch?: string; expectedVersion?: string; createOnly?: boolean },
 ) =>
-  put<WorkspaceFile>(
+  requestJson<WorkspaceFile>(
     `/fed/v1/threads/${enc(threadId)}/files/${enc(filePath)}`,
     {
-      content,
-      ...(options?.expectedVersion ? { expected_version: options.expectedVersion } : {}),
+      method: 'PUT',
+      body: JSON.stringify({ content, ...(options?.expectedVersion ? { expected_version: options.expectedVersion } : {}) }),
+      headers: {
+        ...(options?.ifMatch ? { 'If-Match': options.ifMatch } : {}),
+        ...(options?.createOnly ? { 'If-None-Match': '*' } : {}),
+      },
     },
-    options?.ifMatch ? { headers: { 'If-Match': options.ifMatch } } : undefined,
+    withWorkspaceEtag,
   );
 
 export const apiCreateWorkspaceFolder = (threadId: string, folderPath: string) =>
   post<{ path: string }>(`/fed/v1/threads/${enc(threadId)}/folders`, { path: folderPath });
 
 export const apiRenameWorkspaceEntry = (threadId: string, fromPath: string, toPath: string) =>
-  post<{ fromPath: string; toPath: string }>(`/fed/v1/threads/${enc(threadId)}/files-rename`, {
-    fromPath,
-    toPath,
+  post<{ ok: boolean }>(`/fed/v1/threads/${enc(threadId)}/files-rename`, {
+    from: fromPath,
+    to: toPath,
   });
 
 export const apiDeleteWorkspaceEntries = (threadId: string, paths: string[]) =>
@@ -890,7 +896,7 @@ export interface CronjobRunNowApiResponse {
 }
 
 export const fetchCronjobs = async (): Promise<Cronjob[]> =>
-  (await get<{ cronjobs: Cronjob[] }>('/fed/v1/cronjobs')).cronjobs ?? [];
+  get<Cronjob[]>('/fed/v1/cronjobs');
 export const fetchCronjobDetail = (jobId: string) =>
   get<CronjobDetailResponse>(`/fed/v1/cronjobs/${enc(jobId)}`);
 export const apiCreateCronjob = (input: CronjobInput) => post<Cronjob>('/fed/v1/cronjobs', input);
@@ -903,7 +909,7 @@ export const apiRunCronjobNow = (jobId: string, forcePrompt = false) =>
 
 // Encrypted User Secrets & Bounded Capability Leases
 export const fetchUserSecrets = async (): Promise<UserSecret[]> =>
-  (await get<{ secrets: UserSecret[] }>('/fed/v1/me/secrets')).secrets ?? [];
+  get<UserSecret[]>('/fed/v1/me/secrets');
 export const apiCreateUserSecret = (input: CreateUserSecretInput) =>
   post<UserSecret>('/fed/v1/me/secrets', input);
 export const apiUpdateUserSecret = (secretId: string, p: UpdateUserSecretInput) =>
@@ -913,7 +919,7 @@ export const apiDeleteUserSecret = (secretId: string) =>
 export const fetchUserSecretAccesses = (secretId: string) =>
   get<SecretAccessDetail>(`/fed/v1/me/secrets/${enc(secretId)}/accesses`);
 export const apiMintSecretLeases = async (input: MintSecretLeasesInput): Promise<MintedSecretLease[]> =>
-  (await post<{ leases: MintedSecretLease[] }>('/fed/v1/me/secrets/leases', input)).leases ?? [];
+  post<MintedSecretLease[]>('/fed/v1/me/secrets/leases', input);
 export const apiRevokeSecretLease = (leaseId: string) =>
   post<SecretLease>(`/fed/v1/me/secret-leases/${enc(leaseId)}/revoke`);
 
@@ -921,6 +927,7 @@ export const apiUpdateGatePolicy = (p: { gateCrossHarness?: boolean; defaultUnma
   patch<ExecutionGatePolicy>('/fed/v1/gate/policy', p);
 
 interface BlobUploadManifest {
+  ref?: string;
   name: string;
   media_type: string;
   size_bytes: number;
@@ -973,7 +980,7 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
   const { kind, isText } = classifyUploadedBlob(manifest.name, manifest.media_type);
   return {
     name: manifest.name,
-    uri: `chobits-blob://sha256/${manifest.sha256}/${manifest.name}`,
+    uri: manifest.ref ?? `chobits-blob://sha256/${manifest.sha256}/${manifest.name}`,
     path: manifest.name,
     size: formatUploadedSize(manifest.size_bytes),
     kind,
@@ -985,4 +992,12 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
     ...(typeof manifest.file_count === 'number' ? { fileCount: manifest.file_count } : {}),
     ...(manifest.base_commit !== undefined ? { baseCommit: manifest.base_commit } : {}),
   };
+}
+
+/** Snapshot the persisted workspace file and stage its exact UTF-8 bytes for publication. */
+export async function apiUploadWorkspaceFile(threadId: string, filePath: string): Promise<Attachment> {
+  const file = await apiGetWorkspaceFile(threadId, filePath);
+  const name = file.path.split('/').pop() || file.path;
+  const uploaded = await apiUploadBlob(new File([file.content], name, { type: 'text/plain' }), threadId);
+  return { ...uploaded, path: file.path };
 }

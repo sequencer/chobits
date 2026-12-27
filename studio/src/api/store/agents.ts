@@ -2,7 +2,7 @@ import type { UpdateAgentInput } from '../../types/models';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import { tStore } from '../../i18n/storeMessages';
 import { sameIdentity } from '../studioPermissions';
-import { errMessage, nowTime, validateAgentName } from '../studioHelpers';
+import { errMessage, validateAgentName } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
 import { runCatch, type ReadState, type ActionServices } from './services';
@@ -45,7 +45,7 @@ export function createAgentActions({
       const anchorRect = r && (r.width > 0 || r.height > 0)
         ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
         : { left: Math.round(vw / 2 - 120), right: Math.round(vw / 2 + 120), top: Math.round(vh / 2 - 160), bottom: Math.round(vh / 2 - 120), width: 240, height: 40 };
-      const firstWorker = read().workerResources[0];
+      const firstWorker = read().workerResources.find((w) => w.isLocal !== false && w.status !== 'offline' && w.status !== 'unknown' && !w.modelsLoading && Boolean(w.models?.length));
       if (!firstWorker) return { error: tStore(loc(), 'selectWorkerRequired') };
       const res = await actions.spawnAgent({ workerAddress: firstWorker.address, originThreadId: options?.originThreadId ?? undefined });
       if (res.identity) { options?.onSpawned?.(res.identity); setIdentityPopoverState({ address: res.identity.address, anchorRect }); }
@@ -69,7 +69,6 @@ export function createAgentActions({
           setThreads((p) => p.map((t) => ({
             ...t, summaryAgent: t.summaryAgent === address ? u.address : t.summaryAgent,
             participants: t.participants.map((pt) => (pt.address === address ? { ...pt, address: u.address } : pt)),
-            items: t.items.map((it) => (it.type === 'run' && it.agent === address ? { ...it, agent: u.address } : it.type === 'post' && it.author === address ? { ...it, author: u.address } : it)),
           })));
           updateDrafts((p) => Object.fromEntries(Object.entries(p).map(([tid, txt]) => [tid, replaceAgentMentionHandles(txt, address, u.address)])));
           setIdentityPopoverState((p) => (p?.address === address ? { ...p, address: u.address } : p));
@@ -80,26 +79,22 @@ export function createAgentActions({
       }, tStore(loc(), 'updateAgentFailed'));
     },
     archiveAgent(address) {
-      const archivedAt = nowTime();
-      setIdentities((prev) => prev.map((id) => (id.address === address ? { ...id, status: 'archived', archived: true, archivedAt } : id)));
-      setSpawnRequests((prev) =>
-        prev.map((req) => (req.status === 'pending' && sameIdentity(req.requesterAddress, address) ? { ...req, status: 'cancelled' } : req)),
-      );
       if (connected) {
         void api.apiArchiveStudioAgent(address)
-          .then((u) => { if (u?.address) setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id))); })
+          .then((u) => {
+            setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id)));
+            void refreshBootstrapFromBackend();
+          })
           .catch((err) => handleMutationFailure(err));
       }
     },
     unarchiveAgent(address) {
-      setIdentities((prev) =>
-        prev.map((id) =>
-          id.address === address ? { ...id, status: 'idle', archived: false, archivedAt: undefined } : id,
-        ),
-      );
       if (connected) {
         void api.apiUnarchiveStudioAgent(address)
-          .then((u) => { if (u?.address) setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id))); })
+          .then((u) => {
+            setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id)));
+            void refreshBootstrapFromBackend();
+          })
           .catch((err) => handleMutationFailure(err));
       }
     },

@@ -11,7 +11,7 @@ import {
   Add, At, Attachment as AttachmentIcon, Checkmark, Close, Flash,
   Locked, NotificationOff, Quotes, Return, SendAlt, Upload,
 } from '@carbon/icons-react';
-import { apiUploadBlob } from '../../api/httpClient';
+import { apiUploadBlob, apiUploadWorkspaceFile } from '../../api/httpClient';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
 import { useSafeTimeout } from '../../lib/useTimers';
@@ -45,14 +45,6 @@ const EMPTY_WHISPERS = { whisperAgents: [] as WakeEntry[], whisperHumans: [] as 
 const WAKE_REASON_KEY: Record<WakeEntry['reason'], 'reasonMention' | 'reasonAutoSubscribe' | 'reasonSubscriber'> = {
   mention: 'reasonMention', 'auto-subscribe': 'reasonAutoSubscribe', subscriber: 'reasonSubscriber',
 };
-
-function detectAttachmentKind(filePath: string): Attachment['kind'] {
-  const lower = filePath.toLowerCase();
-  if (lower.endsWith('.diff') || lower.endsWith('.patch')) return 'diff';
-  if (/\.(png|jpg|jpeg|gif|webp|svg)$/.test(lower)) return 'image';
-  if (/\.(md|txt|log)$/.test(lower)) return 'text';
-  return 'code';
-}
 
 export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const draft = useStudioChannelSelector('draft', (s) => s.composerDraftByThread[thread.id] ?? '');
@@ -370,27 +362,27 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     setComposingRawOverride(null); setIsEditorFocused(false);
   };
 
-  const handleAttachWorkspaceFile = (wf: WorkspaceFile) => {
-    const uri = `chobits-file://${wf.path}`;
-    const existing = attachments.find((a) => a.uri === uri || a.path === wf.path);
-    if (existing) actions.removeComposerAttachment(thread.id, existing.uri);
-    else {
-      const kind = detectAttachmentKind(wf.path);
-      const byteSize = new TextEncoder().encode(wf.content).length;
-      actions.addComposerAttachment(thread.id, {
-        name: wf.path.split('/').pop() || wf.path,
-        uri,
-        path: wf.path,
-        size: byteSize < 1024 ? `${byteSize} B` : byteSize < 1024 * 1024 ? `${(byteSize / 1024).toFixed(1)} KB` : `${(byteSize / (1024 * 1024)).toFixed(1)} MB`,
-        kind,
-        isText: kind !== 'image' && kind !== 'binary',
-      });
-    }
+  const handleAttachWorkspaceFile = async (wf: WorkspaceFile) => {
+    if (uploadingFiles) return;
     setAttachOpen(false);
+    const existing = attachments.find((a) => a.path === wf.path);
+    if (existing) {
+      actions.removeComposerAttachment(thread.id, existing.uri);
+      return;
+    }
+    setUploadError(null);
+    setUploadingFiles(true);
+    try {
+      actions.addComposerAttachment(thread.id, await apiUploadWorkspaceFile(thread.id, wf.path));
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingFiles(false);
+    }
   };
 
   const handleUploadLocalFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+    if (uploadingFiles || !fileList || fileList.length === 0) return;
     setUploadError(null);
     setUploadingFiles(true);
     try {
@@ -409,7 +401,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0 && crossThreadMentionAgents.length === 0;
 
   const handleSubmit = (forceSilent = false) => {
-    if (!canSubmit || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
+    if (!canSubmit || uploadingFiles || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     if (!actions.submitPost(thread.id, { silent: forceSilent || silentMode })) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     setComposingRawOverride(null); setActiveBlockIndex(0); setAttachOpen(false);
@@ -692,7 +684,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                         </PopoverContent>
                       </Popover>
                     ) : (
-                      <IconButton kind={attachments.length > 0 ? 'tertiary' : 'ghost'} size="sm" label={t('btnAttachWorkspaceFile')} onClick={() => { mentionWizard.closeReset(); void actions.loadThreadWorkspace(thread.id); setAttachOpen(true); }}>
+                      <IconButton kind={attachments.length > 0 ? 'tertiary' : 'ghost'} size="sm" label={t('btnAttachWorkspaceFile')} disabled={uploadingFiles} onClick={() => { mentionWizard.closeReset(); void actions.loadThreadWorkspace(thread.id, true); setAttachOpen(true); }}>
                         <AttachmentIcon size={16} />
                       </IconButton>
                     )}

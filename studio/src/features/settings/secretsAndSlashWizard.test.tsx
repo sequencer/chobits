@@ -404,7 +404,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
       maxUses: 2,
     });
     expect(leaseRes.status).toBe(201);
-    const leases = (leaseRes.body as { leases: Array<{ leaseId: string; uri: string }> }).leases;
+    const leases = leaseRes.body as Array<{ leaseId: string; uri: string }>;
     expect(leases).toHaveLength(1);
     expect(leases[0]!.uri).toBe('chobits-secret-ref://GITEA_TOKEN');
 

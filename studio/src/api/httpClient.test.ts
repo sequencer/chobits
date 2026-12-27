@@ -1,17 +1,26 @@
+import { isRelatedHoldWarningDetails } from './studioHelpers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   addStudioTeamMember,
   apiCancelStudioRun,
+  apiCreatePost,
+  apiCreateThread,
   apiDecideExecutionHold,
   apiGetTurnFrames,
   apiHandleAllMentions,
+  apiListGateHolds,
+  apiMintSecretLeases,
+  fetchCronjobs,
+  fetchUserSecrets,
   apiMarkAllRead,
   apiMarkThreadRead,
   apiReconcileStudioRun,
   apiRenameWorkspaceEntry,
   apiSteerStudioRun,
   apiUpdateStudioAgent,
+  apiSpawnStudioAgent,
+  apiDecideSpawnRequest,
   cancelWorkerLoginSession,
   createStudioTeam,
   deleteStudioTeam,
@@ -44,30 +53,99 @@ describe('httpClient v2 wire contracts', () => {
     vi.useRealTimers();
   });
 
+  it('keeps array responses and normalizes threadless account approvals', async () => {
+    const replies = [[{ id: 'job' }], [{ id: 'secret' }], [{ leaseId: 'lease' }],
+      [{ id: 'hold', thread: { home_site: 'site', thread_id: '_slot_borrow' } }]];
+    globalThis.fetch = vi.fn(async () => Response.json(replies.shift()));
+    expect(await fetchCronjobs()).toEqual([{ id: 'job' }]);
+    expect(await fetchUserSecrets()).toEqual([{ id: 'secret' }]);
+    expect(await apiMintSecretLeases({ secretIds: ['secret'], ttl: '1h', maxUses: 1 })).toEqual([{ leaseId: 'lease' }]);
+    expect(await apiListGateHolds()).toMatchObject([{ id: 'hold', accountBorrow: true, homeSite: 'site' }]);
+  });
+
+  it('sends selected skip targets and Silent Note intent on post submissions', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ status: 'committed', seq: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    globalThis.fetch = fetchMock as typeof fetch;
+    const address = 'codex@laptop~11111111-2222-4333-8444-555555555555';
+    await apiCreatePost('thread', {
+      body: `@${address} shared context`,
+      inReplyTo: null,
+      skippedTargets: [address],
+      silent: true,
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({
+      body: `@${address} shared context`,
+      inReplyTo: null,
+      skippedTargets: [address],
+      silent: true,
+    });
+    await apiCreatePost('thread', { body: 'ordinary post', inReplyTo: null });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({
+      body: 'ordinary post',
+      inReplyTo: null,
+    });
+  });
+
+  it('uses the server agent creation and spawn-decision wire contracts', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const value = body.threadId
+        ? { address: 'reviewer@site', kind: 'agent', workerAddress: body.workerAddress, originThreadId: body.threadId }
+        : { id: 'request-1', homeSite: 'site', threadId: 'thread', status: 'rejected', decisionNote: body.decisionNote };
+      return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+    const agent = await apiSpawnStudioAgent({ workerAddress: 'codex@site', originThreadId: 'thread', name: 'reviewer' });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({
+      workerAddress: 'codex@site', threadId: 'thread', name: 'reviewer',
+    });
+    expect(agent.originThreadId).toBe('thread');
+    const result = await apiDecideSpawnRequest('request-1', { action: 'reject', note: 'Already reviewed' });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ decision: 'reject', decisionNote: 'Already reviewed' });
+    expect(result.spawnRequest).toMatchObject({ id: 'request-1', status: 'rejected', decisionNote: 'Already reviewed' });
+  });
+
+  it('submits a new thread and selected agent in the same create request', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'created-thread', items: [] }), {
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    globalThis.fetch = fetchMock as typeof fetch;
+    const spawnAgent = { workerAddress: 'codex@site', name: 'reviewer', model: 'reviewer-v1', reasoningEffort: 'medium' };
+    await apiCreateThread({ title: 'Review', prompt: '@reviewer@site Review the patch.', projectId: null, summaryAgent: null, spawnAgent });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]![0]).toBe('/fed/v1/threads');
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toMatchObject({
+      prompt: '@reviewer@site Review the patch.', spawnAgent,
+    });
+  });
+
   it('preserves structured details on ApiError for 409 conflict responses', async () => {
     const details = {
-      code: 'unapproved_ancestor_holds',
+      code: 'related_pending_holds',
       requires_confirmation: true,
       target_hold_id: 'hold-2',
-      conversation_address: 'th-1@laptop',
-      ancestor_holds: [
+      target_address: 'agent-b@laptop',
+      related_holds: [
         {
           hold_id: 'hold-1',
-          direction: 'outbound',
-          origin_site: 'laptop',
-          message_id: 'msg-1',
-          sender: 'agent-a@laptop~1111',
-          revision: 1,
-          content_hash: 'c1',
-          recipients_hash: 'r1',
-          attachments_hash: 'a1',
+          wake_id: 'wake-1',
+          thread: { home_site: 'laptop', thread_id: 'th-1' },
+          requester: 'agent-a@laptop',
+          target_address: 'agent-b@laptop',
+          permission_ceiling: 'read-only',
+          authorized_input_hash: 'aih1',
           reason: 'cross_harness',
           payload_preview: 'earlier hold',
         },
       ],
     };
     globalThis.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ error: 'Ancestor confirmation required', status: 409, details }), {
+      new Response(JSON.stringify({ error: 'Related hold confirmation required', status: 409, details }), {
         status: 409,
         headers: { 'Content-Type': 'application/json' },
       }),
@@ -77,7 +155,8 @@ describe('httpClient v2 wire contracts', () => {
     try {
       await apiDecideExecutionHold('hold-2', {
         action: 'release',
-        revision: 1,
+        wake_id: 'wake-2',
+        permission_ceiling: 'read-only',
         authorized_input_hash: 'aih2',
       });
     } catch (err) {
@@ -87,8 +166,9 @@ describe('httpClient v2 wire contracts', () => {
     expect(caught).toBeInstanceOf(ApiError);
     const apiErr = caught as ApiError;
     expect(apiErr.status).toBe(409);
-    expect(apiErr.message).toBe('Ancestor confirmation required');
+    expect(apiErr.message).toBe('Related hold confirmation required');
     expect(apiErr.details).toEqual(details);
+    expect(isRelatedHoldWarningDetails(apiErr.details)).toBe(true);
   });
 
   it('subscribes to v2 SSE event names in openStudioEventStream', () => {
@@ -205,18 +285,19 @@ describe('httpClient v2 wire contracts', () => {
     } as never);
     await apiDecideExecutionHold('hold-1', {
       action: 'release',
-      revision: 3,
+      wake_id: 'wake-3',
+      permission_ceiling: 'read-only',
       authorized_input_hash: 'aih',
       grant_policy: '1d',
-      confirm_related_approval: true,
+      confirm_related_holds: true,
       confirmed_related_holds: [
         {
           hold_id: 'hold-0',
-          revision: 1,
+          wake_id: 'wake-1',
+          permission_ceiling: 'read-only',
           authorized_input_hash: 'aih0',
         },
       ],
-      confirm_rejected_related: true,
     });
 
     const calls = fetchMock.mock.calls.map(([url, init]) => ({
@@ -250,7 +331,7 @@ describe('httpClient v2 wire contracts', () => {
     expect(calls[4]).toEqual({
       url: '/fed/v1/threads/th-1/files-rename',
       method: 'POST',
-      body: { fromPath: 'src/a.ts', toPath: 'src/b.ts' },
+      body: { from: 'src/a.ts', to: 'src/b.ts' },
     });
     expect(calls[5]).toEqual({
       url: '/fed/v1/threads/th-1/read',
@@ -277,18 +358,19 @@ describe('httpClient v2 wire contracts', () => {
       method: 'POST',
       body: {
         action: 'release',
-        revision: 3,
+        wake_id: 'wake-3',
+        permission_ceiling: 'read-only',
         authorized_input_hash: 'aih',
         grant_policy: '1d',
-        confirm_related_approval: true,
+        confirm_related_holds: true,
         confirmed_related_holds: [
           {
             hold_id: 'hold-0',
-            revision: 1,
+            wake_id: 'wake-1',
+            permission_ceiling: 'read-only',
             authorized_input_hash: 'aih0',
           },
         ],
-        confirm_rejected_related: true,
       },
     });
   });

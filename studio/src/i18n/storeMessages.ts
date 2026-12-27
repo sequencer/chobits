@@ -63,6 +63,7 @@ export const STORE_MESSAGES = definePairs({
   defaultPauseReason: ['人工暂停外发', 'Outbound paused manually'],
   actionErrorTitle: ['操作失败', 'Action failed'],
   actionErrorFallback: ['无法保存更改，已同步最新状态。', 'Could not save changes; synced latest state.'],
+  workspaceVersionChanged: ['{path} 的文件版本已更改。你的编辑已保留，请检查后重试。', 'The file version of {path} has changed. Your edits are retained. Review them before retrying.'],
 });
 
 export type StoreMessageKey = keyof (typeof STORE_MESSAGES)['zh-CN'];

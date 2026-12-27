@@ -711,7 +711,7 @@ impl FederationEngine {
 
         let mut posts = Map::new();
         let prows = sqlx::query(
-            "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json,
+            "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json, silent, skipped_targets_json,
                     source_wake_id, hop_depth, is_agreement, reviewer, fused_into_seq,
                     fused_source_seqs_json, created_at
              FROM thread_posts
@@ -733,6 +733,8 @@ impl FederationEngine {
                     "in_reply_to": r.try_get::<Option<i64>, _>("in_reply_to")?,
                     "body": r.try_get::<String, _>("body")?,
                     "mentions": parse_json(&r.try_get::<String, _>("mentions_json")?)?,
+                    "silent": r.try_get::<bool, _>("silent")?,
+                    "skipped_targets": parse_json(&r.try_get::<String, _>("skipped_targets_json")?)?,
                     "attachments": parse_json(&r.try_get::<String, _>("attachments_json")?)?,
                     "source_wake_id": r.try_get::<Option<String>, _>("source_wake_id")?,
                     "hop_depth": r.try_get::<i64, _>("hop_depth")?,
@@ -1054,8 +1056,9 @@ impl FederationEngine {
                         "INSERT INTO thread_posts (
                             site_id, home_site, thread_id, seq, author, in_reply_to, body,
                             mentions_json, attachments_json, source_wake_id, hop_depth,
-                            is_agreement, reviewer, fused_into_seq, fused_source_seqs_json, created_at
-                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                            is_agreement, reviewer, fused_into_seq, fused_source_seqs_json, created_at,
+                            silent, skipped_targets_json
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
                     )
                     .bind(self.site_id())
                     .bind(&thread.home_site)
@@ -1078,6 +1081,13 @@ impl FederationEngine {
                     .bind(fused_into)
                     .bind(&fused_sources)
                     .bind(v.get("created_at").and_then(Value::as_str).unwrap_or(&now))
+                    .bind(v.get("silent").and_then(Value::as_bool).unwrap_or(false))
+                    .bind(
+                        v.get("skipped_targets")
+                            .map(to_json)
+                            .transpose()?
+                            .unwrap_or_else(|| "[]".into()),
+                    )
                     .execute(&mut *tx)
                     .await?;
 
@@ -3621,6 +3631,8 @@ impl FederationEngine {
                             false,
                             None,
                             vec![],
+                            false,
+                            &[],
                         )
                         .await?;
                     published_seq = Some(seq);
@@ -3901,11 +3913,11 @@ impl FederationEngine {
                     crate::federation::studio_store::DecideSpawnRequestReq {
                         decision: decision.to_owned(),
                         decision_note: note,
-                        worker_address: None,
-                        model: None,
-                        reasoning_effort: None,
-                        sandbox_mode: None,
-                        name: None,
+                        worker_address: op.body.get("worker_address").and_then(Value::as_str).map(ToOwned::to_owned),
+                        model: op.body.get("model").and_then(Value::as_str).map(ToOwned::to_owned),
+                        reasoning_effort: op.body.get("reasoning_effort").and_then(Value::as_str).map(ToOwned::to_owned),
+                        sandbox_mode: op.body.get("sandbox_mode").and_then(Value::as_str).map(ToOwned::to_owned),
+                        name: op.body.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
                     },
                 )
                 .await?
@@ -4018,6 +4030,26 @@ impl FederationEngine {
                         let w_depth = wrow.try_get::<i64, _>("hop_depth")?.max(0) as u32;
                         (Some(wid.to_owned()), w_depth.saturating_add(1))
                     };
+                let silent = op
+                    .body
+                    .get("silent")
+                    .map(|v| {
+                        v.as_bool()
+                            .ok_or_else(|| FedError::BadRequest("silent must be a boolean".into()))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                let skipped_targets: Vec<String> = op
+                    .body
+                    .get("skipped_targets")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|_| {
+                        FedError::BadRequest(
+                            "skipped_targets must be an array of account addresses".into(),
+                        )
+                    })?
+                    .unwrap_or_default();
                 let (seq, rev, wakes) = self
                     .commit_home_post_tx(
                         &mut *tx,
@@ -4031,6 +4063,8 @@ impl FederationEngine {
                         false,
                         None,
                         vec![],
+                        silent,
+                        &skipped_targets,
                     )
                     .await?;
                 (Some(rev), json!({ "seq": seq, "revision": rev, "wakes": wakes }))

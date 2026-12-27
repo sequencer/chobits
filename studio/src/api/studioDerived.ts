@@ -2,7 +2,7 @@ import { useCallback, useMemo } from 'react';
 import { threadAttention } from '../lib/threadActivity';
 import { isRemoteThread } from '../lib/studioRouter';
 import {
-  threadCanonicalId,
+  matchesThreadIdentity, threadCanonicalId,
   type AgentSpawnRequest, type ExecutionGateHold, type Identity, type Project, type Thread, type ThreadAccessInfo, type ThreadInvitation, type ThreadPostItem, type WakePlan,
 } from '../types/models';
 import {
@@ -228,9 +228,13 @@ export function useStudioDerived({
   const computePendingHoldsFor = useCallback(
     (target: string) => {
       const targetIsAdmin = isTargetSiteAdmin(target);
-      const out: { hold: ExecutionGateHold; thread: Thread }[] = [];
+      const out: { hold: ExecutionGateHold; thread?: Thread }[] = [];
       for (const hold of pendingHoldsIndex.pending) {
-        const thread = hold.threadId ? threadsById.get(hold.threadId) : undefined;
+        if (hold.accountBorrow) {
+          if (targetIsAdmin || hold.approvers?.some((a) => sameIdentity(a, target))) out.push({ hold });
+          continue;
+        }
+        const thread = threads.find((t) => matchesThreadIdentity(t, hold));
         if (
           thread &&
           getThreadAccessHelper(
@@ -245,7 +249,7 @@ export function useStudioDerived({
       }
       return out;
     },
-    [isTargetSiteAdmin, pendingHoldsIndex, projectsById, threadsById],
+    [isTargetSiteAdmin, pendingHoldsIndex, projectsById, threads],
   );
 
   const viewerPendingHolds = useMemo(() => computePendingHoldsFor(viewer), [computePendingHoldsFor, viewer]);
@@ -268,7 +272,7 @@ export function useStudioDerived({
       const targetIsAdmin = isTargetSiteAdmin(target);
       const out: { request: AgentSpawnRequest; thread: Thread }[] = [];
       for (const req of pendingSpawnRequestsIndex.pending) {
-        const thread = req.threadId ? threadsById.get(req.threadId) : undefined;
+        const thread = threads.find((t) => matchesThreadIdentity(t, req));
         if (
           thread &&
           getThreadAccessHelper(
@@ -283,7 +287,7 @@ export function useStudioDerived({
       }
       return out;
     },
-    [isTargetSiteAdmin, pendingSpawnRequestsIndex, projectsById, threadsById],
+    [isTargetSiteAdmin, pendingSpawnRequestsIndex, projectsById, threads],
   );
 
   const viewerPendingSpawnRequests = useMemo(
@@ -332,7 +336,7 @@ export function useStudioDerived({
       ) {
         return 0;
       }
-      if (!thread.detailLoaded && typeof thread.unreadCount === 'number' && sameIdentity(target, viewer)) {
+      if (typeof thread.unreadCount === 'number' && sameIdentity(target, viewer)) {
         return thread.unreadCount;
       }
       return threadAttention(thread.items, target).unreadCount;
@@ -355,6 +359,12 @@ export function useStudioDerived({
         ) {
           continue;
         }
+        if (sameIdentity(target, viewer) && thread.unhandledMentions?.length) {
+          const loaded = new Set(thread.items.flatMap((item) => item.type === 'post' ? [item.seq] : []));
+          for (const post of thread.unhandledMentions) {
+            if (!loaded.has(post.seq)) results.push({ thread, post });
+          }
+        }
         for (const post of threadAttention(thread.items, target).mentions) {
           results.push({ thread, post });
         }
@@ -362,7 +372,7 @@ export function useStudioDerived({
       results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));
       return results;
     },
-    [isTargetSiteAdmin, projectsById, threads],
+    [isTargetSiteAdmin, projectsById, threads, viewer],
   );
 
   const viewerUnhandledMentions = useMemo(

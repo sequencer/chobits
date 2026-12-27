@@ -1,3 +1,4 @@
+import { normalizeUsage } from './wireAdapters';
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import type {
   AgentSpawnRequest,
@@ -21,7 +22,7 @@ import type {
 } from '../types/models';
 import * as api from './httpClient';
 import type { StudioBootstrapResponse } from './httpClient';
-import { isStaleRunUpdate, mergeRunFrames } from './runStream';
+import { appendRunActivity, isStaleRunUpdate, mergeRunFrames } from './runStream';
 import type { AuthenticatedSession } from './sessionStore';
 import { createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
 import { mergeThreadPreservingLiveRuns, upsertById } from './studioHelpers';
@@ -215,11 +216,16 @@ export function useStudioEventStream({
           homeSite?: string;
           streamPreview?: string | null;
           hopBudgetPaused?: boolean;
+          firstActivitySeq?: number;
+          activityDelta?: ThreadRunItem['events'];
         };
         const targetThreadId = ru.threadId ?? eventThreadId;
         const targetHomeSite = ru.homeSite ?? eventHomeSite;
         const matchedThread = read().threads.find((th) => matchThread(th, targetThreadId, targetHomeSite));
-        const matchedRun = Boolean(matchedThread?.items.some((item) => item.type === 'run' && item.runId === ru.runId));
+        const matchedRun = matchedThread?.items.find((item): item is ThreadRunItem =>
+          item.type === 'run' && item.runId === ru.runId);
+        const activityGap = matchedRun && ru.firstActivitySeq !== undefined &&
+          ru.firstActivitySeq > (matchedRun.attemptId === ru.attemptId ? matchedRun.lastActivitySeq ?? matchedRun.events.length : 0) + 1;
         if (ru.runId) {
           setThreads((prev) =>
             prev.map((t) => {
@@ -229,6 +235,10 @@ export function useStudioEventStream({
                 if (item.type !== 'run' || item.runId !== ru.runId || isStaleRunUpdate(item, ru)) return item;
                 touched = true;
                 const resetFrames = Boolean(ru.attemptId && item.attemptId && ru.attemptId !== item.attemptId);
+                const activity = resetFrames ? { events: [], lastActivitySeq: 0 } : item;
+                const merged = ru.firstActivitySeq !== undefined && Array.isArray(ru.activityDelta)
+                  ? appendRunActivity(activity, ru.firstActivitySeq, ru.activityDelta)
+                  : undefined;
                 return {
                   ...item,
                   turnId: ru.turnId ?? item.turnId,
@@ -257,20 +267,21 @@ export function useStudioEventStream({
                       : ru.streamPreview !== undefined
                         ? ru.streamPreview
                         : item.streamPreview,
-                  events: Array.isArray(ru.events) ? ru.events : item.events,
+                  events: Array.isArray(ru.events) ? ru.events : (merged ?? activity).events,
+                  lastActivitySeq: Array.isArray(ru.events) ? ru.events.length : (merged ?? activity).lastActivitySeq,
                   producedPostSeq: ru.producedPostSeq ?? item.producedPostSeq,
                   rawFrames: resetFrames ? [] : item.rawFrames,
                   lastFrameSeq: resetFrames
                     ? (ru.lastFrameSeq ?? 0)
                     : Math.max(item.lastFrameSeq ?? 0, ru.lastFrameSeq ?? 0) || item.lastFrameSeq,
-                  usage: ru.usage ?? item.usage,
+                  usage: normalizeUsage(ru.usage) ?? (resetFrames ? undefined : item.usage),
                 };
               });
               return touched ? { ...t, items: nextItems } : t;
             }),
           );
         }
-        if (!matchedRun || (ru.status !== undefined && ru.status !== 'running') || ru.hopBudgetPaused) {
+        if (!matchedRun || activityGap || (ru.status !== undefined && ru.status !== 'running') || ru.hopBudgetPaused) {
           recovery.refresh(matchedThread?.id);
         }
         return;

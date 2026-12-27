@@ -17,9 +17,7 @@ import type {
 } from '../types/models';
 
 export interface ExecutionGateDecisionOptions {
-  confirmRelatedApproval?: boolean;
   confirmedRelatedHolds?: HoldHashBinding[];
-  confirmRejectedRelated?: boolean;
 }
 
 export type ExecutionGateDecisionResult =
@@ -55,10 +53,10 @@ export interface StudioApi {
   setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setDirectoryOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
-  saveThreadDraft(input: { id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
+  saveThreadDraft(input: { spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
   deleteThreadDraft(draftId?: string): void; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
-  markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(): void;
+  markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;
   markThreadRead(threadId: string): void; markAllThreadsRead(): void;
   createProject(input: { name: string; description: string; icon?: ProjectIconKey; color?: ProjectColorKey | null; initialMembers?: { address: string; permission: ProjectPermission }[] }): string | null;
   renameProject(projectId: string, name: string): void;
@@ -74,7 +72,7 @@ export interface StudioApi {
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): string | null;
   deleteProjectWikiPage(projectId: string, slug: string): void; moveThreadToProject(threadId: string, projectId: string | null): Promise<{ error?: string }>;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
-  createThread(input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
+  createThread(input: { draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
   setThreadStatus(threadId: string, status: Thread['status']): void;
   setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
   refreshThreadSummary(threadId: string): void; updateThreadSummaryManual(threadId: string, summary: string): void;
@@ -199,7 +197,7 @@ export interface StudioContextValue extends StudioApi {
   getVisibleThreads(): Thread[];
   openThreads: Thread[];
   getPendingExecutionHoldsForThread(threadId: string): ExecutionGateHold[];
-  getVisiblePendingExecutionHolds(viewerAddr?: string): { hold: ExecutionGateHold; thread: Thread }[];
+  getVisiblePendingExecutionHolds(viewerAddr?: string): { hold: ExecutionGateHold; thread?: Thread }[];
   getPendingInvitationsForThread(threadId: string): ThreadInvitation[];
   getPendingInvitationsForViewer(viewerAddr?: string): ThreadInvitation[];
   getPendingSpawnRequestsForThread(threadId: string): AgentSpawnRequest[];

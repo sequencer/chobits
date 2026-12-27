@@ -42,6 +42,7 @@ export const COMMON_MESSAGES = definePairs({
   roleCreator: ["创建者", "Creator"], roleAdmin: ["管理员", "Admin"], roleMemberTalk: ["成员 · 可发言", "Member · Talk"],
   roleMemberRead: ["成员 · 只读", "Member · Read-only"], rolePublicTalk: ["公开 · 可发言", "Public · Talk"], roleNoAccess: ["无权限", "No access"],
   statusOpen: ["开启", "Open"], statusClosed: ["已关闭", "Closed"], statusActive: ["活跃", "Active"], statusArchived: ["已归档", "Archived"],
+  statusUnknown: ["未知", "Unknown"],
   statusOnline: ["在线", "Online"], statusDegraded: ["降级", "Degraded"], statusOffline: ["离线", "Offline"], statusIdle: ["空闲", "Idle"],
   statusBusy: ["忙碌", "Busy"], runRunning: ["运行中", "running"], runCompleted: ["已完成", "completed"], runFailed: ["失败", "failed"],
   runCancelled: ["已取消", "cancelled"], runSessionLost: ["会话丢失", "session lost"], runUncertain: ["状态不确定", "uncertain"], runExpired: ["已过期", "expired"],
@@ -62,7 +63,7 @@ const RUN_KEYS: Record<ThreadRunItem['status'], CommonKey> = {
   session_lost: 'runSessionLost', uncertain: 'runUncertain', expired: 'runExpired',
 };
 const SITE_KEYS: Record<SiteInfo['status'], CommonKey> = {
-  online: 'statusOnline', degraded: 'statusDegraded', offline: 'statusOffline',
+  online: 'statusOnline', degraded: 'statusDegraded', offline: 'statusOffline', unknown: 'statusUnknown',
 };
 const IDENTITY_KEYS: Record<Identity['status'], CommonKey> = {
   online: 'statusOnline', idle: 'statusIdle', busy: 'statusBusy', offline: 'statusOffline', archived: 'statusArchived',

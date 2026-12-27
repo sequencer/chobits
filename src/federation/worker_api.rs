@@ -2736,13 +2736,10 @@ impl FederationEngine {
             });
         }
 
-        let sse_raw_frames: Vec<String> = match &req {
-            CheckpointRequest::Running { raw_frames, .. }
-            | CheckpointRequest::Completed { raw_frames, .. }
-            | CheckpointRequest::Failed { raw_frames, .. }
-            | CheckpointRequest::Cancelled { raw_frames, .. } => raw_frames.clone(),
-            CheckpointRequest::SessionLost { .. } => Vec::new(),
-        };
+        let mut sse_raw_frames = Vec::new();
+        let mut first_frame_seq = 0;
+        let mut sse_events = Vec::new();
+        let mut first_activity_seq = 0;
         let sse_summary: String = match &req {
             CheckpointRequest::Completed { summary, .. }
             | CheckpointRequest::Failed { summary, .. }
@@ -2865,10 +2862,10 @@ impl FederationEngine {
                         bound_session_id,
                         reacquire_lease,
                     } => {
-                        self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
-                            .await?;
-                        self.store_status_events_tx(&mut *tx, attempt_id, &status_events)
-                            .await?;
+                        first_frame_seq = self.store_frames_tx(&mut tx, attempt_id, &raw_frames).await?;
+                        first_activity_seq = self.store_status_events_tx(&mut tx, attempt_id, &status_events).await?;
+                        sse_raw_frames = raw_frames;
+                        sse_events = status_events;
                         sqlx::query(
                             "UPDATE turn_attempts
                              SET status = 'running', lease_expires_at = $2,
@@ -3361,10 +3358,10 @@ impl FederationEngine {
                     .await?;
                 }
 
-                self.store_frames_tx(&mut *tx, attempt_id, &raw_frames)
-                    .await?;
-                self.store_status_events_tx(&mut *tx, attempt_id, &status_events)
-                    .await?;
+                first_frame_seq = self.store_frames_tx(&mut tx, attempt_id, &raw_frames).await?;
+                first_activity_seq = self.store_status_events_tx(&mut tx, attempt_id, &status_events).await?;
+                sse_raw_frames = raw_frames;
+                sse_events = status_events;
                 sqlx::query(
                     "UPDATE turn_attempts
                      SET status = $2, agent_token_hash = NULL, last_checkpoint_seq = $3,
@@ -3530,6 +3527,8 @@ impl FederationEngine {
                                 false,
                                 None,
                                 vec![],
+                                false,
+                                &[],
                             )
                             .await
                         {
@@ -3801,6 +3800,25 @@ impl FederationEngine {
             notify_outbox = true;
         }
 
+        // Worker updates can contain only the counters that changed. Preserve
+        // earlier measurements and expose the same snapshot to live and reload views.
+        let usage_snapshot = if let Some(usage) = sse_usage.filter(|u| !u.is_empty()) {
+            let data: Option<String> = sqlx::query_scalar(
+                "UPDATE thread_runs SET usage_json = json_patch(COALESCE(usage_json, '{}'), $5)
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                 RETURNING usage_json",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&wake_id_str)
+            .bind(to_json(&usage)?)
+            .fetch_optional(&mut *tx)
+            .await?;
+            data.as_deref().map(crate::federation::db::parse_json).transpose()?
+        } else {
+            None
+        };
         tx.commit().await?;
 
         // Emit authorized Studio SSE notifications after commit so live views update without reload (R08).
@@ -3848,13 +3866,20 @@ impl FederationEngine {
                     "status": resp_state,
                     "lastCheckpointSeq": resp_seq,
                 });
+                if !sse_events.is_empty() {
+                    payload["activityDelta"] = json!(sse_events);
+                    payload["firstActivitySeq"] = json!(first_activity_seq);
+                }
+                if resp_state == "running" {
+                    payload["deliveryStage"] = json!("running");
+                }
                 if !eff_summary.is_empty() {
                     payload["summary"] = json!(eff_summary);
                 }
                 if let Some(seq) = produced_post_seq_sse {
                     payload["producedPostSeq"] = json!(seq);
                 }
-                if let Some(u) = sse_usage.as_ref() {
+                if let Some(u) = usage_snapshot.as_ref() {
                     payload["usage"] = json!(u);
                 }
                 self.publish_studio_event_with_audience(
@@ -3875,6 +3900,8 @@ impl FederationEngine {
                             "attemptId": attempt_id.hyphenated().to_string(),
                             "homeSite": thread.home_site,
                             "threadId": thread.thread_id,
+                            "firstFrameSeq": first_frame_seq,
+                            "lastFrameSeq": first_frame_seq + sse_raw_frames.len() as i64 - 1,
                             "rawFrames": sse_raw_frames,
                         }),
                         crate::federation::EventAudience::Thread(thread.clone()),
@@ -3966,9 +3993,9 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         attempt_id: Uuid,
         events: &[crate::federation::types::WorkerStatusEvent],
-    ) -> FedResult<()> {
+    ) -> FedResult<i64> {
         if events.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let aid = attempt_id.hyphenated().to_string();
         let mut next_seq: i64 = sqlx::query_scalar(
@@ -3977,6 +4004,7 @@ impl FederationEngine {
         .bind(&aid)
         .fetch_one(&mut *tx)
         .await?;
+        let first_seq = next_seq;
         for ev in events {
             sqlx::query(
                 "INSERT INTO run_activities (attempt_id, activity_seq, event_json)
@@ -3989,7 +4017,7 @@ impl FederationEngine {
             .await?;
             next_seq += 1;
         }
-        Ok(())
+        Ok(first_seq)
     }
 
     async fn store_frames_tx(
@@ -3997,9 +4025,9 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         attempt_id: Uuid,
         frames: &[String],
-    ) -> FedResult<()> {
+    ) -> FedResult<i64> {
         if frames.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut next_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(frame_seq), 0) + 1 FROM turn_frames WHERE attempt_id = $1",
@@ -4008,6 +4036,7 @@ impl FederationEngine {
         .fetch_one(&mut *tx)
         .await?;
         let now_ms = dt_to_ms(Utc::now());
+        let first_seq = next_seq;
         for raw in frames {
             sqlx::query(
                 "INSERT INTO turn_frames (attempt_id, frame_seq, raw_json, created_at)
@@ -4021,7 +4050,7 @@ impl FederationEngine {
             .await?;
             next_seq += 1;
         }
-        Ok(())
+        Ok(first_seq)
     }
 
     async fn load_unacked_steers_tx(
@@ -4471,14 +4500,29 @@ impl FederationEngine {
     }
 
     pub async fn get_turn_frames(&self, turn_id: Uuid, after_seq: u64) -> FedResult<TurnFramesResponse> {
+        self.get_attempt_frames(turn_id, None, after_seq).await
+    }
+
+    pub(super) async fn get_attempt_frames(
+        &self,
+        turn_id: Uuid,
+        attempt_id: Option<Uuid>,
+        after_seq: u64,
+    ) -> FedResult<TurnFramesResponse> {
         let att_id: Option<String> = sqlx::query_scalar(
-            "SELECT current_attempt_id FROM turns WHERE site_id = $1 AND id = $2",
+            "SELECT a.id FROM turns t JOIN turn_attempts a
+               ON a.site_id = t.site_id AND a.turn_id = t.id
+              AND a.id = COALESCE($3, t.current_attempt_id)
+             WHERE t.site_id = $1 AND t.id = $2",
         )
         .bind(self.site_id())
-        .bind(turn_id.hyphenated().to_string())
+        .bind(turn_id.to_string())
+        .bind(attempt_id.map(|id| id.to_string()))
         .fetch_optional(self.db.pool())
-        .await?
-        .flatten();
+        .await?;
+        if attempt_id.is_some() && att_id.is_none() {
+            return Err(FedError::NotFound("Attempt not found for this turn".into()));
+        }
         let Some(att_id_str) = att_id else {
             return Ok(TurnFramesResponse {
                 turn_id,
@@ -4493,10 +4537,19 @@ impl FederationEngine {
              ORDER BY frame_seq ASC",
         )
         .bind(&att_id_str)
-        .bind(after_seq as i64)
+        .bind(i64::try_from(after_seq).unwrap_or(i64::MAX))
         .fetch_all(self.db.pool())
         .await?;
-        let mut last = after_seq;
+        let mut last = if rows.is_empty() {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(frame_seq), 0) FROM turn_frames WHERE attempt_id = $1",
+            )
+            .bind(&att_id_str)
+            .fetch_one(self.db.pool())
+            .await? as u64
+        } else {
+            0
+        };
         let mut frames = Vec::with_capacity(rows.len());
         for r in rows {
             let fseq = r.try_get::<i64, _>("frame_seq")? as u64;

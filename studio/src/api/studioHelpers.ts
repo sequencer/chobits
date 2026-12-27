@@ -50,7 +50,11 @@ export function upsertById<T extends { id: string }>(list: readonly T[], item: T
 export function isRelatedHoldWarningDetails(details: unknown): details is RelatedHoldWarningDetails {
   if (!details || typeof details !== 'object') return false;
   const d = details as Partial<RelatedHoldWarningDetails>;
-  return (d.code === 'unapproved_related_holds' || d.code === 'rejected_related_holds') && Array.isArray(d.related_holds);
+  return d.code === 'related_pending_holds' && d.requires_confirmation === true &&
+    Array.isArray(d.related_holds) && d.related_holds.length > 0 &&
+    d.related_holds.every((h) => h && typeof h.hold_id === 'string' && typeof h.wake_id === 'string' &&
+      typeof h.authorized_input_hash === 'string' && typeof h.permission_ceiling === 'string' &&
+      typeof h.requester === 'string' && typeof h.payload_preview === 'string');
 }
 
 export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, nextThread: Thread): Thread {
@@ -254,7 +258,7 @@ export function buildCreateThreadWirePayloadHelper(
 }
 
 export function buildCreatePostWirePayloadHelper(
-  input: { body: string; inReplyTo: number | null; attachments: Attachment[]; skippedTargets: string[] },
+  input: { body: string; inReplyTo: number | null; attachments: Attachment[]; skippedTargets: string[]; silent?: boolean },
   identities: readonly Identity[],
 ) {
   const body = canonicalizeMentionsForWire(input.body, identities);

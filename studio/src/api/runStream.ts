@@ -55,3 +55,27 @@ export function isStaleRunUpdate(
   }
   return next.status === 'running' && next.lastCheckpointSeq != null && next.lastCheckpointSeq < (current.lastCheckpointSeq ?? 0);
 }
+
+// Sequences count every update. A worker can report the same tool ID
+// several times as it changes state, but the UI should count one tool.
+export function appendRunActivity(
+  current: Pick<ThreadRunItem, 'events' | 'lastActivitySeq'>,
+  firstSeq: number,
+  delta: ThreadRunItem['events'],
+) {
+  const cursor = current.lastActivitySeq ?? current.events.length;
+  if (firstSeq > cursor + 1 || firstSeq < 1) return undefined;
+  const unseen = delta.slice(cursor + 1 - firstSeq);
+  if (!unseen.length) return current;
+  const events = current.events.slice();
+  const positions = new Map(events.map((event, i) => [event.id, i]));
+  for (const event of unseen) {
+    const i = event.id ? positions.get(event.id) : undefined;
+    if (i !== undefined) events[i] = event;
+    else {
+      if (event.id) positions.set(event.id, events.length);
+      events.push(event);
+    }
+  }
+  return { events, lastActivitySeq: cursor + unseen.length };
+}

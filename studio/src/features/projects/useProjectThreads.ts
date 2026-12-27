@@ -1,3 +1,4 @@
+import { runningAgentsFor } from '../../lib/threadActivity';
 import { useMemo } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { sameIdentity } from '../../api/studioPermissions';
@@ -33,12 +34,11 @@ export function postPreview(post: ThreadPostItem) {
 
 function threadActivity(thread: Thread, viewer: string) {
   let latest: ThreadPostItem | undefined;
-  const runningAgents: string[] = [];
+  const runningAgents = thread.status === 'open' ? runningAgentsFor(thread) : [];
   // List-only threads may have a mention sequence without the corresponding post.
-  const mentions = new Set(thread.detailLoaded ? [] : thread.unhandledMentionSeqs);
+  const mentions = new Set(thread.unhandledMentionSeqs);
   const attention: ProjectAttention[] = [];
   for (const item of thread.items) {
-    if (item.type === 'run' && item.status === 'running' && thread.status === 'open') runningAgents.push(item.agent);
     if (item.type !== 'post') continue;
     if (!item.fusedIntoSeq && (!latest || item.seq > latest.seq) && (item.body.trim() || item.attachments.length)) {
       latest = item;
@@ -52,7 +52,11 @@ function threadActivity(thread: Thread, viewer: string) {
     }
   }
   for (const seq of mentions) {
-    attention.push({ kind: 'mention', id: String(seq), thread, seq, preview: '' });
+    const post = thread.unhandledMentions?.find((p) => p.seq === seq);
+    attention.push({
+      kind: 'mention', id: post?.id ?? String(seq), thread, seq,
+      author: post?.author, createdAt: post?.createdAt, preview: post ? postPreview(post) : '',
+    });
   }
   return { latest, runningAgents, attention, preview: latest ? postPreview(latest) : excerpt(thread.summary) };
 }

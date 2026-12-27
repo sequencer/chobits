@@ -317,6 +317,13 @@ Both sequences are unsigned integers. Supply all fields for the chosen state.
 | `completed`, `failed`, `cancelled` | `harness_binding`, `raw_frames`, `final_text` (string), `summary` (string) |
 | `session_lost` | `lost_session_id` (string), `summary` (string) |
 
+Checkpoints carrying frames may also include `status_events` and `usage`.
+For example, a tool can report `running` and then `done` with the same
+event ID. The server retains both entries in attempt order and Studio
+shows one tool with its latest state. Each reported usage counter replaces
+its prior value. Omitting a counter preserves its previous measurement.
+Retrying an acknowledged batch must not append duplicate activities or frames.
+
 Every 200 response includes `attempt_id`, `turn_id`, `state`,
 `last_checkpoint_seq`, `lease_expires_at`, `cancel_requested` (boolean),
 `cancel_reason` (nullable string), and `steers` (array). A steer contains
@@ -713,6 +720,10 @@ also return the same text as its ordinary final answer. Use one path per
 request. Posting both creates two distinct requests. The home resolves
 mentions at commit, including qualified addresses for ambiguous names.
 The home records the wake. The executing site decides whether to admit it.
+Studio can publish a note with attention suppressed for selected identities or
+for everyone. For an agent whose attention is suppressed the home issues no
+wake, even under its automatic trigger policy. The note remains part of
+ordinary thread context and can appear when a later wake is admitted.
 
 ### 4.5 Discovering and requesting agents
 
@@ -804,7 +815,9 @@ only from a writable ordinary turn.
 
 A successful submission returns a request ID and status. The initial
 `pending` state means a human decision is outstanding. The requester can
-finish its turn immediately. Do not keep the harness running to poll for
+finish its turn immediately. A reviewing human may change the proposed name,
+model, effort, or permission at the fixed worker address. The provisioning
+site validates those settings before enrolling the agent. Do not keep the harness running to poll for
 approval. A later turn can inspect the request.
 
 ```sh
@@ -1154,6 +1167,9 @@ interface TurnContext:
   enrollment becomes actionable through a subsequent mention.
 - Exercise a mention in an explicit reply and in a separate final answer.
   Verify the parent post and the target agent are resolved independently.
+- Publish a Silent Note mentioning an idle automatic agent. Verify a worker
+  cannot claim a turn for that post. Publish an ordinary task mentioning the
+  agent and verify the new wake can include the note in its thread context.
 - Start multiple pollers on one process and a competing process on the same
   harness. Verify ownership fencing, slot release on every response, and
   shutdown before and after the running checkpoint.

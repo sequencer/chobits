@@ -6,11 +6,11 @@ import { parseIdentityAddress } from '../../api/wakePlan';
 import { useSliceT } from '../../i18n';
 import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
-import type { WorkerAccountSlot, WorkerResource } from '../../types/models';
+import type { AgentPermission, WorkerAccountSlot, WorkerResource } from '../../types/models';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from './newThreadIsland';
 import '../../styles/carbon-form-controls.scss';
 
-const SANDBOX_MODES: readonly [string, keyof (typeof SHELL_MESSAGES)['en']][] = [
+const SANDBOX_MODES: readonly [AgentPermission, keyof (typeof SHELL_MESSAGES)['en']][] = [
   ['read-only', 'spawnAgentPermissionReadOnly'],
   ['workspace-write', 'spawnAgentPermissionWorkspaceWrite'],
   ['full-access', 'spawnAgentPermissionFullAccess'],
@@ -41,6 +41,7 @@ export interface SpawnAgentFieldsProps {
   accountSlotId?: string;
   onAccountSlotIdChange?: (slotId: string) => void;
   name: string;
+  nameReadOnly?: boolean;
   onNameChange: (name: string) => void;
   model: string;
   onModelChange: (model: string) => void;
@@ -58,6 +59,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
   accountSlotId = '',
   onAccountSlotIdChange,
   name,
+  nameReadOnly,
   onNameChange,
   model,
   onModelChange,
@@ -97,7 +99,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
     [model, selectedWorker, supportedModels],
   );
 
-  if (workerResources.length === 0) {
+  if (!workerReadOnly && workerResources.length === 0) {
     return <InlineNotification kind="warning" lowContrast hideCloseButton title={t('spawnAgentNoWorkers')} />;
   }
 
@@ -113,11 +115,16 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           onWorkerAddressChange(address);
           onAccountSlotIdChange?.('');
           const nextW = workerResources.find((w) => w.address === address);
-          if (nextW?.defaultModel) onModelChange(nextW.defaultModel);
+          onModelChange(nextW?.defaultModel ?? '');
+          onReasoningEffortChange('');
+          onSandboxModeChange?.('');
         }}
-        options={workerResources.map((w) => [
-          w.address, `${w.name} (${w.harness}@${w.site})${w.defaultModel ? ` · ${w.defaultModel}` : ''}`,
-        ])}
+        options={workerReadOnly && !selectedWorker
+          ? [[workerAddress, workerAddress]]
+          : workerResources.filter((w) => workerReadOnly || w.isLocal !== false).map((w) => [
+            w.address, `${w.name || w.harness} (${w.address})${w.defaultModel ? ` · ${w.defaultModel}` : ''}`,
+            !workerReadOnly && (w.status !== 'online' && w.status !== 'idle' || Boolean(w.modelsLoading)),
+          ])}
       />
 
       {onAccountSlotIdChange && matchingSlots.length > 0 && (
@@ -165,6 +172,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
         size="sm"
         labelText={`${t('spawnAgentNameLabel')} ${t('optionalTag')}`}
         value={name}
+        readOnly={nameReadOnly}
         onChange={(e) => onNameChange(e.target.value)}
         placeholder={t('spawnAgentNamePlaceholder')}
         helperText={t('spawnAgentNameHint')}
@@ -177,7 +185,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           label={t('spawnAgentModelLabel')}
           value={model}
           disabled={supportedModels.length === 0}
-          onChange={onModelChange}
+          onChange={(value) => { onModelChange(value); onReasoningEffortChange(''); }}
           placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
           options={supportedModels.map((opt) => [opt.id, opt.displayName ?? opt.id])}
         />
@@ -216,10 +224,11 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
         label={t('spawnAgentPermissionLabel')}
         data-testid="agent-permission-select"
         value={sandboxMode}
+        disabled={!selectedWorker}
         onChange={(value) => onSandboxModeChange?.(value)}
         options={[
           ['', t('spawnAgentPermissionDefault')],
-          ...SANDBOX_MODES.map(([val, key]): [string, string] => [val, t(key)]),
+          ...SANDBOX_MODES.filter(([val]) => selectedWorker?.allowedPermissions?.includes(val) ?? false).map(([val, key]): [string, string] => [val, t(key)]),
           ...(sandboxMode && !SANDBOX_MODES.some(([val]) => val === sandboxMode)
             ? [[sandboxMode, sandboxMode] as [string, string]] : []),
         ]}

@@ -2,6 +2,7 @@
 //! and non-executing Git status/HEAD baseline service (`docs/server-spec.md` §6, §7.1).
 
 use crate::federation::blobs::slugify_workspace_key;
+use crate::federation::crypto::sha256_hex;
 use crate::federation::types::{FedError, FedResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,11 @@ pub struct WorkspaceFileDto {
     pub content: String,
     pub saved_content: String,
     pub updated_at: String,
+    pub etag: String,
+}
+
+fn content_etag(content: &str) -> String {
+    format!("\"{}\"", sha256_hex(content.as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +213,7 @@ mod linux_openat2 {
     pub const O_RDONLY: u64 = 0x0;
     pub const O_WRONLY: u64 = 0x1;
     pub const O_CREAT: u64 = 0x40;
+    pub const O_EXCL: u64 = 0x80;
     pub const O_TRUNC: u64 = 0x200;
     pub const O_NONBLOCK: u64 = 0x800;
     pub const O_CLOEXEC: u64 = 0x80000;
@@ -533,7 +540,7 @@ pub fn open_contained_file_in_root_write(ws_root: &Path, raw_rel: &str) -> FedRe
     let clean_rel = sanitize_rel_path(raw_rel)?;
     ensure_dir_0700(ws_root)?;
     let root_fd = open_root_fd(ws_root)?;
-    open_contained_fd_write(root_fd.as_raw_fd(), &clean_rel)
+    open_contained_fd_write(root_fd.as_raw_fd(), &clean_rel, false)
 }
 
 /// Open (create/truncate) a regular file strictly inside `<workspaces_dir>/<slugify_workspace_key(workspace_key)>`.
@@ -542,12 +549,25 @@ pub fn open_contained_workspace_file_write(
     workspace_key: &str,
     rel_path: &str,
 ) -> FedResult<std::fs::File> {
-    let clean_rel = sanitize_rel_path(rel_path)?;
-    let (_ws_dir, root_fd) = open_contained_workspace_dir(workspaces_dir, workspace_key, true)?;
-    open_contained_fd_write(root_fd.as_raw_fd(), &clean_rel)
+    open_contained_workspace_file_write_with_mode(workspaces_dir, workspace_key, rel_path, false)
 }
 
-fn open_contained_fd_write(root_fd: RawFd, clean_rel: &str) -> FedResult<std::fs::File> {
+fn open_contained_workspace_file_write_with_mode(
+    workspaces_dir: &Path,
+    workspace_key: &str,
+    rel_path: &str,
+    create_only: bool,
+) -> FedResult<std::fs::File> {
+    let clean_rel = sanitize_rel_path(rel_path)?;
+    let (_ws_dir, root_fd) = open_contained_workspace_dir(workspaces_dir, workspace_key, true)?;
+    open_contained_fd_write(root_fd.as_raw_fd(), &clean_rel, create_only)
+}
+
+fn open_contained_fd_write(
+    root_fd: RawFd,
+    clean_rel: &str,
+    create_only: bool,
+) -> FedResult<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
         let comps: Vec<&str> = clean_rel.split('/').collect();
@@ -556,16 +576,27 @@ fn open_contained_fd_write(root_fd: RawFd, clean_rel: &str) -> FedResult<std::fs
             .ok_or_else(|| FedError::BadRequest("Workspace file path must include a filename".into()))?;
         let parent_fd = openat2_parent_dirs(root_fd, parent_comps, true, clean_rel)?;
         let name_cstr = cstr_from_str(name)?;
+        let write_mode = if create_only {
+            linux_openat2::O_EXCL
+        } else {
+            linux_openat2::O_TRUNC
+        };
         let fd = linux_openat2::openat2_beneath(
             parent_fd.as_raw_fd(),
             &name_cstr,
             linux_openat2::O_WRONLY
                 | linux_openat2::O_CREAT
-                | linux_openat2::O_TRUNC
+                | write_mode
                 | linux_openat2::O_NOFOLLOW,
             0o644,
         )
-        .map_err(|e| map_openat2_err(e, clean_rel))?;
+        .map_err(|e| {
+            if create_only && e.kind() == std::io::ErrorKind::AlreadyExists {
+                FedError::conflict(format!("Workspace path '{clean_rel}' already exists"))
+            } else {
+                map_openat2_err(e, clean_rel)
+            }
+        })?;
         let file = std::fs::File::from(fd);
         let meta = file
             .metadata()
@@ -579,7 +610,7 @@ fn open_contained_fd_write(root_fd: RawFd, clean_rel: &str) -> FedResult<std::fs
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (root_fd, clean_rel);
+        let _ = (root_fd, clean_rel, create_only);
         Err(FedError::Unavailable(
             "openat2 workspace containment requires Linux".into(),
         ))
@@ -639,7 +670,7 @@ pub async fn ensure_thread_workspace_dir(
                 None => format!("# {heading}\n"),
             };
             use std::io::Write;
-            let mut notes_file = open_contained_fd_write(root_fd.as_raw_fd(), "NOTES.md")?;
+            let mut notes_file = open_contained_fd_write(root_fd.as_raw_fd(), "NOTES.md", false)?;
             notes_file
                 .write_all(notes_body.as_bytes())
                 .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed to seed NOTES.md: {e}")))?;
@@ -654,7 +685,7 @@ pub async fn ensure_thread_workspace_dir(
                 FedError::Internal(anyhow::anyhow!("Failed to serialize thread.json: {e}"))
             })?;
             let mut meta_file =
-                open_contained_fd_write(root_fd.as_raw_fd(), ".chobits/thread.json")?;
+                open_contained_fd_write(root_fd.as_raw_fd(), ".chobits/thread.json", false)?;
             meta_file.write_all(meta_json.as_bytes()).map_err(|e| {
                 FedError::Internal(anyhow::anyhow!("Failed to seed .chobits/thread.json: {e}"))
             })?;
@@ -781,6 +812,7 @@ pub async fn list_workspace_tree(
                         files.push(WorkspaceFileDto {
                             path: child_rel,
                             content: text.clone(),
+                            etag: content_etag(&text),
                             saved_content: text,
                             updated_at: mtime_to_rfc3339(&meta),
                         });
@@ -853,6 +885,7 @@ pub async fn read_workspace_file(
         Ok(WorkspaceFileDto {
             path: clean_rel,
             content: text.clone(),
+            etag: content_etag(&text),
             saved_content: text,
             updated_at: mtime_to_rfc3339(&meta),
         })
@@ -868,6 +901,17 @@ pub async fn write_workspace_file(
     rel_path: &str,
     content: &str,
 ) -> FedResult<WorkspaceFileDto> {
+    write_workspace_file_with_mode(workspaces_dir, thread_id, rel_path, content, false).await
+}
+
+/// Write a workspace file, optionally requiring the path to be absent.
+pub async fn write_workspace_file_with_mode(
+    workspaces_dir: &Path,
+    thread_id: &str,
+    rel_path: &str,
+    content: &str,
+    create_only: bool,
+) -> FedResult<WorkspaceFileDto> {
     let clean_rel = sanitize_rel_path(rel_path)?;
     if content.len() as u64 > MAX_WORKSPACE_FILE_BYTES {
         return Err(FedError::PayloadTooLarge(format!(
@@ -880,7 +924,12 @@ pub async fn write_workspace_file(
 
     tokio::task::spawn_blocking(move || -> FedResult<WorkspaceFileDto> {
         use std::io::Write;
-        let mut file = open_contained_workspace_file_write(&ws_root_base, &tid, &clean_rel)?;
+        let mut file = open_contained_workspace_file_write_with_mode(
+            &ws_root_base,
+            &tid,
+            &clean_rel,
+            create_only,
+        )?;
         file.write_all(owned_content.as_bytes()).map_err(|e| {
             FedError::Internal(anyhow::anyhow!(
                 "Failed to write workspace file '{clean_rel}': {e}"
@@ -899,6 +948,7 @@ pub async fn write_workspace_file(
         Ok(WorkspaceFileDto {
             path: clean_rel,
             content: owned_content.clone(),
+            etag: content_etag(&owned_content),
             saved_content: owned_content,
             updated_at: mtime_to_rfc3339(&meta),
         })
@@ -1817,6 +1867,7 @@ mod tests {
             content: "hi".into(),
             saved_content: "hi".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
+            etag: content_etag("hi"),
         };
         let v = serde_json::to_value(&file).unwrap();
         assert!(v.get("savedContent").is_some());

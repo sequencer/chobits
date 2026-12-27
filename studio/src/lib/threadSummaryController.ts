@@ -61,7 +61,7 @@ export function isThreadSummaryRefreshing(thread: Thread): boolean {
 }
 
 export function hasActiveThreadTurn(thread: Thread, executionHolds: readonly ExecutionGateHold[] = []): boolean {
-  return threadActivity(thread.items).runningCount > 0 ||
+  return threadActivity(thread.items).activeTurn ||
     executionHolds.some((h) => matchesThreadIdentity(thread, h) && h.status === 'pending');
 }
 

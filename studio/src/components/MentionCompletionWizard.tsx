@@ -12,7 +12,7 @@ import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
-import type { Identity, Thread, WorkerResource } from '../types/models';
+import type { Identity, SpawnAgentInput, Thread, WorkerResource } from '../types/models';
 import { Avatar } from './Avatar';
 import {
   bestPreindexedScore, cycleListKey, filterPreindexed, getPopupPositionStyle,
@@ -60,6 +60,8 @@ export interface UseMentionCompletionWizardOptions {
   anchorContainerRef?: RefObject<HTMLElement | null>;
   placement: CompletionPlacement;
   originThread?: Thread | null;
+  allowCreateAgent?: boolean;
+  onPrepareAgent?: (input: SpawnAgentInput) => string;
   active?: boolean;
   paused?: boolean;
   onBeforeOpen?: () => void;
@@ -100,7 +102,7 @@ export interface MentionCompletionMenuProps {
 
 export function useMentionCompletionWizard({
   text, onChangeText, textareaRef, anchorContainerRef, placement,
-  originThread = null, active = true, paused = false, onBeforeOpen, onCaretRestored,
+  originThread = null, allowCreateAgent = true, onPrepareAgent, active = true, paused = false, onBeforeOpen, onCaretRestored,
 }: UseMentionCompletionWizardOptions): MentionCompletionWizardController {
   const t = useSliceT(SHELL_MESSAGES);
   const ti = useSliceT(IDENTITY_MESSAGES);
@@ -130,7 +132,7 @@ export function useMentionCompletionWizard({
 
   const indexedWorkers = useMemo<PreindexedEntry<SelectableCompletionItem>[]>(
     () =>
-      [...workerResources]
+      workerResources.filter((w) => w.isLocal !== false && w.status !== 'offline' && w.status !== 'unknown')
         .sort((a, b) => Number(a.site !== localSite) - Number(b.site !== localSite) || formatHarnessDisplayName(a.harness).localeCompare(formatHarnessDisplayName(b.harness)))
         .map((w) => ({
           item: { key: `harness:${w.address}`, kind: 'harness', worker: w },
@@ -179,16 +181,17 @@ export function useMentionCompletionWizard({
 
     const attendees = attIds.map((id) => toEntry(id, true));
     const humans = humanIds.map((id) => toEntry(id, originThread ? false : undefined));
+    const createGroup = allowCreateAgent ? [CREATE_ITEM] : [];
     const defaultGroups = (originThread
-      ? [attendees.map((e) => e.item), [CREATE_ITEM], humans.map((e) => e.item)]
-      : [[CREATE_ITEM], humans.map((e) => e.item)]
+      ? [attendees.map((e) => e.item), createGroup, humans.map((e) => e.item)]
+      : [createGroup, humans.map((e) => e.item)]
     ).filter((g) => g.length > 0);
     const defaultItems = defaultGroups.flat();
     return {
       isThreadMode: originThread !== null, attendees, humans,
       emptyResult: { items: defaultItems, rootGroups: defaultGroups, defaultRootActiveKey: defaultItems[0]?.key ?? '', visibleRowCount: defaultItems.length + Math.max(0, defaultGroups.length - 1) },
     };
-  }, [identities, localSite, originThread, viewer]);
+  }, [allowCreateAgent, identities, localSite, originThread, viewer]);
 
   const activeWorker = completion?.selectedWorker ?? indexedWorkers[0]?.item.worker ?? null;
 
@@ -218,7 +221,7 @@ export function useMentionCompletionWizard({
     const q = completion.fuzzyQuery.trim().toLowerCase();
     if (completion.stage === 'root') {
       if (!q) return rootIndex.emptyResult;
-      const createScore = bestPreindexedScore(q, createKeywords);
+      const createScore = allowCreateAgent ? bestPreindexedScore(q, createKeywords) : null;
       const createGrp = createScore !== null ? [CREATE_ITEM] : [];
       const humans = filterPreindexed(rootIndex.humans, q);
       const attendees = rootIndex.isThreadMode ? filterPreindexed(rootIndex.attendees, q) : [];
@@ -248,7 +251,7 @@ export function useMentionCompletionWizard({
     const source = completion.stage === 'harness' ? indexedWorkers : completion.stage === 'model' ? indexedModels : indexedEfforts;
     const items = q ? filterPreindexed(source, q).map((x) => x.item) : source.map((e) => e.item);
     return { items, rootGroups: [], defaultRootActiveKey: '', visibleRowCount: items.length };
-  }, [completion, createKeywords, indexedEfforts, indexedModels, indexedWorkers, rootIndex]);
+  }, [allowCreateAgent, completion, createKeywords, indexedEfforts, indexedModels, indexedWorkers, rootIndex]);
 
   const resolvedActiveKey = !completion
     ? ''
@@ -283,16 +286,27 @@ export function useMentionCompletionWizard({
     });
   };
 
-  const finalizeAgentCreation = async (effortValue: string, rows: number) => {
+  const finalizeAgentCreation = async (effortValue: string, rows: number, chosenModel?: string) => {
     if (!completion || spawningAgent) return;
     if (!activeWorker) { core.patchState({ error: t('spawnAgentNoWorkers') }); return; }
     const { anchorStart, anchorEnd, selectedModel } = completion;
+    const input: SpawnAgentInput = {
+      workerAddress: activeWorker.address,
+      model: chosenModel ?? selectedModel ?? activeWorker.defaultModel ?? undefined,
+      reasoningEffort: effortValue || undefined,
+      originThreadId: originThread?.id,
+    };
+    if (!originThread && onPrepareAgent) {
+      const address = onPrepareAgent(input);
+      core.replaceRangeAndClose(anchorStart, anchorEnd, `${formatMentionHandle(address)} `, true);
+      return;
+    }
     core.clearTimers();
     setSpawningAgent(true);
     core.patchState({ transitionPhase: 'exiting', error: null });
     const animWait = new Promise<void>((resolve) => core.scheduleExit(exitMsForRows(rows), resolve, true));
     const [res] = await Promise.all([
-      spawnAgent({ workerAddress: activeWorker.address, model: selectedModel ?? activeWorker.defaultModel ?? undefined, reasoningEffort: effortValue, originThreadId: originThread?.id }),
+      spawnAgent(input),
       animWait,
     ]);
     setSpawningAgent(false);
@@ -319,7 +333,7 @@ export function useMentionCompletionWizard({
       transitionToNextStage('model', { selectedWorker: item.worker }, rows);
     } else if (item.kind === 'model' && item.modelId) {
       const efforts = getThinkingEffortsForModel(activeWorker?.harness ?? '', item.modelId, activeWorker?.models);
-      if (efforts.length === 0) void finalizeAgentCreation('', rows);
+      if (efforts.length === 0) void finalizeAgentCreation('', rows, item.modelId);
       else transitionToNextStage('effort', { selectedModel: item.modelId }, rows);
     } else if (item.kind === 'effort' && item.effortValue) void finalizeAgentCreation(item.effortValue, rows);
   };

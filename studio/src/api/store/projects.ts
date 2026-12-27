@@ -149,7 +149,6 @@ export function createProjectActions({
       );
       if (connected) {
         void api.apiAddProjectMember(projectId, { address, permission })
-          .then((srv) => syncProject(projectId, srv))
           .catch((err) => handleMutationFailure(err));
       }
     },
@@ -167,7 +166,6 @@ export function createProjectActions({
       );
       if (connected) {
         void api.apiUpdateProjectMember(projectId, address, { permission })
-          .then((srv) => syncProject(projectId, srv))
           .catch((err) => handleMutationFailure(err));
       }
     },

@@ -1023,12 +1023,12 @@ pub struct UpdateCronjobReq {
     pub timezone: Option<String>,
     pub interval_secs: Option<i64>,
     pub target_mode: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "super::types::deserialize_double_option")]
     pub thread_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "super::types::deserialize_double_option")]
     pub project_id: Option<Option<String>>,
     pub thread_title_template: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "super::types::deserialize_double_option")]
     pub agent_address: Option<Option<String>>,
     pub prompt_template: Option<String>,
     pub poll_url: Option<String>,
@@ -1072,14 +1072,6 @@ fn default_poll_timeout() -> i64 {
 }
 fn default_poll_condition() -> String {
     "on_change".to_owned()
-}
-
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone)]
@@ -2699,6 +2691,8 @@ impl FederationEngine {
                         attachments: Vec::new(),
                         attach_refs: Vec::new(),
                         secret_lease_ids: Vec::new(),
+                        silent: false,
+                        skipped_targets: Vec::new(),
                     },
                     None,
                     0,
