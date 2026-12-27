@@ -2,8 +2,8 @@
 //! defaults on the server (`worker.harnesses.<name>`).
 
 use super::{
-    CliCommand, flag_matches, load_raw_settings_for_edit, non_empty, prompt_bool, prompt_value,
-    push_csv_values, runtime_wrapper_dirs, take_flag_value, write_validated_settings,
+    load_raw_settings_for_edit, non_empty, prompt_bool, prompt_value, runtime_wrapper_dirs,
+    write_validated_settings,
 };
 use crate::config::{
     DefaultAgentPolicySpec, ManagedWorkerSpec, Settings, resolve_configure_defaults,
@@ -11,6 +11,7 @@ use crate::config::{
 use crate::federation::types::normalize_permission;
 use crate::supervisor::find_executable;
 use anyhow::{Result, bail};
+use clap::{Args, Subcommand};
 use serde_json::json;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -22,287 +23,205 @@ const KNOWN_HARNESSES: &[(&str, &str, &str)] = &[
     ("claude", "claude-chan", "claude"),
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct HarnessSetupArgs {
+    /// Target JSON config file path.
+    #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Use system paths (/etc/chobits/config.json).
+    #[arg(long)]
     pub system: bool,
+    /// Run without interactive prompts.
+    #[arg(long)]
     pub non_interactive: bool,
+    /// Print updated config to stdout.
+    #[arg(long)]
     pub print: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct HarnessUpsertArgs {
+    /// Harness name (e.g. `codex`, `claude`, `agy`, `omp`).
+    #[arg(value_parser = normalize_harness_name)]
     pub harness: String,
+    /// Target JSON config file path.
+    #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Use system paths (/etc/chobits/config.json).
+    #[arg(long)]
     pub system: bool,
+    /// Print updated config to stdout.
+    #[arg(long)]
     pub print: bool,
+    /// Optional worker display label.
+    #[arg(long)]
     pub name: Option<String>,
+    /// Adapter wrapper binary name or path.
+    #[arg(long = "adapter-binary", alias = "wrapper")]
     pub wrapper: Option<String>,
+    /// Underlying harness CLI binary name or path.
+    #[arg(long = "cli-binary", alias = "bin")]
     pub bin: Option<String>,
+    /// Harness permission ceiling (`read-only`, `workspace-write`, `full-access`).
+    #[arg(long)]
     pub permission: Option<String>,
+    #[arg(skip)]
     pub enabled: Option<bool>,
+    #[arg(long = "enabled", overrides_with = "opt_disabled")]
+    opt_enabled: bool,
+    #[arg(long = "disabled", overrides_with = "opt_enabled")]
+    opt_disabled: bool,
+    /// Adapter environment variable override (`KEY=VALUE`, repeatable).
+    #[arg(long = "env", value_name = "KEY=VAL", value_parser = parse_env_pair)]
     pub env_set: Vec<(String, String)>,
+    /// Remove an adapter environment variable override (repeatable).
+    #[arg(long = "unset-env")]
     pub env_unset: Vec<String>,
+    /// Default agent policy access mode.
+    #[arg(long)]
     pub policy_access_mode: Option<String>,
+    /// Default agent policy allowlist entries (repeatable/comma-separated).
+    #[arg(long, value_delimiter = ',')]
     pub policy_allow: Option<Vec<String>>,
+    /// Default agent policy hold entries (repeatable/comma-separated).
+    #[arg(long, value_delimiter = ',')]
     pub policy_hold: Option<Vec<String>>,
+    /// Default agent policy approvers (repeatable/comma-separated).
+    #[arg(long = "policy-approver", value_delimiter = ',')]
     pub policy_approvers: Option<Vec<String>>,
+    #[arg(skip)]
     pub policy_sharable: Option<bool>,
+    #[arg(long = "policy-sharable", overrides_with = "opt_no_policy_sharable")]
+    opt_policy_sharable: bool,
+    #[arg(long = "no-policy-sharable", overrides_with = "opt_policy_sharable")]
+    opt_no_policy_sharable: bool,
+    /// Default agent policy unmatched action.
+    #[arg(long)]
     pub policy_unmatched_action: Option<String>,
-    // Per-harness defaults under worker.{codex,agy,omp,claude}.*
+    /// Default harness binary under `worker.<harness>.binary`.
+    #[arg(long)]
     pub default_bin: Option<String>,
+    /// Default permission under `worker.<harness>.permission`.
+    #[arg(long)]
     pub default_permission: Option<String>,
+    /// Default Codex sandbox mode.
+    #[arg(long)]
     pub codex_sandbox: Option<String>,
+    /// Default Codex approval policy.
+    #[arg(long)]
     pub codex_approval_policy: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl HarnessUpsertArgs {
+    pub(crate) fn finalize_flags(mut self) -> Self {
+        if self.opt_enabled {
+            self.enabled = Some(true);
+        } else if self.opt_disabled {
+            self.enabled = Some(false);
+        }
+        if self.opt_policy_sharable {
+            self.policy_sharable = Some(true);
+        } else if self.opt_no_policy_sharable {
+            self.policy_sharable = Some(false);
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum HarnessCommand {
+    /// List configured supervised harnesses.
     List {
+        /// Target JSON config file path.
+        #[arg(long)]
         config: Option<PathBuf>,
+        /// Use system paths (/etc/chobits/config.json).
+        #[arg(long)]
         system: bool,
+        /// Format output as JSON.
+        #[arg(long)]
         json: bool,
     },
+    /// Interactive setup wizard for supervised harnesses (default).
     Setup(HarnessSetupArgs),
+    /// Add a new supervised harness entry.
     Add(HarnessUpsertArgs),
+    /// Update an existing supervised harness entry.
     Set(HarnessUpsertArgs),
+    /// Remove a harness entry from configuration.
     Remove {
+        /// Harness name to remove.
+        #[arg(value_parser = normalize_harness_name)]
         harness: String,
+        /// Target JSON config file path.
+        #[arg(long)]
         config: Option<PathBuf>,
+        /// Use system paths (/etc/chobits/config.json).
+        #[arg(long)]
         system: bool,
+        /// Print updated config to stdout.
+        #[arg(long)]
         print: bool,
     },
+    /// Enable supervision for a harness entry.
     Enable {
+        /// Harness name to enable.
+        #[arg(value_parser = normalize_harness_name)]
         harness: String,
+        /// Target JSON config file path.
+        #[arg(long)]
         config: Option<PathBuf>,
+        /// Use system paths (/etc/chobits/config.json).
+        #[arg(long)]
         system: bool,
+        /// Print updated config to stdout.
+        #[arg(long)]
         print: bool,
     },
+    /// Disable supervision for a harness entry.
     Disable {
+        /// Harness name to disable.
+        #[arg(value_parser = normalize_harness_name)]
         harness: String,
+        /// Target JSON config file path.
+        #[arg(long)]
         config: Option<PathBuf>,
+        /// Use system paths (/etc/chobits/config.json).
+        #[arg(long)]
         system: bool,
+        /// Print updated config to stdout.
+        #[arg(long)]
         print: bool,
     },
 }
 
-fn parse_env_pair(raw: &str) -> Result<(String, String)> {
+impl HarnessCommand {
+    pub(crate) fn finalize_flags(self) -> Self {
+        match self {
+            HarnessCommand::Add(args) => HarnessCommand::Add(args.finalize_flags()),
+            HarnessCommand::Set(args) => HarnessCommand::Set(args.finalize_flags()),
+            other => other,
+        }
+    }
+}
+
+fn normalize_harness_name(raw: &str) -> std::result::Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Err("Harness name must not be empty".to_owned());
+    }
+    Ok(clean)
+}
+
+fn parse_env_pair(raw: &str) -> std::result::Result<(String, String), String> {
     let Some((k, v)) = raw.split_once('=') else {
-        bail!("Invalid --env value '{raw}'; expected KEY=VALUE");
+        return Err(format!("Invalid --env value '{raw}'; expected KEY=VALUE"));
     };
     let key = k.trim();
     if key.is_empty() {
-        bail!("Invalid --env value '{raw}'; key must not be empty");
+        return Err(format!("Invalid --env value '{raw}'; key must not be empty"));
     }
     Ok((key.to_owned(), v.to_owned()))
-}
-
-fn parse_upsert(
-    harness_opt: Option<String>,
-    items: &[String],
-    sub: &str,
-) -> Result<HarnessUpsertArgs> {
-    let mut args = HarnessUpsertArgs {
-        harness: harness_opt.unwrap_or_default(),
-        ..HarnessUpsertArgs::default()
-    };
-    let mut positionals = Vec::new();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "--system" => args.system = true,
-            "--print" => args.print = true,
-            "--enabled" => args.enabled = Some(true),
-            "--disabled" => args.enabled = Some(false),
-            "--policy-sharable" => args.policy_sharable = Some(true),
-            "--no-policy-sharable" => args.policy_sharable = Some(false),
-            _ if arg.starts_with("--") => {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--config" => args.config = Some(PathBuf::from(val)),
-                    "--name" => args.name = Some(val),
-                    "--adapter-binary" | "--wrapper" => args.wrapper = Some(val),
-                    "--cli-binary" | "--bin" => args.bin = Some(val),
-                    "--permission" => args.permission = Some(val),
-                    "--env" => args.env_set.push(parse_env_pair(&val)?),
-                    "--unset-env" => args.env_unset.push(val),
-                    "--policy-access-mode" => args.policy_access_mode = Some(val),
-                    "--policy-allow" => push_csv_values(&mut args.policy_allow, &val),
-                    "--policy-hold" => push_csv_values(&mut args.policy_hold, &val),
-                    "--policy-approver" => push_csv_values(&mut args.policy_approvers, &val),
-                    "--policy-unmatched-action" => args.policy_unmatched_action = Some(val),
-                    "--default-bin" => args.default_bin = Some(val),
-                    "--default-permission" => args.default_permission = Some(val),
-                    "--codex-sandbox" => args.codex_sandbox = Some(val),
-                    "--codex-approval-policy" => args.codex_approval_policy = Some(val),
-                    other => bail!("Unknown option '{other}' for `chobits harness {sub}`."),
-                }
-            }
-            pos => positionals.push(pos.to_owned()),
-        }
-        idx += 1;
-    }
-    if args.harness.is_empty() {
-        if positionals.len() != 1 {
-            bail!("Usage: chobits harness {sub} <HARNESS> [OPTIONS]");
-        }
-        args.harness = positionals.remove(0);
-    } else if !positionals.is_empty() {
-        bail!("Unexpected extra arguments for `chobits harness {sub}`: {positionals:?}");
-    }
-    let clean = args.harness.trim().to_ascii_lowercase();
-    if clean.is_empty() {
-        bail!("Harness name must not be empty");
-    }
-    args.harness = clean;
-    Ok(args)
-}
-
-pub(crate) fn parse_harness(items: &[String]) -> Result<CliCommand> {
-    let Some(first) = items.first() else {
-        return Ok(CliCommand::Harness(HarnessCommand::Setup(
-            HarnessSetupArgs::default(),
-        )));
-    };
-    if matches!(first.as_str(), "-h" | "--help" | "help") {
-        return Ok(CliCommand::Help);
-    }
-    if first.starts_with('-') {
-        return parse_setup(items);
-    }
-    match first.as_str() {
-        "list" => {
-            let mut config = None;
-            let mut system = false;
-            let mut json = false;
-            let mut idx = 1usize;
-            while idx < items.len() {
-                let arg = &items[idx];
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::Help),
-                    "--system" => system = true,
-                    "--json" => json = true,
-                    _ if flag_matches(arg, "--config") => {
-                        let Some((_, val)) = take_flag_value(arg, items, &mut idx)? else {
-                            unreachable!();
-                        };
-                        config = Some(PathBuf::from(val));
-                    }
-                    other => bail!("Unknown option '{other}' for `chobits harness list`."),
-                }
-                idx += 1;
-            }
-            Ok(CliCommand::Harness(HarnessCommand::List {
-                config,
-                system,
-                json,
-            }))
-        }
-        "setup" => parse_setup(&items[1..]),
-        "add" => {
-            if items[1..].iter().any(|a| a == "-h" || a == "--help") {
-                return Ok(CliCommand::Help);
-            }
-            Ok(CliCommand::Harness(HarnessCommand::Add(parse_upsert(
-                None,
-                &items[1..],
-                "add",
-            )?)))
-        }
-        "set" => {
-            if items[1..].iter().any(|a| a == "-h" || a == "--help") {
-                return Ok(CliCommand::Help);
-            }
-            Ok(CliCommand::Harness(HarnessCommand::Set(parse_upsert(
-                None,
-                &items[1..],
-                "set",
-            )?)))
-        }
-        "remove" | "enable" | "disable" => {
-            let sub = first.as_str();
-            let mut config = None;
-            let mut system = false;
-            let mut print = false;
-            let mut positionals = Vec::new();
-            let mut idx = 1usize;
-            while idx < items.len() {
-                let arg = &items[idx];
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::Help),
-                    "--system" => system = true,
-                    "--print" => print = true,
-                    _ if flag_matches(arg, "--config") => {
-                        let Some((_, val)) = take_flag_value(arg, items, &mut idx)? else {
-                            unreachable!();
-                        };
-                        config = Some(PathBuf::from(val));
-                    }
-                    other if other.starts_with('-') => {
-                        bail!("Unknown option '{other}' for `chobits harness {sub}`.");
-                    }
-                    pos => positionals.push(pos.to_owned()),
-                }
-                idx += 1;
-            }
-            if positionals.len() != 1 {
-                bail!(
-                    "Usage: chobits harness {sub} <HARNESS> [--config <PATH>] [--system] [--print]"
-                );
-            }
-            let harness = positionals.remove(0).trim().to_ascii_lowercase();
-            Ok(CliCommand::Harness(match sub {
-                "remove" => HarnessCommand::Remove {
-                    harness,
-                    config,
-                    system,
-                    print,
-                },
-                "enable" => HarnessCommand::Enable {
-                    harness,
-                    config,
-                    system,
-                    print,
-                },
-                "disable" => HarnessCommand::Disable {
-                    harness,
-                    config,
-                    system,
-                    print,
-                },
-                _ => unreachable!(),
-            }))
-        }
-        other => bail!(
-            "Unknown `chobits harness` subcommand '{other}'. Expected `list`, `setup`, `add`, `set`, `remove`, `enable`, or `disable`."
-        ),
-    }
-}
-
-fn parse_setup(items: &[String]) -> Result<CliCommand> {
-    let mut args = HarnessSetupArgs::default();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            "--system" => args.system = true,
-            "--non-interactive" => args.non_interactive = true,
-            "--print" => args.print = true,
-            _ if flag_matches(arg, "--config") => {
-                let Some((_, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                args.config = Some(PathBuf::from(val));
-            }
-            other => bail!("Unknown option '{other}' for `chobits harness setup`."),
-        }
-        idx += 1;
-    }
-    Ok(CliCommand::Harness(HarnessCommand::Setup(args)))
 }
 
 fn effective_harness(entry: &ManagedWorkerSpec) -> String {
@@ -921,8 +840,10 @@ mod tests {
             ConfigureArgs {
                 config: Some(cfg.clone()),
                 site_id: Some("h.example.org".into()),
-                state_dir: Some(dir.path().join("state")),
-                log_filter: Some("info,chobits=debug".into()),
+                sets: vec![
+                    format!("paths.state_dir={}", dir.path().join("state").display()),
+                    "log_filter=info,chobits=debug".into(),
+                ],
                 non_interactive: true,
                 ..ConfigureArgs::default()
             },
@@ -935,40 +856,47 @@ mod tests {
 
     #[test]
     fn harness_parser_supports_all_subcommands() {
+        use crate::cli::{CliCommand, parse_args};
+        use std::ffi::OsString;
+        let parse = |args: &[&str]| {
+            let mut full = vec![OsString::from("chobits"), OsString::from("harness")];
+            full.extend(args.iter().map(OsString::from));
+            parse_args(full)
+        };
         assert!(matches!(
-            parse_harness(&[]).unwrap(),
+            parse(&[]).unwrap(),
             CliCommand::Harness(HarnessCommand::Setup(_))
         ));
         assert!(matches!(
-            parse_harness(&["list".into(), "--json".into()]).unwrap(),
+            parse(&["list", "--json"]).unwrap(),
             CliCommand::Harness(HarnessCommand::List { json: true, .. })
         ));
         assert!(matches!(
-            parse_harness(&[
-                "add".into(),
-                "codex".into(),
-                "--bin=/opt/codex".into(),
-                "--wrapper=/opt/codex-chan".into(),
-                "--env=FOO=bar".into(),
-                "--codex-sandbox=workspace-write".into(),
+            parse(&[
+                "add",
+                "codex",
+                "--bin=/opt/codex",
+                "--wrapper=/opt/codex-chan",
+                "--env=FOO=bar",
+                "--codex-sandbox=workspace-write",
             ])
             .unwrap(),
             CliCommand::Harness(HarnessCommand::Add(_))
         ));
         assert!(matches!(
-            parse_harness(&["set".into(), "omp".into(), "--permission=read-only".into()]).unwrap(),
+            parse(&["set", "omp", "--permission=read-only"]).unwrap(),
             CliCommand::Harness(HarnessCommand::Set(_))
         ));
         assert!(matches!(
-            parse_harness(&["enable".into(), "codex".into()]).unwrap(),
+            parse(&["enable", "codex"]).unwrap(),
             CliCommand::Harness(HarnessCommand::Enable { .. })
         ));
         assert!(matches!(
-            parse_harness(&["disable".into(), "codex".into()]).unwrap(),
+            parse(&["disable", "codex"]).unwrap(),
             CliCommand::Harness(HarnessCommand::Disable { .. })
         ));
         assert!(matches!(
-            parse_harness(&["remove".into(), "codex".into()]).unwrap(),
+            parse(&["remove", "codex"]).unwrap(),
             CliCommand::Harness(HarnessCommand::Remove { .. })
         ));
     }

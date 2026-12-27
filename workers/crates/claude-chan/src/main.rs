@@ -1,11 +1,12 @@
 //! CLI entrypoint for the Rust `claude-chan` Claude Code worker.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chobits_core::runtime::ClaimLoopOptions;
 use chobits_core::{
     BtwWorkerWrapper, WorkerClient, load_worker_config, normalize_permission, run_launch_preflight,
     worker_claim_loop,
 };
+use clap::{Parser, Subcommand};
 use claude_chan::{
     ClaudeWorkerAdapter, default_claude_state_dirs, resolve_claude_binary,
     run_interactive_cli_login_via_alacritty,
@@ -14,48 +15,35 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn parse_login_cli_slot_home(args: &[String]) -> Result<Option<PathBuf>> {
-    let mut slot_home: Option<PathBuf> = None;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = &args[idx];
-        match arg.as_str() {
-            "-h" | "--help" => {
-                eprintln!(
-                    "Usage:\n  claude-chan                         Run the Chobits Claude Code worker daemon\n  claude-chan login [--slot-home DIR] Run interactive Claude login via alacritty_terminal PTY"
-                );
-                std::process::exit(0);
-            }
-            "--slot-home" => {
-                let Some(val) = args.get(idx + 1) else {
-                    bail!("Missing directory value for --slot-home");
-                };
-                slot_home = Some(PathBuf::from(val));
-                idx += 2;
-                continue;
-            }
-            _ if arg.starts_with("--slot-home=") => {
-                let (_, val) = arg.split_once('=').unwrap();
-                slot_home = Some(PathBuf::from(val));
-            }
-            other => bail!("Unknown `claude-chan login` option: {other}"),
-        }
-        idx += 1;
-    }
-    Ok(slot_home)
+#[derive(Debug, Parser)]
+#[command(
+    name = "claude-chan",
+    about = "Run the Chobits Claude Code worker daemon"
+)]
+struct Cli {
+    /// Internal hook relay mode invoked by Claude Code hooks.
+    #[arg(long)]
+    hook_relay: bool,
+    #[command(subcommand)]
+    command: Option<ClaudeCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ClaudeCommand {
+    /// Run interactive Claude login via alacritty_terminal PTY.
+    Login {
+        /// Target HOME directory for the Claude account slot.
+        #[arg(long, value_name = "DIR")]
+        slot_home: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args.first().map(String::as_str) == Some("--hook-relay") {
+    let cli = Cli::parse();
+    if cli.hook_relay {
         std::process::exit(chobits_core::run_hook_relay_cli(
             chobits_core::HOOK_BRIDGE_URL_ENV,
         ));
-    }
-    if let Some(first) = raw_args.first()
-        && matches!(first.as_str(), "-h" | "--help")
-    {
-        let _ = parse_login_cli_slot_home(&raw_args)?;
     }
 
     let state_dirs = default_claude_state_dirs();
@@ -83,26 +71,21 @@ fn main() -> Result<()> {
         cfg.harness_permission = Some(norm_perm);
     }
 
-    if let Some(first) = raw_args.first() {
-        if first == "login" {
-            let explicit_home = parse_login_cli_slot_home(&raw_args[1..])?;
-            let target_home = match explicit_home {
-                Some(p) => p,
-                None => std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .context("HOME is not set; pass --slot-home <DIR>")?,
-            };
-            let adapter = ClaudeWorkerAdapter::new(cfg, claude_bin);
-            let inspected = run_interactive_cli_login_via_alacritty(&adapter, &target_home)?;
-            eprintln!(
-                "[claude-chan] login succeeded (fingerprint={}.. label={})",
-                &inspected.account_fingerprint[..12],
-                inspected.suggested_label.as_deref().unwrap_or("Claude Code"),
-            );
-            return Ok(());
-        } else {
-            bail!("Unknown `claude-chan` subcommand '{first}' (run `claude-chan --help`)");
-        }
+    if let Some(ClaudeCommand::Login { slot_home }) = cli.command {
+        let target_home = match slot_home {
+            Some(p) => p,
+            None => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME is not set; pass --slot-home <DIR>")?,
+        };
+        let adapter = ClaudeWorkerAdapter::new(cfg, claude_bin);
+        let inspected = run_interactive_cli_login_via_alacritty(&adapter, &target_home)?;
+        eprintln!(
+            "[claude-chan] login succeeded (fingerprint={}.. label={})",
+            &inspected.account_fingerprint[..12],
+            inspected.suggested_label.as_deref().unwrap_or("Claude Code"),
+        );
+        return Ok(());
     }
 
     let harness_name = cfg.harness_name.clone();

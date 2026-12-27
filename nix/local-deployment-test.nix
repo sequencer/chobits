@@ -257,8 +257,9 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(f"mkdir -p /opt && python3 -c {shlex.quote(write_py)}")
     workstation.succeed(
         "${chobitsPkg}/bin/chobits configure --non-interactive "
-        "--config /tmp/solo.json --domain solo --listen 127.0.0.1:18787 "
-        "--state-dir /tmp/solo-state"
+        "--config /tmp/solo.json --site-id solo "
+        "--set site.worker_api.listen_addr=127.0.0.1:18787 "
+        "--set paths.state_dir=/tmp/solo-state"
     )
     workstation.succeed(
         "${chobitsPkg}/bin/chobits harness add codex "

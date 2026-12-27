@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use chobits::cli::{
-    CliCommand, help_text, parse_args, run_configure, run_harness_command, run_peer_command,
+    Cli, CliCommand, run_config_command, run_configure, run_harness_command, run_peer_command,
     run_person_command, run_status_command, runtime_wrapper_dirs,
 };
 use chobits::config::Settings;
 use chobits::spiffe::SpiffeTransport;
 use chobits::supervisor::WorkerSupervisor;
+use clap::Parser;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tower_http::services::{ServeDir, ServeFile};
@@ -59,17 +60,11 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match parse_args(std::env::args_os())? {
-        CliCommand::ConfigSchema => {
-            print!("{}", chobits_config::SCHEMA);
-            return Ok(());
-        }
-        CliCommand::Help => {
-            print!("{}", help_text());
-            return Ok(());
-        }
-        CliCommand::Version => {
-            println!("chobits {}", env!("CARGO_PKG_VERSION"));
+    match Cli::parse().into_command() {
+        CliCommand::Config(cmd) => {
+            let stdout = std::io::stdout();
+            let mut writer = stdout.lock();
+            run_config_command(cmd, &mut writer)?;
             return Ok(());
         }
         CliCommand::Configure(args) => {

@@ -3,6 +3,7 @@
 //! via the worker-managed `CHOBITS_AGENT_URL` loopback bridge.
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::{CommandFactory, Parser, Subcommand};
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
@@ -17,69 +18,191 @@ const AGENT_URL_ENV: &str = "CHOBITS_AGENT_URL";
 const AGENT_URL_FILE_ENV: &str = "CHOBITS_AGENT_URL_FILE";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn parse_post_seq(raw: &str) -> std::result::Result<u64, String> {
+    raw.trim()
+        .trim_start_matches('#')
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid post sequence '{raw}'"))
+}
+
+fn parse_non_empty_harness(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("spawn requires a non-empty --harness <target>".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "chobits-agent",
+    version,
+    about = "CLI for Chobits v3 threads, replies, agents, artifacts, and leased secrets"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 enum Command {
-    Help(Option<String>),
-    Version,
+    /// Read the compact timeline, roster, summary, and pagination windows.
     Thread {
+        /// Show posts strictly before #<seq>.
+        #[arg(long, value_name = "seq")]
         before: Option<i64>,
+        /// Show posts strictly after #<seq>.
+        #[arg(long, value_name = "seq")]
         after: Option<i64>,
+        /// Show a window of posts centered on #<seq>.
+        #[arg(long, value_name = "seq")]
         around: Option<i64>,
+        /// Maximum posts to return (1..=50, default 20).
+        #[arg(long, value_name = "n")]
         limit: Option<i64>,
+        /// Include posts folded into a Thread Fuse agreement.
+        #[arg(long)]
         include_folded: bool,
+        /// Show thread summary and roster only.
+        #[arg(long)]
         summary: bool,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
     },
+    /// Read a specific post (and optional reply chain / direct replies).
     Post {
+        /// Post sequence number (optional leading '#').
+        #[arg(value_name = "seq", value_parser = parse_post_seq)]
         seq: u64,
+        /// Include reply_to ancestor posts leading to #<seq>.
+        #[arg(long)]
         chain: bool,
+        /// Include direct replies to #<seq>.
+        #[arg(long)]
         replies: bool,
+        /// Include posts folded into a Thread Fuse agreement.
+        #[arg(long)]
         include_folded: bool,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
     },
+    /// Submit an explicit reply to a post in the current thread.
     Reply {
+        /// Parent post sequence number in the current thread.
+        #[arg(long, value_name = "seq", value_parser = parse_post_seq)]
         to: u64,
+        /// Attach a staged or published artifact reference (repeatable).
+        #[arg(long, value_name = "ref")]
         attach: Vec<String>,
+        /// Optional caller retry idempotency key.
+        #[arg(long, value_name = "key")]
         idempotency_key: Option<String>,
+        /// Read reply text from a file.
+        #[arg(long, value_name = "path")]
         body_file: Option<String>,
-        text_parts: Vec<String>,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
+        /// Reply text parts (or `-` to read from stdin).
+        #[arg(value_name = "TEXT")]
+        text_parts: Vec<String>,
     },
+    /// List requestable worker resources, models, permissions, and efforts.
     Harnesses {
+        /// Optional remote site filter.
+        #[arg(long, value_name = "site")]
         site: Option<String>,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
     },
+    /// Request human approval to add a new agent to the current thread.
     Spawn {
+        /// Target worker address (<harness>@<site>) or bare harness.
+        #[arg(
+            long,
+            alias = "worker",
+            value_name = "target",
+            value_parser = parse_non_empty_harness
+        )]
         harness: String,
+        /// Model ID (defaults to worker defaultModel).
+        #[arg(long, value_name = "id")]
         model: Option<String>,
+        /// Reasoning effort level from model's reasoningEfforts.
+        #[arg(long, value_name = "level")]
         effort: Option<String>,
+        /// Proposed short account name for the new agent.
+        #[arg(long, value_name = "short")]
         name: Option<String>,
+        /// Permission tier from worker's allowedPermissions.
+        #[arg(long, value_name = "tier")]
         permission: Option<String>,
+        /// Human-facing rationale (never becomes a task instruction).
+        #[arg(long, value_name = "text")]
         reason: Option<String>,
+        /// Optional caller retry idempotency key.
+        #[arg(long, value_name = "key")]
         idempotency_key: Option<String>,
+        /// Read optional initial prompt from a file.
+        #[arg(long, value_name = "path")]
         body_file: Option<String>,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
+        json: bool,
+        /// Optional initial prompt text (or `-` to read from stdin).
+        #[arg(value_name = "PROMPT")]
         text_parts: Vec<String>,
-        json: bool,
     },
+    /// Inspect one spawn request or list requests in the current thread.
     SpawnStatus {
+        /// Optional spawn request ID.
         request_id: Option<String>,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
     },
+    /// Stage one regular file or compressed directory snapshot for attachment.
     Upload {
+        /// Workspace file or directory path to stage.
+        #[arg(value_name = "PATH")]
         path: String,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
     },
+    /// Retrieve an authorized artifact into the workspace (explicit --extract for archives).
     Download {
+        /// Artifact reference, unique filename, or digest.
+        #[arg(value_name = "REF")]
         target: String,
+        /// Safely extract a .tar.zst snapshot into a new or empty directory.
+        #[arg(long, value_name = "DIR")]
         extract: Option<String>,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
         json: bool,
     },
+    /// Stream a referenced blob to stdout without modifying the workspace.
     Blob {
+        /// Blob reference, unique filename, or digest.
+        #[arg(value_name = "REF")]
         target: String,
     },
+    /// Print the raw value of a leased secret.
     Secret {
+        /// Leased secret name.
+        #[arg(value_name = "NAME")]
         name: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedAction {
+    Help(Option<String>),
+    Run(Command),
 }
 
 impl Command {
@@ -93,9 +216,7 @@ impl Command {
             | Command::SpawnStatus { json, .. }
             | Command::Upload { json, .. }
             | Command::Download { json, .. } => *json,
-            Command::Help(_) | Command::Version | Command::Blob { .. } | Command::Secret { .. } => {
-                false
-            }
+            Command::Blob { .. } | Command::Secret { .. } => false,
         }
     }
 }
@@ -126,531 +247,22 @@ fn usage_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!(UsageError(msg.into()))
 }
 
-fn global_help() -> &'static str {
-    "\
-chobits-agent — CLI for Chobits v3 threads, replies, agents, artifacts, and leased secrets
-
-USAGE:
-  chobits-agent <COMMAND> [OPTIONS]
-
-COMMANDS:
-  thread        Read the compact timeline, roster, summary, and pagination windows
-  post          Read a specific post (and optional reply chain / direct replies)
-  reply         Submit an explicit reply to a post in the current thread
-  harnesses     List requestable worker resources, models, permissions, and efforts
-  spawn         Request human approval to add a new agent to the current thread
-  spawn-status  Inspect one spawn request or list requests in the current thread
-  upload        Stage one regular file or compressed directory snapshot for attachment
-  download      Retrieve an authorized artifact into the workspace (explicit --extract for archives)
-  blob          Stream a referenced blob to stdout without modifying the workspace
-  secret        Print the raw value of a leased secret
-
-Run `chobits-agent <COMMAND> --help` for subcommand flags.
-"
-}
-
-fn subcommand_help(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        "thread" => Some(
-            "\
-USAGE:
-  chobits-agent thread [OPTIONS]
-
-OPTIONS:
-  --before <seq>       Show posts strictly before #<seq>
-  --after <seq>        Show posts strictly after #<seq>
-  --around <seq>       Show a window of posts centered on #<seq>
-  --limit <n>          Maximum posts to return (1..=50, default 20)
-  --include-folded     Include posts folded into a Thread Fuse agreement
-  --summary            Show thread summary and roster only
-  --json               Output structured JSON instead of XML
-",
-        ),
-        "post" => Some(
-            "\
-USAGE:
-  chobits-agent post <seq> [OPTIONS]
-
-OPTIONS:
-  --chain              Include reply_to ancestor posts leading to #<seq>
-  --replies            Include direct replies to #<seq>
-  --include-folded     Include posts folded into a Thread Fuse agreement
-  --json               Output structured JSON instead of XML
-",
-        ),
-        "reply" => Some(
-            "\
-USAGE:
-  chobits-agent reply --to <seq> [OPTIONS] [TEXT | - | --body-file PATH]
-
-OPTIONS:
-  --to <seq>               Parent post sequence number in the current thread
-  --attach <ref>           Attach a staged or published artifact reference (repeatable)
-  --idempotency-key <key>  Optional caller retry idempotency key
-  --body-file <path>       Read reply text from a file
-  --json                   Output structured JSON instead of XML
-",
-        ),
-        "harnesses" => Some(
-            "\
-USAGE:
-  chobits-agent harnesses [--site <site>] [--json]
-
-Lists available worker resources, allowedPermissions, models, and reasoning efforts.
-",
-        ),
-        "spawn" => Some(
-            "\
-USAGE:
-  chobits-agent spawn --harness <target> [OPTIONS] [PROMPT | - | --body-file PATH]
-
-OPTIONS:
-  --harness <target>       Target worker address (<harness>@<site>) or bare harness (alias: --worker)
-  --model <id>             Model ID (defaults to worker defaultModel)
-  --effort <level>         Reasoning effort level from model's reasoningEfforts
-  --name <short>           Proposed short account name for the new agent
-  --permission <tier>      Permission tier from worker's allowedPermissions
-  --reason <text>          Human-facing rationale (never becomes a task instruction)
-  --idempotency-key <key>  Optional caller retry idempotency key
-  --body-file <path>       Read optional initial prompt from a file
-  --json                   Output structured JSON instead of XML
-",
-        ),
-        "spawn-status" => Some(
-            "\
-USAGE:
-  chobits-agent spawn-status [request_id] [--json]
-",
-        ),
-        "upload" => Some(
-            "\
-USAGE:
-  chobits-agent upload <PATH> [--json]
-
-Stages a regular workspace file or directory snapshot (`.` -> workspace.tar.zst, `<dir>` -> <basename>.tar.zst).
-",
-        ),
-        "download" => Some(
-            "\
-USAGE:
-  chobits-agent download <REF> [--extract <DIR>] [--json]
-
-Retrieves an authorized artifact by unique filename, digest, or chobits-blob:// ref.
-Refuses to overwrite existing workspace paths. With --extract DIR, safely extracts a .tar.zst snapshot into a new or empty directory.
-",
-        ),
-        "blob" => Some(
-            "\
-USAGE:
-  chobits-agent blob <REF>
-
-Streams the referenced blob to stdout without modifying the workspace.
-",
-        ),
-        "secret" => Some(
-            "\
-USAGE:
-  chobits-agent secret <NAME>
-
-Prints the raw leased secret value to stdout.
-",
-        ),
-        _ => None,
-    }
-}
-
-fn take_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
-    let cur = &args[*idx];
-    if let Some((_k, v)) = cur.split_once('=') {
-        return Ok(v.to_owned());
-    }
-    if *idx + 1 >= args.len() {
-        return Err(usage_err(format!("Missing value for {flag}")));
-    }
-    *idx += 1;
-    Ok(args[*idx].clone())
-}
-
-fn take_i64(args: &[String], idx: &mut usize, flag: &str) -> Result<i64> {
-    let raw = take_arg(args, idx, flag)?;
-    raw.trim()
-        .parse::<i64>()
-        .map_err(|_| usage_err(format!("Invalid integer for {flag}: '{raw}'")))
-}
-
-fn take_u64(args: &[String], idx: &mut usize, flag: &str) -> Result<u64> {
-    let raw = take_arg(args, idx, flag)?;
-    raw.trim()
-        .trim_start_matches('#')
-        .parse::<u64>()
-        .map_err(|_| usage_err(format!("Invalid post sequence for {flag}: '{raw}'")))
+fn render_help(topic: Option<&str>) -> Result<String> {
+    let mut cmd = Cli::command();
+    let Some(sub_name) = topic else {
+        return Ok(cmd.render_help().to_string());
+    };
+    let Some(sub) = cmd.find_subcommand_mut(sub_name) else {
+        return Err(usage_err(format!("Unknown help topic '{sub_name}'")));
+    };
+    Ok(sub.render_help().to_string())
 }
 
 fn parse_args(args: &[String]) -> Result<Command> {
-    if args.is_empty() {
-        return Ok(Command::Help(None));
-    }
-    let first = args[0].as_str();
-    match first {
-        "-h" | "--help" | "help" => {
-            let topic = args.get(1).cloned();
-            return Ok(Command::Help(topic));
-        }
-        "-V" | "--version" => return Ok(Command::Version),
-        _ => {}
-    }
-
-    let rest = &args[1..];
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        if subcommand_help(first).is_some() {
-            return Ok(Command::Help(Some(first.to_owned())));
-        }
-        return Err(usage_err(format!("Unknown command '{first}'")));
-    }
-
-    match first {
-        "thread" => {
-            let mut before = None;
-            let mut after = None;
-            let mut around = None;
-            let mut limit = None;
-            let mut include_folded = false;
-            let mut summary = false;
-            let mut json = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                match arg {
-                    "--before" => before = Some(take_i64(rest, &mut i, "--before")?),
-                    "--after" => after = Some(take_i64(rest, &mut i, "--after")?),
-                    "--around" => around = Some(take_i64(rest, &mut i, "--around")?),
-                    "--limit" => limit = Some(take_i64(rest, &mut i, "--limit")?),
-                    "--include-folded" => include_folded = true,
-                    "--summary" => summary = true,
-                    "--json" => json = true,
-                    _ if arg.starts_with("--before=") => {
-                        before = Some(take_i64(rest, &mut i, "--before")?)
-                    }
-                    _ if arg.starts_with("--after=") => {
-                        after = Some(take_i64(rest, &mut i, "--after")?)
-                    }
-                    _ if arg.starts_with("--around=") => {
-                        around = Some(take_i64(rest, &mut i, "--around")?)
-                    }
-                    _ if arg.starts_with("--limit=") => {
-                        limit = Some(take_i64(rest, &mut i, "--limit")?)
-                    }
-                    other => {
-                        return Err(usage_err(format!("Unknown flag for thread: '{other}'")));
-                    }
-                }
-                i += 1;
-            }
-            Ok(Command::Thread {
-                before,
-                after,
-                around,
-                limit,
-                include_folded,
-                summary,
-                json,
-            })
-        }
-        "post" => {
-            let mut seq: Option<u64> = None;
-            let mut chain = false;
-            let mut replies = false;
-            let mut include_folded = false;
-            let mut json = false;
-            for arg in rest {
-                match arg.as_str() {
-                    "--chain" => chain = true,
-                    "--replies" => replies = true,
-                    "--include-folded" => include_folded = true,
-                    "--json" => json = true,
-                    s if s.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for post: '{s}'")));
-                    }
-                    pos => {
-                        if seq.is_some() {
-                            return Err(usage_err(format!("Unexpected argument '{pos}' for post")));
-                        }
-                        let parsed = pos
-                            .trim_start_matches('#')
-                            .parse::<u64>()
-                            .map_err(|_| usage_err(format!("Invalid post sequence '{pos}'")))?;
-                        seq = Some(parsed);
-                    }
-                }
-            }
-            let seq = seq.ok_or_else(|| usage_err("post requires a <seq> argument"))?;
-            Ok(Command::Post {
-                seq,
-                chain,
-                replies,
-                include_folded,
-                json,
-            })
-        }
-        "reply" => {
-            let mut to: Option<u64> = None;
-            let mut attach = Vec::new();
-            let mut idempotency_key = None;
-            let mut body_file = None;
-            let mut text_parts = Vec::new();
-            let mut json = false;
-            let mut after_double_dash = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                if after_double_dash {
-                    text_parts.push(arg.to_owned());
-                    i += 1;
-                    continue;
-                }
-                match arg {
-                    "--" => after_double_dash = true,
-                    "--to" => to = Some(take_u64(rest, &mut i, "--to")?),
-                    "--attach" => attach.push(take_arg(rest, &mut i, "--attach")?),
-                    "--idempotency-key" => {
-                        idempotency_key = Some(take_arg(rest, &mut i, "--idempotency-key")?)
-                    }
-                    "--body-file" => body_file = Some(take_arg(rest, &mut i, "--body-file")?),
-                    "--json" => json = true,
-                    _ if arg.starts_with("--to=") => to = Some(take_u64(rest, &mut i, "--to")?),
-                    _ if arg.starts_with("--attach=") => {
-                        attach.push(take_arg(rest, &mut i, "--attach")?)
-                    }
-                    _ if arg.starts_with("--idempotency-key=") => {
-                        idempotency_key = Some(take_arg(rest, &mut i, "--idempotency-key")?)
-                    }
-                    _ if arg.starts_with("--body-file=") => {
-                        body_file = Some(take_arg(rest, &mut i, "--body-file")?)
-                    }
-                    "-" => text_parts.push("-".to_owned()),
-                    _ if arg.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for reply: '{arg}'")));
-                    }
-                    pos => text_parts.push(pos.to_owned()),
-                }
-                i += 1;
-            }
-            let to = to.ok_or_else(|| usage_err("reply requires --to <seq>"))?;
-            Ok(Command::Reply {
-                to,
-                attach,
-                idempotency_key,
-                body_file,
-                text_parts,
-                json,
-            })
-        }
-        "harnesses" => {
-            let mut site = None;
-            let mut json = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                match arg {
-                    "--site" => site = Some(take_arg(rest, &mut i, "--site")?),
-                    "--json" => json = true,
-                    _ if arg.starts_with("--site=") => {
-                        site = Some(take_arg(rest, &mut i, "--site")?)
-                    }
-                    other => {
-                        return Err(usage_err(format!("Unknown flag for harnesses: '{other}'")));
-                    }
-                }
-                i += 1;
-            }
-            Ok(Command::Harnesses { site, json })
-        }
-        "spawn" => {
-            let mut harness = None;
-            let mut model = None;
-            let mut effort = None;
-            let mut name = None;
-            let mut permission = None;
-            let mut reason = None;
-            let mut idempotency_key = None;
-            let mut body_file = None;
-            let mut text_parts = Vec::new();
-            let mut json = false;
-            let mut after_double_dash = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                if after_double_dash {
-                    text_parts.push(arg.to_owned());
-                    i += 1;
-                    continue;
-                }
-                match arg {
-                    "--" => after_double_dash = true,
-                    "--harness" | "--worker" => harness = Some(take_arg(rest, &mut i, arg)?),
-                    "--model" => model = Some(take_arg(rest, &mut i, "--model")?),
-                    "--effort" => effort = Some(take_arg(rest, &mut i, "--effort")?),
-                    "--name" => name = Some(take_arg(rest, &mut i, "--name")?),
-                    "--permission" => permission = Some(take_arg(rest, &mut i, "--permission")?),
-                    "--reason" => reason = Some(take_arg(rest, &mut i, "--reason")?),
-                    "--idempotency-key" => {
-                        idempotency_key = Some(take_arg(rest, &mut i, "--idempotency-key")?)
-                    }
-                    "--body-file" => body_file = Some(take_arg(rest, &mut i, "--body-file")?),
-                    "--json" => json = true,
-                    _ if arg.starts_with("--harness=") => {
-                        harness = Some(take_arg(rest, &mut i, "--harness")?)
-                    }
-                    _ if arg.starts_with("--worker=") => {
-                        harness = Some(take_arg(rest, &mut i, "--worker")?)
-                    }
-                    _ if arg.starts_with("--model=") => {
-                        model = Some(take_arg(rest, &mut i, "--model")?)
-                    }
-                    _ if arg.starts_with("--effort=") => {
-                        effort = Some(take_arg(rest, &mut i, "--effort")?)
-                    }
-                    _ if arg.starts_with("--name=") => {
-                        name = Some(take_arg(rest, &mut i, "--name")?)
-                    }
-                    _ if arg.starts_with("--permission=") => {
-                        permission = Some(take_arg(rest, &mut i, "--permission")?)
-                    }
-                    _ if arg.starts_with("--reason=") => {
-                        reason = Some(take_arg(rest, &mut i, "--reason")?)
-                    }
-                    _ if arg.starts_with("--idempotency-key=") => {
-                        idempotency_key = Some(take_arg(rest, &mut i, "--idempotency-key")?)
-                    }
-                    _ if arg.starts_with("--body-file=") => {
-                        body_file = Some(take_arg(rest, &mut i, "--body-file")?)
-                    }
-                    "-" => text_parts.push("-".to_owned()),
-                    _ if arg.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for spawn: '{arg}'")));
-                    }
-                    pos => text_parts.push(pos.to_owned()),
-                }
-                i += 1;
-            }
-            let harness = harness
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| usage_err("spawn requires --harness <target>"))?;
-            Ok(Command::Spawn {
-                harness,
-                model,
-                effort,
-                name,
-                permission,
-                reason,
-                idempotency_key,
-                body_file,
-                text_parts,
-                json,
-            })
-        }
-        "spawn-status" => {
-            let mut request_id = None;
-            let mut json = false;
-            for arg in rest {
-                if arg == "--json" {
-                    json = true;
-                } else if arg.starts_with('-') {
-                    return Err(usage_err(format!("Unknown flag for spawn-status: '{arg}'")));
-                } else if request_id.is_none() {
-                    request_id = Some(arg.clone());
-                } else {
-                    return Err(usage_err(format!(
-                        "Unexpected argument '{arg}' for spawn-status"
-                    )));
-                }
-            }
-            Ok(Command::SpawnStatus { request_id, json })
-        }
-        "upload" => {
-            let mut path = None;
-            let mut json = false;
-            for arg in rest {
-                if arg == "--json" {
-                    json = true;
-                } else if arg.starts_with('-') {
-                    return Err(usage_err(format!("Unknown flag for upload: '{arg}'")));
-                } else if path.is_none() {
-                    path = Some(arg.clone());
-                } else {
-                    return Err(usage_err(format!("Unexpected argument '{arg}' for upload")));
-                }
-            }
-            let path = path.ok_or_else(|| usage_err("upload requires a <PATH> argument"))?;
-            Ok(Command::Upload { path, json })
-        }
-        "download" => {
-            let mut target = None;
-            let mut extract = None;
-            let mut json = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                let arg = rest[i].as_str();
-                match arg {
-                    "--extract" => extract = Some(take_arg(rest, &mut i, "--extract")?),
-                    "--json" => json = true,
-                    _ if arg.starts_with("--extract=") => {
-                        extract = Some(take_arg(rest, &mut i, "--extract")?)
-                    }
-                    _ if arg.starts_with('-') => {
-                        return Err(usage_err(format!("Unknown flag for download: '{arg}'")));
-                    }
-                    pos => {
-                        if target.is_some() {
-                            return Err(usage_err(format!(
-                                "Unexpected argument '{pos}' for download"
-                            )));
-                        }
-                        target = Some(pos.to_owned());
-                    }
-                }
-                i += 1;
-            }
-            let target = target.ok_or_else(|| usage_err("download requires a <REF> argument"))?;
-            Ok(Command::Download {
-                target,
-                extract,
-                json,
-            })
-        }
-        "blob" => {
-            let mut target = None;
-            for arg in rest {
-                if arg.starts_with('-') {
-                    return Err(usage_err(format!("Unknown flag for blob: '{arg}'")));
-                } else if target.is_none() {
-                    target = Some(arg.clone());
-                } else {
-                    return Err(usage_err(format!("Unexpected argument '{arg}' for blob")));
-                }
-            }
-            let target = target.ok_or_else(|| usage_err("blob requires a <REF> argument"))?;
-            Ok(Command::Blob { target })
-        }
-        "secret" => {
-            let mut name = None;
-            for arg in rest {
-                if arg.starts_with('-') {
-                    return Err(usage_err(format!("Unknown flag for secret: '{arg}'")));
-                } else if name.is_none() {
-                    name = Some(arg.clone());
-                } else {
-                    return Err(usage_err(format!("Unexpected argument '{arg}' for secret")));
-                }
-            }
-            let name = name.ok_or_else(|| usage_err("secret requires a <NAME> argument"))?;
-            Ok(Command::Secret { name })
-        }
-        other => Err(usage_err(format!(
-            "Unknown command '{other}'. Run `chobits-agent --help`."
-        ))),
-    }
+    let argv = std::iter::once("chobits-agent".to_owned()).chain(args.iter().cloned());
+    let cli = Cli::try_parse_from(argv).map_err(|e| usage_err(e.to_string()))?;
+    cli.command
+        .ok_or_else(|| usage_err("Missing subcommand. Run `chobits-agent --help`."))
 }
 
 fn resolve_bridge_base_url(override_url: Option<&str>) -> Result<String> {
@@ -759,21 +371,6 @@ fn execute_command(
     out: &mut dyn Write,
 ) -> Result<()> {
     match cmd {
-        Command::Help(topic) => {
-            if let Some(ref sub) = topic {
-                if let Some(help) = subcommand_help(sub) {
-                    out.write_all(help.as_bytes())?;
-                    return Ok(());
-                }
-                return Err(usage_err(format!("Unknown help topic '{sub}'")));
-            }
-            out.write_all(global_help().as_bytes())?;
-            Ok(())
-        }
-        Command::Version => {
-            writeln!(out, "chobits-agent {}", env!("CARGO_PKG_VERSION"))?;
-            Ok(())
-        }
         Command::Thread {
             before,
             after,
@@ -1064,10 +661,46 @@ fn execute_command(
     }
 }
 
+fn parse_cli_action(args: &[String]) -> Result<ParsedAction> {
+    if args.is_empty() {
+        return Ok(ParsedAction::Help(None));
+    }
+    let argv = std::iter::once("chobits-agent".to_owned()).chain(args.iter().cloned());
+    match Cli::try_parse_from(argv) {
+        Ok(cli) => Ok(match cli.command {
+            Some(cmd) => ParsedAction::Run(cmd),
+            None => ParsedAction::Help(None),
+        }),
+        Err(err) => {
+            use clap::error::ErrorKind;
+            match err.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    let _ = err.print();
+                    Ok(ParsedAction::Help(Some("__already_printed__".to_owned())))
+                }
+                _ => Err(usage_err(err.to_string())),
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = match parse_args(&args) {
-        Ok(c) => c,
+    let cmd = match parse_cli_action(&args) {
+        Ok(ParsedAction::Help(Some(s))) if s == "__already_printed__" => return ExitCode::SUCCESS,
+        Ok(ParsedAction::Help(topic)) => {
+            match render_help(topic.as_deref()) {
+                Ok(text) => {
+                    print!("{text}");
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        Ok(ParsedAction::Run(c)) => c,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(2);
@@ -1119,7 +752,7 @@ mod tests {
 
     #[test]
     fn parse_args_supports_all_v3_commands_and_rejects_retired() {
-        assert_eq!(parse_args(&sv(&[])).unwrap(), Command::Help(None));
+        assert_eq!(parse_cli_action(&sv(&[])).unwrap(), ParsedAction::Help(None));
         assert_eq!(
             parse_args(&sv(&["thread", "--before", "12", "--limit=5", "--include-folded", "--summary"])).unwrap(),
             Command::Thread {

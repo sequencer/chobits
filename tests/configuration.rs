@@ -119,10 +119,6 @@ fn cli_creates_minimal_config_and_keeps_credentials_separate() {
         );
         String::from_utf8(result.stdout).unwrap()
     };
-    assert_eq!(
-        command(&["config-schema"]).trim(),
-        chobits_config::SCHEMA.trim()
-    );
     let output = command(&[
         "configure",
         "--site-id",
@@ -154,6 +150,105 @@ fn cli_creates_minimal_config_and_keeps_credentials_separate() {
         assert_eq!(read()["worker"]["harnesses"]["codex"]["cli_binary"], bin);
     }
     assert_eq!(token, fs::read_to_string(&path).unwrap());
+}
+
+#[test]
+fn cli_config_subcommands_get_set_unset_describe_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let cfg_s = cfg.to_str().unwrap();
+    let command = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_chobits"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+
+    // Bootstrap via lean configure --set
+    command(&[
+        "configure",
+        "--non-interactive",
+        "--config",
+        cfg_s,
+        "--site-id",
+        "solo",
+        "--set",
+        "site.worker_api.listen_addr=127.0.0.1:18787",
+        "--set",
+        "paths.state_dir=/tmp/solo-state",
+    ]);
+    assert_eq!(
+        command(&["config", "get", "--config", cfg_s, "site.id"]).trim(),
+        "solo"
+    );
+    assert_eq!(
+        command(&["config", "get", "--config", cfg_s, "site.worker_api.listen_addr"]).trim(),
+        "127.0.0.1:18787"
+    );
+
+    // 2-arg set and multi-expr +list / -list
+    command(&["config", "set", "--config", cfg_s, "site.description", "001"]);
+    assert_eq!(
+        command(&["config", "get", "--config", cfg_s, "--json", "site.description"]).trim(),
+        r#""001""#
+    );
+    command(&[
+        "config",
+        "set",
+        "--config",
+        cfg_s,
+        "+worker.sandbox.mask_paths=/run/spire",
+        "+worker.sandbox.mask_paths=/etc/secret",
+    ]);
+    command(&[
+        "config",
+        "set",
+        "--config",
+        cfg_s,
+        "-worker.sandbox.mask_paths=/run/spire",
+    ]);
+    let masks: Value = serde_json::from_str(&command(&[
+        "config",
+        "get",
+        "--config",
+        cfg_s,
+        "worker.sandbox.mask_paths",
+    ]))
+    .unwrap();
+    assert_eq!(masks, json!(["/etc/secret"]));
+
+    // Unset prunes empty parents
+    command(&[
+        "config",
+        "unset",
+        "--config",
+        cfg_s,
+        "worker.sandbox.mask_paths",
+    ]);
+    let full: Value =
+        serde_json::from_str(&command(&["config", "get", "--config", cfg_s, "--json"])).unwrap();
+    assert!(full.get("worker").is_none(), "expected empty worker pruned: {full}");
+
+    // Validate & describe
+    let valid_out = command(&["config", "validate", "--config", cfg_s]);
+    assert!(valid_out.contains("valid"));
+    let desc_out = command(&["config", "describe", "site.studio"]);
+    assert!(desc_out.contains("site.studio") && desc_out.contains("nullable"));
+
+    // config-schema subcommand is removed
+    let removed = Command::new(env!("CARGO_BIN_EXE_chobits"))
+        .arg("config-schema")
+        .output()
+        .unwrap();
+    assert!(!removed.status.success());
 }
 
 #[test]

@@ -79,8 +79,8 @@ file uses the local worker API at `127.0.0.1:8787`, the Studio Unix socket at
 - Peering uses a dedicated SPIFFE mTLS listener under `site.federation`.
 
 See the [configuration guide](docs/configuration/README.md) for required
-fields, defaults, examples and migration. Export the [JSON Schema](workers/crates/chobits-config/config.schema.json)
-with `chobits config-schema`. See [deployment and CI](docs/deployment-and-ci.md)
+fields, defaults, examples and migration. Inspect keys and documentation with
+`chobits config describe`. See [deployment and CI](docs/deployment-and-ci.md)
 for service configuration and release checks.
 
 ## Run locally

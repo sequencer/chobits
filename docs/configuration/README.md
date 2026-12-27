@@ -3,11 +3,13 @@
 The site, directory and worker adapters read the same JSON format. The
 executable selects its role. A shared file can describe more than one role.
 
-Use the [JSON Schema](../../workers/crates/chobits-config/config.schema.json)
-for editor completion, or export the version that matches the installed binary.
+The canonical schema is defined as typed Rust structs in
+`workers/crates/chobits-config`. Inspect supported keys, types, nullability,
+and documentation directly from the binary:
 
 ```sh
-chobits config-schema > chobits.schema.json
+chobits config describe
+chobits config describe site.studio
 ```
 
 ## Required settings
@@ -36,7 +38,22 @@ in the same directory. The generator refuses to overwrite an existing token.
 
 ```sh
 chobits configure --non-interactive --site-id dev.example.org --generate-worker-token
+chobits configure --non-interactive --site-id dev.example.org \
+  --set site.worker_api.listen_addr=127.0.0.1:18787 \
+  --set paths.state_dir=/var/lib/chobits
 chobits serve
+```
+
+Use `chobits config` to inspect, update, unset, or validate individual keys:
+
+```sh
+chobits config get site.worker_api.listen_addr
+chobits config set site.max_agent_hop_depth=32
+chobits config set +worker.sandbox.mask_paths=/run/spire
+chobits config set -worker.sandbox.mask_paths=/run/spire
+chobits config unset site.description
+chobits config describe worker.harnesses
+chobits config validate
 ```
 
 The site and workers look for credentials in this order, stopping at the

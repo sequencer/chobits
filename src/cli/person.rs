@@ -1,9 +1,6 @@
 //! `chobits person`: manage local human login identities and site administrators in SQLite.
 
-use super::{
-    CliCommand, flag_matches, non_empty, prompt_bool, prompt_value, push_csv_values,
-    take_flag_value,
-};
+use super::{non_empty, prompt_bool, prompt_value};
 use crate::admin_tui::{
     RegisteredAdminCandidate, TuiOutcome, apply_selected_admins, load_registered_candidates,
     run_interactive_tty_selector,
@@ -13,6 +10,7 @@ use crate::federation::db::FedDb;
 use crate::federation::types::{Address, new_uuid_v4};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use sqlx::Row;
 use std::collections::HashSet;
@@ -20,234 +18,111 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct PersonCommonArgs {
+    /// Target JSON config file path.
+    #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Use system paths (/etc/chobits/config.json, /var/lib/chobits).
+    #[arg(long)]
     pub system: bool,
+    /// Site ID used in addresses.
+    #[arg(long, alias = "domain")]
     pub site_id: Option<String>,
+    /// State/database directory.
+    #[arg(long)]
     pub state_dir: Option<PathBuf>,
+    /// SQLite database URL or path.
+    #[arg(long)]
     pub database_url: Option<String>,
+    /// Format output as JSON.
+    #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct PersonListArgs {
+    /// Include archived and deleted accounts.
+    #[arg(long)]
     pub all: bool,
+    #[command(flatten)]
     pub common: PersonCommonArgs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct PersonLoginArgs {
+    /// OIDC issuer URL.
+    #[arg(long)]
     pub issuer: Option<String>,
+    /// OIDC subject identifier.
+    #[arg(long)]
     pub subject: Option<String>,
+    /// Short local account handle.
+    #[arg(long)]
     pub name: Option<String>,
+    /// Display name shown in Studio.
+    #[arg(long)]
     pub display_name: Option<String>,
+    /// Grant site administrator privileges.
+    #[arg(long)]
     pub admin: bool,
+    /// Run without interactive prompts.
+    #[arg(long)]
     pub non_interactive: bool,
+    #[command(flatten)]
     pub common: PersonCommonArgs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct PersonAdminArgs {
+    /// Explicit full list of administrator handles/addresses (conflicts with --grant/--revoke/--clear).
+    #[arg(value_delimiter = ',', conflicts_with_all = ["grant", "revoke", "clear"])]
     pub users: Vec<String>,
+    /// Grant administrator privileges to user(s) (repeatable/comma-separated).
+    #[arg(long, value_delimiter = ',', conflicts_with = "clear")]
     pub grant: Vec<String>,
+    /// Revoke administrator privileges from user(s) (repeatable/comma-separated).
+    #[arg(long, value_delimiter = ',', conflicts_with = "clear")]
     pub revoke: Vec<String>,
+    /// Clear all site administrators.
+    #[arg(long)]
     pub clear: bool,
+    /// Run without interactive prompts.
+    #[arg(long)]
     pub non_interactive: bool,
+    #[command(flatten)]
     pub common: PersonCommonArgs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum PersonCommand {
+    /// List registered human login identities.
     List(PersonListArgs),
+    /// Create or update a local human login identity.
     Login(PersonLoginArgs),
+    /// Manage site administrators in SQLite.
     Admin(PersonAdminArgs),
+    /// Archive a human identity (hides from active list and revokes admin).
     Archive {
+        /// Account handle or address to archive.
         user: String,
+        #[command(flatten)]
         common: PersonCommonArgs,
     },
+    /// Restore an archived human identity (admin stays false).
     Unarchive {
+        /// Account handle or address to unarchive.
         user: String,
+        #[command(flatten)]
         common: PersonCommonArgs,
     },
+    /// Permanently retire a human identity.
     Delete {
+        /// Account handle or address to delete.
         user: String,
+        #[command(flatten)]
         common: PersonCommonArgs,
     },
-}
-
-fn parse_common_flag(
-    flag: &str,
-    val: String,
-    common: &mut PersonCommonArgs,
-) -> Result<bool> {
-    match flag {
-        "--config" => common.config = Some(PathBuf::from(val)),
-        "--domain" | "--site-id" => common.site_id = Some(val),
-        "--state-dir" => common.state_dir = Some(PathBuf::from(val)),
-        "--database-url" => common.database_url = Some(val),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-pub(crate) fn parse_person(items: &[String]) -> Result<CliCommand> {
-    let Some(sub) = items.first() else {
-        bail!(
-            "Missing `chobits person` subcommand (expected `list`, `login`, `admin`, `archive`, `unarchive`, or `delete`)."
-        );
-    };
-    if matches!(sub.as_str(), "-h" | "--help" | "help") {
-        return Ok(CliCommand::Help);
-    }
-
-    match sub.as_str() {
-        "list" => {
-            let mut args = PersonListArgs::default();
-            let mut idx = 1usize;
-            while idx < items.len() {
-                let arg = &items[idx];
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::Help),
-                    "--all" => args.all = true,
-                    "--system" => args.common.system = true,
-                    "--json" => args.common.json = true,
-                    _ if flag_matches(arg, "--config")
-                        || flag_matches(arg, "--domain")
-                        || flag_matches(arg, "--site-id")
-                        || flag_matches(arg, "--state-dir")
-                        || flag_matches(arg, "--database-url") =>
-                    {
-                        let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                            unreachable!();
-                        };
-                        parse_common_flag(&flag, val, &mut args.common)?;
-                    }
-                    other => bail!("Unknown option '{other}' for `chobits person list`."),
-                }
-                idx += 1;
-            }
-            Ok(CliCommand::Person(PersonCommand::List(args)))
-        }
-        "login" => {
-            let mut args = PersonLoginArgs::default();
-            let mut idx = 1usize;
-            while idx < items.len() {
-                let arg = &items[idx];
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::Help),
-                    "--admin" => args.admin = true,
-                    "--non-interactive" => args.non_interactive = true,
-                    "--system" => args.common.system = true,
-                    "--json" => args.common.json = true,
-                    _ if arg.starts_with("--") => {
-                        let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                            unreachable!();
-                        };
-                        if !parse_common_flag(&flag, val.clone(), &mut args.common)? {
-                            match flag.as_str() {
-                                "--issuer" => args.issuer = Some(val),
-                                "--subject" => args.subject = Some(val),
-                                "--name" => args.name = Some(val),
-                                "--display-name" => args.display_name = Some(val),
-                                other => {
-                                    bail!("Unknown option '{other}' for `chobits person login`.")
-                                }
-                            }
-                        }
-                    }
-                    other => bail!("Unexpected argument '{other}' for `chobits person login`."),
-                }
-                idx += 1;
-            }
-            Ok(CliCommand::Person(PersonCommand::Login(args)))
-        }
-        "admin" => {
-            let mut args = PersonAdminArgs::default();
-            let mut grant_opt: Option<Vec<String>> = None;
-            let mut revoke_opt: Option<Vec<String>> = None;
-            let mut idx = 1usize;
-            while idx < items.len() {
-                let arg = &items[idx];
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::Help),
-                    "--clear" => args.clear = true,
-                    "--non-interactive" => args.non_interactive = true,
-                    "--system" => args.common.system = true,
-                    "--json" => args.common.json = true,
-                    _ if arg.starts_with("--") => {
-                        let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                            unreachable!();
-                        };
-                        if !parse_common_flag(&flag, val.clone(), &mut args.common)? {
-                            match flag.as_str() {
-                                "--grant" => push_csv_values(&mut grant_opt, &val),
-                                "--revoke" => push_csv_values(&mut revoke_opt, &val),
-                                other => {
-                                    bail!("Unknown option '{other}' for `chobits person admin`.")
-                                }
-                            }
-                        }
-                    }
-                    pos => {
-                        for part in pos.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            args.users.push(part.to_owned());
-                        }
-                    }
-                }
-                idx += 1;
-            }
-            args.grant = grant_opt.unwrap_or_default();
-            args.revoke = revoke_opt.unwrap_or_default();
-            if !args.users.is_empty()
-                && (!args.grant.is_empty() || !args.revoke.is_empty() || args.clear)
-            {
-                bail!(
-                    "Do not mix positional <USER> arguments with --grant, --revoke, or --clear."
-                );
-            }
-            if args.clear && (!args.grant.is_empty() || !args.revoke.is_empty()) {
-                bail!("Do not mix --clear with --grant or --revoke.");
-            }
-            Ok(CliCommand::Person(PersonCommand::Admin(args)))
-        }
-        "archive" | "unarchive" | "delete" => {
-            let mut common = PersonCommonArgs::default();
-            let mut positionals = Vec::new();
-            let mut idx = 1usize;
-            while idx < items.len() {
-                let arg = &items[idx];
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::Help),
-                    "--system" => common.system = true,
-                    "--json" => common.json = true,
-                    _ if arg.starts_with("--") => {
-                        let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                            unreachable!();
-                        };
-                        if !parse_common_flag(&flag, val, &mut common)? {
-                            bail!("Unknown option '{flag}' for `chobits person {sub}`.");
-                        }
-                    }
-                    pos => positionals.push(pos.to_owned()),
-                }
-                idx += 1;
-            }
-            if positionals.len() != 1 {
-                bail!("Usage: chobits person {sub} <USER> [OPTIONS]");
-            }
-            let user = positionals.remove(0);
-            Ok(CliCommand::Person(match sub.as_str() {
-                "archive" => PersonCommand::Archive { user, common },
-                "unarchive" => PersonCommand::Unarchive { user, common },
-                "delete" => PersonCommand::Delete { user, common },
-                _ => unreachable!(),
-            }))
-        }
-        other => bail!(
-            "Unknown `chobits person` subcommand '{other}'. Expected `list`, `login`, `admin`, `archive`, `unarchive`, or `delete`."
-        ),
-    }
 }
 
 fn ensure_db_parent_dir(db_url: &str) -> Result<()> {
@@ -901,38 +776,49 @@ mod tests {
 
     #[test]
     fn person_parser_supports_all_subcommands() {
+        use crate::cli::{CliCommand, parse_args};
+        use std::ffi::OsString;
+        let parse = |args: &[&str]| {
+            let mut full = vec![OsString::from("chobits"), OsString::from("person")];
+            full.extend(args.iter().map(OsString::from));
+            parse_args(full)
+        };
         assert!(matches!(
-            parse_person(&["list".into(), "--all".into(), "--json".into()]).unwrap(),
+            parse(&["list", "--all", "--json"]).unwrap(),
             CliCommand::Person(PersonCommand::List(PersonListArgs { all: true, .. }))
         ));
         assert!(matches!(
-            parse_person(&[
-                "login".into(),
-                "--issuer=https://id.example.org".into(),
-                "--subject=sub-1".into(),
-                "--name=alice".into(),
-                "--admin".into(),
-                "--non-interactive".into(),
+            parse(&[
+                "login",
+                "--issuer=https://id.example.org",
+                "--subject=sub-1",
+                "--name=alice",
+                "--admin",
+                "--non-interactive",
             ])
             .unwrap(),
-            CliCommand::Person(PersonCommand::Login(PersonLoginArgs { admin: true, non_interactive: true, .. }))
+            CliCommand::Person(PersonCommand::Login(PersonLoginArgs {
+                admin: true,
+                non_interactive: true,
+                ..
+            }))
         ));
         assert!(matches!(
-            parse_person(&["admin".into(), "--grant".into(), "alice".into(), "--revoke=bob".into()]).unwrap(),
+            parse(&["admin", "--grant", "alice", "--revoke=bob"]).unwrap(),
             CliCommand::Person(PersonCommand::Admin(PersonAdminArgs { .. }))
         ));
-        assert!(parse_person(&["admin".into(), "alice".into(), "--grant".into(), "bob".into()]).is_err());
-        assert!(parse_person(&["admin".into(), "--clear".into(), "--grant".into(), "bob".into()]).is_err());
+        assert!(parse(&["admin", "alice", "--grant", "bob"]).is_err());
+        assert!(parse(&["admin", "--clear", "--grant", "bob"]).is_err());
         assert!(matches!(
-            parse_person(&["archive".into(), "alice".into()]).unwrap(),
+            parse(&["archive", "alice"]).unwrap(),
             CliCommand::Person(PersonCommand::Archive { .. })
         ));
         assert!(matches!(
-            parse_person(&["unarchive".into(), "alice".into()]).unwrap(),
+            parse(&["unarchive", "alice"]).unwrap(),
             CliCommand::Person(PersonCommand::Unarchive { .. })
         ));
         assert!(matches!(
-            parse_person(&["delete".into(), "alice".into()]).unwrap(),
+            parse(&["delete", "alice"]).unwrap(),
             CliCommand::Person(PersonCommand::Delete { .. })
         ));
     }

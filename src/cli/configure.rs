@@ -1,236 +1,50 @@
-//! `chobits configure`: interactive/scripted wizard for server bring-up settings.
+//! `chobits configure`: interactive/scripted bootstrap wizard for server settings.
 //!
-//! Edits server settings while preserving worker harness configuration.
+//! Accepts lean bootstrap flags plus repeatable `--set <EXPR>` mutations backed by the
+//! `chobits_config` schema engine, and preserves existing worker harness configuration.
 
-use super::{
-    CliCommand, flag_matches, load_raw_settings_for_edit, non_empty, prompt_bool, prompt_value,
-    push_csv_values, push_path_list_values, take_flag_value, write_validated_settings,
-};
+use super::config::load_document_for_edit;
+use super::{non_empty, prompt_bool, prompt_value, write_config_document};
 use crate::config::{
-    Settings, detect_default_site_domain, detect_site_features, parse_trusted_proxy_net,
+    detect_default_site_domain, detect_site_features, parse_trusted_proxy_net,
     resolve_configure_defaults,
 };
 use crate::federation::types::normalize_permission;
 use crate::supervisor::find_executable;
 use anyhow::{Context, Result, bail};
+use chobits_config::{
+    BlobBackend, BlobsConfig, ConfigDocument, ConfigOp, FederationConfig, PathsConfig, Permission,
+    SandboxConfig, SiteConfig, SpiffeConfig, StudioConfig, WorkerApiConfig, WorkerSection,
+    apply_mutations, parse_expr,
+};
+use clap::Args;
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct ConfigureArgs {
-    // Target / mode
+    /// Target JSON config file path.
+    #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Use system paths (/etc/chobits/config.json, /var/lib/chobits, /run/chobits).
+    #[arg(long)]
     pub system: bool,
-    pub non_interactive: bool,
-    pub print: bool,
-
-    // Site identity & paths
+    /// Site ID used in addresses.
+    #[arg(long, alias = "domain")]
     pub site_id: Option<String>,
-    pub description: Option<String>,
-    pub state_dir: Option<PathBuf>,
-    pub runtime_dir: Option<PathBuf>,
-    pub workspaces_dir: Option<PathBuf>,
-    pub database_url: Option<String>,
-    pub studio_dist: Option<PathBuf>,
-    pub secrets_key_file: Option<PathBuf>,
-    pub max_agent_hop_depth: Option<u32>,
-    pub default_worker_permission: Option<String>,
-
-    // HTTP / sockets
-    pub listen: Option<String>,
-    pub allow_non_loopback: Option<bool>,
-    pub public_url: Option<String>,
-    pub proxy_listen: Option<String>,
-    pub trusted_proxies: Option<Vec<String>>,
-    pub clear_trusted_proxies: bool,
-    pub proxy_socket: Option<PathBuf>,
-    pub enable_proxy_socket: Option<bool>,
-    pub admin_socket: Option<PathBuf>,
-    pub enable_admin_socket: Option<bool>,
-    pub peer_listen: Option<String>,
-    pub max_body_bytes: Option<usize>,
-
-    // Worker auth & runtime (no harness entries)
-    pub worker_token_file: Option<PathBuf>,
+    /// Create a private worker-token file beside the config or at `worker.token_file`.
+    #[arg(long)]
     pub generate_worker_token: bool,
-    pub worker_heartbeat_ms: Option<u64>,
-    pub worker_poll_ms: Option<u64>,
-    pub worker_max_concurrency: Option<usize>,
-    pub worker_max_warm_sessions: Option<usize>,
-    pub worker_session_idle_ttl_secs: Option<u64>,
-
-    // Sandbox
-    pub bwrap_bin: Option<String>,
-    pub sandbox_mask_paths: Option<Vec<PathBuf>>,
-    pub harness_state_dirs: Option<Vec<PathBuf>>,
-
-    // Blob storage
-    pub storage_backend: Option<String>,
-    pub storage_root: Option<PathBuf>,
-    pub s3_bucket: Option<String>,
-    pub s3_prefix: Option<String>,
-    pub s3_region: Option<String>,
-    pub s3_endpoint: Option<String>,
-    pub max_blob_bytes: Option<u64>,
-
-    // Federation / SPIFFE / Directory
-    pub directory_url: Option<String>,
-    pub directory_spiffe_path: Option<String>,
-    pub allow_loopback_peers: Option<bool>,
-    pub spiffe_socket: Option<String>,
-    pub spiffe_trust_domains: Option<Vec<String>>,
-    pub spiffe_auto_accept_peers: Option<Vec<String>>,
-    pub spiffe_peers: Option<Vec<String>>,
-    pub tls_cert: Option<String>,
-    pub tls_key: Option<String>,
-    pub tls_bundle: Option<String>,
-    pub directory_listen: Option<String>,
-    pub directory_db_path: Option<String>,
-    pub directory_require_spiffe_read: Option<bool>,
-
-    // Logging
-    pub log_filter: Option<String>,
-}
-
-fn parse_num<T: std::str::FromStr>(flag: &str, val: &str) -> Result<T>
-where
-    T::Err: std::fmt::Display,
-{
-    val.trim()
-        .parse::<T>()
-        .map_err(|e| anyhow::anyhow!("Invalid value '{val}' for {flag}: {e}"))
-}
-
-pub(crate) fn parse_configure(items: &[String]) -> Result<CliCommand> {
-    let mut parsed = ConfigureArgs::default();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            "-V" | "--version" => return Ok(CliCommand::Version),
-            "--system" => parsed.system = true,
-            "--non-interactive" => parsed.non_interactive = true,
-            "--print" => parsed.print = true,
-            "--allow-non-loopback" => parsed.allow_non_loopback = Some(true),
-            "--no-allow-non-loopback" => parsed.allow_non_loopback = Some(false),
-            "--clear-trusted-proxies" => parsed.clear_trusted_proxies = true,
-            "--enable-proxy-socket" => parsed.enable_proxy_socket = Some(true),
-            "--no-proxy-socket" => parsed.enable_proxy_socket = Some(false),
-            "--enable-admin-socket" => parsed.enable_admin_socket = Some(true),
-            "--no-admin-socket" => parsed.enable_admin_socket = Some(false),
-            "--generate-worker-token" => parsed.generate_worker_token = true,
-            "--allow-loopback-peers" => parsed.allow_loopback_peers = Some(true),
-            "--no-allow-loopback-peers" => parsed.allow_loopback_peers = Some(false),
-            "--require-spiffe-peers" => {}
-            "--no-require-spiffe-peers" => bail!("Peer authentication is required"),
-            "--directory-require-spiffe-read" => parsed.directory_require_spiffe_read = Some(true),
-            "--no-directory-require-spiffe-read" => {
-                parsed.directory_require_spiffe_read = Some(false)
-            }
-            _ if flag_matches(arg, "--admin") => {
-                bail!(
-                    "`--admin` was removed from `chobits configure`. Use `chobits person admin` instead."
-                );
-            }
-            _ if flag_matches(arg, "--codex-wrapper")
-                || flag_matches(arg, "--codex-bin")
-                || flag_matches(arg, "--omp-wrapper")
-                || flag_matches(arg, "--omp-bin")
-                || flag_matches(arg, "--agy-wrapper")
-                || flag_matches(arg, "--agy-bin")
-                || flag_matches(arg, "--claude-wrapper")
-                || flag_matches(arg, "--claude-bin") =>
-            {
-                bail!(
-                    "Harness option '{arg}' was removed from `chobits configure`. Use `chobits harness` instead."
-                );
-            }
-            _ if arg.starts_with("--") => {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--config" => parsed.config = Some(PathBuf::from(val)),
-                    "--domain" | "--site-id" => parsed.site_id = Some(val),
-                    "--description" => parsed.description = Some(val),
-                    "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
-                    "--runtime-dir" => parsed.runtime_dir = Some(PathBuf::from(val)),
-                    "--workspaces-dir" => parsed.workspaces_dir = Some(PathBuf::from(val)),
-                    "--database-path" | "--database-url" => parsed.database_url = Some(val),
-                    "--studio-assets-dir" | "--studio-dist" => {
-                        parsed.studio_dist = Some(PathBuf::from(val))
-                    }
-                    "--secrets-key-file" => parsed.secrets_key_file = Some(PathBuf::from(val)),
-                    "--max-agent-hop-depth" => {
-                        parsed.max_agent_hop_depth = Some(parse_num(&flag, &val)?)
-                    }
-                    "--max-worker-permission" | "--default-worker-permission" => {
-                        parsed.default_worker_permission = Some(val)
-                    }
-                    "--worker-listen" | "--listen" => parsed.listen = Some(val),
-                    "--advertised-url" | "--public-url" => parsed.public_url = Some(val),
-                    "--studio-listen" | "--proxy-listen" => parsed.proxy_listen = Some(val),
-                    "--trusted-proxy" => push_csv_values(&mut parsed.trusted_proxies, &val),
-                    "--proxy-socket" => parsed.proxy_socket = Some(PathBuf::from(val)),
-                    "--admin-socket" => parsed.admin_socket = Some(PathBuf::from(val)),
-                    "--peer-listen" => parsed.peer_listen = Some(val),
-                    "--max-request-bytes" | "--max-body-bytes" => {
-                        parsed.max_body_bytes = Some(parse_num(&flag, &val)?)
-                    }
-                    "--worker-token-file" => parsed.worker_token_file = Some(PathBuf::from(val)),
-                    "--worker-heartbeat-ms" => {
-                        parsed.worker_heartbeat_ms = Some(parse_num(&flag, &val)?)
-                    }
-                    "--worker-poll-ms" => parsed.worker_poll_ms = Some(parse_num(&flag, &val)?),
-                    "--worker-max-concurrency" => {
-                        parsed.worker_max_concurrency = Some(parse_num(&flag, &val)?)
-                    }
-                    "--max-idle-sessions" | "--worker-max-warm-sessions" => {
-                        parsed.worker_max_warm_sessions = Some(parse_num(&flag, &val)?)
-                    }
-                    "--idle-session-timeout-secs" | "--worker-session-idle-ttl-secs" => {
-                        parsed.worker_session_idle_ttl_secs = Some(parse_num(&flag, &val)?)
-                    }
-                    "--bwrap-bin" => parsed.bwrap_bin = Some(val),
-                    "--sandbox-mask-path" => {
-                        push_path_list_values(&mut parsed.sandbox_mask_paths, &val)
-                    }
-                    "--harness-state-dir" => {
-                        push_path_list_values(&mut parsed.harness_state_dirs, &val)
-                    }
-                    "--storage-backend" => parsed.storage_backend = Some(val),
-                    "--storage-root" => parsed.storage_root = Some(PathBuf::from(val)),
-                    "--s3-bucket" => parsed.s3_bucket = Some(val),
-                    "--s3-prefix" => parsed.s3_prefix = Some(val),
-                    "--s3-region" => parsed.s3_region = Some(val),
-                    "--s3-endpoint" => parsed.s3_endpoint = Some(val),
-                    "--max-blob-bytes" => parsed.max_blob_bytes = Some(parse_num(&flag, &val)?),
-                    "--directory-url" => parsed.directory_url = Some(val),
-                    "--directory-spiffe-path" => parsed.directory_spiffe_path = Some(val),
-                    "--spiffe-socket" => parsed.spiffe_socket = Some(val),
-                    "--spiffe-trust-domain" => {
-                        push_csv_values(&mut parsed.spiffe_trust_domains, &val)
-                    }
-                    "--spiffe-auto-accept-peer" => {
-                        push_csv_values(&mut parsed.spiffe_auto_accept_peers, &val)
-                    }
-                    "--spiffe-peer" => push_csv_values(&mut parsed.spiffe_peers, &val),
-                    "--tls-cert" => parsed.tls_cert = Some(val),
-                    "--tls-key" => parsed.tls_key = Some(val),
-                    "--tls-bundle" => parsed.tls_bundle = Some(val),
-                    "--directory-listen" => parsed.directory_listen = Some(val),
-                    "--directory-db-path" => parsed.directory_db_path = Some(val),
-                    "--log-filter" => parsed.log_filter = Some(val),
-                    other => bail!("Unknown option '{other}' for `chobits configure`."),
-                }
-            }
-            other => bail!("Unknown option '{other}' for `chobits configure`."),
-        }
-        idx += 1;
-    }
-    Ok(CliCommand::Configure(parsed))
+    /// Run without interactive prompts.
+    #[arg(long)]
+    pub non_interactive: bool,
+    /// Print generated config to stdout.
+    #[arg(long)]
+    pub print: bool,
+    /// Apply a config mutation (`key=val`, `+list.key=item`, `-list.key=item`); repeatable.
+    #[arg(long = "set", value_name = "EXPR", allow_hyphen_values = true)]
+    pub sets: Vec<String>,
 }
 
 fn valid_site_domain(clean: &str) -> bool {
@@ -241,13 +55,22 @@ fn valid_site_domain(clean: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-fn opt_path_non_empty(p: PathBuf) -> Option<PathBuf> {
-    let s = p.to_string_lossy();
-    if s.trim().is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(s.trim()))
+fn parse_perm(raw: &str) -> Result<Permission> {
+    match normalize_permission(raw)? {
+        Some("read-only") => Ok(Permission::ReadOnly),
+        Some("workspace-write") => Ok(Permission::WorkspaceWrite),
+        Some("full-access") => Ok(Permission::FullAccess),
+        other => bail!("Invalid permission '{other:?}'"),
     }
+}
+
+fn parse_num<T: std::str::FromStr>(label: &str, val: &str) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    val.trim()
+        .parse::<T>()
+        .map_err(|e| anyhow::anyhow!("Invalid value '{val}' for {label}: {e}"))
 }
 
 fn split_csv_opt(raw: &str) -> Option<Vec<String>> {
@@ -281,257 +104,17 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn apply_flags(settings: &mut Settings, args: &ConfigureArgs) -> Result<()> {
-    if let Some(ref id) = args.site_id {
-        let clean = id.trim();
-        if !valid_site_domain(clean) {
-            bail!(
-                "Invalid site domain '{id}'; expected 1..=128 lowercase ASCII [a-z0-9._-] such as team.example.com."
-            );
-        }
-        settings.site.id = Some(clean.to_owned());
-    }
-    if let Some(ref desc) = args.description {
-        settings.site.description = non_empty(Some(desc.clone()));
-    }
-    if let Some(ref dir) = args.state_dir {
-        settings.site.state_dir = opt_path_non_empty(dir.clone());
-    }
-    if let Some(ref dir) = args.runtime_dir {
-        settings.site.runtime_dir = opt_path_non_empty(dir.clone());
-    }
-    if let Some(ref dir) = args.workspaces_dir {
-        settings.site.workspaces_dir = opt_path_non_empty(dir.clone());
-    }
-    if let Some(ref url) = args.database_url {
-        settings.site.database_url = non_empty(Some(url.clone()));
-    }
-    if let Some(ref dist) = args.studio_dist {
-        settings.site.studio_dist = opt_path_non_empty(dist.clone());
-    }
-    if let Some(ref key_file) = args.secrets_key_file {
-        settings.site.secrets_key_file = opt_path_non_empty(key_file.clone());
-    }
-    if let Some(hop) = args.max_agent_hop_depth {
-        if !(1..=256).contains(&hop) {
-            bail!("--max-agent-hop-depth must be within 1..=256 (got {hop})");
-        }
-        settings.site.studio.max_agent_hop_depth = Some(hop);
-    }
-    if let Some(ref perm) = args.default_worker_permission {
-        match non_empty(Some(perm.clone())) {
-            Some(p) => {
-                let norm = normalize_permission(&p)
-                    .map_err(|e| anyhow::anyhow!("Invalid --default-worker-permission: {e}"))?;
-                settings.site.default_worker_permission = norm.map(str::to_owned);
-            }
-            None => settings.site.default_worker_permission = None,
-        }
-    }
-
-    // HTTP / sockets
-    if let Some(ref addr) = args.listen {
-        addr.trim()
-            .parse::<SocketAddr>()
-            .with_context(|| format!("Invalid --listen address '{addr}'"))?;
-        settings.site.http.listen_addr = Some(addr.trim().to_owned());
-    }
-    if let Some(allow) = args.allow_non_loopback {
-        settings.site.http.allow_non_loopback = Some(allow);
-    }
-    if let Some(ref url) = args.public_url {
-        settings.site.http.public_url = non_empty(Some(url.clone()));
-    }
-    if let Some(ref addr) = args.proxy_listen {
-        match non_empty(Some(addr.clone())) {
-            Some(clean) => {
-                clean
-                    .parse::<SocketAddr>()
-                    .with_context(|| format!("Invalid --proxy-listen address '{clean}'"))?;
-                settings.site.http.proxy_listen_addr = Some(clean);
-            }
-            None => {
-                settings.site.http.proxy_listen_addr = None;
-                settings.site.http.trusted_proxies = None;
-            }
-        }
-    }
-    if args.clear_trusted_proxies {
-        settings.site.http.trusted_proxies = None;
-    } else if let Some(ref proxies) = args.trusted_proxies {
-        for p in proxies {
-            let _ = parse_trusted_proxy_net(p)?;
-        }
-        settings.site.http.trusted_proxies = Some(proxies.clone());
-    }
-    if let Some(ref sock) = args.proxy_socket {
-        settings.site.http.proxy_socket = opt_path_non_empty(sock.clone());
-        settings.site.http.enable_proxy_socket = Some(true);
-    }
-    if let Some(enable) = args.enable_proxy_socket {
-        settings.site.http.enable_proxy_socket = Some(enable);
-    }
-    if let Some(ref sock) = args.admin_socket {
-        settings.site.http.admin_socket = opt_path_non_empty(sock.clone());
-        settings.site.http.enable_admin_socket = Some(true);
-    }
-    if let Some(enable) = args.enable_admin_socket {
-        settings.site.http.enable_admin_socket = Some(enable);
-    }
-    if let Some(ref addr) = args.peer_listen {
-        match non_empty(Some(addr.clone())) {
-            Some(clean) => {
-                clean
-                    .parse::<SocketAddr>()
-                    .with_context(|| format!("Invalid --peer-listen address '{clean}'"))?;
-                settings.site.http.peer_listen_addr = Some(clean);
-            }
-            None => settings.site.http.peer_listen_addr = None,
-        }
-    }
-    if let Some(max_body) = args.max_body_bytes {
-        settings.site.http.max_body_bytes = Some(max_body);
-    }
-
-    // Worker auth & runtime (strictly preserves worker.{codex,agy,omp,claude})
-    if let Some(ref tf) = args.worker_token_file {
-        settings.worker.token_file = opt_path_non_empty(tf.clone());
-        if settings.worker.token_file.is_some() {
-            settings.worker.token = None;
-        }
-    }
-    if let Some(ms) = args.worker_heartbeat_ms {
-        settings.worker.heartbeat_interval_ms = Some(ms);
-    }
-    if let Some(ms) = args.worker_poll_ms {
-        settings.worker.poll_interval_ms = Some(ms);
-    }
-    if let Some(n) = args.worker_max_concurrency {
-        settings.worker.max_concurrency = Some(n);
-    }
-    if let Some(n) = args.worker_max_warm_sessions {
-        settings.worker.max_warm_sessions = Some(n);
-    }
-    if let Some(s) = args.worker_session_idle_ttl_secs {
-        settings.worker.session_idle_ttl_secs = Some(s);
-    }
-
-    // Sandbox
-    if let Some(ref bin) = args.bwrap_bin {
-        settings.sandbox.bwrap_bin = non_empty(Some(bin.clone()));
-    }
-    if let Some(ref paths) = args.sandbox_mask_paths {
-        settings.sandbox.mask_paths = (!paths.is_empty()).then(|| paths.clone());
-    }
-    if let Some(ref dirs) = args.harness_state_dirs {
-        settings.sandbox.harness_state_dirs = (!dirs.is_empty()).then(|| dirs.clone());
-    }
-
-    // Blob storage
-    if let Some(ref backend) = args.storage_backend {
-        let lower = backend.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "fs" | "filesystem" | "s3" | "memory" => {
-                settings.site.storage.backend = Some(lower);
-            }
-            other => {
-                bail!("Invalid --storage-backend '{other}' (expected 'fs', 's3', or 'memory')")
-            }
-        }
-    }
-    if let Some(ref root) = args.storage_root {
-        settings.site.storage.root = opt_path_non_empty(root.clone());
-    }
-    if let Some(ref v) = args.s3_bucket {
-        settings.site.storage.bucket = non_empty(Some(v.clone()));
-    }
-    if let Some(ref v) = args.s3_prefix {
-        settings.site.storage.prefix = non_empty(Some(v.clone()));
-    }
-    if let Some(ref v) = args.s3_region {
-        settings.site.storage.region = non_empty(Some(v.clone()));
-    }
-    if let Some(ref v) = args.s3_endpoint {
-        settings.site.storage.endpoint = non_empty(Some(v.clone()));
-    }
-    if let Some(max_blob) = args.max_blob_bytes {
-        settings.site.storage.max_blob_bytes = Some(max_blob);
-    }
-
-    // Federation / SPIFFE / Directory
-    if let Some(ref url) = args.directory_url {
-        settings.site.directory_url = non_empty(Some(url.clone()));
-    }
-    if let Some(ref p) = args.directory_spiffe_path {
-        settings.site.directory_spiffe_path = non_empty(Some(p.clone()));
-    }
-    if let Some(v) = args.allow_loopback_peers {
-        settings.site.allow_loopback_peers = Some(v);
-    }
-    if let Some(ref s) = args.spiffe_socket {
-        settings.spiffe.socket = non_empty(Some(s.clone()));
-    }
-    if let Some(ref list) = args.spiffe_trust_domains {
-        settings.spiffe.trust_domains = (!list.is_empty()).then(|| list.clone());
-    }
-    if let Some(ref list) = args.spiffe_auto_accept_peers {
-        settings.spiffe.auto_accept_peers = (!list.is_empty()).then(|| list.clone());
-    }
-    if let Some(ref list) = args.spiffe_peers {
-        settings.spiffe.peers = (!list.is_empty()).then(|| list.clone());
-    }
-    if let Some(ref p) = args.tls_cert {
-        settings.spiffe.tls.cert = non_empty(Some(p.clone()));
-    }
-    if let Some(ref p) = args.tls_key {
-        settings.spiffe.tls.key = non_empty(Some(p.clone()));
-    }
-    if let Some(ref p) = args.tls_bundle {
-        settings.spiffe.tls.bundle = non_empty(Some(p.clone()));
-    }
-    if let Some(ref addr) = args.directory_listen {
-        match non_empty(Some(addr.clone())) {
-            Some(clean) => {
-                clean
-                    .parse::<SocketAddr>()
-                    .with_context(|| format!("Invalid --directory-listen address '{clean}'"))?;
-                settings.directory.listen_addr = Some(clean);
-            }
-            None => settings.directory.listen_addr = None,
-        }
-    }
-    if let Some(ref p) = args.directory_db_path {
-        settings.directory.database_path = non_empty(Some(p.clone()));
-    }
-    if let Some(v) = args.directory_require_spiffe_read {
-        settings.directory.require_spiffe_read = Some(v);
-    }
-
-    // Logging
-    if let Some(ref filter) = args.log_filter {
-        settings.logging.filter = non_empty(Some(filter.clone()));
-    }
-    Ok(())
-}
-
-fn existing_harness_names(settings: &Settings) -> Vec<String> {
-    settings
-        .site
-        .workers
-        .entries
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter(|e| e.enabled.unwrap_or(true))
-        .map(|e| {
-            e.harness
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| e.name.trim())
-                .to_owned()
+fn existing_harness_names(doc: &ConfigDocument) -> Vec<String> {
+    doc.worker
+        .as_ref()
+        .and_then(|w| w.harnesses.as_ref())
+        .map(|map| {
+            map.iter()
+                .filter(|(_, h)| h.managed.unwrap_or(false))
+                .map(|(name, _)| name.clone())
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 pub fn run_configure(
@@ -542,10 +125,10 @@ pub fn run_configure(
     let defaults = resolve_configure_defaults(args.config.as_deref(), args.system);
     let target_path = defaults.config_path;
     let existed = target_path.is_file();
-    let mut settings = load_raw_settings_for_edit(&target_path)?.unwrap_or_default();
+    let mut doc = load_document_for_edit(&target_path)?.unwrap_or_default();
 
     let detected_bwrap = find_executable("bwrap", &[]);
-    let preview_features = detect_site_features(existing_harness_names(&settings));
+    let preview_features = detect_site_features(existing_harness_names(&doc));
 
     writeln!(writer, "Chobits server configuration wizard")?;
     writeln!(
@@ -574,26 +157,63 @@ pub fn run_configure(
             .unwrap_or_else(|| "not found".into()),
     )?;
 
-    apply_flags(&mut settings, &args)?;
-
-    // Resolve default site domain / paths if not already set.
-    let explicit_domain = non_empty(settings.site.id.clone())
-        .or_else(|| non_empty(std::env::var("CHOBITS_SITE_DOMAIN").ok()))
-        .or_else(|| non_empty(std::env::var("CHOBITS_SITE_ID").ok()));
-    if args.non_interactive {
-        let domain = explicit_domain.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Site domain is required in non-interactive mode (pass `--domain <DOMAIN>`)"
-            )
-        })?;
-        if !valid_site_domain(&domain) {
+    // Build initial mutation batch from --site-id and --set expressions so interdependent
+    // keys (e.g. studio listen_addr + trusted_proxies, or blobs backend=s3 + bucket) validate together.
+    let mut ops: Vec<ConfigOp> = Vec::new();
+    if let Some(ref id) = args.site_id {
+        let clean = id.trim();
+        if !valid_site_domain(clean) {
             bail!(
-                "Invalid site domain '{domain}'; expected 1..=128 lowercase ASCII [a-z0-9._-] such as team.example.com."
+                "Invalid site domain '{id}'; expected 1..=128 lowercase ASCII [a-z0-9._-] such as team.example.com."
             );
         }
-        settings.site.id = Some(domain);
+        ops.push(ConfigOp::Set {
+            key: "site.id".into(),
+            value: clean.to_owned(),
+            raw_json: false,
+        });
+    }
+    for expr in &args.sets {
+        ops.push(parse_expr(expr)?);
+    }
+
+    if args.non_interactive {
+        let has_site_id = ops.iter().any(|op| {
+            matches!(op, ConfigOp::Set { key, .. } if key == "site.id")
+        }) || doc.site.as_ref().is_some_and(|s| !s.id.is_empty());
+        if !has_site_id {
+            let env_domain = non_empty(std::env::var("CHOBITS_SITE_DOMAIN").ok())
+                .or_else(|| non_empty(std::env::var("CHOBITS_SITE_ID").ok()));
+            let Some(domain) = env_domain else {
+                bail!(
+                    "Site domain is required in non-interactive mode (pass `--site-id <DOMAIN>`)"
+                );
+            };
+            if !valid_site_domain(&domain) {
+                bail!(
+                    "Invalid site domain '{domain}'; expected 1..=128 lowercase ASCII [a-z0-9._-] such as team.example.com."
+                );
+            }
+            ops.insert(
+                0,
+                ConfigOp::Set {
+                    key: "site.id".into(),
+                    value: domain,
+                    raw_json: false,
+                },
+            );
+        }
+        if !ops.is_empty() {
+            doc = apply_mutations(&doc, &ops)?;
+        }
     } else {
-        let initial_domain = explicit_domain
+        if !ops.is_empty() {
+            doc = apply_mutations(&doc, &ops)?;
+        }
+        let site = doc.site.get_or_insert_with(SiteConfig::default);
+        let initial_domain = non_empty(Some(site.id.clone()))
+            .or_else(|| non_empty(std::env::var("CHOBITS_SITE_DOMAIN").ok()))
+            .or_else(|| non_empty(std::env::var("CHOBITS_SITE_ID").ok()))
             .or_else(detect_default_site_domain)
             .unwrap_or_default();
         loop {
@@ -605,7 +225,7 @@ pub fn run_configure(
             )?;
             let clean = candidate.trim();
             if valid_site_domain(clean) {
-                settings.site.id = Some(clean.to_owned());
+                site.id = clean.to_owned();
                 break;
             }
             writeln!(
@@ -614,99 +234,88 @@ pub fn run_configure(
             )?;
         }
 
-        let desc_default = settings.site.description.clone().unwrap_or_default();
-        settings.site.description = non_empty(Some(prompt_value(
+        let desc_default = site.description.clone().unwrap_or_default();
+        site.description = non_empty(Some(prompt_value(
             reader,
             writer,
             "Site description (e.g. EDA software, KVM testing)",
             &desc_default,
         )?));
 
-        let prev_state = settings
-            .site
+        let paths = doc.paths.get_or_insert_with(PathsConfig::default);
+        let prev_state = paths
             .state_dir
             .clone()
-            .unwrap_or_else(|| defaults.state_dir.clone());
-        let state_raw = prompt_value(
-            reader,
-            writer,
-            "State directory",
-            &prev_state.to_string_lossy(),
-        )?;
-        let next_state = PathBuf::from(state_raw.trim());
+            .unwrap_or_else(|| defaults.state_dir.to_string_lossy().into_owned());
+        let state_raw = prompt_value(reader, writer, "State directory", &prev_state)?;
+        let next_state = state_raw.trim().to_owned();
         let state_changed = next_state != prev_state;
-        settings.site.state_dir = Some(next_state.clone());
+        paths.state_dir = Some(next_state.clone());
 
-        let prev_runtime = settings.site.runtime_dir.clone().unwrap_or_else(|| {
+        let prev_runtime = paths.runtime_dir.clone().unwrap_or_else(|| {
             if defaults.is_system {
-                defaults.runtime_dir.clone()
+                defaults.runtime_dir.to_string_lossy().into_owned()
             } else if state_changed {
-                next_state.join("run")
+                PathBuf::from(&next_state)
+                    .join("run")
+                    .to_string_lossy()
+                    .into_owned()
             } else {
-                defaults.runtime_dir.clone()
+                defaults.runtime_dir.to_string_lossy().into_owned()
             }
         });
         let runtime_raw = prompt_value(
             reader,
             writer,
             "Runtime directory (sockets & ephemeral state)",
-            &prev_runtime.to_string_lossy(),
+            &prev_runtime,
         )?;
-        settings.site.runtime_dir = Some(PathBuf::from(runtime_raw.trim()));
+        paths.runtime_dir = Some(runtime_raw.trim().to_owned());
 
-        let prev_ws = settings
-            .site
+        let prev_ws = paths
             .workspaces_dir
             .clone()
             .filter(|_| !state_changed || existed)
-            .unwrap_or_else(|| next_state.join("workspaces"));
-        let ws_raw = prompt_value(
-            reader,
-            writer,
-            "Workspaces directory",
-            &prev_ws.to_string_lossy(),
-        )?;
-        settings.site.workspaces_dir = Some(PathBuf::from(ws_raw.trim()));
+            .unwrap_or_else(|| {
+                PathBuf::from(&next_state)
+                    .join("workspaces")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let ws_raw = prompt_value(reader, writer, "Workspaces directory", &prev_ws)?;
+        paths.workspaces_dir = Some(ws_raw.trim().to_owned());
 
-        let db_default = settings.site.database_url.clone().unwrap_or_default();
-        settings.site.database_url = non_empty(Some(prompt_value(
+        let db_default = site.database_path.clone().unwrap_or_default();
+        site.database_path = non_empty(Some(prompt_value(
             reader,
             writer,
             "SQLite database path (empty for <state_dir>/site.db)",
             &db_default,
         )?));
 
-        let studio_default = settings
-            .site
-            .studio_dist
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let studio_raw = prompt_value(
+        let studio_assets_default = site.studio_assets_dir.clone().unwrap_or_default();
+        site.studio_assets_dir = non_empty(Some(prompt_value(
             reader,
             writer,
             "Studio dist path (empty for default/env)",
-            &studio_default,
-        )?;
-        settings.site.studio_dist = non_empty(Some(studio_raw)).map(PathBuf::from);
+            &studio_assets_default,
+        )?));
 
-        let listen_default = settings
-            .site
-            .http
-            .listen_addr
-            .clone()
+        let api_default = site
+            .worker_api
+            .as_ref()
+            .and_then(|a| a.listen_addr.clone())
             .unwrap_or_else(|| "127.0.0.1:8787".into());
         loop {
             let candidate = prompt_value(
                 reader,
                 writer,
                 "Worker/agent HTTP listen address",
-                &listen_default,
+                &api_default,
             )?;
             if let Ok(addr) = candidate.parse::<SocketAddr>() {
-                if !addr.ip().is_loopback()
-                    && !settings.site.http.allow_non_loopback.unwrap_or(false)
-                {
+                let api = site.worker_api.get_or_insert_with(WorkerApiConfig::default);
+                if !addr.ip().is_loopback() && !api.allow_non_loopback.unwrap_or(false) {
                     if !prompt_bool(
                         reader,
                         writer,
@@ -715,9 +324,9 @@ pub fn run_configure(
                     )? {
                         bail!("Choose a loopback address or explicitly allow a non-loopback bind");
                     }
-                    settings.site.http.allow_non_loopback = Some(true);
+                    api.allow_non_loopback = Some(true);
                 }
-                settings.site.http.listen_addr = Some(candidate);
+                api.listen_addr = Some(candidate);
                 break;
             }
             writeln!(
@@ -726,36 +335,36 @@ pub fn run_configure(
             )?;
         }
 
+        let current_studio = site.studio.as_ref().and_then(|o| o.as_ref());
+        let enable_px_sock_default = match &site.studio {
+            None => true,
+            Some(None) => false,
+            Some(Some(st)) => st.socket_path.is_some(),
+        };
         let enable_px_sock = prompt_bool(
             reader,
             writer,
             "Enable reverse-proxy Unix socket?",
-            settings.site.http.enable_proxy_socket.unwrap_or(true),
+            enable_px_sock_default,
         )?;
-        settings.site.http.enable_proxy_socket = Some(enable_px_sock);
+        let mut px_sock = None;
         if enable_px_sock {
-            let px_sock_default = settings
-                .site
-                .http
-                .proxy_socket
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
+            let px_sock_default = current_studio
+                .and_then(|st| st.socket_path.clone())
                 .unwrap_or_default();
-            let px_sock_raw = prompt_value(
+            px_sock = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "Reverse-proxy Unix socket path (empty for <runtime_dir>/proxy/http.sock)",
                 &px_sock_default,
-            )?;
-            settings.site.http.proxy_socket = non_empty(Some(px_sock_raw)).map(PathBuf::from);
+            )?));
         }
 
-        let px_listen_default = settings
-            .site
-            .http
-            .proxy_listen_addr
-            .clone()
+        let px_listen_default = current_studio
+            .and_then(|st| st.listen_addr.clone())
             .unwrap_or_default();
+        let mut px_listen = None;
+        let mut px_trusted = None;
         loop {
             let candidate = prompt_value(
                 reader,
@@ -765,17 +374,12 @@ pub fn run_configure(
             )?;
             let trimmed = candidate.trim();
             if trimmed.is_empty() {
-                settings.site.http.proxy_listen_addr = None;
-                settings.site.http.trusted_proxies = None;
                 break;
             }
             if trimmed.parse::<SocketAddr>().is_ok() {
-                settings.site.http.proxy_listen_addr = Some(trimmed.to_owned());
-                let trusted_default = settings
-                    .site
-                    .http
-                    .trusted_proxies
-                    .as_deref()
+                px_listen = Some(trimmed.to_owned());
+                let trusted_default = current_studio
+                    .and_then(|st| st.trusted_proxies.as_deref())
                     .map(|v| v.join(","))
                     .unwrap_or_default();
                 loop {
@@ -795,7 +399,7 @@ pub fn run_configure(
                         writeln!(writer, "{err}")?;
                         continue;
                     }
-                    settings.site.http.trusted_proxies = Some(list);
+                    px_trusted = Some(list);
                     break;
                 }
                 break;
@@ -806,35 +410,63 @@ pub fn run_configure(
             )?;
         }
 
+        site.studio = match (enable_px_sock, px_listen) {
+            (false, None) => Some(None),
+            (true, None) => px_sock.map(|socket_path| {
+                Some(StudioConfig {
+                    socket_path: Some(socket_path),
+                    listen_addr: None,
+                    trusted_proxies: None,
+                })
+            }),
+            (false, Some(listen_addr)) => Some(Some(StudioConfig {
+                socket_path: None,
+                listen_addr: Some(listen_addr),
+                trusted_proxies: px_trusted,
+            })),
+            (true, Some(listen_addr)) => {
+                let socket_path = px_sock.unwrap_or_else(|| {
+                    PathBuf::from(paths.runtime_dir.as_deref().unwrap_or("/run/chobits"))
+                        .join("proxy/http.sock")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                Some(Some(StudioConfig {
+                    socket_path: Some(socket_path),
+                    listen_addr: Some(listen_addr),
+                    trusted_proxies: px_trusted,
+                }))
+            }
+        };
+
+        let enable_admin_default = !matches!(site.admin_socket_path, Some(None));
         let enable_admin_sock = prompt_bool(
             reader,
             writer,
             "Enable console control Unix socket (admin.sock)?",
-            settings.site.http.enable_admin_socket.unwrap_or(true),
+            enable_admin_default,
         )?;
-        settings.site.http.enable_admin_socket = Some(enable_admin_sock);
         if enable_admin_sock {
-            let admin_sock_default = settings
-                .site
-                .http
-                .admin_socket
+            let admin_sock_default = site
+                .admin_socket_path
                 .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
+                .and_then(|o| o.clone())
                 .unwrap_or_default();
-            let admin_sock_raw = prompt_value(
+            site.admin_socket_path = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "Admin Unix socket path (empty for <runtime_dir>/admin.sock)",
                 &admin_sock_default,
-            )?;
-            settings.site.http.admin_socket = non_empty(Some(admin_sock_raw)).map(PathBuf::from);
+            )?))
+            .map(Some);
+        } else {
+            site.admin_socket_path = Some(None);
         }
 
-        let tf_default = settings
+        let tf_default = doc
             .worker
-            .token_file
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
+            .and_then(|w| w.token_file.clone())
             .unwrap_or_default();
         let tf_raw = prompt_value(
             reader,
@@ -842,118 +474,120 @@ pub fn run_configure(
             "Worker token file path (empty for environment or systemd credential)",
             &tf_default,
         )?;
-        if let Some(p) = non_empty(Some(tf_raw)).map(PathBuf::from) {
-            settings.worker.token_file = Some(p);
-            settings.worker.token = None;
-        } else {
-            settings.worker.token_file = None;
+        if let Some(p) = non_empty(Some(tf_raw)) {
+            doc.worker.get_or_insert_with(WorkerSection::default).token_file = Some(p);
+        } else if let Some(w) = doc.worker.as_mut() {
+            w.token_file = None;
         }
 
-        let perm_default = settings
-            .site
-            .default_worker_permission
-            .clone()
-            .unwrap_or_default();
+        let perm_default = site
+            .max_worker_permission
+            .map(Permission::as_str)
+            .unwrap_or("");
         loop {
             let p_raw = prompt_value(
                 reader,
                 writer,
                 "Maximum worker permission (read-only|workspace-write|full-access, default workspace-write)",
-                &perm_default,
+                perm_default,
             )?;
             let Some(clean) = non_empty(Some(p_raw)) else {
-                settings.site.default_worker_permission = None;
+                site.max_worker_permission = None;
                 break;
             };
-            match normalize_permission(&clean) {
-                Ok(norm) => {
-                    settings.site.default_worker_permission = norm.map(str::to_owned);
+            match parse_perm(&clean) {
+                Ok(p) => {
+                    site.max_worker_permission = Some(p);
                     break;
                 }
                 Err(e) => writeln!(writer, "Invalid permission: {e}")?,
             }
         }
 
-        let bwrap_default = settings.sandbox.bwrap_bin.clone().unwrap_or_default();
-        settings.sandbox.bwrap_bin = non_empty(Some(prompt_value(
+        let bwrap_default = doc
+            .worker
+            .as_ref()
+            .and_then(|w| w.sandbox.as_ref())
+            .and_then(|s| s.bubblewrap_binary.clone())
+            .unwrap_or_default();
+        if let Some(bin) = non_empty(Some(prompt_value(
             reader,
             writer,
             "Bubblewrap binary path (empty to auto-find or leave unset)",
             &bwrap_default,
-        )?));
+        )?)) {
+            doc.worker
+                .get_or_insert_with(WorkerSection::default)
+                .sandbox
+                .get_or_insert_with(SandboxConfig::default)
+                .bubblewrap_binary = Some(bin);
+        }
 
-        // Optional section 1: Blob storage
-        if prompt_bool(
-            reader,
-            writer,
-            "Configure blob storage?",
-            !settings.site.storage.is_empty(),
-        )? {
-            let backend_default = settings
-                .site
-                .storage
-                .backend
-                .clone()
-                .unwrap_or_else(|| "fs".into());
+        if prompt_bool(reader, writer, "Configure blob storage?", site.blobs.is_some())? {
+            let blobs = site.blobs.get_or_insert_with(BlobsConfig::default);
+            let backend_default = match blobs.backend.unwrap_or_default() {
+                BlobBackend::Fs => "fs",
+                BlobBackend::S3 => "s3",
+                BlobBackend::Memory => "memory",
+            };
             loop {
                 let b_raw = prompt_value(
                     reader,
                     writer,
                     "Storage backend (fs|s3|memory)",
-                    &backend_default,
+                    backend_default,
                 )?;
-                let lower = b_raw.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "fs" | "filesystem" | "s3" | "memory") {
-                    settings.site.storage.backend = Some(lower.clone());
-                    if lower == "fs" || lower == "filesystem" {
-                        let r_def = settings
-                            .site
-                            .storage
-                            .root
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        settings.site.storage.root = non_empty(Some(prompt_value(
+                match b_raw.trim().to_ascii_lowercase().as_str() {
+                    "fs" | "filesystem" => {
+                        blobs.backend = Some(BlobBackend::Fs);
+                        let r_def = blobs.root_dir.clone().unwrap_or_default();
+                        blobs.root_dir = non_empty(Some(prompt_value(
                             reader,
                             writer,
                             "Filesystem blob root (empty for <state_dir>/blobs)",
                             &r_def,
-                        )?))
-                        .map(PathBuf::from);
-                    } else if lower == "s3" {
+                        )?));
+                        break;
+                    }
+                    "s3" => {
+                        blobs.backend = Some(BlobBackend::S3);
+                        blobs.root_dir = None;
                         let def = |o: &Option<String>| o.clone().unwrap_or_default();
-                        settings.site.storage.bucket = non_empty(Some(prompt_value(
+                        blobs.bucket = non_empty(Some(prompt_value(
                             reader,
                             writer,
                             "S3 bucket",
-                            &def(&settings.site.storage.bucket),
+                            &def(&blobs.bucket),
                         )?));
-                        settings.site.storage.prefix = non_empty(Some(prompt_value(
+                        blobs.prefix = non_empty(Some(prompt_value(
                             reader,
                             writer,
                             "S3 prefix (optional)",
-                            &def(&settings.site.storage.prefix),
+                            &def(&blobs.prefix),
                         )?));
-                        settings.site.storage.region = non_empty(Some(prompt_value(
+                        blobs.region = non_empty(Some(prompt_value(
                             reader,
                             writer,
                             "S3 region (optional)",
-                            &def(&settings.site.storage.region),
+                            &def(&blobs.region),
                         )?));
-                        settings.site.storage.endpoint = non_empty(Some(prompt_value(
+                        blobs.endpoint_url = non_empty(Some(prompt_value(
                             reader,
                             writer,
                             "S3 endpoint URL (optional)",
-                            &def(&settings.site.storage.endpoint),
+                            &def(&blobs.endpoint_url),
                         )?));
+                        break;
                     }
-                    break;
+                    "memory" => {
+                        blobs.backend = Some(BlobBackend::Memory);
+                        blobs.root_dir = None;
+                        break;
+                    }
+                    _ => writeln!(writer, "Expected 'fs', 's3', or 'memory'.")?,
                 }
-                writeln!(writer, "Expected 'fs', 's3', or 'memory'.")?;
             }
-            let mb_def = settings
-                .site
-                .storage
+            let mb_def = blobs
                 .max_blob_bytes
                 .map(|n| n.to_string())
                 .unwrap_or_default();
@@ -963,41 +597,33 @@ pub fn run_configure(
                 "Max blob upload bytes (empty for default 512 MiB)",
                 &mb_def,
             )?)) {
-                settings.site.storage.max_blob_bytes = Some(parse_num("--max-blob-bytes", &clean)?);
+                blobs.max_blob_bytes = Some(parse_num("max_blob_bytes", &clean)?);
             }
         }
 
-        // Optional section 2: Federation & SPIFFE
-        let fed_already_set = settings.site.directory_url.is_some()
-            || settings.site.http.public_url.is_some()
-            || settings.site.http.peer_listen_addr.is_some()
-            || !settings.spiffe.is_empty();
+        let fed_already_set = site.federation.is_some() || doc.spiffe.is_some();
         if prompt_bool(
             reader,
             writer,
             "Configure federation / SPIFFE mTLS?",
             fed_already_set,
         )? {
-            let dir_url_def = settings.site.directory_url.clone().unwrap_or_default();
-            settings.site.directory_url = non_empty(Some(prompt_value(
+            let fed = site.federation.get_or_insert_with(FederationConfig::default);
+            let dir_url_def = fed.directory_url.clone().unwrap_or_default();
+            fed.directory_url = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "Federation directory URL (empty for standalone)",
                 &dir_url_def,
             )?));
-            let pub_def = settings.site.http.public_url.clone().unwrap_or_default();
-            settings.site.http.public_url = non_empty(Some(prompt_value(
+            let pub_def = fed.advertised_url.clone().unwrap_or_default();
+            fed.advertised_url = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "Advertised HTTPS origin (required for peering)",
                 &pub_def,
             )?));
-            let peer_def = settings
-                .site
-                .http
-                .peer_listen_addr
-                .clone()
-                .unwrap_or_default();
+            let peer_def = fed.listen_addr.clone().unwrap_or_default();
             if let Some(clean) = non_empty(Some(prompt_value(
                 reader,
                 writer,
@@ -1007,56 +633,54 @@ pub fn run_configure(
                 clean
                     .parse::<SocketAddr>()
                     .with_context(|| format!("Invalid peer listen address '{clean}'"))?;
-                settings.site.http.peer_listen_addr = Some(clean);
+                fed.listen_addr = Some(clean);
             } else {
-                settings.site.http.peer_listen_addr = None;
+                fed.listen_addr = None;
             }
-            if settings.site.http.peer_listen_addr.is_some() {
-                settings.site.allow_loopback_peers = Some(prompt_bool(
+            if fed.listen_addr.is_some() {
+                fed.allow_loopback_peers = Some(prompt_bool(
                     reader,
                     writer,
                     "Allow loopback peer endpoints?",
-                    settings.site.allow_loopback_peers.unwrap_or(false),
+                    fed.allow_loopback_peers.unwrap_or(false),
                 )?);
             }
-            let sock_def = settings.spiffe.socket.clone().unwrap_or_default();
-            settings.spiffe.socket = non_empty(Some(prompt_value(
+            let spiffe = doc.spiffe.get_or_insert_with(SpiffeConfig::default);
+            let sock_def = spiffe.workload_socket.clone().unwrap_or_default();
+            spiffe.workload_socket = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "SPIRE Workload API socket (empty to skip)",
                 &sock_def,
             )?));
-            let td_def = settings
-                .spiffe
+            let td_def = spiffe
                 .trust_domains
                 .as_deref()
                 .map(|v| v.join(","))
                 .unwrap_or_default();
-            settings.spiffe.trust_domains = split_csv_opt(&prompt_value(
+            spiffe.trust_domains = split_csv_opt(&prompt_value(
                 reader,
                 writer,
                 "SPIFFE trust domains (comma-separated, optional)",
                 &td_def,
             )?);
-            let aa_def = settings
-                .spiffe
+            let aa_def = fed
                 .auto_accept_peers
                 .as_deref()
                 .map(|v| v.join(","))
                 .unwrap_or_default();
-            settings.spiffe.auto_accept_peers = split_csv_opt(&prompt_value(
+            fed.auto_accept_peers = split_csv_opt(&prompt_value(
                 reader,
                 writer,
                 "Auto-accept peer patterns (comma-separated, optional)",
                 &aa_def,
             )?);
-            let peers_def = settings
-                .spiffe
-                .peers
+            let peers_def = fed
+                .bootstrap_peers
                 .as_deref()
                 .map(|v| v.join(","))
                 .unwrap_or_default();
-            settings.spiffe.peers = split_csv_opt(&prompt_value(
+            fed.bootstrap_peers = split_csv_opt(&prompt_value(
                 reader,
                 writer,
                 "Bootstrap peer URLs (comma-separated, optional)",
@@ -1064,22 +688,19 @@ pub fn run_configure(
             )?);
         }
 
-        // Optional section 3: Advanced / Directory / Logging
-        let adv_already_set = settings.site.http.max_body_bytes.is_some()
-            || !settings.site.studio.is_empty()
-            || settings.site.secrets_key_file.is_some()
-            || !settings.logging.is_empty()
-            || !settings.directory.is_empty();
+        let adv_already_set = site.max_request_bytes.is_some()
+            || site.max_agent_hop_depth.is_some()
+            || site.secrets_key_file.is_some()
+            || doc.log_filter.is_some()
+            || doc.directory.is_some();
         if prompt_bool(
             reader,
             writer,
             "Configure advanced HTTP / studio / directory / logging settings?",
             adv_already_set,
         )? {
-            let body_def = settings
-                .site
-                .http
-                .max_body_bytes
+            let body_def = site
+                .max_request_bytes
                 .map(|n| n.to_string())
                 .unwrap_or_default();
             if let Some(clean) = non_empty(Some(prompt_value(
@@ -1088,11 +709,9 @@ pub fn run_configure(
                 "Max HTTP JSON body bytes (empty for default 16 MiB)",
                 &body_def,
             )?)) {
-                settings.site.http.max_body_bytes = Some(parse_num("--max-body-bytes", &clean)?);
+                site.max_request_bytes = Some(parse_num("max_request_bytes", &clean)?);
             }
-            let hop_def = settings
-                .site
-                .studio
+            let hop_def = site
                 .max_agent_hop_depth
                 .map(|n| n.to_string())
                 .unwrap_or_default();
@@ -1102,27 +721,21 @@ pub fn run_configure(
                 "Max agent hop depth (1..=256, empty for default 16)",
                 &hop_def,
             )?)) {
-                let hop: u32 = parse_num("--max-agent-hop-depth", &clean)?;
+                let hop: u32 = parse_num("max_agent_hop_depth", &clean)?;
                 if !(1..=256).contains(&hop) {
                     bail!("max_agent_hop_depth must be within 1..=256 (got {hop})");
                 }
-                settings.site.studio.max_agent_hop_depth = Some(hop);
+                site.max_agent_hop_depth = Some(hop);
             }
-            let sk_def = settings
-                .site
-                .secrets_key_file
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            settings.site.secrets_key_file = non_empty(Some(prompt_value(
+            let sk_def = site.secrets_key_file.clone().unwrap_or_default();
+            site.secrets_key_file = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "Secrets key file path (empty for default)",
                 &sk_def,
-            )?))
-            .map(PathBuf::from);
-            let log_def = settings.logging.filter.clone().unwrap_or_default();
-            settings.logging.filter = non_empty(Some(prompt_value(
+            )?));
+            let log_def = doc.log_filter.clone().unwrap_or_default();
+            doc.log_filter = non_empty(Some(prompt_value(
                 reader,
                 writer,
                 "Log filter directive (empty for default 'info')",
@@ -1131,36 +744,13 @@ pub fn run_configure(
         }
     }
 
-    // Keep derived defaults implicit so a moved config follows its installation.
-    if settings.site.http.enable_proxy_socket == Some(true)
-        && settings.site.http.proxy_listen_addr.is_some()
-        && settings.site.http.proxy_socket.is_none()
-    {
-        let runtime = settings
-            .site
-            .runtime_dir
-            .as_ref()
-            .unwrap_or(&defaults.runtime_dir);
-        settings.site.http.proxy_socket = Some(runtime.join("proxy/http.sock"));
-    }
-    let listen_addr: SocketAddr = settings
-        .site
-        .http
-        .listen_addr
-        .as_deref()
-        .unwrap_or("127.0.0.1:8787")
-        .parse()
-        .context("Invalid listen address")?;
-    if settings.site.http.enable_proxy_socket.is_none()
-        && settings.site.http.proxy_listen_addr.is_some()
-    {
-        settings.site.http.enable_proxy_socket = Some(settings.site.http.proxy_socket.is_some());
-    }
+    let mut created_token_path: Option<PathBuf> = None;
     if args.generate_worker_token {
-        let dest = settings
+        let dest = doc
             .worker
-            .token_file
-            .clone()
+            .as_ref()
+            .and_then(|w| w.token_file.as_deref())
+            .map(PathBuf::from)
             .unwrap_or_else(|| target_path.with_file_name("worker-token"));
         let dest = std::path::absolute(dest)?;
         anyhow::ensure!(
@@ -1170,14 +760,13 @@ pub fn run_configure(
         let mut raw = [0u8; 32];
         rand::fill(&mut raw[..]);
         write_secret_file(&dest, &hex::encode(raw))?;
-        settings.worker.token_file = Some(dest);
-        settings.worker.token = None;
+        created_token_path = Some(dest.clone());
+        doc.worker.get_or_insert_with(WorkerSection::default).token_file =
+            Some(dest.to_string_lossy().into_owned());
     }
 
-    let formatted = write_validated_settings(&target_path, &settings, true).inspect_err(|_| {
-        if args.generate_worker_token
-            && let Some(dest) = &settings.worker.token_file
-        {
+    let formatted = write_config_document(&target_path, &doc).inspect_err(|_| {
+        if let Some(dest) = &created_token_path {
             let _ = std::fs::remove_file(dest);
         }
     })?;
@@ -1185,6 +774,21 @@ pub fn run_configure(
     if args.print {
         write!(writer, "{formatted}")?;
     }
+    let listen_addr = doc
+        .site
+        .as_ref()
+        .and_then(|s| s.worker_api.as_ref())
+        .and_then(|a| a.listen_addr.as_deref())
+        .unwrap_or("127.0.0.1:8787");
+    let proxy_enabled = match doc.site.as_ref().and_then(|s| s.studio.as_ref()) {
+        None => true,
+        Some(None) => false,
+        Some(Some(st)) => st.socket_path.is_some(),
+    };
+    let admin_enabled = !matches!(
+        doc.site.as_ref().and_then(|s| s.admin_socket_path.as_ref()),
+        Some(None)
+    );
     writeln!(writer, "Wrote configuration to {}", target_path.display())?;
     writeln!(
         writer,
@@ -1194,16 +798,8 @@ pub fn run_configure(
     writeln!(
         writer,
         "Listeners: worker=http://{listen_addr} proxy_socket={} admin_socket={}",
-        if settings.site.http.enable_proxy_socket.unwrap_or(true) {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        if settings.site.http.enable_admin_socket.unwrap_or(true) {
-            "enabled"
-        } else {
-            "disabled"
-        },
+        if proxy_enabled { "enabled" } else { "disabled" },
+        if admin_enabled { "enabled" } else { "disabled" },
     )?;
     writeln!(
         writer,
@@ -1217,56 +813,53 @@ pub fn run_configure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ManagedWorkerSpec;
+    use crate::cli::{CliCommand, parse_args};
+    use crate::config::Settings;
+    use std::ffi::OsString;
     use std::io::Cursor;
 
     #[test]
-    fn configure_parser_supports_all_server_flags_and_rejects_person_and_harness_flags() {
-        let parsed = parse_configure(&[
-            "--system".into(),
-            "--non-interactive".into(),
-            "--domain=solo.example.org".into(),
-            "--proxy-listen=0.0.0.0:8789".into(),
-            "--trusted-proxy=127.0.0.1,10.0.0.0/8".into(),
-            "--no-proxy-socket".into(),
-            "--generate-worker-token".into(),
-            "--storage-backend=s3".into(),
-            "--s3-bucket=my-bucket".into(),
-            "--log-filter=info,chobits=debug".into(),
-        ])
+    fn configure_parser_accepts_lean_flags_and_repeatable_set() {
+        let parsed = parse_args(
+            [
+                "chobits",
+                "configure",
+                "--system",
+                "--non-interactive",
+                "--domain=solo.example.org",
+                "--generate-worker-token",
+                "--set",
+                "site.studio.listen_addr=0.0.0.0:8789",
+                "--set",
+                "+site.studio.trusted_proxies=127.0.0.1",
+                "--set",
+                "-worker.sandbox.mask_paths=/old",
+            ]
+            .map(OsString::from),
+        )
         .unwrap();
         match parsed {
             CliCommand::Configure(args) => {
                 assert!(args.system);
                 assert!(args.non_interactive);
                 assert_eq!(args.site_id.as_deref(), Some("solo.example.org"));
-                assert_eq!(args.proxy_listen.as_deref(), Some("0.0.0.0:8789"));
-                assert_eq!(
-                    args.trusted_proxies,
-                    Some(vec!["127.0.0.1".into(), "10.0.0.0/8".into()])
-                );
-                assert_eq!(args.enable_proxy_socket, Some(false));
                 assert!(args.generate_worker_token);
-                assert_eq!(args.storage_backend.as_deref(), Some("s3"));
-                assert_eq!(args.s3_bucket.as_deref(), Some("my-bucket"));
-                assert_eq!(args.log_filter.as_deref(), Some("info,chobits=debug"));
+                assert_eq!(args.sets.len(), 3);
+                assert_eq!(args.sets[2], "-worker.sandbox.mask_paths=/old");
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // Removed flags are rejected with helpful guidance.
-        let admin_err = parse_configure(&["--admin".into()])
-            .unwrap_err()
-            .to_string();
-        assert!(admin_err.contains("person admin"), "{admin_err}");
-        let codex_err = parse_configure(&["--codex-bin=/opt/codex".into()])
-            .unwrap_err()
-            .to_string();
-        assert!(codex_err.contains("chobits harness"), "{codex_err}");
+        // Old flat flags are gone.
+        assert!(parse_args(["chobits", "configure", "--admin"].map(OsString::from)).is_err());
+        assert!(
+            parse_args(["chobits", "configure", "--codex-bin=/opt/codex"].map(OsString::from))
+                .is_err()
+        );
     }
 
     #[test]
-    fn configure_round_trips_all_server_options_and_preserves_harnesses() {
+    fn configure_with_set_round_trips_and_preserves_harnesses() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("server.json");
         let tok_file = dir.path().join("worker-token");
@@ -1274,53 +867,25 @@ mod tests {
         let args = ConfigureArgs {
             config: Some(cfg.clone()),
             site_id: Some("full.example.org".into()),
-            description: Some("Full test site".into()),
-            state_dir: Some(dir.path().join("state")),
-            runtime_dir: Some(dir.path().join("run")),
-            workspaces_dir: Some(dir.path().join("ws")),
-            database_url: Some(dir.path().join("custom.db").to_string_lossy().into_owned()),
-            studio_dist: Some(dir.path().join("studio")),
-            secrets_key_file: Some(dir.path().join("secrets.key")),
-            max_agent_hop_depth: Some(24),
-            default_worker_permission: Some("workspace-write".into()),
-            listen: Some("127.0.0.1:18787".into()),
-            proxy_listen: Some("127.0.0.1:18789".into()),
-            trusted_proxies: Some(vec!["127.0.0.1/32".into(), "::1".into()]),
-            enable_proxy_socket: Some(true),
-            proxy_socket: Some(dir.path().join("run/proxy.sock")),
-            enable_admin_socket: Some(true),
-            admin_socket: Some(dir.path().join("run/admin.sock")),
-            peer_listen: Some("127.0.0.1:18788".into()),
-            max_body_bytes: Some(8_388_608),
-            worker_token_file: Some(tok_file.clone()),
             generate_worker_token: true,
-            worker_heartbeat_ms: Some(4000),
-            worker_poll_ms: Some(250),
-            worker_max_concurrency: Some(3),
-            worker_max_warm_sessions: Some(6),
-            worker_session_idle_ttl_secs: Some(300),
-            bwrap_bin: Some("/usr/bin/bwrap".into()),
-            sandbox_mask_paths: Some(vec![PathBuf::from("/run/spire")]),
-            harness_state_dirs: Some(vec![PathBuf::from("/opt/hstate")]),
-            storage_backend: Some("s3".into()),
-            s3_bucket: Some("blobs".into()),
-            s3_prefix: Some("p/".into()),
-            s3_region: Some("us-east-1".into()),
-            s3_endpoint: Some("http://127.0.0.1:9000".into()),
-            max_blob_bytes: Some(1024 * 1024),
-            directory_url: Some("http://127.0.0.1:8700".into()),
-            public_url: Some("https://full.example.org:8788".into()),
-            directory_spiffe_path: Some("/dir".into()),
-            allow_loopback_peers: Some(true),
-            spiffe_socket: Some("/run/spire/api.sock".into()),
-            spiffe_trust_domains: Some(vec!["example.org".into()]),
-            spiffe_auto_accept_peers: Some(vec!["peer.example.org".into()]),
-            spiffe_peers: Some(vec!["https://peer.example.org:8788".into()]),
-            directory_listen: Some("127.0.0.1:8700".into()),
-            directory_db_path: Some(dir.path().join("dir.db").to_string_lossy().into_owned()),
-            directory_require_spiffe_read: Some(false),
-            log_filter: Some("info,chobits=debug".into()),
             non_interactive: true,
+            sets: vec![
+                "site.description=Full test site".into(),
+                format!("paths.state_dir={}", dir.path().join("state").display()),
+                format!("paths.runtime_dir={}", dir.path().join("run").display()),
+                "site.max_agent_hop_depth=24".into(),
+                "site.worker_api.listen_addr=127.0.0.1:18787".into(),
+                "site.studio.listen_addr=127.0.0.1:18789".into(),
+                "+site.studio.trusted_proxies=127.0.0.1/32".into(),
+                "+site.studio.trusted_proxies=::1".into(),
+                format!("worker.token_file={}", tok_file.display()),
+                "site.blobs.backend=s3".into(),
+                "site.blobs.bucket=blobs".into(),
+                "log_filter=info,chobits=debug".into(),
+                "worker.harnesses.codex.managed=true".into(),
+                "worker.harnesses.codex.cli_binary=/opt/codex".into(),
+                "site.harness_permission_limits.codex=read-only".into(),
+            ],
             ..ConfigureArgs::default()
         };
 
@@ -1334,27 +899,13 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Inject harness entries and per-harness defaults, then re-run configure and confirm preservation.
-        let mut settings = load_raw_settings_for_edit(&cfg).unwrap().unwrap();
-        settings.site.workers.entries = Some(vec![ManagedWorkerSpec {
-            name: "codex".into(),
-            wrapper: Some("codex-chan".into()),
-            harness: Some("codex".into()),
-            harness_bin: Some("/opt/codex".into()),
-            permission: Some("read-only".into()),
-            enabled: Some(true),
-            ..ManagedWorkerSpec::default()
-        }]);
-        settings.worker.codex.binary = Some("/opt/codex".into());
-        settings.worker.codex.sandbox = Some("workspace-write".into());
-        write_validated_settings(&cfg, &settings, true).unwrap();
-
+        // Re-running configure updates requested keys and preserves harnesses.
         let mut out2 = Vec::new();
         run_configure(
             ConfigureArgs {
                 config: Some(cfg.clone()),
-                description: Some("Updated description".into()),
                 non_interactive: true,
+                sets: vec!["site.description=Updated description".into()],
                 ..ConfigureArgs::default()
             },
             &mut Cursor::new(Vec::<u8>::new()),
@@ -1367,44 +918,23 @@ mod tests {
         assert_eq!(site.site_id, "full.example.org");
         assert_eq!(site.description, "Updated description");
         assert_eq!(site.max_agent_hop_depth, 24);
-        assert_eq!(
-            site.default_worker_permission.as_deref(),
-            Some("workspace-write")
-        );
-        assert_eq!(
-            site.proxy_listen_addr,
-            Some("127.0.0.1:18789".parse().unwrap())
-        );
-        assert_eq!(
-            site.peer_listen_addr,
-            Some("127.0.0.1:18788".parse().unwrap())
-        );
-        assert_eq!(site.max_body_bytes, 8_388_608);
-        assert_eq!(site.max_blob_bytes, 1024 * 1024);
         assert_eq!(site.worker_entries.len(), 1);
         assert_eq!(
             site.worker_entries[0].harness_bin.as_deref(),
             Some("/opt/codex")
         );
-        assert_eq!(site.default_codex_bin.as_deref(), Some("/opt/codex"));
         assert_eq!(
-            site.default_codex_sandbox.as_deref(),
-            Some("workspace-write")
+            site.worker_entries[0].permission.as_deref(),
+            Some("read-only")
         );
         assert_eq!(reloaded.log_filter(), "info,chobits=debug");
-        assert!(!reloaded.directory().unwrap().require_read);
         assert!(site.worker_token.is_some());
-        site.validate_worker_token().unwrap();
     }
 
     #[test]
     fn configure_interactive_prompts_cleanly_for_server_settings() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("inter.json");
-        // domain, desc, state_dir, runtime_dir, workspaces_dir, db, studio, listen,
-        // enable_proxy_sock, proxy_sock, proxy_listen, enable_admin_sock, admin_sock,
-        // token_file, perm, bwrap,
-        // configure_storage(n), configure_fed(n), configure_adv(n)
         let input = b"my-box\nKVM host\n\n\n\n\n\n127.0.0.1:9191\ny\n\n\ny\n\n\n\n\n\nn\nn\nn\n";
         let mut out = Vec::new();
         run_configure(

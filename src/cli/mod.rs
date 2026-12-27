@@ -1,9 +1,14 @@
-//! CLI subcommands for `chobits` (`serve`, `status`, `configure`, `person`, `harness`, `peer`).
+//! CLI subcommands for `chobits` (`serve`, `status`, `config`, `configure`, `person`, `harness`, `peer`).
 
+pub mod config;
 pub mod configure;
 pub mod harness;
 pub mod person;
 
+pub use config::{
+    ConfigCommand, ConfigDescribeArgs, ConfigGetArgs, ConfigSetArgs, ConfigUnsetArgs,
+    ConfigValidateArgs, run_config_command,
+};
 pub use configure::{ConfigureArgs, run_configure};
 pub use harness::{HarnessCommand, HarnessSetupArgs, HarnessUpsertArgs, run_harness_command};
 pub use person::{
@@ -13,448 +18,194 @@ pub use person::{
 
 use crate::config::{Settings, is_trusted_proxy_peer, parse_settings_str};
 use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct ServeArgs {
+    /// Path to JSON config file (CHOBITS_CONFIG_FILE, XDG, or /etc/chobits/config.json).
+    #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787).
+    #[arg(long = "worker-listen", alias = "listen")]
     pub listen: Option<String>,
+    /// Dedicated human/Studio proxy HTTP listen IP:port.
+    #[arg(long = "studio-listen", alias = "proxy-listen")]
     pub proxy_listen: Option<String>,
+    /// Trusted proxy peer IP or CIDR (repeatable/comma-separated; default deny).
+    #[arg(long = "trusted-proxy", value_delimiter = ',')]
     pub trusted_proxies: Option<Vec<String>>,
+    /// Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock).
+    #[arg(long)]
     pub proxy_socket: Option<PathBuf>,
+    /// Disable the reverse-proxy Unix domain socket.
+    #[arg(long)]
     pub no_proxy_socket: bool,
+    /// Console control Unix socket path (default: <runtime_dir>/admin.sock, mode 0600).
+    #[arg(long)]
     pub admin_socket: Option<PathBuf>,
+    /// Disable the console control Unix domain socket.
+    #[arg(long)]
     pub no_admin_socket: bool,
+    /// State/database directory.
+    #[arg(long)]
     pub state_dir: Option<PathBuf>,
+    /// Ephemeral runtime directory.
+    #[arg(long)]
     pub runtime_dir: Option<PathBuf>,
+    /// Site ID used in addresses.
+    #[arg(long, alias = "domain")]
     pub site_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum PeerCommand {
+    /// Initiate SPIFFE pairing with a remote peer site.
     Pair {
+        /// Remote peer HTTPS endpoint URL.
         endpoint: String,
+        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
+        #[arg(long)]
         admin_socket: Option<PathBuf>,
+        /// Config file used to locate admin.sock.
+        #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// List inbound/outbound peer pairing requests.
     List {
+        /// Optional status filter.
+        #[arg(long)]
         status: Option<String>,
+        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
+        #[arg(long)]
         admin_socket: Option<PathBuf>,
+        /// Config file used to locate admin.sock.
+        #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Approve a pending peer pairing request.
     Approve {
+        /// Pairing request ID.
         id: String,
+        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
+        #[arg(long)]
         admin_socket: Option<PathBuf>,
+        /// Config file used to locate admin.sock.
+        #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Reject a pending peer pairing request.
     Reject {
+        /// Pairing request ID.
         id: String,
+        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
+        #[arg(long)]
         admin_socket: Option<PathBuf>,
+        /// Config file used to locate admin.sock.
+        #[arg(long)]
         config: Option<PathBuf>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct StatusArgs {
+    /// Path to JSON config file.
+    #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Optional dotenv file to load for status resolution.
+    #[arg(long)]
     pub env_file: Option<PathBuf>,
+    /// Format output as JSON.
+    #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    ConfigSchema,
     Serve(ServeArgs),
     Status(StatusArgs),
+    Config(ConfigCommand),
     Configure(ConfigureArgs),
     Person(PersonCommand),
     Harness(HarnessCommand),
     Peer(PeerCommand),
-    Help,
-    Version,
 }
 
-pub fn help_text() -> &'static str {
-    "\
-Usage:
-  chobits [serve] [OPTIONS]
-  chobits status [--json] [--config <PATH>] [--env-file <PATH>]
-  chobits config-schema
-  chobits configure [OPTIONS]
-  chobits person <list|login|admin|archive|unarchive|delete> [ARGS] [OPTIONS]
-  chobits harness [list|setup|add|set|remove|enable|disable] [ARGS] [OPTIONS]
-  chobits peer <pair|list|approve|reject> [ARGS] [OPTIONS]
+#[derive(Debug, Parser)]
+#[command(
+    name = "chobits",
+    version,
+    about = "Chobits server, embedded Studio, worker supervisor, and operator CLI",
+    args_conflicts_with_subcommands = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Option<CliSubcommand>,
+    #[command(flatten)]
+    serve: ServeArgs,
+}
 
-Subcommands:
-  serve                Start the Chobits server, embedded WebUI, and configured workers (default)
-  status               Validate configuration and probe live site listener readiness
-  config-schema        Print the JSON Schema for config.json
-  configure            Interactive/scripted wizard to configure server bring-up settings
-  person               Manage local human login identities and site administrators in SQLite
-  harness              Manage supervised harness entries and per-harness defaults in config
-  peer                 Manage console-only SPIFFE federation peer pairing over admin.sock
+#[derive(Debug, Subcommand)]
+enum CliSubcommand {
+    /// Start the Chobits server, embedded WebUI, and configured workers (default).
+    Serve(ServeArgs),
+    /// Validate configuration and probe live site listener readiness.
+    Status(StatusArgs),
+    /// Inspect, modify, document, and validate config.json using the typed schema.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Interactive/scripted wizard to bootstrap server settings.
+    Configure(ConfigureArgs),
+    /// Manage local human login identities and site administrators in SQLite.
+    Person {
+        #[command(subcommand)]
+        command: PersonCommand,
+    },
+    /// Manage supervised harness entries and per-harness defaults in config.
+    #[command(args_conflicts_with_subcommands = true)]
+    Harness {
+        #[command(subcommand)]
+        command: Option<HarnessCommand>,
+        #[command(flatten)]
+        setup: HarnessSetupArgs,
+    },
+    /// Manage console-only SPIFFE federation peer pairing over admin.sock.
+    Peer {
+        #[command(subcommand)]
+        command: PeerCommand,
+    },
+}
 
-Default Paths:
-  System mode (--system, system UID, or system HOME):
-    config: /etc/chobits/config.json   state: /var/lib/chobits   runtime: /run/chobits
-  User mode (regular user with non-system HOME or explicit XDG_*):
-    config: $XDG_CONFIG_HOME/chobits/config.json (~/.config/chobits/config.json)
-    state:  $XDG_DATA_HOME/chobits (~/.local/share/chobits)
-    runtime: $XDG_RUNTIME_DIR/chobits (fallback: <state_dir>/run)
-
-Serve Options:
-  --config <PATH>            Path to JSON config file (CHOBITS_CONFIG_FILE, XDG, or /etc/chobits/config.json)
-  --site-id <DOMAIN>         Site ID used in addresses (alias: --domain)
-  --worker-listen <ADDR>     Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
-  --studio-listen <ADDR>     Dedicated human/Studio proxy HTTP listen IP:port
-  --trusted-proxy <IP/CIDR>  Trusted proxy peer IP or CIDR (repeatable/comma-separated; default deny)
-  --proxy-socket <PATH>      Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock)
-  --no-proxy-socket          Disable the reverse-proxy Unix domain socket
-  --admin-socket <PATH>      Console control Unix socket path (default: <runtime_dir>/admin.sock, mode 0600)
-  --no-admin-socket          Disable the console control Unix domain socket
-  --state-dir <PATH>         State/database directory
-  --runtime-dir <PATH>       Ephemeral runtime directory
-
-Configure Options (server bring-up; preserves existing harness entries):
-  --config <PATH>            Target JSON config file path
-  --system                   Use system paths (/etc/chobits/config.json, /var/lib/chobits, /run/chobits)
-  --site-id <DOMAIN>         Site ID used in addresses (alias: --domain)
-  --description <TEXT>       Human description of site capabilities for discovery
-  --state-dir <PATH>         Persistent state/database directory
-  --runtime-dir <PATH>       Ephemeral runtime directory
-  --workspaces-dir <PATH>    Per-thread workspaces root directory
-  --database-path <PATH>     SQLite database path (default: <state_dir>/site.db)
-  --studio-assets-dir <PATH> Path to prebuilt Studio SPA directory
-  --secrets-key-file <PATH>  Path to site secrets encryption key file
-  --max-agent-hop-depth <N>  Autonomous agent hop budget (1..=256)
-  --max-worker-permission <PERM>  Site permission ceiling, default workspace-write (read-only|workspace-write|full-access)
-  --worker-listen <ADDR>     Worker/agent HTTP listen IP:port
-  --allow-non-loopback       Allow worker HTTP listener to bind non-loopback address
-  --no-allow-non-loopback    Disallow non-loopback worker HTTP listener binding
-  --advertised-url <URL>     HTTPS origin advertised to peers
-  --studio-listen <ADDR>     Dedicated human/Studio proxy HTTP listen IP:port (empty clears)
-  --trusted-proxy <IP/CIDR>  Trusted proxy peer IP or CIDR (repeatable/comma-separated)
-  --clear-trusted-proxies    Clear trusted proxy allowlist
-  --proxy-socket <PATH>      Reverse-proxy Unix socket path
-  --enable-proxy-socket      Enable the reverse-proxy Unix socket
-  --no-proxy-socket          Disable the reverse-proxy Unix socket
-  --admin-socket <PATH>      Console control Unix socket path
-  --enable-admin-socket      Enable the console control Unix socket
-  --no-admin-socket          Disable the console control Unix socket
-  --peer-listen <ADDR>       Dedicated peer SPIFFE mTLS listen IP:port (empty clears)
-  --max-request-bytes <N>    Maximum HTTP JSON request body size in bytes
-  --worker-token-file <PATH> Path to file containing worker bearer token
-  --generate-worker-token    Create a private worker-token file beside the config or at --worker-token-file
-  --worker-heartbeat-ms <N>  Worker heartbeat interval in milliseconds
-  --worker-poll-ms <N>       Worker poll interval in milliseconds
-  --worker-max-concurrency <N>       Max concurrent turns per worker
-  --max-idle-sessions <N>    Max warm harness sessions per worker
-  --idle-session-timeout-secs <N> Idle warm session TTL in seconds
-  --bwrap-bin <PATH>         Bubblewrap executable path (empty clears)
-  --sandbox-mask-path <PATH> Sandbox mask path (repeatable, ':' or ',' separated)
-  --harness-state-dir <PATH> Harness state dir for sandbox (repeatable, ':' or ',' separated)
-  --storage-backend <TYPE>   Blob storage backend: fs | s3 | memory
-  --storage-root <PATH>      Filesystem blob storage root directory
-  --s3-bucket <NAME>         S3 bucket name
-  --s3-prefix <PREFIX>       S3 object prefix
-  --s3-region <REGION>       S3 region
-  --s3-endpoint <URL>        S3 custom endpoint URL
-  --max-blob-bytes <N>       Maximum blob upload size in bytes
-  --directory-url <URL>      Optional federation directory URL (empty clears)
-  --directory-spiffe-path <PATH> Expected SPIFFE path for directory
-  --allow-loopback-peers     Allow loopback peer endpoints during pairing
-  --no-allow-loopback-peers  Disallow loopback peer endpoints during pairing
-  --spiffe-socket <PATH>     SPIRE Workload API Unix socket path
-  --spiffe-trust-domain <D>  Allowed SPIFFE trust domain (repeatable/comma-separated)
-  --spiffe-auto-accept-peer <P> Auto-accepted peer SPIFFE/site pattern (repeatable/comma-separated)
-  --spiffe-peer <URL>        Bootstrap peer endpoint URL (repeatable/comma-separated)
-  --tls-cert <PATH>          SPIFFE/mTLS PEM certificate path
-  --tls-key <PATH>           SPIFFE/mTLS PEM private key path
-  --tls-bundle <PATH>        SPIFFE/mTLS PEM CA bundle path
-  --directory-listen <ADDR>  Directory service listen IP:port
-  --directory-db-path <PATH> Directory service SQLite database path
-  --directory-require-spiffe-read     Require SPIFFE cert on directory reads
-  --no-directory-require-spiffe-read  Allow unauthenticated directory reads
-  --log-filter <DIRECTIVES>  Tracing log filter directive (e.g. info,chobits=debug)
-  --non-interactive          Run without interactive prompts
-  --print                    Print generated config to stdout
-
-Person Subcommands (local accounts & site admins in SQLite):
-  person list [--all] [--json] [COMMON]
-  person login [--issuer <URL>] [--subject <SUB>] [--name <HANDLE>] [--display-name <TEXT>]
-               [--admin] [--non-interactive] [COMMON]
-  person admin [<USER>...] [--grant <U>] [--revoke <U>] [--clear] [--non-interactive] [COMMON]
-  person archive <USER> [COMMON]
-  person unarchive <USER> [COMMON]
-  person delete <USER> [COMMON]
-  Common flags: --config <PATH> --system --domain <DOMAIN> --state-dir <PATH> --database-url <PATH> --json
-
-Harness Subcommands (supervised harnesses in config.json):
-  harness list [--config <PATH>] [--system] [--json]
-  harness setup [--config <PATH>] [--system] [--non-interactive] [--print]
-  harness add <HARNESS> [--adapter-binary <PATH>] [--cli-binary <PATH>] [OPTIONS]
-  harness set <HARNESS> [OPTIONS]
-  harness remove <HARNESS> [--config <PATH>] [--system] [--print]
-  harness enable <HARNESS> [--config <PATH>] [--system] [--print]
-  harness disable <HARNESS> [--config <PATH>] [--system] [--print]
-
-Peer Subcommands:
-  peer pair <ENDPOINT>       Initiate SPIFFE pairing with a remote peer site
-  peer list [--status <S>]   List inbound/outbound peer pairing requests
-  peer approve <ID>          Approve a pending peer pairing request
-  peer reject <ID>           Reject a pending peer pairing request
-
-Peer Control Options:
-  --admin-socket <PATH>      Local console control Unix socket (default: <runtime_dir>/admin.sock)
-  --config <PATH>            Config file used to locate admin.sock
-
-General Options:
-  -h, --help                 Show this help message
-  -V, --version              Print version information
-"
+impl Cli {
+    pub fn into_command(self) -> CliCommand {
+        match self.command {
+            None => CliCommand::Serve(self.serve),
+            Some(CliSubcommand::Serve(args)) => CliCommand::Serve(args),
+            Some(CliSubcommand::Status(args)) => CliCommand::Status(args),
+            Some(CliSubcommand::Config { command }) => CliCommand::Config(command),
+            Some(CliSubcommand::Configure(args)) => CliCommand::Configure(args),
+            Some(CliSubcommand::Person { command }) => CliCommand::Person(command),
+            Some(CliSubcommand::Harness { command, setup }) => match command {
+                Some(cmd) => CliCommand::Harness(cmd.finalize_flags()),
+                None => CliCommand::Harness(HarnessCommand::Setup(setup)),
+            },
+            Some(CliSubcommand::Peer { command }) => CliCommand::Peer(command),
+        }
+    }
 }
 
 pub fn parse_args<I>(args: I) -> Result<CliCommand>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let items: Vec<String> = args
-        .into_iter()
-        .skip(1)
-        .map(|raw| {
-            raw.into_string()
-                .map_err(|s| anyhow::anyhow!("Non-UTF-8 CLI argument: {s:?}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    if items.is_empty() {
-        return Ok(CliCommand::Serve(ServeArgs::default()));
-    }
-
-    match items[0].as_str() {
-        "config-schema" if items.len() == 1 => Ok(CliCommand::ConfigSchema),
-        "-h" | "--help" | "help" => Ok(CliCommand::Help),
-        "-V" | "--version" => Ok(CliCommand::Version),
-        "configure" => configure::parse_configure(&items[1..]),
-        "person" => person::parse_person(&items[1..]),
-        "harness" => harness::parse_harness(&items[1..]),
-        "serve" => parse_serve(&items[1..]),
-        "status" => parse_status(&items[1..]),
-        "peer" => parse_peer(&items[1..]),
-        first if first.starts_with('-') => parse_serve(&items),
-        other => bail!("Unknown subcommand '{other}'. Run `chobits --help` for usage."),
-    }
-}
-
-pub(crate) fn take_flag_value(
-    arg: &str,
-    items: &[String],
-    idx: &mut usize,
-) -> Result<Option<(String, String)>> {
-    if let Some((flag, value)) = arg.split_once('=') {
-        return Ok(Some((flag.to_owned(), value.to_owned())));
-    }
-    let Some(next) = items.get(*idx + 1) else {
-        bail!("Missing value for option {arg}");
-    };
-    *idx += 1;
-    Ok(Some((arg.to_owned(), next.clone())))
-}
-
-pub(crate) fn push_csv_values(target: &mut Option<Vec<String>>, raw: &str) {
-    let list = target.get_or_insert_with(Vec::new);
-    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        list.push(part.to_owned());
-    }
-}
-
-pub(crate) fn push_path_list_values(target: &mut Option<Vec<PathBuf>>, raw: &str) {
-    let list = target.get_or_insert_with(Vec::new);
-    for part in raw
-        .split([':', ','])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        list.push(PathBuf::from(part));
-    }
-}
-
-pub(crate) fn flag_matches(arg: &str, name: &str) -> bool {
-    arg == name || arg.starts_with(&format!("{name}="))
-}
-
-fn parse_serve(items: &[String]) -> Result<CliCommand> {
-    let mut parsed = ServeArgs::default();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            "-V" | "--version" => return Ok(CliCommand::Version),
-            "--no-proxy-socket" => {
-                parsed.no_proxy_socket = true;
-            }
-            "--no-admin-socket" => {
-                parsed.no_admin_socket = true;
-            }
-            _ if flag_matches(arg, "--config")
-                || flag_matches(arg, "--listen") || flag_matches(arg, "--worker-listen")
-                || flag_matches(arg, "--proxy-listen") || flag_matches(arg, "--studio-listen")
-                || flag_matches(arg, "--trusted-proxy")
-                || flag_matches(arg, "--proxy-socket")
-                || flag_matches(arg, "--admin-socket")
-                || flag_matches(arg, "--state-dir")
-                || flag_matches(arg, "--runtime-dir")
-                || flag_matches(arg, "--domain")
-                || flag_matches(arg, "--site-id") =>
-            {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--config" => parsed.config = Some(PathBuf::from(val)),
-                    "--worker-listen" | "--listen" => parsed.listen = Some(val),
-                    "--studio-listen" | "--proxy-listen" => parsed.proxy_listen = Some(val),
-                    "--trusted-proxy" => push_csv_values(&mut parsed.trusted_proxies, &val),
-                    "--proxy-socket" => parsed.proxy_socket = Some(PathBuf::from(val)),
-                    "--admin-socket" => parsed.admin_socket = Some(PathBuf::from(val)),
-                    "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
-                    "--runtime-dir" => parsed.runtime_dir = Some(PathBuf::from(val)),
-                    "--domain" | "--site-id" => parsed.site_id = Some(val),
-                    _ => bail!("Unknown option '{flag}'. Run `chobits --help` for usage."),
-                }
-            }
-            other => bail!("Unknown option '{other}' for `chobits serve`."),
-        }
-        idx += 1;
-    }
-    Ok(CliCommand::Serve(parsed))
-}
-
-fn parse_status(items: &[String]) -> Result<CliCommand> {
-    let mut parsed = StatusArgs::default();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            "-V" | "--version" => return Ok(CliCommand::Version),
-            "--json" => parsed.json = true,
-            _ if flag_matches(arg, "--config") || flag_matches(arg, "--env-file") => {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--config" => parsed.config = Some(PathBuf::from(val)),
-                    "--env-file" => parsed.env_file = Some(PathBuf::from(val)),
-                    _ => bail!("Unknown option '{flag}' for `chobits status`."),
-                }
-            }
-            other => bail!("Unknown option '{other}' for `chobits status`."),
-        }
-        idx += 1;
-    }
-    Ok(CliCommand::Status(parsed))
-}
-
-fn parse_peer(items: &[String]) -> Result<CliCommand> {
-    let Some(sub) = items.first() else {
-        bail!(
-            "Missing `chobits peer` subcommand (expected `pair`, `list`, `approve`, or `reject`)."
-        );
-    };
-    if matches!(sub.as_str(), "-h" | "--help" | "help") {
-        return Ok(CliCommand::Help);
-    }
-
-    let mut admin_socket: Option<PathBuf> = None;
-    let mut config: Option<PathBuf> = None;
-    let mut status: Option<String> = None;
-    let mut positionals: Vec<String> = Vec::new();
-    let mut idx = 1usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            _ if flag_matches(arg, "--admin-socket")
-                || flag_matches(arg, "--config")
-                || flag_matches(arg, "--status") =>
-            {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--admin-socket" => admin_socket = Some(PathBuf::from(val)),
-                    "--config" => config = Some(PathBuf::from(val)),
-                    "--status" => status = Some(val),
-                    _ => bail!("Unknown option '{flag}' for `chobits peer {sub}`."),
-                }
-            }
-            other if other.starts_with('-') => {
-                bail!("Unknown option '{other}' for `chobits peer {sub}`.");
-            }
-            pos => positionals.push(pos.to_owned()),
-        }
-        idx += 1;
-    }
-
-    match sub.as_str() {
-        "pair" => {
-            if positionals.len() != 1 {
-                bail!(
-                    "Usage: chobits peer pair <ENDPOINT> [--admin-socket <PATH>] [--config <PATH>]"
-                );
-            }
-            Ok(CliCommand::Peer(PeerCommand::Pair {
-                endpoint: positionals.remove(0),
-                admin_socket,
-                config,
-            }))
-        }
-        "list" => {
-            if !positionals.is_empty() {
-                bail!(
-                    "Usage: chobits peer list [--status <STATUS>] [--admin-socket <PATH>] [--config <PATH>]"
-                );
-            }
-            Ok(CliCommand::Peer(PeerCommand::List {
-                status,
-                admin_socket,
-                config,
-            }))
-        }
-        "approve" => {
-            if positionals.len() != 1 {
-                bail!(
-                    "Usage: chobits peer approve <ID> [--admin-socket <PATH>] [--config <PATH>]"
-                );
-            }
-            Ok(CliCommand::Peer(PeerCommand::Approve {
-                id: positionals.remove(0),
-                admin_socket,
-                config,
-            }))
-        }
-        "reject" => {
-            if positionals.len() != 1 {
-                bail!(
-                    "Usage: chobits peer reject <ID> [--admin-socket <PATH>] [--config <PATH>]"
-                );
-            }
-            Ok(CliCommand::Peer(PeerCommand::Reject {
-                id: positionals.remove(0),
-                admin_socket,
-                config,
-            }))
-        }
-        other => bail!(
-            "Unknown `chobits peer` subcommand '{other}'. Expected `pair`, `list`, `approve`, or `reject`."
-        ),
-    }
+    let cli = Cli::try_parse_from(args)?;
+    Ok(cli.into_command())
 }
 
 pub fn runtime_wrapper_dirs() -> Vec<PathBuf> {
@@ -538,6 +289,40 @@ pub(crate) fn load_raw_settings_for_edit(path: &Path) -> Result<Option<Settings>
     Ok(Some(parsed))
 }
 
+/// Atomically validate and write a [`chobits_config::ConfigDocument`] to `path`.
+pub(crate) fn write_config_document(
+    path: &Path,
+    document: &chobits_config::ConfigDocument,
+) -> Result<String> {
+    document
+        .validate()
+        .context("Configuration failed validation")?;
+    let formatted = serde_json::to_string_pretty(document)? + "\n";
+    let _: Settings = parse_settings_str(&formatted, Some(path))
+        .context("Serialized configuration failed schema round-trip check")?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating directory {}", parent.display()))?;
+    }
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "Refusing to replace configuration symlink {}. Edit its source instead.",
+        path.display()
+    );
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(formatted.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .with_context(|| format!("Writing configuration to {}", path.display()))?;
+    Ok(formatted)
+}
+
 /// Validate and serialize `Settings` to pretty JSON, writing atomically to `path`.
 pub(crate) fn write_validated_settings(
     path: &Path,
@@ -547,29 +332,17 @@ pub(crate) fn write_validated_settings(
     // Editing can happen before provisioning credentials on the target host.
     let mut check = settings.clone();
     check.worker.token_file = None;
-    check.site().context("Generated configuration failed site validation")?;
+    check
+        .site()
+        .context("Generated configuration failed site validation")?;
     if validate_directory && !settings.directory.is_empty() {
         let _ = settings
             .directory()
             .context("Generated configuration failed directory validation")?;
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Creating directory {}", parent.display()))?;
-    }
-    let document = chobits_config::encode(serde_json::to_value(settings)?)?;
-    let formatted = serde_json::to_string_pretty(&document)? + "\n";
-    let _: Settings = parse_settings_str(&formatted, Some(path))
-        .context("Serialized configuration failed schema round-trip check")?;
-    anyhow::ensure!(!path.is_symlink(), "Refusing to replace configuration symlink {}. Edit its source instead.", path.display());
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(formatted.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).with_context(|| format!("Writing configuration to {}", path.display()))?;
-    Ok(formatted)
+    let encoded = chobits_config::encode(serde_json::to_value(settings)?)?;
+    let document: chobits_config::ConfigDocument = serde_json::from_value(encoded)?;
+    write_config_document(path, &document)
 }
 
 fn resolve_admin_socket_path(
@@ -1113,6 +886,73 @@ mod tests {
         );
         assert!(parse_args([OsString::from("chobits"), OsString::from("--bogus")]).is_err());
         assert!(parse_args([OsString::from("chobits"), OsString::from("wat")]).is_err());
+        assert!(parse_args([OsString::from("chobits"), OsString::from("config-schema")]).is_err());
+    }
+
+    #[test]
+    fn cli_parser_supports_config_subcommands() {
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("config"),
+                OsString::from("get"),
+                OsString::from("site.id"),
+                OsString::from("--json"),
+            ])
+            .unwrap(),
+            CliCommand::Config(ConfigCommand::Get(ConfigGetArgs {
+                key: Some("site.id".into()),
+                config: None,
+                system: false,
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("config"),
+                OsString::from("set"),
+                OsString::from("+worker.sandbox.mask_paths=/run/spire"),
+                OsString::from("-worker.sandbox.mask_paths=/old"),
+            ])
+            .unwrap(),
+            CliCommand::Config(ConfigCommand::Set(ConfigSetArgs {
+                exprs: vec![
+                    "+worker.sandbox.mask_paths=/run/spire".into(),
+                    "-worker.sandbox.mask_paths=/old".into(),
+                ],
+                config: None,
+                system: false,
+                json: false,
+                print: false,
+            }))
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("config"),
+                OsString::from("describe"),
+                OsString::from("site.studio"),
+            ])
+            .unwrap(),
+            CliCommand::Config(ConfigCommand::Describe(ConfigDescribeArgs {
+                prefix: Some("site.studio".into()),
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("config"),
+                OsString::from("validate"),
+                OsString::from("--system"),
+            ])
+            .unwrap(),
+            CliCommand::Config(ConfigCommand::Validate(ConfigValidateArgs {
+                config: None,
+                system: true,
+            }))
+        );
     }
 
     #[test]
