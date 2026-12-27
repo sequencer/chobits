@@ -1902,17 +1902,37 @@ async fn studio_events_sse(
     let addr = actor.address.as_canonical();
 
     tokio::spawn(async move {
+        eng_clone.record_human_sse_connect(&addr);
+        // Subscribe before sampling so transitions during the handshake cannot be missed.
+        let mut presence = eng_clone.subscribe_presence_events();
         let hello = Event::default()
             .event("hello")
             .id(format!("{boot_id}:{hello_seq}"))
-            .data(json!({ "bootId": boot_id, "currentSeq": head, "resume": resume_str }).to_string());
+            .data(
+                json!({
+                    "bootId": boot_id, "currentSeq": head, "resume": resume_str,
+                    "onlineHumans": eng_clone.online_humans(),
+                })
+                .to_string(),
+            );
         if tx.send(Ok(hello)).await.is_err() {
+            eng_clone.record_human_sse_disconnect(&addr);
             return;
         }
-        eng_clone.record_human_sse_connect(&addr);
         loop {
             let next_item = tokio::select! {
                 _ = tx.closed() => break,
+                update = presence.recv() => {
+                    // Reconnect on overflow for a fresh presence snapshot and replay cursor.
+                    let Ok((address, status)) = update else { break };
+                    let event = Event::default()
+                        .event("presence_updated")
+                        .data(json!({ "address": address, "status": status }).to_string());
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 item = sub.next(&eng_clone) => item,
             };
             match next_item {

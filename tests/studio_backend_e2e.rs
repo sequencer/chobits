@@ -1013,6 +1013,58 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
     }
 }
 
+#[tokio::test]
+async fn studio_reply_notifications_do_not_change_membership() {
+    use chobits::federation::studio_store::UpdateParticipantReq;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let thread = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Notifications".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = thread["id"].as_str().unwrap();
+    let addr = alice.address.as_canonical();
+    for subscribed in [true, false] {
+        engine
+            .upsert_thread_participant(
+                &alice,
+                tid,
+                &addr,
+                UpdateParticipantReq {
+                    subscribed: Some(subscribed),
+                    role: None,
+                    trigger_policy: None,
+                },
+            )
+            .await
+            .unwrap();
+        let list = engine.list_studio_threads(&alice).await.unwrap();
+        let detail = engine
+            .get_studio_thread_detail(&alice, tid, false)
+            .await
+            .unwrap();
+        assert_eq!(list[0]["viewerSubscribed"], subscribed);
+        assert_eq!(detail["viewerSubscribed"], subscribed);
+        assert_eq!(detail["participants"][0]["address"], addr);
+        assert_eq!(detail["participants"][0]["subscribed"], subscribed);
+        assert_eq!(detail["revision"], thread["revision"]);
+    }
+    for h in handles {
+        h.abort();
+    }
+}
+
 // ============================================================================
 // Test 4: SSE Replay / Cursor / Reboot / Lag
 // ============================================================================
@@ -1090,6 +1142,32 @@ async fn e2e_studio_sse_replay_cursor_reboot_and_lag() {
     let first = next_event(&mut stream).await;
     assert!(first.contains("first"), "{first}");
     assert!(!first.contains("top-secret"));
+    assert!(next_event(&mut stream).await.contains("second"));
+    let bob = value["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|id| id["name"] == "bob")
+        .unwrap();
+    assert_eq!(bob["status"], "offline");
+    assert!(hello.contains(bob["address"].as_str().unwrap()));
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap()
+        .address
+        .as_canonical();
+    let before = engine.current_studio_event_seq();
+    assert!(engine.record_human_sse_connect(&alice));
+    let online = next_event(&mut stream).await;
+    assert!(online.contains("event: presence_updated") && online.contains(&alice));
+    assert!(online.contains("\"online\"") && !online.contains("id: "));
+    assert!(!engine.record_human_sse_connect(&alice));
+    assert!(!engine.record_human_sse_disconnect(&alice));
+    assert!(engine.record_human_sse_disconnect(&alice));
+    let offline = next_event(&mut stream).await;
+    assert!(offline.contains("\"offline\"") && offline.contains(&alice));
+    assert_eq!(engine.current_studio_event_seq(), before);
     drop(stream);
 
     // Reconnect prefers Last-Event-ID over query cursor.

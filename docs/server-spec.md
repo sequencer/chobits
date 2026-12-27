@@ -278,6 +278,11 @@ subscription, read position, and handled mentions are local to each viewer.
 Changing them never changes membership or the shared history. Filter lists,
 search, dashboard counts, and live events by current access. File routes
 always address the viewer's local workspace under local authorization.
+
+Thread lists and details return `viewerSubscribed` even when a viewer has
+access through a project alone. Set `subscribed` with a participant PUT for
+the viewer. Omit it when updating roles or wake policies. DELETE ends
+explicit membership.
 Native frames and debugging tools remain on the executing site.
 
 Include both open and closed threads in Studio bootstrap. The sidebar,
@@ -301,6 +306,13 @@ and one of the following `resume` values.
 Retain up to 60 seconds and 32 MiB of ordered events. Signal resync on
 receiver overflow. Recheck viewer rights before every event, including replay.
 Permission filtering can create gaps in the local sequence.
+
+Studio shows presence for local human accounts. A human is online while at
+least one Studio event stream is connected. The bootstrap reports current
+status and each `hello` includes the current `onlineHumans` addresses.
+The first connection and last disconnect send ephemeral `presence_updated`
+events with `address` and `status` to other local Studio sessions. These
+events have no ID and do not advance the replay cursor.
 
 These SSE cursors only resume a local UI stream. Federation uses durable
 thread revisions, independent of process restarts and individual viewers.

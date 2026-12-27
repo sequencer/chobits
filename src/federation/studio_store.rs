@@ -2586,13 +2586,16 @@ impl FederationEngine {
                     t.creator, t.labels_json, t.current_seq, t.current_revision, t.sync_state,
                     t.last_synced_at, t.summary_agent, t.summary, t.summary_updated_at,
                     t.summary_revision, t.summary_post_seq, t.created_at, t.updated_at,
-                    tm.role AS explicit_role,
+                    tm.role AS explicit_role, COALESCE(sub.subscribed, 0) AS viewer_subscribed,
                     pm.permission AS project_role,
                     p.creator AS project_creator
              FROM threads t
              LEFT JOIN thread_memberships tm
                ON tm.site_id = t.site_id AND tm.home_site = t.home_site AND tm.thread_id = t.thread_id
               AND tm.member_site = $2 AND tm.member_account_id = $3 AND tm.active = 1
+             LEFT JOIN user_thread_subscriptions sub
+               ON sub.site_id = t.site_id AND sub.home_site = t.home_site AND sub.thread_id = t.thread_id
+              AND sub.viewer_address = $4
              LEFT JOIN projects p
                ON t.home_site = $1 AND p.site_id = $1 AND p.id = t.project_id
              LEFT JOIN project_members pm
@@ -2673,6 +2676,7 @@ impl FederationEngine {
                 "createdAt": r.try_get::<String, _>("created_at")?,
                 "updatedAt": r.try_get::<String, _>("updated_at")?,
                 "role": effective.unwrap_or(ThreadRole::Read).as_str(),
+                "viewerSubscribed": r.try_get::<i64, _>("viewer_subscribed")? != 0,
                 "unreadCount": unread_count,
                 "unhandledMentionSeqs": unhandled_mention_seqs,
             }));
@@ -2848,6 +2852,7 @@ impl FederationEngine {
             "createdAt": trow.try_get::<String, _>("created_at")?,
             "updatedAt": trow.try_get::<String, _>("updated_at")?,
             "role": effective_role.as_str(),
+            "viewerSubscribed": viewer_subscribed,
             "participants": participants,
             "posts": posts,
             "runs": runs,
@@ -5722,6 +5727,7 @@ impl FederationEngine {
                     "name": r.get::<String, _>(1),
                     "displayName": r.get::<String, _>(2),
                     "kind": "human",
+                    "status": if self.is_human_online(r.get(0)) { "online" } else { "offline" },
                     "site": self.site_id(),
                     "isAdmin": r.get::<i64, _>(3) != 0,
                 })

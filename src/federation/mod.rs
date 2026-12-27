@@ -500,6 +500,9 @@ impl FederationEngine {
             .unwrap_or_else(|e| e.into_inner());
         let count = map.entry(addr_canonical.to_owned()).or_insert(0);
         *count += 1;
+        if *count == 1 {
+            self.broadcast_presence(addr_canonical, "online");
+        }
         *count == 1
     }
 
@@ -514,11 +517,21 @@ impl FederationEngine {
         };
         if *count <= 1 {
             map.remove(addr_canonical);
+            self.broadcast_presence(addr_canonical, "offline");
             true
         } else {
             *count -= 1;
             false
         }
+    }
+
+    fn online_humans(&self) -> Vec<String> {
+        self.human_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Check whether a local human currently has at least one live SSE connection.
