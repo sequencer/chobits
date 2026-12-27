@@ -6,7 +6,8 @@
 
 use axum::Router;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chobits::config::ManagedWorkerSpec;
+mod common;
+use common::poll_idle_worker;
 use chobits::federation::account_pool::WorkerModelsReportRequest;
 use chobits::federation::crypto::sha256_hex;
 use chobits::federation::db::{FedDb, open_sqlite_pool};
@@ -376,7 +377,10 @@ async fn pair_spiffe_sites(
             .into_iter()
             .find(|r| r.peer_site_id == a.site_id())
             .unwrap();
+        assert_eq!(req.remote_request_id.unwrap().to_string(), inbound.id);
+        assert_eq!(req.expires_at, inbound.expires_at);
         b.decide_peer_request(&inbound.id, true).await.unwrap();
+        assert_eq!(a.peer_request(&req.id).await.unwrap().status, "approved");
     }
     wait_until(Duration::from_secs(5), || async {
         a.list_pinned_peers()
@@ -391,16 +395,6 @@ async fn pair_spiffe_sites(
                 .any(|p| p.site_id == a.site_id())
     })
     .await;
-}
-
-fn make_worker_spec(name: &str, harness: &str, permission: &str) -> ManagedWorkerSpec {
-    ManagedWorkerSpec {
-        name: name.into(),
-        harness: Some(harness.into()),
-        permission: Some(permission.into()),
-        enabled: Some(true),
-        ..Default::default()
-    }
 }
 
 async fn spiffe_client_for(engine: &FederationEngine, target_site: &str) -> reqwest::Client {
@@ -615,6 +609,98 @@ async fn e2e_legacy_db_refused_without_mutation() {
 // Test 1: Two-site human invite, Fuse folded source expansion, attachment,
 //         and strict unrelated-user isolation on both sites
 // ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn peer_pair_cli_observes_expiry_and_restart_does_not_renew_it() {
+    use chobits::federation::http::admin_console_routes;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = EphemeralDir::start();
+    let (a, _, _, mut ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (b, _, url, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    let socket = dir.path().join("admin.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let app = admin_console_routes(a.clone());
+    ha.push(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap()
+    }));
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chobits"))
+        .args(["peer", "pair", &url, "--admin-socket"])
+        .arg(&socket)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let hint = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(hint.contains("Waiting for site-b"), "{hint}");
+    let inbound = b
+        .list_peer_requests(Some("pending"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let outbound = a
+        .list_peer_requests(Some("pending"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(inbound.pair_nonce, outbound.pair_nonce);
+    assert!(
+        lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(&format!("chobits peer approve {}", inbound.id))
+    );
+    for approve in [true, false] {
+        assert!(a.decide_peer_request(&outbound.id, approve).await.is_err());
+    }
+
+    // Age both persisted copies without a five-minute wall-clock delay.
+    let issued = (Utc::now() - chrono::Duration::seconds(300)).to_rfc3339();
+    for site in [&a, &b] {
+        sqlx::query("UPDATE peer_requests SET created_at = $1 WHERE pair_nonce = $2")
+            .bind(&issued)
+            .bind(&inbound.pair_nonce)
+            .execute(site.db.pool())
+            .await
+            .unwrap();
+    }
+    abort_all(hb);
+    b.db.pool().close().await;
+    drop(b);
+    let (b, _, _, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    assert!(
+        b.list_peer_requests(Some("pending"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(b.decide_peer_request(&inbound.id, true).await.is_err());
+
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "expired");
+    assert_eq!(result["id"], outbound.id);
+    assert!(a.list_pinned_peers().await.unwrap().is_empty());
+    assert!(b.list_pinned_peers().await.unwrap().is_empty());
+    abort_all(ha);
+    abort_all(hb);
+}
 
 #[tokio::test]
 async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
@@ -977,10 +1063,8 @@ async fn e2e_same_thread_id_at_two_homes_disjoint_state() {
 async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_reconnect() {
     let dir = EphemeralDir::start();
     let (home, _uh, _ph, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
-    let (exec, _ue, pe, he) = spawn_federation_site_split("exec", &dir, 2, None, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (exec, _ue, pe, he) = spawn_federation_site_split("exec", &dir, 2, None, |_| {}).await;
+    poll_idle_worker(&exec, "codex").await;
     pair_spiffe_sites(&home, &exec, &pe).await;
 
     let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
@@ -1388,9 +1472,9 @@ async fn e2e_agent_to_agent_cross_site_mention_dedup_no_callback_and_hop_pause()
     let dir = EphemeralDir::start();
     let (home, _uh, ha) = spawn_local_site("home", &dir, |cfg| {
         cfg.max_agent_hop_depth = 2;
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
     })
     .await;
+    poll_idle_worker(&home, "codex").await;
 
     let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
     let th = home
@@ -1522,14 +1606,10 @@ async fn e2e_agent_to_agent_cross_site_mention_dedup_no_callback_and_hop_pause()
 async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
     let dir = EphemeralDir::start();
     let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
-    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
-    let (site_c, _uc, pc, hc) = spawn_federation_site_split("site-c", &dir, 3, None, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    poll_idle_worker(&site_b, "codex").await;
+    let (site_c, _uc, pc, hc) = spawn_federation_site_split("site-c", &dir, 3, None, |_| {}).await;
+    poll_idle_worker(&site_c, "codex").await;
     pair_spiffe_sites(&site_a, &site_b, &pb).await;
     pair_spiffe_sites(&site_a, &site_c, &pc).await;
 
@@ -1657,10 +1737,8 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
     assert_eq!(err_eff.status_code(), 400);
 
     // 6d. Local capability change during review -> fails without silent substitution.
-    let (local_eng, _ul, hl) = spawn_local_site("cap-site", &dir, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (local_eng, _ul, hl) = spawn_local_site("cap-site", &dir, |_| {}).await;
+    poll_idle_worker(&local_eng, "codex").await;
     let l_admin = local_eng.ensure_human_user("iss", "admin", "admin", "Admin").await.unwrap();
     let l_th = local_eng
         .create_studio_thread(
@@ -1778,10 +1856,8 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
 #[tokio::test]
 async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
     let dir = EphemeralDir::start();
-    let (eng, _url, handles) = spawn_local_site("spawn-site", &dir, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (eng, _url, handles) = spawn_local_site("spawn-site", &dir, |_| {}).await;
+    poll_idle_worker(&eng, "codex").await;
     eng.worker_report_models(WorkerModelsReportRequest {
         worker_id: "w-1".into(),
         harness: "codex".into(),
@@ -2179,10 +2255,8 @@ async fn e2e_fuse_during_partition_preserves_concurrent_sibling_reply() {
 #[tokio::test]
 async fn e2e_execution_gate_deny_read_preserved_grant_revocation_and_stale_takeover() {
     let dir = EphemeralDir::start();
-    let (eng, _url, handles) = spawn_local_site("gate-site", &dir, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (eng, _url, handles) = spawn_local_site("gate-site", &dir, |_| {}).await;
+    poll_idle_worker(&eng, "codex").await;
 
     let alice = eng.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
     let bob = eng.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
@@ -2528,11 +2602,11 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
             .workspaces_dir(Some(state_dir.join("workspaces")))
             .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
             .worker_token(Some("worker-secret-token".into()))
-            .worker_entries(vec![make_worker_spec("codex", "codex", "workspace-write")])
             .build()
     };
 
     let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    poll_idle_worker(&eng, "codex").await;
     let alice = eng.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
     let bob = eng.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
     let th = eng
@@ -2593,6 +2667,21 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
         .await
         .unwrap()
         .unwrap();
+    // A server restart cannot revoke a live independent worker's unstarted claim.
+    drop(eng);
+    let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    let catalog = eng.build_local_worker_catalog(None).await.unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].harness, "codex");
+    let competitor = ClaimTurnRequest {
+        worker_id: "other-worker".into(),
+        worker_instance_id: new_uuid_v4(),
+        harness: "codex".into(),
+        supports_steer: false,
+        lease_seconds: 60,
+        wait_ms: 0,
+    };
+    assert_eq!(eng.claim_turn(competitor.clone()).await.unwrap_err().status_code(), 409);
     let _ = eng
         .process_checkpoint(
             claimed1.attempt_id,
@@ -2608,6 +2697,10 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
         )
         .await
         .unwrap();
+    // A running attempt must also keep the same owner and checkpoint sequence.
+    drop(eng);
+    let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    assert_eq!(eng.claim_turn(competitor).await.unwrap_err().status_code(), 409);
     let cp_done = CheckpointRequest::Completed {
         checkpoint_seq: 1,
         acked_steer_seq: 0,
@@ -3152,10 +3245,8 @@ async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
 #[tokio::test]
 async fn e2e_remote_human_post_auto_admits_home_wake() {
     let dir = EphemeralDir::start();
-    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    poll_idle_worker(&site_a, "codex").await;
     let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
     pair_spiffe_sites(&site_a, &site_b, &pb).await;
 
@@ -3451,10 +3542,8 @@ async fn e2e_r18_peer_v3_capability_checks_fail_closed_before_outbox_commit() {
 async fn e2e_r06_offline_restart_blocks_unconfirmed_remote_turn() {
     let dir = EphemeralDir::start();
     let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
-    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |cfg| {
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
-    })
-    .await;
+    let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    poll_idle_worker(&site_b, "codex").await;
     pair_spiffe_sites(&site_a, &site_b, &pb).await;
 
     let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
@@ -3507,14 +3596,14 @@ async fn e2e_r07_r15_cross_home_thread_id_isolation_and_home_derived_hop_depth()
     let dir = EphemeralDir::start();
     let (site_a, _ua, _pa, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |cfg| {
         cfg.max_agent_hop_depth = 1;
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
     })
     .await;
+    poll_idle_worker(&site_a, "codex").await;
     let (site_b, _ub, pb, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |cfg| {
         cfg.max_agent_hop_depth = 1;
-        cfg.worker_entries = vec![make_worker_spec("codex", "codex", "workspace-write")];
     })
     .await;
+    poll_idle_worker(&site_b, "codex").await;
     pair_spiffe_sites(&site_a, &site_b, &pb).await;
 
     let alice = site_a.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();

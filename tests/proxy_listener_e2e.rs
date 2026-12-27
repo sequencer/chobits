@@ -1,11 +1,12 @@
-//! Integration tests for the dedicated human/Studio HTTP proxy listener, socket-peer trust
+//! Integration tests for the dedicated Studio auth gateway listener, socket-peer trust
 //! enforcement, single-header identity validation, listener isolation, operator health/readiness/version
 //! endpoints, HTTP upgrade handling, CLI `serve`/admin-socket behavior, and clean-cut v3 refusal of
 //! legacy SQLite databases.
 
 use axum::{Router, routing::get};
-use chobits::config::{TrustedProxyNet, parse_trusted_proxy_net};
+use chobits::config::parse_gateway_net;
 use chobits::federation::{FederationEngine, SiteConfig};
+use ipnet::IpNet;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -30,9 +31,9 @@ async fn spawn_split_site(
     trusted_specs: &[&str],
     studio_dist: Option<&Path>,
 ) -> SplitListeners {
-    let trusted: Vec<TrustedProxyNet> = trusted_specs
+    let trusted: Vec<IpNet> = trusted_specs
         .iter()
-        .map(|raw| parse_trusted_proxy_net(raw).unwrap())
+        .map(|raw| parse_gateway_net(raw).unwrap())
         .collect();
 
     let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -55,7 +56,7 @@ async fn spawn_split_site(
         .build();
     let engine = FederationEngine::open(cfg).await.unwrap();
 
-    let mut proxy_app = chobits::federation::http::proxy_routes(engine.clone());
+    let mut proxy_app = chobits::federation::http::auth_gateway_routes(engine.clone());
     if let Some(dist) = studio_dist {
         let index = dist.join("index.html");
         proxy_app =
@@ -66,7 +67,7 @@ async fn spawn_split_site(
             get(|| async { "<!doctype html><title>Chobits Studio</title>" }),
         ));
     }
-    let proxy_tcp_app = chobits::federation::http::wrap_trusted_proxy_router(proxy_app, trusted);
+    let proxy_tcp_app = chobits::federation::http::restrict_gateway_peers(proxy_app, trusted);
     let worker_app = chobits::federation::http::worker_agent_routes(engine.clone());
     let peer_app = chobits::federation::http::peer_routes(engine.clone());
 
@@ -823,7 +824,7 @@ async fn refuses_legacy_sqlite_state_and_handles_http_upgrade_on_v3_state() {
         let pubkey_before = eng.public_key_b64();
         let unix_like_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unix_like_addr = unix_like_listener.local_addr().unwrap();
-        let app = chobits::federation::http::proxy_routes(eng.clone());
+        let app = chobits::federation::http::auth_gateway_routes(eng.clone());
         let srv = tokio::spawn(async move {
             let _ = axum::serve(unix_like_listener, app).await;
         });
@@ -988,7 +989,7 @@ async fn refuses_legacy_sqlite_state_and_handles_http_upgrade_on_v3_state() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() {
+async fn cli_serve_selects_one_auth_gateway_and_supports_credential_rotation() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = env!("CARGO_BIN_EXE_chobits");
 
@@ -997,25 +998,20 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         l.local_addr().unwrap().port()
     };
     let wk_port1 = pick_port();
-    let px_port1 = pick_port();
-    let sock1 = tmp.path().join("coexist.sock");
+    let sock1 = tmp.path().join("gateway.sock");
     let state1 = tmp.path().join("state1");
     let tok_file = tmp.path().join("worker-token");
     std::fs::write(&tok_file, format!("{WORKER_TOKEN}\n")).unwrap();
 
-    // 1. Coexistence mode: both Unix socket and dedicated HTTP proxy listener active simultaneously.
+    // 1. The Unix socket serves Studio without a TCP gateway listener.
     let mut child1 = tokio::process::Command::new(bin)
         .args([
             "serve",
             "--site-id",
-            "coexist-site",
+            "unix-site",
             "--listen",
             &format!("127.0.0.1:{wk_port1}"),
-            "--proxy-listen",
-            &format!("127.0.0.1:{px_port1}"),
-            "--trusted-proxy",
-            "127.0.0.1/32",
-            "--proxy-socket",
+            "--auth-gateway-socket",
             &sock1.to_string_lossy(),
             "--state-dir",
             &state1.to_string_lossy(),
@@ -1027,26 +1023,12 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         .spawn()
         .unwrap();
 
-    let px_addr1: SocketAddr = format!("127.0.0.1:{px_port1}").parse().unwrap();
-    let mut ready = false;
     for _ in 0..60 {
-        if sock1.exists() && tokio::net::TcpStream::connect(px_addr1).await.is_ok() {
-            ready = true;
+        if sock1.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        ready,
-        "chobits serve failed to bind coexisting proxy socket and TCP listener"
-    );
-
-    let (ok_tcp, _, _) =
-        raw_http_from_ip("127.0.0.1", px_addr1, "GET", "/fed/v1/ready", &[], "").await;
-    assert_eq!(ok_tcp, 200);
-    let (deny_tcp, _, _) =
-        raw_http_from_ip("127.0.0.2", px_addr1, "GET", "/fed/v1/ready", &[], "").await;
-    assert_eq!(deny_tcp, 403);
 
     let mut unix_stream = tokio::net::UnixStream::connect(&sock1).await.unwrap();
     unix_stream
@@ -1061,7 +1043,7 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
     let _ = child1.kill().await;
     let _ = child1.wait().await;
 
-    // 2. TCP-only proxy mode (`--no-proxy-socket`): no Unix socket created, TCP proxy works.
+    // 2. TCP mode replaces a Unix socket provided by the environment.
     let wk_port2 = pick_port();
     let px_port2 = pick_port();
     let sock2 = tmp.path().join("disabled.sock");
@@ -1073,16 +1055,14 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
             "tcp-only-site",
             "--listen",
             &format!("127.0.0.1:{wk_port2}"),
-            "--proxy-listen",
+            "--auth-gateway-listen",
             &format!("127.0.0.1:{px_port2}"),
-            "--trusted-proxy",
+            "--trusted-auth-gateway",
             "127.0.0.1",
-            "--proxy-socket",
-            &sock2.to_string_lossy(),
-            "--no-proxy-socket",
             "--state-dir",
             &state2.to_string_lossy(),
         ])
+        .env("CHOBITS_AUTH_GATEWAY_SOCKET", &sock2)
         .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1099,14 +1079,17 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready2, "chobits serve failed to bind TCP-only proxy listener");
     assert!(
-        !sock2.exists(),
-        "Unix proxy socket should not exist with --no-proxy-socket"
+        ready2,
+        "chobits serve failed to bind TCP-only proxy listener"
     );
+    assert!(!sock2.exists(), "Unix socket should not exist in TCP mode");
     let (ok_tcp2, _, _) =
         raw_http_from_ip("127.0.0.1", px_addr2, "GET", "/fed/v1/ready", &[], "").await;
     assert_eq!(ok_tcp2, 200);
+    let (deny_tcp, _, _) =
+        raw_http_from_ip("127.0.0.2", px_addr2, "GET", "/fed/v1/ready", &[], "").await;
+    assert_eq!(deny_tcp, 403);
 
     let _ = child2.kill().await;
     let _ = child2.wait().await;
@@ -1263,11 +1246,10 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
             "console.example.com",
             "--listen",
             &format!("127.0.0.1:{wk_port}"),
-            "--proxy-listen",
+            "--auth-gateway-listen",
             &format!("127.0.0.1:{px_port}"),
-            "--trusted-proxy",
+            "--trusted-auth-gateway",
             "127.0.0.1/32",
-            "--no-proxy-socket",
             "--admin-socket",
             &admin_sock.to_string_lossy(),
             "--state-dir",
@@ -1347,10 +1329,8 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
             "person",
             "admin",
             "alice",
-            "--domain",
-            "console.example.com",
-            "--state-dir",
-            &state_dir.to_string_lossy(),
+            "--admin-socket",
+            &admin_sock.to_string_lossy(),
             "--non-interactive",
         ])
         .output()
@@ -1379,10 +1359,8 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .args([
             "person",
             "login",
-            "--domain",
-            "console.example.com",
-            "--state-dir",
-            &state_dir.to_string_lossy(),
+            "--admin-socket",
+            &admin_sock.to_string_lossy(),
             "--issuer",
             ISSUER,
             "--subject",
@@ -1428,7 +1406,106 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .await
         .unwrap();
     assert_eq!(web_peer_res.status().as_u16(), 404);
+    for port in [px_port, wk_port] {
+        let res = client
+            .post(format!("http://127.0.0.1:{port}/admin/v1/persons"))
+            .header("X-Auth-Issuer", ISSUER)
+            .header("X-Auth-Subject", "alice-sub")
+            .bearer_auth(WORKER_TOKEN)
+            .json(&json!({ "action": "archive", "user": "alice" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(!res.status().is_success(), "person admin route exposed on {port}");
+    }
 
     let _ = srv.kill().await;
     let _ = srv.wait().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_site_keeps_worker_and_admin_interfaces_without_studio() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let gateway = runtime.join("proxy/http.sock");
+    let admin = runtime.join("admin.sock");
+    let worker = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        json!({
+            "paths": { "state_dir": dir.path(), "runtime_dir": runtime },
+            "site": {
+                "id": "headless",
+                "worker_api": { "listen_addr": worker.to_string() },
+                "auth_gateway": { "socket_path": gateway }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chobits"))
+        .args(["serve", "--no-auth-gateway", "--config"])
+        .arg(&config)
+        .env_clear()
+        .env("CHOBITS_WORKER_TOKEN", WORKER_TOKEN)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if admin.exists() && tokio::net::TcpStream::connect(worker).await.is_ok() {
+            break;
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(tokio::net::UnixStream::connect(&admin).await.is_ok());
+    assert!(!gateway.exists());
+    let (status, _, _) = raw_http_from_ip("127.0.0.1", worker, "GET", "/readyz", &[], "").await;
+    assert_eq!(status, 200);
+    let (status, _, _) = raw_http_from_ip(
+        "127.0.0.1",
+        worker,
+        "GET",
+        "/fed/v1/studio/bootstrap",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let report = tokio::process::Command::new(env!("CARGO_BIN_EXE_chobits"))
+        .args(["status", "--json", "--config"])
+        .arg(config)
+        .env_clear()
+        .env("CHOBITS_NO_AUTH_GATEWAY", "true")
+        .output()
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(payload["healthy"], true);
+    assert_eq!(payload.get("auth_gateway"), Some(&Value::Null));
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_gateway_denies_requests_if_the_service_omits_peer_metadata() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = chobits::federation::http::restrict_gateway_peers(
+        Router::new().route("/", get(|| async { "ok" })),
+        vec![parse_gateway_net("127.0.0.1").unwrap()],
+    );
+    // Deliberately omit into_make_service_with_connect_info.
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (status, _, _) = raw_http_from_ip("127.0.0.1", addr, "GET", "/", &[], "").await;
+    server.abort();
+    assert_eq!(status, 403);
 }

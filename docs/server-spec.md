@@ -122,12 +122,18 @@ recovery in section 6 may transfer live work to a replacement.
 
 | Listener | Authentication | Permitted operations |
 |---|---|---|
-| Human proxy TCP or Unix socket | Trusted proxy with exactly one nonempty `X-Auth-Issuer` and `X-Auth-Subject` | Studio, account mapping, human APIs |
+| Auth gateway TCP or Unix socket | Trusted gateway with exactly one nonempty `X-Auth-Issuer` and `X-Auth-Subject` | Studio, account mapping, human APIs |
 | Worker TCP | Configured worker bearer token | Claim and checkpoint |
 | Agent on worker TCP | Server-issued attempt bearer token held by the worker bridge | Operations scoped to the active thread and attempt |
+| Admin Unix socket | Local OS access, socket mode 0600 | Human identity management and peer pairing decisions |
 | Peer mTLS | SPIFFE identity and pinned site key after pairing | Pairing, thread operations, authorized blob transfer |
 
-Trust the actual proxy socket peer against `site.studio.trusted_proxies` on TCP.
+The auth gateway authenticates humans through the site's OIDC frontend.
+Resolve `site.auth_gateway` to one mode after environment and CLI overrides.
+Omission selects the local Unix socket. An explicit socket path is exclusive
+with TCP settings. A null value disables Studio and human HTTP routes.
+On TCP require a bind address and a nonempty `site.auth_gateway.trusted_ips`
+list. Deny requests without a known and trusted immediate socket peer.
 Ignore forwarded client addresses for this decision. The proxy strips incoming
 `x-auth-*` and `x-chobits-*`. Reject duplicate, partial, control-character or
 hop-by-hop identity headers and `X-Chobits-Actor` with 400. Missing identity
@@ -173,21 +179,38 @@ canonical JSON. A blob digest instead covers the raw bytes.
 
 ### 2.3 Pairing and discovery
 
-Send a signed pairing request to `POST /fed/v1/peer/pair`. The payload
+Only an explicit console request initiates pairing. Neither directory discovery
+nor startup initiates a request. Send a signed pairing request to `POST /fed/v1/peer/pair`. The payload
 contains `site_id`, `site_uuid`, `endpoint`, `public_key_b64`, `description`,
-`features`, `spiffe_id`, `trust_domain`, and a fresh UUID `pair_nonce`.
+`features`, `spiffe_id`, `trust_domain`, a fresh UUID `pair_nonce`, and the UTC
+RFC 3339 timestamp `issued_at`. Both sites retain the signed issue time as
+the request creation time. Cap a future timestamp at local receipt time.
+The fixed lifetime is five minutes. At or after the deadline an undecided
+request is expired. Preserve expired nonces for replay detection. A restart
+cannot reset the deadline and completed decisions keep their status.
 
 1. Require a different site ID, matching certificate identity and domain,
    a valid public key, a valid proof-of-possession signature, and the site
    UUID derived from that key. Accept only HTTPS origins without credentials,
    path, query, fragment, or link-local IP. Loopback requires explicit opt-in.
-2. Require site administrator approval unless `spiffe.auto_accept_peers`
-   includes the site. Send the local site tuple and original nonce as a
-   signed acknowledgment to `POST /fed/v1/peer/pair/ack`. Accept only a
-   pending request with the matching peer and nonce.
+2. Only the receiving site can decide a pending request. Require its operator
+   to approve unless `site.federation.auto_accept_peers` matches the verified
+   initiator or an identical pin already exists. Return the inbound request
+   ID and status. For a manual decision send the local site tuple, decision
+   and original nonce as a signed acknowledgment to `POST /fed/v1/peer/pair/ack`.
+   Match the outbound request by peer identity and nonce. Check expiry inside
+   the write transaction for every decision, including automatic acceptance,
+   the initiating site's response handling and signed acknowledgments.
 3. Pin the trust domain, UUID, and key to the site ID. Reject mismatches
    with 409. An authenticated repeat with the identical tuple may refresh
    the endpoint and features.
+
+On the admin socket, `POST /admin/v1/peers/pair` starts a request.
+`GET /admin/v1/peers/requests` filters by effective status, including
+`expired`. Read one local request at `GET /admin/v1/peers/requests/{id}`
+and decide an inbound request at `POST /admin/v1/peers/requests/{id}/decision`.
+The two IDs are local to their respective sites. The initiating CLI waits
+for its own request and exits successfully only on approval.
 
 Authenticate `GET /fed/v1/discover?q=...`. Match all whitespace-separated tokens
 case-insensitively across published metadata. Publish only discoverable, active
@@ -489,6 +512,11 @@ part of a site operation. The resource site evaluates that identity against
 its own policy. A cached response must be scoped to that requester and
 thread. Never disclose account slots, provider credentials, or unrelated
 private resources. Directory discovery alone cannot authorize a spawn.
+
+Show a local harness as online while it has recent authenticated worker
+activity or an unexpired process lease. An idle claim poll establishes
+presence without acquiring a durable lease. A permission setting or published
+directory record alone cannot establish local worker presence.
 
 The resource site builds each entry from the selected harness's model
 inventory and local authorization policy. Include a model and effort only
@@ -835,6 +863,11 @@ selection, download, and extraction.
 
 ### 8.1 Local HTTP surface
 
+The admin socket alone offers `GET, POST /admin/v1/persons` for listing
+and managing local human accounts and the [pairing routes](#23-pairing-and-discovery).
+The running server selects the site and database. An explicit offline
+`person bootstrap` can provision a first administrator when none exists.
+
 The following routes are relative to `/fed/v1`. Route IDs resolve locally to
 ThreadRefs. Forward shared mutations to the home with authenticated attribution.
 Do not expose peer credentials to browsers or harnesses.
@@ -842,7 +875,7 @@ Do not expose peer credentials to browsers or harnesses.
 | Route family | Responsibility |
 |---|---|
 | `GET /studio/bootstrap`, `GET /studio/events`, `/me/*`, `/inbox/*` | Authorized views, activity, personal preferences and receipts |
-| `/users/map`, `/peers/*`, `/directory/*`, `GET /discover` | Identity, admin pairing, publication, discovery |
+| `/users/map`, `/peers/{site_id}/health`, `/directory/*`, `GET /discover` | Identity, peer health, publication, discovery |
 | `/projects`, `/projects/{id}/members`, `/projects/{id}/wiki`, `/wikis` | Home project governance and knowledge |
 | `GET, POST /threads`, `GET, PATCH /threads/{id}` | List, create, inspect, change lifecycle and metadata |
 | `/threads/{id}/invitations`, `/threads/{id}/participants/{addr}` | Invite, decide, change role or policy, leave, remove |
@@ -856,23 +889,31 @@ Do not expose peer credentials to browsers or harnesses.
 | `POST /blobs`, `GET /blobs/{sha256}` | Stage and retrieve authorized artifacts |
 | `POST /worker/claim`, `POST /worker/attempts/{attempt_id}/checkpoint` | Worker protocol only |
 
-### 8.2 Startup and supervision
+### 8.2 Startup and recovery
 
 Serialize writes locally. Persist memberships, changes, cursor positions,
 outbox, operation outcomes, holds, grants, bindings, and attempts across
 restart. Before serving, remove abandoned staging, reconcile policy versions,
-expire dead managed-worker claims, process due leases and holds, reconcile
+process due leases and holds, reconcile
 orphaned runs, and resume deliveries. Preserve legitimate waiting or held
 runs with no turn yet. Reconcile remote memberships before starting pending
 work. Arm the next deadline from persisted expirations. An idle server with
 no deadlines needs no polling queries.
 
 Read the [shared configuration](configuration/README.md). Require `site.id`
-in the site section. Supervise only `worker.harnesses.<name>.managed` entries
-set to true. Manage one worker process per harness. On exit release its process lease,
-expire unstarted attempts, and restart with backoff from 1 to 30 seconds.
-Pass the selected config file, worker token, resolved workspaces root, and runtime
-paths to the worker. Apply the worker sandbox before launching a harness.
+and a worker credential. The site can start and remain ready with zero
+connected workers. Operators start, stop, and restart the adapters through
+their own process manager. The server never launches worker executables or
+reads their logs for readiness.
+
+On restart, retain unexpired harness leases, current attempts, checkpoint
+sequences and attempt tokens. Use the same expiry rules as [§6.3](#63-worker-ownership-and-checkpoints).
+An idle worker becomes visible again on its next authenticated poll or report.
+Reconcile stored worker policy versions against current site and harness
+ceilings, including limits removed while the server was stopped.
+
+`chobits serve --check` resolves site settings, credentials and SPIFFE
+configuration and exits before binding listeners or opening site storage.
 
 | Role | CLI / Env / Config | User Default (XDG) | NixOS Default | Contents & Permissions |
 |---|---|---|---|---|
@@ -880,10 +921,10 @@ paths to the worker. Apply the worker sandbox before launching a harness.
 | **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `paths.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with `blobs/.staging/` reconciled on startup when `site.blobs.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
 | **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/chobits/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`). |
 | **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `paths.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `0700`). |
-| **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_PROXY_SOCKET` / `site.studio.socket_path`). |
+| **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_AUTH_GATEWAY_SOCKET` / `site.auth_gateway.socket_path`). |
 
 - **System vs. user path rule:** Dot-prefixed XDG paths (`.config`, `.local`) are strictly for regular non-system user homes (or explicit `XDG_*` overrides) and MUST never be placed under system paths (such as `/var/lib`, `/var`, `/run`, `/etc`, `/root`, `/`) or used when running as a system account.
-- **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/chobits`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and `proxy_socket`'s parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).
+- **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/chobits`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and the auth gateway socket's parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).
 - **Worker permissions** use the lower of `site.max_worker_permission`
   (default `workspace-write`) and `site.harness_permission_limits.<name>`.
   Apply this ceiling to catalog choices, policy versioning and authorization.
@@ -906,6 +947,26 @@ implement the v3 claim schema and reject any claim without a `ThreadRef`.
 Use at least two independently stored sites. Run the ordinary collaboration
 cases both locally and across a peer link.
 
+- Start two sites with directory discovery and verify neither initiates pairing.
+  Run `peer pair`, deny self-approval, reject from the receiving site and check
+  the initiator exits with failure. Repeat with approval and check both pins.
+  At exactly five minutes reject decisions and delayed acknowledgments,
+  retain the nonce, and omit the request from pending lists after restart.
+- Bootstrap a first administrator offline and refuse a second one. Manage
+  logins and grants over the running site's admin socket. Check the other
+  listeners reject the same requests.
+- Exercise Unix, TCP and disabled gateway modes. Reject simultaneous transports,
+  TCP without trusted IPs, and forged identity headers from untrusted peers.
+  Check that disabled mode leaves the worker and admin interfaces available.
+- Start the site without workers and verify readiness and an empty local
+  catalog. Connect an idle worker, then let its presence expire. Confirm a
+  permission limit alone never advertises an online harness. Select an
+  unavailable worker by address alongside a connected harness and verify
+  the server rejects the request without substituting another worker.
+- Restart the server with an unexpired claim, then again after checkpoint
+  zero. Reject a competing instance, accept the original worker's next
+  checkpoint and publish its final reply once. Repeat with elapsed leases
+  and check unstarted requeue and running reconciliation separately.
 - Configure a read-only harness and another with no explicit limit. Check
   the catalog and resulting claims against the site ceiling. Raising the
   second harness to full access requires an explicit site opt-in.

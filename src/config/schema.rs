@@ -1,7 +1,7 @@
 //! Internal settings (`deny_unknown_fields`) and environment bindings.
 use crate::federation::types::SiteFeatures;
-use crate::worker::WorkerMcpServer;
 use anyhow::{Context, Result};
+use chobits_config::{AuthGatewayConfig, McpServerConfig, deserialize_nullable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -52,6 +52,11 @@ pub(crate) struct SiteOptions {
     pub(crate) description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) features: Option<SiteFeatures>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable"
+    )]
+    pub(crate) auth_gateway: Option<Option<AuthGatewayConfig>>,
     #[serde(skip_serializing_if = "SiteHttpOptions::is_empty")]
     pub(crate) http: SiteHttpOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,8 +75,8 @@ pub(crate) struct SiteOptions {
     pub(crate) secrets_key_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "SiteStudioOptions::is_empty")]
     pub(crate) studio: SiteStudioOptions,
-    #[serde(skip_serializing_if = "SiteWorkersOptions::is_empty")]
-    pub(crate) workers: SiteWorkersOptions,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) harness_permission_limits: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "SiteStorageOptions::is_empty")]
     pub(crate) storage: SiteStorageOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +92,7 @@ impl SiteOptions {
             && self.default_worker_permission.is_none()
             && self.description.is_none()
             && self.features.is_none()
+            && self.auth_gateway.is_none()
             && self.http.is_empty()
             && self.database_url.is_none()
             && self.directory_url.is_none()
@@ -96,7 +102,7 @@ impl SiteOptions {
             && self.studio_dist.is_none()
             && self.secrets_key_file.is_none()
             && self.studio.is_empty()
-            && self.workers.is_empty()
+            && self.harness_permission_limits.is_empty()
             && self.storage.is_empty()
             && self.require_spiffe_peers.is_none()
             && self.directory_spiffe_path.is_none()
@@ -144,21 +150,11 @@ impl SiteStorageOptions {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SiteHttpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) token_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) public_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) listen_addr: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) proxy_listen_addr: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "string_list"
-    )]
-    pub(crate) trusted_proxies: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) proxy_socket: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) enable_proxy_socket: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) admin_socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,75 +169,15 @@ pub(crate) struct SiteHttpOptions {
 
 impl SiteHttpOptions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.public_url.is_none()
+        self.token_file.is_none()
+            && self.public_url.is_none()
             && self.listen_addr.is_none()
-            && self.proxy_listen_addr.is_none()
-            && self.trusted_proxies.is_none()
-            && self.proxy_socket.is_none()
-            && self.enable_proxy_socket.is_none()
             && self.admin_socket.is_none()
             && self.enable_admin_socket.is_none()
             && self.peer_listen_addr.is_none()
             && self.allow_non_loopback.is_none()
             && self.max_body_bytes.is_none()
     }
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct SiteWorkersOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) entries: Option<Vec<ManagedWorkerSpec>>,
-}
-
-impl SiteWorkersOptions {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_none()
-    }
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct DefaultAgentPolicySpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "string_list_vec")]
-    pub allow: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "string_list_vec")]
-    pub hold: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "string_list_vec")]
-    pub approvers: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sharable: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unmatched_action: Option<String>,
-}
-
-fn string_list_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(string_list(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ManagedWorkerSpec {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wrapper: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness_bin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub permission: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_agent_policy: Option<DefaultAgentPolicySpec>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -396,15 +332,13 @@ impl WorkerClaudeOptions {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WorkerMcpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) servers: Option<Vec<WorkerMcpServer>>,
+    pub(crate) servers: Option<Vec<McpServerConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_timeout_secs: Option<u64>,
-    #[serde(skip)]
-    pub(crate) env_servers: Option<String>,
 }
 
 impl WorkerMcpOptions {
@@ -450,12 +384,6 @@ pub(crate) struct SpiffeOptions {
         deserialize_with = "string_list"
     )]
     pub(crate) auto_accept_peers: Option<Vec<String>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "string_list"
-    )]
-    pub(crate) peers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "SpiffeTlsOptions::is_empty")]
     pub(crate) tls: SpiffeTlsOptions,
 }
@@ -465,7 +393,6 @@ impl SpiffeOptions {
         self.socket.is_none()
             && self.trust_domains.is_none()
             && self.auto_accept_peers.is_none()
-            && self.peers.is_none()
             && self.tls.is_empty()
     }
 }
@@ -586,18 +513,26 @@ impl Settings {
                 anyhow::anyhow!("CHOBITS_LISTEN_ADDR must be an IP address and port")
             })?);
         }
-        env.string(
+        for old in [
             "CHOBITS_PROXY_LISTEN_ADDR",
-            &mut self.site.http.proxy_listen_addr,
-        );
-        env.list(
             "CHOBITS_TRUSTED_PROXIES",
-            &mut self.site.http.trusted_proxies,
-        );
-        env.path("CHOBITS_PROXY_SOCKET", &mut self.site.http.proxy_socket);
-        env.flag(
+            "CHOBITS_PROXY_SOCKET",
             "CHOBITS_ENABLE_PROXY_SOCKET",
-            &mut self.site.http.enable_proxy_socket,
+        ] {
+            anyhow::ensure!(
+                read(old).is_none(),
+                "{old} was removed. Use CHOBITS_AUTH_GATEWAY_SOCKET, CHOBITS_AUTH_GATEWAY_LISTEN with CHOBITS_TRUSTED_AUTH_GATEWAYS, or CHOBITS_NO_AUTH_GATEWAY"
+            );
+        }
+        let mut disabled = None;
+        env.flag("CHOBITS_NO_AUTH_GATEWAY", &mut disabled)?;
+        let mut trusted_ips = None;
+        env.list("CHOBITS_TRUSTED_AUTH_GATEWAYS", &mut trusted_ips);
+        self.apply_auth_gateway(
+            env.text("CHOBITS_AUTH_GATEWAY_SOCKET"),
+            env.text("CHOBITS_AUTH_GATEWAY_LISTEN"),
+            trusted_ips,
+            disabled.unwrap_or(false),
         )?;
         env.path("CHOBITS_ADMIN_SOCKET", &mut self.site.http.admin_socket);
         env.flag(
@@ -639,83 +574,28 @@ impl Settings {
             "CHOBITS_DIRECTORY_DB_PATH",
             &mut self.directory.database_path,
         );
-        env.string("CHOBITS_SERVER_URL", &mut self.worker.server_url);
-        env.string("CHOBITS_WORKER_ID", &mut self.worker.id);
-        let has_env_token = read("CHOBITS_WORKER_TOKEN").is_some();
-        let env_token_file = read("CHOBITS_WORKER_TOKEN_FILE")
-            .map(PathBuf::from);
-        if has_env_token {
-            env.string("CHOBITS_WORKER_TOKEN", &mut self.worker.token);
+        // Resolve only the site's credential. The shared worker file is a fallback.
+        if let Some(value) = read("CHOBITS_WORKER_TOKEN") {
+            let token = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("CHOBITS_WORKER_TOKEN must be valid text"))?;
+            self.worker.token = Some(token.trim().to_owned());
             self.worker.token_file = None;
-        } else if let Some(path) = env_token_file {
-            anyhow::ensure!(!path.as_os_str().is_empty(), "CHOBITS_WORKER_TOKEN_FILE must not be empty");
-            // Explicit runtime CHOBITS_WORKER_TOKEN_FILE overrides any stale inline config token.
-            self.worker.token_file = Some(path);
-            self.worker.token = None;
-        } else if let Some(cred_dir) = env.text("CREDENTIALS_DIRECTORY") {
-            let trimmed = cred_dir.trim();
-            if !trimmed.is_empty() {
-                let candidate = std::path::Path::new(trimmed).join("worker-token");
-                if candidate.is_file() {
-                    // Systemd LoadCredential overrides any stale inline config token.
-                    self.worker.token_file = Some(candidate);
-                    self.worker.token = None;
-                }
+            self.site.http.token_file = None;
+        } else if let Some(path) = read("CHOBITS_WORKER_TOKEN_FILE") {
+            anyhow::ensure!(
+                !path.is_empty(),
+                "CHOBITS_WORKER_TOKEN_FILE must not be empty"
+            );
+            self.site.http.token_file = Some(path.into());
+        } else if let Some(dir) = env.text("CREDENTIALS_DIRECTORY")
+            && !dir.trim().is_empty()
+        {
+            let candidate = std::path::Path::new(dir.trim()).join("worker-token");
+            if candidate.is_file() {
+                self.site.http.token_file = Some(candidate);
             }
         }
-        env.string("CHOBITS_HARNESS_NAME", &mut self.worker.harness_name);
-        env.path("CHOBITS_STATE_DIR", &mut self.worker.state_dir);
-        env.path("CHOBITS_WORKSPACES_DIR", &mut self.worker.workspaces_dir);
-        env.string(
-            "CHOBITS_SERVER_SPIFFE_PATH",
-            &mut self.worker.server_spiffe_path,
-        );
-        env.number(
-            "CHOBITS_HEARTBEAT_INTERVAL_MS",
-            &mut self.worker.heartbeat_interval_ms,
-        )?;
-        env.number("CHOBITS_POLL_INTERVAL_MS", &mut self.worker.poll_interval_ms)?;
-        env.number(
-            "CHOBITS_WORKER_MAX_CONCURRENCY",
-            &mut self.worker.max_concurrency,
-        )?;
-        env.number(
-            "CHOBITS_MAX_WARM_SESSIONS",
-            &mut self.worker.max_warm_sessions,
-        )?;
-        env.number(
-            "CHOBITS_SESSION_IDLE_TTL_SECS",
-            &mut self.worker.session_idle_ttl_secs,
-        )?;
-        env.string("CHOBITS_AGENT_PERMISSION", &mut self.worker.permission);
-        env.string("CHOBITS_CODEX_BIN", &mut self.worker.codex.binary);
-        env.string("CHOBITS_CODEX_SANDBOX", &mut self.worker.codex.sandbox);
-        env.string(
-            "CHOBITS_CODEX_APPROVAL_POLICY",
-            &mut self.worker.codex.approval_policy,
-        );
-        env.string("CHOBITS_AGY_BIN", &mut self.worker.agy.binary);
-        env.string("CHOBITS_AGY_PERMISSION", &mut self.worker.agy.permission);
-        env.string("CHOBITS_OMP_BIN", &mut self.worker.omp.binary);
-        if self.worker.omp.binary.is_none() {
-            env.string("CHOBITS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
-        }
-        env.string("CHOBITS_OMP_PERMISSION", &mut self.worker.omp.permission);
-        env.string("CHOBITS_CLAUDE_BIN", &mut self.worker.claude.binary);
-        env.string("CHOBITS_CLAUDE_PERMISSION", &mut self.worker.claude.permission);
-        self.worker.mcp.env_servers = env.text("CHOBITS_MCP_SERVERS");
-        env.string("CHOBITS_MCP_URL", &mut self.worker.mcp.url);
-        env.string("CHOBITS_MCP_NAME", &mut self.worker.mcp.name);
-        env.number(
-            "CHOBITS_MCP_TOOL_TIMEOUT_SECS",
-            &mut self.worker.mcp.tool_timeout_secs,
-        )?;
-        env.string("CHOBITS_BWRAP_BIN", &mut self.sandbox.bwrap_bin);
-        env.paths("CHOBITS_SANDBOX_MASK_PATHS", &mut self.sandbox.mask_paths);
-        env.paths(
-            "CHOBITS_HARNESS_STATE_DIRS",
-            &mut self.sandbox.harness_state_dirs,
-        );
         if let Some(socket) = env
             .text("CHOBITS_SPIFFE_SOCKET")
             .or_else(|| env.text("SPIFFE_ENDPOINT_SOCKET"))
@@ -730,7 +610,6 @@ impl Settings {
             "CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS",
             &mut self.spiffe.auto_accept_peers,
         );
-        env.list("CHOBITS_SPIFFE_PEERS", &mut self.spiffe.peers);
         env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
         env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
@@ -771,22 +650,9 @@ impl<F: Fn(&str) -> Option<OsString>> Environment<F> {
         Ok(())
     }
 
-    fn number<T: std::str::FromStr>(&self, key: &str, field: &mut Option<T>) -> Result<()> {
-        if let Some(value) = self.text(key) {
-            *field = Some(value.trim().parse().ok().with_context(|| format!("Invalid integer for {key}"))?);
-        }
-        Ok(())
-    }
-
     fn list(&self, key: &str, field: &mut Option<Vec<String>>) {
         if let Some(value) = self.text(key) {
             *field = Some(super::split_list(&value, ',').map(str::to_owned).collect());
-        }
-    }
-
-    fn paths(&self, key: &str, field: &mut Option<Vec<PathBuf>>) {
-        if let Some(value) = self.text(key) {
-            *field = Some(super::split_list(&value, ':').map(PathBuf::from).collect());
         }
     }
 }

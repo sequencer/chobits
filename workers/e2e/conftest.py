@@ -176,6 +176,18 @@ def wait_until(
     raise AssertionError(details)
 
 
+def _start_server(args: list[str], env: dict[str, str], log: Path) -> subprocess.Popen[str]:
+    with log.open("a", encoding="utf-8") as output:
+        return subprocess.Popen(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+
 @dataclass
 class LiveSite:
     site_id: str
@@ -187,7 +199,28 @@ class LiveSite:
     owner_address: str
     server_proc: subprocess.Popen[str]
     server_log: Path
+    server_env: dict[str, str]
     _worker_procs: list[tuple[str, subprocess.Popen[str], Path]] = field(default_factory=list)
+
+    def restart_server(self) -> None:
+        self.server_proc.terminate()
+        self.server_proc.wait(timeout=5)
+        self.server_proc = _start_server(self.server_proc.args, self.server_env, self.server_log)
+        self.wait_for_startup()
+
+    def wait_for_startup(self) -> None:
+        def _ready() -> bool:
+            if self.server_proc.poll() is not None:
+                raise RuntimeError(f"chobits exited early ({self.server_proc.returncode})")
+            if not self.proxy_socket.exists():
+                return False
+            with urllib.request.urlopen(f"{self.worker_url}/fed/v1/health", timeout=2) as resp:
+                if resp.status != 200:
+                    return False
+            health = self.api("GET", "/fed/v1/health")
+            return bool(health)
+
+        self.wait_for(f"{self.site_id} server startup", _ready, timeout=15.0)
 
     def raw_api(
         self,
@@ -474,6 +507,7 @@ class LiveSite:
         worker_id: str,
         harness_name: str,
         extra_env: dict[str, str],
+        connect_args: tuple[str, ...] = (),
     ) -> subprocess.Popen[str]:
         cmd, base_env = resolve_worker_command(worker_bin_name)
         worker_state = self.state_dir / f"{worker_id}-state"
@@ -486,7 +520,7 @@ class LiveSite:
             "CHOBITS_BWRAP_BIN",
             "CHOBITS_CONFIG_FILE",
             "CHOBITS_SANDBOX_MASK_PATHS",
-            "CHOBITS_PROXY_SOCKET",
+            "CHOBITS_AUTH_GATEWAY_SOCKET",
             "CHOBITS_WORKER_TOKEN_FILE",
             "CREDENTIALS_DIRECTORY",
         ):
@@ -496,7 +530,6 @@ class LiveSite:
             {
                 "HOME": str(worker_home),
                 "CHOBITS_BWRAP_BIN": shutil.which("bwrap") or "auto",
-                "CHOBITS_SERVER_URL": self.worker_url,
                 "CHOBITS_WORKER_TOKEN": self.worker_token,
                 "CHOBITS_WORKER_ID": worker_id,
                 "CHOBITS_HARNESS_NAME": harness_name,
@@ -515,7 +548,7 @@ class LiveSite:
 
         log_fh = worker_log.open("w", encoding="utf-8")
         proc = subprocess.Popen(
-            cmd,
+            [*cmd, "connect", self.worker_url, *connect_args],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
@@ -593,31 +626,23 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         env["CHOBITS_WORKER_TOKEN"] = worker_token
 
         admin_socket = proxy_socket.parent / "admin.sock"
-        log_fh = server_log.open("w", encoding="utf-8")
-        server_proc = subprocess.Popen(
-            [
-                str(chobits_bin),
-                "serve",
-                "--config",
-                str(config_file),
-                "--domain",
-                site_id,
-                "--listen",
-                f"127.0.0.1:{port}",
-                "--state-dir",
-                str(state_dir),
-                "--proxy-socket",
-                str(proxy_socket),
-                "--admin-socket",
-                str(admin_socket),
-            ],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        log_fh.close()
+        server_args = [
+            str(chobits_bin),
+            "serve",
+            "--config",
+            str(config_file),
+            "--domain",
+            site_id,
+            "--listen",
+            f"127.0.0.1:{port}",
+            "--state-dir",
+            str(state_dir),
+            "--auth-gateway-socket",
+            str(proxy_socket),
+            "--admin-socket",
+            str(admin_socket),
+        ]
+        server_proc = _start_server(server_args, env, server_log)
 
         site = LiveSite(
             site_id=site_id,
@@ -629,21 +654,11 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
             owner_address="",
             server_proc=server_proc,
             server_log=server_log,
+            server_env=env,
         )
         active_sites.append(site)
 
-        def _ready() -> bool:
-            if server_proc.poll() is not None:
-                raise RuntimeError(f"chobits exited early ({server_proc.returncode})")
-            if not proxy_socket.exists():
-                return False
-            with urllib.request.urlopen(f"{worker_url}/fed/v1/health", timeout=2) as resp:
-                if resp.status != 200:
-                    return False
-            health = site.api("GET", "/fed/v1/health")
-            return bool(health)
-
-        site.wait_for(f"{site_id} server startup", _ready, timeout=15.0)
+        site.wait_for_startup()
         mapped = site.api(
             "POST",
             "/fed/v1/users/map",
@@ -656,10 +671,8 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
                 "person",
                 "admin",
                 "owner",
-                "--config",
-                str(config_file),
-                "--state-dir",
-                str(state_dir),
+                "--admin-socket",
+                str(admin_socket),
                 "--non-interactive",
             ],
             env=env,

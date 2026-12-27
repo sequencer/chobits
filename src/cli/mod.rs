@@ -1,22 +1,18 @@
-//! CLI subcommands for `chobits` (`serve`, `status`, `config`, `configure`, `person`, `harness`, `peer`).
+//! CLI subcommands for `chobits` (`serve`, `status`, `config`, `person`, `peer`).
 
 pub mod config;
-pub mod configure;
-pub mod harness;
 pub mod person;
 
 pub use config::{
-    ConfigCommand, ConfigDescribeArgs, ConfigGetArgs, ConfigSetArgs, ConfigUnsetArgs,
-    ConfigValidateArgs, run_config_command,
+    ConfigArgs, ConfigCommand, ConfigDescribeArgs, ConfigGetArgs, ConfigInitArgs, ConfigListArgs,
+    ConfigSetArgs, ConfigUnsetArgs, run_config_command,
 };
-pub use configure::{ConfigureArgs, run_configure};
-pub use harness::{HarnessCommand, HarnessSetupArgs, HarnessUpsertArgs, run_harness_command};
 pub use person::{
     PersonAdminArgs, PersonCommand, PersonCommonArgs, PersonListArgs, PersonLoginArgs,
     run_person_command,
 };
 
-use crate::config::{Settings, is_trusted_proxy_peer, parse_settings_str};
+use crate::config::{AuthGateway, Settings, is_trusted_gateway_peer};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -27,24 +23,27 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct ServeArgs {
+    /// Check the server configuration and exit without starting listeners.
+    #[arg(long)]
+    pub check: bool,
     /// Path to JSON config file (CHOBITS_CONFIG_FILE, XDG, or /etc/chobits/config.json).
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787).
     #[arg(long = "worker-listen", alias = "listen")]
     pub listen: Option<String>,
-    /// Dedicated human/Studio proxy HTTP listen IP:port.
-    #[arg(long = "studio-listen", alias = "proxy-listen")]
-    pub proxy_listen: Option<String>,
-    /// Trusted proxy peer IP or CIDR (repeatable/comma-separated; default deny).
-    #[arg(long = "trusted-proxy", value_delimiter = ',')]
-    pub trusted_proxies: Option<Vec<String>>,
-    /// Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock).
-    #[arg(long)]
-    pub proxy_socket: Option<PathBuf>,
-    /// Disable the reverse-proxy Unix domain socket.
-    #[arg(long)]
-    pub no_proxy_socket: bool,
+    /// TCP address for the OIDC gateway. Requires at least one trusted gateway IP or CIDR.
+    #[arg(long, value_name = "IP:PORT")]
+    pub auth_gateway_listen: Option<String>,
+    /// Source IP or CIDR allowed to assert identity. Requires TCP and accepts repeated values.
+    #[arg(long, value_delimiter = ',', value_name = "IP_OR_CIDR")]
+    pub trusted_auth_gateway: Option<Vec<String>>,
+    /// Receive Studio HTTP requests from a local auth gateway on this Unix socket.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["auth_gateway_listen", "trusted_auth_gateway"])]
+    pub auth_gateway_socket: Option<String>,
+    /// Disable the auth gateway and Studio HTTP interface.
+    #[arg(long, conflicts_with_all = ["auth_gateway_socket", "auth_gateway_listen", "trusted_auth_gateway"])]
+    pub no_auth_gateway: bool,
     /// Console control Unix socket path (default: <runtime_dir>/admin.sock, mode 0600).
     #[arg(long)]
     pub admin_socket: Option<PathBuf>,
@@ -64,50 +63,34 @@ pub struct ServeArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum PeerCommand {
-    /// Initiate SPIFFE pairing with a remote peer site.
+    /// Request SPIFFE pairing and wait up to five minutes for remote approval.
     Pair {
         /// Remote peer HTTPS endpoint URL.
         endpoint: String,
-        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
-        #[arg(long)]
-        admin_socket: Option<PathBuf>,
-        /// Config file used to locate admin.sock.
-        #[arg(long)]
-        config: Option<PathBuf>,
+        #[command(flatten)]
+        console: ConsoleArgs,
     },
     /// List inbound/outbound peer pairing requests.
     List {
-        /// Optional status filter.
-        #[arg(long)]
+        /// Filter by effective request status.
+        #[arg(long, value_parser = ["pending", "approved", "rejected", "expired"])]
         status: Option<String>,
-        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
-        #[arg(long)]
-        admin_socket: Option<PathBuf>,
-        /// Config file used to locate admin.sock.
-        #[arg(long)]
-        config: Option<PathBuf>,
+        #[command(flatten)]
+        console: ConsoleArgs,
     },
-    /// Approve a pending peer pairing request.
+    /// Approve a pending inbound pairing request.
     Approve {
         /// Pairing request ID.
         id: String,
-        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
-        #[arg(long)]
-        admin_socket: Option<PathBuf>,
-        /// Config file used to locate admin.sock.
-        #[arg(long)]
-        config: Option<PathBuf>,
+        #[command(flatten)]
+        console: ConsoleArgs,
     },
-    /// Reject a pending peer pairing request.
+    /// Reject a pending inbound pairing request.
     Reject {
         /// Pairing request ID.
         id: String,
-        /// Local console control Unix socket (default: <runtime_dir>/admin.sock).
-        #[arg(long)]
-        admin_socket: Option<PathBuf>,
-        /// Config file used to locate admin.sock.
-        #[arg(long)]
-        config: Option<PathBuf>,
+        #[command(flatten)]
+        console: ConsoleArgs,
     },
 }
 
@@ -128,10 +111,8 @@ pub struct StatusArgs {
 pub enum CliCommand {
     Serve(ServeArgs),
     Status(StatusArgs),
-    Config(ConfigCommand),
-    Configure(ConfigureArgs),
+    Config(ConfigArgs),
     Person(PersonCommand),
-    Harness(HarnessCommand),
     Peer(PeerCommand),
 }
 
@@ -139,7 +120,7 @@ pub enum CliCommand {
 #[command(
     name = "chobits",
     version,
-    about = "Chobits server, embedded Studio, worker supervisor, and operator CLI",
+    about = "Chobits server, embedded Studio, and operator CLI",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
@@ -151,29 +132,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliSubcommand {
-    /// Start the Chobits server, embedded WebUI, and configured workers (default).
+    /// Start the Chobits server and embedded WebUI (default).
     Serve(ServeArgs),
     /// Validate configuration and probe live site listener readiness.
     Status(StatusArgs),
-    /// Inspect, modify, document, and validate config.json using the typed schema.
-    Config {
-        #[command(subcommand)]
-        command: ConfigCommand,
-    },
-    /// Interactive/scripted wizard to bootstrap server settings.
-    Configure(ConfigureArgs),
-    /// Manage local human login identities and site administrators in SQLite.
+    /// Initialize, inspect, or edit configuration.
+    Config(ConfigArgs),
+    /// Manage local human login identities and site administrators.
     Person {
         #[command(subcommand)]
         command: PersonCommand,
-    },
-    /// Manage supervised harness entries and per-harness defaults in config.
-    #[command(args_conflicts_with_subcommands = true)]
-    Harness {
-        #[command(subcommand)]
-        command: Option<HarnessCommand>,
-        #[command(flatten)]
-        setup: HarnessSetupArgs,
     },
     /// Manage console-only SPIFFE federation peer pairing over admin.sock.
     Peer {
@@ -188,13 +156,8 @@ impl Cli {
             None => CliCommand::Serve(self.serve),
             Some(CliSubcommand::Serve(args)) => CliCommand::Serve(args),
             Some(CliSubcommand::Status(args)) => CliCommand::Status(args),
-            Some(CliSubcommand::Config { command }) => CliCommand::Config(command),
-            Some(CliSubcommand::Configure(args)) => CliCommand::Configure(args),
+            Some(CliSubcommand::Config(args)) => CliCommand::Config(args),
             Some(CliSubcommand::Person { command }) => CliCommand::Person(command),
-            Some(CliSubcommand::Harness { command, setup }) => match command {
-                Some(cmd) => CliCommand::Harness(cmd.finalize_flags()),
-                None => CliCommand::Harness(HarnessCommand::Setup(setup)),
-            },
             Some(CliSubcommand::Peer { command }) => CliCommand::Peer(command),
         }
     }
@@ -206,18 +169,6 @@ where
 {
     let cli = Cli::try_parse_from(args)?;
     Ok(cli.into_command())
-}
-
-pub fn runtime_wrapper_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.to_path_buf());
-    }
-    dirs.push(PathBuf::from("workers/target/debug"));
-    dirs.push(PathBuf::from("workers/target/release"));
-    dirs
 }
 
 pub(crate) fn prompt_value(
@@ -235,7 +186,7 @@ pub(crate) fn prompt_value(
     let mut line = String::new();
     let bytes = reader.read_line(&mut line)?;
     if bytes == 0 {
-        return Ok(default.to_owned());
+        bail!("Input ended before the prompt was answered");
     }
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -258,7 +209,7 @@ pub(crate) fn prompt_bool(
         let mut line = String::new();
         let bytes = reader.read_line(&mut line)?;
         if bytes == 0 {
-            return Ok(default);
+            bail!("Input ended before the prompt was answered");
         }
         match line.trim().to_ascii_lowercase().as_str() {
             "" => return Ok(default),
@@ -275,76 +226,6 @@ pub(crate) fn non_empty(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// Load a JSON config file strictly from disk WITHOUT applying runtime environment variables,
-/// so editing commands never bake shell env vars (like `CHOBITS_STUDIO_DIST`, `RUST_LOG`, or
-/// `CHOBITS_WORKER_TOKEN`) into the config file.
-pub(crate) fn load_raw_settings_for_edit(path: &Path) -> Result<Option<Settings>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Reading existing config {}", path.display()))?;
-    let parsed: Settings = parse_settings_str(&raw, Some(path))
-        .with_context(|| format!("Parsing existing config {}", path.display()))?;
-    Ok(Some(parsed))
-}
-
-/// Atomically validate and write a [`chobits_config::ConfigDocument`] to `path`.
-pub(crate) fn write_config_document(
-    path: &Path,
-    document: &chobits_config::ConfigDocument,
-) -> Result<String> {
-    document
-        .validate()
-        .context("Configuration failed validation")?;
-    let formatted = serde_json::to_string_pretty(document)? + "\n";
-    let _: Settings = parse_settings_str(&formatted, Some(path))
-        .context("Serialized configuration failed schema round-trip check")?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Creating directory {}", parent.display()))?;
-    }
-    anyhow::ensure!(
-        !path.is_symlink(),
-        "Refusing to replace configuration symlink {}. Edit its source instead.",
-        path.display()
-    );
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(formatted.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)
-        .with_context(|| format!("Writing configuration to {}", path.display()))?;
-    Ok(formatted)
-}
-
-/// Validate and serialize `Settings` to pretty JSON, writing atomically to `path`.
-pub(crate) fn write_validated_settings(
-    path: &Path,
-    settings: &Settings,
-    validate_directory: bool,
-) -> Result<String> {
-    // Editing can happen before provisioning credentials on the target host.
-    let mut check = settings.clone();
-    check.worker.token_file = None;
-    check
-        .site()
-        .context("Generated configuration failed site validation")?;
-    if validate_directory && !settings.directory.is_empty() {
-        let _ = settings
-            .directory()
-            .context("Generated configuration failed directory validation")?;
-    }
-    let encoded = chobits_config::encode(serde_json::to_value(settings)?)?;
-    let document: chobits_config::ConfigDocument = serde_json::from_value(encoded)?;
-    write_config_document(path, &document)
-}
-
 fn resolve_admin_socket_path(
     explicit_socket: Option<&Path>,
     config_path: Option<&Path>,
@@ -358,206 +239,150 @@ fn resolve_admin_socket_path(
     {
         return Ok(env_sock);
     }
-    let mut settings = Settings::load_from_path(config_path)?;
-    // Allow `chobits peer` to resolve `admin.sock` even if `site.id` was only passed on `serve` CLI.
-    if let Ok(site) = settings.site() {
-        return Ok(site.admin_socket);
-    }
-    settings.apply_cli_serve_overrides(
-        None,
-        None,
-        None,
-        None,
-        false,
-        None,
-        false,
-        None,
-        None,
-        Some("placeholder.local"),
+    let settings = Settings::load_from_path(config_path)?;
+    anyhow::ensure!(
+        settings.site.http.enable_admin_socket != Some(false),
+        "The admin socket is disabled in this configuration"
     );
-    Ok(settings.site()?.admin_socket)
+    Ok(settings.admin_socket_path())
 }
 
-#[cfg(unix)]
-async fn unix_admin_json_request(
-    sock_path: &Path,
-    method: &str,
-    path_and_query: &str,
-    body: Option<&Value>,
-) -> Result<(u16, Value)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        tokio::net::UnixStream::connect(sock_path),
-    )
-    .await
-    .with_context(|| format!("Timed out connecting to admin socket {}", sock_path.display()))?
-    .with_context(|| {
-        format!(
-            "Failed connecting to admin socket {} (is `chobits serve` running?)",
-            sock_path.display()
-        )
-    })?;
-
-    let payload_bytes = match body {
-        Some(v) => serde_json::to_vec(v)?,
-        None => Vec::new(),
-    };
-    let req_head = if body.is_some() {
-        format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload_bytes.len()
-        )
-    } else {
-        format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )
-    };
-    stream.write_all(req_head.as_bytes()).await?;
-    if !payload_bytes.is_empty() {
-        stream.write_all(&payload_bytes).await?;
-    }
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
-    let raw_str = String::from_utf8_lossy(&raw);
-    let (head, body_part) = raw_str
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("Malformed HTTP response from {}", sock_path.display()))?;
-    let status_line = head.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("Invalid HTTP status line '{status_line}'"))?;
-
-    let is_chunked = head.lines().any(|line| {
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        })
-    });
-    let decoded_body = if is_chunked {
-        decode_chunked_http_body(body_part.as_bytes())
-    } else {
-        body_part.to_owned()
-    };
-    let parsed: Value = serde_json::from_str(&decoded_body)
-        .unwrap_or_else(|_| json!({ "raw": decoded_body.trim() }));
-    Ok((status_code, parsed))
+#[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
+pub struct ConsoleArgs {
+    /// Local Unix socket (CHOBITS_ADMIN_SOCKET or <runtime_dir>/admin.sock).
+    #[arg(long)]
+    admin_socket: Option<PathBuf>,
+    /// Config file used to locate admin.sock.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
-#[cfg(unix)]
-fn decode_chunked_http_body(mut bytes: &[u8]) -> String {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = String::from_utf8_lossy(&bytes[..pos]);
-        let hex_part = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(hex_part, 16) else {
-            break;
-        };
-        bytes = &bytes[pos + 2..];
-        if len == 0 || bytes.len() < len {
-            break;
-        }
-        out.extend_from_slice(&bytes[..len]);
-        bytes = &bytes[len..];
-        if bytes.starts_with(b"\r\n") {
-            bytes = &bytes[2..];
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+struct Console {
+    path: PathBuf,
+    client: reqwest::Client,
 }
 
-pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
-    #[cfg(not(unix))]
-    {
-        let _ = cmd;
-        bail!("`chobits peer` console control requires a Unix domain socket (`admin.sock`)");
-    }
+impl ConsoleArgs {
     #[cfg(unix)]
-    {
-        match cmd {
-            PeerCommand::Pair {
-                endpoint,
-                admin_socket,
-                config,
-            } => {
-                let sock = resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
-                let (status, body) = unix_admin_json_request(
-                    &sock,
-                    "POST",
-                    "/admin/v1/peers/pair",
-                    Some(&json!({ "endpoint": endpoint })),
+    fn connect(&self) -> Result<Console> {
+        let path = resolve_admin_socket_path(self.admin_socket.as_deref(), self.config.as_deref())?;
+        let client = reqwest::Client::builder()
+            .unix_socket(path.clone())
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(45))
+            .build()?;
+        Ok(Console { path, client })
+    }
+
+    #[cfg(not(unix))]
+    fn connect(&self) -> Result<Console> {
+        bail!("Console commands require a Unix domain socket (admin.sock)")
+    }
+}
+
+impl Console {
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let url = format!("http://localhost/admin/v1/{path}");
+        let request = match body {
+            Some(body) => self.client.post(url).json(&body),
+            None => self.client.get(url),
+        };
+        let response = request.send().await.with_context(|| {
+            format!(
+                "Failed to contact {} (is `chobits serve` running?)",
+                self.path.display()
+            )
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!(
+                "Console request failed ({status}): {}",
+                response.text().await?
+            );
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn pair(&self, endpoint: String) -> Result<()> {
+        use crate::federation::peering::PeerRequestRecord;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let mut request: PeerRequestRecord = self
+            .request("peers/pair", Some(json!({ "endpoint": endpoint })))
+            .await?;
+        if request.status == "pending" {
+            eprintln!(
+                "Waiting for {} to approve pairing before {}.",
+                request.peer_site_id, request.expires_at
+            );
+            if let Some(id) = request.remote_request_id {
+                eprintln!("On the receiving site, run `chobits peer approve {id}`.");
+            } else {
+                eprintln!(
+                    "On the receiving site, find nonce {} in `chobits peer list --status pending`.",
+                    request.pair_nonce
+                );
+            }
+            let path = format!("peers/requests/{}", request.id);
+            let remaining = (request.expires_at - chrono::Utc::now())
+                .to_std()
+                .unwrap_or_default();
+            // Read the authoritative status once at the deadline, including decisions
+            // made between the last poll and expiry.
+            let deadline = tokio::time::Instant::now() + remaining;
+            while request.status == "pending" {
+                sleep(
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(1)),
                 )
-                .await?;
-                if !(200..300).contains(&status) {
-                    bail!("Peer pair failed ({status}): {body}");
+                .await;
+                let last = tokio::time::Instant::now() >= deadline;
+                request = timeout(Duration::from_secs(3), self.request(&path, None))
+                    .await
+                    .context("Timed out reading peer pairing status")??;
+                if last && request.status == "pending" {
+                    bail!("Timed out waiting for remote approval");
                 }
-                println!("{}", serde_json::to_string_pretty(&body)?);
             }
-            PeerCommand::List {
-                status,
-                admin_socket,
-                config,
-            } => {
-                let sock = resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
-                let path = match status {
-                    Some(ref s) => format!("/admin/v1/peers/requests?status={s}"),
-                    None => "/admin/v1/peers/requests".to_owned(),
-                };
-                let (http_status, body) =
-                    unix_admin_json_request(&sock, "GET", &path, None).await?;
-                if !(200..300).contains(&http_status) {
-                    bail!("Peer list failed ({http_status}): {body}");
-                }
-                println!("{}", serde_json::to_string_pretty(&body)?);
-            }
-            PeerCommand::Approve {
-                id,
-                admin_socket,
-                config,
-            } => {
-                let sock = resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
-                let path = format!("/admin/v1/peers/requests/{id}/decision");
-                let (status, body) = unix_admin_json_request(
-                    &sock,
-                    "POST",
-                    &path,
-                    Some(&json!({ "approve": true })),
-                )
-                .await?;
-                if !(200..300).contains(&status) {
-                    bail!("Peer approve failed ({status}): {body}");
-                }
-                println!("{}", serde_json::to_string_pretty(&body)?);
-            }
-            PeerCommand::Reject {
-                id,
-                admin_socket,
-                config,
-            } => {
-                let sock = resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
-                let path = format!("/admin/v1/peers/requests/{id}/decision");
-                let (status, body) = unix_admin_json_request(
-                    &sock,
-                    "POST",
-                    &path,
-                    Some(&json!({ "approve": false })),
-                )
-                .await?;
-                if !(200..300).contains(&status) {
-                    bail!("Peer reject failed ({status}): {body}");
-                }
-                println!("{}", serde_json::to_string_pretty(&body)?);
-            }
+        }
+        println!("{}", serde_json::to_string_pretty(&request)?);
+        if request.status != "approved" {
+            bail!("Peer pairing {}", request.status);
         }
         Ok(())
     }
+
+    async fn decide(&self, id: String, approve: bool) -> Result<Value> {
+        let id = uuid::Uuid::parse_str(&id).context("Invalid pairing request ID")?;
+        self.request(
+            &format!("peers/requests/{id}/decision"),
+            Some(json!({ "approve": approve })),
+        )
+        .await
+    }
+}
+
+pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
+    let result = match cmd {
+        PeerCommand::Pair { endpoint, console } => return console.connect()?.pair(endpoint).await,
+        PeerCommand::List { status, console } => {
+            let path = match status {
+                Some(s) => format!("peers/requests?status={s}"),
+                None => "peers/requests".to_owned(),
+            };
+            console.connect()?.request(&path, None).await?
+        }
+        PeerCommand::Approve { id, console } => console.connect()?.decide(id, true).await?,
+        PeerCommand::Reject { id, console } => console.connect()?.decide(id, false).await?,
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
 }
 
 fn parse_dotenv_str(raw: &str) -> std::collections::HashMap<String, String> {
@@ -700,79 +525,51 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         }
     }
 
-    #[cfg(unix)]
-    if site.enable_proxy_socket {
-        match probe_unix_http_status(&site.proxy_socket, "/readyz").await {
-            Ok(code) if (200..300).contains(&code) => {
-                checks.push(json!({
-                    "name": "proxy_socket",
-                    "ok": true,
-                    "detail": format!("unix://{}/readyz -> {code}", site.proxy_socket.display())
-                }));
+    let gateway = match &site.auth_gateway {
+        AuthGateway::Disabled => Value::Null,
+        AuthGateway::Unix { socket_path } => {
+            #[cfg(unix)]
+            {
+                let result = probe_unix_http_status(socket_path, "/readyz").await;
+                let ok = matches!(result, Ok(200..=299));
+                healthy &= ok;
+                let detail = match result {
+                    Ok(code) => format!("unix://{}/readyz -> {code}", socket_path.display()),
+                    Err(err) => err.to_string(),
+                };
+                checks.push(json!({"name": "auth_gateway", "ok": ok, "detail": detail}));
             }
-            Ok(code) => {
-                healthy = false;
-                checks.push(json!({
-                    "name": "proxy_socket",
-                    "ok": false,
-                    "detail": format!("unix://{}/readyz -> {code}", site.proxy_socket.display())
-                }));
-            }
-            Err(err) => {
-                healthy = false;
-                checks.push(json!({
-                    "name": "proxy_socket",
-                    "ok": false,
-                    "detail": err
-                }));
-            }
+            json!({"socket_path": socket_path})
         }
-    }
-
-    if let Some(proxy_bind) = site.proxy_listen_addr {
-        let proxy_target = chobits_config::connect_target_for_bind_addr(proxy_bind);
-        let loopback_trusted = is_trusted_proxy_peer(&site.trusted_proxies, proxy_target.ip());
-        match probe_tcp_http_status(proxy_target, "/readyz").await {
-            Ok(code) if loopback_trusted && (200..300).contains(&code) => {
-                checks.push(json!({
-                    "name": "proxy_listener",
-                    "ok": true,
-                    "detail": format!("http://{proxy_target}/readyz -> {code}")
-                }));
-            }
-            Ok(403) if !loopback_trusted => {
-                checks.push(json!({
-                    "name": "proxy_listener",
-                    "ok": true,
-                    "detail": format!("http://{proxy_target}/readyz -> 403 (trusted-peer gate active)")
-                }));
-            }
-            Ok(code) => {
-                healthy = false;
-                checks.push(json!({
-                    "name": "proxy_listener",
-                    "ok": false,
-                    "detail": format!("http://{proxy_target}/readyz -> {code}")
-                }));
-            }
-            Err(err) => {
-                healthy = false;
-                checks.push(json!({
-                    "name": "proxy_listener",
-                    "ok": false,
-                    "detail": err
-                }));
-            }
+        AuthGateway::Tcp {
+            listen_addr,
+            trusted_ips,
+        } => {
+            let target = chobits_config::connect_target_for_bind_addr(*listen_addr);
+            let trusted = is_trusted_gateway_peer(trusted_ips, target.ip());
+            let (ok, detail) = match probe_tcp_http_status(target, "/readyz").await {
+                Ok(403) if !trusted => (
+                    true,
+                    format!("http://{target}/readyz -> 403 (trusted-peer gate active)"),
+                ),
+                Ok(code) => (
+                    trusted && (200..300).contains(&code),
+                    format!("http://{target}/readyz -> {code}"),
+                ),
+                Err(err) => (false, err.to_string()),
+            };
+            healthy &= ok;
+            checks.push(json!({"name": "auth_gateway", "ok": ok, "detail": detail}));
+            json!({"listen_addr": listen_addr.to_string(), "trusted_ips": trusted_ips.iter().map(ToString::to_string).collect::<Vec<_>>()})
         }
-    }
+    };
 
     let payload = json!({
         "healthy": healthy,
         "site_id": site.site_id,
         "config_path": active_cfg_path.as_ref().map(|p| p.display().to_string()),
         "listen_addr": site.listen_addr.to_string(),
-        "proxy_socket": site.enable_proxy_socket.then(|| site.proxy_socket.display().to_string()),
-        "proxy_listen_addr": site.proxy_listen_addr.map(|a| a.to_string()),
+        "auth_gateway": gateway,
         "checks": checks,
     });
 
@@ -829,15 +626,17 @@ mod tests {
                 OsString::from("--domain"),
                 OsString::from("eng.example.org"),
                 OsString::from("--no-admin-socket"),
+                OsString::from("--check"),
             ])
             .unwrap(),
             CliCommand::Serve(ServeArgs {
                 config: None,
+                check: true,
                 listen: Some("127.0.0.1:9000".into()),
-                proxy_listen: None,
-                trusted_proxies: None,
-                proxy_socket: None,
-                no_proxy_socket: false,
+                auth_gateway_listen: None,
+                trusted_auth_gateway: None,
+                auth_gateway_socket: None,
+                no_auth_gateway: false,
                 admin_socket: None,
                 no_admin_socket: true,
                 state_dir: None,
@@ -866,21 +665,19 @@ mod tests {
             parse_args([
                 OsString::from("chobits"),
                 OsString::from("serve"),
-                OsString::from("--proxy-listen=0.0.0.0:8789"),
-                OsString::from("--trusted-proxy=127.0.0.1,10.233.1.0/24"),
-                OsString::from("--trusted-proxy"),
+                OsString::from("--auth-gateway-listen=0.0.0.0:8789"),
+                OsString::from("--trusted-auth-gateway=127.0.0.1,10.233.1.0/24"),
+                OsString::from("--trusted-auth-gateway"),
                 OsString::from("::1"),
-                OsString::from("--no-proxy-socket"),
             ])
             .unwrap(),
             CliCommand::Serve(ServeArgs {
-                proxy_listen: Some("0.0.0.0:8789".into()),
-                trusted_proxies: Some(vec![
+                auth_gateway_listen: Some("0.0.0.0:8789".into()),
+                trusted_auth_gateway: Some(vec![
                     "127.0.0.1".into(),
                     "10.233.1.0/24".into(),
                     "::1".into(),
                 ]),
-                no_proxy_socket: true,
                 ..ServeArgs::default()
             })
         );
@@ -891,68 +688,43 @@ mod tests {
 
     #[test]
     fn cli_parser_supports_config_subcommands() {
+        let cfg = |args: &[&str]| {
+            let argv = ["chobits", "config"]
+                .into_iter()
+                .chain(args.iter().copied());
+            let CliCommand::Config(parsed) = parse_args(argv.map(OsString::from)).unwrap() else {
+                panic!("expected config");
+            };
+            parsed
+        };
         assert_eq!(
-            parse_args([
-                OsString::from("chobits"),
-                OsString::from("config"),
-                OsString::from("get"),
-                OsString::from("site.id"),
-                OsString::from("--json"),
-            ])
-            .unwrap(),
-            CliCommand::Config(ConfigCommand::Get(ConfigGetArgs {
+            cfg(&["get", "site.id", "--json"]).command,
+            ConfigCommand::Get(ConfigGetArgs {
                 key: Some("site.id".into()),
-                config: None,
-                system: false,
                 json: true,
-            }))
+            })
         );
         assert_eq!(
-            parse_args([
-                OsString::from("chobits"),
-                OsString::from("config"),
-                OsString::from("set"),
-                OsString::from("+worker.sandbox.mask_paths=/run/spire"),
-                OsString::from("-worker.sandbox.mask_paths=/old"),
-            ])
-            .unwrap(),
-            CliCommand::Config(ConfigCommand::Set(ConfigSetArgs {
-                exprs: vec![
-                    "+worker.sandbox.mask_paths=/run/spire".into(),
-                    "-worker.sandbox.mask_paths=/old".into(),
-                ],
-                config: None,
-                system: false,
+            cfg(&["set", "site.id=dev", "log_filter=info"]).command,
+            ConfigCommand::Set(ConfigSetArgs {
+                exprs: vec!["site.id=dev".into(), "log_filter=info".into()],
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            cfg(&["describe", "site.auth_gateway"]).command,
+            ConfigCommand::Describe(ConfigDescribeArgs {
+                prefix: Some("site.auth_gateway".into()),
                 json: false,
-                print: false,
-            }))
+            })
         );
         assert_eq!(
-            parse_args([
-                OsString::from("chobits"),
-                OsString::from("config"),
-                OsString::from("describe"),
-                OsString::from("site.studio"),
-            ])
-            .unwrap(),
-            CliCommand::Config(ConfigCommand::Describe(ConfigDescribeArgs {
-                prefix: Some("site.studio".into()),
-                json: false,
-            }))
+            cfg(&["--config", "test.json", "init", "--site-id", "dev"]),
+            cfg(&["init", "--site-id", "dev", "--config", "test.json"])
         );
-        assert_eq!(
-            parse_args([
-                OsString::from("chobits"),
-                OsString::from("config"),
-                OsString::from("validate"),
-                OsString::from("--system"),
-            ])
-            .unwrap(),
-            CliCommand::Config(ConfigCommand::Validate(ConfigValidateArgs {
-                config: None,
-                system: true,
-            }))
-        );
+        assert!(parse_args(["chobits", "configure"].map(OsString::from)).is_err());
+        assert!(parse_args(["chobits", "config", "validate"].map(OsString::from)).is_err());
+        assert!(parse_args(["chobits", "harness", "list"].map(OsString::from)).is_err());
     }
 
     #[test]
@@ -969,8 +741,10 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::Pair {
                 endpoint: "https://node-2:8788".into(),
-                admin_socket: Some(PathBuf::from("/run/chobits/admin.sock")),
-                config: None,
+                console: ConsoleArgs {
+                    admin_socket: Some(PathBuf::from("/run/chobits/admin.sock")),
+                    config: None,
+                },
             })
         );
         assert_eq!(
@@ -984,8 +758,7 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::List {
                 status: Some("pending".into()),
-                admin_socket: None,
-                config: None,
+                console: ConsoleArgs::default(),
             })
         );
         assert_eq!(
@@ -998,8 +771,7 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::Approve {
                 id: "req-42".into(),
-                admin_socket: None,
-                config: None,
+                console: ConsoleArgs::default(),
             })
         );
         assert_eq!(
@@ -1012,8 +784,7 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::Reject {
                 id: "req-42".into(),
-                admin_socket: None,
-                config: None,
+                console: ConsoleArgs::default(),
             })
         );
     }

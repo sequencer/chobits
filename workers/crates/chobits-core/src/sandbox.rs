@@ -37,6 +37,7 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
             "CHOBITS_CONFIG_FILE"
                 | "CHOBITS_WORKER_TOKEN"
                 | "CHOBITS_WORKER_TOKEN_FILE"
+                | "CHOBITS_SECRETS_KEY_FILE"
                 | "CHOBITS_AGENT_TOKEN"
                 | "CHOBITS_AUTH_PROXY_TOKEN"
                 | "CHOBITS_AGENT_URL"
@@ -108,7 +109,7 @@ fn collect_broad_roots<F>(get_env: &F) -> Vec<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut roots: Vec<String> = ["/", "/run", "/run/user", "/tmp", "/home", "/var"]
+    let mut roots: Vec<String> = ["/", "/run", "/run/user", "/tmp", "/home", "/var", "/var/lib", "/etc"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -482,6 +483,33 @@ where
     Ok(wrapped)
 }
 
+/// Use the same broad-root checks for paths from the shared file and the process environment.
+pub(crate) fn safe_runtime_masks(
+    runtime_dir: Option<&str>,
+    sockets: [Option<&str>; 2],
+    get_env: &impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let roots = collect_broad_roots(get_env);
+    let mut masks = Vec::new();
+    if let Some(dir) = runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = expand_user(dir);
+        if is_broad_root_mask(&path, &roots) {
+            masks.push(path.join("proxy"));
+        } else {
+            masks.push(path);
+        }
+    }
+    for socket in sockets.into_iter().flatten() {
+        if let Some(parent) = expand_user(socket.trim()).parent()
+            && !parent.as_os_str().is_empty()
+            && !is_broad_root_mask(parent, &roots)
+        {
+            masks.push(parent.to_path_buf());
+        }
+    }
+    masks
+}
+
 fn collect_sandbox_masks<F>(
     workspaces_root: &Path,
     state_dir: Option<&Path>,
@@ -505,7 +533,11 @@ where
     raw_masks.push(expand_user(&path_to_string(workspaces_root)));
     raw_masks.push(cwd_real.join(".chobits"));
 
-    for cred_var in ["CREDENTIALS_DIRECTORY", "CHOBITS_WORKER_TOKEN_FILE"] {
+    for cred_var in [
+        "CREDENTIALS_DIRECTORY",
+        "CHOBITS_WORKER_TOKEN_FILE",
+        "CHOBITS_SECRETS_KEY_FILE",
+    ] {
         if let Some(raw_val) = get_env(cred_var) {
             let trimmed = raw_val.trim();
             if !trimmed.is_empty() {
@@ -517,29 +549,19 @@ where
         }
     }
 
-    if let Some(rt) = get_env("CHOBITS_RUNTIME_DIR") {
-        let trimmed = rt.trim();
-        if !trimmed.is_empty() {
-            let expanded_rt = expand_user(trimmed);
-            if is_broad_root_mask(&expanded_rt, broad_roots) {
-                raw_masks.push(expanded_rt.join("proxy"));
-            } else {
-                raw_masks.push(expanded_rt);
-            }
-        }
-    }
-    if let Some(sock) = get_env("CHOBITS_PROXY_SOCKET") {
-        let trimmed = sock.trim();
-        if !trimmed.is_empty() {
-            let expanded_sock = expand_user(trimmed);
-            if let Some(parent) = expanded_sock.parent()
-                && !parent.as_os_str().is_empty()
-                && !is_broad_root_mask(parent, broad_roots)
-            {
-                raw_masks.push(parent.to_path_buf());
-            }
-        }
-    }
+    let runtime = get_env("CHOBITS_RUNTIME_DIR").or_else(|| {
+        get_env("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.trim().is_empty())
+            .map(|dir| format!("{}/chobits", dir.trim()))
+    });
+    raw_masks.extend(safe_runtime_masks(
+        runtime.as_deref(),
+        [
+            get_env("CHOBITS_AUTH_GATEWAY_SOCKET").as_deref(),
+            get_env("CHOBITS_ADMIN_SOCKET").as_deref(),
+        ],
+        get_env,
+    ));
     if let Some(sd) = state_dir {
         raw_masks.push(expand_user(&path_to_string(sd)));
     }
@@ -1355,7 +1377,7 @@ mod tests {
             .is_err()
         );
 
-        // 5. CHOBITS_PROXY_SOCKET parent directory is masked via --tmpfs
+        // 5. CHOBITS_AUTH_GATEWAY_SOCKET parent directory is masked via --tmpfs
         let proxy_dir = root.join("proxy-sock-dir");
         fs::create_dir_all(&proxy_dir).unwrap();
         let proxy_sock = proxy_dir.join("http.sock");
@@ -1369,7 +1391,7 @@ mod tests {
             &[],
             &[],
             Some(&cwd_dir),
-            |k| (k == "CHOBITS_PROXY_SOCKET").then(|| path_to_string(&proxy_sock)),
+            |k| (k == "CHOBITS_AUTH_GATEWAY_SOCKET").then(|| path_to_string(&proxy_sock)),
         )
         .unwrap();
         let canon_proxy = path_to_string(&realpath_best_effort(&proxy_dir));
@@ -1394,7 +1416,7 @@ mod tests {
             |k| match k {
                 "XDG_RUNTIME_DIR" => Some(path_to_string(&xdg_rt)),
                 "CHOBITS_RUNTIME_DIR" => Some(path_to_string(&rt_sub)),
-                "CHOBITS_PROXY_SOCKET" => Some(path_to_string(&xdg_sock)),
+                "CHOBITS_AUTH_GATEWAY_SOCKET" => Some(path_to_string(&xdg_sock)),
                 _ => None,
             },
         )

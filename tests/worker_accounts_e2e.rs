@@ -2,7 +2,8 @@
 //! First-Class Teams, 4-Tier Local Policies, Auto-Balance, Execution Gate borrow holds
 //! (`execution_holds`), and Federated `share_control`.
 
-use chobits::config::ManagedWorkerSpec;
+mod common;
+use common::poll_idle_worker;
 use chobits::federation::http::routes;
 use chobits::federation::studio_store::{CreateThreadReq, SubmitPostReq};
 use chobits::federation::types::{
@@ -18,7 +19,7 @@ const WORKER_TOKEN: &str = "test-worker-token-pool";
 
 async fn spawn_test_site(
     site_id: &str,
-    worker_entries: Vec<ManagedWorkerSpec>,
+    harnesses: &[&str],
 ) -> (tempfile::TempDir, FederationEngine, String) {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -35,25 +36,17 @@ async fn spawn_test_site(
         .key_path(Some(dir.path().join(format!("{site_id}.key"))))
         .workspaces_dir(Some(dir.path().join("workspaces")))
         .worker_token(Some(WORKER_TOKEN.into()))
-        .worker_entries(worker_entries)
         .allow_loopback_peers(true)
         .build();
     let engine = FederationEngine::open(cfg).await.unwrap();
+    for harness in harnesses {
+        poll_idle_worker(&engine, harness).await;
+    }
     let app = routes(engine.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     (dir, engine, endpoint)
-}
-
-fn codex_worker_spec() -> ManagedWorkerSpec {
-    ManagedWorkerSpec {
-        name: "codex".into(),
-        harness: Some("codex".into()),
-        permission: Some("workspace-write".into()),
-        enabled: Some(true),
-        ..Default::default()
-    }
 }
 
 async fn publish_codex_worker(engine: &FederationEngine) -> Address {
@@ -194,7 +187,7 @@ async fn complete_web_login(
 
 #[tokio::test]
 async fn web_login_lifecycle_duplicate_guard_and_logout() {
-    let (_dir, engine, url) = spawn_test_site("site-login", vec![codex_worker_spec()]).await;
+    let (_dir, engine, url) = spawn_test_site("site-login", &["codex"]).await;
     let worker_addr = publish_codex_worker(&engine).await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
@@ -538,7 +531,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
 #[tokio::test]
 async fn four_tier_local_policies_teams_and_borrow_holds() {
-    let (_dir, engine, url) = spawn_test_site("site-pol", vec![codex_worker_spec()]).await;
+    let (_dir, engine, url) = spawn_test_site("site-pol", &["codex"]).await;
     let worker_addr = publish_codex_worker(&engine).await;
     let _alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
@@ -808,7 +801,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 
 #[tokio::test]
 async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
-    let (_dir, engine, url) = spawn_test_site("site-bal", vec![codex_worker_spec()]).await;
+    let (_dir, engine, url) = spawn_test_site("site-bal", &["codex"]).await;
     let worker_addr = publish_codex_worker(&engine).await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
@@ -943,8 +936,8 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
 
 #[tokio::test]
 async fn federated_share_control_custodian_subpolicy_and_revocation() {
-    let (_dir_a, engine_a, url_a) = spawn_test_site("site-a", vec![codex_worker_spec()]).await;
-    let (_dir_b, engine_b, url_b) = spawn_test_site("site-b", vec![codex_worker_spec()]).await;
+    let (_dir_a, engine_a, url_a) = spawn_test_site("site-a", &["codex"]).await;
+    let (_dir_b, engine_b, url_b) = spawn_test_site("site-b", &["codex"]).await;
 
     let worker_a = publish_codex_worker(&engine_a).await;
     let alice = engine_a
@@ -1203,8 +1196,8 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
 #[tokio::test]
 async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_federate() {
-    let (_dir_a, engine_a, url_a) = spawn_test_site("site-a", vec![codex_worker_spec()]).await;
-    let (_dir_b, engine_b, url_b) = spawn_test_site("site-b", vec![codex_worker_spec()]).await;
+    let (_dir_a, engine_a, url_a) = spawn_test_site("site-a", &["codex"]).await;
+    let (_dir_b, engine_b, url_b) = spawn_test_site("site-b", &["codex"]).await;
 
     let worker_a = publish_codex_worker(&engine_a).await;
     let alice = engine_a
@@ -1395,14 +1388,14 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
 
 #[tokio::test]
 async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_static_config() {
-    let (_dir, engine, url) = spawn_test_site("site-ext", vec![]).await;
+    let (_dir, engine, url) = spawn_test_site("site-ext", &[]).await;
     let _alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
         .unwrap();
     let http = reqwest::Client::new();
 
-    // Fresh site with zero supervised workers starts empty.
+    // A site without worker presence starts empty.
     let initial_workers: Value = http
         .get(format!("{url}/fed/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
@@ -1415,7 +1408,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         .unwrap();
     assert!(initial_workers.as_array().unwrap().is_empty());
 
-    // External workers (`codex` and `agy`) poll `/fed/v1/worker/claim` acquiring `harness_worker_leases`.
+    // External workers (`codex` and `agy`) announce presence with an idle claim poll.
     for harness in ["codex", "agy"] {
         let resp = http
             .post(format!("{url}/fed/v1/worker/claim"))
@@ -1498,14 +1491,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
 
 #[tokio::test]
 async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
-    let agy_spec = ManagedWorkerSpec {
-        name: "agy".into(),
-        harness: Some("agy".into()),
-        permission: Some("workspace-write".into()),
-        enabled: Some(true),
-        ..Default::default()
-    };
-    let (_dir, engine, url) = spawn_test_site("site-pf", vec![agy_spec]).await;
+    let (_dir, engine, url) = spawn_test_site("site-pf", &["agy"]).await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await

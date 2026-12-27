@@ -1114,6 +1114,7 @@ pub struct SiteDirectoryEntry {
 /// Unsigned peer pair request payload signed under `"chobits/pair/v2"` (`server-spec.md` §2.2-2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPairRequestPayload {
+    pub issued_at: DateTime<Utc>,
     pub site_id: String,
     pub site_uuid: Uuid,
     pub endpoint: String,

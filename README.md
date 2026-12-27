@@ -12,10 +12,9 @@ Existing incompatible v1/v2 SQLite databases or retired legacy tables are reject
 startup without mutating the database bytes — there are no v1/v2 state readers, importers, upgrade
 migrations, or fallback routes.
 
-The v3 server, Studio client wire adapters, and Rust worker crates pass their automated unit and
-E2E test suites (including SPIFFE mTLS two-site paths, out-of-band bound secret redemption,
-streaming blob limits, and Bubblewrap-isolated worker E2E runs). The NixOS deployment matrix and
-interactive full-browser Studio sessions have not been run in this environment.
+The [test suites](#verify) cover the v3 server, Studio wire adapters, and Rust workers,
+including SPIFFE mTLS between sites, bound secret redemption, streaming blob limits,
+and Bubblewrap-isolated worker execution.
 
 Each site owns its SQLite database ([sql/001_chobits_v3.sql](sql/001_chobits_v3.sql)) and Apache OpenDAL content-addressed blob store
 (`fs`, `s3`, or `memory`). Sites authenticate peers through SPIFFE mTLS.
@@ -24,7 +23,7 @@ Each harness has a worker process that claims turns through the
 
 **Studio (`studio/`)** is the React/TypeScript web UI. `packages.<system>.chobits` (`chobits-site-package`) bundles
 `share/chobits/studio` and serves it automatically; local dev builds use `studio/dist/index.html` (or an explicit
-`CHOBITS_STUDIO_DIST` / `site.studio_dist` override).
+`CHOBITS_STUDIO_DIST` / `site.studio_assets_dir` override).
 
 ## Specifications
 
@@ -40,11 +39,11 @@ Each harness has a worker process that claims turns through the
 
 Rust binaries ([Cargo.toml](Cargo.toml)):
 
-- [`chobits`](src/main.rs) — site server (`serve`, default), status check (`status`), server bring-up wizard (`configure`),
-  human login & admin management (`person`), supervised harness setup (`harness`), and console-only SPIFFE peer
+- [`chobits`](src/main.rs) — site server (`serve`, default), status check (`status`), interactive setup and scripted edits
+  (`config`), human login & admin management (`person`), and console-only SPIFFE peer
   pairing (`peer`). Splits the local loopback
   HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
-  assets, runs outbox/recovery loops, and optionally supervises local workers.
+  assets, and runs outbox and recovery loops. Start workers independently with `connect`.
 - [`chobits-directory`](src/bin/chobits-directory.rs) — shared federation directory server (`SharedDirectoryService`).
 
 Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged standalone as `packages.<system>.chobits-workers` and bundled with default `codex`/`agy`/`omp`/`claude` CLIs as `packages.<system>.chobits-worker-package`, sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
@@ -70,8 +69,8 @@ file uses the local worker API at `127.0.0.1:8787`, the Studio Unix socket at
 }
 ```
 
-- Point the OIDC gateway at `site.studio`. For TCP, set `listen_addr` and
-  `trusted_proxies` to the actual source IPs or CIDRs of the gateway.
+- Point the OIDC gateway at `site.auth_gateway`. For TCP, set `listen_addr` and
+  `trusted_ips` to the actual source IPs or CIDRs of the gateway.
   The gateway supplies `X-Auth-Issuer` and `X-Auth-Subject`.
 - Workers and agents use `site.worker_api`. The API accepts bearer credentials
   and rejects human identity headers. Worker permissions default to
@@ -91,23 +90,35 @@ Inside `nix develop` (provides Rust, SQLite, `zstd`, Node 24, Python 3, `codex`,
 # Optional static Studio build (or set CHOBITS_STUDIO_DIST)
 (cd studio && npm ci && npm run build)
 
-# Generate server bring-up config, optionally attach harnesses, start the site server + dev auth proxy
-cargo run --locked --bin chobits -- configure --site-id workstation.example.com --generate-worker-token
-cargo run --locked --bin chobits -- harness setup
-cargo run --locked --bin chobits -- serve
-python3 scripts/dev-auth-proxy.py
+cargo build --locked --bins
+cargo build --manifest-path workers/Cargo.toml --locked --bins
 
-# Pre-provision a login or grant site admin privileges from the local console:
-cargo run --locked --bin chobits -- person login --issuer https://dev.local --subject dev-user --name dev --admin --non-interactive
-cargo run --locked --bin chobits -- person admin
+# Run the interactive site wizard once and generate a shared token file.
+target/debug/chobits config init --site-id workstation.example.com --generate-worker-token
+target/debug/chobits config set site.auth_gateway.socket_path "$PWD/.chobits/run/proxy/http.sock"
+target/debug/chobits serve --check
+# Once, before first startup
+target/debug/chobits person bootstrap --issuer https://dev.local --subject dev-user --name dev
 ```
 
-`chobits serve` starts only adapters with `worker.harnesses.<name>.managed = true`. Run external workers or a standalone directory separately as needed:
+Run these foreground commands in separate terminals from the repository root.
+Open Studio at `http://127.0.0.1:8080`. The local proxy supplies the development
+identity above.
 
 ```sh
-cargo run --locked --bin chobits-directory
-CHOBITS_HARNESS_NAME=codex cargo run --manifest-path workers/Cargo.toml --locked --bin codex-chan
+target/debug/chobits serve
+python3 scripts/dev-auth-proxy.py
+workers/target/debug/codex-chan connect
 ```
+
+Manage people and [pair sites](docs/configuration/README.md#pair-two-sites) through
+the running server's local admin socket. The setup command above is only for
+creating the first administrator offline.
+
+Every adapter uses `connect [SERVER_URL] [--token-file PATH] [--config PATH] [--check]`.
+Use `connect --check` to check local settings and the harness executable without
+claiming turns. A worker can read the same configuration as the site, including
+`worker.token_file`. Start `target/debug/chobits-directory` separately if needed.
 
 ## NixOS
 
@@ -116,7 +127,7 @@ The flake exports `packages.<system>.{chobits,chobits-site-package,chobits-worke
 
 ```nix
 # In your NixOS flake configuration (inputs.chobits.url = "github:xinpian-tech/chobits"):
-# Either apply `overlays.default` to build against host `pkgs`, or pass `package` / `workersPackage`
+# Either apply `overlays.default` to build against host `pkgs`, or pass `package` / `worker.workersPackage`
 # explicitly from `inputs.chobits.packages.${system}` (or a pinned store path):
 nixpkgs.overlays = [ inputs.chobits.overlays.default ];
 imports = [
@@ -148,6 +159,8 @@ and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress wo
 ```sh
 nix develop -c cargo test --locked
 nix develop -c cargo test --manifest-path workers/Cargo.toml --locked
+# After building the site and worker binaries as above
+nix develop -c pytest -q workers/e2e
 # Inside nix develop after `(cd studio && npm ci)`:
 (cd studio && npm test)
 

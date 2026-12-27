@@ -232,18 +232,10 @@ impl FederationEngine {
     }
 
     pub(crate) fn harness_permission(&self, short: &str) -> Option<&str> {
-        for entry in &self.config.worker_entries {
-            let eff_harness = entry
-                .harness
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| entry.name.trim());
-            if eff_harness.eq_ignore_ascii_case(short) {
-                return entry.permission.as_deref();
-            }
-        }
-        None
+        self.config
+            .harness_permission_limits
+            .get(&short.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     pub(crate) async fn ensure_worker_policy_version_tx(

@@ -576,7 +576,7 @@ pkgs.testers.runNixOSTest {
           "name": "ops",
           "displayName": "Ops Admin",
       })
-      siteA.succeed("chobits person admin ops --domain site-a --state-dir /var/lib/chobits --non-interactive")
+      siteA.succeed("chobits person admin ops --admin-socket /run/chobits/admin.sock --non-interactive")
       local_api(siteA, "POST", "/fed/v1/directory/publish", {
           "address": "planner@site-a",
           "kind": "agent",
@@ -587,7 +587,7 @@ pkgs.testers.runNixOSTest {
           "name": "secadmin",
           "displayName": "Security Admin",
       })
-      siteB.succeed("chobits person admin secadmin --domain site-b --state-dir /var/lib/chobits --non-interactive")
+      siteB.succeed("chobits person admin secadmin --admin-socket /run/chobits/admin.sock --non-interactive")
       local_api(siteB, "POST", "/fed/v1/directory/publish", {
           "address": "codex-deploy@site-b",
           "kind": "service",

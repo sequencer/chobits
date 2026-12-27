@@ -684,66 +684,13 @@ impl FederationEngine {
         Ok(notify_harnesses)
     }
 
-    /// Release harness leases and expire unstarted claims when a managed worker exits (`supervisor.rs`).
-    pub async fn clear_dead_managed_worker_claims(
-        &self,
-        harness: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> FedResult<usize> {
-        let now_ms = dt_to_ms(now);
-        let mut tx = self.db.begin_write().await?;
-        let mut affected = 0usize;
-        if let Some(h) = harness {
-            sqlx::query(
-                "DELETE FROM harness_worker_leases WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
-            )
-            .bind(self.site_id())
-            .bind(h)
-            .execute(&mut *tx)
-            .await?;
-            let r = sqlx::query(
-                "UPDATE turn_attempts SET lease_expires_at = $3
-                 WHERE site_id = $1 AND LOWER(harness) = LOWER($2) AND status = 'claimed'",
-            )
-            .bind(self.site_id())
-            .bind(h)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            affected += r.rows_affected() as usize;
-        } else {
-            sqlx::query("DELETE FROM harness_worker_leases WHERE site_id = $1")
-                .bind(self.site_id())
-                .execute(&mut *tx)
-                .await?;
-            let r = sqlx::query(
-                "UPDATE turn_attempts SET lease_expires_at = $2
-                 WHERE site_id = $1 AND status = 'claimed'",
-            )
-            .bind(self.site_id())
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            affected += r.rows_affected() as usize;
-        }
-        tx.commit().await?;
-        let scope = match harness {
-            Some(h) => ExpiryScope::Harness(h.to_owned()),
-            None => ExpiryScope::All,
-        };
-        let _ = self.materialize_due_expirations(scope).await?;
-        Ok(affected)
-    }
-
     /// Startup recovery (`server-spec.md` §8.2).
     pub async fn recover_on_startup(&self) -> FedResult<()> {
         let _ = purge_staging_dir(self.blobs.staging_root());
-        let _ = self
-            .clear_dead_managed_worker_claims(None, Utc::now())
-            .await?;
-        let _ = self.materialize_due_expirations(ExpiryScope::All).await?;
+        // Workers survive site restarts. Only elapsed deadlines release ownership
+        // or requeue unstarted attempts, exactly as during normal operation.
+        self.materialize_due_expirations(ExpiryScope::All).await?;
 
-        // Reconcile policy versions for all configured local workers.
         let mut tx = self.db.begin_write().await?;
         // On startup, invalidate cached remote sync readiness so no remote wake/turn executes
         // on stale pre-restart authority before catch-up confirms with the home (R06, S §8.2).
@@ -756,15 +703,18 @@ impl FederationEngine {
         .bind(dt_to_ms(Utc::now()))
         .execute(&mut *tx)
         .await?;
-        for entry in &self.config.worker_entries {
-            let eff_h = entry
-                .harness
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| entry.name.trim());
-            if let Ok(addr) = Address::new(eff_h, self.site_id()) {
-                let _ = self.ensure_worker_policy_version_tx(&mut *tx, &addr).await;
+        // Include previously seen resources so removing a limit or changing
+        // the site-wide ceiling also advances the affected policy versions.
+        let known: Vec<String> = sqlx::query_scalar(
+            "SELECT worker_address FROM worker_policy_states WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+        for raw in known {
+            let addr = Address::from_str(&raw)?;
+            if addr.site == self.site_id() && addr.is_worker_resource() {
+                self.ensure_worker_policy_version_tx(&mut tx, &addr).await?;
             }
         }
         tx.commit().await?;
@@ -1843,8 +1793,8 @@ impl FederationEngine {
         let wait_ms = req.wait_ms.min(25_000);
         // Track live waiter ownership for the exact lifetime of this request (R04).
         let _waiter_guard = self.acquire_harness_waiter(harness, req.worker_instance_id)?;
-        // Record external worker presence separately from claimed `harness_worker_leases` (R04).
-        self.record_external_worker_seen(harness, lease_secs as u64);
+        // Record worker presence separately from claimed `harness_worker_leases` (R04).
+        self.record_worker_seen(harness, lease_secs as u64);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let notifier = self.turn_notify_for_harness(harness);
 

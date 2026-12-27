@@ -476,7 +476,7 @@ EOF
 
         # 3. Standard nixpkgs Caddy terminating TLS and proxying to Chobits Unix socket
         users.users.${config.services.caddy.user}.extraGroups = [
-          config.services.chobits.proxyGroup
+          config.services.chobits.authGatewayGroup
         ];
 
         services.caddy = {
@@ -512,7 +512,7 @@ EOF
                   }
                 }
 
-                reverse_proxy unix/${config.services.chobits.proxySocket} {
+                reverse_proxy unix/${config.services.chobits.authGatewaySocket} {
                   header_up X-Auth-Issuer "${kanidmIssuer}"
                   header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
                   flush_interval -1

@@ -1344,10 +1344,6 @@ impl CodexWorkerAdapter {
     }
 
     fn resolve_binary(&self) -> Option<String> {
-        let path = Path::new(&self.codex_bin);
-        if path.is_absolute() || self.codex_bin.contains(std::path::MAIN_SEPARATOR) {
-            return path.is_file().then(|| self.codex_bin.clone());
-        }
         which(&self.codex_bin).map(|p| p.to_string_lossy().into_owned())
     }
 
@@ -1463,7 +1459,7 @@ impl CodexWorkerAdapter {
                     .unwrap_or_else(|| "unknown".to_owned());
                 format!("codex login status exited with code {code}")
             };
-            return Err(WorkerError::Preflight(format!(
+            return Err(WorkerError::ProviderLogin(format!(
                 "codex login check failed: {detail} (run 'codex login' or set OPENAI_API_KEY)"
             )));
         }

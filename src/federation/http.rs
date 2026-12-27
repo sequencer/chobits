@@ -1,13 +1,14 @@
 //! Clean-cut Chobits v3 HTTP API routers (`/fed/v1/*`, `/admin/v1/*`).
 //!
 //! Listener isolation (`docs/server-spec.md` §2.1):
-//! - Human proxy (TCP with `trusted_proxies` or Unix socket): Studio, invitations, human APIs.
+//! - Auth gateway (TCP with `trusted_ips` or Unix socket): Studio, invitations, human APIs.
 //! - Worker TCP: `/fed/v1/worker/*` (worker bearer token) + attempt-scoped agent bridge routes.
 //! - Peer mTLS: `/fed/v1/peer/pair*`, `/fed/v1/peer/threads/*`, `/fed/v1/peer/blobs/{sha256}`.
-//! - Admin Unix console: `/admin/v1/peers/*`.
+//! - Admin Unix console: `/admin/v1/peers/*`, `/admin/v1/persons`.
 //! Zero retired v1/v2 mail, mailbox, envelope, or sender-pause routes exist.
 
-use crate::config::{TrustedProxyNet, canonical_ip, is_trusted_proxy_peer};
+use crate::config::is_trusted_gateway_peer;
+use ipnet::IpNet;
 use crate::federation::FederationEngine;
 use crate::federation::account_pool::{
     BorrowWorkerAccountReq, CreateTeamReq, StartLoginSessionReq, SubmitLoginSessionReq,
@@ -99,7 +100,7 @@ pub fn routes(engine: FederationEngine) -> Router {
         .route("/fed/{*rest}", any(api_not_found))
 }
 
-pub fn proxy_routes(engine: FederationEngine) -> Router {
+pub fn auth_gateway_routes(engine: FederationEngine) -> Router {
     let authed = human_routes_inner().route_layer(middleware::from_fn_with_state(
         engine.clone(),
         authenticate_proxy_middleware,
@@ -113,15 +114,11 @@ pub fn proxy_routes(engine: FederationEngine) -> Router {
         .with_state(engine)
 }
 
-pub fn proxy_tcp_routes(engine: FederationEngine, trusted_proxies: Vec<TrustedProxyNet>) -> Router {
-    wrap_trusted_proxy_router(proxy_routes(engine), trusted_proxies)
-}
-
-pub fn wrap_trusted_proxy_router(app: Router, trusted_proxies: Vec<TrustedProxyNet>) -> Router {
-    let allowlist = Arc::new(trusted_proxies);
+pub fn restrict_gateway_peers(app: Router, trusted_ips: Vec<IpNet>) -> Router {
+    let allowlist = Arc::new(trusted_ips);
     app.layer(middleware::from_fn_with_state(
         allowlist,
-        verify_trusted_proxy_peer_middleware,
+        verify_gateway_peer_middleware,
     ))
 }
 
@@ -154,6 +151,8 @@ pub fn admin_console_routes(engine: FederationEngine) -> Router {
             "/admin/v1/peers/requests",
             get(list_peer_requests).post(initiate_peer_pairing_req),
         )
+        .route("/admin/v1/persons", get(list_people).post(update_person))
+        .route("/admin/v1/peers/requests/{request_id}", get(get_peer_request))
         .route("/admin/v1/peers/pair", post(local_initiate_peer_pair))
         .route(
             "/admin/v1/peers/requests/{request_id}/decision",
@@ -602,14 +601,15 @@ struct VerifiedPeerInfo {
     trust_domain: String,
 }
 
-async fn verify_trusted_proxy_peer_middleware(
-    State(allowlist): State<Arc<Vec<TrustedProxyNet>>>,
+async fn verify_gateway_peer_middleware(
+    State(allowlist): State<Arc<Vec<IpNet>>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
-        && !is_trusted_proxy_peer(&allowlist, canonical_ip(addr.ip()))
-    {
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return FedError::Forbidden("Forbidden".into()).into_response();
+    };
+    if !is_trusted_gateway_peer(&allowlist, addr.ip()) {
         return FedError::Forbidden("Forbidden".into()).into_response();
     }
     next.run(req).await
@@ -853,7 +853,6 @@ async fn readiness_info(State(engine): State<FederationEngine>) -> Response {
             "status": report.status,
             "database": report.database,
             "storage": report.storage,
-            "workers": report.workers,
         })),
     )
         .into_response()
@@ -1770,12 +1769,51 @@ async fn peer_worker_accounts_sync(
 }
 
 // ---------------------------------------------------------------------------
-// Admin Console Routes (`/admin/v1/peers/*`)
+// Admin Console Routes (`/admin/v1/*`)
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct PeerReqFilter {
     status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PersonQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+async fn list_people(
+    State(engine): State<FederationEngine>,
+    Query(query): Query<PersonQuery>,
+) -> FedResult<Json<super::people::PersonList>> {
+    super::people::list(&engine.db, engine.site_id(), query.all)
+        .await
+        .map(Json)
+        .map_err(FedError::Internal)
+}
+
+async fn update_person(
+    State(engine): State<FederationEngine>,
+    Json(action): Json<super::people::PersonUpdate>,
+) -> FedResult<Json<super::people::PersonChange>> {
+    super::people::update(&engine.db, engine.site_id(), action)
+        .await
+        .map(Json)
+        .map_err(|err| {
+            if err.is::<sqlx::Error>() {
+                FedError::Internal(err)
+            } else {
+                FedError::BadRequest(err.to_string())
+            }
+        })
+}
+
+async fn get_peer_request(
+    State(engine): State<FederationEngine>,
+    Path(request_id): Path<String>,
+) -> FedResult<Json<super::peering::PeerRequestRecord>> {
+    Ok(Json(engine.peer_request(&request_id).await?))
 }
 
 async fn list_peer_requests(

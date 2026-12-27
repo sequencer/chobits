@@ -9,19 +9,19 @@ and documentation directly from the binary:
 
 ```sh
 chobits config describe
-chobits config describe site.studio
+chobits config describe site.auth_gateway
 ```
 
 ## Required settings
 
 | Process | Required in a new file | Required at startup |
 |---|---|---|
-| Site | `site.id` | Site ID and a nonempty worker token, even with no managed workers |
-| Standalone worker | `worker` when using a worker-only file | The same token as the site, a reachable worker API and the selected harness executable |
+| Site | `site.id` | Site ID and a nonempty worker token |
+| Worker | `worker` when using a worker-only file | The same token as the site, a reachable worker API and the selected harness executable |
 | Directory | `directory` when using a directory-only file | A writable database location |
-| Managed worker | Site settings and `worker.harnesses.<name>.managed = true` | Adapter and CLI available to the site service |
 
-Each file needs at least one of `site`, `worker`, or `directory`. A site ID
+You can save a partial file with `config set`. Startup checks the settings
+for the process you run. A site ID
 is the address suffix in `alice@dev.example.org`. Use 1–128 lowercase ASCII
 letters, digits, dots, hyphens or underscores. Keep it stable across restarts.
 File and directory paths must be absolute. Omit optional fields to use
@@ -33,38 +33,57 @@ A [minimal site](examples/site.json) with a systemd worker credential needs only
 { "site": { "id": "dev.example.org" } }
 ```
 
-For a local installation, create the config and a separate private token file
-in the same directory. The generator refuses to overwrite an existing token.
+For local setup, run the interactive wizard. The generator writes a private
+token file and refuses to overwrite an existing token.
 
 ```sh
-chobits configure --non-interactive --site-id dev.example.org --generate-worker-token
-chobits configure --non-interactive --site-id dev.example.org \
-  --set site.worker_api.listen_addr=127.0.0.1:18787 \
-  --set paths.state_dir=/var/lib/chobits
+chobits config init --site-id dev.example.org --generate-worker-token
+chobits serve --check
 chobits serve
 ```
 
-Use `chobits config` to inspect, update, unset, or validate individual keys:
+Only `config init` prompts for input. To target a specific file, pass
+`--config PATH` before or after the subcommand. This overrides
+`CHOBITS_CONFIG_FILE`. A regular user's default edit target is their own
+config file, even if the server currently reads a system file.
 
 ```sh
-chobits config get site.worker_api.listen_addr
-chobits config set site.max_agent_hop_depth=32
-chobits config set +worker.sandbox.mask_paths=/run/spire
-chobits config set -worker.sandbox.mask_paths=/run/spire
-chobits config unset site.description
-chobits config describe worker.harnesses
-chobits config validate
+chobits config init --config /etc/chobits/config.json
+chobits config --config /etc/chobits/config.json get site.id
 ```
 
-The site and workers look for credentials in this order, stopping at the
-first configured source.
+For scripts, use `chobits config set` to create or update a file. Give one
+key and value or several `KEY=VALUE` assignments in one operation. This
+example assumes a token is already provisioned at the specified path.
 
-1. `CHOBITS_WORKER_TOKEN`
-2. `CHOBITS_WORKER_TOKEN_FILE`
-3. `$CREDENTIALS_DIRECTORY/worker-token`
-4. `worker.token_file`
+```sh
+chobits config set site.id=dev.example.org \
+  site.worker_api.listen_addr=127.0.0.1:18787 \
+  worker.token_file=/run/secrets/chobits-worker-token
+chobits config get site.worker_api.listen_addr
+chobits config set site.max_agent_hop_depth 32
+chobits config set worker.sandbox.mask_paths '["/run/spire","/run/openbao"]'
+chobits config append worker.sandbox.mask_paths /run/private
+chobits config remove worker.sandbox.mask_paths /run/private
+chobits config unset site.description
+chobits config describe worker.harnesses
+chobits serve --check
+```
 
-A missing or empty explicit token file stops startup. Keep credentials out
+`chobits serve --check` checks the site's startup settings and credentials
+without starting listeners. Workers have their own startup checks.
+
+The site and workers use the first configured credential source.
+
+1. `--token-file PATH` on a worker's `connect` command
+2. `CHOBITS_WORKER_TOKEN`
+3. `CHOBITS_WORKER_TOKEN_FILE`
+4. `$CREDENTIALS_DIRECTORY/worker-token`
+5. `site.worker_api.token_file` for the site only
+6. `worker.token_file` for either process
+
+Use a single line of printable ASCII for the token. A missing or empty
+explicit token file stops startup. Keep credentials out
 of the Nix store and restrict access to the account running the process.
 
 ## Choose a listener
@@ -72,32 +91,62 @@ of the Nix store and restrict access to the account running the process.
 | Purpose | Setting | Default |
 |---|---|---|
 | Worker and attempt API | `site.worker_api.listen_addr` | `127.0.0.1:8787` |
-| Studio behind an authentication proxy | `site.studio` | Unix socket at `<runtime_dir>/proxy/http.sock` |
+| Studio and human APIs behind an auth gateway | `site.auth_gateway` | Unix socket at `<runtime_dir>/proxy/http.sock` |
 | Local administrative commands | `site.admin_socket_path` | `<runtime_dir>/admin.sock` |
 | Site peering | `site.federation` | Off |
 | Directory process | `directory.listen_addr` | `127.0.0.1:8700` |
 
-Point the OAuth2 proxy upstream at the Studio listener. In this
-[WUH example](examples/wuh.json), the proxy connects from `10.233.2.1`.
+### Auth gateway
+
+Point your OIDC frontend at this listener. The gateway authenticates the user,
+strips client-supplied identity headers, and forwards one `X-Auth-Issuer` and
+one `X-Auth-Subject`. Choose a single mode.
+
+| Mode | `site.auth_gateway` | `chobits serve` flags |
+|---|---|---|
+| Local gateway | Omit for the default, or set `{"socket_path":"/run/chobits/proxy/http.sock"}` | `--auth-gateway-socket PATH` |
+| TCP gateway | Set `listen_addr` and a nonempty `trusted_ips` list | `--auth-gateway-listen IP:PORT --trusted-auth-gateway IP_OR_CIDR` |
+| Disabled | `null` | `--no-auth-gateway` |
+
+Disabling the gateway also disables Studio and the human HTTP APIs. The worker,
+admin and peer listeners are independent. Use `site.admin_socket_path: null`
+to disable the admin socket separately.
+
+For a local gateway, restrict access to the socket and its parent directory.
+For TCP, the trust list identifies the immediate gateway peers allowed to
+assert a user's identity. Forwarded client addresses and browser origins
+have no effect on that decision. Repeat `--trusted-auth-gateway` or separate
+entries with commas. Use a protected network link for a remote gateway.
+
+In the [WUH example](examples/wuh.json), the site listens on `10.233.2.2`
+and the OIDC gateway connects from `10.233.2.1`.
 
 ```json
 {
   "site": {
     "id": "chobits.wuh.xinpian.tech",
-    "studio": {
+    "auth_gateway": {
       "listen_addr": "10.233.2.2:8789",
-      "trusted_proxies": ["10.233.2.1"]
+      "trusted_ips": ["10.233.2.1"]
     }
   }
 }
 ```
 
-An explicit Studio object enables only the transports it lists. Add
-`socket_path` for a simultaneous Unix socket. Set `site.studio` or
-`site.admin_socket_path` to `null` to disable that interface. TCP Studio
-requires a nonempty list of trusted proxy IP addresses or CIDRs. Trust is
-based on the immediate network peer. The gateway must supply
-`X-Auth-Issuer` and `X-Auth-Subject` and strip incoming identity headers.
+Use `CHOBITS_AUTH_GATEWAY_SOCKET`, or `CHOBITS_AUTH_GATEWAY_LISTEN` with
+`CHOBITS_TRUSTED_AUTH_GATEWAYS` (comma-separated), or `CHOBITS_NO_AUTH_GATEWAY=true`.
+Settings apply in file, environment, then CLI order. Switching modes replaces
+the previous transport. Within TCP, a higher-precedence address or trust list
+replaces that field. Run `chobits serve --check` with the same overrides to
+check the effective mode.
+
+To change a saved mode, replace the entire object. For example,
+
+```sh
+chobits config set site.auth_gateway '{"listen_addr":"10.233.2.2:8789","trusted_ips":["10.233.2.1"]}'
+chobits config set site.auth_gateway null
+chobits config unset site.auth_gateway  # Restore the default Unix socket
+```
 
 Use an IP and port for listeners. A worker API outside loopback requires
 `site.worker_api.allow_non_loopback = true`. A worker uses `worker.api_url`
@@ -106,10 +155,35 @@ when specified, otherwise the local worker listener, falling back to
 
 ## Workers and permissions
 
-The site starts zero workers by default. For [managed adapters](examples/managed.json),
-set `managed` on each harness the site should launch. For a
-[standalone adapter](examples/worker.json) or a systemd instance, omit
-`managed` or set it to false. Use one supervisor per harness.
+Start each worker as its own foreground process or system service. The site
+accepts claims from authenticated workers. Its configuration never starts an
+adapter. Run one of these commands for each harness you want to offer.
+
+```sh
+codex-chan connect
+claude-chan connect
+agy-chan connect
+omp-chan connect
+```
+
+Use a [shared configuration](examples/shared.json) on a single host or a
+[worker configuration](examples/worker.json) on a separate host. An explicit
+server URL overrides `CHOBITS_SERVER_URL` and the configured API URL. The
+worker and site must agree on the token and have access to the workspace.
+
+```sh
+codex-chan connect --config /etc/chobits/config.json --check
+codex-chan connect https://worker-api.example.org --token-file /run/secrets/chobits-worker-token
+```
+
+`connect --check` validates local worker settings and runs harness preflight
+without polling the site. Start the worker without `--check` to verify
+authentication and see it appear in Studio's worker catalog.
+
+The worker selects its underlying executable with
+`worker.harnesses.<name>.cli_binary`. Supply process environment variables
+in the shell or service unit. Codex supports `mcp_servers`, a list of objects
+with `name`, `url` and optional `tool_timeout_secs`.
 
 ```json
 {
@@ -119,25 +193,17 @@ set `managed` on each harness the site should launch. For a
   },
   "worker": {
     "harnesses": {
-      "codex": { "managed": true, "cli_binary": "/opt/bin/codex" }
+      "codex": { "cli_binary": "/opt/bin/codex" }
     }
   }
 }
 ```
-
-The map key selects the harness. `adapter_binary` runs the worker bridge
-(e.g. `codex-chan`). `cli_binary` runs its underlying tool (e.g. `codex`).
-Adapter environment overrides belong in `adapter_env`. Codex supports
-`mcp_servers`, a list of objects containing `name`, `url` and optional
-`tool_timeout_secs`.
 
 The site caps execution at `workspace-write` by default. A harness limit can
 only lower `site.max_worker_permission`. The supported tiers are `read-only`,
 `workspace-write` and `full-access`. Review existing installations that relied
 on implicit full access. Ensure workers can use bubblewrap for restricted
 turns. Changing a CLI default cannot grant an agent a higher tier.
-Manage human identities with `chobits person` and resource approvals in Studio.
-There is no `local_owners` setting.
 
 Worker defaults are four concurrent turns, eight idle sessions, a 180 second
 idle timeout, 5000 ms between heartbeats and 200 ms between polls. Set
@@ -159,37 +225,107 @@ directory. Blob storage defaults to `fs` under `<state_dir>/blobs`. Use
 or `memory` for disposable tests. The request limit is 16 MiB and the blob
 limit is 512 MiB. The default log filter is `info`.
 
+### Manage accounts and peers
+
+Use `chobits config` to edit files. The running site stores accounts and peer
+relationships in its database. Both `chobits person` and `chobits peer` use the
+local admin socket. Run them as the service user. Choose a socket with
+`--admin-socket PATH`, `CHOBITS_ADMIN_SOCKET` or the site's `--config FILE`.
+If the socket is unavailable these commands fail without opening the database.
+
+Before first startup, `chobits person bootstrap --issuer URL --subject SUB --name NAME`
+can provision the first administrator offline. After startup, use
+`person login` to provision other logins and `person admin` to manage grants.
+Manage resource approvals in Studio. There is no `local_owners` setting.
+
+### Pair two sites
+
 For [peering](examples/federated.json), configure both a bind address and an
 HTTPS origin in `site.federation.advertised_url`. Supply a SPIFFE workload
 socket or the full certificate, private key and CA bundle. The identity
 trust domain is used by default. Directory discovery alone requires only
 `site.federation.directory_url`. See the [directory example](examples/directory.json).
 
-The server checks `--config`, then `CHOBITS_CONFIG_FILE`, then user and system
+On site A, start a request and leave the command running.
+
+```sh
+chobits peer pair https://site-b.example.org:8788
+```
+
+On site B, verify the incoming site identity and compare the request ID with
+the approval command printed at A. Substitute that inbound ID below.
+
+```sh
+chobits peer list --status pending
+chobits peer approve 7ed03718-a76e-4c34-9104-1434a691bfd2
+```
+
+Use `chobits peer reject <inbound-id>` to decline. A prints progress to stderr
+and the final request as JSON to stdout. It exits successfully only on
+approval. The request expires five minutes after issuance, even across restarts.
+Use `chobits peer list --status expired` to inspect expired requests. Start
+a fresh pairing if the deadline passes. Existing pins and inbound rules in
+`site.federation.auto_accept_peers` can approve immediately. Directory entries
+never start pairing.
+
+### Configuration lookup
+
+Each process checks `--config`, then `CHOBITS_CONFIG_FILE`, then user and system
 paths. Environment values override file settings and CLI overrides win.
-Managed workers inherit the selected file. NixOS services with a generated
-file set `CHOBITS_CONFIG_FILE=/etc/chobits/config.json` by default. Restart
+NixOS services with a generated file set
+`CHOBITS_CONFIG_FILE=/etc/chobits/config.json` by default. Restart
 affected services after editing. Run `chobits status --json` and check the
 Studio upstream from the proxy host as well as the worker API.
 
 ## Migrating a previous file
 
-The reader recognizes the previous layout. Use one layout per file. Back up
-the original first. Update the binary before switching to the new keys.
-`chobits configure --config /path/to/copy.json --non-interactive` rewrites a
-representable site configuration in the current format. Move inline credentials
-out first. Review and remove any old `site.features` overrides because the site now detects these details. For NixOS edit the module settings that generate the file.
+Back up the original file. Remove `site.workers.entries` and per-harness
+process settings (`managed`, `adapter_binary`, `adapter_env`
+and `label`) before starting the new binaries. Move those launch commands
+and environment variables into independent worker services. Preserve site
+permission limits and worker CLI settings as shown below. Move inline
+credentials to a private token file and remove old `site.features` overrides.
+
+The previous `site.studio` spelling is accepted on read and converted on edit.
+For configurations that enabled both Unix and TCP, select one before starting.
+Legacy `site.http` files enabled Unix by default even with TCP configured.
+Update CLI flags and environment variables together.
+
+| Previous flag | Current flag | Previous environment variable | Current environment variable |
+|---|---|---|---|
+| `--proxy-socket` | `--auth-gateway-socket` | `CHOBITS_PROXY_SOCKET` | `CHOBITS_AUTH_GATEWAY_SOCKET` |
+| `--studio-listen` or `--proxy-listen` | `--auth-gateway-listen` | `CHOBITS_PROXY_LISTEN_ADDR` | `CHOBITS_AUTH_GATEWAY_LISTEN` |
+| `--trusted-proxy` | `--trusted-auth-gateway` | `CHOBITS_TRUSTED_PROXIES` | `CHOBITS_TRUSTED_AUTH_GATEWAYS` |
+
+Remove `--no-proxy-socket` and `CHOBITS_ENABLE_PROXY_SOCKET` for TCP.
+To disable the entire interface, use `--no-auth-gateway` or
+`CHOBITS_NO_AUTH_GATEWAY=true`. The `status --json` output now reports
+`auth_gateway` as a socket object, TCP object, or null.
+
+Remove `site.federation.bootstrap_peers`, legacy `spiffe.peers`,
+`CHOBITS_SPIFFE_PEERS` and NixOS `services.chobits.spiffe.peers`. Initiate
+new pairings explicitly with `chobits peer pair`. Upgrade both sites before
+starting new requests because the signature now covers `issued_at`.
+Existing pins are retained.
+
+Use one layout per file. For NixOS edit the module settings that generate
+the file. Check a shared file with both processes before deployment.
+
+```sh
+chobits serve --check --config /path/to/copy.json
+codex-chan connect --check --config /path/to/copy.json
+```
 
 | Previous key | Current key |
 |---|---|
 | `site.state_dir`, `site.runtime_dir`, `site.workspaces_dir` | Same leaf names under `paths` |
 | `site.http.listen_addr`, `site.http.allow_non_loopback` | Same leaf names under `site.worker_api` |
-| `site.http.proxy_listen_addr`, `trusted_proxies`, `proxy_socket` | `site.studio.listen_addr`, `trusted_proxies`, `socket_path` |
+| `site.studio` | `site.auth_gateway` with `trusted_ips` replacing `trusted_proxies` |
+| `site.http.proxy_listen_addr`, `trusted_proxies`, `proxy_socket` | `site.auth_gateway.listen_addr`, `trusted_ips`, `socket_path` |
 | `site.http.peer_listen_addr`, `site.http.public_url`, `site.directory_url` | `site.federation.listen_addr`, `advertised_url`, `directory_url` |
 | `site.database_url`, `site.studio_dist`, `site.storage` | `site.database_path`, `site.studio_assets_dir`, `site.blobs` |
 | `site.http.max_body_bytes`, `site.studio.max_agent_hop_depth` | `site.max_request_bytes`, `site.max_agent_hop_depth` |
 | `site.default_worker_permission`, entry `permission` | `site.max_worker_permission`, `site.harness_permission_limits.<name>` |
-| `site.workers.entries[]` | `worker.harnesses.<name>` with explicit `managed` |
 | `worker.<name>.binary`, `worker.mcp.servers` | `worker.harnesses.<name>.cli_binary`, `worker.harnesses.codex.mcp_servers` |
 | `worker.server_url`, `worker.max_warm_sessions`, `worker.session_idle_ttl_secs` | `worker.api_url`, `worker.max_idle_sessions`, `worker.idle_session_timeout_secs` |
 | `sandbox`, `spiffe.socket`, `logging.filter` | `worker.sandbox`, `spiffe.workload_socket`, `log_filter` |

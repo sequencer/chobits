@@ -84,6 +84,13 @@ def _publish_worker_and_spawn_agent(
             "capabilities": {"harness": harness, "permission": permission},
         },
     )
+    site.wait_for(
+        f"{worker_address} connected",
+        lambda: any(
+            row["address"] == worker_address and row["status"] == "online"
+            for row in site.api("GET", "/fed/v1/studio/workers")
+        ),
+    )
     payload: dict[str, Any] = {
         "threadId": thread_id,
         "name": agent_name,
@@ -101,6 +108,53 @@ def _publish_worker_and_spawn_agent(
     assert agent["harness"] == harness
     assert agent["workerAddress"] == worker_address
     return str(agent["address"])
+
+
+def test_connect_requires_authentication_before_idle_worker_appears(
+    tmp_path: Path,
+    start_live_site: Callable[[str, str], LiveSite],
+) -> None:
+    site = start_live_site("connect-site", "connect-secret")
+    ready = site.worker_api("GET", "/readyz")
+    assert ready["ready"] and "workers" not in ready
+    token = tmp_path / "worker-token"
+    token.write_text("wrong-secret", encoding="utf-8")
+    config = tmp_path / "worker.json"
+    config.write_text(json.dumps({
+        "worker": {"harnesses": {"codex": {"cli_binary": str(make_fake_cli(tmp_path, "fake_codex"))}}}
+    }), encoding="utf-8")
+
+    def connect(worker_id: str, *args: str) -> subprocess.Popen[str]:
+        return site.spawn_worker(
+            "codex-chan",
+            worker_id=worker_id,
+            harness_name="codex",
+            extra_env={"CHOBITS_SERVER_URL": "http://127.0.0.1:1"},
+            connect_args=("--config", str(config), "--token-file", str(token), *args),
+        )
+
+    def catalog() -> list[dict[str, Any]]:
+        return site.api("GET", "/fed/v1/studio/workers")
+
+    # Local preflight never contacts the site. An actual connection must use
+    # the explicit token file even though the environment has a valid token.
+    assert connect("check", "--check").wait(timeout=10) == 0, site.diagnostic_logs()
+    assert catalog() == []
+    assert connect("rejected").wait(timeout=10) != 0, site.diagnostic_logs()
+    assert "401" in (site.state_dir / "rejected.log").read_text(encoding="utf-8")
+    assert catalog() == []
+    token.write_text(site.worker_token, encoding="utf-8")
+    worker = connect("idle")
+    entries = site.wait_for("authenticated idle worker", catalog)
+    assert [(w["address"], w["status"]) for w in entries] == [("codex@connect-site", "online")]
+    assert worker.poll() is None
+
+    # Idle polls create no durable ownership. The existing process must reconnect
+    # and re-establish presence without the operator starting a replacement.
+    site.restart_server()
+    reconnected = site.wait_for("idle worker reconnected", catalog)
+    assert [w["address"] for w in reconnected] == ["codex@connect-site"]
+    assert worker.poll() is None
 
 
 def test_v3_worker_claim_and_agent_bridge_contract(
@@ -132,6 +186,18 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert created["homeSite"] == site.site_id
     assert created["threadId"] == thread_id
     assert created["currentSeq"] == 1
+
+    # A real idle poll makes this manual protocol client available for agent creation.
+    worker_instance_id = str(uuid.uuid4())
+    claim = {
+        "worker_id": "v3-contract-worker",
+        "worker_instance_id": worker_instance_id,
+        "harness": "codex",
+        "supports_steer": True,
+        "lease_seconds": 30,
+        "wait_ms": 0,
+    }
+    assert site.worker_raw_api("POST", "/fed/v1/worker/claim", claim) == (204, None)
 
     agent_addr = _publish_worker_and_spawn_agent(
         site,
@@ -170,20 +236,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert len(posted["wakes"]) == 1
     expected_wake_id = posted["wakes"][0]
 
-    # Claim using the exact 6-field v3 ClaimTurnRequest contract.
-    worker_instance_id = str(uuid.uuid4())
-    claimed = site.worker_api(
-        "POST",
-        "/fed/v1/worker/claim",
-        {
-            "worker_id": "v3-contract-worker",
-            "worker_instance_id": worker_instance_id,
-            "harness": "codex",
-            "supports_steer": True,
-            "lease_seconds": 30,
-            "wait_ms": 1000,
-        },
-    )
+    claimed = site.worker_api("POST", "/fed/v1/worker/claim", dict(claim, wait_ms=1000))
     assert claimed["conversation_address"] == agent_addr
     assert claimed["thread"] == {"home_site": site.site_id, "thread_id": thread_id}
     assert claimed["wake_id"] == expected_wake_id
@@ -323,18 +376,6 @@ def test_worker_agy_against_live_server(
     created = site.create_thread("agy-chan worker E2E")
     thread_id = created["id"]
 
-    agent_addr = _publish_worker_and_spawn_agent(
-        site,
-        thread_id=thread_id,
-        worker_short_name="agy",
-        worker_description="Antigravity CLI worker",
-        harness="agy",
-        permission="full-access",
-        agent_name="antigrav",
-        model="gemini-test",
-        reasoning_effort="medium",
-    )
-
     invocations_log = tmp_path / "agy-invocations.jsonl"
     fake_agy = make_fake_cli(
         tmp_path,
@@ -346,6 +387,18 @@ def test_worker_agy_against_live_server(
         worker_id="w-agy-e2e",
         harness_name="agy",
         extra_env={"CHOBITS_AGY_BIN": str(fake_agy)},
+    )
+
+    agent_addr = _publish_worker_and_spawn_agent(
+        site,
+        thread_id=thread_id,
+        worker_short_name="agy",
+        worker_description="Antigravity CLI worker",
+        harness="agy",
+        permission="full-access",
+        agent_name="antigrav",
+        model="gemini-test",
+        reasoning_effort="medium",
     )
 
     # 1. Post mentioning @antigrav -> claims turn, promotes report.txt, and posts reply.
@@ -414,15 +467,19 @@ def test_worker_agy_against_live_server(
     ), entries
 
 
-def test_worker_codex_against_live_server(
+def test_server_restart_during_codex_turn(
     tmp_path: Path,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
-    site = start_live_site("codex-chan-site", "codex-worker-secret")
-    created = site.create_thread("codex-chan worker E2E")
-    thread_id = created["id"]
-
-    agent_addr = _publish_worker_and_spawn_agent(
+    site = start_live_site("restart-site", "restart-token")
+    thread_id = site.create_thread("Independent worker restart recovery")["id"]
+    worker = site.spawn_worker(
+        "codex-chan",
+        worker_id="w-restart",
+        harness_name="codex",
+        extra_env={"CHOBITS_CODEX_BIN": str(make_fake_cli(tmp_path, "fake_codex")), "RUST_LOG": "off"},
+    )
+    agent = _publish_worker_and_spawn_agent(
         site,
         thread_id=thread_id,
         worker_short_name="codex",
@@ -431,6 +488,33 @@ def test_worker_codex_against_live_server(
         permission="workspace-write",
         agent_name="codexer",
     )
+    site.create_post(thread_id, f"@{agent} WAIT_FOR_SERVER_RESTART")
+    marker = site.wait_for(
+        "Codex turn started",
+        lambda: next(site.workspaces_dir.rglob("turn-started"), None),
+    )
+    site.restart_server()
+    assert worker.poll() is None
+    marker.with_name("resume-turn").touch()
+    replies = site.wait_for(
+        "original turn completed after server restart",
+        lambda: [
+            post for post in site.get_thread(thread_id)["posts"]
+            if "Codex reply on codex-th-001" in post.get("body", "")
+        ],
+    )
+    assert len(replies) == 1
+    assert marker.read_text().splitlines() == ["codex-th-001"]
+    assert worker.poll() is None
+
+
+def test_worker_codex_against_live_server(
+    tmp_path: Path,
+    start_live_site: Callable[[str, str], LiveSite],
+) -> None:
+    site = start_live_site("codex-chan-site", "codex-worker-secret")
+    created = site.create_thread("codex-chan worker E2E")
+    thread_id = created["id"]
 
     fake_codex = make_fake_cli(
         tmp_path,
@@ -445,6 +529,16 @@ def test_worker_codex_against_live_server(
         worker_id="w-codex-e2e",
         harness_name="codex",
         extra_env={"CHOBITS_CODEX_BIN": str(fake_codex)},
+    )
+
+    agent_addr = _publish_worker_and_spawn_agent(
+        site,
+        thread_id=thread_id,
+        worker_short_name="codex",
+        worker_description="Codex CLI worker",
+        harness="codex",
+        permission="workspace-write",
+        agent_name="codexer",
     )
 
     site.create_post(thread_id, f"@{agent_addr} run turn 1")
@@ -494,6 +588,18 @@ def test_worker_omp_against_live_server(
     created = site.create_thread("omp-chan worker E2E")
     thread_id = created["id"]
 
+    fake_omp = make_fake_cli(tmp_path, "fake_omp")
+    omp_agent_dir = tmp_path / "omp-agent"
+    site.spawn_worker(
+        "omp-chan",
+        worker_id="w-omp-e2e",
+        harness_name="omp",
+        extra_env={
+            "CHOBITS_OMP_BIN": str(fake_omp),
+            "OMP_CODING_AGENT_DIR": str(omp_agent_dir),
+        },
+    )
+
     agent_addr = _publish_worker_and_spawn_agent(
         site,
         thread_id=thread_id,
@@ -509,18 +615,6 @@ def test_worker_omp_against_live_server(
         "PUT",
         f"/fed/v1/threads/{thread_id}/summary-agent",
         {"summaryAgent": agent_addr},
-    )
-
-    fake_omp = make_fake_cli(tmp_path, "fake_omp")
-    omp_agent_dir = tmp_path / "omp-agent"
-    site.spawn_worker(
-        "omp-chan",
-        worker_id="w-omp-e2e",
-        harness_name="omp",
-        extra_env={
-            "CHOBITS_OMP_BIN": str(fake_omp),
-            "OMP_CODING_AGENT_DIR": str(omp_agent_dir),
-        },
     )
 
     # 1. Initial turn creates omp-report.txt and attaches it to the reply.

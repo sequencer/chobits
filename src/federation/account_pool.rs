@@ -2675,21 +2675,7 @@ impl FederationEngine {
             )));
         }
 
-        // Resolve harness for the local worker (supports supervised workers or bare harness name).
-        let workers = self.worker_supervisor_snapshot().await;
-        let harness: String = workers
-            .as_ref()
-            .and_then(|snap| {
-                let target = worker_addr.short_name();
-                snap.workers
-                    .iter()
-                    .find(|w| {
-                        w.name.eq_ignore_ascii_case(target)
-                            || w.harness.eq_ignore_ascii_case(target)
-                    })
-                    .map(|w| w.harness.clone())
-            })
-            .unwrap_or_else(|| worker_addr.short_name().to_ascii_lowercase());
+        let harness = worker_addr.short_name().to_ascii_lowercase();
 
         let explicit_label = req
             .label
@@ -3087,7 +3073,7 @@ impl FederationEngine {
         if harness.is_empty() {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
-        self.record_external_worker_seen(harness, 60);
+        self.record_worker_seen(harness, 60);
 
         // Expire any timed-out sessions before polling so CancelLogin commands are delivered promptly.
         let expired_events = {
@@ -3545,7 +3531,7 @@ impl FederationEngine {
         if harness.is_empty() {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
-        self.record_external_worker_seen(harness, 60);
+        self.record_worker_seen(harness, 60);
 
         let now_dt = Utc::now();
         let now_str = dt_to_iso(now_dt);
@@ -3738,7 +3724,7 @@ impl FederationEngine {
         if harness.is_empty() {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
-        self.record_external_worker_seen(harness, 60);
+        self.record_worker_seen(harness, 60);
 
         let mut sanitized_models: Vec<HarnessModelSpec> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();

@@ -433,7 +433,7 @@ pub fn resolve_worker_config_path(
 }
 
 fn parse_config_object(raw: &str, path: &Path) -> Result<Map<String, Value>, WorkerError> {
-    let val = chobits_config::parse(raw).map_err(|json_err| {
+    let val = chobits_config::parse_for_worker(raw).map_err(|json_err| {
         WorkerError::Config(format!(
             "Failed to parse configuration file '{}': {json_err:#}",
             path.display()
@@ -458,16 +458,20 @@ pub fn load_file_settings_with(
     env: &HashMap<String, String>,
     allow_default_etc: bool,
 ) -> Result<Map<String, Value>, WorkerError> {
-    let Some(path) = resolve_worker_config_path(env, allow_default_etc) else {
+    read_file_settings(resolve_worker_config_path(env, allow_default_etc).as_deref())
+}
+
+fn read_file_settings(path: Option<&Path>) -> Result<Map<String, Value>, WorkerError> {
+    let Some(path) = path else {
         return Ok(Map::new());
     };
-    let raw = fs::read_to_string(&path).map_err(|e| {
+    let raw = fs::read_to_string(path).map_err(|e| {
         WorkerError::Config(format!(
             "Failed to read configuration file '{}': {e}",
             path.display()
         ))
     })?;
-    parse_config_object(&raw, &path)
+    parse_config_object(&raw, path)
 }
 
 fn read_non_empty_token_file(path: &Path, source_label: &str) -> Result<String, WorkerError> {
@@ -572,12 +576,31 @@ pub fn load_worker_config(
     default_harness: &str,
     default_harness_state_dirs: Option<&[String]>,
 ) -> Result<WorkerConfig, WorkerError> {
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let config = load_worker_config_from_env_with(default_harness, default_harness_state_dirs, &env, cwd, true)?;
-    if config.token.is_none() {
-        return Err(WorkerError::Config("A worker token is required. Set worker.token_file, CHOBITS_WORKER_TOKEN_FILE or a worker-token credential".into()));
-    }
+    load_runtime_config(
+        default_harness,
+        default_harness_state_dirs,
+        &std::env::vars().collect(),
+    )
+}
+
+pub(crate) fn load_runtime_config(
+    default_harness: &str,
+    default_harness_state_dirs: Option<&[String]>,
+    env: &HashMap<String, String>,
+) -> Result<WorkerConfig, WorkerError> {
+    let cwd = std::env::current_dir().map_err(|err| WorkerError::Config(err.to_string()))?;
+    let config = load_worker_config_from_env_with(
+        default_harness,
+        default_harness_state_dirs,
+        env,
+        cwd,
+        true,
+    )?;
+    let token = config.token.as_deref().ok_or_else(|| WorkerError::Config(
+        "A worker token is required. Use --token-file, worker.token_file, CHOBITS_WORKER_TOKEN_FILE or a worker-token credential".into(),
+    ))?;
+    chobits_config::check_worker_token(token)
+        .map_err(|err| WorkerError::Config(err.to_string()))?;
     Ok(config)
 }
 
@@ -603,7 +626,8 @@ pub fn load_worker_config_from_env_with(
     working_dir: PathBuf,
     allow_default_etc: bool,
 ) -> Result<WorkerConfig, WorkerError> {
-    let file_cfg = load_file_settings_with(env, allow_default_etc)?;
+    let config_path = resolve_worker_config_path(env, allow_default_etc);
+    let file_cfg = read_file_settings(config_path.as_deref())?;
     let empty_map = Map::new();
     let wcfg = match file_cfg.get("worker") {
         None | Some(Value::Null) => &empty_map,
@@ -640,22 +664,28 @@ pub fn load_worker_config_from_env_with(
         .or_else(|| trimmed_value(wcfg.get("harness_name")))
         .unwrap_or_else(|| default_harness.to_owned());
 
+    validate_harness_segment(&harness_name)?;
     let worker_id = trimmed_env(env, "CHOBITS_WORKER_ID")
         .or_else(|| trimmed_value(wcfg.get("id")))
         .unwrap_or_else(|| format!("chobits-{harness_name}"));
 
-    let local_api = site_cfg.get("http")
-        .and_then(|http| http.get("listen_addr"))
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse().ok())
-        .map(chobits_config::connect_target_for_bind_addr)
-        .map(|addr| format!("http://{addr}"));
-    let server_url = trimmed_env(env, "CHOBITS_SERVER_URL")
+    let http = site_cfg.get("http").and_then(Value::as_object).unwrap_or(&empty_map);
+    let server_url = if let Some(url) = trimmed_env(env, "CHOBITS_SERVER_URL")
         .or_else(|| trimmed_value(wcfg.get("server_url")))
-        .or(local_api)
-        .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned())
-        .trim_end_matches('/')
-        .to_owned();
+    {
+        url.trim_end_matches('/').to_owned()
+    } else if let Some(raw) = http.get("listen_addr").and_then(Value::as_str) {
+        let addr = chobits_config::check_addr("site.worker_api.listen_addr", raw)
+            .map_err(|err| WorkerError::Config(err.to_string()))?;
+        format!(
+            "http://{}",
+            chobits_config::connect_target_for_bind_addr(addr)
+        )
+    } else {
+        "http://127.0.0.1:8787".to_owned()
+    };
+    chobits_config::check_http_url("worker API URL", &server_url)
+        .map_err(|err| WorkerError::Config(err.to_string()))?;
 
     let cred_token_path = trimmed_env(env, "CREDENTIALS_DIRECTORY")
         .map(|dir| PathBuf::from(dir).join("worker-token"))
@@ -680,8 +710,9 @@ pub fn load_worker_config_from_env_with(
         trimmed_value(wcfg.get("token"))
     };
 
-    let using_system_config = resolve_worker_config_path(env, allow_default_etc)
-        .is_some_and(|p| is_system_config_path(&p, env));
+    let using_system_config = config_path
+        .as_deref()
+        .is_some_and(|p| is_system_config_path(p, env));
     let state_dir = if env.contains_key("CHOBITS_STATE_DIR") {
         trimmed_env(env, "CHOBITS_STATE_DIR")
     } else {
@@ -729,6 +760,18 @@ pub fn load_worker_config_from_env_with(
         .or(file_perm)
         .unwrap_or_else(|| chobits_config::DEFAULT_PERMISSION.to_owned());
 
+    let (setting, key) = match default_harness {
+        "codex" => ("CHOBITS_CODEX_SANDBOX", "sandbox"),
+        "agy" => ("CHOBITS_AGY_PERMISSION", "permission"),
+        "omp" => ("CHOBITS_OMP_PERMISSION", "permission"),
+        "claude" => ("CHOBITS_CLAUDE_PERMISSION", "permission"),
+        _ => ("CHOBITS_AGENT_PERMISSION", "permission"),
+    };
+    let harness_permission = match trimmed_env(env, setting) {
+        Some(raw) => normalize_permission(Some(&raw))?,
+        None => normalize_permission_value(wcfg.get(default_harness).and_then(|w| w.get(key)))?,
+    };
+
     let heartbeat_interval_ms = parse_int_setting(
         env,
         "CHOBITS_HEARTBEAT_INTERVAL_MS",
@@ -775,7 +818,7 @@ pub fn load_worker_config_from_env_with(
     };
 
     let default_masks = vec!["/run/spire".to_owned(), "/run/openbao".to_owned()];
-    let sandbox_mask_paths = parse_path_list(
+    let mut sandbox_mask_paths = parse_path_list(
         env,
         "CHOBITS_SANDBOX_MASK_PATHS",
         scfg.get("mask_paths"),
@@ -783,10 +826,40 @@ pub fn load_worker_config_from_env_with(
         false,
     )?;
 
+    // CLI overrides are private to this loader. Carry their paths into both turn
+    // and account-login sandboxes, including when an environment mask list is set.
+    let runtime_masks = crate::sandbox::safe_runtime_masks(
+        site_cfg.get("runtime_dir").and_then(Value::as_str),
+        [
+            site_cfg.get("auth_gateway").and_then(|g| g.get("socket_path")).and_then(Value::as_str),
+            http.get("admin_socket").and_then(Value::as_str),
+        ],
+        &|key| env.get(key).cloned(),
+    );
+    sandbox_mask_paths.extend(
+        runtime_masks
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned()),
+    );
+    for path in [
+        trimmed_env(env, "CHOBITS_WORKER_TOKEN_FILE"),
+        trimmed_value(wcfg.get("token_file")),
+        trimmed_value(http.get("token_file")),
+        trimmed_value(site_cfg.get("secrets_key_file")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        sandbox_mask_paths.push(expand_user_with(&path, env).to_string_lossy().into_owned());
+    }
+    if let Some(path) = config_path {
+        sandbox_mask_paths.push(path.to_string_lossy().into_owned());
+    }
+
     let state_dir_defaults: Vec<String> = if let Some(explicit) = default_harness_state_dirs {
         explicit.to_vec()
     } else {
-        match harness_name.as_str() {
+        match default_harness {
             "codex" => vec!["~/.codex".to_owned()],
             "agy" => vec!["~/.gemini/antigravity-cli".to_owned()],
             "omp" | "oh-my-pi" => vec!["~/.omp".to_owned()],
@@ -811,7 +884,7 @@ pub fn load_worker_config_from_env_with(
         state_dir,
         workspaces_dir,
         default_permission,
-        harness_permission: None,
+        harness_permission,
         heartbeat_interval_ms,
         poll_interval_ms,
         lease_seconds: DEFAULT_LEASE_SECONDS,
@@ -1369,7 +1442,7 @@ mod tests {
         assert_eq!(cfg.server_url, "http://file:9000");
         assert_eq!(cfg.default_permission, "workspace-write");
         assert_eq!(cfg.max_concurrency, 2);
-        assert_eq!(cfg.sandbox_mask_paths, vec!["/etc/secret"]);
+        assert!(cfg.sandbox_mask_paths.contains(&"/etc/secret".to_owned()));
 
         env.insert("CHOBITS_AGENT_PERMISSION".into(), "invalid-tier".into());
         assert!(
@@ -1514,6 +1587,35 @@ mod tests {
         assert_eq!(cfg.state_dir.as_deref(), dir.path().to_str());
         assert_eq!(cfg.workspaces_dir.as_deref(), dir.path().join("ws").to_str());
         assert_eq!((cfg.max_concurrency, cfg.max_warm_sessions), (2, 0));
+    }
+
+    #[test]
+    fn validates_only_the_listener_used_to_derive_the_worker_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let mut env =
+            HashMap::from([("CHOBITS_CONFIG_FILE".to_owned(), file.display().to_string())]);
+        let load = |env: &HashMap<String, String>| {
+            load_worker_config_from_env("codex", None, env, dir.path().to_owned())
+        };
+        fs::write(
+            &file,
+            r#"{"site":{"worker_api":{"listen_addr":"[::]:9000"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&env).unwrap().server_url, "http://[::1]:9000");
+        fs::write(
+            &file,
+            r#"{"site":{"worker_api":{"listen_addr":"invalid"}}}"#,
+        )
+        .unwrap();
+        assert!(load(&env).is_err());
+        env.insert("CHOBITS_SERVER_URL".into(), "http://worker:9010".into());
+        assert_eq!(load(&env).unwrap().server_url, "http://worker:9010");
+        env.insert("CHOBITS_SERVER_URL".into(), "http://user:pwd@worker".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("worker API URL"));
+        assert!(!error.contains("pwd"));
     }
 
     #[test]

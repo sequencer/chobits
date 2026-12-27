@@ -11,7 +11,6 @@ use crate::federation::types::{
 };
 use anyhow::Result;
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -38,15 +37,6 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_LEASE_SECONDS: i64 = 30;
 /// Maximum bounded retries for transient `/checkpoint` failures before declaring failure.
 const MAX_CHECKPOINT_TRANSIENT_RETRIES: u32 = 6;
-
-/// External Streamable HTTP MCP server entry attached to a worker harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerMcpServer {
-    pub name: String,
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_timeout_secs: Option<u64>,
-}
 
 /// Typed HTTP contract errors for Chobits worker operations (`worker-spec.md` §3.1 & §3.2).
 #[derive(Debug, Clone, PartialEq, Eq)]

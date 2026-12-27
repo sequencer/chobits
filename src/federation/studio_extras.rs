@@ -1457,42 +1457,28 @@ impl FederationEngine {
                 "Only human administrators may spawn agents directly".into(),
             ));
         }
-        // Preserve selected site and exact worker short name (which may differ from harness,
-        // e.g. `fake-codex@site` with `harness = "codex"`) (R14, S §5.2).
-        let (worker_short, harness, selected_site) = if let Some(raw_w) = req
+        // A selected address identifies one worker. A bare harness is shorthand
+        // for its local address only when the caller supplied no address.
+        let (worker_short, selected_site) = if let Some(raw) = req
             .worker_address
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let Some((w, s)) = raw_w.split_once('@') else {
+            let Some((name, site)) = raw.split_once('@') else {
                 return Err(FedError::BadRequest(format!(
-                    "Invalid workerAddress '{raw_w}'; expected <harness>@<site>"
+                    "Invalid workerAddress '{raw}', expected <harness>@<site>"
                 )));
             };
-            let w = w.trim();
-            let s = s.trim();
-            if w.is_empty() || s.is_empty() {
-                return Err(FedError::BadRequest(format!(
-                    "Invalid workerAddress '{raw_w}'; expected <harness>@<site>"
-                )));
-            }
-            let h = req
+            (name.trim(), site.trim())
+        } else {
+            let name = req
                 .harness
                 .as_deref()
                 .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .unwrap_or(w);
-            (w.to_owned(), h.to_owned(), s.to_owned())
-        } else if let Some(raw_h) = req
-            .harness
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            (raw_h.to_owned(), raw_h.to_owned(), self.site_id().to_owned())
-        } else {
-            return Err(FedError::BadRequest("harness or workerAddress required".into()));
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| FedError::BadRequest("harness or workerAddress required".into()))?;
+            (name, self.site_id())
         };
         if !selected_site.eq_ignore_ascii_case(self.site_id()) {
             return Err(FedError::BadRequest(format!(
@@ -1522,77 +1508,28 @@ impl FederationEngine {
         let catalog = self
             .build_local_worker_catalog_for_requester(Some(&actor.address), Some(self.site_id()))
             .await?;
-        let catalog_entry = catalog
+        let chosen = catalog
             .iter()
             .find(|w| w.address.eq_ignore_ascii_case(&worker_addr))
-            .or_else(|| catalog.iter().find(|w| w.harness.eq_ignore_ascii_case(&harness)));
-
-        let (resolved_harness, status, models_loading, default_perm, allowed_permissions, default_model, models, from_loaded_catalog) =
-            if let Some(chosen) = catalog_entry {
-                (
-                    chosen.harness.clone(),
-                    chosen.status.clone(),
-                    chosen.models_loading,
-                    chosen.permission.clone(),
-                    chosen.allowed_permissions.clone(),
-                    chosen.default_model.clone(),
-                    chosen.models.clone(),
-                    !chosen.models_loading,
-                )
-            } else {
-                // Fall back to active local published service directory resource (e.g. external E2E workers).
-                let dir_row: Option<String> = sqlx::query_scalar(
-                    "SELECT capabilities FROM directory_resources
-                     WHERE site_id = $1 AND resource_site = $1
-                       AND lower(address) = lower($2) AND kind = 'service' AND blocked = 0",
-                )
-                .bind(self.site_id())
-                .bind(&worker_addr)
-                .fetch_optional(self.db.pool())
-                .await?;
-                let Some(caps_raw) = dir_row else {
-                    return Err(FedError::Forbidden(format!(
-                        "Worker '{worker_addr}' is unavailable or forbidden for caller"
-                    )));
-                };
-                let caps: Value = serde_json::from_str(&caps_raw).unwrap_or_else(|_| json!({}));
-                let cap_harness = caps
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&harness)
-                    .to_owned();
-                let perm = caps
-                    .get("permission")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| self.config.default_worker_permission.clone())
-                    .unwrap_or_else(|| "full-access".into());
-                let allowed = match perm.as_str() {
-                    "read-only" => vec!["read-only".into()],
-                    "workspace-write" => vec!["read-only".into(), "workspace-write".into()],
-                    _ => vec!["read-only".into(), "workspace-write".into(), "full-access".into()],
-                };
-                (cap_harness, "online".into(), true, perm, allowed, None, Vec::new(), false)
-            };
-
-        if !status.eq_ignore_ascii_case("online") {
-            return Err(FedError::BadRequest(format!(
-                "Worker '{worker_addr}' is offline"
-            )));
+            .ok_or_else(|| {
+                FedError::Forbidden(format!(
+                    "Worker '{worker_addr}' is unavailable or forbidden for caller"
+                ))
+            })?;
+        if !chosen.status.eq_ignore_ascii_case("online") {
+            return Err(FedError::BadRequest(format!("Worker '{worker_addr}' is offline")));
         }
+        let resolved_harness = chosen.harness.clone();
+        let models = &chosen.models;
 
         let sandbox = req
             .sandbox_mode
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_perm.as_str())
+            .unwrap_or(chosen.permission.as_str())
             .to_owned();
-        if allowed_permissions.is_empty() || !allowed_permissions.iter().any(|p| p == &sandbox) {
+        if !chosen.allowed_permissions.iter().any(|p| p == &sandbox) {
             return Err(FedError::BadRequest(format!(
                 "Permission '{sandbox}' is not allowed for '{worker_addr}'"
             )));
@@ -1604,7 +1541,7 @@ impl FederationEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or(default_model)
+            .or_else(|| chosen.default_model.clone())
             .unwrap_or_default();
         let resolved_effort = req
             .reasoning_effort
@@ -1620,7 +1557,7 @@ impl FederationEngine {
             })
             .unwrap_or_default();
 
-        if from_loaded_catalog {
+        if !chosen.models_loading {
             // Strict validation once the worker has reported its model inventory (R14).
             let opt_eff = (!resolved_effort.is_empty()).then_some(resolved_effort.as_str());
             if let Some(err_msg) = crate::federation::studio_store::validate_worker_selection_against_catalog(
@@ -1631,20 +1568,6 @@ impl FederationEngine {
                 &sandbox,
             ) {
                 return Err(FedError::BadRequest(err_msg));
-            }
-        } else if models_loading && !models.is_empty() && !resolved_model.is_empty() {
-            let Some(mspec) = models.iter().find(|m| m.id == resolved_model) else {
-                return Err(FedError::BadRequest(format!(
-                    "Model '{resolved_model}' is not advertised by '{resolved_harness}'"
-                )));
-            };
-            if !resolved_effort.is_empty()
-                && (mspec.reasoning_efforts.is_empty()
-                    || !mspec.reasoning_efforts.iter().any(|e| e == &resolved_effort))
-            {
-                return Err(FedError::BadRequest(format!(
-                    "Reasoning effort '{resolved_effort}' is not supported by model '{resolved_model}'"
-                )));
             }
         }
 

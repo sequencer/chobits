@@ -49,10 +49,9 @@ pkgs.testers.runNixOSTest {
         enable = true;
         package = chobitsPkg;
         siteId = "runtime.example.com";
-        proxyListenAddress = "127.0.0.1";
-        proxyPort = 8789;
-        trustedProxies = [ "127.0.0.1" ];
-        enableProxySocket = false;
+        authGatewayListenAddress = "127.0.0.1";
+        authGatewayPort = 8789;
+        trustedAuthGateways = [ "127.0.0.1" ];
         workerTokenFile = "/run/secrets/chobits-worker-token";
         environmentFile = "-/etc/chobits/chobits.env";
 
@@ -97,7 +96,7 @@ pkgs.testers.runNixOSTest {
     )
     assert proxy_status() == "200"
 
-    site.succeed("jq -e '.site.studio.listen_addr == \"127.0.0.1:8789\" and .site.worker_api.listen_addr == \"127.0.0.1:8787\"' " + native)
+    site.succeed("jq -e '.site.auth_gateway.listen_addr == \"127.0.0.1:8789\" and .site.worker_api.listen_addr == \"127.0.0.1:8787\"' " + native)
     site.succeed("mkdir -p /var/lib/chobits/.config/chobits")
     write("/var/lib/chobits/.config/chobits/config.json", "invalid stale config")
     site.succeed("systemctl restart chobits")
@@ -131,14 +130,13 @@ pkgs.testers.runNixOSTest {
     worker_env = site.succeed("systemctl show -p Environment --value chobits-worker@codex.service")
     assert "${overrideDummyCodex}/bin:${testWorkerBundle}/bin:" in worker_env, worker_env
 
-    # 4. Empty trusted_proxies list denies all requests on the TCP proxy listener (403).
+    # 4. Only the configured gateway can send identity assertions. Loopback is untrusted.
     write(native, json.dumps({
         "site": {
             "id": "runtime.example.com",
-            "http": {
-                "proxy_listen_addr": "127.0.0.1:8789",
-                "trusted_proxies": [],
-                "enable_proxy_socket": False,
+            "auth_gateway": {
+                "listen_addr": "127.0.0.1:8789",
+                "trusted_ips": ["10.233.1.1"],
             },
         },
     }))

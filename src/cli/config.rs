@@ -1,42 +1,49 @@
-//! `chobits config`: schema-driven inspection, mutation, documentation, and validation
-//! for canonical Chobits JSON configuration files.
+//! Inspect and edit canonical configuration without requiring a ready-to-run site.
 
-use super::{load_raw_settings_for_edit, write_config_document};
-use crate::config::resolve_configure_defaults;
+mod init;
+
+use crate::config::resolve_config_defaults;
 use anyhow::{Context, Result, bail};
 use chobits_config::{
-    ConfigDocument, ConfigOp, apply_mutations, describe_keys, get_value, parse_document,
-    parse_expr,
+    ConfigDocument, ConfigOp, apply_mutations, describe_keys, get_value, parse_for_edit,
 };
 use clap::{Args, Subcommand};
+pub use init::ConfigInitArgs;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ConfigArgs {
+    /// Target JSON file. Overrides CHOBITS_CONFIG_FILE and the default path.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ConfigCommand {
+    /// Create or update the site's settings interactively.
+    Init(ConfigInitArgs),
     /// Read the full configuration or a single dotted key path.
     Get(ConfigGetArgs),
-    /// Set one or more keys (`key=val`, `+list.key=item`, `-list.key=item`, or `<key> <val>`).
+    /// Set KEY VALUE or one or more KEY=VALUE assignments.
     Set(ConfigSetArgs),
+    /// Append a value to a list if absent.
+    Append(ConfigListArgs),
+    /// Remove a value from a list.
+    Remove(ConfigListArgs),
     /// Unset one or more dotted key paths (pruning empty parent objects).
     Unset(ConfigUnsetArgs),
     /// Show supported configuration keys, types, nullability, and doc comments from the schema.
     Describe(ConfigDescribeArgs),
-    /// Validate a configuration file against the typed schema and cross-field rules.
-    Validate(ConfigValidateArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct ConfigGetArgs {
     /// Optional dotted key path to read (omit to print the full document).
     pub key: Option<String>,
-    /// Target JSON config file path.
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    /// Use system paths (/etc/chobits/config.json).
-    #[arg(long)]
-    pub system: bool,
     /// Format output as JSON.
     #[arg(long)]
     pub json: bool,
@@ -44,15 +51,9 @@ pub struct ConfigGetArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct ConfigSetArgs {
-    /// Assignment expression(s): `key=val`, `+list.key=item`, `-list.key=item`, or `<key> <val>`.
-    #[arg(required = true, allow_hyphen_values = true)]
+    /// KEY VALUE or KEY=VALUE [KEY=VALUE ...].
+    #[arg(required = true, value_name = "ASSIGNMENT")]
     pub exprs: Vec<String>,
-    /// Target JSON config file path.
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    /// Use system paths (/etc/chobits/config.json).
-    #[arg(long)]
-    pub system: bool,
     /// Format output as JSON.
     #[arg(long)]
     pub json: bool,
@@ -66,12 +67,6 @@ pub struct ConfigUnsetArgs {
     /// Dotted key path(s) to remove.
     #[arg(required = true)]
     pub keys: Vec<String>,
-    /// Target JSON config file path.
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    /// Use system paths (/etc/chobits/config.json).
-    #[arg(long)]
-    pub system: bool,
     /// Print the resulting config document to stdout.
     #[arg(long)]
     pub print: bool,
@@ -79,7 +74,7 @@ pub struct ConfigUnsetArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
 pub struct ConfigDescribeArgs {
-    /// Optional key prefix filter (e.g. `site.studio` or `worker.harnesses`).
+    /// Optional key prefix filter (e.g. `site.auth_gateway` or `worker.harnesses`).
     pub prefix: Option<String>,
     /// Format output as JSON.
     #[arg(long)]
@@ -87,53 +82,96 @@ pub struct ConfigDescribeArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args)]
-pub struct ConfigValidateArgs {
-    /// Target JSON config file path.
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    /// Use system paths (/etc/chobits/config.json).
-    #[arg(long)]
-    pub system: bool,
+pub struct ConfigListArgs {
+    /// Dotted key path of a list.
+    pub key: String,
+    /// One list item (JSON for objects).
+    pub value: String,
+    /// Print the resulting config document to stdout.
+    #[arg(long, alias = "json")]
+    pub print: bool,
 }
 
-pub(crate) fn resolve_config_target(config: Option<&Path>, system: bool) -> Result<PathBuf> {
-    Ok(resolve_configure_defaults(config, system).config_path)
-}
-
-pub(crate) fn load_document_for_edit(path: &Path) -> Result<Option<ConfigDocument>> {
+fn load_document_for_edit(path: &Path) -> Result<Option<ConfigDocument>> {
     if !path.is_file() {
         return Ok(None);
     }
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Reading existing config {}", path.display()))?;
-    let doc = parse_document(&raw)
+    let doc = parse_for_edit(&raw)
         .with_context(|| format!("Parsing existing config {}", path.display()))?;
     Ok(Some(doc))
 }
 
+/// Persist a structurally checked document atomically, including partial configurations.
+fn write_config_document(path: &Path, document: &ConfigDocument) -> Result<String> {
+    let formatted = serde_json::to_string_pretty(document)? + "\n";
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating directory {}", parent.display()))?;
+    }
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "Refusing to replace configuration symlink {}. Edit its source instead.",
+        path.display()
+    );
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(formatted.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .with_context(|| format!("Writing configuration to {}", path.display()))?;
+    Ok(formatted)
+}
+
 fn parse_set_ops(exprs: &[String]) -> Result<Vec<ConfigOp>> {
-    if exprs.len() == 2 && !exprs[0].contains('=') && !exprs[1].contains('=') {
-        let raw_key = exprs[0].trim();
-        let value = exprs[1].clone();
-        if let Some(rest) = raw_key.strip_prefix('+') {
-            return Ok(vec![ConfigOp::ListAdd {
-                key: rest.trim().to_owned(),
-                value,
-            }]);
-        }
-        if let Some(rest) = raw_key.strip_prefix('-') {
-            return Ok(vec![ConfigOp::ListRemove {
-                key: rest.trim().to_owned(),
-                value,
-            }]);
-        }
+    if let [key, value] = exprs
+        && !key.contains('=')
+    {
         return Ok(vec![ConfigOp::Set {
-            key: raw_key.to_owned(),
-            value,
-            raw_json: false,
+            key: key.clone(),
+            value: value.clone(),
         }]);
     }
-    exprs.iter().map(|expr| parse_expr(expr)).collect()
+    exprs
+        .iter()
+        .map(|expr| {
+            let (key, value) = expr
+                .split_once('=')
+                .context("Expected KEY VALUE or KEY=VALUE [KEY=VALUE ...]")?;
+            Ok(ConfigOp::Set {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn edit_document(path: &Path, ops: &[ConfigOp], print: bool, writer: &mut dyn Write) -> Result<()> {
+    let doc = match load_document_for_edit(path)? {
+        Some(doc) => doc,
+        None if matches!(
+            ops.first(),
+            Some(ConfigOp::Set { .. } | ConfigOp::ListAdd { .. })
+        ) =>
+        {
+            ConfigDocument::default()
+        }
+        None => bail!("Configuration file {} not found.", path.display()),
+    };
+    let updated = apply_mutations(&doc, ops)?;
+    let formatted = write_config_document(path, &updated)?;
+    if print {
+        write!(writer, "{formatted}")?;
+    } else {
+        writeln!(writer, "Updated configuration in {}", path.display())?;
+    }
+    Ok(())
 }
 
 fn format_scalar_or_json(val: &Value, force_json: bool) -> Result<String> {
@@ -149,48 +187,54 @@ fn format_scalar_or_json(val: &Value, force_json: bool) -> Result<String> {
     }
 }
 
-pub fn run_config_command(cmd: ConfigCommand, writer: &mut dyn Write) -> Result<()> {
-    match cmd {
+pub fn run_config_command(
+    args: ConfigArgs,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let defaults = resolve_config_defaults(args.config.as_deref());
+    let path = &defaults.config_path;
+    match args.command {
+        ConfigCommand::Init(args) => init::run_init(args, defaults, reader, writer),
         ConfigCommand::Get(args) => {
-            let path = resolve_config_target(args.config.as_deref(), args.system)?;
-            let Some(doc) = load_document_for_edit(&path)? else {
+            let Some(doc) = load_document_for_edit(path)? else {
                 bail!("Configuration file {} not found.", path.display());
             };
             let val = get_value(&doc, args.key.as_deref())?;
             writeln!(writer, "{}", format_scalar_or_json(&val, args.json)?)?;
             Ok(())
         }
-        ConfigCommand::Set(args) => {
-            let path = resolve_config_target(args.config.as_deref(), args.system)?;
-            let doc = load_document_for_edit(&path)?.unwrap_or_default();
-            let ops = parse_set_ops(&args.exprs)?;
-            let updated = apply_mutations(&doc, &ops)?;
-            let formatted = write_config_document(&path, &updated)?;
-            if args.print || args.json {
-                write!(writer, "{formatted}")?;
-            } else {
-                writeln!(writer, "Updated configuration in {}", path.display())?;
-            }
-            Ok(())
-        }
+        ConfigCommand::Set(args) => edit_document(
+            path,
+            &parse_set_ops(&args.exprs)?,
+            args.print || args.json,
+            writer,
+        ),
+        ConfigCommand::Append(args) => edit_document(
+            path,
+            &[ConfigOp::ListAdd {
+                key: args.key,
+                value: args.value,
+            }],
+            args.print,
+            writer,
+        ),
+        ConfigCommand::Remove(args) => edit_document(
+            path,
+            &[ConfigOp::ListRemove {
+                key: args.key,
+                value: args.value,
+            }],
+            args.print,
+            writer,
+        ),
         ConfigCommand::Unset(args) => {
-            let path = resolve_config_target(args.config.as_deref(), args.system)?;
-            let Some(doc) = load_document_for_edit(&path)? else {
-                bail!("Configuration file {} not found.", path.display());
-            };
-            let ops: Vec<ConfigOp> = args
+            let ops: Vec<_> = args
                 .keys
                 .into_iter()
                 .map(|key| ConfigOp::Unset { key })
                 .collect();
-            let updated = apply_mutations(&doc, &ops)?;
-            let formatted = write_config_document(&path, &updated)?;
-            if args.print {
-                write!(writer, "{formatted}")?;
-            } else {
-                writeln!(writer, "Updated configuration in {}", path.display())?;
-            }
-            Ok(())
+            edit_document(path, &ops, args.print, writer)
         }
         ConfigCommand::Describe(args) => {
             let docs = describe_keys(args.prefix.as_deref());
@@ -210,16 +254,6 @@ pub fn run_config_command(cmd: ConfigCommand, writer: &mut dyn Write) -> Result<
                     entry.key, entry.kind, null_note, entry.description
                 )?;
             }
-            Ok(())
-        }
-        ConfigCommand::Validate(args) => {
-            let path = resolve_config_target(args.config.as_deref(), args.system)?;
-            if !path.is_file() {
-                bail!("Configuration file {} not found.", path.display());
-            }
-            let _ = load_document_for_edit(&path)?;
-            let _ = load_raw_settings_for_edit(&path)?;
-            writeln!(writer, "Configuration {} is valid.", path.display())?;
             Ok(())
         }
     }

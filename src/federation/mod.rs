@@ -15,6 +15,7 @@ pub mod gate;
 pub mod http;
 pub mod outbox;
 pub mod peering;
+pub(crate) mod people;
 pub mod secrets;
 pub(crate) mod studio_replay;
 pub use studio_replay::EventAudience;
@@ -25,7 +26,7 @@ pub mod types;
 pub mod worker_api;
 pub mod workspace_fs;
 
-use crate::config::{ManagedWorkerSpec, SiteSettings};
+use crate::config::SiteSettings;
 use crate::federation::blobs::{BlobStorageConfig, BlobStore};
 use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
@@ -35,7 +36,7 @@ use crypto::SiteIdentity;
 use db::FedDb;
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -123,15 +124,12 @@ pub struct SiteConfig {
     /// Default fallback worker permission tier (`read-only`, `workspace-write`, `full-access`).
     #[builder(default, setter(into))]
     pub default_worker_permission: Option<String>,
-    /// Configured managed worker entries (`1 worker : 1 harness`).
+    /// Per-harness ceilings restrict claims independently of worker presence.
     #[builder(default)]
-    pub worker_entries: Vec<ManagedWorkerSpec>,
+    pub harness_permission_limits: BTreeMap<String, String>,
     /// SPIFFE ID or site patterns automatically accepted for inbound peer pairing.
     #[builder(default)]
     pub auto_accept_peers: Vec<String>,
-    /// Declarative peer endpoints automatically bootstrapped over SPIFFE mTLS (`spiffe.peers`).
-    #[builder(default)]
-    pub bootstrap_peers: Vec<String>,
 }
 
 impl SiteConfig {
@@ -173,9 +171,8 @@ impl SiteConfig {
             .allow_loopback_peers(settings.allow_loopback_peers)
             .max_agent_hop_depth(settings.max_agent_hop_depth)
             .default_worker_permission(settings.default_worker_permission.clone())
-            .worker_entries(settings.worker_entries.clone())
-            .auto_accept_peers(settings.auto_accept_peers.clone())
-            .bootstrap_peers(settings.bootstrap_peers.clone());
+            .harness_permission_limits(settings.harness_permission_limits.clone())
+            .auto_accept_peers(settings.auto_accept_peers.clone());
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
             _ => builder.build(),
@@ -214,16 +211,8 @@ impl SiteConfig {
     }
 
     pub fn validate_worker_token(&self) -> Result<()> {
-        let has_worker = self
-            .worker_token
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        anyhow::ensure!(
-            has_worker,
-            "non-empty worker_token (CHOBITS_WORKER_TOKEN) is required"
-        );
-        Ok(())
+        let token = self.worker_token.as_deref().unwrap_or_default();
+        chobits_config::check_worker_token(token)
     }
 }
 
@@ -301,7 +290,7 @@ pub struct FederationEngine {
     workspace_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     harness_waiters: Arc<Mutex<HashMap<String, HarnessWaiterEntry>>>,
-    seen_external_workers: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
+    seen_workers: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     boot_confirmed_remote_threads: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
     deadline_notify: Arc<Notify>,
     pub(crate) cronjob_notify: Arc<Notify>,
@@ -310,7 +299,6 @@ pub struct FederationEngine {
     studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
     human_presence: Arc<Mutex<HashMap<String, usize>>>,
     peer_health_cache: Arc<tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>>>,
-    workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
     account_pool: Arc<account_pool::AccountPoolRuntime>,
     pub(crate) user_predict: Arc<crate::predict::UserPredictRuntime>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -323,7 +311,6 @@ pub struct ReadinessReport {
     pub status: &'static str,
     pub database: &'static str,
     pub storage: &'static str,
-    pub workers: Option<&'static str>,
 }
 
 impl FederationEngine {
@@ -336,7 +323,6 @@ impl FederationEngine {
             "max_agent_hop_depth must be within 1..=256 (got {})",
             config.max_agent_hop_depth
         );
-        crate::supervisor::validate_worker_entries(&config.worker_entries)?;
         if config.require_spiffe_peers {
             anyhow::ensure!(
                 config.spiffe_svid.is_some(),
@@ -432,7 +418,7 @@ impl FederationEngine {
             workspace_locks: Arc::new(Mutex::new(HashMap::new())),
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             harness_waiters: Arc::new(Mutex::new(HashMap::new())),
-            seen_external_workers: Arc::new(Mutex::new(HashMap::new())),
+            seen_workers: Arc::new(Mutex::new(HashMap::new())),
             boot_confirmed_remote_threads: Arc::new(Mutex::new(std::collections::HashSet::new())),
             deadline_notify: Arc::new(Notify::new()),
             cronjob_notify: Arc::new(Notify::new()),
@@ -441,7 +427,6 @@ impl FederationEngine {
             studio_replay: Arc::default(),
             human_presence: Arc::new(Mutex::new(HashMap::new())),
             peer_health_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            workers: Arc::new(Mutex::new(None)),
             account_pool: Arc::new(account_pool::AccountPoolRuntime::new()),
             user_predict: Arc::new(crate::predict::UserPredictRuntime::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -608,7 +593,7 @@ impl FederationEngine {
         status
     }
 
-    /// Evaluate live database, blob storage, and optional managed-worker readiness without
+    /// Evaluate database and blob storage readiness without
     /// exposing filesystem paths, DSNs, credentials, or internal backend error strings.
     pub async fn check_readiness(&self) -> ReadinessReport {
         if self.is_shutting_down() {
@@ -617,7 +602,6 @@ impl FederationEngine {
                 status: "shutting_down",
                 database: "unavailable",
                 storage: "unavailable",
-                workers: None,
             };
         }
 
@@ -651,27 +635,12 @@ impl FederationEngine {
             tracing::warn!(site = self.site_id(), "Readiness check: blob storage unavailable");
         }
 
-        let view_opt = self.workers.lock().unwrap().clone();
-        let workers_status = if let Some(view) = view_opt {
-            let snap = view.snapshot().await;
-            if !snap.managed {
-                None
-            } else if snap.workers.iter().any(|w| w.state == "failed") {
-                Some("degraded")
-            } else {
-                Some("ok")
-            }
-        } else {
-            None
-        };
-
-        let ready = db_ok && storage_ok && workers_status != Some("degraded");
+        let ready = db_ok && storage_ok;
         ReadinessReport {
             ready,
             status: if ready { "ready" } else { "degraded" },
             database: if db_ok { "ok" } else { "unavailable" },
             storage: if storage_ok { "ok" } else { "unavailable" },
-            workers: workers_status,
         }
     }
 
@@ -736,7 +705,7 @@ impl FederationEngine {
         }
     }
 
-    pub(crate) fn record_external_worker_seen(&self, harness: &str, ttl_secs: u64) {
+    pub(crate) fn record_worker_seen(&self, harness: &str, ttl_secs: u64) {
         let trimmed = harness.trim();
         if trimmed.is_empty() {
             return;
@@ -744,21 +713,19 @@ impl FederationEngine {
         let key = trimmed.to_ascii_lowercase();
         let expires_at =
             std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs.clamp(1, 3600));
-        let mut map = self.seen_external_workers.lock().unwrap();
-        let entry = map
+        self.seen_workers
+            .lock()
+            .unwrap()
             .entry(key)
-            .or_insert_with(|| (trimmed.to_owned(), expires_at));
-        entry.0 = trimmed.to_owned();
-        if expires_at > entry.1 {
-            entry.1 = expires_at;
-        }
+            .and_modify(|expiry| *expiry = (*expiry).max(expires_at))
+            .or_insert(expires_at);
     }
 
-    pub(crate) fn active_external_worker_harnesses(&self) -> Vec<String> {
+    pub(crate) fn active_worker_harnesses(&self) -> Vec<String> {
         let now = std::time::Instant::now();
-        let mut map = self.seen_external_workers.lock().unwrap();
-        map.retain(|_, (_, exp)| *exp > now);
-        map.values().map(|(h, _)| h.clone()).collect()
+        let mut map = self.seen_workers.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.keys().cloned().collect()
     }
 
     pub(crate) fn mark_remote_thread_confirmed(&self, tref: &crate::federation::types::ThreadRef) {
@@ -1205,29 +1172,6 @@ impl FederationEngine {
         });
 
         let mut handles = vec![outbox_handle, admit_handle, sync_handle, deadline_handle, cronjob_handle];
-        if !self.config.bootstrap_peers.is_empty()
-            || (self.config.shared_directory_url.is_some()
-                && !self.config.auto_accept_peers.is_empty())
-        {
-            let boot_engine = self.clone();
-            let boot_handle = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let mut backoff = Duration::from_secs(2);
-                loop {
-                    let all_paired = boot_engine.reconcile_declarative_peers_once().await;
-                    let wait = if all_paired {
-                        backoff = Duration::from_secs(2);
-                        Duration::from_secs(30)
-                    } else {
-                        let cur = backoff;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
-                        cur
-                    };
-                    tokio::time::sleep(wait).await;
-                }
-            });
-            handles.push(boot_handle);
-        }
         if self.config.shared_directory_url.is_some() {
             let dir_engine = self.clone();
             let dir_handle = tokio::spawn(async move {
@@ -1274,6 +1218,9 @@ impl FederationEngine {
     async fn next_expiry_deadline_ms(&self) -> FedResult<Option<i64>> {
         let min_dl: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(dl) FROM (
+                SELECT MIN(lease_expires_at) AS dl
+                FROM harness_worker_leases WHERE site_id = $1
+                UNION ALL
                 SELECT MIN(a.lease_expires_at) AS dl
                 FROM turn_attempts a
                 JOIN turns t ON t.id = a.turn_id
@@ -1547,23 +1494,6 @@ impl FederationEngine {
         }
 
         Err(FedError::Unauthorized(format!("Unknown local actor: {address}")))
-    }
-
-    /// Attach the running local worker supervisor so Studio bootstrap, worker status,
-    /// and dead-claim tracking report live state.
-    pub fn attach_worker_supervisor(&self, view: crate::supervisor::WorkerSupervisorView) {
-        *self.workers.lock().unwrap() = Some(view);
-    }
-
-    /// Snapshot live local worker statuses if supervised.
-    pub async fn worker_supervisor_snapshot(
-        &self,
-    ) -> Option<crate::supervisor::WorkerSupervisorSnapshot> {
-        let view = self.workers.lock().unwrap().clone();
-        match view {
-            Some(v) => Some(v.snapshot().await),
-            None => None,
-        }
     }
 
     /// Subscribe to Studio live SSE updates (internal records carrying audience metadata).

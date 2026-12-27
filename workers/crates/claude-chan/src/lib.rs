@@ -1815,7 +1815,7 @@ impl ClaudeWorkerAdapter {
             } else {
                 "not logged in".to_owned()
             };
-            return Err(WorkerError::Preflight(format!(
+            return Err(WorkerError::ProviderLogin(format!(
                 "claude authentication required: {detail} (run 'claude auth login' or set ANTHROPIC_API_KEY)"
             )));
         }

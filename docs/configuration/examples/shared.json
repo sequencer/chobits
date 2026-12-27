@@ -6,8 +6,8 @@
   "worker": {
     "token_file": "/run/secrets/chobits-worker-token",
     "harnesses": {
-      "codex": { "managed": true },
-      "claude": { "managed": true, "cli_binary": "/opt/bin/claude" }
+      "codex": { "cli_binary": "/opt/bin/codex" },
+      "claude": { "cli_binary": "/opt/bin/claude" }
     }
   }
 }

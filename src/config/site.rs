@@ -1,77 +1,31 @@
-use super::{ManagedWorkerSpec, Settings, TextSetting, detect_site_features};
+use super::{Settings, TextSetting, detect_site_features};
 use crate::federation::blobs::BlobStorageConfig;
 use crate::federation::types::{SiteFeatures, normalize_permission};
 use anyhow::{Context, Result};
-use ipnet::{IpNet, Ipv4Net};
-use std::collections::HashSet;
+use chobits_config::AuthGateway;
+use ipnet::IpNet;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-/// Canonicalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4` so dual-stack
-/// sockets evaluate peer trust consistently against IPv4 and IPv6 allowlists.
-pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-/// Explicitly trusted reverse-proxy peer IP network (`site.http.trusted_proxies`), backed by `ipnet::IpNet`.
-pub type TrustedProxyNet = IpNet;
-
-pub fn parse_trusted_proxy_net(raw: &str) -> Result<TrustedProxyNet> {
-    let trimmed = raw.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty(),
-        "trusted_proxies entry must not be empty"
-    );
-    let net = if trimmed.contains('/') {
-        trimmed.parse::<IpNet>().with_context(|| {
-            format!("Invalid CIDR network in site.http.trusted_proxies entry '{trimmed}'")
-        })?
-    } else {
-        let ip: IpAddr = trimmed.parse().with_context(|| {
-            format!("Invalid IP address in site.http.trusted_proxies entry '{trimmed}'")
-        })?;
-        IpNet::from(canonical_ip(ip))
-    };
-    if let IpNet::V6(v6net) = net
-        && let Some(v4) = v6net.addr().to_ipv4_mapped()
-        && v6net.prefix_len() >= 96
-    {
-        let v4net = Ipv4Net::new(v4, v6net.prefix_len() - 96)
-            .with_context(|| format!("Invalid IPv4-mapped prefix in '{trimmed}'"))?
-            .trunc();
-        return Ok(IpNet::V4(v4net));
-    }
-    Ok(net.trunc())
-}
-
-/// Default-deny check against configured trusted proxy source addresses/CIDRs.
-pub fn is_trusted_proxy_peer(trusted: &[TrustedProxyNet], peer: IpAddr) -> bool {
-    let peer = canonical_ip(peer);
-    !trusted.is_empty() && trusted.iter().any(|net| net.contains(&peer))
+/// Compare only the immediate TCP peer, including dual-stack listener addresses.
+pub fn is_trusted_gateway_peer(trusted: &[IpNet], peer: IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    trusted.iter().any(|net| net.contains(&peer))
 }
 
 fn socket_addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {
     if a.port() == 0 || b.port() == 0 || a.port() != b.port() {
         return false;
     }
-    let ip_a = canonical_ip(a.ip());
-    let ip_b = canonical_ip(b.ip());
+    let ip_a = a.ip().to_canonical();
+    let ip_b = b.ip().to_canonical();
     ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified()
 }
 
 pub struct SiteSettings {
-    pub config_path: Option<PathBuf>,
     pub listen_addr: SocketAddr,
-    pub proxy_listen_addr: Option<SocketAddr>,
-    pub trusted_proxies: Vec<TrustedProxyNet>,
-    pub proxy_socket: PathBuf,
-    pub enable_proxy_socket: bool,
+    pub auth_gateway: AuthGateway,
     pub admin_socket: PathBuf,
     pub enable_admin_socket: bool,
     pub peer_listen_addr: Option<SocketAddr>,
@@ -83,17 +37,8 @@ pub struct SiteSettings {
     pub secrets_key_file: Option<PathBuf>,
     pub storage: BlobStorageConfig,
     pub studio_dist: Option<PathBuf>,
-    pub worker_entries: Vec<ManagedWorkerSpec>,
-    pub default_codex_bin: Option<String>,
-    pub default_agy_bin: Option<String>,
-    pub default_omp_bin: Option<String>,
-    pub default_claude_bin: Option<String>,
+    pub harness_permission_limits: BTreeMap<String, String>,
     pub default_worker_permission: Option<String>,
-    pub default_codex_sandbox: Option<String>,
-    pub default_codex_approval_policy: Option<String>,
-    pub default_agy_permission: Option<String>,
-    pub default_omp_permission: Option<String>,
-    pub default_claude_permission: Option<String>,
     pub worker_token: Option<String>,
     pub site_id: String,
     pub allow_loopback_peers: bool,
@@ -101,13 +46,11 @@ pub struct SiteSettings {
     pub description: String,
     pub features: SiteFeatures,
     pub auto_accept_peers: Vec<String>,
-    pub bootstrap_peers: Vec<String>,
     pub endpoint: Option<String>,
     pub(crate) database_url: String,
     pub(crate) directory_url: Option<String>,
     pub(crate) require_peers: bool,
     pub(crate) directory_path: Option<String>,
-    pub sandbox: crate::sandbox::SandboxConfig,
 }
 
 impl SiteSettings {
@@ -116,18 +59,11 @@ impl SiteSettings {
         self.state_dir.join("credentials")
     }
 
-    /// Enforce non-empty `worker_token` (`worker.token` / `CHOBITS_WORKER_TOKEN`) at startup.
     pub fn validate_worker_token(&self) -> Result<()> {
-        let has_worker = self
-            .worker_token
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        anyhow::ensure!(
-            has_worker,
-            "non-empty worker token required: supply worker.token_file, systemd worker-token, CHOBITS_WORKER_TOKEN_FILE or CHOBITS_WORKER_TOKEN"
-        );
-        Ok(())
+        let token = self.worker_token.as_deref().context(
+            "Worker token required: supply site.worker_api.token_file, worker.token_file, systemd worker-token, CHOBITS_WORKER_TOKEN_FILE or CHOBITS_WORKER_TOKEN"
+        )?;
+        chobits_config::check_worker_token(token)
     }
 }
 
@@ -144,6 +80,60 @@ fn validate_site_id(site_id: &str) -> Result<()> {
 }
 
 impl Settings {
+    pub(super) fn worker_token_file(&self) -> Option<&std::path::Path> {
+        self.site
+            .http
+            .token_file
+            .as_deref()
+            .or(self.worker.token_file.as_deref())
+    }
+
+    fn site_paths(&self) -> (PathBuf, PathBuf) {
+        let state_dir: PathBuf = self
+            .site
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| "/var/lib/chobits".into());
+        let runtime_dir: PathBuf = self
+            .site
+            .runtime_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| state_dir.join("run"));
+        (state_dir, runtime_dir)
+    }
+
+    pub(crate) fn admin_socket_path(&self) -> PathBuf {
+        self.site
+            .http
+            .admin_socket
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| self.site_paths().1.join("admin.sock"))
+    }
+
+    /// Offline provisioning must not require the running service's worker credentials.
+    pub(crate) fn site_database(&self) -> Result<(String, String)> {
+        let site_id = self
+            .site
+            .id
+            .trimmed()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "site.id is required. Run `chobits config init --site-id <DOMAIN>`"
+                )
+            })?
+            .to_owned();
+        validate_site_id(&site_id)?;
+
+        let database_url = self
+            .site
+            .database_url
+            .trimmed_string()
+            .unwrap_or_else(|| self.site_paths().0.join("site.db").to_string_lossy().into_owned());
+        Ok((site_id, database_url))
+    }
+
     pub fn site(&self) -> Result<SiteSettings> {
         let listen_addr = self
             .site
@@ -164,82 +154,47 @@ impl Settings {
                     .with_context(|| "CHOBITS_PEER_LISTEN_ADDR must be an IP address and port")
             })
             .transpose()?;
-        let proxy_listen_addr = self
-            .site
-            .http
-            .proxy_listen_addr
-            .trimmed()
-            .map(|raw| {
-                raw.parse::<SocketAddr>()
-                    .with_context(|| "CHOBITS_PROXY_LISTEN_ADDR must be an IP address and port")
-            })
-            .transpose()?;
         if let Some(peer) = peer_listen_addr {
-            anyhow::ensure!(!socket_addrs_collide(peer, listen_addr), "site.federation.listen_addr collides with site.worker_api.listen_addr");
-        }
-        if let Some(p_addr) = proxy_listen_addr {
             anyhow::ensure!(
-                !socket_addrs_collide(p_addr, listen_addr),
-                "site.studio.listen_addr ({p_addr}) must not collide with worker listen_addr ({listen_addr})"
+                !socket_addrs_collide(peer, listen_addr),
+                "site.federation.listen_addr collides with site.worker_api.listen_addr"
             );
-            if let Some(peer_addr) = peer_listen_addr {
+        }
+        let enable_admin_socket = self.site.http.enable_admin_socket.unwrap_or(true);
+        let (state_dir, runtime_dir) = self.site_paths();
+        let auth_gateway = match &self.site.auth_gateway {
+            None => AuthGateway::Unix {
+                socket_path: runtime_dir.join("proxy/http.sock"),
+            },
+            Some(None) => AuthGateway::Disabled,
+            Some(Some(config)) => config.resolve()?,
+        };
+        if let AuthGateway::Tcp {
+            listen_addr: addr, ..
+        } = &auth_gateway
+        {
+            anyhow::ensure!(
+                !socket_addrs_collide(*addr, listen_addr),
+                "site.auth_gateway.listen_addr ({addr}) collides with site.worker_api.listen_addr ({listen_addr})"
+            );
+            if let Some(peer) = peer_listen_addr {
                 anyhow::ensure!(
-                    !socket_addrs_collide(p_addr, peer_addr),
-                    "site.studio.listen_addr ({p_addr}) must not collide with peer_listen_addr ({peer_addr})"
+                    !socket_addrs_collide(*addr, peer),
+                    "site.auth_gateway.listen_addr ({addr}) collides with site.federation.listen_addr ({peer})"
                 );
             }
         }
-        let trusted_proxies = self
-            .site
-            .http
-            .trusted_proxies
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| parse_trusted_proxy_net(&entry))
-            .collect::<Result<Vec<_>>>()?;
-        let enable_proxy_socket = self.site.http.enable_proxy_socket
-            .unwrap_or(proxy_listen_addr.is_none() || self.site.http.proxy_socket.is_some());
-        let enable_admin_socket = self.site.http.enable_admin_socket.unwrap_or(true);
-        let state_dir: PathBuf = self
-            .site
-            .state_dir
-            .clone()
-            .unwrap_or_else(|| "/var/lib/chobits".into());
-        let runtime_dir: PathBuf = self
-            .site
-            .runtime_dir
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| state_dir.join("run"));
-        let proxy_socket: PathBuf = self
-            .site
-            .http
-            .proxy_socket
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| runtime_dir.join("proxy").join("http.sock"));
-        let admin_socket: PathBuf = self
-            .site
-            .http
-            .admin_socket
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| runtime_dir.join("admin.sock"));
+        let admin_socket = self.admin_socket_path();
         anyhow::ensure!(
-            !(enable_proxy_socket && enable_admin_socket && proxy_socket == admin_socket),
-            "site.admin_socket_path must differ from site.studio.socket_path"
+            !matches!(&auth_gateway, AuthGateway::Unix { socket_path } if enable_admin_socket && *socket_path == admin_socket),
+            "site.admin_socket_path must differ from site.auth_gateway.socket_path"
         );
         let workspaces_dir: PathBuf = self
             .site
             .workspaces_dir
             .clone()
             .unwrap_or_else(|| state_dir.join("workspaces"));
-        let database_url = self
-            .site
-            .database_url
-            .trimmed_string()
-            .unwrap_or_else(|| state_dir.join("site.db").to_string_lossy().into_owned());
+        let (site_id, database_url) = self.site_database()?;
         let storage_backend = self
             .site
             .storage
@@ -283,48 +238,10 @@ impl Settings {
             }
         };
 
-        let worker_entries = self.site.workers.entries.clone().unwrap_or_default();
-        // §2.4: Reject duplicate `harness` entries in `site.workers.entries[]` to preserve 1:1 isolation.
-        let mut seen_harnesses = HashSet::new();
-        for entry in &worker_entries {
-            let eff_harness = entry
-                .harness
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| entry.name.trim())
-                .to_ascii_lowercase();
-            anyhow::ensure!(
-                !eff_harness.is_empty(),
-                "site.workers.entries[] requires a non-empty 'harness' or 'name'"
-            );
-            anyhow::ensure!(
-                seen_harnesses.insert(eff_harness.clone()),
-                "Duplicate harness '{eff_harness}' in site.workers.entries[] (1 worker : 1 harness required)"
-            );
-            if let Some(perm) = entry.permission.as_deref() {
-                normalize_permission(perm).map_err(|e| {
-                    anyhow::anyhow!("Invalid permission for worker '{}': {e}", entry.name)
-                })?;
-            }
+        for (harness, permission) in &self.site.harness_permission_limits {
+            normalize_permission(permission)
+                .with_context(|| format!("Invalid site.harness_permission_limits.{harness}"))?;
         }
-
-        let configured_harnesses: Vec<String> = worker_entries
-            .iter()
-            .filter(|e| e.enabled.unwrap_or(true))
-            .map(|e| e.harness.clone().unwrap_or_else(|| e.name.clone()))
-            .collect();
-        let site_id = self
-            .site
-            .id
-            .trimmed()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "site.id is required. Run `chobits configure --site-id <DOMAIN>`"
-                )
-            })?
-            .to_owned();
-        validate_site_id(&site_id)?;
 
         let allow_loopback_peers = self.site.allow_loopback_peers.unwrap_or(false);
         let max_agent_hop_depth = self.site.studio.max_agent_hop_depth.unwrap_or(16);
@@ -340,12 +257,11 @@ impl Settings {
         }
 
         // Explicit token_file takes precedence over any inline config-file worker.token.
-        let worker_token = if let Some(ref token_file) = self.worker.token_file
+        let worker_token = if let Some(token_file) = self.worker_token_file()
             && !token_file.as_os_str().is_empty()
         {
-            let raw = std::fs::read_to_string(token_file).with_context(|| {
-                format!("Reading worker token file {}", token_file.display())
-            })?;
+            let raw = std::fs::read_to_string(token_file)
+                .with_context(|| format!("Reading worker token file {}", token_file.display()))?;
             let trimmed = raw.trim();
             anyhow::ensure!(
                 !trimmed.is_empty(),
@@ -358,20 +274,15 @@ impl Settings {
         };
 
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
-        let bootstrap_peers = self.spiffe.peers.clone().unwrap_or_default();
 
-        let detected_features = detect_site_features(configured_harnesses);
+        let detected_features = detect_site_features();
         let features = match &self.site.features {
             Some(overrides) => detected_features.merge_overrides(overrides),
             None => detected_features,
         };
         Ok(SiteSettings {
-            config_path: self.config_path.clone(),
             listen_addr,
-            proxy_listen_addr,
-            trusted_proxies,
-            proxy_socket,
-            enable_proxy_socket,
+            auth_gateway,
             admin_socket,
             enable_admin_socket,
             peer_listen_addr,
@@ -391,17 +302,8 @@ impl Settings {
                 .filter(|p| !p.as_os_str().is_empty()),
             storage,
             studio_dist: self.site.studio_dist.clone(),
-            worker_entries,
-            default_codex_bin: self.worker.codex.binary.trimmed_string(),
-            default_agy_bin: self.worker.agy.binary.trimmed_string(),
-            default_omp_bin: self.worker.omp.binary.trimmed_string(),
-            default_claude_bin: self.worker.claude.binary.trimmed_string(),
+            harness_permission_limits: self.site.harness_permission_limits.clone(),
             default_worker_permission,
-            default_codex_sandbox: self.worker.codex.sandbox.trimmed_string(),
-            default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),
-            default_agy_permission: self.worker.agy.permission.trimmed_string(),
-            default_omp_permission: self.worker.omp.permission.trimmed_string(),
-            default_claude_permission: self.worker.claude.permission.trimmed_string(),
             worker_token,
             site_id,
             allow_loopback_peers,
@@ -409,13 +311,11 @@ impl Settings {
             description: self.site.description.trimmed_string().unwrap_or_default(),
             features,
             auto_accept_peers,
-            bootstrap_peers,
             endpoint: self.site.http.public_url.clone(),
             database_url,
             directory_url: self.site.directory_url.clone(),
             require_peers: self.site.require_spiffe_peers.unwrap_or(true),
             directory_path: self.site.directory_spiffe_path.trimmed_string(),
-            sandbox: self.sandbox(),
         })
     }
 }

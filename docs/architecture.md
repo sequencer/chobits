@@ -174,6 +174,28 @@ for the state transitions.
 
 ### 4.3 Operational controls
 
+The auth gateway authenticates Studio users and forwards their identity over
+a local Unix socket or a dedicated TCP listener restricted to trusted gateway
+addresses. A headless site disables the gateway. The worker, admin and
+federation interfaces have independent authentication and lifecycles.
+
+Configuration files describe process settings. The site stores human accounts,
+administrator grants and peer relationships in its database. Operators manage
+them through the local admin socket. Offline provisioning is limited to the
+first administrator. An operator initiates each pairing. The receiving site
+has five minutes to approve it, either manually or by its inbound policy.
+Directory discovery and site restarts never initiate pairing.
+
+Operators start workers independently of the site server. A worker connects to
+one executing site and uses that site's shared workspace root. A worker on a
+different host still needs access to the same working trees. Sites with separate
+storage collaborate through the thread and exchange artifacts.
+
+The site controls admission and execution permissions. It discovers workers
+through authenticated activity and tracks ownership through leases. Restarting
+the server neither restarts a worker nor revokes a live lease. Log settings have
+no effect on availability, ownership, or recovery.
+
 Leases, approvals, cancellation, and diagnostics are operational records. They
 must not carry hidden task instructions. A live correction that changes the task
 must reference a committed post. A scheduled task must publish its prompt in

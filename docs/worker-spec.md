@@ -43,9 +43,17 @@ processes and activate the agent bridge only for a live attempt.
 
 ### 2.1 Lifecycle
 
-Discover `<harness>-chan` through the configured wrapper, `PATH`, or
-`workers/target/{debug,release}`. Check the executable, paths, credentials,
-and permission settings before polling. Exit with a diagnostic on invalid
+Start one independent foreground process for each offered harness.
+The operator or service manager owns the process lifecycle.
+
+```sh
+codex-chan connect http://127.0.0.1:8787 --token-file /run/secrets/worker-token
+claude-chan connect --config /etc/chobits/config.json
+```
+
+Use `connect --check` to run local startup checks and exit without polling.
+Check the harness executable, paths, credentials and permission settings
+before polling. Exit with a diagnostic on invalid
 configuration. Log to line-flushed stderr. Reserve stdout for the adapter
 when it uses a pipe protocol.
 
@@ -59,10 +67,13 @@ with summary `Worker shutting down`. Terminate all idle children before exit.
 The [shared configuration](configuration/README.md) groups adapter settings
 under `worker.harnesses.<name>`. The executable selects the harness by default.
 If `worker.api_url` is absent, derive it from `site.worker_api.listen_addr`
-when available. Managed workers use the site-selected file and API endpoint.
+when available. The server and worker must share the executing site's workspace
+tree. A URL alone provides no access to files on another host.
 
-Environment values take precedence over the JSON document selected by
-`CHOBITS_CONFIG_FILE`, followed by defaults. A malformed value fails startup.
+Explicit `connect [SERVER_URL] [--token-file PATH] [--config PATH]` arguments
+take precedence over the environment. Environment values take precedence
+over the selected JSON document, followed by defaults. An explicit token
+file overrides all other token sources. A malformed value fails startup.
 
 | Environment Variable | JSON Config Key | Type | Default | Description |
 |---|---|---|---|---|
@@ -143,6 +154,8 @@ worker. All six request fields are required.
 - `worker_id` is the stable diagnostic label. It has no effect on ownership or resume.
 - Generate a random UUIDv4 `worker_instance_id` once per process. Share it
   across all pollers. The server persists it on the harness lease and each attempt.
+  Retain the same instance ID when reconnecting after a site restart. Retry
+  unacknowledged sealed checkpoints without replaying the harness prompt.
 - The server clamps `lease_seconds` to 1–3600 and `wait_ms` to 0–25000.
 - Set `supports_steer` only when the adapter can deliver live corrections.
 
@@ -923,8 +936,8 @@ local bridge to this attempt.
 
 ### 5.2 Filesystem masking and child cleanup
 
-Use the [site runtime layout](server-spec.md#82-startup-and-supervision).
-Include the runtime and proxy socket directories in `safe_runtime_masks()`.
+Use the [site runtime layout](server-spec.md#82-startup-and-recovery).
+Include the runtime and auth gateway socket directories in `safe_runtime_masks()`.
 Choose a dedicated subdirectory when a path names a shared system root.
 
 ```pseudocode
@@ -1117,9 +1130,13 @@ interface TurnContext:
 
 ### 7.2 Conformance scenarios
 
-- Load the managed example with a non-default local API port, verify the
-  derived URL and check that a missing token fails before polling. Verify
-  an explicit worker URL takes precedence for a standalone adapter.
+- Load the [shared example](configuration/examples/shared.json) with a
+  non-default local API port. Verify the derived URL, explicit URL and token
+  file precedence, and rejection of missing credentials before polling.
+  Verify `--check` exits without claiming work.
+- Restart the site while the worker stays alive. Verify idle discovery resumes,
+  live attempts keep their instance ID, and a retried checkpoint commits once.
+  Repeat with logging disabled.
 - List the same harness on two sites. Check site filtering, defaults, and
   per-model effort choices in both output formats. Verify invalid options
   report actionable errors. Read-only turns can inspect but cannot spawn.

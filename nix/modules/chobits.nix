@@ -57,9 +57,6 @@ let
       "0.0.0.0"
     else
       null;
-
-  hasSupervisedWorkerEntries =
-    lib.any (h: h.managed or false) (lib.attrValues (cfg.settings.worker.harnesses or { }));
 in
 {
   imports = [
@@ -71,19 +68,6 @@ in
 
     package = lib.mkPackageOption pkgs "chobits" {
       extraDescription = "Must provide `chobits`, `chobits-directory`, and wrapped `share/chobits/studio`.";
-    };
-
-    workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
-      extraDescription = "Must provide `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, `chobits-agent`, and `zstd` (plus default harness CLIs unless overridden via `harnessPackages`) when `worker.harnesses` is used.";
-    };
-
-    harnessPackages = lib.mkOption {
-      type = lib.types.listOf lib.types.package;
-      default = [ ];
-      description = ''
-        Optional host-side harness CLI packages prepended ahead of `workersPackage` on
-        `chobits.service`'s `PATH` when `worker.harnesses` is non-empty.
-      '';
     };
 
     listenAddress = lib.mkOption {
@@ -98,23 +82,23 @@ in
       description = "TCP port for the Chobits worker/agent HTTP listener.";
     };
 
-    proxyListenAddress = lib.mkOption {
+    authGatewayListenAddress = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Optional dedicated IP address for the human/Studio HTTP proxy listener (`site.studio.listen_addr`).
+        Optional dedicated IP address for the Studio auth gateway listener (`site.auth_gateway.listen_addr`).
         Independent of the worker/agent TCP listener and SPIFFE peer listener. Requires explicit
-        `services.chobits.trustedProxies` entries (default-deny when empty).
+        `services.chobits.trustedAuthGateways` entries (default-deny when empty).
       '';
     };
 
-    proxyPort = lib.mkOption {
+    authGatewayPort = lib.mkOption {
       type = lib.types.port;
       default = 8789;
-      description = "TCP port for the dedicated human/Studio HTTP proxy listener when `proxyListenAddress != null`.";
+      description = "TCP port for the dedicated Studio auth gateway listener when `authGatewayListenAddress != null`.";
     };
 
-    trustedProxies = lib.mkOption {
+    trustedAuthGateways = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [
@@ -123,33 +107,27 @@ in
         "10.233.1.1/32"
       ];
       description = ''
-        Explicitly trusted reverse-proxy socket peer IPs or CIDRs (`site.studio.trusted_proxies`)
-        allowed on the dedicated human/Studio HTTP proxy listener (`X-Forwarded-*` is ignored
+        Explicitly trusted reverse-proxy socket peer IPs or CIDRs (`site.auth_gateway.trusted_ips`)
+        allowed on the dedicated Studio auth gateway listener (`X-Forwarded-*` is ignored
         for trust; default-deny when empty).
       '';
     };
 
-    openProxyFirewall = lib.mkOption {
+    openAuthGatewayFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Whether to open `services.chobits.proxyPort` in the NixOS firewall when `proxyListenAddress != null`.";
+      description = "Whether to open `services.chobits.authGatewayPort` in the NixOS firewall when `authGatewayListenAddress != null`.";
     };
 
-    proxySocket = lib.mkOption {
-      type = lib.types.str;
-      default = "${cfg.runtimeDir}/proxy/http.sock";
-      defaultText = lib.literalExpression ''"''${config.services.chobits.runtimeDir}/proxy/http.sock"'';
+    authGatewaySocket = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default =
+        if cfg.authGatewayListenAddress == null then "${cfg.runtimeDir}/proxy/http.sock" else null;
+      defaultText = lib.literalExpression ''"${config.services.chobits.runtimeDir}/proxy/http.sock" unless TCP is configured'';
       description = ''
-        Unix domain socket path (`site.studio.socket_path`) exposed exclusively to a local
-        reverse auth proxy for human/Studio HTTP requests. Can coexist with `proxyListenAddress`.
+        Unix socket for a local authentication gateway (`site.auth_gateway.socket_path`).
+        Select TCP with authGatewayListenAddress, or set both options to null to disable Studio.
       '';
-    };
-
-    enableProxySocket = lib.mkOption {
-      type = lib.types.bool;
-      default = cfg.proxyListenAddress == null;
-      defaultText = lib.literalExpression "config.services.chobits.proxyListenAddress == null";
-      description = "Whether to bind `services.chobits.proxySocket` (`site.studio.socket_path`).";
     };
 
     adminSocket = lib.mkOption {
@@ -168,16 +146,16 @@ in
       description = "Whether to bind `services.chobits.adminSocket` (`site.admin_socket_path`).";
     };
 
-    proxyGroup = lib.mkOption {
+    authGatewayGroup = lib.mkOption {
       type = lib.types.str;
       default = "chobits-proxy";
-      description = "Unix group granted read/write access to `services.chobits.proxySocket`.";
+      description = "Unix group granted read/write access to `services.chobits.authGatewaySocket`.";
     };
 
-    createProxyGroup = lib.mkOption {
+    createAuthGatewayGroup = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Whether to create `services.chobits.proxyGroup` automatically.";
+      description = "Whether to create `services.chobits.authGatewayGroup` automatically.";
     };
 
     peerListenAddress = lib.mkOption {
@@ -323,12 +301,6 @@ in
         default = [ ];
         description = "SPIFFE ID or site patterns automatically accepted for inbound peer pairing (`site.federation.auto_accept_peers`).";
       };
-
-      peers = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [ ];
-        description = "Declarative peer HTTPS endpoints automatically bootstrapped over SPIFFE mTLS (`site.federation.bootstrap_peers`).";
-      };
     };
 
     databasePath = lib.mkOption {
@@ -393,8 +365,13 @@ in
         message = "Peer connections always require SPIFFE authentication.";
       }
       {
-        assertion = (cfg.enable && cfg.proxyListenAddress != null) -> cfg.trustedProxies != [ ];
-        message = "Studio TCP requires services.chobits.trustedProxies with at least one proxy IP or CIDR.";
+        assertion =
+          cfg.enable -> (cfg.authGatewayListenAddress != null) == (cfg.trustedAuthGateways != [ ]);
+        message = "Set services.chobits.authGatewayListenAddress and trustedAuthGateways together.";
+      }
+      {
+        assertion = cfg.enable -> (cfg.authGatewayListenAddress == null || cfg.authGatewaySocket == null);
+        message = "Choose either authGatewaySocket or authGatewayListenAddress.";
       }
       {
         assertion = (cfg.enable && effectivePeerListenAddress != null) -> cfg.siteEndpoint != null;
@@ -409,18 +386,18 @@ in
       }
       {
         assertion =
-          (cfg.enable && cfg.proxyListenAddress != null)
+          (cfg.enable && cfg.authGatewayListenAddress != null)
           -> !(
-            cfg.proxyPort == cfg.port
+            cfg.authGatewayPort == cfg.port
             && (
-              cfg.proxyListenAddress == cfg.listenAddress
-              || cfg.proxyListenAddress == "0.0.0.0"
+              cfg.authGatewayListenAddress == cfg.listenAddress
+              || cfg.authGatewayListenAddress == "0.0.0.0"
               || cfg.listenAddress == "0.0.0.0"
-              || cfg.proxyListenAddress == "::"
+              || cfg.authGatewayListenAddress == "::"
               || cfg.listenAddress == "::"
             )
           );
-        message = "services.chobits.proxyListenAddress/proxyPort must not collide with services.chobits.listenAddress/port.";
+        message = "services.chobits.authGatewayListenAddress/authGatewayPort must not collide with services.chobits.listenAddress/port.";
       }
     ];
 
@@ -436,14 +413,14 @@ in
       gid = lib.mkDefault 974;
     };
 
-    users.groups.${cfg.proxyGroup} = lib.mkIf (
-      cfg.enable && cfg.enableProxySocket && cfg.createProxyGroup
+    users.groups.${cfg.authGatewayGroup} = lib.mkIf (
+      cfg.enable && cfg.authGatewaySocket != null && cfg.createAuthGatewayGroup
     ) { };
 
     environment.systemPackages = lib.optional cfg.enable cfg.package;
 
     # Populate `/etc/chobits/config.json` declaratively via `services.chobits.settings`
-    # so `chobits.service`, supervised workers, and console subcommands (`chobits status`,
+    # so `chobits.service`, worker units, and console subcommands (`chobits status`,
     # `chobits person admin`, `chobits peer`) share one single source of truth.
     services.chobits.settings = lib.mkIf cfg.enable (
       {
@@ -459,17 +436,19 @@ in
             allow_non_loopback = lib.mkDefault cfg.allowNonLoopback;
           };
           admin_socket_path = lib.mkDefault (if cfg.enableAdminSocket then cfg.adminSocket else null);
-          studio =
-            if !cfg.enableProxySocket && cfg.proxyListenAddress == null then
-              lib.mkDefault null
-            else
-              lib.optionalAttrs cfg.enableProxySocket {
-                socket_path = lib.mkDefault cfg.proxySocket;
+          auth_gateway = lib.mkDefault (
+            if cfg.authGatewayListenAddress != null then
+              {
+                listen_addr = "${formatHost cfg.authGatewayListenAddress}:${toString cfg.authGatewayPort}";
+                trusted_ips = cfg.trustedAuthGateways;
               }
-              // lib.optionalAttrs (cfg.proxyListenAddress != null) {
-                listen_addr = lib.mkDefault "${formatHost cfg.proxyListenAddress}:${toString cfg.proxyPort}";
-                trusted_proxies = lib.mkDefault cfg.trustedProxies;
-              };
+            else if cfg.authGatewaySocket != null then
+              {
+                socket_path = cfg.authGatewaySocket;
+              }
+            else
+              null
+          );
         }
         // lib.optionalAttrs (cfg.databasePath != null) {
           database_path = lib.mkDefault cfg.databasePath;
@@ -489,9 +468,6 @@ in
             }
             // lib.optionalAttrs (cfg.spiffe.autoAcceptPeers != [ ]) {
               auto_accept_peers = lib.mkDefault cfg.spiffe.autoAcceptPeers;
-            }
-            // lib.optionalAttrs (cfg.spiffe.peers != [ ]) {
-              bootstrap_peers = lib.mkDefault cfg.spiffe.peers;
             };
         };
       }
@@ -510,8 +486,10 @@ in
       ++ lib.optional cfg.enable
         "d '${cfg.runtimeDir}' 0751 ${cfg.user} ${cfg.group} -"
       ++ lib.optional (
-        cfg.enable && cfg.enableProxySocket && lib.hasPrefix "${cfg.runtimeDir}/proxy/" cfg.proxySocket
-      ) "d '${cfg.runtimeDir}/proxy' 2750 ${cfg.user} ${cfg.proxyGroup} -";
+        cfg.enable
+        && cfg.authGatewaySocket != null
+        && lib.hasPrefix "${cfg.runtimeDir}/proxy/" cfg.authGatewaySocket
+      ) "d '${cfg.runtimeDir}/proxy' 2750 ${cfg.user} ${cfg.authGatewayGroup} -";
 
     systemd.services = {
       chobits = lib.mkIf cfg.enable {
@@ -525,16 +503,7 @@ in
           ++ lib.optional dirCfg.enable "chobits-directory.service"
           ++ lib.optional cfg.spiffe.enable "spire-agent.service";
         wantedBy = [ "multi-user.target" ];
-        path =
-          [ pkgs.gitMinimal ]
-          ++ lib.optionals hasSupervisedWorkerEntries (
-            cfg.harnessPackages
-            ++ [
-              cfg.workersPackage
-              pkgs.bubblewrap
-              "/run/current-system/sw"
-            ]
-          );
+        path = [ pkgs.gitMinimal ];
         environment =
           { CHOBITS_CONFIG_FILE = "/etc/chobits/config.json"; }
           // lib.optionalAttrs (cfg.studioDist != null) {
@@ -614,8 +583,8 @@ in
     networking.firewall.allowedTCPPorts =
       lib.optional (cfg.enable && cfg.openFirewall) cfg.port
       ++ lib.optional (
-        cfg.enable && cfg.proxyListenAddress != null && cfg.openProxyFirewall
-      ) cfg.proxyPort
+        cfg.enable && cfg.authGatewayListenAddress != null && cfg.openAuthGatewayFirewall
+      ) cfg.authGatewayPort
       ++ lib.optional (
         cfg.enable && effectivePeerListenAddress != null && cfg.openPeerFirewall
       ) cfg.peerPort

@@ -216,7 +216,7 @@ pkgs.testers.runNixOSTest {
     ).strip()
     assert not_found_code == "404", not_found_code
 
-    # Phase 3 check 3 & 4: `chobits configure --non-interactive` with a mock codex binary.
+    # Configure a second site and a real adapter with a mock Codex CLI.
     import textwrap
 
     mock_codex_src = textwrap.dedent("""\
@@ -256,27 +256,21 @@ pkgs.testers.runNixOSTest {
     write_py = f"import pathlib; p = pathlib.Path('/opt/mock-codex'); p.write_text({mock_codex_src!r}); p.chmod(0o755)"
     workstation.succeed(f"mkdir -p /opt && python3 -c {shlex.quote(write_py)}")
     workstation.succeed(
-        "${chobitsPkg}/bin/chobits configure --non-interactive "
-        "--config /tmp/solo.json --site-id solo "
-        "--set site.worker_api.listen_addr=127.0.0.1:18787 "
-        "--set paths.state_dir=/tmp/solo-state"
+        "${chobitsPkg}/bin/chobits config set --config /tmp/solo.json "
+        "site.id=solo site.worker_api.listen_addr=127.0.0.1:18787 "
+        "paths.state_dir=/tmp/solo-state paths.runtime_dir=/tmp/solo-run "
+        "worker.sandbox.bubblewrap_binary=${pkgs.bubblewrap}/bin/bwrap "
+        "worker.harnesses.codex.cli_binary=/opt/mock-codex"
     )
-    workstation.succeed(
-        "${chobitsPkg}/bin/chobits harness add codex "
-        "--config /tmp/solo.json --bin /opt/mock-codex "
-        "--wrapper ${workersPkg}/bin/codex-chan"
-    )
-    workstation.succeed("test -f /tmp/solo.json")
 
-    # Phase 3 check 5: Standalone `chobits serve` auto-starts worker, handles a turn, and cleans up on SIGTERM.
     import time
 
-    SOLO_SOCK = "/tmp/solo-proxy.sock"
-    workstation.succeed(
-        "CHOBITS_WORKER_TOKEN=solo-worker-secret CHOBITS_BWRAP_BIN=${pkgs.bubblewrap}/bin/bwrap "
-        "nohup ${chobitsPkg}/bin/chobits serve --config /tmp/solo.json --proxy-socket /tmp/solo-proxy.sock "
-        ">/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
-    )
+    SOLO_SOCK = "/tmp/solo-run/proxy/http.sock"
+    auth = "CHOBITS_WORKER_TOKEN=solo-worker-secret"
+    serve = "${chobitsPkg}/bin/chobits serve --config /tmp/solo.json"
+    connect = "${workersPkg}/bin/codex-chan connect --config /tmp/solo.json"
+    workstation.succeed(f"{auth} {serve} --check")
+    workstation.succeed(f"{auth} nohup {serve} >/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid")
     solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())
     workstation.wait_for_open_port(18787)
     workstation.wait_until_succeeds(f"test -S {SOLO_SOCK}", timeout=15)
@@ -299,21 +293,21 @@ pkgs.testers.runNixOSTest {
         "${chobitsPkg}/bin/chobits person admin owner --config /tmp/solo.json --non-interactive"
     )
 
-    worker_pid = None
-    wk_list = None
-    for _ in range(50):
-        st_w, wk_list = http_call(
-            "GET",
-            "http://localhost/fed/v1/studio/workers",
-            headers=OWNER_HDRS,
-            unix_socket=SOLO_SOCK,
-        )
-        rc, pid_out = workstation.execute(f"pgrep -P {solo_pid} -x codex-chan")
-        if st_w == 200 and isinstance(wk_list, list) and wk_list and rc == 0 and pid_out.strip():
-            worker_pid = int(pid_out.strip())
+    # Neither serving the configuration nor checking a worker should register it.
+    workstation.fail(f"pgrep -P {solo_pid} -x codex-chan")
+    workstation.succeed(f"{auth} {connect} --check")
+    assert owner_call("GET", "studio/workers", socket=SOLO_SOCK) == (200, [])
+
+    workstation.succeed(f"{auth} nohup {connect} >/tmp/worker.log 2>&1 </dev/null & echo $! >/tmp/worker.pid")
+    worker_pid = int(workstation.succeed("cat /tmp/worker.pid").strip())
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        st, workers = owner_call("GET", "studio/workers", socket=SOLO_SOCK)
+        if st == 200 and [(w["address"], w["status"]) for w in workers] == [("codex@solo", "online")]:
             break
         time.sleep(0.1)
-    assert worker_pid is not None, f"Managed codex worker did not become running: {wk_list}"
+    else:
+        raise AssertionError(workstation.succeed("tail -n 30 /tmp/solo.log /tmp/worker.log"))
 
     st_worker, worker = http_call(
         "POST",
@@ -386,7 +380,7 @@ pkgs.testers.runNixOSTest {
         time.sleep(0.5)
     if reply_post is None:
         detail = owner_call("GET", f"threads/{thread_id}", socket=SOLO_SOCK)[1]
-        raise AssertionError((detail["runs"], workstation.succeed("tail -30 /tmp/solo.log")))
+        raise AssertionError((detail["runs"], workstation.succeed("tail -n 30 /tmp/solo.log /tmp/worker.log")))
 
     import re
     reply_text = reply_post["body"]
@@ -415,15 +409,10 @@ pkgs.testers.runNixOSTest {
     assert st == 409, stale
     assert owner_call("GET", path, socket=SOLO_SOCK)[1]["content"] == "reviewed"
 
+    # The site and worker have independent lifetimes.
     workstation.succeed(f"kill -TERM {solo_pid}")
-    exited = False
-    for _ in range(50):
-        rc_main = workstation.execute(f"kill -0 {solo_pid}")[0]
-        rc_worker = workstation.execute(f"kill -0 {worker_pid}")[0]
-        if rc_main != 0 and rc_worker != 0:
-            exited = True
-            break
-        time.sleep(0.1)
-    assert exited, f"Expected solo ({solo_pid}) and worker ({worker_pid}) to exit after SIGTERM"
+    workstation.wait_until_fails(f"kill -0 {solo_pid}", timeout=15)
+    workstation.succeed(f"kill -0 {worker_pid} && kill -TERM {worker_pid}")
+    workstation.wait_until_fails(f"kill -0 {worker_pid}", timeout=15)
   '';
 }

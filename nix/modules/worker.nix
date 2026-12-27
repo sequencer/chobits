@@ -130,11 +130,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = map (instance: {
-      assertion = !(config.services.chobits.settings.worker.harnesses.${instance}.managed or false);
-      message = "Harness ${instance} cannot run under both systemd and the Chobits supervisor.";
-    }) cfg.instances;
-
     environment.systemPackages =
       (map lib.hiPrio cfg.harnessPackages)
       ++ [ cfg.workersPackage ]
@@ -203,7 +198,7 @@ in
                 "worker-token:chobits-worker-token"
             )
           ];
-          ExecStart = "${cfg.workersPackage}/bin/%i-chan";
+          ExecStart = "${cfg.workersPackage}/bin/%i-chan connect";
           Restart = "on-failure";
           RestartPreventExitStatus = [ 78 ];
           RestartSec = 5;

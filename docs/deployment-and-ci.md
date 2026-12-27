@@ -34,6 +34,13 @@ You can also override the package derivation directly with `chobits-worker-packa
 
 ## Worker configuration and startup
 
+Each `chobits-worker@<name>.service` runs `<name>-chan connect`.
+The site service runs `chobits serve` independently. When upgrading, move
+worker packages and harness overrides under `services.chobits.worker` and
+list the desired adapters in `services.chobits.worker.instances`. Configure
+their environment with `services.chobits.worker.extraEnvironment` or
+`services.chobits.worker.environmentFile`.
+
 With `services.chobits.worker.instances = [ ]`, the module installs
 `chobits-worker@.service` without starting an adapter. Start the desired
 instance, for example `systemctl start chobits-worker@claude`, and configure
@@ -41,11 +48,16 @@ its credentials in Studio's account pool. Instance names are harnesses.
 The [v3 agent catalog](worker-spec.md#45-discovering-and-requesting-agents)
 describes how agents select models and reasoning effort within a harness.
 
-Each worker adapter (`codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan`) discovers JSON configuration in the same order as `chobits`:
+On a separate worker host set `services.chobits.settings.worker.api_url`
+to the site's reachable worker API. Outside systemd, pass the URL directly
+or use the same [configuration lookup](#site-configuration) as the site.
 
-1. `CHOBITS_CONFIG_FILE`.
-2. XDG configuration (`$XDG_CONFIG_HOME/chobits/config.json` or `~/.config/chobits/config.json`).
-3. `/etc/chobits/config.json` (generated declaratively from `services.chobits.settings`).
+```sh
+codex-chan connect https://worker-api.example.org --token-file /run/secrets/chobits-worker-token
+```
+
+Add `--check` for a local preflight without polling the site. To verify
+connectivity, run the adapter normally and check Studio's worker catalog.
 
 `zstd` is required at runtime on worker hosts for `chobits-agent` `.tar.zst` directory snapshot upload and extraction; both `chobits-worker-package` and `nixosModules.worker`'s default `extraSystemPackages` include `zstd`.
 
@@ -65,17 +77,35 @@ The NixOS site and worker units select the generated configuration through
 can select a different file. This keeps old user configuration under the
 service account's home from overriding the deployed settings.
 
-Set `site.studio.listen_addr` and a nonempty `site.studio.trusted_proxies`
-list for TCP Studio. The Unix socket defaults off when TCP is configured.
-To enable both on NixOS set `services.chobits.enableProxySocket = true`.
+The NixOS site uses `services.chobits.authGatewaySocket` for a local OIDC
+frontend. To use TCP, set `authGatewayListenAddress`, `authGatewayPort`
+and `trustedAuthGateways`. Selecting TCP switches off the default socket.
+Set both `authGatewaySocket` and `authGatewayListenAddress` to `null` for a
+headless site. The two transports are mutually exclusive.
+
+When updating an existing NixOS deployment, remove `enableProxySocket` and
+rename the following options under `services.chobits`.
+
+| Previous option | Current option |
+|---|---|
+| `proxySocket` | `authGatewaySocket` |
+| `proxyListenAddress`, `proxyPort` | `authGatewayListenAddress`, `authGatewayPort` |
+| `trustedProxies` | `trustedAuthGateways` |
+| `openProxyFirewall` | `openAuthGatewayFirewall` |
+| `proxyGroup`, `createProxyGroup` | `authGatewayGroup`, `createAuthGatewayGroup` |
+
 Restart after configuration or credential changes. For an OAuth2 upstream
 error, check the Studio listener from the proxy host. The worker health
 endpoint alone cannot confirm that Studio is reachable.
 
-See the [configuration guide](configuration/README.md) for the JSON Schema,
-migration table and examples. Use `chobits configure` for site settings,
-`chobits harness` for managed workers and `chobits person` for human access.
-Keep systemd instances out of the site's managed harness list.
+See the [configuration guide](configuration/README.md) for the schema,
+migration table and examples. Use `chobits config init` for interactive site
+setup, `chobits config set` for scripted edits and `chobits person` for human
+access. Run `person` and `peer` as the service user with access to the live
+admin socket. Use [explicit pairing](configuration/README.md#pair-two-sites)
+for new peers. Remove `services.chobits.spiffe.peers` from NixOS settings.
+Run `chobits serve --check` with the site's credentials to check
+its startup settings without starting listeners.
 
 ### Worker token
 
@@ -83,11 +113,13 @@ Supply a non-empty worker token at runtime via `services.chobits.workerTokenFile
 
 The server and workers check sources in descending priority.
 
-1. `CHOBITS_WORKER_TOKEN`
-2. `CHOBITS_WORKER_TOKEN_FILE`
-3. The systemd worker credential (`$CREDENTIALS_DIRECTORY/worker-token`)
-4. `worker.token_file` in `config.json`
-5. Inline `worker.token` in previous-format files only
+1. Worker `connect --token-file PATH`
+2. `CHOBITS_WORKER_TOKEN`
+3. `CHOBITS_WORKER_TOKEN_FILE`
+4. The systemd worker credential (`$CREDENTIALS_DIRECTORY/worker-token`)
+5. `site.worker_api.token_file` for the site only
+6. `worker.token_file` in `config.json`
+7. Inline `worker.token` in previous-format files only
 
 Explicit token file paths must be readable by the service user. A missing or empty explicit file stops startup. Keep secrets out of the Nix store.
 
@@ -95,7 +127,7 @@ Explicit token file paths must be readable by the service user. A missing or emp
 
 Chobits v3 ships with a clean-cut v3-only SQLite baseline (`sql/001_chobits_v3.sql`). There are no v1/v2 state readers, importers, or upgrade migrations; incompatible v1/v2 databases or retired legacy tables are rejected clearly at startup without modifying existing files.
 
-Persist `/var/lib/chobits` (`site.db`, `blobs/`, `credentials/`, `workspaces/`, `accounts/`) across v3 upgrades. Stop the service before copying the database, blobs, site identity key, and workspaces. `/run/chobits` is ephemeral.
+Persist `/var/lib/chobits` (`site.db`, `blobs/`, `credentials/`, `workspaces/`, `accounts/`) across v3 upgrades. Stop the workers and site before copying the database, blobs, site identity key, and workspaces. `/run/chobits` is ephemeral.
 
 Check the running site with `chobits status --json`. The worker listener (default `http://127.0.0.1:8787`) provides `/healthz` for liveness, `/readyz` for readiness, and `/version` for the build version and Git revision.
 

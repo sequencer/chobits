@@ -1,6 +1,6 @@
 # Example Workload: WebAuthn Authentication with Kanidm, oauth2-proxy, and Caddy (NixOS)
 
-Chobits ships as a decoupled application server (`nixosModules.chobits` / `chobits-site-package`) and worker fleet (`nixosModules.worker` / `chobits-worker-package`). It does not bundle an opinionated ingress proxy or identity provider; instead, any OIDC-capable reverse proxy may sit in front of Chobits' human proxy listener.
+Chobits ships as a decoupled application server (`nixosModules.chobits` / `chobits-site-package`) and worker fleet (`nixosModules.worker` / `chobits-worker-package`). It does not bundle an opinionated ingress proxy or identity provider; instead, any OIDC-capable reverse proxy may sit in front of the Chobits auth gateway listener.
 
 This document provides a complete, CI-tested **example NixOS workload** composing standard `nixpkgs` modules (`services.kanidm`, `services.oauth2-proxy`, and `services.caddy`) with `services.chobits`.
 
@@ -13,8 +13,8 @@ Browser (Face ID / YubiKey)
 
 The local proxy connects to `/run/chobits/proxy/http.sock` (mode `0660`).
 The NixOS module creates the parent directory with mode `2750` and group
-`chobits-proxy`. A TCP proxy can use `proxyListenAddress` with
-`trustedProxies`. The loopback worker listener at `127.0.0.1:8787` serves
+`chobits-proxy`. A TCP proxy can use `authGatewayListenAddress` with
+`trustedAuthGateways`. The loopback worker listener at `127.0.0.1:8787` serves
 operator probes, workers, and the attempt-scoped agent bridge. Human
 identity headers are accepted only at the proxy boundary.
 
@@ -102,7 +102,7 @@ in
 
   # 3. Caddy (TLS + header sanitization + forward_auth -> Chobits Unix socket)
   users.users.${config.services.caddy.user}.extraGroups = [
-    config.services.chobits.proxyGroup
+    config.services.chobits.authGatewayGroup
   ];
 
   services.caddy = {
@@ -134,7 +134,7 @@ in
           }
         }
 
-        reverse_proxy unix/${config.services.chobits.proxySocket} {
+        reverse_proxy unix/${config.services.chobits.authGatewaySocket} {
           header_up X-Auth-Issuer "${kanidmIssuer}"
           header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
           flush_interval -1
@@ -152,7 +152,9 @@ in
 }
 ```
 
-After Alice logs into Studio once via Kanidm (or after pre-provisioning her mapping with `chobits person login`), grant site administrator privileges from the machine console (fuzzy-search multi-select TUI over registered accounts, no raw OIDC `sub` UUID required):
+After Alice logs into Studio via Kanidm or you provision her mapping with
+`chobits person login`, select her account on the site host. This command
+uses the running server’s local admin socket.
 
 ```sh
 sudo -u chobits chobits person admin
@@ -163,16 +165,15 @@ sudo -u chobits chobits person admin
 ## 2. Connecting to a Remote Kanidm IdP or Remote Ingress Proxy
 
 - **Central / Remote Kanidm IdP:** Skip `services.kanidm` and the `${idpDomain}` Caddy virtual host on the Chobits node. Register a dedicated OAuth2 client (for example `chobits-canary`) on your central Kanidm server and point `services.oauth2-proxy.oidcIssuerUrl` and Caddy's `X-Auth-Issuer` header at `https://id.team.example.com/oauth2/openid/chobits-canary`.
-- **Proxying over a Dedicated Network / WireGuard Interface:** If your OIDC reverse proxy runs on a separate gateway host, disable the local Unix proxy socket and enable the dedicated TCP proxy listener gated strictly by `trustedProxies`:
+- **Proxying over a Dedicated Network / WireGuard Interface:** If your OIDC reverse proxy runs on a separate gateway host, select the TCP listener and restrict `trustedAuthGateways` to that host. Selecting TCP disables the default Unix socket.
 
 ```nix
 services.chobits = {
   enable = true;
   siteId = "team-a.example.com";
-  enableProxySocket = false;
-  proxyListenAddress = "10.233.1.2";
-  proxyPort = 8789;
-  trustedProxies = [ "10.233.1.1/32" ];
+  authGatewayListenAddress = "10.233.1.2";
+  authGatewayPort = 8789;
+  trustedAuthGateways = [ "10.233.1.1/32" ];
   workerTokenFile = "/run/secrets/chobits-worker-token";
 };
 ```

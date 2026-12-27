@@ -4177,79 +4177,22 @@ impl FederationEngine {
         {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        for entry in &self.config.worker_entries {
-            if !entry.enabled.unwrap_or(true) {
-                continue;
-            }
-            let harness = entry
-                .harness
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| entry.name.trim())
-                .to_owned();
-            let (default_model, models) = self
-                .account_pool
-                .harness_models(&harness)
-                .unwrap_or((None, Vec::new()));
-            let (default_perm, allowed) = self.catalog_permissions(&harness);
-            let models_loading = models.is_empty() && !self.account_pool.has_models_loaded(&harness);
-            out.push(WorkerCatalogEntry {
-                address: format!("{harness}@{}", self.site_id()),
-                site: self.site_id().to_owned(),
-                harness,
-                status: "online".into(),
-                models_loading,
-                permission: default_perm,
-                allowed_permissions: allowed,
-                default_model,
-                models,
-            });
-        }
-
-        // Also expose active external HTTP worker leases not already listed in worker_entries.
-        let now_ms = dt_to_ms(Utc::now());
-        if let Ok(lease_rows) = sqlx::query(
-            "SELECT harness FROM harness_worker_leases
-             WHERE site_id = $1 AND lease_expires_at > $2",
+        // Idle polls establish presence without taking ownership. Unexpired
+        // execution leases also survive restarts and long, fully occupied turns.
+        let leased: Vec<String> = sqlx::query_scalar(
+            "SELECT harness FROM harness_worker_leases WHERE site_id = $1 AND lease_expires_at > $2",
         )
         .bind(self.site_id())
-        .bind(now_ms)
+        .bind(dt_to_ms(Utc::now()))
         .fetch_all(self.db.pool())
-        .await
-        {
-            for r in lease_rows {
-                let harness: String = r.get(0);
-                if out.iter().any(|w| w.harness.eq_ignore_ascii_case(&harness)) {
-                    continue;
-                }
-                let (default_model, models) = self
-                    .account_pool
-                    .harness_models(&harness)
-                    .unwrap_or((None, Vec::new()));
-                let (default_perm, allowed) = self.catalog_permissions(&harness);
-                let models_loading = models.is_empty() && !self.account_pool.has_models_loaded(&harness);
-                out.push(WorkerCatalogEntry {
-                    address: format!("{harness}@{}", self.site_id()),
-                    site: self.site_id().to_owned(),
-                    harness,
-                    status: "online".into(),
-                    models_loading,
-                    permission: default_perm,
-                    allowed_permissions: allowed,
-                    default_model,
-                    models,
-                });
-            }
-        }
-
-        // Also expose recently seen live external HTTP workers (tracked separately from
-        // claimed `harness_worker_leases` so empty 204 polls do not persist stale leases; R04).
-        for harness in self.active_external_worker_harnesses() {
-            if out.iter().any(|w| w.harness.eq_ignore_ascii_case(&harness)) {
-                continue;
-            }
+        .await?;
+        let harnesses: std::collections::BTreeSet<_> = leased
+            .into_iter()
+            .chain(self.active_worker_harnesses())
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let mut out = Vec::with_capacity(harnesses.len());
+        for harness in harnesses {
             let (default_model, models) = self
                 .account_pool
                 .harness_models(&harness)
@@ -4268,6 +4211,7 @@ impl FederationEngine {
                 models,
             });
         }
+
         Ok(out)
     }
 
@@ -5888,7 +5832,7 @@ impl FederationEngine {
             "siteId": self.site_id(),
             "viewer": actor.address.as_canonical(),
             "isSiteAdmin": is_admin,
-            "peeringEnabled": self.config.spiffe_svid.is_some() || !self.config.bootstrap_peers.is_empty(),
+            "peeringEnabled": self.config.spiffe_svid.is_some(),
             "me": {
                 "address": actor.address.as_canonical(),
                 "name": actor.address.short_name(),

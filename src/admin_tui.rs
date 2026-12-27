@@ -1,26 +1,14 @@
-//! Console-only site administrator fuzzy-search multi-select TUI and SQLite persistence.
+//! Console-only site administrator fuzzy-search multi-select TUI.
 //!
 //! Invoked via `chobits person admin` so operators can pick from already-registered
 //! Studio users without dealing with raw OIDC `sub` UUIDs or declarative config files.
 
-use crate::federation::db::FedDb;
+pub use crate::federation::people::RegisteredAdminCandidate;
 use crate::federation::types::Address;
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use sqlx::Row;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::str::FromStr;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegisteredAdminCandidate {
-    pub id: String,
-    pub address: String,
-    pub display_name: String,
-    pub issuer: String,
-    pub subject: String,
-    pub is_admin: bool,
-}
 
 impl RegisteredAdminCandidate {
     pub fn label(&self) -> String {
@@ -389,92 +377,6 @@ fn render_frame(
     }
     writer.flush()?;
     Ok(lines.len())
-}
-
-pub async fn load_registered_candidates(
-    db: &FedDb,
-    site_id: &str,
-) -> Result<Vec<RegisteredAdminCandidate>> {
-    let other_site: Option<String> = sqlx::query_scalar(
-        "SELECT site_id FROM site_config WHERE site_id != $1 LIMIT 1",
-    )
-    .bind(site_id)
-    .fetch_optional(db.pool())
-    .await?;
-    if let Some(other) = other_site {
-        bail!(
-            "Database is initialized for site domain '{other}', which does not match configured '{site_id}'"
-        );
-    }
-
-    let rows = sqlx::query(
-        "SELECT id, address, display_name, issuer, subject, is_admin
-         FROM users
-         WHERE site_id = $1 AND archived = 0 AND retired = 0
-         ORDER BY created_at ASC",
-    )
-    .bind(site_id)
-    .fetch_all(db.pool())
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| RegisteredAdminCandidate {
-            id: r.get(0),
-            address: r.get(1),
-            display_name: r.get(2),
-            issuer: r.get(3),
-            subject: r.get(4),
-            is_admin: r.get::<i64, _>(5) != 0,
-        })
-        .collect())
-}
-
-pub async fn apply_selected_admins(
-    db: &FedDb,
-    site_id: &str,
-    selected_ids: &HashSet<String>,
-) -> Result<Vec<String>> {
-    let mut tx = db.begin_write().await?;
-    let rows = sqlx::query(
-        "SELECT id, address FROM users WHERE site_id = $1 AND archived = 0 AND retired = 0 ORDER BY created_at ASC",
-    )
-    .bind(site_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    let mut active_admin_addrs = Vec::new();
-    for r in rows {
-        let id: String = r.get(0);
-        let address: String = r.get(1);
-        let flag = if selected_ids.contains(&id) {
-            active_admin_addrs.push(address);
-            1i64
-        } else {
-            0i64
-        };
-        sqlx::query("UPDATE users SET is_admin = $3 WHERE site_id = $1 AND id = $2")
-            .bind(site_id)
-            .bind(&id)
-            .bind(flag)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    let now_ms = Utc::now().timestamp_millis();
-    sqlx::query(
-        "UPDATE worker_policy_states
-         SET permission_policy_version = permission_policy_version + 1,
-             permission_updated_at = $2
-         WHERE site_id = $1",
-    )
-    .bind(site_id)
-    .bind(now_ms)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(active_admin_addrs)
 }
 
 #[cfg(unix)]

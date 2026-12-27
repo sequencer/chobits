@@ -4,7 +4,7 @@
 Listens on TCP (default 127.0.0.1:8080), strips any client-supplied
 `x-chobits-*` and `x-auth-*` headers, injects `X-Auth-Issuer` and
 `X-Auth-Subject`, and streams requests/responses (including SSE) over the
-Chobits reverse-proxy Unix domain socket (`CHOBITS_PROXY_SOCKET`).
+Chobits reverse-proxy Unix domain socket (`CHOBITS_AUTH_GATEWAY_SOCKET`).
 """
 
 from __future__ import annotations
@@ -171,7 +171,7 @@ def main() -> int:
     listen = os.environ.get("CHOBITS_DEV_PROXY_LISTEN", "127.0.0.1:8080")
     host, port = parse_listen(listen)
     DevAuthProxyHandler.proxy_socket = os.environ.get(
-        "CHOBITS_PROXY_SOCKET", ".chobits/run/proxy/http.sock"
+        "CHOBITS_AUTH_GATEWAY_SOCKET", ".chobits/run/proxy/http.sock"
     )
     DevAuthProxyHandler.issuer = os.environ.get("CHOBITS_DEV_ISSUER", "https://dev.local")
     DevAuthProxyHandler.subject = os.environ.get("CHOBITS_DEV_SUBJECT", "dev-user")

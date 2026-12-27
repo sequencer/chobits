@@ -6,7 +6,6 @@ version = 4
 name = "agy-chan"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chobits-core",
  "clap",
  "serde_json",
@@ -230,6 +229,7 @@ dependencies = [
  "alacritty_terminal",
  "chobits-config",
  "chrono",
+ "clap",
  "libc",
  "rand",
  "regex",
@@ -315,8 +315,8 @@ dependencies = [
 name = "codex-chan"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chobits-core",
+ "clap",
  "regex",
  "serde",
  "serde_json",
@@ -873,6 +873,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chobits-core",
+ "clap",
  "serde_json",
  "tempfile",
  "tracing",

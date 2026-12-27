@@ -12,6 +12,7 @@ path = "src/lib.rs"
 chobits-config = { path = "../chobits-config" }
 alacritty_terminal.workspace = true
 chrono.workspace = true
+clap.workspace = true
 libc.workspace = true
 rand.workspace = true
 regex.workspace = true

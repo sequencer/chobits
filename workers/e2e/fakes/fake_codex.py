@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 
 def _emit(payload: dict[str, object]) -> None:
@@ -190,6 +191,14 @@ def main() -> int:
                     "params": {"threadId": tid, "turn": {"id": "t-1"}},
                 }
             )
+            if "WAIT_FOR_SERVER_RESTART" in text:
+                with Path("turn-started").open("a") as starts:
+                    starts.write(f"{tid}\n")
+                deadline = time.monotonic() + 20
+                while not Path("resume-turn").exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("server did not restart")
+                    time.sleep(0.05)
             if "TRIGGER_RATE_LIMIT" in text:
                 _emit(
                     {

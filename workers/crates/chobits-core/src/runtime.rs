@@ -20,7 +20,7 @@ use crate::sandbox::{
 };
 use crate::types::{
     BatchBalanceReportRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent,
-    DEFAULT_WAIT_MS, EXIT_PREFLIGHT_FAILED, HarnessBinding, HarnessModelSpec, ParsedAddress,
+    DEFAULT_WAIT_MS, HarnessBinding, HarnessModelSpec, ParsedAddress,
     SHUTDOWN_TERMINAL_TIMEOUT_SECS, SlotBalanceReport, TurnResult, TurnState,
     WorkerError, WorkerRunUsage, WorkerStatusEvent, parse_address,
 };
@@ -977,10 +977,13 @@ where
         stop_for_fatal.store(true, Ordering::Release);
     });
 
-    // Readiness banner consumed by `src/supervisor.rs` (must be line-flushed to stderr).
     tracing::info!(
-        "[chobits-worker] worker_id={} worker_instance_id={} harness={} server={} max_concurrency={}",
-        config.worker_id, worker_instance_id, config.harness_name, config.server_url, max_conc
+        worker_id = %config.worker_id,
+        %worker_instance_id,
+        harness = %config.harness_name,
+        server = %config.server_url,
+        max_concurrency = max_conc,
+        "Starting worker claim loop"
     );
 
     // Spawn background Account Control Manager unless disabled or running bounded unit-test iterations.
@@ -1080,8 +1083,9 @@ where
                 sleep_interruptible(&stop_flag, jitter_range(2.0, 5.0));
                 continue;
             }
-            Err(_) => {
+            Err(err) => {
                 slots.release();
+                tracing::warn!(harness = %config.harness_name, error = %err, "Claim failed, retrying");
                 sleep_interruptible(&stop_flag, jitter_range(1.0, 3.0));
                 continue;
             }
@@ -1276,30 +1280,6 @@ where
         return Err(WorkerError::AuthFatal(reason));
     }
     Ok(worker_instance_id)
-}
-
-/// Run `adapter.check_launch_preflight()`.
-///
-/// Missing harness binaries remain fatal (exit code 78), while missing global login credentials
-/// log a warning so the worker boots cleanly and can serve web CLI-login commands for account slots.
-pub fn run_launch_preflight<A: HarnessAdapter>(adapter: &A, harness_name: &str) {
-    if let Err(err) = adapter.check_launch_preflight() {
-        let label = if harness_name.is_empty() {
-            adapter.harness_name()
-        } else {
-            harness_name
-        };
-        let msg = err.to_string();
-        if msg.to_ascii_lowercase().contains("binary not found") {
-            tracing::error!("[chobits-worker] preflight failed ({label}): {err}");
-            std::process::exit(EXIT_PREFLIGHT_FAILED);
-        }
-        tracing::warn!(
-            harness = %label,
-            error = %err,
-            "preflight warning; starting without global login (account-pool web CLI login ready)"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1843,71 +1823,25 @@ mod tests {
     }
 
     #[test]
-    fn readiness_banner_emits_supervisor_substring_at_info() {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl Write for BufWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let make_writer = {
-            let buf = Arc::clone(&buf);
-            move || BufWriter(Arc::clone(&buf))
-        };
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
-            .with_writer(make_writer)
-            .with_ansi(false)
-            .finish();
-
-        struct NoopAdapter;
-        impl HarnessAdapter for NoopAdapter {
-            fn harness_name(&self) -> &str {
-                "codex"
-            }
-            fn execute_turn(&self, ctx: &TurnContext) -> TurnResult {
-                TurnResult::completed("ok", "done", ctx.make_binding(""))
-            }
-            fn abort_execution(&self) {}
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        ensure_test_ws(dir.path());
+    fn claim_loop_recovers_after_server_outage() {
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
-        cfg.state_dir = Some(dir.path().to_string_lossy().into_owned());
         cfg.max_concurrency = 1;
-        cfg.poll_interval_ms = 10;
-
-        let api = FakeApi::new(vec![Ok(None)]);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        cfg.poll_interval_ms = 1;
+        let api = FakeApi::new(vec![
+            Err(WorkerError::Transient("connection refused".to_owned())),
+            Ok(None),
+        ]);
         worker_claim_loop(
             &cfg,
-            api,
-            Arc::new(NoopAdapter),
+            Arc::clone(&api),
+            FenceAdapter::new(),
             ClaimLoopOptions {
-                wait_ms: 10,
-                max_iterations: Some(1),
+                max_iterations: Some(2),
                 install_signal_handlers: false,
                 ..Default::default()
             },
         )
         .unwrap();
-
-        let output = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        assert!(
-            output.contains("[chobits-worker] worker_id="),
-            "expected readiness banner substring in tracing info output, got: {output:?}"
-        );
+        assert_eq!(api.claim_count.load(Ordering::SeqCst), 2);
     }
 }

@@ -12,7 +12,8 @@
 //! - Bounded `session_lost` recovery resetting cursor and redelivering thread history.
 //! - Agent spawn requests (`Idempotency-Key`, approval with initial post, rejection) & discover filtering.
 
-use chobits::config::ManagedWorkerSpec;
+mod common;
+use common::poll_idle_worker;
 use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use chobits::federation::studio_store::{CreateThreadReq, SpawnAgentDirectReq, SubmitPostReq};
 use chobits::federation::types::{
@@ -32,16 +33,6 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 const WORKER_TOKEN: &str = "worker-secret";
-
-fn worker_spec(harness: &str, perm: &str) -> ManagedWorkerSpec {
-    ManagedWorkerSpec {
-        name: harness.into(),
-        harness: Some(harness.into()),
-        permission: Some(perm.into()),
-        enabled: Some(true),
-        ..Default::default()
-    }
-}
 
 async fn spawn_local_site(
     dir: &Path,
@@ -604,9 +595,9 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "ctx-site", |cfg| {
         cfg.max_agent_hop_depth = 2;
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
     })
     .await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
 
     let admin = engine
@@ -1136,10 +1127,8 @@ async fn e2e_studio_sse_replay_cursor_reboot_and_lag() {
 #[tokio::test]
 async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
 
     let owner = engine
@@ -1237,9 +1226,9 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |cfg| {
         cfg.default_worker_permission = Some("full-access".into());
-        cfg.worker_entries = vec![worker_spec("agy", "full-access")];
     })
     .await;
+    poll_idle_worker(&engine, "agy").await;
     let http = reqwest::Client::new();
     let owner = engine
         .ensure_human_user("idp", "sub-owner", "owner", "Owner")
@@ -1441,10 +1430,8 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
 #[tokio::test]
 async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "sum-btw-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "sum-btw-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
 
     let alice = engine
@@ -1628,10 +1615,8 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
 #[tokio::test]
 async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "fuse-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "fuse-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
 
     let alice = engine
@@ -2015,10 +2000,8 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     });
 
     let dir = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(dir.path(), "cron-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(dir.path(), "cron-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
 
     let alice = engine
@@ -2287,10 +2270,8 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     use std::net::SocketAddr;
 
     let dir = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(dir.path(), "secrets-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(dir.path(), "secrets-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
 
     let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent_base = format!("http://{}", agent_listener.local_addr().unwrap());
@@ -2657,10 +2638,8 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 #[tokio::test]
 async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "sl-cursor-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "sl-cursor-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
@@ -2839,10 +2818,8 @@ async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
 #[tokio::test]
 async fn e2e_agent_spawn_requests_and_discover_filtering() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "iso-spawn", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "iso-spawn", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
 
     let alice = engine
@@ -3270,10 +3247,8 @@ async fn e2e_r01_workspace_init_worker_first_concurrent_failure_and_reconcile() 
     let base_commit = init_local_git_fixture_repo(&repo_dir);
     let _repo_url = format!("file://{}", repo_dir.display());
 
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "r01-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r01-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
@@ -3454,10 +3429,8 @@ async fn e2e_r01_workspace_init_worker_first_concurrent_failure_and_reconcile() 
 #[tokio::test]
 async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "r02-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r02-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
@@ -3655,10 +3628,8 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
 #[tokio::test]
 async fn e2e_r03_r04_checkpoint_fencing_heartbeats_and_waiter_ownership() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "r034-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r034-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
@@ -4033,10 +4004,8 @@ async fn e2e_r03_r04_checkpoint_fencing_heartbeats_and_waiter_ownership() {
 #[tokio::test]
 async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "r05-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r05-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
@@ -4255,10 +4224,8 @@ async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
 #[tokio::test]
 async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "r1214-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "r1214-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
@@ -4326,6 +4293,21 @@ async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
         )
         .await;
     assert!(cross.is_err(), "direct spawn must reject cross-site workerAddress");
+
+    // An online harness cannot substitute for an unavailable local address.
+    let unavailable = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: t1["id"].as_str().unwrap().to_owned(),
+                worker_address: Some("absent@r1214-site".into()),
+                harness: Some("codex".into()),
+                name: Some("bad-local".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(unavailable.is_err());
 
     // R14: CreateThreadReq.spawnAgent enrolls agent atomically with thread creation.
     let t_spawn: Value = http
@@ -4411,10 +4393,8 @@ async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
 async fn bench_r19_queue_claim_scaling() {
     for n in [10usize, 100, 1000] {
         let tmp = tempfile::tempdir().unwrap();
-        let (engine, url, handles) = spawn_local_site(tmp.path(), "r19-bench", |cfg| {
-            cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-        })
-        .await;
+        let (engine, url, handles) = spawn_local_site(tmp.path(), "r19-bench", |_| {}).await;
+        poll_idle_worker(&engine, "codex").await;
         let alice = engine
             .ensure_human_user("idp", "sub-alice", "alice", "Alice")
             .await
@@ -4543,10 +4523,8 @@ async fn bench_r19_queue_claim_scaling() {
 #[tokio::test]
 async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_local_site(tmp.path(), "p3-site", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "p3-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let http = reqwest::Client::new();
     let alice = engine.ensure_human_user("idp", "sub-alice", "alice", "Alice").await.unwrap();
     let bob = engine.ensure_human_user("idp", "sub-bob", "bob", "Bob").await.unwrap();
@@ -4896,10 +4874,8 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
 #[tokio::test]
 async fn e2e_r19_context_suffix_agreements_and_local_read_optimizations() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, _url, handles) = spawn_local_site(tmp.path(), "r19-ctx", |cfg| {
-        cfg.worker_entries = vec![worker_spec("codex", "workspace-write")];
-    })
-    .await;
+    let (engine, _url, handles) = spawn_local_site(tmp.path(), "r19-ctx", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
     let alice = engine.ensure_human_user("idp", "sub-alice", "alice", "Alice").await.unwrap();
     engine.grant_console_admin(&alice.address.as_canonical()).await.unwrap();
     let th = engine

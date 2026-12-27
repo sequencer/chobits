@@ -42,7 +42,7 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
 
 3. **Multi-user testing for thread membership, spawn approvals, and execution holds**
    ```sh
-   CHOBITS_PROXY_SOCKET=.chobits/run/proxy/http.sock \
+   CHOBITS_AUTH_GATEWAY_SOCKET="$PWD/.chobits/run/proxy/http.sock" \
      CHOBITS_DEV_PROXY_LISTEN=127.0.0.1:8081 \
      CHOBITS_DEV_SUBJECT=bob \
      python3 scripts/dev-auth-proxy.py

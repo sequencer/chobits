@@ -1871,7 +1871,9 @@ impl AgyWorkerAdapter {
                 .next_back()
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("agy login --status exited with code {rc}"));
-            return Err(WorkerError::Preflight(format_agy_auth_error(&detail, env)));
+            return Err(WorkerError::ProviderLogin(format_agy_auth_error(
+                &detail, env,
+            )));
         }
         Ok(())
     }
@@ -5371,7 +5373,7 @@ sys.exit(2)
         );
         adapter.set_env_override_for_test(Some(ssh_env));
         let err = adapter.check_launch_preflight().unwrap_err();
-        assert!(matches!(err, WorkerError::Preflight(_)));
+        assert!(matches!(err, WorkerError::ProviderLogin(_)));
         let msg = err.to_string();
         assert!(msg.contains("not signed in"));
         assert!(msg.contains("SSH_CONNECTION"));

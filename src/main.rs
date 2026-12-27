@@ -1,12 +1,10 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use chobits::cli::{
-    Cli, CliCommand, run_config_command, run_configure, run_harness_command, run_peer_command,
-    run_person_command, run_status_command, runtime_wrapper_dirs,
+    Cli, CliCommand, run_config_command, run_peer_command, run_person_command, run_status_command,
 };
-use chobits::config::Settings;
+use chobits::config::{AuthGateway, Settings};
 use chobits::spiffe::SpiffeTransport;
-use chobits::supervisor::WorkerSupervisor;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -62,17 +60,11 @@ async fn shutdown_signal() {
 async fn main() -> Result<()> {
     match Cli::parse().into_command() {
         CliCommand::Config(cmd) => {
-            let stdout = std::io::stdout();
-            let mut writer = stdout.lock();
-            run_config_command(cmd, &mut writer)?;
-            return Ok(());
-        }
-        CliCommand::Configure(args) => {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let mut reader = stdin.lock();
-            let mut writer = stdout.lock();
-            run_configure(args, &mut reader, &mut writer)?;
+            run_config_command(
+                cmd,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
+            )?;
             return Ok(());
         }
         CliCommand::Person(cmd) => {
@@ -81,14 +73,6 @@ async fn main() -> Result<()> {
             let mut reader = stdin.lock();
             let mut writer = stdout.lock();
             run_person_command(cmd, &mut reader, &mut writer).await?;
-            return Ok(());
-        }
-        CliCommand::Harness(cmd) => {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let mut reader = stdin.lock();
-            let mut writer = stdout.lock();
-            run_harness_command(cmd, &mut reader, &mut writer)?;
             return Ok(());
         }
         CliCommand::Peer(cmd) => {
@@ -108,12 +92,14 @@ async fn main() -> Result<()> {
 
 async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     let mut config = Settings::load_from_path(serve_args.config.as_deref())?;
+    config.apply_auth_gateway(
+        serve_args.auth_gateway_socket,
+        serve_args.auth_gateway_listen,
+        serve_args.trusted_auth_gateway,
+        serve_args.no_auth_gateway,
+    )?;
     config.apply_cli_serve_overrides(
         serve_args.listen.as_deref(),
-        serve_args.proxy_listen.as_deref(),
-        serve_args.trusted_proxies.as_deref(),
-        serve_args.proxy_socket.as_deref(),
-        serve_args.no_proxy_socket,
         serve_args.admin_socket.as_deref(),
         serve_args.no_admin_socket,
         serve_args.state_dir.as_deref(),
@@ -125,28 +111,22 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
 
     let site = config.site()?;
     site.validate_worker_token()?;
-    std::fs::create_dir_all(&site.state_dir)
-        .with_context(|| format!("Creating state directory {}", site.state_dir.display()))?;
-
-    let local_listener = tokio::net::TcpListener::bind(site.listen_addr).await?;
-    let local_addr = local_listener.local_addr()?;
-
-    let proxy_tcp_listener = match site.proxy_listen_addr {
-        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
-        None => None,
-    };
-    let proxy_tcp_local_addr = match &proxy_tcp_listener {
-        Some(listener) => Some(listener.local_addr()?),
-        None => None,
-    };
-
     let transport = SpiffeTransport::initialize(&config).await?;
     if site.peer_listen_addr.is_some() && transport.svid.is_none() {
         anyhow::bail!(
             "site.federation.listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
         );
     }
-    // A SPIFFE identity may be used for outbound requests alone.
+    if serve_args.check {
+        println!("Site {} configuration OK", site.site_id);
+        return Ok(());
+    }
+    std::fs::create_dir_all(&site.state_dir)
+        .with_context(|| format!("Creating state directory {}", site.state_dir.display()))?;
+
+    let local_listener = tokio::net::TcpListener::bind(site.listen_addr).await?;
+    let local_addr = local_listener.local_addr()?;
+
     let peer_listener = if let Some(addr) = site.peer_listen_addr {
         Some(tokio::net::TcpListener::bind(addr).await?)
     } else {
@@ -163,81 +143,79 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     )
     .await?;
     let _bg = engine.spawn_background_tasks();
-    tracing::info!(site = engine.site_id(), "Federation site ready");
 
-    let extra_wrapper_dirs = runtime_wrapper_dirs();
-    let supervisor = WorkerSupervisor::spawn_with_engine(
-        &site,
-        &format!("http://{}", chobits_config::connect_target_for_bind_addr(local_addr)),
-        &extra_wrapper_dirs,
-        Some(engine.clone()),
-    )
-    .await?;
-    engine.attach_worker_supervisor(supervisor.view());
-    let sup_shutdown_tx = supervisor.shutdown_trigger();
     let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_engine = engine.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_engine.mark_shutting_down();
-        let _ = sup_shutdown_tx.send(true);
         let _ = srv_shutdown_tx.send(true);
     });
 
-    let explicit_studio_dist = resolve_studio_dist(site.studio_dist.as_deref());
-    // Split local authority: dedicated human/Studio proxy listener(s) (TCP with default-deny
-    // socket-peer verification and/or local Unix domain socket), loopback TCP listener strictly
-    // for workers & per-turn agent tokens, and optional SPIFFE mTLS peer listener (§2.3).
-    let mut proxy_app = chobits::federation::http::proxy_routes(engine.clone())
-        .merge(local_ui_support_routes(explicit_studio_dist.is_none()))
-        .layer(DefaultBodyLimit::max(site.max_body_bytes));
-    if let Some((studio_dist, studio_index)) = explicit_studio_dist {
-        proxy_app = proxy_app
-            .fallback_service(ServeDir::new(&studio_dist).fallback(ServeFile::new(studio_index)));
-    }
-    let proxy_tcp_app = chobits::federation::http::wrap_trusted_proxy_router(
-        proxy_app.clone(),
-        site.trusted_proxies.clone(),
-    );
     let worker_agent_app = chobits::federation::http::worker_agent_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
     let admin_console_app = chobits::federation::http::admin_console_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
 
-    #[cfg(unix)]
-    let proxy_unix_listener = if site.enable_proxy_socket {
-        Some(bind_unix_socket_with_mode(&site.proxy_socket, 0o750, 0o660)?)
-    } else {
-        None
+    // Bind the selected listener before announcing readiness. Headless sites
+    // skip both Studio asset discovery and construction of the human routes.
+    let gateway_app = || {
+        let dist = resolve_studio_dist(site.studio_dist.as_deref());
+        let app = chobits::federation::http::auth_gateway_routes(engine.clone())
+            .merge(local_ui_support_routes(dist.is_none()))
+            .layer(DefaultBodyLimit::max(site.max_body_bytes));
+        match dist {
+            Some((dir, index)) => {
+                app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+            }
+            None => app,
+        }
     };
+    let gateway_shutdown = srv_shutdown_rx.clone();
+    let gateway_fut: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> =
+        match &site.auth_gateway {
+            AuthGateway::Disabled => Box::pin(std::future::ready(Ok(()))),
+            AuthGateway::Tcp {
+                listen_addr,
+                trusted_ips,
+            } => {
+                let listener = tokio::net::TcpListener::bind(listen_addr)
+                    .await
+                    .with_context(|| format!("Binding TCP auth gateway at {listen_addr}"))?;
+                let app = chobits::federation::http::restrict_gateway_peers(
+                    gateway_app(),
+                    trusted_ips.clone(),
+                );
+                Box::pin(serve_axum_connect_info_until(
+                    listener,
+                    app,
+                    gateway_shutdown,
+                ))
+            }
+            #[cfg(unix)]
+            AuthGateway::Unix { socket_path } => {
+                let listener = bind_unix_socket_with_mode(socket_path, 0o750, 0o660)?;
+                Box::pin(serve_axum_unix_until(
+                    listener,
+                    gateway_app(),
+                    gateway_shutdown,
+                ))
+            }
+            #[cfg(not(unix))]
+            AuthGateway::Unix { .. } => {
+                anyhow::bail!("Unix auth gateway sockets are unsupported on this platform")
+            }
+        };
 
     #[cfg(unix)]
     let admin_unix_listener = if site.enable_admin_socket {
-        Some(bind_unix_socket_with_mode(&site.admin_socket, 0o750, 0o600)?)
+        Some(bind_unix_socket_with_mode(
+            &site.admin_socket,
+            0o750,
+            0o600,
+        )?)
     } else {
         None
-    };
-
-    let proxy_tcp_fut = async {
-        if let Some(listener) = proxy_tcp_listener {
-            serve_axum_connect_info_until(listener, proxy_tcp_app, srv_shutdown_rx.clone()).await
-        } else {
-            Ok(())
-        }
-    };
-
-    #[cfg(unix)]
-    let proxy_unix_fut = async {
-        if let Some(listener) = proxy_unix_listener {
-            serve_axum_unix_until(listener, proxy_app, srv_shutdown_rx.clone()).await
-        } else {
-            Ok(())
-        }
-    };
-    #[cfg(not(unix))]
-    let proxy_unix_fut = async {
-        let _ = proxy_app;
-        Ok::<(), anyhow::Error>(())
     };
 
     #[cfg(unix)]
@@ -254,23 +232,22 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     };
 
+    tracing::info!(site = engine.site_id(), "Federation site ready");
     match (peer_listener, peer_local_addr, transport.svid) {
         (Some(peer_listener), Some(peer_addr), Some(svid)) => {
             let peer_app = chobits::federation::http::peer_routes(engine)
                 .layer(DefaultBodyLimit::max(site.max_body_bytes));
             tracing::info!(
                 worker_address = %local_addr,
-                proxy_address = ?proxy_tcp_local_addr,
-                proxy_socket = %if site.enable_proxy_socket { site.proxy_socket.display().to_string() } else { "disabled".to_owned() },
+                auth_gateway = ?site.auth_gateway,
                 admin_socket = %if site.enable_admin_socket { site.admin_socket.display().to_string() } else { "disabled".to_owned() },
                 peer_address = %peer_addr,
                 spiffe_id = %svid.current_spiffe_id(),
-                "Site listening (human proxy + console admin + worker/agent HTTP + peer SPIFFE mTLS)"
+                "Site listening (console admin + worker/agent HTTP + peer SPIFFE mTLS)"
             );
             let mut m_rx = srv_shutdown_rx.clone();
             tokio::try_join!(
-                proxy_tcp_fut,
-                proxy_unix_fut,
+                gateway_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
                     local_listener,
@@ -294,15 +271,13 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         _ => {
             tracing::info!(
                 worker_address = %local_addr,
-                proxy_address = ?proxy_tcp_local_addr,
-                proxy_socket = %if site.enable_proxy_socket { site.proxy_socket.display().to_string() } else { "disabled".to_owned() },
+                auth_gateway = ?site.auth_gateway,
                 admin_socket = %if site.enable_admin_socket { site.admin_socket.display().to_string() } else { "disabled".to_owned() },
                 protocol = "http",
-                "Site listening (human proxy + console admin + worker/agent HTTP; peer mTLS inactive)"
+                "Site listening (console admin + worker/agent HTTP; peer mTLS inactive)"
             );
             tokio::try_join!(
-                proxy_tcp_fut,
-                proxy_unix_fut,
+                gateway_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
                     local_listener,
@@ -314,15 +289,14 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     }
 
     #[cfg(unix)]
-    if site.enable_proxy_socket {
-        cleanup_unix_socket(&site.proxy_socket);
+    if let AuthGateway::Unix { socket_path } = &site.auth_gateway {
+        cleanup_unix_socket(socket_path);
     }
     #[cfg(unix)]
     if site.enable_admin_socket {
         cleanup_unix_socket(&site.admin_socket);
     }
 
-    supervisor.shutdown().await;
     Ok(())
 }
 

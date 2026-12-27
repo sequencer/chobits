@@ -5,9 +5,7 @@ pub mod cli;
 pub mod config;
 pub mod federation;
 pub mod predict;
-pub mod sandbox;
 pub mod spiffe;
-pub mod supervisor;
 pub mod worker;
 
 use anyhow::{Context, Result};

@@ -3,7 +3,7 @@
 //! via the worker-managed `CHOBITS_AGENT_URL` loopback bridge.
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser};
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
@@ -33,18 +33,12 @@ fn parse_non_empty_harness(raw: &str) -> std::result::Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = "chobits-agent",
     version,
     about = "CLI for Chobits v3 threads, replies, agents, artifacts, and leased secrets"
 )]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 enum Command {
     /// Read the compact timeline, roster, summary, and pagination windows.
     Thread {
@@ -199,28 +193,6 @@ enum Command {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParsedAction {
-    Help(Option<String>),
-    Run(Command),
-}
-
-impl Command {
-    fn wants_json(&self) -> bool {
-        match self {
-            Command::Thread { json, .. }
-            | Command::Post { json, .. }
-            | Command::Reply { json, .. }
-            | Command::Harnesses { json, .. }
-            | Command::Spawn { json, .. }
-            | Command::SpawnStatus { json, .. }
-            | Command::Upload { json, .. }
-            | Command::Download { json, .. } => *json,
-            Command::Blob { .. } | Command::Secret { .. } => false,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct UsageError(String);
 
@@ -247,22 +219,10 @@ fn usage_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!(UsageError(msg.into()))
 }
 
-fn render_help(topic: Option<&str>) -> Result<String> {
-    let mut cmd = Cli::command();
-    let Some(sub_name) = topic else {
-        return Ok(cmd.render_help().to_string());
-    };
-    let Some(sub) = cmd.find_subcommand_mut(sub_name) else {
-        return Err(usage_err(format!("Unknown help topic '{sub_name}'")));
-    };
-    Ok(sub.render_help().to_string())
-}
-
-fn parse_args(args: &[String]) -> Result<Command> {
-    let argv = std::iter::once("chobits-agent".to_owned()).chain(args.iter().cloned());
-    let cli = Cli::try_parse_from(argv).map_err(|e| usage_err(e.to_string()))?;
-    cli.command
-        .ok_or_else(|| usage_err("Missing subcommand. Run `chobits-agent --help`."))
+fn parse_args(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Command, clap::Error> {
+    let argv = std::iter::once(std::ffi::OsStr::new("chobits-agent"))
+        .chain(args.iter().map(AsRef::as_ref));
+    Command::try_parse_from(argv)
 }
 
 fn resolve_bridge_base_url(override_url: Option<&str>) -> Result<String> {
@@ -661,81 +621,53 @@ fn execute_command(
     }
 }
 
-fn parse_cli_action(args: &[String]) -> Result<ParsedAction> {
-    if args.is_empty() {
-        return Ok(ParsedAction::Help(None));
-    }
-    let argv = std::iter::once("chobits-agent".to_owned()).chain(args.iter().cloned());
-    match Cli::try_parse_from(argv) {
-        Ok(cli) => Ok(match cli.command {
-            Some(cmd) => ParsedAction::Run(cmd),
-            None => ParsedAction::Help(None),
-        }),
-        Err(err) => {
-            use clap::error::ErrorKind;
-            match err.kind() {
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    let _ = err.print();
-                    Ok(ParsedAction::Help(Some("__already_printed__".to_owned())))
-                }
-                _ => Err(usage_err(err.to_string())),
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = match parse_cli_action(&args) {
-        Ok(ParsedAction::Help(Some(s))) if s == "__already_printed__" => return ExitCode::SUCCESS,
-        Ok(ParsedAction::Help(topic)) => {
-            match render_help(topic.as_deref()) {
-                Ok(text) => {
-                    print!("{text}");
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        Ok(ParsedAction::Run(c)) => c,
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.is_empty() {
+        return match Command::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+
+    // Clap can reject an earlier argument before it reaches --json.
+    let wants_json = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    let cmd = match parse_args(&args) {
+        Ok(cmd) => cmd,
         Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let wants_json = cmd.wants_json();
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    match execute_command(cmd, None, None, &mut handle) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) if err.downcast_ref::<JsonBridgeError>().is_some() => {
-            eprintln!("{err}");
-            ExitCode::from(1)
-        }
-        Err(err) if err.downcast_ref::<UsageError>().is_some() => {
-            if wants_json {
+            if wants_json && err.use_stderr() {
                 eprintln!(
                     "{}",
-                    serde_json::to_string(&json!({ "code": "usage_error", "message": err.to_string() })).unwrap()
+                    json!({"code": "usage_error", "message": err.to_string().trim_end()})
                 );
             } else {
-                eprintln!("error: {err}");
+                let _ = err.print();
             }
-            ExitCode::from(2)
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+
+    match execute_command(cmd, None, None, &mut io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is::<JsonBridgeError>() => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
         }
         Err(err) => {
+            let (code, status) = if err.is::<UsageError>() {
+                ("usage_error", ExitCode::from(2))
+            } else {
+                ("error", ExitCode::FAILURE)
+            };
             if wants_json {
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&json!({ "code": "error", "message": format!("{err:#}") })).unwrap()
-                );
+                eprintln!("{}", json!({"code": code, "message": format!("{err:#}")}));
             } else {
                 eprintln!("error: {err:#}");
             }
-            ExitCode::from(1)
+            status
         }
     }
 }
@@ -752,7 +684,6 @@ mod tests {
 
     #[test]
     fn parse_args_supports_all_v3_commands_and_rejects_retired() {
-        assert_eq!(parse_cli_action(&sv(&[])).unwrap(), ParsedAction::Help(None));
         assert_eq!(
             parse_args(&sv(&["thread", "--before", "12", "--limit=5", "--include-folded", "--summary"])).unwrap(),
             Command::Thread {

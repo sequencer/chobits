@@ -3,11 +3,11 @@
 #
 # Spins up four isolated NixOS VMs:
 #   - `directory`: Shared federation directory (`chobits-directory` on :8700)
-#   - `siteA`:     SQLite + `chobits` (`site-a`) + `chobits-codex` + `chobits-omp`
-#   - `siteB`:     SQLite + `chobits` (`site-b`) + `chobits-codex`
-#   - `siteC`:     SQLite + `chobits` (`site-c`) + `chobits-omp` (joins dynamically!)
+#   - `siteA`:     SQLite + `chobits` (`site-a`) + `codex-chan` + `omp-chan`
+#   - `siteB`:     SQLite + `chobits` (`site-b`) + `codex-chan`
+#   - `siteC`:     SQLite + `chobits` (`site-c`) + `omp-chan` (joins dynamically!)
 #
-# Both `chobits-codex` and `chobits-omp` are the REAL worker binaries speaking their
+# Both `codex-chan` and `omp-chan` are the REAL worker binaries speaking their
 # real native protocols (Codex app-server stdio JSON-RPC and Oh My Pi `--mode rpc` JSONL)
 # against offline deterministic harness emulators inside the NixOS VM sandbox.
 {
@@ -15,6 +15,7 @@
   chobitsPkg,
   workersPkg,
   chobitsModule,
+  workerModule,
 }:
 
 let
@@ -308,10 +309,19 @@ EOF
             send({"id": req_id, "type": "response", "command": cmd or "", "success": True, "data": {}})
   '';
 
-  # Helper constructing a Chobits site NixOS VM using the reusable Chobits NixOS module
-  # with isolated SQLite, systemd `chobits` server, and dedicated worker services.
-  mkSiteNode = { siteId, hostName, codexWorkers ? { }, enableOmp ? false }: { ... }: {
-    imports = [ chobitsModule ];
+  # Two Codex accounts on site A need independent systemd instances.
+  codexInstance = name: pkgs.writeShellScriptBin "${name}-chan" ''
+    export CHOBITS_HARNESS_NAME=${name}
+    export CODEX_HOME="/tmp/${name}"
+    exec ${workersPkg}/bin/codex-chan "$@"
+  '';
+  demoWorkers = pkgs.symlinkJoin {
+    name = "chobits-demo-workers";
+    paths = [ workersPkg (codexInstance "codex-work") (codexInstance "codex-personal") ];
+  };
+
+  mkSiteNode = { siteId, hostName, instances }: { ... }: {
+    imports = [ chobitsModule workerModule ];
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 ];
 
@@ -323,7 +333,11 @@ EOF
     services.chobits = {
       enable = true;
       package = chobitsPkg;
-      workersPackage = workersPkg;
+      worker = {
+        enable = true;
+        workersPackage = demoWorkers;
+        inherit instances;
+      };
       listenAddress = "0.0.0.0";
       port = 8787;
       allowNonLoopback = true;
@@ -343,30 +357,12 @@ EOF
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
 
-      settings.worker.sandbox.bubblewrap_binary = "${pkgs.bubblewrap}/bin/bwrap";
-      settings.worker.harnesses =
-        (pkgs.lib.mapAttrs' (name: w:
-          pkgs.lib.nameValuePair (w.harnessName or "codex-${name}") {
-            managed = true;
-            label = name;
-            adapter_binary = "codex-chan";
-            cli_binary = "${mockCodex}/bin/mock-codex";
-            adapter_env = {
-              CODEX_HOME = "/tmp/codex-${name}";
-              CHOBITS_POLL_INTERVAL_MS = "150";
-            };
-          }
-        ) codexWorkers)
-        // pkgs.lib.optionalAttrs enableOmp {
-          omp = {
-            managed = true;
-            cli_binary = "${mockOmp}/bin/mock-omp";
-            adapter_env = {
-              HOME = "/tmp/omp-default";
-              CHOBITS_POLL_INTERVAL_MS = "150";
-            };
-          };
-        };
+      settings.worker = {
+        poll_interval_ms = 150;
+        sandbox.bubblewrap_binary = "${pkgs.bubblewrap}/bin/bwrap";
+        harnesses.codex.cli_binary = "${mockCodex}/bin/mock-codex";
+        harnesses.omp.cli_binary = "${mockOmp}/bin/mock-omp";
+      };
     };
   };
   mkInteractiveStudioNode =
@@ -391,7 +387,7 @@ EOF
         wantedBy = [ "multi-user.target" ];
         environment = {
           CHOBITS_DEV_PROXY_LISTEN = "0.0.0.0:8080";
-          CHOBITS_PROXY_SOCKET = "/run/chobits/proxy/http.sock";
+          CHOBITS_AUTH_GATEWAY_SOCKET = "/run/chobits/proxy/http.sock";
           CHOBITS_DEV_ISSUER = "https://keycloak.demo/realms/team";
           CHOBITS_DEV_SUBJECT = defaultSubject;
         };
@@ -462,12 +458,21 @@ EOF
             ("omp@site-a", "Oh My Pi RPC harness on Site A", {"harness": "omp", "permission": "workspace-write"}),
         ]),
         (siteB, [
-            ("review@site-b", "Codex review harness on Site B", {"harness": "codex", "permission": "workspace-write"}),
+            ("codex@site-b", "Codex review harness on Site B", {"harness": "codex", "permission": "workspace-write"}),
         ]),
         (siteC, [
-            ("analyze@site-c", "Oh My Pi benchmark harness on Site C", {"harness": "omp", "permission": "workspace-write"}),
+            ("omp@site-c", "Oh My Pi benchmark harness on Site C", {"harness": "omp", "permission": "workspace-write"}),
         ]),
     ]:
+        expected = {address for address, _, _ in resources}
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            workers = api(node, "GET", "/fed/v1/studio/workers")
+            if expected <= {w["address"] for w in workers if w["status"] == "online"}:
+                break
+            time.sleep(0.25)
+        else:
+            raise AssertionError(f"Workers did not connect: {expected}")
         for address, description, capabilities in resources:
             api(node, "POST", "/fed/v1/directory/publish", {
                 "address": address,
@@ -506,7 +511,7 @@ EOF
     api(siteB, "POST", "/fed/v1/studio/agents", {
         "threadId": site_b_thread["id"],
         "name": "reviewer",
-        "workerAddress": "review@site-b",
+        "workerAddress": "codex@site-b",
         "harness": "codex",
         "sandboxMode": "workspace-write",
     })
@@ -516,7 +521,7 @@ EOF
     api(siteC, "POST", "/fed/v1/studio/agents", {
         "threadId": site_c_thread["id"],
         "name": "analyzer",
-        "workerAddress": "analyze@site-c",
+        "workerAddress": "omp@site-c",
         "harness": "omp",
         "sandboxMode": "workspace-write",
     })
@@ -587,34 +592,20 @@ pkgs.testers.runNixOSTest {
     siteA = mkSiteNode {
       siteId = "site-a";
       hostName = "siteA";
-      codexWorkers = {
-        work = {
-          harnessName = "codex-work";
-        };
-        personal = {
-          harnessName = "codex-personal";
-        };
-      };
-      enableOmp = true;
+      instances = [ "codex-work" "codex-personal" "omp" ];
     };
 
     siteB = mkSiteNode {
       siteId = "site-b";
       hostName = "siteB";
-      codexWorkers = {
-        review = {
-          harnessName = "codex";
-        };
-      };
-      enableOmp = false;
+      instances = [ "codex" ];
     };
 
     # Site C represents the "101st site": booted dynamically later with zero edits to siteA/siteB!
     siteC = mkSiteNode {
       siteId = "site-c";
       hostName = "siteC";
-      codexWorkers = { };
-      enableOmp = true;
+      instances = [ "omp" ];
     };
   };
 
@@ -623,6 +614,7 @@ pkgs.testers.runNixOSTest {
     import hashlib
     import json
     import time
+    from datetime import timedelta
     import shlex
     import uuid
 
@@ -674,8 +666,9 @@ pkgs.testers.runNixOSTest {
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["chobits.service"]),
-        (siteB, ["chobits.service"]),
+        (siteA, ["chobits.service", "chobits-worker@codex-work.service",
+                 "chobits-worker@codex-personal.service", "chobits-worker@omp.service"]),
+        (siteB, ["chobits.service", "chobits-worker@codex.service"]),
     ]:
         for u in units:
             node.wait_for_unit(u)
@@ -702,6 +695,9 @@ pkgs.testers.runNixOSTest {
         return worker
 
     def agent(node, thread_id, name, worker):
+        wait_for(f"{worker} online", lambda: any(
+            w["address"] == worker and w["status"] == "online"
+            for w in api(node, "GET", "/fed/v1/studio/workers")[1]))
         _, result = api(node, "POST", "/fed/v1/studio/agents", {
             "threadId": thread_id,
             "name": name,
@@ -1041,6 +1037,7 @@ pkgs.testers.runNixOSTest {
     print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()
     siteC.wait_for_unit("chobits.service")
+    siteC.wait_for_unit("chobits-worker@omp.service")
     siteC.wait_for_open_port(8787)
     siteC.wait_for_file("/run/chobits/proxy/http.sock")
     siteC.wait_for_file("/run/chobits/admin.sock")
@@ -1051,16 +1048,28 @@ pkgs.testers.runNixOSTest {
         return json.loads(node.succeed(f"chobits peer {args} --admin-socket /run/chobits/admin.sock"))
 
     for action, expected in [("reject", "rejected"), ("approve", "approved")]:
-        req = console(siteC, "pair https://siteA:8788")
-        assert req["status"] == "pending" and req["peerSiteId"] == "site-a", req
-        pending = console(siteA, "list --status pending")
-        matching = [r for r in pending if r["peerSiteId"] == "site-c" and r["pairNonce"] == req["pairNonce"]]
-        assert len(matching) == 1 and matching[0]["direction"] == "inbound", pending
-        decision = console(siteA, f"{action} {matching[0]['id']}")
+        base = f"/tmp/pair-{action}"
+        # The test shell uses errexit. A rejected request must still report its exit code.
+        siteC.succeed(
+            f"(rc=0; chobits peer pair https://siteA:8788 --admin-socket /run/chobits/admin.sock "
+            f">{base}.json 2>{base}.log || rc=$?; echo $rc >{base}.exit) </dev/null >/dev/null 2>&1 &"
+        )
+        inbound = wait_for("pending inbound request on A", lambda: next((
+            r for r in console(siteA, "list --status pending")
+            if r["peerSiteId"] == "site-c" and r["direction"] == "inbound"
+        ), None))
+        siteC.wait_until_succeeds(
+            f"grep -F 'chobits peer approve {inbound['id']}' {base}.log",
+            timeout=timedelta(seconds=15),
+        )
+        siteC.fail(f"test -e {base}.exit")
+        decision = console(siteA, f"{action} {inbound['id']}")
         assert decision["status"] == expected, decision
-        wait_for(f"pairing {expected} acknowledged at C", lambda: any(
-            r["id"] == req["id"] and r["status"] == expected for r in console(siteC, "list")
-        ))
+        siteC.wait_for_file(f"{base}.exit", timeout=timedelta(seconds=15))
+        exit_code = int(siteC.succeed(f"cat {base}.exit"))
+        assert (exit_code == 0) == (action == "approve"), exit_code
+        result = json.loads(siteC.succeed(f"cat {base}.json"))
+        assert result["pairNonce"] == inbound["pairNonce"] and result["status"] == expected, result
 
     set_gate(siteC, False)
     t_c = create_thread(siteC, "Fleet benchmark")

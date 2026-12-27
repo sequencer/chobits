@@ -2,9 +2,8 @@
 //! resolved into the settings for the selected service.
 mod site;
 
-pub use site::{
-    SiteSettings, TrustedProxyNet, canonical_ip, is_trusted_proxy_peer, parse_trusted_proxy_net,
-};
+pub use chobits_config::{AuthGateway, parse_gateway_net};
+pub use site::{SiteSettings, is_trusted_gateway_peer};
 
 use anyhow::{Context, Result};
 
@@ -13,9 +12,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 mod schema;
-pub use schema::{
-    DefaultAgentPolicySpec, ManagedWorkerSpec, Settings,
-};
+pub use schema::Settings;
 
 use std::path::PathBuf;
 
@@ -163,59 +160,35 @@ pub struct ResolvedConfigDefaults {
     pub is_system: bool,
 }
 
-/// Resolve target config path and default state/runtime directories for `configure`,
-/// `harness`, and `person` commands without placing dot-prefixed paths under system homes.
-pub fn resolve_configure_defaults_with(
+fn system_config_file_with(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    non_empty_env_str(&env, "CHOBITS_SYSTEM_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG_DIR))
+        .join(CONFIG_FILENAME)
+}
+
+/// Select one edit target. Never implicitly edit a system file just because
+/// a regular user's configuration does not exist yet.
+fn resolve_config_defaults_with(
     explicit_config: Option<&Path>,
-    system_flag: bool,
     is_system_uid: bool,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> ResolvedConfigDefaults {
-    let sys_config_dir = non_empty_env_str(&env, "CHOBITS_SYSTEM_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG_DIR));
-    let sys_config_path = sys_config_dir.join(CONFIG_FILENAME);
-    let env_config = non_empty_env_str(&env, "CHOBITS_CONFIG_FILE").map(PathBuf::from);
-    let effective_explicit = explicit_config
+    let config_path = explicit_config
         .map(Path::to_path_buf)
-        .or_else(|| (!system_flag).then(|| env_config.clone()).flatten());
+        .or_else(|| non_empty_env_str(&env, "CHOBITS_CONFIG_FILE").map(PathBuf::from))
+        .or_else(|| {
+            if is_system_uid && non_empty_env_str(&env, "XDG_CONFIG_HOME").is_none() {
+                None
+            } else {
+                default_config_path_with(&env)
+            }
+        })
+        .unwrap_or_else(|| system_config_file_with(&env));
 
-    let has_xdg_config = non_empty_env_str(&env, "XDG_CONFIG_HOME").is_some();
     let has_xdg_data = non_empty_env_str(&env, "XDG_DATA_HOME").is_some();
-
-    let is_system = if system_flag {
-        true
-    } else if let Some(ref p) = effective_explicit {
-        is_system_config_path_with(p, &env)
-    } else if has_xdg_config {
-        false
-    } else {
-        is_system_uid || default_config_path_with(&env).is_none()
-    };
-
-    let state_is_system = if system_flag {
-        true
-    } else if let Some(ref p) = effective_explicit {
-        if is_system_config_path_with(p, &env) {
-            true
-        } else {
-            !has_xdg_data && (is_system_uid || default_state_dir_with(&env).is_none())
-        }
-    } else {
-        is_system
-    };
-
-    let config_path = if let Some(p) = explicit_config {
-        p.to_path_buf()
-    } else if system_flag {
-        sys_config_path.clone()
-    } else if let Some(p) = env_config {
-        p
-    } else if is_system {
-        sys_config_path
-    } else {
-        default_config_path_with(&env).unwrap_or(sys_config_path)
-    };
+    let state_is_system = is_system_config_path_with(&config_path, &env)
+        || (!has_xdg_data && (is_system_uid || default_state_dir_with(&env).is_none()));
 
     let state_dir = if state_is_system && !has_xdg_data {
         PathBuf::from(SYSTEM_STATE_DIR)
@@ -233,20 +206,14 @@ pub fn resolve_configure_defaults_with(
         config_path,
         state_dir,
         runtime_dir,
-        is_system: is_system || state_is_system,
+        is_system: state_is_system,
     }
 }
 
-pub fn resolve_configure_defaults(
-    explicit_config: Option<&Path>,
-    system_flag: bool,
-) -> ResolvedConfigDefaults {
-    resolve_configure_defaults_with(
-        explicit_config,
-        system_flag,
-        is_running_as_system_uid(),
-        |key| std::env::var_os(key),
-    )
+pub(crate) fn resolve_config_defaults(explicit_config: Option<&Path>) -> ResolvedConfigDefaults {
+    resolve_config_defaults_with(explicit_config, is_running_as_system_uid(), |key| {
+        std::env::var_os(key)
+    })
 }
 
 /// Resolve the active config file path using precedence:
@@ -342,11 +309,14 @@ impl Settings {
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<(Self, Option<PathBuf>)> {
         let mut settings = Self::load_inner(explicit_config, env, true)?;
-        if let Some(ref tf) = settings.worker.token_file
-            && tf.starts_with("/run/credentials")
-            && !tf.exists()
+        if let Some(path) = settings.worker_token_file()
+            && path.starts_with("/run/credentials")
+            && !path.exists()
         {
+            // Status can run outside the service's private credentials directory.
+            settings.site.http.token_file = None;
             settings.worker.token_file = None;
+            settings.worker.token = None;
         }
         let path = settings.config_path.clone();
         Ok((settings, path))
@@ -363,7 +333,8 @@ impl Settings {
             Some(path) => {
                 let raw = std::fs::read_to_string(path)
                     .with_context(|| format!("Reading configuration file {}", path.display()))?;
-                parse_settings_str(&raw, Some(path))
+                chobits_config::parse_for_server(&raw)
+                    .and_then(|value| Ok(serde_json::from_value(value)?))
                     .with_context(|| format!("Parsing configuration file {}", path.display()))?
             }
             None => Settings::default(),
@@ -391,13 +362,52 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Apply one source at a time. Switching transport replaces all settings of
+    /// the previous mode. A TCP override can refine an existing TCP listener.
+    pub fn apply_auth_gateway(
+        &mut self,
+        socket_path: Option<String>,
+        listen_addr: Option<String>,
+        trusted_ips: Option<Vec<String>>,
+        disabled: bool,
+    ) -> Result<()> {
+        use chobits_config::AuthGatewayConfig;
+        let current = &mut self.site.auth_gateway;
+        match (
+            disabled,
+            socket_path,
+            listen_addr.is_some() || trusted_ips.is_some(),
+        ) {
+            (false, None, false) => {}
+            (true, None, false) => *current = Some(None),
+            (false, Some(path), false) => {
+                *current = Some(Some(AuthGatewayConfig {
+                    socket_path: Some(path),
+                    ..Default::default()
+                }));
+            }
+            (false, None, true) => {
+                let old = current
+                    .take()
+                    .flatten()
+                    .filter(|gateway| gateway.socket_path.is_none())
+                    .unwrap_or_default();
+                *current = Some(Some(AuthGatewayConfig {
+                    socket_path: None,
+                    listen_addr: listen_addr.or(old.listen_addr),
+                    trusted_ips: trusted_ips.or(old.trusted_ips),
+                }));
+            }
+            _ => anyhow::bail!(
+                "Choose one auth gateway mode: disabled, Unix socket, or TCP with trusted IPs"
+            ),
+        }
+        Ok(())
+    }
+
     pub fn apply_cli_serve_overrides(
         &mut self,
         listen_addr: Option<&str>,
-        proxy_listen_addr: Option<&str>,
-        trusted_proxies: Option<&[String]>,
-        proxy_socket: Option<&Path>,
-        no_proxy_socket: bool,
         admin_socket: Option<&Path>,
         no_admin_socket: bool,
         state_dir: Option<&Path>,
@@ -406,19 +416,6 @@ impl Settings {
     ) {
         if let Some(addr) = listen_addr {
             self.site.http.listen_addr = Some(addr.to_owned());
-        }
-        if let Some(addr) = proxy_listen_addr {
-            self.site.http.proxy_listen_addr = Some(addr.to_owned());
-        }
-        if let Some(trusted) = trusted_proxies {
-            self.site.http.trusted_proxies = Some(trusted.to_vec());
-        }
-        if let Some(sock) = proxy_socket {
-            self.site.http.enable_proxy_socket = Some(true);
-            self.site.http.proxy_socket = Some(sock.to_path_buf());
-        }
-        if no_proxy_socket {
-            self.site.http.enable_proxy_socket = Some(false);
         }
         if let Some(sock) = admin_socket {
             self.site.http.enable_admin_socket = Some(true);
@@ -465,22 +462,6 @@ impl Settings {
         })
     }
 
-    fn sandbox(&self) -> crate::sandbox::SandboxConfig {
-        let bwrap_bin = self.sandbox.bwrap_bin.trimmed_string();
-        let mask_paths = self.sandbox.mask_paths.clone().unwrap_or_else(|| {
-            if bwrap_bin.is_some() {
-                vec!["/run/spire".into(), "/run/openbao".into()]
-            } else {
-                Vec::new()
-            }
-        });
-        let harness_state_dirs = self.sandbox.harness_state_dirs.clone().unwrap_or_default();
-        crate::sandbox::SandboxConfig {
-            bwrap_bin,
-            mask_paths,
-            harness_state_dirs,
-        }
-    }
 }
 
 fn split_list(raw: &str, separator: char) -> impl Iterator<Item = &str> {
@@ -540,26 +521,19 @@ pub fn detect_default_site_domain() -> Option<String> {
     }
 }
 
-/// Detect static host capabilities (OS, arch, hostname, CPU cores, memory, harnesses) via stdlib.
-pub fn detect_site_features(harnesses: Vec<String>) -> crate::federation::types::SiteFeatures {
+/// Detect static host capabilities (OS, arch, hostname, CPU cores, memory) via stdlib.
+pub fn detect_site_features() -> crate::federation::types::SiteFeatures {
     let memory_gb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
         .and_then(parse_proc_meminfo_gb);
-    let mut clean_harnesses: Vec<String> = harnesses
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    clean_harnesses.sort();
-    clean_harnesses.dedup();
     crate::federation::types::SiteFeatures {
         os: Some(std::env::consts::OS.to_owned()),
         arch: Some(std::env::consts::ARCH.to_owned()),
         hostname: detect_hostname(),
         cpu_cores: std::thread::available_parallelism().ok().map(|n| n.get()),
         memory_gb,
-        harnesses: clean_harnesses,
+        harnesses: Vec::new(),
         protocol_version: Some(crate::federation::types::PROTOCOL_VERSION),
     }
 }
@@ -608,6 +582,7 @@ mod tests {
         assert_eq!(site.endpoint, "http://127.0.0.1:54321");
         assert_eq!(site.database_url, "dbname=test");
         assert_eq!(site.worker_token.as_deref(), Some(""));
+        assert!(site.validate_worker_token().is_err());
         assert!(!settings.directory().unwrap().require_read);
     }
 
@@ -665,8 +640,8 @@ mod tests {
         let mcp_servers = settings.worker.mcp.servers.as_ref().unwrap();
         assert_eq!(mcp_servers.len(), 1);
         assert_eq!(mcp_servers[0].name, "one");
-        let sandbox = settings.sandbox();
-        assert_eq!(sandbox.mask_paths[1], Path::new("/run/with:colon"));
+        let sandbox = settings.sandbox.mask_paths.as_ref().unwrap();
+        assert_eq!(sandbox[1], Path::new("/run/with:colon"));
         assert_eq!(settings.site().unwrap().database_url, "/var/lib/chobits/site.db");
     }
 
@@ -699,11 +674,7 @@ mod tests {
             json!({
                 "site": {
                     "id": "from-xdg",
-                    "workers": {
-                        "entries": [
-                            {"name": "codex", "harness": "codex", "env": {"FOO": "bar"}}
-                        ]
-                    }
+                    "harness_permission_limits": {"codex":"read-only"}
                 }
             })
             .to_string(),
@@ -735,8 +706,7 @@ mod tests {
             xdg_site.workspaces_dir,
             xdg_data_dir.join("chobits").join("workspaces")
         );
-        assert_eq!(xdg_site.worker_entries.len(), 1);
-        assert_eq!(xdg_site.worker_entries[0].env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(xdg_site.harness_permission_limits["codex"], "read-only");
 
         let explicit_loaded = Settings::load_with_override(Some(&explicit_path), |key| match key {
             "XDG_CONFIG_HOME" => Some(dir.path().join("xdg-cfg").into_os_string()),
@@ -747,7 +717,7 @@ mod tests {
         .unwrap();
         let explicit_site = explicit_loaded.site().unwrap();
         assert_eq!(explicit_site.site_id, "from-explicit");
-        assert!(explicit_site.worker_entries.is_empty());
+        assert!(explicit_site.harness_permission_limits.is_empty());
         assert_eq!(
             explicit_site.state_dir,
             dir.path().join(".local").join("share").join("chobits")
@@ -846,8 +816,10 @@ mod tests {
         assert!(parse_settings_str(r#"{"site":{"id":"x"},"agents":[]}"#, None).is_err());
         assert_eq!(site.runtime_dir, PathBuf::from("/var/lib/chobits/run"));
         assert_eq!(
-            site.proxy_socket,
-            PathBuf::from("/var/lib/chobits/run/proxy/http.sock")
+            site.auth_gateway,
+            AuthGateway::Unix {
+                socket_path: PathBuf::from("/var/lib/chobits/run/proxy/http.sock")
+            }
         );
         assert_eq!(
             site.admin_socket,
@@ -868,13 +840,15 @@ mod tests {
         let rt_site = rt_loaded.site().unwrap();
         assert_eq!(rt_site.runtime_dir, xdg_rt_dir.join("chobits"));
         assert_eq!(
-            rt_site.proxy_socket,
-            xdg_rt_dir.join("chobits").join("proxy").join("http.sock")
+            rt_site.auth_gateway,
+            AuthGateway::Unix {
+                socket_path: xdg_rt_dir.join("chobits/proxy/http.sock")
+            }
         );
     }
 
     #[test]
-    fn rejects_duplicate_harnesses_and_invalid_hop_depth_and_validates_v2_federation_config() {
+    fn rejects_retired_worker_entries_and_invalid_hop_depth_and_validates_v2_federation_config() {
         let dup_json = json!({
             "site": {
                 "id": "site-a",
@@ -887,8 +861,7 @@ mod tests {
             }
         })
         .to_string();
-        let dup_settings = parse_settings_str(&dup_json, Some(Path::new("config.json"))).unwrap();
-        assert!(dup_settings.site().is_err());
+        assert!(parse_settings_str(&dup_json, Some(Path::new("config.json"))).is_err());
 
         let bad_hop = r#"{"site":{"id":"site-a","studio":{"max_agent_hop_depth":257}}}"#;
         let bad_hop_settings = parse_settings_str(bad_hop, Some(Path::new("cfg.json"))).unwrap();
@@ -935,7 +908,12 @@ mod tests {
         .to_string();
         let v2_settings = parse_settings_str(&v2_json, Some(Path::new("config.json"))).unwrap();
         let site = v2_settings.site().unwrap();
-        assert_eq!(site.proxy_socket, PathBuf::from("/run/chobits/proxy/custom.sock"));
+        assert_eq!(
+            site.auth_gateway,
+            AuthGateway::Unix {
+                socket_path: "/run/chobits/proxy/custom.sock".into()
+            }
+        );
         assert_eq!(site.worker_token.as_deref(), Some("worker-secret"));
         assert_eq!(site.workspaces_dir, PathBuf::from("/tmp/ws-a"));
         assert_eq!(site.max_agent_hop_depth, 12);
@@ -948,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn proxy_listener_trusted_cidrs_token_file_and_collision_validation() {
+    fn auth_gateway_trusted_cidrs_token_file_and_collision_validation() {
         let dir = tempfile::tempdir().unwrap();
         let tok_file = dir.path().join("worker-token");
         std::fs::write(&tok_file, "  file-backed-worker-secret \n").unwrap();
@@ -973,62 +951,65 @@ mod tests {
         )
         .unwrap();
         let site = cfg.site().unwrap();
+        let AuthGateway::Tcp {
+            listen_addr,
+            trusted_ips,
+        } = &site.auth_gateway
+        else {
+            panic!("expected TCP auth gateway")
+        };
+        assert_eq!(*listen_addr, "0.0.0.0:8789".parse().unwrap());
         assert_eq!(
-            site.proxy_listen_addr,
-            Some("0.0.0.0:8789".parse().unwrap())
+            site.worker_token.as_deref(),
+            Some("file-backed-worker-secret")
         );
-        assert!(!site.enable_proxy_socket);
-        assert_eq!(site.worker_token.as_deref(), Some("file-backed-worker-secret"));
         site.validate_worker_token().unwrap();
 
         // Default-deny when empty
-        assert!(!is_trusted_proxy_peer(&[], "127.0.0.1".parse().unwrap()));
+        assert!(!is_trusted_gateway_peer(&[], "127.0.0.1".parse().unwrap()));
 
         // Exact & CIDR matching including IPv4-mapped IPv6 addresses
-        assert!(is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(is_trusted_gateway_peer(
+            trusted_ips,
             "127.0.0.1".parse().unwrap()
         ));
-        assert!(is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(is_trusted_gateway_peer(
+            trusted_ips,
             "::ffff:127.0.0.1".parse().unwrap()
         ));
-        assert!(!is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(!is_trusted_gateway_peer(
+            trusted_ips,
             "127.0.0.2".parse().unwrap()
         ));
-        assert!(is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(is_trusted_gateway_peer(
+            trusted_ips,
             "10.233.1.42".parse().unwrap()
         ));
-        assert!(is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(is_trusted_gateway_peer(
+            trusted_ips,
             "::ffff:10.233.1.254".parse().unwrap()
         ));
-        assert!(!is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(!is_trusted_gateway_peer(
+            trusted_ips,
             "10.233.2.1".parse().unwrap()
         ));
-        assert!(is_trusted_proxy_peer(
-            &site.trusted_proxies,
-            "::1".parse().unwrap()
-        ));
-        assert!(is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(is_trusted_gateway_peer(trusted_ips, "::1".parse().unwrap()));
+        assert!(is_trusted_gateway_peer(
+            trusted_ips,
             "fd00:1234::abcd".parse().unwrap()
         ));
-        assert!(!is_trusted_proxy_peer(
-            &site.trusted_proxies,
+        assert!(!is_trusted_gateway_peer(
+            trusted_ips,
             "fd00:9999::1".parse().unwrap()
         ));
 
         // Reject invalid CIDR and listener port collisions
-        assert!(parse_trusted_proxy_net("10.0.0.1/33").is_err());
-        assert!(parse_trusted_proxy_net("::1/129").is_err());
-        assert!(parse_trusted_proxy_net("gateway.internal").is_err());
+        assert!(parse_gateway_net("10.0.0.1/33").is_err());
+        assert!(parse_gateway_net("::1/129").is_err());
+        assert!(parse_gateway_net("gateway.internal").is_err());
 
         let colliding = parse_settings_str(
-            r#"{"site":{"id":"site-a","http":{"listen_addr":"127.0.0.1:8787","proxy_listen_addr":"0.0.0.0:8787"}}}"#,
+            r#"{"site":{"id":"site-a","http":{"listen_addr":"127.0.0.1:8787","proxy_listen_addr":"0.0.0.0:8787","enable_proxy_socket":false,"trusted_proxies":["127.0.0.1"]}}}"#,
             None,
         )
         .unwrap();
@@ -1142,7 +1123,7 @@ mod tests {
             assert!(!state_str.contains("/.local"), "home={sys_home}: {state_str}");
             assert!(!state_str.contains("/.config"), "home={sys_home}: {state_str}");
 
-            let resolved = resolve_configure_defaults_with(None, false, false, env);
+            let resolved = resolve_config_defaults_with(None, false, env);
             assert!(resolved.is_system, "home={sys_home}");
             assert_eq!(resolved.config_path, PathBuf::from("/etc/chobits/config.json"));
             assert_eq!(resolved.state_dir, PathBuf::from("/var/lib/chobits"));
@@ -1170,14 +1151,22 @@ mod tests {
             PathBuf::from("/var/lib/chobits")
         );
 
-        let sys_defaults = resolve_configure_defaults_with(None, true, false, env_user);
+        let sys_defaults =
+            resolve_config_defaults_with(Some(&sys_cfg_dir.join("config.json")), false, env_user);
         assert!(sys_defaults.is_system);
         assert_eq!(sys_defaults.config_path, sys_cfg_dir.join("config.json"));
         assert_eq!(sys_defaults.state_dir, PathBuf::from("/var/lib/chobits"));
         assert_eq!(sys_defaults.runtime_dir, PathBuf::from("/run/chobits"));
 
+        // A system file existing on disk is no reason to write to it.
+        let edit = resolve_config_defaults_with(None, false, env_user);
+        assert_eq!(
+            edit.config_path,
+            Path::new("/home/alice/.config/chobits/config.json")
+        );
+
         // Normal user HOME uses XDG paths
-        let user_defaults = resolve_configure_defaults_with(None, false, false, |k| {
+        let user_defaults = resolve_config_defaults_with(None, false, |k| {
             (k == "HOME").then(|| OsString::from("/home/alice"))
         });
         assert!(!user_defaults.is_system);
@@ -1195,7 +1184,7 @@ mod tests {
         );
 
         // System UID uses system paths even if HOME is /home/svc
-        let uid_defaults = resolve_configure_defaults_with(None, false, true, |k| {
+        let uid_defaults = resolve_config_defaults_with(None, true, |k| {
             (k == "HOME").then(|| OsString::from("/home/svc"))
         });
         assert!(uid_defaults.is_system);

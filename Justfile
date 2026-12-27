@@ -1,10 +1,10 @@
 dev:
     @bash -euo pipefail -c '\
-      state_dir="${CHOBITS_STATE_DIR:-.chobits}"; \
+      state_dir="${CHOBITS_STATE_DIR:-$PWD/.chobits}"; \
       runtime_dir="${CHOBITS_RUNTIME_DIR:-$state_dir/run}"; \
-      sock="${CHOBITS_PROXY_SOCKET:-$runtime_dir/proxy/http.sock}"; \
+      sock="${CHOBITS_AUTH_GATEWAY_SOCKET:-$runtime_dir/proxy/http.sock}"; \
       listen="${CHOBITS_DEV_LISTEN:-$(python3 -c "import socket; s = socket.socket(); res = s.connect_ex((\"127.0.0.1\", 8787)); s.close(); print(\"127.0.0.1:8787\" if res != 0 else \"127.0.0.1:18787\")")}"; \
-      export CHOBITS_PROXY_SOCKET="$sock"; \
+      export CHOBITS_AUTH_GATEWAY_SOCKET="$sock"; \
       export CHOBITS_WORKER_TOKEN="${CHOBITS_WORKER_TOKEN:-dev-local-worker-token}"; \
       export CHOBITS_SYSTEM_CONFIG_DIR="${CHOBITS_SYSTEM_CONFIG_DIR:-/var/empty}"; \
       if [ ! -f studio/dist/index.html ]; then \
@@ -18,7 +18,7 @@ dev:
         --listen "$listen" \
         --state-dir "$state_dir" \
         --runtime-dir "$runtime_dir" \
-        --proxy-socket "$sock" \
+        --auth-gateway-socket "$sock" \
     '
 
 dev-ui:

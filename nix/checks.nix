@@ -49,6 +49,8 @@
           assert overlaidPkgs.chobits-site-package.drvPath == self'.packages.chobits-site-package.drvPath;
           assert overlaidPkgs.chobits-worker-package.drvPath == self'.packages.chobits-worker-package.drvPath;
           assert builtins.elem "chobits-worker@codex.service" workerSys.config.systemd.targets.multi-user.wants;
+          assert workerSys.config.systemd.services."chobits-worker@".serviceConfig.ExecStart
+            == "${overlaidPkgs.chobits-worker-package}/bin/%i-chan connect";
           assert !(workerSys.config.systemd.units ? "chobits-worker@codex.service");
           pkgs.runCommand "chobits-overlay-eval-check" { } ''
             touch "$out"
@@ -109,6 +111,7 @@
 
         federation-demo = import ./federation-demo.nix {
           inherit pkgs;
+          workerModule = self.nixosModules.worker;
           chobitsPkg = self'.packages.chobits;
           workersPkg = self'.packages.chobits-workers;
           chobitsModule = self.nixosModules.chobits;

@@ -5,6 +5,7 @@ pub mod account_pool;
 pub mod agent_bridge;
 pub mod artifacts;
 pub mod checkpoint;
+pub mod cli;
 pub mod client;
 pub mod config;
 pub mod hook_bridge;
@@ -41,6 +42,7 @@ pub use artifacts::{
     validate_rel_components, validate_single_file, write_file_noreplace_in_workspace,
 };
 pub use checkpoint::AttemptCheckpointer;
+pub use cli::ConnectArgs;
 pub use client::{WorkerApi, WorkerClient};
 pub use config::{
     WorkerConfig, agy_flags_for_permission, agy_pty_flags_for_permission,
@@ -66,7 +68,7 @@ pub use prompt::{
 };
 pub use pty::{PtyConfig, PtyError, PtySession, ScreenSnapshot, TerminalKey, VirtualTerminal};
 pub use runtime::{
-    BtwWorkerWrapper, HarnessAdapter, TurnContext, execute_claimed_attempt, run_launch_preflight,
+    BtwWorkerWrapper, HarnessAdapter, TurnContext, execute_claimed_attempt,
     worker_claim_loop,
 };
 pub use sandbox::{
@@ -79,29 +81,22 @@ pub use sandbox::{
 pub use types::*;
 pub use usage::UsageAccumulator;
 
-/// Initialize structured worker logging to stderr (ANSI disabled) so supervised
-/// output remains compatible with `src/supervisor.rs` and matches server logs.
-///
-/// Filter precedence: non-empty `RUST_LOG` env var, then non-empty `config_filter`,
-/// then `"info"`. Invalid directives fall back to `"info"`. Safe to call multiple times.
-pub fn init_logging(config_filter: Option<&str>) {
-    let directive = std::env::var("RUST_LOG")
-        .ok()
-        .map(|s| s.trim().to_owned())
+/// Log to stderr using RUST_LOG, then log_filter, then the default info level.
+pub fn init_logging(config_filter: Option<&str>) -> Result<(), WorkerError> {
+    let env_filter = std::env::var("RUST_LOG").ok();
+    let directive = env_filter
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            config_filter
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "info".to_owned());
-
-    let filter = tracing_subscriber::EnvFilter::try_new(&directive)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
+        .or(config_filter)
+        .unwrap_or("info");
+    let filter = tracing_subscriber::EnvFilter::try_new(directive).map_err(|err| {
+        WorkerError::Config(format!("Invalid log_filter or RUST_LOG directive: {err}"))
+    })?;
+    tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_ansi(false)
-        .try_init();
+        .try_init()
+        .map_err(|err| WorkerError::Config(format!("Initializing tracing subscriber: {err}")))
 }

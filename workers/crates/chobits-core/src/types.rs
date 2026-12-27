@@ -37,6 +37,8 @@ pub enum WorkerError {
     AuthFatal(String),
     #[error("Worker preflight failed: {0}")]
     Preflight(String),
+    #[error("Provider login required: {0}")]
+    ProviderLogin(String),
     #[error("Claim conflict (another live worker owns harness): {0}")]
     ClaimConflict(String),
     #[error("Lease terminated: {0}")]

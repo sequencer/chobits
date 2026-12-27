@@ -131,7 +131,11 @@ pub struct PeerRequestRecord {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "decided_at")]
     pub decided_at: Option<String>,
     #[serde(alias = "created_at")]
-    pub created_at: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// Returned on initiation so the operator can relay the receiving site's ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_request_id: Option<Uuid>,
 }
 
 /// Pinned peer site record from `site_pins` joined with endpoint/block state.
@@ -356,23 +360,52 @@ pub fn evaluate_policy_rule(
     }
 }
 
-fn peer_request_from_row(row: &sqlx::sqlite::SqliteRow) -> PeerRequestRecord {
-    PeerRequestRecord {
-        id: row.get(0),
-        peer_site_id: row.get(1),
-        peer_site_uuid: row.get(2),
-        peer_spiffe_id: row.get(3),
-        peer_trust_domain: row.get(4),
-        peer_public_key_b64: row.get(5),
-        peer_endpoint: row.get(6),
-        peer_description: row.get(7),
-        pair_nonce: row.get(8),
-        direction: row.get(9),
-        status: row.get(10),
-        decided_by: row.get(11),
-        decided_at: row.get(12),
-        created_at: row.get(13),
+const PEER_PAIR_TTL: chrono::Duration = chrono::Duration::minutes(5);
+
+fn parse_pair_time(value: &str) -> FedResult<DateTime<Utc>> {
+    value
+        .parse()
+        .map_err(|_| FedError::conflict("Invalid pairing timestamp"))
+}
+
+fn pair_deadline(created_at: DateTime<Utc>) -> FedResult<DateTime<Utc>> {
+    created_at
+        .checked_add_signed(PEER_PAIR_TTL)
+        .ok_or_else(|| FedError::conflict("Invalid pairing timestamp"))
+}
+
+fn require_live_pair(created_at: DateTime<Utc>, now: DateTime<Utc>) -> FedResult<()> {
+    if now >= pair_deadline(created_at)? {
+        return Err(FedError::conflict("Peer pairing request expired"));
     }
+    Ok(())
+}
+
+fn peer_request_from_row(row: &sqlx::sqlite::SqliteRow) -> FedResult<PeerRequestRecord> {
+    let created_at = parse_pair_time(row.try_get("created_at")?)?;
+    let expires_at = pair_deadline(created_at)?;
+    let mut status: String = row.try_get("status")?;
+    if status == "pending" && Utc::now() >= expires_at {
+        status = "expired".into();
+    }
+    Ok(PeerRequestRecord {
+        id: row.try_get("id")?,
+        peer_site_id: row.try_get("peer_site_id")?,
+        peer_site_uuid: row.try_get("peer_site_uuid")?,
+        peer_spiffe_id: row.try_get("peer_spiffe_id")?,
+        peer_trust_domain: row.try_get("peer_trust_domain")?,
+        peer_public_key_b64: row.try_get("peer_public_key_b64")?,
+        peer_endpoint: row.try_get("peer_endpoint")?,
+        peer_description: row.try_get("peer_description")?,
+        pair_nonce: row.try_get("pair_nonce")?,
+        direction: row.try_get("direction")?,
+        status,
+        decided_by: row.try_get("decided_by")?,
+        decided_at: row.try_get("decided_at")?,
+        created_at,
+        expires_at,
+        remote_request_id: None,
+    })
 }
 
 impl FederationEngine {
@@ -2044,10 +2077,11 @@ impl FederationEngine {
         let uuid_str = payload.site_uuid.to_string();
         let nonce_str = payload.pair_nonce.to_string();
         let features_json = to_json(&payload.features)?;
-        let now = Utc::now();
-        let now_iso = now.to_rfc3339();
-
         let mut tx = self.db.begin_write().await?;
+        let now = Utc::now();
+        // Clock skew must never extend the receiving site's approval window.
+        let created_at = payload.issued_at.min(now);
+        require_live_pair(created_at, now)?;
 
         // Check pair_nonce uniqueness across prior inbound requests for this peer.
         let nonce_used: i64 = sqlx::query_scalar(
@@ -2096,7 +2130,7 @@ impl FederationEngine {
         } else {
             None
         };
-        let decided_at = auto_accepted.then(|| now_iso.clone());
+        let decided_at = auto_accepted.then(|| now.to_rfc3339());
 
         if auto_accepted {
             if !already_pinned_match {
@@ -2145,7 +2179,7 @@ impl FederationEngine {
         .bind(status)
         .bind(decided_by.as_deref())
         .bind(decided_at.as_deref())
-        .bind(&now_iso)
+        .bind(created_at.to_rfc3339())
         .execute(&mut *tx)
         .await?;
 
@@ -2165,7 +2199,9 @@ impl FederationEngine {
             status: status.to_owned(),
             decided_by,
             decided_at,
-            created_at: now_iso,
+            created_at,
+            expires_at: pair_deadline(created_at)?,
+            remote_request_id: None,
         })
     }
 
@@ -2174,34 +2210,35 @@ impl FederationEngine {
         &self,
         status_filter: Option<&str>,
     ) -> FedResult<Vec<PeerRequestRecord>> {
-        let rows = if let Some(status) = status_filter {
-            sqlx::query(
-                "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
-                        peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
-                        direction, status, decided_by, decided_at, created_at
-                 FROM peer_requests
-                 WHERE site_id = $1 AND status = $2
-                 ORDER BY created_at ASC",
-            )
-            .bind(self.site_id())
-            .bind(status)
-            .fetch_all(self.db.pool())
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
-                        peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
-                        direction, status, decided_by, decided_at, created_at
-                 FROM peer_requests
-                 WHERE site_id = $1
-                 ORDER BY created_at ASC",
-            )
-            .bind(self.site_id())
-            .fetch_all(self.db.pool())
-            .await?
-        };
+        // Retain expired rows for nonce replay protection. Only pending rows age out.
+        let stored_status = status_filter.map(|s| if s == "expired" { "pending" } else { s });
+        let rows = sqlx::query(
+            "SELECT * FROM peer_requests
+             WHERE site_id = $1 AND ($2 IS NULL OR status = $2)
+             ORDER BY created_at ASC",
+        )
+        .bind(self.site_id())
+        .bind(stored_status)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut records = rows
+            .iter()
+            .map(peer_request_from_row)
+            .collect::<FedResult<Vec<_>>>()?;
+        if let Some(filter) = status_filter {
+            records.retain(|r| r.status == filter);
+        }
+        Ok(records)
+    }
 
-        Ok(rows.iter().map(peer_request_from_row).collect())
+    pub async fn peer_request(&self, request_id: &str) -> FedResult<PeerRequestRecord> {
+        let row = sqlx::query("SELECT * FROM peer_requests WHERE site_id = $1 AND id = $2")
+            .bind(self.site_id())
+            .bind(request_id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .ok_or_else(|| FedError::NotFound(format!("Peer request '{request_id}' not found")))?;
+        peer_request_from_row(&row)
     }
 
     /// Approve or reject a pending peer pairing request from the local console control socket.
@@ -2214,10 +2251,7 @@ impl FederationEngine {
         let mut tx = self.db.begin_write().await?;
 
         let row = sqlx::query(
-            "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
-                    peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
-                    direction, status, decided_by, decided_at, created_at, peer_features_json
-             FROM peer_requests
+            "SELECT * FROM peer_requests
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -2226,19 +2260,26 @@ impl FederationEngine {
         .await?
         .ok_or_else(|| FedError::NotFound(format!("Peer request '{request_id}' not found")))?;
 
-        let mut record = peer_request_from_row(&row);
+        let mut record = peer_request_from_row(&row)?;
+        if record.direction != "inbound" {
+            return Err(FedError::conflict(
+                "Only the receiving site can decide a pairing request",
+            ));
+        }
         if record.status != "pending" {
             return Err(FedError::conflict(format!(
                 "Peer request '{request_id}' is already '{}'",
                 record.status
             )));
         }
-        let features_raw: String = row.get(14);
+        let features_raw: String = row.try_get("peer_features_json")?;
         let features: SiteFeatures = serde_json::from_str(&features_raw).unwrap_or_default();
 
         let new_status = if approved { "approved" } else { "rejected" };
         let decided_by = "console".to_owned();
-        let decided_at = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        require_live_pair(record.created_at, now)?;
+        let decided_at = now.to_rfc3339();
 
         if approved {
             let parsed_uuid = Uuid::parse_str(&record.peer_site_uuid).ok();
@@ -2292,53 +2333,62 @@ impl FederationEngine {
         record.decided_by = Some(decided_by);
         record.decided_at = Some(decided_at);
 
-        if record.direction == "inbound"
-            && !record.peer_endpoint.trim().is_empty()
-            && let Ok(pair_nonce) = Uuid::parse_str(&record.pair_nonce)
-        {
-            let (local_spiffe_id, local_td) = match &self.config.spiffe_svid {
-                Some(svid) => {
-                    let id = svid.current_spiffe_id();
-                    (
-                        Some(id.as_str().to_owned()),
-                        Some(id.trust_domain().to_owned()),
-                    )
-                }
-                None => (None, None),
-            };
-            let ack_payload = PeerPairAckPayload {
-                peer_site_id: record.peer_site_id.clone(),
-                site_id: self.site_id().to_owned(),
-                site_uuid: self.identity.site_uuid(),
-                endpoint: self.config.endpoint.clone(),
-                public_key_b64: self.identity.public_key_b64(),
-                spiffe_id: local_spiffe_id,
-                trust_domain: local_td,
-                pair_nonce,
-                approved,
-                responder_entry: approved.then(|| self.local_site_entry()),
-            };
-            if let Ok(signed_ack) = self.identity.sign_peer_pair_ack(ack_payload)
-                && let Ok(client) = self.http_client_for_pairing_target(
-                    &record.peer_site_id,
-                    record.peer_trust_domain.as_deref(),
-                    &record.peer_endpoint,
-                )
-            {
-                let ack_url = format!(
-                    "{}/fed/v1/peer/pair/ack",
-                    record.peer_endpoint.trim_end_matches('/')
-                );
-                let _ = client
-                    .post(&ack_url)
-                    .header("x-chobits-peer-site", self.site_id())
-                    .json(&signed_ack)
-                    .send()
-                    .await;
-            }
-        }
-
+        self.send_pair_decision(&record, approved).await?;
         Ok(record)
+    }
+
+    async fn send_pair_decision(
+        &self,
+        record: &PeerRequestRecord,
+        approved: bool,
+    ) -> FedResult<()> {
+        let pair_nonce = Uuid::parse_str(&record.pair_nonce)
+            .map_err(|_| FedError::conflict("Invalid pairing nonce"))?;
+        let (local_spiffe_id, local_td) = match &self.config.spiffe_svid {
+            Some(svid) => {
+                let id = svid.current_spiffe_id();
+                (
+                    Some(id.as_str().to_owned()),
+                    Some(id.trust_domain().to_owned()),
+                )
+            }
+            None => (None, None),
+        };
+        let ack_payload = PeerPairAckPayload {
+            peer_site_id: record.peer_site_id.clone(),
+            site_id: self.site_id().to_owned(),
+            site_uuid: self.identity.site_uuid(),
+            endpoint: self.config.endpoint.clone(),
+            public_key_b64: self.identity.public_key_b64(),
+            spiffe_id: local_spiffe_id,
+            trust_domain: local_td,
+            pair_nonce,
+            approved,
+            responder_entry: approved.then(|| self.local_site_entry()),
+        };
+        let signed_ack = self
+            .identity
+            .sign_peer_pair_ack(ack_payload)
+            .map_err(FedError::Internal)?;
+        let client = self.http_client_for_pairing_target(
+            &record.peer_site_id,
+            record.peer_trust_domain.as_deref(),
+            &record.peer_endpoint,
+        )?;
+        let ack_url = format!(
+            "{}/fed/v1/peer/pair/ack",
+            record.peer_endpoint.trim_end_matches('/')
+        );
+        client.post(ack_url)
+                .header("x-chobits-peer-site", self.site_id())
+                .json(&signed_ack)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| FedError::Unavailable(format!(
+                    "Decision saved locally but peer acknowledgment failed ({e}). Initiate a new pairing."
+                )))?;
+        Ok(())
     }
 
     /// Verify and apply a raw JSON `SignedPeerPairAck` (`POST /fed/v1/peer/pair/ack`, §3.1).
@@ -2413,7 +2463,7 @@ impl FederationEngine {
         let mut tx = self.db.begin_write().await?;
 
         let req_row = sqlx::query(
-            "SELECT id, peer_public_key_b64, peer_site_uuid, peer_trust_domain
+            "SELECT id, peer_public_key_b64, peer_site_uuid, peer_trust_domain, created_at
              FROM peer_requests
              WHERE site_id = $1 AND peer_site_id = $2 AND pair_nonce = $3
                AND direction = 'outbound' AND status = 'pending'
@@ -2431,7 +2481,12 @@ impl FederationEngine {
             ))
         })?;
 
+        let now = Utc::now();
+        require_live_pair(parse_pair_time(req_row.try_get(4)?)?, now)?;
         let req_id: String = req_row.get(0);
+        if req_row.get::<String, _>(2) != ack.site_uuid.to_string() {
+            return Err(FedError::conflict("PeerPairAck site UUID mismatch"));
+        }
         let expected_pk: String = req_row.get(1);
         let expected_td: Option<String> = req_row.get(3);
         if expected_pk != ack.public_key_b64 {
@@ -2449,7 +2504,7 @@ impl FederationEngine {
         }
 
         let new_status = if ack.approved { "approved" } else { "rejected" };
-        let decided_at = Utc::now().to_rfc3339();
+        let decided_at = now.to_rfc3339();
         sqlx::query(
             "UPDATE peer_requests
              SET status = $3, decided_by = $4, decided_at = $5
@@ -2508,7 +2563,7 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Initiate outbound peer pairing against `peer_endpoint` over SPIFFE mTLS (console / declarative bootstrap, §3.1).
+    /// Initiate outbound peer pairing against `peer_endpoint` over SPIFFE mTLS (console, §3.1).
     pub async fn initiate_peer_pairing(
         &self,
         peer_endpoint: &str,
@@ -2625,7 +2680,9 @@ impl FederationEngine {
         if local_features.protocol_version.is_none() {
             local_features.protocol_version = Some(crate::federation::types::PROTOCOL_VERSION);
         }
+        let issued_at = Utc::now();
         let payload = PeerPairRequestPayload {
+            issued_at,
             site_id: self.site_id().to_owned(),
             site_uuid: self.identity.site_uuid(),
             endpoint: self.config.endpoint.clone(),
@@ -2643,7 +2700,6 @@ impl FederationEngine {
 
         // Insert outbound pending request BEFORE sending so an immediate async /peer/pair/ack correlates.
         let id = Uuid::new_v4().to_string();
-        let now_iso = Utc::now().to_rfc3339();
         let peer_uuid_str = peer_uuid.to_string();
         let features_json = to_json(&peer_features)?;
         sqlx::query(
@@ -2664,7 +2720,7 @@ impl FederationEngine {
         .bind(&peer_description)
         .bind(&features_json)
         .bind(&nonce_str)
-        .bind(&now_iso)
+        .bind(issued_at.to_rfc3339())
         .execute(self.db.pool())
         .await?;
 
@@ -2699,7 +2755,7 @@ impl FederationEngine {
                 .execute(self.db.pool())
                 .await;
             return Err(FedError::conflict(format!(
-                "Peer {peer_site_id} rejected pairing due to identity/key conflict"
+                "Peer {peer_site_id} rejected the pairing request (conflict or expired request)"
             )));
         }
         if !resp.status().is_success() {
@@ -2728,13 +2784,23 @@ impl FederationEngine {
             })
             .unwrap_or(false);
 
-        let mut status = "pending".to_owned();
-        let mut decided_by = None;
-        let mut decided_at = None;
-
         if approved {
-            let decided_ts = Utc::now().to_rfc3339();
             let mut tx = self.db.begin_write().await?;
+            let now = Utc::now();
+            require_live_pair(issued_at, now)?;
+            let updated = sqlx::query(
+                "UPDATE peer_requests SET status = 'approved', decided_by = $2, decided_at = $3
+                 WHERE id = $1 AND status = 'pending'",
+            )
+            .bind(&id)
+            .bind(&peer_site_id)
+            .bind(now.to_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 0 {
+                tx.rollback().await?;
+                return self.peer_request(&id).await;
+            }
             self.pin_and_verify_remote_site_tx(
                 &mut *tx,
                 &peer_site_id,
@@ -2757,38 +2823,16 @@ impl FederationEngine {
                 },
             )
             .await?;
-            sqlx::query(
-                "UPDATE peer_requests
-                 SET status = 'approved', decided_by = $2, decided_at = $3
-                 WHERE id = $1",
-            )
-            .bind(&id)
-            .bind(&peer_site_id)
-            .bind(&decided_ts)
-            .execute(&mut *tx)
-            .await?;
             tx.commit().await?;
-            status = "approved".to_owned();
-            decided_by = Some(peer_site_id.clone());
-            decided_at = Some(decided_ts);
         }
 
-        Ok(PeerRequestRecord {
-            id,
-            peer_site_id,
-            peer_site_uuid: peer_uuid_str,
-            peer_spiffe_id,
-            peer_trust_domain: peer_td,
-            peer_public_key_b64: peer_pk,
-            peer_endpoint: endpoint,
-            peer_description,
-            pair_nonce: nonce_str,
-            direction: "outbound".to_owned(),
-            status,
-            decided_by,
-            decided_at,
-            created_at: now_iso,
-        })
+        // The signed acknowledgment can race the initial HTTP response.
+        let mut record = self.peer_request(&id).await?;
+        record.remote_request_id = resp_val
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok());
+        Ok(record)
     }
 
     /// Upsert a site directory entry during verified pairing (allowed to set pinned site metadata).
@@ -2845,122 +2889,6 @@ fn row_to_agent_policy(row: &sqlx::sqlite::SqliteRow) -> FedResult<AgentPolicyRu
         sharable: row.get::<i64, _>(5) != 0,
         unmatched_action: row.get(6),
     })
-}
-
-impl FederationEngine {
-    /// Reconcile declarative `spiffe.peers` bootstrap endpoints and unpinned directory sites
-    /// matching `spiffe.auto_accept_peers`. Returns `true` when all targets are already pinned.
-    pub(crate) async fn reconcile_declarative_peers_once(&self) -> bool {
-        let mut targets: Vec<String> = self
-            .config
-            .bootstrap_peers
-            .iter()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        if !self.config.auto_accept_peers.is_empty()
-            && let Ok(rows) = sqlx::query(
-                "SELECT d.remote_site_id, d.endpoint, d.trust_domain
-                 FROM directory_sites d
-                 LEFT JOIN site_pins p
-                   ON p.site_id = $1 AND p.remote_site_id = d.remote_site_id
-                 WHERE d.site_id = $1 AND d.remote_site_id != $1 AND p.remote_site_id IS NULL",
-            )
-            .bind(self.site_id())
-            .fetch_all(self.db.pool())
-            .await
-        {
-            for r in rows {
-                let sid: String = r.get(0);
-                let ep: String = r.get(1);
-                let td: Option<String> = r.get(2);
-                let ep_clean = ep.trim().trim_end_matches('/').to_owned();
-                if ep_clean.is_empty() {
-                    continue;
-                }
-                let synthetic_spiffe = td
-                    .as_deref()
-                    .map(|t| format!("spiffe://{t}/site/{sid}"));
-                if self.matches_auto_accept(
-                    &sid,
-                    synthetic_spiffe.as_deref(),
-                    synthetic_spiffe.is_some(),
-                ) && !targets.contains(&ep_clean)
-                {
-                    targets.push(ep_clean);
-                }
-            }
-        }
-
-        if targets.is_empty() {
-            return true;
-        }
-
-        let pinned_endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT LOWER(RTRIM(d.endpoint, '/'))
-             FROM directory_sites d
-             JOIN site_pins p
-               ON p.site_id = $1 AND p.remote_site_id = d.remote_site_id
-             WHERE d.site_id = $1 AND d.remote_site_id != $1",
-        )
-        .bind(self.site_id())
-        .fetch_all(self.db.pool())
-        .await
-        .unwrap_or_default();
-
-        let mut all_ok = true;
-        for endpoint in targets {
-            if pinned_endpoints.contains(&endpoint.to_ascii_lowercase()) {
-                continue;
-            }
-            let has_pending: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM peer_requests
-                 WHERE site_id = $1 AND LOWER(RTRIM(peer_endpoint, '/')) = $2
-                   AND direction = 'outbound' AND status = 'pending'
-                 LIMIT 1",
-            )
-            .bind(self.site_id())
-            .bind(endpoint.to_ascii_lowercase())
-            .fetch_optional(self.db.pool())
-            .await
-            .ok()
-            .flatten();
-            if has_pending.is_some() {
-                all_ok = false;
-                continue;
-            }
-            match self.initiate_peer_pairing(&endpoint).await {
-                Ok(rec) if rec.status == "approved" => {
-                    tracing::info!(
-                        site = self.site_id(),
-                        peer_site = %rec.peer_site_id,
-                        endpoint = %endpoint,
-                        "Declarative SPIFFE peer bootstrap paired cleanly"
-                    );
-                }
-                Ok(rec) => {
-                    all_ok = false;
-                    tracing::info!(
-                        site = self.site_id(),
-                        peer_site = %rec.peer_site_id,
-                        status = %rec.status,
-                        "Declarative SPIFFE peer bootstrap awaiting remote approval"
-                    );
-                }
-                Err(err) => {
-                    all_ok = false;
-                    tracing::debug!(
-                        site = self.site_id(),
-                        endpoint = %endpoint,
-                        error = %err,
-                        "Declarative SPIFFE peer bootstrap attempt deferred"
-                    );
-                }
-            }
-        }
-        all_ok
-    }
 }
 
 #[cfg(test)]
@@ -3057,6 +2985,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_expires_at_five_minutes_and_cannot_be_revived() {
+        let engine = test_engine("site-a", false, vec![]).await;
+        let peer = SiteIdentity::generate("site-b");
+        let issued_at = Utc::now();
+        let expires = issued_at + chrono::Duration::seconds(300);
+        assert!(require_live_pair(issued_at, expires - chrono::Duration::nanoseconds(1)).is_ok());
+        assert!(require_live_pair(issued_at, expires).is_err());
+
+        let payload = PeerPairRequestPayload {
+            issued_at,
+            site_id: "site-b".into(),
+            site_uuid: peer.site_uuid(),
+            endpoint: "https://127.0.0.1:9999".into(),
+            public_key_b64: peer.public_key_b64(),
+            description: String::new(),
+            features: SiteFeatures::default(),
+            spiffe_id: None,
+            trust_domain: None,
+            pair_nonce: Uuid::new_v4(),
+        };
+        let expired_at = issued_at - PEER_PAIR_TTL;
+        let stale = peer
+            .sign_peer_pair(PeerPairRequestPayload {
+                issued_at: expired_at,
+                ..payload.clone()
+            })
+            .unwrap();
+        let err = engine
+            .receive_peer_pair_request(stale, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expired"));
+        let signed = peer.sign_peer_pair(payload.clone()).unwrap();
+        let request = engine
+            .receive_peer_pair_request(signed.clone(), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(request.expires_at, expires);
+        assert_eq!(request.status, "pending");
+
+        sqlx::query("UPDATE peer_requests SET created_at = $1 WHERE id = $2")
+            .bind(expired_at.to_rfc3339())
+            .bind(&request.id)
+            .execute(engine.db.pool())
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .list_peer_requests(Some("pending"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let expired = engine.list_peer_requests(Some("expired")).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, request.id);
+        assert_eq!(
+            engine.peer_request(&request.id).await.unwrap().status,
+            "expired"
+        );
+        for approve in [true, false] {
+            let err = engine
+                .decide_peer_request(&request.id, approve)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("expired"));
+        }
+        assert!(
+            engine
+                .receive_peer_pair_request(signed, None, None, None)
+                .await
+                .is_err()
+        );
+
+        // A valid late acknowledgment cannot pin the other site either.
+        sqlx::query("UPDATE peer_requests SET direction = 'outbound' WHERE id = $1")
+            .bind(&request.id)
+            .execute(engine.db.pool())
+            .await
+            .unwrap();
+        let ack = peer
+            .sign_peer_pair_ack(PeerPairAckPayload {
+                site_id: payload.site_id,
+                site_uuid: payload.site_uuid,
+                peer_site_id: "site-a".into(),
+                endpoint: payload.endpoint,
+                public_key_b64: payload.public_key_b64,
+                spiffe_id: None,
+                trust_domain: None,
+                pair_nonce: payload.pair_nonce,
+                approved: true,
+                responder_entry: None,
+            })
+            .unwrap();
+        let err = engine
+            .apply_peer_pair_ack(ack, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expired"));
+        assert!(engine.list_pinned_peers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn strict_1to1_pinning_and_signed_pair_validation() {
         let engine = test_engine(
             "site-a",
@@ -3068,6 +3099,7 @@ mod tests {
         let id_b = SiteIdentity::generate("site-b");
         let signed_pair = id_b
             .sign_peer_pair(PeerPairRequestPayload {
+                issued_at: Utc::now(),
                 site_id: "site-b".into(),
                 site_uuid: id_b.site_uuid(),
                 endpoint: "https://127.0.0.1:9999".into(),
@@ -3108,6 +3140,7 @@ mod tests {
         let id_b_rogue = SiteIdentity::generate("site-b");
         let rogue_pair = id_b_rogue
             .sign_peer_pair(PeerPairRequestPayload {
+                issued_at: Utc::now(),
                 site_id: "site-b".into(),
                 site_uuid: id_b_rogue.site_uuid(),
                 endpoint: "https://127.0.0.1:9998".into(),
