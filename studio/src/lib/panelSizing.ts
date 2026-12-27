@@ -109,13 +109,10 @@ export function usePanelSizes() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  useEffect(() => savePanelSizes(sizes), [sizes]);
+
   const commit = useCallback((key: PanelSizeKey, next: number) => {
-    setSizes((prev) => {
-      if (prev[key] === next) return prev;
-      const updated = { ...prev, [key]: next };
-      savePanelSizes(updated);
-      return updated;
-    });
+    setSizes((prev) => prev[key] === next ? prev : { ...prev, [key]: next });
   }, []);
 
   const setPanelSize = useCallback((key: PanelSizeKey, next: number) => {

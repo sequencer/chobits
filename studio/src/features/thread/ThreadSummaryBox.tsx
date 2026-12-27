@@ -60,8 +60,6 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   }, [identities, thread.hostSite, thread.id]);
   const isRefreshing = useMemo(() => isThreadSummaryRefreshing(thread), [thread]);
 
-  useEffect(() => { setIsEditing(false); setPickerOpen(false); }, [thread.id]);
-
   useEffect(() => {
     if (!canTalk || isEditing || isRefreshing || refreshAnchorSeq === null) return;
     const triggerKey = `${thread.id}:${refreshAnchorSeq}`;

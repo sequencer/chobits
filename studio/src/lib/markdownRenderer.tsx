@@ -6,6 +6,7 @@ import {
   memo,
   useContext,
   useMemo,
+  useLayoutEffect,
   useRef,
   type MutableRefObject,
   type ReactNode,
@@ -513,7 +514,9 @@ export const MarkdownBody = memo(function MarkdownBody({
     : undefined;
 
   const callbacksRef = useRef<MarkdownCallbacks>({ onOpenFile, onJumpSeq, onOpenChain, onOpenThreadUri });
-  callbacksRef.current = { onOpenFile, onJumpSeq, onOpenChain, onOpenThreadUri };
+  useLayoutEffect(() => {
+    callbacksRef.current = { onOpenFile, onJumpSeq, onOpenChain, onOpenThreadUri };
+  });
 
   const blobShaKey =
     attachments === undefined

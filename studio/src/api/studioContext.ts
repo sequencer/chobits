@@ -71,7 +71,7 @@ export interface StudioApi {
   startEditWikiPage(projectId: string, slug?: string): void;
   updateWikiDraft(patch: Partial<{ group: string; title: string; body: string }>): void; cancelWikiPageEdit(): void;
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): string | null;
-  deleteProjectWikiPage(projectId: string, slug: string): void; moveThreadToProject(threadId: string, projectId: string | null): void;
+  deleteProjectWikiPage(projectId: string, slug: string): void; moveThreadToProject(threadId: string, projectId: string | null): Promise<{ error?: string }>;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
   createThread(input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
   setThreadStatus(threadId: string, status: Thread['status']): void;
@@ -85,14 +85,13 @@ export interface StudioApi {
   loadOlderThreadPosts(threadId: string): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
   loadThreadPostsIncludingFolded(threadId: string): Promise<{ loaded?: number; error?: string }>;
   loadThreadPostSources(threadId: string, seqs: number[]): Promise<{ loaded?: number; error?: string }>;
-  setViewerThreadSubscribed(threadId: string, subscribed: boolean): void;
-  setAgentTriggerPolicy(threadId: string, address: string, policy: AgentTriggerPolicy | 'unsub'): void;
-  setParticipantRole(threadId: string, address: string, role: ThreadRole): Promise<{ error?: string }>;
+  setViewerThreadSubscribed(threadId: string, subscribed: boolean): Promise<{ error?: string }>;
+  updateParticipant(threadId: string, address: string, change: { triggerPolicy: AgentTriggerPolicy } | { role: ThreadRole }): Promise<{ error?: string }>;
   leaveThread(threadId: string): Promise<{ error?: string }>;
   inviteParticipant(threadId: string, input: { inviteeAddress: string; role: ThreadRole; confirmFullHistoryDisclosure: boolean }): Promise<{ invitation?: ThreadInvitation; error?: string }>;
   decideInvitation(threadId: string, invitationId: string, decision: 'accept' | 'decline'): Promise<{ invitation?: ThreadInvitation; error?: string }>;
   withdrawInvitation(threadId: string, invitationId: string): Promise<{ error?: string }>;
-  unsubscribeParticipant(threadId: string, address: string): void;
+  removeParticipant(threadId: string, address: string): Promise<{ error?: string }>;
   setComposerDraft(threadId: string, draft: string): void; insertTextIntoComposer(threadId: string, snippet: string): void;
   addComposerAttachment(threadId: string, attachment: Attachment): void; removeComposerAttachment(threadId: string, uri: string): void;
   setReplyTarget(threadId: string, target: ReplyTarget | null): void;

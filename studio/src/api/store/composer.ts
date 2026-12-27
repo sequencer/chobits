@@ -1,0 +1,241 @@
+import type { PendingThreadSubmission, ThreadEventItem, ThreadPostItem } from '../../types/models';
+import { formatStructuredQuoteBlock } from '../../lib/threadStream';
+import { formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
+import { isRemoteThread } from '../../lib/studioRouter';
+import { computeWakePlan, extractMentions } from '../wakePlan';
+import { tStore } from '../../i18n/storeMessages';
+import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
+import {
+  buildCreatePostWirePayloadHelper, errMessage, getMaxSeq, makeEventItem, markPostsReadForViewer, mergeThreadPreservingLiveRuns,
+  nowTime, shortHex,
+} from '../studioHelpers';
+import * as api from '../httpClient';
+import type { StudioApi } from '../studioContext';
+import type { ReadState, ActionServices } from './services';
+
+type Dependencies = Pick<ActionServices,
+  | 'loc' | 'handleMutationFailure' | 'updateDrafts' | 'readDraft' | 'mapThread' | 'setThreads'
+  | 'setComposerAttachmentsByThread' | 'setReplyTargetByThread' | 'setComposerQuotesByThread'
+  | 'setComposerQuoteModeByThread' | 'setSkippedWakeByThread' | 'setExecutionHolds'
+> & ReadState<
+  | 'composerAttachmentsByThread' | 'composerQuoteModeByThread' | 'composerQuotesByThread'
+  | 'getThreadAccess' | 'identities' | 'replyTargetByThread' | 'skippedWakeByThread' | 'threadsById'
+  | 'viewer'
+>;
+
+export function createComposerActions({
+  read, loc, handleMutationFailure, updateDrafts, readDraft, mapThread, setThreads,
+  setComposerAttachmentsByThread, setReplyTargetByThread, setComposerQuotesByThread,
+  setComposerQuoteModeByThread, setSkippedWakeByThread, setExecutionHolds,
+}: Dependencies) {
+  return {
+    setComposerDraft(threadId, draft) {
+      const nextVal = prettifyComposerText(draft);
+      updateDrafts((prev) => (prev[threadId] === nextVal ? prev : { ...prev, [threadId]: nextVal }));
+    },
+    insertTextIntoComposer(threadId, snippet) {
+      if (!snippet) return;
+      updateDrafts((prev) => {
+        const cur = prev[threadId] ?? '';
+        const clean = prettifyComposerText(snippet);
+        const sep = cur.length === 0 || /[\s\n]$/.test(cur) ? '' : ' ';
+        return { ...prev, [threadId]: prettifyComposerText(`${cur}${sep}${clean}`) };
+      });
+    },
+    addComposerAttachment(threadId, attachment) {
+      setComposerAttachmentsByThread((prev) => {
+        const existing = prev[threadId] ?? [];
+        return existing.some((a) => a.uri === attachment.uri) ? prev : { ...prev, [threadId]: [...existing, attachment] };
+      });
+    },
+    removeComposerAttachment(threadId, uri) {
+      setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((a) => a.uri !== uri) }));
+    },
+    setReplyTarget(threadId, target) {
+      const normalized = target ? { ...target, pingAuthor: target.pingAuthor ?? target.author !== read().viewer } : null;
+      setReplyTargetByThread((prev) => ({ ...prev, [threadId]: normalized }));
+      if (normalized) setComposerQuotesByThread((prev) => ((prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev));
+    },
+    addComposerQuote(threadId, item, inlineFormattedBlock) {
+      const cleanExcerpt = item.excerpt.trim();
+      if (!cleanExcerpt) return;
+      const mode = read().composerQuoteModeByThread[threadId] ?? 'stacked';
+      setReplyTargetByThread((p) => (p[threadId] ? { ...p, [threadId]: null } : p));
+      const id = `q-${item.seq}-${shortHex(4)}`;
+      setComposerQuotesByThread((p) => { const ex = p[threadId] ?? []; return ex.some((q) => q.seq === item.seq && q.excerpt === cleanExcerpt) ? p : { ...p, [threadId]: [...ex, { id, seq: item.seq, author: item.author, excerpt: cleanExcerpt }] }; });
+      if (mode === 'inline') {
+        const block = inlineFormattedBlock ?? `${formatStructuredQuoteBlock(item)}\n\n`;
+        updateDrafts((p) => { const c = p[threadId] ?? ''; return { ...p, [threadId]: `${c}${c.length === 0 || /\n\n$/.test(c) ? '' : /\n$/.test(c) ? '\n' : '\n\n'}${block}` }; });
+      }
+    },
+    removeComposerQuote(threadId, quoteId) { setComposerQuotesByThread((p) => ({ ...p, [threadId]: (p[threadId] ?? []).filter((q) => q.id !== quoteId) })); },
+    clearComposerQuotes(threadId) { setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] })); },
+    setComposerQuoteMode(threadId, mode, formatBlock) {
+      setComposerQuoteModeByThread((p) => ({ ...p, [threadId]: mode }));
+      const pending = mode === 'inline' ? (read().composerQuotesByThread[threadId] ?? []) : [];
+      if (pending.length > 0) {
+        updateDrafts((p) => {
+          let cur = p[threadId] ?? '';
+          for (const q of pending) if (!cur.includes(`(#${q.seq})`)) cur = `${cur}${cur.length === 0 || /\n\n$/.test(cur) ? '' : /\n$/.test(cur) ? '\n' : '\n\n'}${formatBlock ? formatBlock(q) : formatStructuredQuoteBlock(q)}\n\n`;
+          return { ...p, [threadId]: cur };
+        });
+      }
+    },
+    toggleSkipWakeTarget(threadId, address) {
+      setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: { ...(prev[threadId] ?? {}), [address]: !prev[threadId]?.[address] } }));
+    },
+    restoreAllWakeTargets(threadId) { setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} })); },
+    submitPost(threadId, override) {
+      const cur = read();
+      const thread = cur.threadsById.get(threadId);
+      if (!thread) return false;
+      const access = cur.getThreadAccess(thread);
+      if (thread.status !== 'open' || !access.canTalk) return false;
+      const isDirect = override !== undefined && typeof override.body === 'string';
+      const forceSilent = Boolean(override?.silent);
+      const pendingQuotes = isDirect ? [] : (cur.composerQuotesByThread[threadId] ?? []);
+      const quoteMode = cur.composerQuoteModeByThread[threadId] ?? 'stacked';
+      const draftInput = isDirect ? override.body!.trim() : (readDraft(threadId) ?? '').trim();
+      const attachments = isDirect ? [] : (cur.composerAttachmentsByThread[threadId] ?? []);
+      if (!draftInput && pendingQuotes.length === 0 && attachments.length === 0) return false;
+
+      const currentLoc = loc();
+      const replyTarget = isDirect ? null : (cur.replyTargetByThread[threadId] ?? null);
+      let rawDraft = draftInput;
+      if (!isDirect && pendingQuotes.length > 0 && quoteMode === 'stacked') {
+        const stacked = pendingQuotes.map((q) => formatStructuredQuoteBlock(q)).join('\n\n');
+        rawDraft = draftInput ? `${stacked}\n\n${draftInput}` : stacked;
+      }
+      const effectiveSkipped: Record<string, boolean> = { ...(isDirect ? undefined : cur.skippedWakeByThread[threadId]) };
+      if (!isDirect && pendingQuotes.length === 0 && replyTarget && replyTarget.author !== cur.viewer) {
+        if (!forceSilent && (replyTarget.pingAuthor ?? true)) {
+          const probe = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
+          if (!probe.agents.some((a) => a.address === replyTarget.author) && !probe.humans.some((h) => h.address === replyTarget.author)) {
+            const handle = formatMentionHandle(replyTarget.author);
+            rawDraft = rawDraft ? `${handle} ${rawDraft}` : handle;
+          }
+        } else effectiveSkipped[replyTarget.author] = true;
+      }
+      const plan = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
+      const mentions = extractMentions(rawDraft, cur.identities);
+      const resolvedInReplyTo = isDirect ? (override.inReplyTo ?? null) : replyTarget ? replyTarget.seq : pendingQuotes[0]?.seq ?? null;
+      const remote = isRemoteThread(thread);
+      const createdAt = nowTime();
+      const skippedAll = Array.from(new Set([
+        ...(forceSilent ? [...plan.agents, ...plan.humans].map((e) => e.address) : [...plan.agents, ...plan.humans].filter((e) => e.skipped).map((e) => e.address)),
+        ...Object.entries(effectiveSkipped).filter(([, s]) => s).map(([a]) => a),
+      ]));
+
+      // Remote threads: NEVER assign a provisional canonical seq; track pending submission cleanly.
+      if (remote) {
+        const pendingOp: PendingThreadSubmission = {
+          id: `pend-${shortHex(8)}`,
+          operationId: `op-${shortHex(12)}`,
+          kind: 'post',
+          author: cur.viewer,
+          inReplyTo: resolvedInReplyTo,
+          body: rawDraft,
+          createdAt,
+          status: 'pending',
+        };
+        mapThread(threadId, (t) => ({
+          ...t,
+          updatedAt: createdAt,
+          pendingSubmissions: [...(t.pendingSubmissions ?? []), pendingOp],
+        }));
+        if (!isDirect) {
+          updateDrafts((p) => ({ ...p, [threadId]: '' })); setComposerAttachmentsByThread((p) => ({ ...p, [threadId]: [] }));
+          setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
+          setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
+        }
+        void api.apiCreatePost(threadId, {
+          ...buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll }, cur.identities),
+          idempotencyKey: api.createIdempotencyKey(),
+        }).then((res) => {
+          const durableOpId = res?.operationId ?? pendingOp.operationId;
+          if (res?.thread?.id) {
+            setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+          } else if (res?.status === 'rejected') {
+            mapThread(threadId, (t) => ({
+              ...t,
+              pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
+                s.id === pendingOp.id
+                  ? { ...s, operationId: durableOpId, status: 'rejected', error: res.error ?? 'Rejected by home site' }
+                  : s,
+              ),
+            }));
+          } else if (res?.status === 'pending' || res?.pending) {
+            mapThread(threadId, (t) => ({
+              ...t,
+              pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
+                s.id === pendingOp.id ? { ...s, operationId: durableOpId, status: 'pending' } : s,
+              ),
+            }));
+          } else {
+            mapThread(threadId, (t) => ({
+              ...t,
+              pendingSubmissions: (t.pendingSubmissions ?? []).filter((s) => s.id !== pendingOp.id && s.operationId !== durableOpId),
+            }));
+            void api.apiGetThread(threadId)
+              .then((detail) => {
+                if (detail?.id) {
+                  setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, detail) : t)));
+                }
+              })
+              .catch(() => {});
+          }
+          if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
+        }).catch((err) => {
+          mapThread(threadId, (t) => ({
+            ...t,
+            pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
+              s.id === pendingOp.id ? { ...s, status: 'rejected', error: errMessage(err) } : s,
+            ),
+          }));
+          handleMutationFailure(err);
+        });
+        return true;
+      }
+
+      const nextSeq = getMaxSeq(thread.items) + 1;
+      const activeHumans = forceSilent ? [] : plan.humans.filter((h) => !h.skipped);
+      const unreadFor: string[] = [];
+      const unhandledMentionFor: string[] = [];
+      const extraEvents: ThreadEventItem[] = [];
+      const nextParticipants = [...thread.participants];
+      const viewerIdx = nextParticipants.findIndex((p) => sameIdentity(p.address, cur.viewer));
+      if (viewerIdx === -1) {
+        nextParticipants.push({ address: cur.viewer, subscribed: true, role: access.role ?? 'talk' });
+        extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evJoinedSubscribed')));
+      }
+      // Never auto-enroll mentioned nonmembers locally.
+      for (const h of activeHumans) {
+        const isMember = nextParticipants.some((p) => sameIdentity(p.address, h.address)) || (access.project ? canViewProjectHelper(access.project, h.address, false) : false);
+        if (!isMember) {
+          if (h.reason === 'mention') extraEvents.push(makeEventItem('system', tStore(currentLoc, 'evCannotNotifyNonMember', { target: formatMentionHandle(h.address) })));
+          continue;
+        }
+        unreadFor.push(h.address);
+        if (h.reason === 'mention') unhandledMentionFor.push(h.address);
+      }
+      if (skippedAll.length > 0) {
+        extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evSkippedWake', { seq: nextSeq, targets: skippedAll.map(formatMentionHandle).join(', ') })));
+      }
+      const newPost: ThreadPostItem = { type: 'post', seq: nextSeq, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: resolvedInReplyTo, body: rawDraft, mentions, attachments, triggeredRuns: [], unreadFor, unhandledMentionFor };
+      mapThread(threadId, (t) => ({
+        ...t, updatedAt: createdAt, participants: nextParticipants,
+        items: [...markPostsReadForViewer(t.items, cur.viewer).map((item) => (item.type === 'post' && item.unhandledMentionFor?.includes(cur.viewer) ? { ...item, unhandledMentionFor: item.unhandledMentionFor.filter((a) => a !== cur.viewer) } : item)), newPost, ...extraEvents],
+      }));
+      if (!isDirect) {
+        updateDrafts((p) => ({ ...p, [threadId]: '' })); setComposerAttachmentsByThread((p) => ({ ...p, [threadId]: [] }));
+        setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
+        setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
+      }
+      void api.apiCreatePost(threadId, buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll }, cur.identities)).then((res) => {
+        if (res?.thread?.id) setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+        if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
+      }).catch((err) => handleMutationFailure(err));
+      return true;
+    },
+  } satisfies Partial<StudioApi>;
+}

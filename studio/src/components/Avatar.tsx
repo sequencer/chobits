@@ -2,6 +2,7 @@ import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { useOptionalI18n } from '../i18n';
+import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
 
@@ -47,11 +48,12 @@ export const Avatar = memo(function Avatar({
     !cleanAddr.startsWith('project:') &&
     !address.startsWith('project:');
 
-  const { resolvedAddress, kind, isPopoverOpen } = useStudioSelector((s) => {
+  const { resolvedAddress, kind, harness, isPopoverOpen } = useStudioSelector((s) => {
     const identity = isDeleted ? undefined : (s.getIdentity(cleanAddr) ?? s.getIdentity(address));
     return {
       resolvedAddress: identity?.address || cleanAddr || address,
-      kind: identity?.kind === 'agent' ? 'agent' : 'human',
+      kind: identity?.kind ?? 'human',
+      harness: identity?.kind === 'agent' ? identity.harness : undefined,
       isPopoverOpen: canOpenPopover && s.identityPopover?.address === cleanAddr,
     };
   }, shallowEqual);
@@ -59,7 +61,7 @@ export const Avatar = memo(function Avatar({
   const i18n = useOptionalI18n();
 
   const px = SIZE_PX[size];
-  const src = getAvatarSvgDataUri(resolvedAddress);
+  const src = getHarnessLogo(harness) ?? getAvatarSvgDataUri(resolvedAddress);
   const interactive = hasCustomClick || canOpenPopover;
 
   const cls = [

@@ -172,9 +172,14 @@ function StudioWorkspaceShell(): JSX.Element {
   const { sizes, viewportWidth, setPanelSize } = usePanelSizes();
   const isMobile = isMobileViewport(viewportWidth);
   const isPhone = isPhoneViewport(viewportWidth);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [mobileAuxRightOpen, setMobileAuxRightOpen] = useState(false);
-  const [dashboardNavExpanded, setDashboardNavExpanded] = useState(false);
+  const [panel, setPanel] = useState<{
+    kind: 'navigation' | 'members' | 'dashboard';
+    closingRight?: boolean;
+    view: typeof centerView;
+    project: typeof activeProjectId;
+    thread: string;
+  } | null>(null);
+  const panelRoute = { view: centerView, project: activeProjectId, thread: activeThreadId };
 
   const isUncategorizedOverview =
     centerView === 'project' && isUncategorizedProjectId(activeProjectId);
@@ -184,6 +189,21 @@ function StudioWorkspaceShell(): JSX.Element {
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
   const hasAuxRightTarget = (centerView === 'project' || isProjectWikiView) && Boolean(activeProject);
   const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
+  const modalOpen = directoryOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || cronjobModalOpen;
+  // Discard transient panels when their route or available space changes.
+  if (panel && (
+    panel.view !== centerView || panel.project !== activeProjectId || panel.thread !== activeThreadId ||
+    (panel.kind === 'dashboard' ? isMobile : !isMobile) ||
+    (panel.kind === 'navigation' && (modalOpen || (hasThreadRightOpen && !panel.closingRight)))
+  )) {
+    setPanel(null);
+  } else if (panel?.closingRight && !hasThreadRightOpen) {
+    // The workspace publishes the right panel change after the local click update.
+    setPanel({ ...panel, closingRight: false });
+  }
+  const mobileNavOpen = panel?.kind === 'navigation';
+  const mobileAuxRightOpen = panel?.kind === 'members';
+  const dashboardNavExpanded = panel?.kind === 'dashboard';
   const isMobileRightOpen = isThreadView ? hasThreadRightOpen : hasAuxRightTarget && mobileAuxRightOpen;
   const hasRightPane = hasThreadRightOpen || (hasAuxRightTarget && (!isMobile || mobileAuxRightOpen));
   const hasRightEditor = isThreadView && rightPanelOpen && rightPanelMode === 'editor';
@@ -192,59 +212,27 @@ function StudioWorkspaceShell(): JSX.Element {
   const hasEditorFiles = hasRightEditor && fileBrowserOpen;
 
   const closeMobilePanels = useCallback(() => {
-    setMobileNavOpen(false);
-    setMobileAuxRightOpen(false);
+    setPanel(null);
     if (isMobile && isThreadView && activeThread && rightPanelOpen) {
       toggleRightPanelMode(rightPanelMode, activeThread.id);
     }
   }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, toggleRightPanelMode]);
 
-  useEffect(() => {
-    setMobileNavOpen(false);
-    setMobileAuxRightOpen(false);
-    setDashboardNavExpanded(false);
-  }, [centerView, activeProjectId, activeThreadId]);
-
   const prevIsMobileRef = useRef(isMobile);
   useEffect(() => {
     const crossedToMobile = !prevIsMobileRef.current && isMobile;
     prevIsMobileRef.current = isMobile;
-    if (!isMobile) {
-      setMobileNavOpen(false);
-      setMobileAuxRightOpen(false);
-    } else if (crossedToMobile && isThreadView && activeThread && rightPanelOpen) {
+    if (crossedToMobile && isThreadView && activeThread && rightPanelOpen) {
       toggleRightPanelMode(rightPanelMode, activeThread.id);
     }
   }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, toggleRightPanelMode]);
 
   useEffect(() => {
-    if (isMobile && isMobileRightOpen) setMobileNavOpen(false);
-  }, [isMobile, isMobileRightOpen]);
-
-  useEffect(() => {
-    if (
-      isMobile &&
-      (directoryOpen ||
-        newThreadModalOpen ||
-        newProjectModalOpen ||
-        spawnAgentModalOpen ||
-        cronjobModalOpen)
-    ) {
-      setMobileNavOpen(false);
-    }
-  }, [
-    cronjobModalOpen,
-    directoryOpen,
-    isMobile,
-    newProjectModalOpen,
-    newThreadModalOpen,
-    spawnAgentModalOpen,
-  ]);
-
-  useEffect(() => {
     if (!isMobile || (!mobileNavOpen && !isMobileRightOpen)) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeMobilePanels();
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.target instanceof Element && event.target.closest('[aria-modal="true"]')) return;
+      closeMobilePanels();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -340,24 +328,18 @@ function StudioWorkspaceShell(): JSX.Element {
   ) : null;
 
   const handleToggleMobileNav = () => {
-    setMobileNavOpen((open) => {
-      const next = !open;
-      if (next) {
-        setMobileAuxRightOpen(false);
-        if (isThreadView && activeThread && rightPanelOpen) {
-          toggleRightPanelMode(rightPanelMode, activeThread.id);
-        }
-      }
-      return next;
-    });
+    if (!mobileNavOpen && isThreadView && activeThread && rightPanelOpen) {
+      toggleRightPanelMode(rightPanelMode, activeThread.id);
+    }
+    setPanel(mobileNavOpen ? null : { ...panelRoute, kind: 'navigation', closingRight: hasThreadRightOpen });
   };
 
   const handleToggleMobileRight = () => {
-    setMobileNavOpen(false);
     if (isThreadView && activeThread) {
+      setPanel(null);
       toggleRightPanelMode(rightPanelMode, activeThread.id);
     } else if (hasAuxRightTarget) {
-      setMobileAuxRightOpen((open) => !open);
+      setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'members' });
     }
   };
 
@@ -404,10 +386,10 @@ function StudioWorkspaceShell(): JSX.Element {
           ) : (
             <LeftSidebar
               collapsed={isLeftRail}
-              onExpand={() => setDashboardNavExpanded(true)}
+              onExpand={() => setPanel({ ...panelRoute, kind: 'dashboard' })}
               onCollapse={
                 isDashboardView && !isMobile && dashboardNavExpanded
-                  ? () => setDashboardNavExpanded(false)
+                  ? () => setPanel(null)
                   : undefined
               }
               resizeHandle={isLeftRail ? undefined : leftResizeHandle}
@@ -443,7 +425,7 @@ function StudioWorkspaceShell(): JSX.Element {
                           {threadFocusSeq === null && (
                             <div className="cb-main-thread-chromes">
                               <ThreadHeader thread={activeThread} />
-                              <ThreadSummaryBox thread={activeThread} />
+                              <ThreadSummaryBox key={activeThread.id} thread={activeThread} />
                             </div>
                           )}
                           <ThreadTimeline thread={activeThread} />
@@ -459,7 +441,7 @@ function StudioWorkspaceShell(): JSX.Element {
                       )}
                     </div>
                   </div>
-                  {activeThread && <Composer thread={activeThread} />}
+                  {activeThread && <Composer key={activeThread.id} thread={activeThread} />}
                 </div>
               )}
             </Suspense>
@@ -471,7 +453,7 @@ function StudioWorkspaceShell(): JSX.Element {
               {mobileSheetBar}
               <div className="gl-right-scroll">
                 <Suspense fallback={null}>
-                  <ProjectMembersSidebar project={activeProject} />
+                  <ProjectMembersSidebar key={activeProject.id} project={activeProject} />
                 </Suspense>
               </div>
             </aside>
@@ -496,6 +478,7 @@ function StudioWorkspaceShell(): JSX.Element {
               <Suspense fallback={null}>
                 {rightPanelMode === 'editor' ? (
                   <StudioEditorPane
+                    key={activeThread.id}
                     thread={activeThread}
                     fileBrowserWidth={sizes.fileBrowserWidth}
                     rightPaneWidth={effectiveRightPaneWidth}
@@ -503,6 +486,7 @@ function StudioWorkspaceShell(): JSX.Element {
                   />
                 ) : rightPanelMode === 'devtools' ? (
                   <DevtoolsSidebar
+                    key={activeThread.id}
                     thread={activeThread}
                     detailHeight={sizes.devtoolsDetailHeight}
                     onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
@@ -513,7 +497,7 @@ function StudioWorkspaceShell(): JSX.Element {
                   </div>
                 ) : (
                   <div className="gl-right-scroll">
-                    <ThreadInfoSidebar thread={activeThread} />
+                    <ThreadInfoSidebar key={activeThread.id} thread={activeThread} />
                   </div>
                 )}
               </Suspense>

@@ -81,7 +81,10 @@ export const LanguagePicker = memo(function LanguagePicker({
     <button
       type="button" className="cb-status-trigger" title={t('langPickerTitle')}
       aria-expanded={open} aria-haspopup="dialog" aria-label={`${name} (${t('langPickerTitle')})`}
-      onClick={() => setOpen((p) => { if (!p) { setQuery(''); setActive(0); } return !p; })}
+      onClick={() => {
+        if (!open) { setQuery(''); setActive(0); }
+        setOpen(!open);
+      }}
     >
       {name}
     </button>

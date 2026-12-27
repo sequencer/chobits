@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type JSX, type KeyboardEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX, type KeyboardEvent, type RefObject } from 'react';
 import { completeWordPrediction } from '../api/httpClient';
 import {
-  WordCompletionController, settleProvisionalSpaceOnInput,
+  WordCompletionController, extractWordCompletionQuery, settleProvisionalSpaceOnInput,
   type ProvisionalSpaceState, type WordCompleteFetcher,
 } from '../lib/wordCompletion';
 
@@ -35,24 +35,20 @@ const defaultFetcher: WordCompleteFetcher = async (before, prefix) =>
 export function useGhostWordCompletion({
   text, viewerScope, textareaRef, disabled = false, onApplyText, customFetcher,
 }: UseGhostWordCompletionOptions): GhostWordCompletionBinding {
-  const [, setRevision] = useState(0);
   const [selection, setSelection] = useState({ start: text.length, end: text.length });
   const [focused, setFocused] = useState(false);
   const [composing, setComposing] = useState(false);
 
   const mirrorRef = useRef<HTMLDivElement | null>(null);
   const provisionalRef = useRef<ProvisionalSpaceState | null>(null);
-  const fetcherRef = useRef<WordCompleteFetcher>(customFetcher ?? defaultFetcher);
-  fetcherRef.current = customFetcher ?? defaultFetcher;
-
-  const controllerRef = useRef<WordCompletionController | null>(null);
-  if (!controllerRef.current) {
-    controllerRef.current = new WordCompletionController(
-      (before, prefix) => fetcherRef.current(before, prefix),
-      () => setRevision((n) => n + 1),
-    );
-  }
-  useEffect(() => { controllerRef.current?.setScope(viewerScope); }, [viewerScope]);
+  const controller = useMemo(() => {
+    const instance = new WordCompletionController(defaultFetcher);
+    instance.setScope(viewerScope);
+    return instance;
+  }, [viewerScope]);
+  useLayoutEffect(() => {
+    controller.setFetcher(customFetcher ?? defaultFetcher);
+  }, [controller, customFetcher]);
 
   const syncSelectionFromDom = useCallback(() => {
     const el = textareaRef.current;
@@ -71,9 +67,15 @@ export function useGhostWordCompletion({
 
   const hasRangeSelection = selection.start !== selection.end;
   const clampedCursor = Math.max(0, Math.min(selection.start, text.length));
-  const ghostSuffix = disabled || !focused || composing || hasRangeSelection
-    ? null
-    : controllerRef.current.getCompletion(text, clampedCursor);
+  const enabled = !disabled && focused && !composing && !hasRangeSelection;
+  const query = useMemo(() => enabled ? extractWordCompletionQuery(text, clampedCursor) : undefined,
+    [enabled, text, clampedCursor]);
+  const readSuffix = useCallback(() => controller.peek(query), [controller, query]);
+  const ghostSuffix = useSyncExternalStore(controller.subscribe, readSuffix, readSuffix);
+  useEffect(() => {
+    controller.request(query);
+    return () => { controller.request(undefined); };
+  }, [controller, query, ghostSuffix]);
 
   // Sync mirror scroll in RAF only when a ghost completion is visible (zero forced sync layout).
   useEffect(() => {
@@ -120,12 +122,11 @@ export function useGhostWordCompletion({
       e.preventDefault();
       e.stopPropagation();
       provisionalRef.current = null;
-      controllerRef.current?.dismissCurrent(text, clampedCursor);
-      setRevision((n) => n + 1);
+      controller.dismissCurrent(text, clampedCursor);
       return true;
     }
     return false;
-  }, [acceptGhost, clampedCursor, composing, disabled, ghostSuffix, hasRangeSelection, text]);
+  }, [acceptGhost, clampedCursor, composing, controller, disabled, ghostSuffix, hasRangeSelection, text]);
 
   const handleFocus = useCallback(() => {
     setFocused(true);
@@ -136,7 +137,7 @@ export function useGhostWordCompletion({
   const handleBlur = useCallback(() => { setFocused(false); provisionalRef.current = null; }, []);
   const handleCompositionStart = useCallback(() => setComposing(true), []);
   const handleCompositionEnd = useCallback(() => { setComposing(false); syncSelectionFromDom(); }, [syncSelectionFromDom]);
-  const clearGhost = useCallback(() => { provisionalRef.current = null; controllerRef.current?.reset(); setRevision((n) => n + 1); }, []);
+  const clearGhost = useCallback(() => { provisionalRef.current = null; controller.reset(); }, [controller]);
 
   return {
     ghostSuffix, cursor: clampedCursor, mirrorRef, preprocessChange, handleKeyDown,

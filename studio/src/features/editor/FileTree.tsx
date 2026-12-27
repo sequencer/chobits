@@ -87,7 +87,7 @@ export const FloatingContextMenu = memo(function FloatingContextMenu({
   const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
 
   useLayoutEffect(() => {
-    if (!position || !actions.length) return setCoords(null);
+    if (!position || !actions.length) return;
     const w = menuRef.current?.offsetWidth || 220;
     const h = menuRef.current?.offsetHeight || actions.length * 34;
     setCoords({ left: Math.min(position.x, Math.max(8, window.innerWidth - w - 8)), top: Math.min(position.y, Math.max(8, window.innerHeight - h - 8)) });

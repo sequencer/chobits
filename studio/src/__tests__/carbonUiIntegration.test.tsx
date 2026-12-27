@@ -12,6 +12,7 @@ vi.mock('../features/editor/MonacoCompareSurface', () => ({
 
 import { StudioContext, useStudio } from '../api/studioContext';
 import { StudioProvider } from '../api/studioStore';
+import { Avatar } from '../components/Avatar';
 import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { CronjobsPage } from '../features/cronjobs/CronjobsPage';
 import { I18nProvider } from '../i18n';
@@ -55,6 +56,19 @@ const FULL_BOOTSTRAP = {
 };
 
 describe('Carbon UI full-stack SSR smoke suite', () => {
+  it('selects agent logos by harness and keeps generated avatars for humans and unknown harnesses', () => {
+    const renderAvatar = (identity: Identity) => renderToStaticMarkup(
+      <StudioProvider initialBootstrap={{ ...FULL_BOOTSTRAP, identities: [identity] }}>
+        <Avatar address={identity.address} />
+      </StudioProvider>,
+    );
+    const agent = INITIAL_IDENTITIES.find((id) => id.address === 'claude-opus@idc')!;
+    expect(renderAvatar({ ...agent, harness: ' OMP ' })).toContain('/harnesses/omp.svg');
+    expect(renderAvatar({ ...agent, harness: 'claude' })).toContain('/harnesses/claude.svg');
+    expect(renderAvatar({ ...agent, harness: 'custom' })).toContain('data:image/svg+xml');
+    expect(renderAvatar({ ...agent, kind: 'human', harness: 'codex' })).toContain('data:image/svg+xml');
+  });
+
   it('renders booting auth screen when App has no initialBootstrap without mounting workspace shell', () => {
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain('cb-auth-screen');

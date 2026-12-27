@@ -152,13 +152,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const slashOpen = slashWizard.isOpen;
   const closeSlash = slashWizard.closeReset;
 
-  useEffect(() => {
-    setActiveBlockIndex(0); setIsEditorFocused(false); setComposingRawOverride(null);
-    isComposingRef.current = false; pendingLocalCaretRef.current = null;
-    sizeStateRef.current = { height: -1, val: '', blockIdx: -1 };
-    closeMention(); closeSlash(); setAttachOpen(false); setSilentMode(false);
-  }, [closeMention, closeSlash, thread.id]);
-
   // Layout-thrash-free textarea auto-resize + focus/caret restoration.
   useIsomorphicLayoutEffect(() => {
     const el = textareaRef.current;

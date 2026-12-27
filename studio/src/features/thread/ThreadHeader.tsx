@@ -1,5 +1,5 @@
 import { memo, useRef, useState } from 'react';
-import { Breadcrumb, BreadcrumbItem, InlineNotification, Modal, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Breadcrumb, BreadcrumbItem, InlineNotification, MenuItem, Modal, OverflowMenu, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Locked, Pin, PinFilled, Unlocked } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -7,16 +7,46 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRoleLabel } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
+import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
+import { MoveThreadModal } from '../modals/ThreadActionModal';
 import './thread.scss';
+import '../../styles/carbon-overflow-menu.scss';
 import '../../styles/carbon-breadcrumb.scss';
 import '../../styles/carbon-modal.scss';
 
 export interface ThreadHeaderProps {
   thread: Thread;
+}
+
+function MoveThreadMenu({ thread }: ThreadHeaderProps) {
+  const t = useSliceT(THREAD_MESSAGES);
+  const tp = useSliceT(PANEL_MESSAGES);
+  const [pendingMove, setPendingMove] = useState<string | null>();
+  const projects = useStudioSelector((s) => s.projects);
+  const canMove = useStudioSelector((s) => s.canMoveThreadToProject);
+  const destinations = projects.filter((project) => canMove(thread, project.id));
+  const canMoveOut = canMove(thread, null);
+  if (!canMoveOut && !destinations.length) return null;
+
+  return (
+    <>
+      <OverflowMenu size="sm" menuAlignment="bottom-end" label={tp('moveToProject')}>
+        {destinations.map((project) => (
+          <MenuItem key={project.id} label={t('moveToDestination', { project: project.name })}
+            onClick={() => setPendingMove(project.id)} />
+        ))}
+        {canMoveOut && <MenuItem label={t('moveToDestination', { project: tp('noProjectOpen') })}
+          onClick={() => setPendingMove(null)} />}
+      </OverflowMenu>
+      {pendingMove !== undefined && (
+        <MoveThreadModal thread={thread} projectId={pendingMove} onClose={() => setPendingMove(undefined)} />
+      )}
+    </>
+  );
 }
 
 function CloseThreadButton({ thread }: ThreadHeaderProps) {
@@ -108,6 +138,7 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
               {isProjectPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
           )}
+          {!isRemote && canAdmin && <MoveThreadMenu key={`move-${thread.id}`} thread={thread} />}
           {canAdmin && (thread.status === 'open' ? (
             <CloseThreadButton key={thread.id} thread={thread} />
           ) : (

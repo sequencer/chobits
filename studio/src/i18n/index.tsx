@@ -36,12 +36,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const toggleLocale = useCallback(() => {
-    setLocaleState((prev) => {
-      const next = prev === 'zh-CN' ? 'en' : 'zh-CN';
-      notifyUserChange(next);
-      return next;
-    });
-  }, [notifyUserChange]);
+    setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN');
+  }, [locale, setLocale]);
 
   const subscribeUserLocaleChange = useCallback((listener: (locale: Locale) => void) => {
     listenersRef.current.add(listener);

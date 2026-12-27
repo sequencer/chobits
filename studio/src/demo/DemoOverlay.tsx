@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState, type JSX } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useState, type JSX } from 'react';
 import { Button, Theme } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../components/FastCarbon';
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Compass, Play, Renew, ViewOff } from '@carbon/icons-react';
@@ -170,22 +170,22 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
     [scenarios, server, snap.authMode.kind],
   );
 
+  const activateInitialScenario = useEffectEvent(activateScenario);
   useEffect(() => {
     const raw = getParams()?.get('demo_scenario');
     const target = initialScenarioId ?? (raw && raw in SCENARIO_ROUTES ? (raw as DemoScenarioCopy['id']) : null);
-    if (!target) return undefined;
-    if (typeof document === 'undefined') { activateScenario(target); return undefined; }
-    let cancelled = false;
+    if (!target) return;
     let attempts = 0;
     const poll = () => {
-      if (cancelled) return;
-      if (document.querySelector('[data-studio-settled="true"]') || ++attempts >= 15) { activateScenario(target); return; }
-      window.setTimeout(poll, 60);
+      if (document.querySelector('[data-studio-settled="true"]') || ++attempts >= 15) {
+        activateInitialScenario(target);
+        return;
+      }
+      timer = window.setTimeout(poll, 60);
     };
-    poll();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    let timer = window.setTimeout(poll, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialScenarioId]);
 
   const handlePersonaChange = useCallback(
     (value: string) => {

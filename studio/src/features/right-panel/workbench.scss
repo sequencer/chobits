@@ -72,6 +72,55 @@
 .cb-wb-member-meta { @include type.type-style('helper-text-01'); color: var(--cds-text-helper); @include ellipsis; }
 .cb-wb-member-controls { @include irow($spacing-02); flex-shrink: 0; }
 
+// Thread roster
+.cb-participants { gap: $spacing-02; }
+.cb-participants .cb-wb-card-head { flex-wrap: wrap; }
+.cb-participant-heading {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+  font-weight: 600;
+  border-block-start: 1px solid var(--cds-border-subtle-01);
+  padding-block: $spacing-03 $spacing-02;
+}
+.cb-participant-list { list-style: none; margin: 0; padding: 0; }
+.cb-participant-row {
+  @include row($spacing-04);
+  padding-inline: $spacing-02;
+  &:hover, &:focus-within { background: var(--cds-layer-hover-01); }
+}
+.cb-participant-avatar { position: relative; flex: none; display: flex; }
+.cb-participant-presence {
+  position: absolute;
+  pointer-events: none;
+  inset-inline-end: -#{$spacing-02};
+  inset-block-end: -#{$spacing-02};
+  background: var(--cds-layer-01);
+  border-radius: 50%;
+}
+.cb-participant-details {
+  @include row($spacing-02);
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: $spacing-03 0;
+  color: var(--cds-icon-secondary);
+  text-align: start;
+  cursor: pointer;
+  &:focus-visible { @include focus-inset; }
+}
+.cb-participant-name {
+  @include type.type-style('heading-compact-01');
+  @include ellipsis;
+  color: var(--cds-text-primary);
+  span { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
+}
+.cb-participant-meta {
+  @include type.type-style('label-01');
+  @include ellipsis;
+  color: var(--cds-text-secondary);
+}
+
 .cb-wb-agent-title { @include row($spacing-02); justify-content: space-between; width: 100%; min-width: 0; padding-right: $spacing-02; }
 .cb-wb-agent-panel { @include col($spacing-03); padding: $spacing-03; border: 1px solid var(--cds-border-subtle-01); background: var(--cds-layer-02); }
 

@@ -130,7 +130,7 @@ export function useCompletionPopupCore<S extends BasePopupState>({
   const timersRef = useRef<{ exit: number | null; settle: number | null }>({ exit: null, settle: null });
   const pendingCaretRef = useRef<number | null>(null);
   const onResetExtraRef = useRef(onResetExtra);
-  onResetExtraRef.current = onResetExtra;
+  useIsomorphicLayoutEffect(() => { onResetExtraRef.current = onResetExtra; }, [onResetExtra]);
 
   const clearTimers = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -296,7 +296,13 @@ export function useCompletionPopupCore<S extends BasePopupState>({
   const patchState = useCallback((patch: Partial<S>) => setState((prev) => (prev ? { ...prev, ...patch } : null)), [setState]);
   const onHoverItem = useCallback((key: string) => patchState({ activeKey: key } as Partial<S>), [patchState]);
 
-  return { clearTimers, closeReset, scheduleExit, scheduleCaret, replaceRangeAndClose, measureAnchor, interceptTrigger, toggleTrigger, patchState, onHoverItem, timersRef, pendingCaretRef };
+  const dismissAt = (position: number) => {
+    clearTimers();
+    pendingCaretRef.current = position;
+    setState(null);
+  };
+
+  return { clearTimers, closeReset, dismissAt, scheduleExit, scheduleCaret, replaceRangeAndClose, measureAnchor, interceptTrigger, toggleTrigger, patchState, onHoverItem };
 }
 
 export function cycleListKey<T extends { key: string }>(items: readonly T[], currentKey: string, delta: number): string | null {

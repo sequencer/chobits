@@ -11,7 +11,7 @@ import { NoDataEmptyState } from '@carbon/ibm-products';
 import { matchesThreadIdentity } from '../../types/models';
 import { ActivityReplay } from './ActivityReplay';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { resolveSelectedRunHelper } from '../../api/studioStore';
+import { resolveSelectedRunHelper } from '../../api/studioHelpers';
 import { Avatar } from '../../components/Avatar';
 import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
@@ -82,11 +82,16 @@ function truncateSessionId(sid: string): string {
 }
 
 export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
+  const selectedRunId = useStudioSelector((s) => s.selectedRunIdByThread[thread.id]);
+  const selectedRun = resolveSelectedRunHelper(thread, selectedRunId);
+  return <RunDetails key={JSON.stringify([thread.id, selectedRun?.runId])} thread={thread} selectedRun={selectedRun} />;
+});
+
+function RunDetails({ thread, selectedRun }: AgentRunsSidebarProps & { selectedRun: ThreadRunItem | null }) {
   const actions = useStudioActions();
-  const { theme, selectedRunId, backendConnected, executionHolds, getThreadAccess, getIdentity } = useStudioSelector(
+  const { theme, backendConnected, executionHolds, getThreadAccess, getIdentity } = useStudioSelector(
     (s) => ({
       theme: s.theme,
-      selectedRunId: s.selectedRunIdByThread[thread.id],
       backendConnected: s.backendConnected,
       executionHolds: s.executionHolds,
       getThreadAccess: s.getThreadAccess,
@@ -110,29 +115,20 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
     return { runs: list, runningCount: running, orderedRuns: [...list].reverse() };
   }, [thread.items]);
 
-  const selectedRun = resolveSelectedRunHelper(thread, selectedRunId);
   const [steerInput, setSteerInput] = useState('');
   const [reconcileNote, setReconcileNote] = useState('');
   const [eventFilter, setEventFilter] = useState<EventFilter>('all');
   const [activityTab, setActivityTab] = useState<'steps' | 'replay'>('steps');
-  const [copiedSessionFlag, triggerCopiedSession, clearCopiedSession] = useTransientValue<boolean>(1400);
+  const [copiedSessionFlag, triggerCopiedSession] = useTransientValue<boolean>(1400);
   const copiedSession = Boolean(copiedSessionFlag);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const isSelectedRunning = selectedRun?.status === 'running';
   useEffect(() => {
     if (!isSelectedRunning) return undefined;
-    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [isSelectedRunning, selectedRun?.runId]);
-
-  useEffect(() => {
-    setSteerInput('');
-    setEventFilter('all');
-    setActivityTab('steps');
-    clearCopiedSession();
-  }, [clearCopiedSession, selectedRun?.runId, thread.id]);
 
   const canReplay = Boolean(backendConnected && selectedRun?.turnId && selectedRun?.attemptId);
   const activeTab: 'steps' | 'replay' = activityTab === 'replay' && canReplay ? 'replay' : 'steps';
@@ -541,6 +537,6 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
       </SectionCard>
     </div>
   );
-});
+}
 
 export default AgentRunsSidebar;

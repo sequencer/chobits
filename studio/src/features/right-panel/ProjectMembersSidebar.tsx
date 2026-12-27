@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { Button, InlineNotification, Layer, Select, SelectItem, TextArea, TextInput, Tile } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { ArrowLeft, ArrowRight, Book, Close, ColorPalette, Document, Edit, TrashCan, UserFollow } from '@carbon/icons-react';
@@ -71,11 +71,6 @@ export const ProjectMembersSidebar = memo(function ProjectMembersSidebar({ proje
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [nameDraft, setNameDraft] = useState(project.name);
   const [descDraft, setDescDraft] = useState(project.description);
-
-  useEffect(() => {
-    setEditingMode('none'); setEditingDesc(false); setConfirmingDelete(false);
-    setNameDraft(project.name); setDescDraft(project.description);
-  }, [project.id, project.name, project.description]);
 
   const canManage = canManageProject(project);
   const canDelete = canDeleteProject(project);

@@ -411,7 +411,8 @@ export const apiUpdateThread = async (
   threadId: string,
   p: Partial<Pick<Thread, 'status' | 'projectId' | 'title'>>,
 ): Promise<Thread> =>
-  normalizeThread(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}`, p));
+  // The server treats null as an omitted field. An empty project ID clears the assignment.
+  normalizeThread(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}`, p.projectId === null ? { ...p, projectId: '' } : p));
 
 export const apiPinThread = (threadId: string): Promise<{ pinned: boolean }> =>
   put<{ pinned: boolean }>(`/fed/v1/threads/${enc(threadId)}/pin`);
@@ -531,13 +532,13 @@ export const apiDiscardFuseDraft = async (threadId: string, draftId: string): Pr
 export const apiUpsertThreadParticipant = async (
   threadId: string,
   addr: string,
-  input: { subscribed: boolean; triggerPolicy?: AgentTriggerPolicy; role?: ThreadRole },
-): Promise<Thread> =>
-  normalizeThread(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`, input));
+  input: { subscribed: boolean } | { triggerPolicy: AgentTriggerPolicy } | { role: ThreadRole },
+): Promise<void> => {
+  await put(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`, input);
+};
 
-export const apiRemoveThreadParticipant = async (threadId: string, addr: string): Promise<Thread | void> => {
-  const res = await del<unknown>(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`);
-  return res ? normalizeThread(res) : undefined;
+export const apiRemoveThreadParticipant = async (threadId: string, addr: string): Promise<void> => {
+  await del(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`);
 };
 
 // Thread Invitations

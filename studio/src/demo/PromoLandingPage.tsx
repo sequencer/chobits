@@ -121,24 +121,16 @@ export function PromoLandingPage({
   );
 
   const toggleTheme = useCallback(() => {
-    setThemeMode((prev) => {
-      const next = prev === 'light' ? 'dark' : 'light';
-      if (typeof document !== 'undefined') {
-        document.documentElement.dataset.theme = next;
-      }
-      return next;
-    });
-  }, []);
+    const next = themeMode === 'light' ? 'dark' : 'light';
+    setThemeMode(next);
+    document.documentElement.dataset.theme = next;
+  }, [themeMode]);
 
   const toggleLocale = useCallback(() => {
-    setLocale((prev) => {
-      const next: DemoLocale = prev === 'zh-CN' ? 'en' : 'zh-CN';
-      if (typeof document !== 'undefined') {
-        document.documentElement.lang = next;
-      }
-      return next;
-    });
-  }, []);
+    const next = locale === 'zh-CN' ? 'en' : 'zh-CN';
+    setLocale(next);
+    document.documentElement.lang = next;
+  }, [locale]);
 
   const scrollTo = (id: string) => {
     if (typeof document !== 'undefined') {

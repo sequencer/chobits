@@ -138,6 +138,47 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     container = null;
   });
 
+  it('discards selections when switching between reply chains', async () => {
+    const thread = makeFuseThread();
+    const post = thread.items.find((item) => item.type === 'post')!;
+    thread.items = [1, 2, 3, 4, 5, 6].map((seq) => ({
+      ...post, seq, id: 'p' + seq, inReplyTo: seq === 1 || seq === 4 ? null : seq - 1,
+    }));
+    function ChainPicker() {
+      const actions = useStudioActions();
+      const current = useStudioSelector((s) => s.threads[0]!);
+      return (
+        <>
+          <button onClick={() => actions.setThreadFocusSeq(3)}>First</button>
+          <button onClick={() => actions.setThreadFocusSeq(6)}>Second</button>
+          <output>{current.fuseDrafts?.[0]?.sourceSeqs.join(',')}</output>
+          <ThreadTimeline thread={current} />
+        </>
+      );
+    }
+    container = document.body.appendChild(document.createElement('div'));
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={{ viewer: thread.starter, identities: INITIAL_IDENTITIES, threads: [thread] }}>
+            <ChainPicker />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    const click = async (selector: string) => {
+      await act(async () => container!.querySelector<HTMLButtonElement>(selector)!.click());
+    };
+    await click(':scope > button:first-child');
+    await click('[data-testid="fuse-select-seq-2"]');
+    await click('[data-testid="fuse-select-seq-3"]');
+    await click(':scope > button:nth-child(2)');
+    expect(container.querySelector('[data-testid="fuse-select-seq-2"]')).toBeNull();
+    await click('[data-testid="fuse-chain-btn"]');
+    expect(container.querySelector('output')?.textContent).toBe('4,5,6');
+  });
+
   it('supports line-click comments, AI revision, commit, and expanding folded source posts', async () => {
     const thread = makeFuseThread();
     container = document.createElement('div');

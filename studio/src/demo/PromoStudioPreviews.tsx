@@ -17,6 +17,7 @@ import {
   SendAlt,
   SettingsAdjust,
 } from '@carbon/icons-react';
+import { getHarnessLogo } from '../lib/harnessLogo';
 import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
 import type { DemoLocale } from './demoMessages';
 
@@ -82,22 +83,22 @@ function usePreviewCycle(
 
 function StaticAvatar({
   address,
-  kind = 'human',
+  harness,
   size = 'sm',
 }: {
   address: string;
-  kind?: 'human' | 'agent';
+  harness?: string;
   size?: 'xs' | 'sm';
 }): JSX.Element {
   const px = size === 'xs' ? 18 : 22;
   return (
     <img
-      src={getAvatarSvgDataUri(address)}
+      src={getHarnessLogo(harness) ?? getAvatarSvgDataUri(address)}
       alt=""
       width={px}
       height={px}
       draggable={false}
-      className={`gl-avatar gl-avatar-${size} ${kind}`}
+      className={`gl-avatar gl-avatar-${size} ${harness ? 'agent' : 'human'}`}
     />
   );
 }
@@ -212,7 +213,7 @@ export function WorkbenchFlowStudioPreview({
             <div
               className={`cb-preview-wf-post cb-preview-post--reply${submitted ? ' is-visible' : ''}`}
             >
-              <StaticAvatar address="codex@laptop" kind="agent" size="xs" />
+              <StaticAvatar address="codex@laptop" harness="codex" size="xs" />
               <div className="cb-preview-post-body">
                 <div className="cb-preview-post-meta">
                   <StaticIdentity name="codex" agent />
@@ -329,8 +330,8 @@ export function TeamThreadStudioPreview({
 
         <div className="cb-preview-avatar-strip">
           <StaticAvatar address="alice@laptop" size="xs" />
-          <StaticAvatar address="gemini@eu-gpu" kind="agent" size="xs" />
-          <StaticAvatar address="chatgpt@idc" kind="agent" size="xs" />
+          <StaticAvatar address="gemini@eu-gpu" harness="agy" size="xs" />
+          <StaticAvatar address="chatgpt@idc" harness="codex" size="xs" />
           <StaticAvatar address="lead@laptop" size="xs" />
         </div>
       </div>
@@ -354,7 +355,7 @@ export function TeamThreadStudioPreview({
             </div>
           </div>
           <div className="cb-preview-collab-row cb-preview-post--reply">
-            <StaticAvatar address="gemini@eu-gpu" kind="agent" size="xs" />
+            <StaticAvatar address="gemini@eu-gpu" harness="agy" size="xs" />
             <div className="cb-preview-post-body">
               <div className="cb-preview-post-meta">
                 <StaticIdentity name="gemini" agent />
@@ -389,7 +390,7 @@ export function TeamThreadStudioPreview({
             </div>
           </div>
           <div className="cb-preview-collab-row cb-preview-post--reply">
-            <StaticAvatar address="chatgpt@idc" kind="agent" size="xs" />
+            <StaticAvatar address="chatgpt@idc" harness="codex" size="xs" />
             <div className="cb-preview-post-body">
               <div className="cb-preview-post-meta">
                 <StaticIdentity name="chatgpt" agent />
@@ -823,7 +824,7 @@ export function StudioWorkbenchPreview({
               </div>
 
               <div className="cb-preview-post cb-preview-post--reply">
-                <StaticAvatar address="codex@laptop" kind="agent" size="xs" />
+                <StaticAvatar address="codex@laptop" harness="codex" size="xs" />
                 <div className="cb-preview-post-body">
                   <div className="cb-preview-post-meta">
                     <StaticIdentity name="codex" agent />
@@ -840,7 +841,7 @@ export function StudioWorkbenchPreview({
               </div>
 
               <div className="cb-preview-post cb-preview-post--reply">
-                <StaticAvatar address="claude@idc" kind="agent" size="xs" />
+                <StaticAvatar address="claude@idc" harness="claude" size="xs" />
                 <div className="cb-preview-post-body">
                   <div className="cb-preview-post-meta">
                     <StaticIdentity name="claude" agent />

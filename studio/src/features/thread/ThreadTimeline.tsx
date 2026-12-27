@@ -35,7 +35,7 @@ import {
   type PostReferenceRow, type StreamPostEntry,
 } from '../../lib/threadStream';
 import type {
-  ComposerQuoteItem, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem, TimelineFilter,
+  ComposerQuoteItem, Thread, ThreadEventItem, ThreadFuseDraft, ThreadPostItem, ThreadRunItem, TimelineFilter,
 } from '../../types/models';
 import { FuseReviewModal } from './FuseReviewModal';
 import { AgentSpawnRequestCard } from './AgentSpawnRequestCard';
@@ -107,9 +107,7 @@ const ViewportTurnSlot = memo(function ViewportTurnSlot({
   registerSlot, children,
 }: ViewportTurnSlotProps) {
   const [wasEverLazy, setWasEverLazy] = useState(!hydrated);
-  useEffect(() => {
-    if (!hydrated && !wasEverLazy) setWasEverLazy(true);
-  }, [hydrated, wasEverLazy]);
+  if (!hydrated && !wasEverLazy) setWasEverLazy(true);
 
   const setRef = useCallback(
     (el: HTMLDivElement | null) => {
@@ -605,6 +603,10 @@ const TimelineTurn = memo(
 );
 
 export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTimelineProps) {
+  return <ThreadStream key={thread.id} thread={thread} />;
+});
+
+function ThreadStream({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
   const { viewer, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
@@ -638,10 +640,9 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
   // Viewport slice-window state for lazy reply hydration and bounded DOM usage
   const slotElementsRef = useRef<Map<string, HTMLElement>>(new Map());
-  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const [measuredHeights, setMeasuredHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
   const loadObserverRef = useRef<IntersectionObserver | null>(null);
   const evictObserverRef = useRef<IntersectionObserver | null>(null);
-  const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const hydrationQueueRef = useRef<Set<string>>(new Set());
   const hydrationRafRef = useRef<number | null>(null);
   const foldSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -663,12 +664,9 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [hydratedKeys, setHydratedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [autoRevealingFold, setAutoRevealingFold] = useState(false);
-  const [fuseModalOpen, setFuseModalOpen] = useState(false);
   const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
-  const [fuseBusy, setFuseBusy] = useState(false);
-  const [fuseError, setFuseError] = useState<string | null>(null);
   const [includeFolded, setIncludeFolded] = useState(false);
-  const [selectedFuseSeqs, setSelectedFuseSeqs] = useState<number[]>([]);
+
 
   const threadHolds = useMemo(() => executionHolds.filter((h) => matchesThreadIdentity(thread, h)), [executionHolds, thread]);
   const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => matchesThreadIdentity(thread, r)), [spawnRequests, thread]);
@@ -691,26 +689,6 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const hasFoldedUnits = useMemo(() => units.some((u) => u.kind === 'fold'), [units]);
   const canFoldBack = !hasFoldedUnits && postsCount > DEFAULT_VISIBLE_TAIL_TURNS + 2 && (expandAll || tailKeepCount > DEFAULT_VISIBLE_TAIL_TURNS || pinnedSeqs.length > 0);
 
-  useEffect(() => {
-    setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS);
-    setExpandAll(false);
-    setPinnedSeqs([]);
-    setSelectionQuote(null);
-    setReturningFromChain(false);
-    setHydratedKeys(new Set());
-    setLoadingKeys(new Set());
-    setAutoRevealingFold(false);
-    setFuseError(null);
-    savedMainScrollRef.current = null;
-    measuredHeightsRef.current.clear();
-    hydrationQueueRef.current.clear();
-    userScrolledUpRef.current = false;
-    preRevealScrollHeightRef.current = null;
-    scrollAnchorRef.current = null;
-    wasNearBottomRef.current = false;
-    prevPostsCountRef.current = 0;
-  }, [thread.id]);
-
   // Track whether the reader is pinned near the bottom so newly appended posts stay visible
   // above the docked composer instead of landing out of view beneath it.
   useEffect(() => {
@@ -731,7 +709,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     if (prev > 0 && postsCount > prev && wasNearBottomRef.current && threadFocusSeqRef.current === null) {
       const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
       if (scroller) {
-        scroller.scrollTop = scroller.scrollHeight;
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
       }
     }
   }, [postsCount, scrollContainerRef]);
@@ -870,35 +848,20 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     if (prev && prev !== el) {
       loadObserverRef.current?.unobserve(prev);
       evictObserverRef.current?.unobserve(prev);
-      resizeObserverRef.current?.unobserve(prev);
     }
     if (el) {
       slotElementsRef.current.set(postKey, el);
       loadObserverRef.current?.observe(el);
       evictObserverRef.current?.observe(el);
-      if (el.dataset.lazyState === 'hydrated') resizeObserverRef.current?.observe(el);
     } else {
       slotElementsRef.current.delete(postKey);
     }
   }, []);
 
-  // Single shared IntersectionObserver pair + shared ResizeObserver for the viewport slice window
+  // Measure hydrated turns on eviction, when their placeholders first need a height.
   useEffect(() => {
     if (!CAN_OBSERVE_VIEWPORT || !shouldVirtualize) return undefined;
     const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-
-    const resizeObs = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver((entries) => {
-          for (const entry of entries) {
-            const el = entry.target as HTMLElement;
-            if (el.dataset.lazyState !== 'hydrated') continue;
-            const key = el.dataset.lazyTurnKey;
-            if (!key) continue;
-            const nextH = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
-            if (nextH > 0) measuredHeightsRef.current.set(key, Math.round(nextH));
-          }
-        })
-      : null;
 
     const loadObs = new IntersectionObserver(
       (entries) => {
@@ -933,18 +896,20 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
       (entries) => {
         if (visibleTurnCountRef.current <= VIRTUALIZE_TURN_THRESHOLD) return;
         const toEvict: string[] = [];
+        const heights = new Map<string, number>();
         for (const entry of entries) {
           if (entry.isIntersecting) continue;
           const el = entry.target as HTMLElement;
           const key = el.dataset.lazyTurnKey;
-          if (!key || alwaysHydratedKeysRef.current.has(key)) continue;
+          if (!key || el.dataset.lazyState !== 'hydrated' || alwaysHydratedKeysRef.current.has(key)) continue;
           const h = el.offsetHeight;
-          if (h > 0) measuredHeightsRef.current.set(key, h);
+          if (h > 0) heights.set(key, h);
           toEvict.push(key);
         }
         if (toEvict.length > 0) {
           captureScrollAnchor();
           startTransition(() => {
+            if (heights.size) setMeasuredHeights((prev) => new Map([...prev, ...heights]));
             setHydratedKeys((prev) => {
               let changed = false;
               for (const k of toEvict) if (prev.has(k)) { changed = true; break; }
@@ -961,20 +926,16 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
     loadObserverRef.current = loadObs;
     evictObserverRef.current = evictObs;
-    resizeObserverRef.current = resizeObs;
     for (const el of slotElementsRef.current.values()) {
       loadObs.observe(el);
       evictObs.observe(el);
-      if (el.dataset.lazyState === 'hydrated') resizeObs?.observe(el);
     }
 
     return () => {
       loadObs.disconnect();
       evictObs.disconnect();
-      resizeObs?.disconnect();
       if (loadObserverRef.current === loadObs) loadObserverRef.current = null;
       if (evictObserverRef.current === evictObs) evictObserverRef.current = null;
-      if (resizeObserverRef.current === resizeObs) resizeObserverRef.current = null;
     };
   }, [captureScrollAnchor, scheduleHydrationDrain, shouldVirtualize, thread.id]);
 
@@ -989,16 +950,6 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     const delta = (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - anchor.topOffset;
     if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
   }, [hydratedKeys]);
-
-  // Keep shared ResizeObserver synced with newly hydrated slots.
-  useEffect(() => {
-    const resizeObs = resizeObserverRef.current;
-    if (!resizeObs || !shouldVirtualize) return;
-    for (const el of slotElementsRef.current.values()) {
-      if (el.dataset.lazyState === 'hydrated') resizeObs.observe(el);
-      else resizeObs.unobserve(el);
-    }
-  }, [alwaysHydratedKeys, hydratedKeys, shouldVirtualize]);
 
   // Preserve reading position when earlier folded turns are prepended
   useIsomorphicLayoutEffect(() => {
@@ -1101,19 +1052,24 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
         const headerH = timelineWrapRef.current?.querySelector<HTMLElement>('.cb-activity-bar')?.offsetHeight ?? 48;
         const usableH = Math.max(140, scroller.clientHeight - headerH - 88);
         const targetTop = getOffsetTopWithinScroller(targetEl, scroller);
-        scroller.scrollTop = Math.max(0, Math.round(targetEl.offsetHeight <= usableH * 0.85 ? targetTop - headerH - (usableH - targetEl.offsetHeight) / 2 : targetTop - headerH - 24));
+        const top = targetEl.offsetHeight <= usableH * 0.85
+          ? targetTop - headerH - (usableH - targetEl.offsetHeight) / 2
+          : targetTop - headerH - 24;
+        scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior: 'instant' });
       }
     } else if (wasOpen && !isChainOpen) {
       setReturningFromChain(true);
       if (pendingScrollSeq === null && savedMainScrollRef.current !== null) {
-        scroller.scrollTop = savedMainScrollRef.current;
+        scroller.scrollTo({ top: savedMainScrollRef.current, behavior: 'instant' });
         savedMainScrollRef.current = null;
       }
     }
   }, [isChainOpen, pendingScrollSeq, popupChainEntries.length, scrollContainerRef, threadFocusSeq]);
 
+  if (!canTalk && selectionQuote) setSelectionQuote(null);
+
   useEffect(() => {
-    if (!canTalk) { setSelectionQuote(null); return; }
+    if (!canTalk) return;
     const updateSel = () => {
       const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
       const text = sel && sel.rangeCount > 0 && !sel.isCollapsed ? sel.toString().trim() : '';
@@ -1191,51 +1147,12 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     };
   }, [actions, canTalk, commitQuote, jumpToPostInMain, scrollContainerRef, thread.id]);
 
-  const chainFirstSeq = isChainOpen ? popupChainEntries[0]!.post.seq : 0;
-  const chainTipSeq = isChainOpen ? popupChainEntries[popupChainEntries.length - 1]!.post.seq : 0;
-  const chainParticipants = useMemo(() => (isChainOpen ? Array.from(new Set(popupChainEntries.map((e) => e.post.author))) : []), [isChainOpen, popupChainEntries]);
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
   const firstEntrySeq = streamData.entries[0]?.post.seq ?? 1;
   const activeFuseDrafts = useMemo(
     () => (thread.fuseDrafts ?? []).filter((d) => d.status === 'drafting' || d.status === 'reviewing'),
     [thread.fuseDrafts],
   );
-  const activeFuseDraft = useMemo(
-    () => activeFuseDrafts.find((d) => d.id === activeFuseDraftId) ?? activeFuseDrafts[0] ?? null,
-    [activeFuseDraftId, activeFuseDrafts],
-  );
-
-  const handleFuseChain = useCallback(async () => {
-    if (!canTalk || fuseBusy || popupChainEntries.length < 2) return;
-    const candidateSeqs = selectedFuseSeqs.length > 0
-      ? selectedFuseSeqs
-      : popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((e) => e.post.seq);
-    const check = isValidFuseReplyChain(candidateSeqs, streamData.postsBySeq);
-    if (!check.valid) {
-      setFuseError(t('fuseChainInvalidHint'));
-      return;
-    }
-    const sourceSeqs = check.orderedSeqs;
-    const matching = activeFuseDrafts.find(
-      (d) => d.sourceSeqs.length === sourceSeqs.length && d.sourceSeqs.every((s, idx) => s === sourceSeqs[idx]),
-    );
-    if (matching) {
-      setActiveFuseDraftId(matching.id);
-      setFuseModalOpen(true);
-      return;
-    }
-    setFuseBusy(true);
-    setFuseError(null);
-    const res = await actions.createFuseDraft(thread.id, { sourceSeqs });
-    setFuseBusy(false);
-    if (res.draft) {
-      setActiveFuseDraftId(res.draft.id);
-      setFuseModalOpen(true);
-    } else if (res.error) {
-      setFuseError(res.error);
-    }
-  }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, selectedFuseSeqs, streamData.postsBySeq, t, thread.id]);
-
   return (
     <div
       ref={(el) => {
@@ -1245,120 +1162,61 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
       className={`cb-timeline-root${isChainOpen ? ' is-chain-view' : returningFromChain ? ' is-returning-page' : ''}`}
       data-devtools-chat-root="true"
     >
-      <div className="cb-activity-bar">
-        {isChainOpen ? (
-          <>
-            <div className="cb-chain-bar-title">
-              <Branch size={16} aria-hidden="true" />
-              <h2 className="cb-activity-heading">{t('popupChainTitle')}</h2>
-              <span className="cb-chain-thread-context" title={thread.title}>
-                <span className="cb-chain-thread-iid mono">#{thread.iid}</span>
-                <span className="cb-chain-thread-title">{thread.title}</span>
-              </span>
-              <span className="cb-chain-range mono">{t('popupChainTurnsRange', { count: popupChainEntries.length, start: chainFirstSeq, end: chainTipSeq })}</span>
-              <span className="avatar-stack">{chainParticipants.slice(0, 5).map((addr) => <Avatar key={addr} address={addr} size="xs" disablePopover />)}</span>
-            </div>
-            <div className="cb-activity-controls">
-              {canTalk && popupChainEntries.length >= 2 && (
-                <Button
-                  kind="tertiary"
-                  size="sm"
-                  renderIcon={Layers}
-                  disabled={fuseBusy}
-                  data-testid="fuse-chain-btn"
-                  onClick={() => void handleFuseChain()}
-                >
-                  {t('fuseChainBtn')}
-                </Button>
-              )}
-              <Button kind="ghost" size="sm" renderIcon={Launch} onClick={() => { const target = threadFocusSeq; actions.setThreadFocusSeq(null); if (target) jumpToPostInMain(target); }}>
-                {t('popupLocateInMain')}
-              </Button>
-            </div>
-          </>
-        ) : (
-          <>
-            <h2 className="cb-activity-heading">{t('activityHeading')}</h2>
-            <div className="cb-activity-controls">
+      {!isChainOpen && (
+        <div className="cb-activity-bar">
+          <h2 className="cb-activity-heading">{t('activityHeading')}</h2>
+          <div className="cb-activity-controls">
+            <Button
+              kind={includeFolded ? 'tertiary' : 'ghost'}
+              size="sm"
+              aria-pressed={includeFolded}
+              data-testid="toggle-include-folded"
+              onClick={() => {
+                const next = !includeFolded;
+                setIncludeFolded(next);
+                if (next) void actions.loadThreadPostsIncludingFolded(thread.id);
+              }}
+            >
+              {t('fuseIncludeFoldedLabel')}
+            </Button>
+            {streamData.entries.length > 0 && streamData.entries[0]!.post.seq > 1 && (
               <Button
-                kind={includeFolded ? 'tertiary' : 'ghost'}
+                kind="ghost"
                 size="sm"
-                aria-pressed={includeFolded}
-                data-testid="toggle-include-folded"
-                onClick={() => {
-                  const next = !includeFolded;
-                  setIncludeFolded(next);
-                  if (next) void actions.loadThreadPostsIncludingFolded(thread.id);
-                }}
+                data-testid="load-earlier-posts-btn"
+                onClick={() => void actions.loadOlderThreadPosts(thread.id)}
               >
-                {t('fuseIncludeFoldedLabel')}
+                {t('loadEarlierPostsBtn')}
               </Button>
-              {streamData.entries.length > 0 && streamData.entries[0]!.post.seq > 1 && (
-                <Button
-                  kind="ghost"
-                  size="sm"
-                  data-testid="load-earlier-posts-btn"
-                  onClick={() => void actions.loadOlderThreadPosts(thread.id)}
-                >
-                  {t('loadEarlierPostsBtn')}
-                </Button>
-              )}
-              {hasFoldedUnits && <Button kind="ghost" size="sm" onClick={() => setExpandAll(true)}>{t('expandAllTurns')}</Button>}
-              {canFoldBack && <Button kind="ghost" size="sm" onClick={() => { setExpandAll(false); setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS); setPinnedSeqs([]); }}>{t('foldEarlierTurns')}</Button>}
-              <div className="cb-activity-switcher">
-                <FastTabs
-                  selectedIndex={timelineFilter === 'all' ? 1 : 0}
-                  onChange={({ selectedIndex }) => actions.setTimelineFilter(selectedIndex === 1 ? 'all' : 'conversation')}
-                  ariaLabel={t('activityHeading')}
-                  size="sm"
-                  tabs={[t('tabConversation', { count: postsCount }), t('tabAllActivity')]}
-                />
-              </div>
+            )}
+            {hasFoldedUnits && <Button kind="ghost" size="sm" onClick={() => setExpandAll(true)}>{t('expandAllTurns')}</Button>}
+            {canFoldBack && <Button kind="ghost" size="sm" onClick={() => { setExpandAll(false); setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS); setPinnedSeqs([]); }}>{t('foldEarlierTurns')}</Button>}
+            <div className="cb-activity-switcher">
+              <FastTabs
+                selectedIndex={timelineFilter === 'all' ? 1 : 0}
+                onChange={({ selectedIndex }) => actions.setTimelineFilter(selectedIndex === 1 ? 'all' : 'conversation')}
+                ariaLabel={t('activityHeading')}
+                size="sm"
+                tabs={[t('tabConversation', { count: postsCount }), t('tabAllActivity')]}
+              />
             </div>
-          </>
-        )}
-      </div>
-
-      {fuseError && (
-        <div className="cb-timeline-fuse-error" data-testid="fuse-timeline-error">
-          <InlineNotification
-            kind="error"
-            lowContrast
-            title={t('fuseErrorTitle')}
-            subtitle={fuseError}
-            onCloseButtonClick={() => setFuseError(null)}
-          />
+          </div>
         </div>
       )}
 
       {isChainOpen ? (
-        <div key={`central-chain-${chainFirstSeq}-${chainTipSeq}`} className="dl-stream is-central-chain">
-          {canTalk && (
-            <div className="cb-fused-bar" data-testid="fuse-chain-selector">
-              {popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((entry) => {
-                const selected = selectedFuseSeqs.includes(entry.post.seq);
-                return (
-                  <Button
-                    key={`sel-${entry.post.seq}`}
-                    kind={selected ? 'primary' : 'ghost'}
-                    size="sm"
-                    aria-pressed={selected}
-                    data-testid={`fuse-select-seq-${entry.post.seq}`}
-                    onClick={() => {
-                      setFuseError(null);
-                      setSelectedFuseSeqs((prev) =>
-                        prev.includes(entry.post.seq)
-                          ? prev.filter((s) => s !== entry.post.seq)
-                          : [...prev, entry.post.seq].sort((a, b) => a - b),
-                      );
-                    }}
-                  >
-                    #{entry.post.seq}
-                  </Button>
-                );
-              })}
-            </div>
-          )}
+        <ReplyChain
+          key={threadFocusSeq}
+          thread={thread}
+          canTalk={canTalk}
+          popupChainEntries={popupChainEntries}
+          postsBySeq={streamData.postsBySeq}
+          activeFuseDrafts={activeFuseDrafts}
+          onLocate={() => {
+            actions.setThreadFocusSeq(null);
+            if (threadFocusSeq) jumpToPostInMain(threadFocusSeq);
+          }}
+        >
           {popupChainEntries.map((entry, idx) => {
             const { post, extracted } = entry;
             const prev = idx > 0 ? popupChainEntries[idx - 1]! : null;
@@ -1380,7 +1238,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               />
             );
           })}
-        </div>
+        </ReplyChain>
       ) : (
         <>
           {pendingHolds.length > 0 && (
@@ -1407,7 +1265,6 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
                 data-testid="fuse-resume-btn"
                 onClick={() => {
                   setActiveFuseDraftId(activeFuseDrafts[0]!.id);
-                  setFuseModalOpen(true);
                 }}
               >
                 {t('fuseResumeBtn')}
@@ -1471,7 +1328,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               const isHydrated = alwaysHydratedKeys.has(post.id) || hydratedKeys.has(post.id);
               const isLoading = !isHydrated && loadingKeys.has(post.id);
               const estimatedHeight =
-                measuredHeightsRef.current.get(post.id) ??
+                measuredHeights.get(post.id) ??
                 estimateTurnHeight(entry, isRef, isSameSpeakerContinuation, estimatedCharsPerLine, hasStaticActionRow);
 
               return (
@@ -1531,6 +1388,10 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
         </>
       )}
 
+      {!isChainOpen && activeFuseDraftId && (
+        <DraftReview thread={thread} drafts={activeFuseDrafts} id={activeFuseDraftId} onClose={() => setActiveFuseDraftId(null)} />
+      )}
+
       {selectionQuote && (
         <div className="cb-selection-quote-float" data-selection-quote-btn="true" style={{ top: `${selectionQuote.top}px`, left: `${selectionQuote.left}px` }}>
           <Button
@@ -1547,20 +1408,155 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
           </Button>
         </div>
       )}
-
-      {fuseModalOpen && activeFuseDraft && (
-        <FuseReviewModal
-          open={fuseModalOpen}
-          threadId={thread.id}
-          draft={activeFuseDraft}
-          onClose={() => setFuseModalOpen(false)}
-          onCommitted={() => {
-            setFuseModalOpen(false);
-            setActiveFuseDraftId(null);
-            actions.setThreadFocusSeq(null);
-          }}
-        />
-      )}
     </div>
   );
-});
+}
+
+function ReplyChain({ thread, canTalk, popupChainEntries, postsBySeq, activeFuseDrafts, onLocate, children }: {
+  thread: Thread;
+  canTalk: boolean;
+  popupChainEntries: StreamPostEntry[];
+  postsBySeq: ReadonlyMap<number, ThreadPostItem>;
+  activeFuseDrafts: ThreadFuseDraft[];
+  onLocate: () => void;
+  children: ReactNode;
+}) {
+  const actions = useStudioActions();
+  const t = useSliceT(THREAD_MESSAGES);
+  const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
+  const [fuseBusy, setFuseBusy] = useState(false);
+  const [fuseError, setFuseError] = useState<string | null>(null);
+  const [selectedFuseSeqs, setSelectedFuseSeqs] = useState<number[]>([]);
+  const chainFirstSeq = popupChainEntries[0]!.post.seq;
+  const chainTipSeq = popupChainEntries[popupChainEntries.length - 1]!.post.seq;
+  const chainParticipants = Array.from(new Set(popupChainEntries.map((e) => e.post.author)));
+
+  const handleFuseChain = useCallback(async () => {
+    if (!canTalk || fuseBusy || popupChainEntries.length < 2) return;
+    const available = popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((e) => e.post.seq);
+    const candidateSeqs = selectedFuseSeqs.length ? available.filter((seq) => selectedFuseSeqs.includes(seq)) : available;
+    const check = isValidFuseReplyChain(candidateSeqs, postsBySeq);
+    if (!check.valid) {
+      setFuseError(t('fuseChainInvalidHint'));
+      return;
+    }
+    const sourceSeqs = check.orderedSeqs;
+    const matching = activeFuseDrafts.find(
+      (d) => d.sourceSeqs.length === sourceSeqs.length && d.sourceSeqs.every((s, idx) => s === sourceSeqs[idx]),
+    );
+    if (matching) {
+      setActiveFuseDraftId(matching.id);
+      return;
+    }
+    setFuseBusy(true);
+    setFuseError(null);
+    const res = await actions.createFuseDraft(thread.id, { sourceSeqs });
+    setFuseBusy(false);
+    if (res.draft) {
+      setActiveFuseDraftId(res.draft.id);
+    } else if (res.error) {
+      setFuseError(res.error);
+    }
+  }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, selectedFuseSeqs, postsBySeq, t, thread.id]);
+
+  return (
+    <>
+      <div className="cb-activity-bar">
+        <div className="cb-chain-bar-title">
+          <Branch size={16} aria-hidden="true" />
+          <h2 className="cb-activity-heading">{t('popupChainTitle')}</h2>
+          <span className="cb-chain-thread-context" title={thread.title}>
+            <span className="cb-chain-thread-iid mono">#{thread.iid}</span>
+            <span className="cb-chain-thread-title">{thread.title}</span>
+          </span>
+          <span className="cb-chain-range mono">{t('popupChainTurnsRange', { count: popupChainEntries.length, start: chainFirstSeq, end: chainTipSeq })}</span>
+          <span className="avatar-stack">{chainParticipants.slice(0, 5).map((addr) => <Avatar key={addr} address={addr} size="xs" disablePopover />)}</span>
+        </div>
+        <div className="cb-activity-controls">
+          {canTalk && popupChainEntries.length >= 2 && (
+            <Button
+              kind="tertiary"
+              size="sm"
+              renderIcon={Layers}
+              disabled={fuseBusy}
+              data-testid="fuse-chain-btn"
+              onClick={() => void handleFuseChain()}
+            >
+              {t('fuseChainBtn')}
+            </Button>
+          )}
+          <Button kind="ghost" size="sm" renderIcon={Launch} onClick={onLocate}>
+            {t('popupLocateInMain')}
+          </Button>
+        </div>
+      </div>
+      {fuseError && (
+        <div className="cb-timeline-fuse-error" data-testid="fuse-timeline-error">
+          <InlineNotification
+            kind="error"
+            lowContrast
+            title={t('fuseErrorTitle')}
+            subtitle={fuseError}
+            onCloseButtonClick={() => setFuseError(null)}
+          />
+        </div>
+      )}
+
+      <div className="dl-stream is-central-chain">
+        {canTalk && (
+          <div className="cb-fused-bar" data-testid="fuse-chain-selector">
+            {popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((entry) => {
+              const selected = selectedFuseSeqs.includes(entry.post.seq);
+              return (
+                <Button
+                  key={`sel-${entry.post.seq}`}
+                  kind={selected ? 'primary' : 'ghost'}
+                  size="sm"
+                  aria-pressed={selected}
+                  data-testid={`fuse-select-seq-${entry.post.seq}`}
+                  onClick={() => {
+                    setFuseError(null);
+                    setSelectedFuseSeqs((prev) =>
+                      prev.includes(entry.post.seq)
+                        ? prev.filter((s) => s !== entry.post.seq)
+                        : [...prev, entry.post.seq].sort((a, b) => a - b),
+                    );
+                  }}
+                >
+                  #{entry.post.seq}
+                </Button>
+              );
+            })}
+          </div>
+        )}
+        {children}
+      </div>
+      {activeFuseDraftId && (
+        <DraftReview thread={thread} drafts={activeFuseDrafts} id={activeFuseDraftId} onClose={() => setActiveFuseDraftId(null)} />
+      )}
+    </>
+  );
+}
+
+function DraftReview({ thread, drafts, id, onClose }: {
+  thread: Thread;
+  drafts: ThreadFuseDraft[];
+  id: string;
+  onClose: () => void;
+}) {
+  const actions = useStudioActions();
+  const draft = drafts.find((item) => item.id === id);
+  if (!draft) return null;
+  return (
+    <FuseReviewModal
+      open
+      threadId={thread.id}
+      draft={draft}
+      onClose={onClose}
+      onCommitted={() => {
+        onClose();
+        actions.setThreadFocusSeq(null);
+      }}
+    />
+  );
+}

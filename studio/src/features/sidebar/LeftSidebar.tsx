@@ -13,6 +13,7 @@ import { fuzzyQueryScore } from '../../lib/fuzzy';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, type Project, type Thread } from '../../types/models';
+import { MoveThreadModal } from '../modals/ThreadActionModal';
 
 const THREAD_DRAG_MIME = 'application/x-chobits-thread-drag';
 const THREAD_DRAG_PREFIX = 'chobits-thread:';
@@ -68,6 +69,8 @@ export const LeftSidebar = memo(function LeftSidebar({
     shallowEqual,
   );
 
+  const [pendingMove, setPendingMove] = useState<{ threadId: string; projectId: string | null } | null>(null);
+  const movingThread = pendingMove && openThreads.find((th) => th.id === pendingMove.threadId);
   const [dragThreadId, setDragThreadId] = useState<string | null>(null);
   const [dropTargetProjectId, setDropTargetProjectId] = useState<string | null | undefined>(undefined);
 
@@ -153,7 +156,7 @@ export const LeftSidebar = memo(function LeftSidebar({
     e.preventDefault(); e.stopPropagation();
     const tid = readThreadDrag(e.dataTransfer, dragThreadId);
     const thread = tid ? openThreads.find((th) => th.id === tid) ?? null : null;
-    if (thread && canMoveThreadToProject(thread, targetProjectId)) actions.moveThreadToProject(thread.id, targetProjectId);
+    if (thread && canMoveThreadToProject(thread, targetProjectId)) setPendingMove({ threadId: thread.id, projectId: targetProjectId });
     clearDrag();
   };
 
@@ -323,6 +326,9 @@ export const LeftSidebar = memo(function LeftSidebar({
         <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>{t('topbarDirectory')}</Button>
       </div>
       {resizeHandle}
+      {pendingMove && movingThread && (
+        <MoveThreadModal thread={movingThread} projectId={pendingMove.projectId} onClose={() => setPendingMove(null)} />
+      )}
     </aside>
   );
 });

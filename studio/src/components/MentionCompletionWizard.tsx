@@ -9,6 +9,7 @@ import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../fea
 import { useI18n, useSliceT } from '../i18n';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
+import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import type { Identity, Thread, WorkerResource } from '../types/models';
 import { Avatar } from './Avatar';
@@ -275,9 +276,7 @@ export function useMentionCompletionWizard({
   }, [completion, resolvedActiveKey]);
 
   const dismissKeepAt = () => {
-    core.clearTimers();
-    core.pendingCaretRef.current = completion?.anchorEnd ?? (textareaRef.current?.value ?? text).length;
-    setCompletion(null);
+    core.dismissAt(completion?.anchorEnd ?? (textareaRef.current?.value ?? text).length);
   };
 
   const transitionToNextStage = (
@@ -299,10 +298,7 @@ export function useMentionCompletionWizard({
     core.clearTimers();
     setSpawningAgent(true);
     core.patchState({ transitionPhase: 'exiting', error: null });
-    const animWait = new Promise<void>((resolve) => {
-      if (typeof window === 'undefined') return resolve();
-      core.timersRef.current.exit = window.setTimeout(() => { core.timersRef.current.exit = null; resolve(); }, exitMsForRows(rows));
-    });
+    const animWait = new Promise<void>((resolve) => core.scheduleExit(exitMsForRows(rows), resolve, true));
     const [res] = await Promise.all([
       spawnAgent({ workerAddress: activeWorker.address, model: selectedModel ?? activeWorker.defaultModel ?? undefined, reasoningEffort: effortValue, originThreadId: originThread?.id }),
       animWait,
@@ -444,7 +440,13 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
     } else if (item.kind === 'harness' && item.worker) {
       const w = item.worker;
       testId = `${testIdPrefix}-harness-${w.harness}`;
-      main = (<>{badge(<Bot size={16} />)}<span className="cb-nt-completion-title">{formatHarnessDisplayName(w.harness)}</span></>);
+      const logo = getHarnessLogo(w.harness);
+      main = (
+        <>
+          {badge(logo ? <img src={logo} width={18} height={18} alt="" /> : <Bot size={16} />)}
+          <span className="cb-nt-completion-title">{formatHarnessDisplayName(w.harness)}</span>
+        </>
+      );
       right = (<><span className="cb-nt-completion-meta">{w.modelsLoading && !(w.models?.length) ? ti('workerModelsLoadingHint') : (w.site === localSite ? w.harness : `${w.harness}@${w.site}`)}</span>{arrow}</>);
     } else if (item.kind === 'model' && item.modelId) {
       const meta = [item.modelDisplayName && item.modelDisplayName.toLowerCase() !== item.modelId.toLowerCase() ? item.modelDisplayName : null, item.isDefaultModel ? t('newThreadCompletionDefaultTag') : null].filter(Boolean);

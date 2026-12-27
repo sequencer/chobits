@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import {
   UNCATEGORIZED_PROJECT_ID,
   isUncategorizedProjectId,
@@ -9,6 +9,9 @@ import {
   type Thread,
 } from '../types/models';
 import { buildStudioUrl, parseStudioLocation, resolveThreadFromRef } from '../lib/studioRouter';
+import type { EditorTabAction } from './editorTabs';
+import type { StudioApi } from './studioContext';
+import type { NavigationAction } from './studioNavigation';
 import { defaultRightPanelOpen } from './studioHelpers';
 import { canViewProjectHelper, getThreadAccessHelper } from './studioPermissions';
 
@@ -34,27 +37,17 @@ export interface UseStudioHistorySyncInput {
   activeFileByThread: Record<string, string | null>;
   scrollTargetSeq: { seq: number; nonce: number } | null;
   threadFocusSeq: number | null;
-  latestRef: RefObject<HistorySyncLatest>;
-  backendConnectedRef: RefObject<boolean>;
-  scrollNonceRef: RefObject<number>;
-  optimisticSwapRef: RefObject<boolean>;
-  skipNextHistoryWriteRef: RefObject<boolean>;
-  hasSyncedInitialUrlRef: RefObject<boolean>;
-  userNavigatedRef: RefObject<boolean>;
-  lastWrittenPathRef: RefObject<string>;
-  lastWrittenFocusRef: RefObject<number | null>;
-  replaceNextFocusRef: RefObject<boolean>;
+  read: () => HistorySyncLatest;
+  connected: boolean;
   loadThreadWorkspace: (threadId: string, force?: boolean) => Promise<void>;
-  setCenterView: Dispatch<SetStateAction<CenterViewMode>>;
+  dispatchNavigation: Dispatch<NavigationAction>;
   setSettingsSection: Dispatch<SetStateAction<SettingsSection>>;
-  setActiveProjectId: Dispatch<SetStateAction<string | null>>;
   setActiveThreadId: Dispatch<SetStateAction<string>>;
   setThreadFocusSeqState: Dispatch<SetStateAction<number | null>>;
   setRightPanelOpen: Dispatch<SetStateAction<boolean>>;
   setRightPanelMode: Dispatch<SetStateAction<RightPanelMode>>;
   setFileBrowserOpenState: Dispatch<SetStateAction<boolean>>;
-  setOpenTabsByThread: Dispatch<SetStateAction<Record<string, string[]>>>;
-  setActiveFileByThread: Dispatch<SetStateAction<Record<string, string | null>>>;
+  dispatchTabs: Dispatch<EditorTabAction>;
   setScrollTargetSeq: Dispatch<SetStateAction<{ seq: number; nonce: number } | null>>;
   setActiveWikiSlugByProject: Dispatch<SetStateAction<Record<string, string>>>;
   setWikiDraftMode: Dispatch<SetStateAction<'view' | 'edit' | 'new'>>;
@@ -74,36 +67,35 @@ export function useStudioHistorySync({
   activeFileByThread,
   scrollTargetSeq,
   threadFocusSeq,
-  latestRef,
-  backendConnectedRef,
-  scrollNonceRef,
-  optimisticSwapRef,
-  skipNextHistoryWriteRef,
-  hasSyncedInitialUrlRef,
-  userNavigatedRef,
-  lastWrittenPathRef,
-  lastWrittenFocusRef,
-  replaceNextFocusRef,
+  read,
+  connected,
   loadThreadWorkspace,
-  setCenterView,
+  dispatchNavigation,
   setSettingsSection,
-  setActiveProjectId,
   setActiveThreadId,
   setThreadFocusSeqState,
   setRightPanelOpen,
   setRightPanelMode,
   setFileBrowserOpenState,
-  setOpenTabsByThread,
-  setActiveFileByThread,
+  dispatchTabs,
   setScrollTargetSeq,
   setActiveWikiSlugByProject,
   setWikiDraftMode,
-}: UseStudioHistorySyncInput): void {
+}: UseStudioHistorySyncInput) {
+  const scrollNonceRef = useRef(scrollTargetSeq?.nonce ?? 0);
+  const optimisticSwapRef = useRef(false);
+  const skipNextHistoryWriteRef = useRef(false);
+  const hasSyncedInitialUrlRef = useRef(false);
+  const userNavigatedRef = useRef(false);
+  const lastWrittenPathRef = useRef(typeof window !== 'undefined' ? window.location.pathname : '/');
+  const lastWrittenFocusRef = useRef<number | null>(threadFocusSeq);
+  const replaceNextFocusRef = useRef(false);
+
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const handlePopState = () => {
       const route = parseStudioLocation(window.location);
-      const cur = latestRef.current;
+      const cur = read();
       userNavigatedRef.current = true;
       skipNextHistoryWriteRef.current = true;
       lastWrittenPathRef.current = window.location.pathname;
@@ -118,15 +110,13 @@ export function useStudioHistorySync({
           (!cur.bootstrapSettled && Boolean(route.threadRef)) ||
           Boolean(matched && getThreadAccessHelper(matched, proj, cur.viewer, cur.isSiteAdmin).canRead);
         if (!canOpen) {
-          setCenterView('dashboard');
-          setActiveProjectId(null);
+          dispatchNavigation({ type: 'navigate', view: 'dashboard' });
           setThreadFocusSeqState(null);
           return;
         }
         const tid = matched?.id ?? route.threadRef!;
         setActiveThreadId(tid);
-        setActiveProjectId(null);
-        setCenterView('thread');
+        dispatchNavigation({ type: 'navigate', view: 'thread' });
         setThreadFocusSeqState(nextFocus);
         setRightPanelOpen(route.rightPanelOpen ?? defaultRightPanelOpen());
         setRightPanelMode(route.rightPanelMode ?? 'info');
@@ -134,17 +124,14 @@ export function useStudioHistorySync({
         if (cur.bootstrapSettled && matched) {
           if (route.editorFile) {
             const tf = route.editorFile;
-            setOpenTabsByThread((p) =>
-              (p[matched.id] ?? []).includes(tf) ? p : { ...p, [matched.id]: [...(p[matched.id] ?? []), tf] },
-            );
-            setActiveFileByThread((p) => ({ ...p, [matched.id]: tf }));
+            dispatchTabs({ type: 'open', threadId: matched.id, path: tf });
           }
           if (route.postSeq !== undefined) {
             setScrollTargetSeq({ seq: route.postSeq, nonce: ++scrollNonceRef.current });
           } else {
             setScrollTargetSeq(null);
           }
-          if (backendConnectedRef.current && route.rightPanelMode === 'editor' && (route.rightPanelOpen ?? true)) {
+          if (connected && route.rightPanelMode === 'editor' && (route.rightPanelOpen ?? true)) {
             void loadThreadWorkspace(matched.id);
           }
         }
@@ -154,9 +141,8 @@ export function useStudioHistorySync({
       setThreadFocusSeqState(null);
       if (route.centerView === 'project' || route.centerView === 'project-wiki') {
         if (isUncategorizedProjectId(route.projectId)) {
-          setActiveProjectId(UNCATEGORIZED_PROJECT_ID);
           setWikiDraftMode('view');
-          setCenterView('project');
+          dispatchNavigation({ type: 'navigate', view: 'project', projectId: UNCATEGORIZED_PROJECT_ID });
           return;
         }
         const proj = route.projectId ? cur.projectsById.get(route.projectId) : undefined;
@@ -167,47 +153,36 @@ export function useStudioHistorySync({
               ? proj.id
               : null;
         if (resolvedId) {
-          setActiveProjectId(resolvedId);
           if (route.wikiSlug) setActiveWikiSlugByProject((p) => ({ ...p, [resolvedId]: route.wikiSlug! }));
           setWikiDraftMode('view');
-          setCenterView(route.centerView);
+          dispatchNavigation({ type: 'navigate', view: route.centerView, projectId: resolvedId });
         } else {
-          setCenterView('dashboard');
-          setActiveProjectId(null);
+          dispatchNavigation({ type: 'navigate', view: 'dashboard' });
         }
         return;
       }
 
-      setCenterView(route.centerView);
+      dispatchNavigation({ type: 'navigate', view: route.centerView });
       setSettingsSection(route.settingsSection ?? 'general');
-      setActiveProjectId(null);
       setWikiDraftMode('view');
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, [
-    backendConnectedRef,
-    lastWrittenFocusRef,
-    lastWrittenPathRef,
-    latestRef,
+    connected,
+    read,
     loadThreadWorkspace,
-    replaceNextFocusRef,
-    scrollNonceRef,
-    setActiveFileByThread,
-    setActiveProjectId,
     setActiveThreadId,
     setActiveWikiSlugByProject,
-    setCenterView,
+    dispatchNavigation,
     setFileBrowserOpenState,
-    setOpenTabsByThread,
+    dispatchTabs,
     setRightPanelMode,
     setRightPanelOpen,
     setScrollTargetSeq,
     setSettingsSection,
     setThreadFocusSeqState,
     setWikiDraftMode,
-    skipNextHistoryWriteRef,
-    userNavigatedRef,
   ]);
 
   useEffect(() => {
@@ -271,18 +246,40 @@ export function useStudioHistorySync({
     bootstrapSettled,
     centerView,
     fileBrowserOpen,
-    hasSyncedInitialUrlRef,
-    lastWrittenFocusRef,
-    lastWrittenPathRef,
-    optimisticSwapRef,
-    replaceNextFocusRef,
     rightPanelMode,
     rightPanelOpen,
     scrollTargetSeq,
     settingsSection,
-    skipNextHistoryWriteRef,
     threadFocusSeq,
-    userNavigatedRef,
     wikiByProject,
   ]);
+
+  return useMemo(() => {
+    const navigate = (action: Extract<NavigationAction, { type: 'navigate' }>) => {
+      userNavigatedRef.current = true;
+      dispatchNavigation(action);
+    };
+    const focusThread: StudioApi['setThreadFocusSeq'] = (seq, options) => {
+      userNavigatedRef.current = true;
+      replaceNextFocusRef.current = Boolean(options?.replace);
+      setThreadFocusSeqState(seq);
+    };
+    return {
+      navigate,
+      focusThread,
+      nextScrollNonce: () => ++scrollNonceRef.current,
+      showThread(threadId: string) {
+        setActiveThreadId(threadId);
+        navigate({ type: 'navigate', view: 'thread' });
+      },
+      replaceThreadId(from: string, to: string) {
+        if (from !== to) optimisticSwapRef.current = true;
+        setActiveThreadId((current) => current === from ? to : current);
+      },
+      replaceProjectId(from: string, to: string) {
+        if (from !== to) optimisticSwapRef.current = true;
+        dispatchNavigation({ type: 'replaceProject', from, to });
+      },
+    };
+  }, [dispatchNavigation, setActiveThreadId, setThreadFocusSeqState]);
 }

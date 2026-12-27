@@ -207,8 +207,8 @@ interface KeyedWordQuery extends WordCompletionQuery { readonly key: string; }
 
 /** Single-flight, zero-flicker word completion controller with 256-entry cache and prefix projection. */
 export class WordCompletionController {
-  readonly #fetchComplete: WordCompleteFetcher;
-  readonly #onUpdate: () => void;
+  #fetchComplete: WordCompleteFetcher;
+  readonly #listeners = new Set<() => void>();
   readonly #prose = new ProseSource();
   readonly #cache = new Map<string, string | null>();
   #scope = '';
@@ -219,49 +219,77 @@ export class WordCompletionController {
   #displayed?: { key: string; suffix: string | null };
   #dismissedKey?: string;
 
-  constructor(fetchComplete: WordCompleteFetcher, onUpdate: () => void) {
+  constructor(fetchComplete: WordCompleteFetcher, onUpdate?: () => void) {
     this.#fetchComplete = fetchComplete;
-    this.#onUpdate = onUpdate;
+    if (onUpdate) this.#listeners.add(onUpdate);
   }
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  };
+
+  #notify(): void {
+    for (const listener of this.#listeners) listener();
+  }
+
+  setFetcher(fetcher: WordCompleteFetcher): void { this.#fetchComplete = fetcher; }
 
   setScope(scope: string): void {
     if (this.#scope === scope) return;
     this.#scope = scope;
     this.#generation += 1;
     this.#cache.clear();
-    this.reset();
+    this.#clear();
   }
 
-  getCompletion(text: string, cursor: number): string | null {
-    const query = this.#buildQuery(text, cursor);
-    if (!query) { this.#displayed = undefined; return null; }
-    if (this.#dismissedKey === query.key) { this.#displayed = { key: query.key, suffix: null }; return null; }
-    if (!this.#cache.has(query.key) && this.#activeKey !== query.key && this.#queued?.key !== query.key) {
-      if (this.#activeKey !== undefined) this.#queued = query;
-      else void this.#run(query);
-    }
-    const cached = this.#cache.get(query.key);
+  // Render can read the projected suffix without starting a request or publishing a selection.
+  peek(query: WordCompletionQuery | undefined): string | null {
+    if (!query) return null;
+    const key = this.#key(query);
+    if (this.#dismissedKey === key) return null;
+    const cached = this.#cache.get(key);
+    if (cached !== undefined) return cached;
     const shown = this.#lastShown;
-    const projected = shown && shown.before === query.before && shown.word.length > query.prefix.length &&
+    return shown && shown.before === query.before && shown.word.length > query.prefix.length &&
       shown.word.toLocaleLowerCase().startsWith(query.prefix.toLocaleLowerCase())
       ? shown.word.slice(query.prefix.length) : null;
-    const suffix = cached !== undefined ? cached : projected;
-    this.#displayed = { key: query.key, suffix };
+  }
+
+  request(query: WordCompletionQuery | undefined): string | null {
+    this.#queued = undefined;
+    if (!query) { this.#displayed = undefined; return null; }
+    const key = this.#key(query);
+    const suffix = this.peek(query);
+    this.#displayed = { key, suffix };
     if (suffix) this.#lastShown = { before: query.before, word: query.prefix + suffix };
+    if (this.#dismissedKey !== key && !this.#cache.has(key) && this.#activeKey !== key) {
+      if (this.#activeKey !== undefined) this.#queued = { ...query, key };
+      else void this.#run({ ...query, key });
+    }
     return suffix;
   }
 
-  dismissCurrent(text: string, cursor: number): void {
-    const query = this.#buildQuery(text, cursor);
-    if (query) this.#dismissedKey = query.key;
-    this.#lastShown = this.#displayed = undefined;
+  getCompletion(text: string, cursor: number): string | null {
+    return this.request(extractWordCompletionQuery(text, cursor, this.#prose));
   }
 
-  reset(): void { this.#queued = this.#lastShown = this.#displayed = this.#dismissedKey = undefined; }
+  dismissCurrent(text: string, cursor: number): void {
+    const query = extractWordCompletionQuery(text, cursor, this.#prose);
+    if (query) this.#dismissedKey = this.#key(query);
+    this.#queued = this.#lastShown = this.#displayed = undefined;
+    this.#notify();
+  }
 
-  #buildQuery(text: string, cursor: number): KeyedWordQuery | undefined {
-    const raw = extractWordCompletionQuery(text, cursor, this.#prose);
-    return raw ? { ...raw, key: `${this.#scope}\u0000${raw.prefix}\u0000${raw.before}` } : undefined;
+  reset(): void {
+    this.#clear();
+    this.#notify();
+  }
+
+  #clear(): void { this.#queued = this.#lastShown = this.#displayed = this.#dismissedKey = undefined; }
+
+  #key(query: WordCompletionQuery): string {
+    return `${this.#scope}\u0000${query.prefix}\u0000${query.before}`;
   }
 
   async #run(query: KeyedWordQuery): Promise<void> {
@@ -278,6 +306,6 @@ export class WordCompletionController {
     const queued = this.#queued;
     this.#queued = undefined;
     if (queued && !this.#cache.has(queued.key)) void this.#run(queued);
-    if (current && this.#displayed?.key === query.key && this.#displayed.suffix !== suffix) this.#onUpdate();
+    if (current && this.#displayed?.key === query.key && this.#displayed.suffix !== suffix) this.#notify();
   }
 }

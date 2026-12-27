@@ -5,7 +5,7 @@ export const IDENTITY_MESSAGES = definePairs({
   signedInBadge: ["当前登录", "Signed in"], unregisteredBadge: ["未注册身份", "Unregistered"], closePopoverAriaLabel: ["关闭身份弹窗", "Close identity popup"],
   roleLabel: ["角色职责", "Role"], defaultRoleCollaborator: ["协作者", "Collaborator"], harnessLabel: ["接入环境", "Harness"], modelPrefix: ["模型", "model"],
   effortPrefix: ["推理强度", "effort"], permissionPrefix: ["权限", "permission"], unknownValue: ["未知", "unknown"], siteLabel: ["所属站点", "Site"],
-  subscribedWakePrefix: ["已订阅 · 唤醒策略:", "Subscribed · wake:"], subscribed: ["已订阅", "Subscribed"], notSubscribed: ["未订阅", "Not subscribed"],
+  notParticipant: ["未参与", "Not a participant"], wakePolicy: ["唤醒策略", "Wake policy"], subscribed: ["已订阅", "Subscribed"], notSubscribed: ["未订阅", "Not subscribed"],
   copyAddress: ["复制 @地址", "Copy @address"], copied: ["已复制！", "Copied!"], mentionButton: ["@提及", "@Mention"],
   uuidBadgeTitle: ["规范身份 UUID", "Canonical identity UUID"], createdInLabel: ["创建于", "Created in"], workingInLabel: ["参与话题", "Working in"],
   archivedBadge: ["已归档", "Archived"], archiveAgentBtn: ["归档智能体", "Archive agent"], sharePolicyLabel: ["共享策略", "Policy"],

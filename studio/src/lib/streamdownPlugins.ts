@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import { createCjkPlugin } from '@streamdown/cjk';
 import { defaultRehypePlugins, defaultRemarkPlugins, type MathPlugin, type PluginConfig, type StreamdownProps } from 'streamdown/core';
 import { resolveBlobHttpUrl, resolveMarkdownImageSrc } from './blobUri';
@@ -61,25 +61,22 @@ function requestMathPlugin(): void {
     });
 }
 
+function subscribeMath(listener: () => void) {
+  if (!loadedMathPlugin) {
+    mathListeners.add(listener);
+    requestMathPlugin();
+  }
+  return () => { mathListeners.delete(listener); };
+}
+
+const noSubscription = () => () => {};
+const getMathPlugins = () => fullStreamdownPlugins ?? baseStreamdownPlugins;
+const getBasePlugins = () => baseStreamdownPlugins;
+
 export function useStudioStreamdownPlugins(text: string): PluginConfig {
   const needsMath = hasMathSyntax(text);
-  const [, setMathReady] = useState(() => Boolean(loadedMathPlugin));
-
-  useEffect(() => {
-    if (!needsMath) return undefined;
-    if (loadedMathPlugin) {
-      setMathReady(true);
-      return undefined;
-    }
-    const onReady = () => setMathReady(true);
-    mathListeners.add(onReady);
-    requestMathPlugin();
-    return () => {
-      mathListeners.delete(onReady);
-    };
-  }, [needsMath]);
-
-  return needsMath && fullStreamdownPlugins ? fullStreamdownPlugins : baseStreamdownPlugins;
+  const getSnapshot = needsMath ? getMathPlugins : getBasePlugins;
+  return useSyncExternalStore(needsMath ? subscribeMath : noSubscription, getSnapshot, getSnapshot);
 }
 
 export const studioStreamdownPlugins: PluginConfig = fullStreamdownPlugins ?? baseStreamdownPlugins;

@@ -454,7 +454,7 @@ export class DemoVirtualServer {
     if (sub.length === 1 && method === 'PATCH') {
       if (body.status === 'closed' && thread.status === 'open') this.cancelThreadWork(thread);
       if (body.status === 'open' || body.status === 'closed') thread.status = body.status;
-      if ('projectId' in body) thread.projectId = (body.projectId as string | null) ?? null;
+      if ('projectId' in body) thread.projectId = (body.projectId as string) || null;
       if (typeof body.title === 'string') thread.title = body.title;
       thread.updatedAt = nowShortClock();
       this.emitSse('thread_updated', { thread }, thread.id);
@@ -613,9 +613,10 @@ export class DemoVirtualServer {
     }
     if (sub[1] === 'participants' && sub[2]) {
       if (method === 'PUT') {
-        const subscribed = Boolean(body.subscribed), tp = body.triggerPolicy ? (normalizeTriggerPolicy(String(body.triggerPolicy)) as AgentTriggerPolicy) : undefined;
+        const tp = body.triggerPolicy ? (normalizeTriggerPolicy(String(body.triggerPolicy)) as AgentTriggerPolicy) : undefined;
         const role = body.role ? (String(body.role) as ThreadRole) : undefined;
         const idx = thread.participants.findIndex((p) => sameDemoIdentity(p.address, sub[2]));
+        const subscribed = typeof body.subscribed === 'boolean' ? body.subscribed : thread.participants[idx]?.subscribed ?? false;
         if (idx >= 0) thread.participants[idx] = { ...thread.participants[idx]!, subscribed, ...(tp ? { triggerPolicy: tp } : {}), ...(role ? { role } : {}) };
         else thread.participants.push({ address: sub[2], subscribed, ...(tp ? { triggerPolicy: tp } : {}), ...(role ? { role } : {}) });
       } else if (method === 'DELETE') thread.participants = thread.participants.filter((p) => !sameDemoIdentity(p.address, sub[2]));

@@ -152,12 +152,12 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const dragTimer = useSafeTimeout();
 
   const zoomBy = useCallback((step: -1 | 0 | 1) => {
-    setFontSize((prev) => {
-      const next = step === 0 ? DEFAULT_FONT_SIZE : Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, prev + step));
-      try { localStorage.setItem(ZOOM_STORAGE_KEY, String(next)); } catch { /* ignore */ }
-      return next;
-    });
+    setFontSize((prev) => step === 0 ? DEFAULT_FONT_SIZE : Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, prev + step)));
   }, []);
+
+  useEffect(() => {
+    try { localStorage.setItem(ZOOM_STORAGE_KEY, String(fontSize)); } catch { /* ignore */ }
+  }, [fontSize]);
 
   useEffect(() => {
     const strip = tabStripRef.current;

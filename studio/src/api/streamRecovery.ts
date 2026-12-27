@@ -1,4 +1,5 @@
 export interface StudioHello {
+  onlineHumans?: string[];
   bootId?: string; currentSeq?: number; resume?: 'fresh' | 'replayed' | 'resync'; replayFromSeq?: number;
 }
 

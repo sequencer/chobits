@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from 'react';
+import { isRemoteThread } from '../lib/studioRouter';
 import {
   threadCanonicalId,
   type AgentSpawnRequest, type ExecutionGateHold, type Identity, type Project, type Thread, type ThreadAccessInfo, type ThreadInvitation, type ThreadPostItem, type WakePlan,
@@ -174,7 +175,7 @@ export function useStudioDerived({
 
   const canMoveThreadToProject = useCallback(
     (thread: Thread, targetProjectId: string | null, viewerAddr?: string) =>
-      canMoveThreadToProjectHelper(
+      !isRemoteThread(thread) && canMoveThreadToProjectHelper(
         thread,
         getProject(thread.projectId),
         getProject(targetProjectId),
@@ -394,14 +395,15 @@ export function useStudioDerived({
         ) {
           continue;
         }
-        if (!thread.participants.some((p) => p.address === target && p.subscribed)) continue;
+        const subscribed = sameIdentity(target, viewer) ? thread.viewerSubscribed : undefined;
+        if (!(subscribed ?? thread.participants.some((p) => sameIdentity(p.address, target) && p.subscribed))) continue;
         const unreadCount = getUnreadCountForThread(thread, target);
         if (unreadCount > 0) results.push({ thread, unreadCount });
       }
       results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));
       return results;
     },
-    [getUnreadCountForThread, isTargetSiteAdmin, projectsById, threads],
+    [getUnreadCountForThread, isTargetSiteAdmin, projectsById, threads, viewer],
   );
 
   const viewerSubscribedUpdates = useMemo(

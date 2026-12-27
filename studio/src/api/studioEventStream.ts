@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import type {
   AgentSpawnRequest,
   ApprovalHistoryItem,
@@ -25,6 +25,7 @@ import { isStaleRunUpdate, mergeRunFrames } from './runStream';
 import type { AuthenticatedSession } from './sessionStore';
 import { createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
 import { mergeThreadPreservingLiveRuns, upsertById } from './studioHelpers';
+import { parseIdentityAddress } from './wakePlan';
 import { sameIdentity } from './studioPermissions';
 import { normalizeFuseDraft, normalizeInvitation, normalizeThread } from './wireAdapters';
 
@@ -42,8 +43,7 @@ export interface UseStudioEventStreamInput {
   applyBootstrap: (data: StudioBootstrapResponse) => void;
   onSessionSwitch?: (nextBootstrap: StudioBootstrapResponse) => void;
   loadThreadWorkspace: (threadId: string, force?: boolean) => Promise<void>;
-  latestRef: RefObject<EventStreamLatest>;
-  loginUpdateListenersRef: RefObject<Set<(session: WorkerLoginSession) => void>>;
+  read: () => EventStreamLatest;
   setStreamReconnecting: Dispatch<SetStateAction<boolean>>;
   setThreads: Dispatch<SetStateAction<Thread[]>>;
   setIdentities: Dispatch<SetStateAction<Identity[]>>;
@@ -68,8 +68,7 @@ export function useStudioEventStream({
   applyBootstrap,
   onSessionSwitch,
   loadThreadWorkspace,
-  latestRef,
-  loginUpdateListenersRef,
+  read,
   setStreamReconnecting,
   setThreads,
   setIdentities,
@@ -84,7 +83,8 @@ export function useStudioEventStream({
   setApprovalHistory,
   setCronjobs,
   setSecrets,
-}: UseStudioEventStreamInput): void {
+}: UseStudioEventStreamInput) {
+  const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
   useEffect(() => {
     if (!isLiveSession || !session) return undefined;
     let cancelled = false;
@@ -114,8 +114,9 @@ export function useStudioEventStream({
 
     const resync = () => {
       const targets = new Set<string>();
-      if (latestRef.current.activeThreadId) targets.add(latestRef.current.activeThreadId);
-      for (const t of latestRef.current.threads) {
+      const { activeThreadId, threads } = read();
+      if (activeThreadId) targets.add(activeThreadId);
+      for (const t of threads) {
         if (t.items.some((item) => item.type === 'run' && item.status === 'running')) targets.add(t.id);
       }
       recovery.resync([...targets]);
@@ -131,6 +132,15 @@ export function useStudioEventStream({
       if (evt.type === 'hello' && evt.payload && typeof evt.payload === 'object') {
         const hello = evt.payload as StudioHello;
         recovery.connected();
+        if (Array.isArray(hello.onlineHumans)) {
+          const online = new Set(hello.onlineHumans);
+          const localSite = parseIdentityAddress(session.bootstrap.viewer).site;
+          setIdentities((prev) => prev.map((id) =>
+            id.kind === 'human' && id.status !== 'archived' && id.site === localSite
+              ? { ...id, status: online.has(id.address) ? 'online' : 'offline' }
+              : id,
+          ));
+        }
         if (needsSnapshot(hello, cursor)) resync();
         cursor = { bootId: hello.bootId, currentSeq: hello.replayFromSeq ?? hello.currentSeq };
         return;
@@ -208,7 +218,7 @@ export function useStudioEventStream({
         };
         const targetThreadId = ru.threadId ?? eventThreadId;
         const targetHomeSite = ru.homeSite ?? eventHomeSite;
-        const matchedThread = latestRef.current.threads.find((th) => matchThread(th, targetThreadId, targetHomeSite));
+        const matchedThread = read().threads.find((th) => matchThread(th, targetThreadId, targetHomeSite));
         const matchedRun = Boolean(matchedThread?.items.some((item) => item.type === 'run' && item.runId === ru.runId));
         if (ru.runId) {
           setThreads((prev) =>
@@ -557,7 +567,7 @@ export function useStudioEventStream({
       }
 
       const knownTarget = eventThreadId
-        ? latestRef.current.threads.find((t) => matchThread(t, eventThreadId, eventHomeSite))
+        ? read().threads.find((t) => matchThread(t, eventThreadId, eventHomeSite))
         : undefined;
       const knownPost = (evt.type === 'post_created' || evt.type === 'thread_updated' || evt.type === 'thread_summary_updated') && Boolean(knownTarget);
       recovery.refresh(knownPost ? knownTarget!.id : undefined);
@@ -572,9 +582,8 @@ export function useStudioEventStream({
     applyBootstrap,
     initialThreadId,
     isLiveSession,
-    latestRef,
+    read,
     loadThreadWorkspace,
-    loginUpdateListenersRef,
     onSessionSwitch,
     session,
     setApprovalHistory,
@@ -593,4 +602,10 @@ export function useStudioEventStream({
     setWorkerResources,
     shouldLoadInitialWorkspace,
   ]);
+
+  return useCallback((listener: (session: WorkerLoginSession) => void) => {
+    const listeners = loginUpdateListenersRef.current;
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  }, []);
 }

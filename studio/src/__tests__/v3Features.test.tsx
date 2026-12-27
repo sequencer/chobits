@@ -74,7 +74,7 @@ describe('Chobits v3 Studio features', () => {
 
     const infoHtml = wrap(<ThreadInfoSidebar thread={REMOTE_JOINED_THREAD_SEED} />);
     expect(infoHtml).toContain('远端加入的话题不包含主站项目或 Wiki 控制权');
-    expect(infoHtml).not.toContain(`thread-move-project-${REMOTE_JOINED_THREAD_SEED.id}`);
+    expect(headerHtml).not.toContain('移至项目');
 
     const timelineHtml = wrap(<ThreadTimeline thread={REMOTE_JOINED_THREAD_SEED} />);
     expect(timelineHtml).toContain('data-testid="pending-remote-submissions"');

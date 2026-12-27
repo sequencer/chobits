@@ -3,7 +3,9 @@ import { Button, InlineLoading, Layer, preview__IconIndicator as IconIndicator }
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
+import { sameIdentity } from '../api/studioPermissions';
 import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
+import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -72,7 +74,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const addr = resolvedInfo?.address ?? rawAddr;
   const handleWebglFailed = useCallback(() => setWebglFailed(true), []);
 
-  useEffect(() => { setCopied(false); setWebglFailed(false); setEdit(null); }, [addr]);
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 1200);
@@ -116,12 +117,22 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const info = resolvedInfo ?? getIdentity(addr);
   const siteInfo = sites.find((s) => s.id === (info?.site ?? parsed.site));
   const viewerAccess = activeThread ? getThreadAccess(activeThread) : null;
-  const isAgent = info?.kind === 'agent';
+  const participant = activeThread?.participants.find((p) => sameIdentity(p.address, addr));
+  const isAgent = (participant?.kind ?? info?.kind) === 'agent';
+  const logo = isAgent ? getHarnessLogo(info?.harness) : undefined;
+  const staticAvatar = (
+    <div className="cb-identity-popover-fallback">
+      <img
+        src={logo ?? getAvatarSvgDataUri(addr)}
+        alt={formatMentionHandle(addr)}
+        className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`}
+      />
+    </div>
+  );
   const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
-  const canEditAgent = isAgent && !isArchivedAgent && workerResources.length > 0 && Boolean(info.workerAddress);
+  const canEditAgent = isAgent && !isArchivedAgent && workerResources.length > 0 && Boolean(info?.workerAddress);
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
   const canMention = !isArchivedAgent && (!isAgent || !info || isAgentReadyToMention(info)) && centerView === 'thread' && activeThread?.status === 'open' && Boolean(viewerAccess?.canTalk);
-  const participant = activeThread?.participants.find((p) => p.address === addr || p.address === rawAddr);
   const hasRunning =
     activeThread?.items.some((item) => item.type === 'run' && (item.agent === addr || item.agent === rawAddr) && item.status === 'running') ?? false;
   const targetAccess = activeThread ? getThreadAccess(activeThread, addr) : null;
@@ -144,20 +155,10 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
       <Layer withBackground>
         <div className="cb-identity-popover-layout">
           <div className="cb-identity-popover-stage-col">
-            {webglFailed ? (
-              <div className="cb-identity-popover-fallback">
-                <img src={getAvatarSvgDataUri(addr)} alt={formatMentionHandle(addr)} className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`} />
-              </div>
-            ) : (
+            {logo || webglFailed ? staticAvatar : (
               <>
                 <div className="cb-identity-popover-canvas">
-                  <Suspense
-                    fallback={
-                      <div className="cb-identity-popover-fallback">
-                        <img src={getAvatarSvgDataUri(addr)} alt={formatMentionHandle(addr)} className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`} />
-                      </div>
-                    }
-                  >
+                  <Suspense fallback={staticAvatar}>
                     <IdentityAvatar3DStage address={addr} onWebglFailed={handleWebglFailed} />
                   </Suspense>
                 </div>
@@ -174,7 +175,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                   {info ? (
                     <>
                       <Tag size="sm" type={isAgent ? 'purple' : 'cool-gray'}>{isAgent ? tc('kindAgent') : tc('kindHuman')}</Tag>
-                      <IconIndicator kind={IDENTITY_KIND[info.status] ?? 'informative'} label={translateIdentityStatus(info.status, tc)} />
+                      {info.status && <IconIndicator kind={IDENTITY_KIND[info.status]} label={translateIdentityStatus(info.status, tc)} />}
                       {info.kind === 'human' && (addr === viewer || rawAddr === viewer) && <Tag size="sm" type="blue">{t('signedInBadge')}</Tag>}
                     </>
                   ) : <Tag size="sm" type="gray">{t('unregisteredBadge')}</Tag>}
@@ -235,16 +236,18 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
               {showThreadRow && activeThread && (
                 <InfoRow label={tc('threadPrefix', { iid: activeThread.iid })}>
                   {isAgent ? (
-                    participant?.subscribed ? (
+                    participant ? (
                       <div className="cb-dir-tag-row">
-                        <span>{t('subscribedWakePrefix')} <code className="cb-modal-mono">{participant.triggerPolicy ?? 'mention'}</code></span>
+                        <span>{t('wakePolicy')} <code className="cb-modal-mono">{participant.triggerPolicy ?? 'mention'}</code></span>
                         {hasRunning && <IconIndicator kind="in-progress" label={tc('runRunning')} />}
                       </div>
-                    ) : t('notSubscribed')
+                    ) : t('notParticipant')
                   ) : (
                     <div className="cb-dir-tag-row">
                       {targetAccess && <Tag size="sm" type={ROLE_TAG[targetAccess.roleLabel] ?? 'cool-gray'}>{translateRoleLabel(targetAccess.roleLabel, tc)}</Tag>}
-                      <span>{participant?.subscribed ? t('subscribed') : t('notSubscribed')}</span>
+                      {sameIdentity(viewer, addr) && (
+                        <span>{(activeThread.viewerSubscribed ?? participant?.subscribed) ? t('subscribed') : t('notSubscribed')}</span>
+                      )}
                     </div>
                   )}
                 </InfoRow>
@@ -300,5 +303,5 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
 
 export const IdentityPopover = memo(function IdentityPopover(): JSX.Element | null {
   const identityPopover = useStudioSelector((s) => s.identityPopover);
-  return identityPopover ? <IdentityPopoverBody identityPopover={identityPopover} /> : null;
+  return identityPopover ? <IdentityPopoverBody key={identityPopover.address} identityPopover={identityPopover} /> : null;
 });

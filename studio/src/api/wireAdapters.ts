@@ -332,6 +332,7 @@ export function normalizeThread(raw: unknown): Thread {
   const participants: ParticipantSubscription[] = Array.isArray(obj.participants)
     ? (obj.participants as unknown[]).filter(isRecord).map((p) => ({
         address: typeof p.address === 'string' ? p.address : '',
+        ...(p.kind === 'agent' || p.kind === 'human' ? { kind: p.kind } : {}),
         subscribed: Boolean(p.subscribed),
         ...(p.triggerPolicy !== undefined ? { triggerPolicy: normalizeTriggerPolicy(String(p.triggerPolicy)) } : {}),
         ...(typeof p.role === 'string' ? { role: p.role as ParticipantSubscription['role'] } : {}),
@@ -383,6 +384,7 @@ export function normalizeThread(raw: unknown): Thread {
     ...(pendingSubmissions ? { pendingSubmissions } : {}),
     detailLoaded,
     ...(viewerRole ? { viewerRole } : {}),
+    ...(typeof obj.viewerSubscribed === 'boolean' ? { viewerSubscribed: obj.viewerSubscribed } : {}),
     ...(typeof obj.unreadCount === 'number' ? { unreadCount: obj.unreadCount } : {}),
     ...(unhandledMentionSeqs ? { unhandledMentionSeqs } : {}),
     ...(typeof obj.pinned === 'boolean' ? { pinned: obj.pinned } : {}),

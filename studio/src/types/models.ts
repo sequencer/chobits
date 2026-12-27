@@ -159,6 +159,7 @@ export interface ThreadRunItem {
 export type ThreadTimelineItem = ThreadPostItem | ThreadEventItem | ThreadRunItem;
 
 export interface ParticipantSubscription {
+  kind?: Identity['kind'];
   address: string;
   subscribed: boolean;
   triggerPolicy?: AgentTriggerPolicy;
@@ -186,6 +187,7 @@ export interface Thread {
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
   detailLoaded?: boolean;
   viewerRole?: ThreadRole;
+  viewerSubscribed?: boolean;
   unreadCount?: number;
   unhandledMentionSeqs?: number[];
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;

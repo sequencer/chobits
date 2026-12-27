@@ -1,5 +1,5 @@
 import {
-  memo, useCallback, useEffect, useMemo, useRef, useState,
+  memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type ComponentProps, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
 } from 'react';
 import {
@@ -65,7 +65,7 @@ const PROFILER_INDICATOR_MAP: Record<ProfilerTurn['status'], IconIndicatorKind> 
 const rectStyle = (r: PickHighlightRect): CSSProperties => ({
   top: `${r.top}px`, left: `${r.left}px`, width: `${r.width}px`, height: `${r.height}px`,
 });
-const onActivateKey = (fn: () => void) => (e: ReactKeyboardEvent) => {
+const onActivateKey = (e: ReactKeyboardEvent, fn: () => void) => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(); }
 };
 
@@ -184,11 +184,6 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
   const [selectedNetId, setSelectedNetId] = useState<number | null>(null);
   const tableScrollerRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    setSelectedRowKey(null); setBreadcrumbs([]); setPicking(false);
-    setPickNotice(null); setPickRect(null); setTurnOpenMap({}); setSelectedNetId(null);
-  }, [thread.id]);
-
   const threadRuns = useMemo(() => thread.items.filter((it): it is ThreadRunItem => it.type === 'run'), [thread.items]);
   const latestTraceRun = threadRuns.find((r) => r.status === 'running') ?? threadRuns[threadRuns.length - 1] ?? null;
 
@@ -267,7 +262,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
   }, [rawByKey, revealTargetInChat]);
 
   useEffect(() => {
-    if (!picking) { setPickRect(null); return undefined; }
+    if (!picking) return;
     const extractTargetFromPoint = (clientX: number, clientY: number): { el: HTMLElement; target: DevtoolsChatTarget } | null => {
       const chatRoot = chatRootRef.current;
       if (!chatRoot) return null;
@@ -444,7 +439,20 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
     summaryCards.push({ title: t('dtSummaryTokens'), rows: tokenRows });
   }
 
-  const centerRect = picking ? centerContainerRef.current?.getBoundingClientRect() : undefined;
+  const [centerRect, setCenterRect] = useState<PickHighlightRect | null>(null);
+  useLayoutEffect(() => {
+    const el = centerContainerRef.current;
+    if (!picking || !el) return;
+    const measure = () => setCenterRect(el.getBoundingClientRect());
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [centerContainerRef, picking]);
 
   return (
     <section className="cb-dt-root" aria-label={t('dtTitle')} data-testid="devtools-panel">
@@ -477,7 +485,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
                       selectedIndex={presentation === 'session-log' ? 0 : 1}
                       onChange={({ selectedIndex }) => {
                         setPresentation(selectedIndex === 1 ? 'chat-node' : 'session-log');
-                        setSelectedRowKey(null); setBreadcrumbs([]); setPicking(false);
+                        setSelectedRowKey(null); setBreadcrumbs([]); setPicking(false); setPickRect(null);
                       }}
                       ariaLabel={t('dtRawLogOption')}
                       tabs={[t('dtRawLogOption'), t('dtChatGroupOption')]}
@@ -489,7 +497,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
                   </Tag>
 
                   <IconButton kind={picking ? 'primary' : 'ghost'} size="sm" label={t('dtPickerBtnTitle')} data-testid="dt-picker-btn"
-                    onClick={() => { setPickNotice(null); setPicking((p) => !p); }}>
+                    onClick={() => { setPickNotice(null); setPickRect(null); setPicking((p) => !p); }}>
                     <CenterCircle size={16} />
                   </IconButton>
 
@@ -600,7 +608,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
                           <TableRow
                             key={row.key} data-inspector-key={row.key} tabIndex={0}
                             className={['cb-dt-row', row.key === selectedRowKey && 'is-selected', isContextOnly && 'is-context-only'].filter(Boolean).join(' ')}
-                            onClick={activate} onKeyDown={onActivateKey(activate)}
+                            onClick={activate} onKeyDown={(e) => onActivateKey(e, activate)}
                           >
                             <TableCell className="cb-dt-cell-mono">{row.indexLabel}</TableCell>
                             <TableCell className="cb-dt-cell-mono" style={{ paddingLeft: `${6 + row.depth * 14}px` }}>
@@ -905,7 +913,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
                           {networkEntries.map((entry) => (
                             <TableRow key={entry.id} tabIndex={0}
                               className={`cb-dt-row${entry.id === selectedNetId ? ' is-selected' : ''}`}
-                              onClick={() => setSelectedNetId(entry.id)} onKeyDown={onActivateKey(() => setSelectedNetId(entry.id))}>
+                              onClick={() => setSelectedNetId(entry.id)} onKeyDown={(e) => onActivateKey(e, () => setSelectedNetId(entry.id))}>
                               <TableCell className="cb-dt-cell-mono">
                                 <Tag type={entry.kind === 'sse' ? 'purple' : 'blue'} size="sm">{entry.methodOrEvent}</Tag>
                               </TableCell>
