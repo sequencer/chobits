@@ -547,6 +547,24 @@ impl WorkerConfig {
     pub fn worker_section(&self) -> Option<&Map<String, Value>> {
         self.file_cfg.get("worker").and_then(Value::as_object)
     }
+
+    /// Resolve configured log filter directive from `logging.filter` or top-level `log_filter`.
+    pub fn log_filter(&self) -> Option<&str> {
+        self.file_cfg
+            .get("logging")
+            .and_then(Value::as_object)
+            .and_then(|l| l.get("filter"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.file_cfg
+                    .get("log_filter")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 /// Resolve configuration from process environment -> discovered Chobits config file -> defaults.
@@ -1722,5 +1740,20 @@ mod tests {
         let cfg =
             load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
         assert_eq!(cfg.state_dir.as_deref(), Some("/var/lib/chobits"));
+    }
+
+    #[test]
+    fn log_filter_reads_nested_and_top_level_keys() {
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        assert_eq!(cfg.log_filter(), None);
+
+        cfg.file_cfg
+            .insert("log_filter".into(), Value::String(" warn ".into()));
+        assert_eq!(cfg.log_filter(), Some("warn"));
+
+        let mut logging = Map::new();
+        logging.insert("filter".into(), Value::String("debug".into()));
+        cfg.file_cfg.insert("logging".into(), Value::Object(logging));
+        assert_eq!(cfg.log_filter(), Some("debug"));
     }
 }

@@ -30,6 +30,7 @@ fn main() -> anyhow::Result<()> {
             .into_owned(),
     ];
     let cfg = load_worker_config("agy", Some(&default_state_dirs))?;
+    chobits_core::init_logging(cfg.log_filter());
     let agy_bin = resolve_agy_binary(&cfg);
     let adapter = Arc::new(BtwWorkerWrapper(AgyWorkerAdapter::new(cfg.clone(), agy_bin)));
     run_launch_preflight(adapter.as_ref(), &cfg.harness_name);

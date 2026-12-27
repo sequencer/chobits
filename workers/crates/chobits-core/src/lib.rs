@@ -78,3 +78,30 @@ pub use sandbox::{
 };
 pub use types::*;
 pub use usage::UsageAccumulator;
+
+/// Initialize structured worker logging to stderr (ANSI disabled) so supervised
+/// output remains compatible with `src/supervisor.rs` and matches server logs.
+///
+/// Filter precedence: non-empty `RUST_LOG` env var, then non-empty `config_filter`,
+/// then `"info"`. Invalid directives fall back to `"info"`. Safe to call multiple times.
+pub fn init_logging(config_filter: Option<&str>) {
+    let directive = std::env::var("RUST_LOG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            config_filter
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "info".to_owned());
+
+    let filter = tracing_subscriber::EnvFilter::try_new(&directive)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+}

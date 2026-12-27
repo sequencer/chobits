@@ -323,8 +323,9 @@ pub fn probe_bwrap_capability(bwrap_bin: &str) -> BwrapCapability {
         which(trimmed).map(|p| p.to_string_lossy().into_owned())
     };
     let Some(bin) = resolved_bwrap else {
-        eprintln!(
-            "[chobits-worker] bwrap binary '{trimmed}' not found; falling back to directory/env isolation"
+        tracing::warn!(
+            bwrap_bin = %trimmed,
+            "bwrap binary not found; falling back to directory/env isolation"
         );
         cache
             .lock()
@@ -352,13 +353,13 @@ pub fn probe_bwrap_capability(bwrap_bin: &str) -> BwrapCapability {
     let detected = if run_probe(&["--unshare-pid", "--dev", "/dev", "--proc", "/proc"]) {
         BwrapCapability::Full
     } else if run_probe(&["--dev", "/dev"]) {
-        eprintln!(
-            "[chobits-worker] bwrap /proc remount blocked by container; falling back to mount-only bwrap (--tmpfs masks active)"
+        tracing::warn!(
+            "bwrap /proc remount blocked by container; falling back to mount-only bwrap (--tmpfs masks active)"
         );
         BwrapCapability::MountOnly
     } else {
-        eprintln!(
-            "[chobits-worker] bwrap unavailable in container environment; falling back to directory/env isolation"
+        tracing::warn!(
+            "bwrap unavailable in container environment; falling back to directory/env isolation"
         );
         BwrapCapability::Unavailable
     };
