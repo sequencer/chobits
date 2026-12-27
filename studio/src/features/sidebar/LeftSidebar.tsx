@@ -1,3 +1,4 @@
+import { threadActivity } from '../../lib/threadActivity';
 import { memo, useState, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
@@ -163,8 +164,7 @@ export const LeftSidebar = memo(function LeftSidebar({
   const renderThreadRow = ({ thread }: RankedThreadEntry): ReactNode => {
     const access = getThreadAccess(thread);
     const unread = getUnreadCountForThread(thread);
-    let postCount = 0; let runningCount = 0;
-    for (const it of thread.items) { if (it.type === 'post') postCount++; else if (it.type === 'run' && it.status === 'running') runningCount++; }
+    const { postCount, runningCount } = threadActivity(thread.items);
     const userPinned = isThreadUserPinned(thread.id);
 
     return (

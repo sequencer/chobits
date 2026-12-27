@@ -83,7 +83,8 @@ export interface StudioApi {
   commitFuseDraft(threadId: string, draftId: string, draftMarkdown?: string, options?: { expectedVersion?: number; idempotencyKey?: string }): Promise<{ status?: 'committed' | 'pending' | 'rejected'; thread?: Thread; error?: string }>;
   discardFuseDraft(threadId: string, draftId: string): Promise<{ error?: string }>;
   loadOlderThreadPosts(threadId: string): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
-  loadThreadPostsIncludingFolded(threadId: string): Promise<{ loaded?: number; error?: string }>;
+  loadThreadPage(threadId: string, direction: 'earlier' | 'newer' | 'replace', includeFolded: boolean, target?: number): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
+  returnToLatest(threadId: string): void;
   loadThreadPostSources(threadId: string, seqs: number[]): Promise<{ loaded?: number; error?: string }>;
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): Promise<{ error?: string }>;
   updateParticipant(threadId: string, address: string, change: { triggerPolicy: AgentTriggerPolicy } | { role: ThreadRole }): Promise<{ error?: string }>;

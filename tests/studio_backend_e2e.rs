@@ -1909,6 +1909,25 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     assert_eq!(expanded["posts"][1]["fusedIntoSeq"], 4);
     assert_eq!(expanded["posts"][2]["fusedIntoSeq"], 4);
 
+    // Forward paging must filter folded posts before applying the limit.
+    for (include_folded, expected_seq) in [(false, 4), (true, 2)] {
+        let page: Value = http
+            .get(format!(
+                "{url}/fed/v1/threads/{thread_id}/posts?after=1&limit=1&include_folded={include_folded}"
+            ))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page[0]["seq"], expected_seq);
+    }
+
     // New @reviewer sees [1, 4] and unseen_agreement_seqs == [4]; agent bridge hides folded by default.
     let reviewer = engine
         .spawn_direct_agent(
@@ -4695,6 +4714,34 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
         .await
         .unwrap();
     assert!(older.as_array().unwrap().iter().any(|p| p["seq"] == 1));
+    let page = |query: &str| {
+        http.get(format!("{url}/fed/v1/threads/{tid}/posts?{query}"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-bob")
+    };
+    let newer: Value = page("after=4&limit=3")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(newer[0]["seq"], 5);
+    assert_eq!(newer[2]["seq"], 7);
+    assert_eq!(newer.as_array().unwrap().len(), 3);
+    let capped: Value = page("after=1&limit=500")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capped.as_array().unwrap().len(), 50);
+    assert_eq!(page("before=7&after=2").send().await.unwrap().status(), 400);
     let p1: Value = http
         .get(format!("{url}/fed/v1/threads/{tid}/posts/55?chain=true&replies=true"))
         .header("x-auth-issuer", "idp")

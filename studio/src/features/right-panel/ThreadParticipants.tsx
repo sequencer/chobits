@@ -1,3 +1,4 @@
+import { threadActivity } from '../../lib/threadActivity';
 import { useMemo, useState } from 'react';
 import {
   Button, Checkbox, InlineNotification, Layer, Select, SelectItem, TextInput, Tile,
@@ -106,7 +107,8 @@ export function ThreadParticipants({ thread }: { thread: Thread }) {
   }, [thread.participants, getIdentity]);
   const runs = useMemo(() => {
     const byAgent = new Map<string, ThreadRunItem>();
-    for (const item of thread.items) {
+    for (const index of threadActivity(thread.items).runIndexes) {
+      const item = thread.items[index]!;
       if (item.type !== 'run') continue;
       const address = getIdentity(item.agent)?.address ?? item.agent;
       const prev = byAgent.get(address);

@@ -2253,6 +2253,7 @@ struct ThreadDetailQuery {
     #[serde(default)]
     include_folded: bool,
     before: Option<i64>,
+    after: Option<i64>,
     limit: Option<i64>,
 }
 
@@ -2381,7 +2382,7 @@ async fn list_studio_posts(
         return Err(FedError::Forbidden("Not a member of this thread".into()));
     }
     let mut posts = engine
-        .list_thread_posts_internal(&tref, q.before, q.limit.unwrap_or(50), q.include_folded)
+        .studio_post_page(&tref, q.before, q.after, q.limit.unwrap_or(50), q.include_folded)
         .await?;
     engine
         .decorate_posts_with_viewer_receipts(&tref, &actor.address, &mut posts)

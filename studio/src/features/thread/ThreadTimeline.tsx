@@ -14,6 +14,7 @@ import {
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
+import { timelineThread } from '../../lib/threadHistory';
 import { useSafeTimeout } from '../../lib/useTimers';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -29,7 +30,8 @@ import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
-  DEFAULT_VISIBLE_TAIL_TURNS, REVEAL_MORE_STEP, buildStreamUnits, buildThreadStreamData,
+  LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder, type PostLookup,
+  moveReplyWindow, replyRange, windowAroundPost, type ReplyWindow,
   computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
   isValidFuseReplyChain,
   type PostReferenceRow, type StreamPostEntry,
@@ -62,7 +64,7 @@ const INITIAL_EAGER_TAIL = 6;
 const VIRTUALIZE_TURN_THRESHOLD = 14;
 const HYDRATE_BATCH_PER_FRAME = 4;
 const VIEWPORT_LOAD_MARGIN = '420px 0px 420px 0px';
-const VIEWPORT_EVICT_MARGIN = '1800px 0px 1800px 0px';
+const VIEWPORT_EVICT_MARGIN = '900px 0px 900px 0px';
 const CAN_OBSERVE_VIEWPORT = typeof window !== 'undefined' && typeof IntersectionObserver !== 'undefined';
 
 function estimateTurnHeight(
@@ -382,10 +384,20 @@ const PostAttachments = memo(function PostAttachments({ post, displayBody, threa
   );
 });
 
+// Keep memoized rows independent of the stream's lazy child lookups. Retaining
+// those getters would keep an old copy of the entire reply tree alive per row.
+function turnContent(entry: StreamPostEntry, showDownstream: boolean) {
+  const { post, extracted, runs, events, holds, spawnRequests, foldedPosts, foldedParentLinkSeq } = entry;
+  return {
+    post, extracted, runs, events, holds, spawnRequests, foldedPosts, foldedParentLinkSeq,
+    nonAdjacentChildSeqs: showDownstream ? entry.nonAdjacentChildSeqs : [],
+  };
+}
+
 interface TimelineTurnProps {
   mode: 'main' | 'chain';
   threadId: string;
-  entry: StreamPostEntry;
+  entry: ReturnType<typeof turnContent>;
   referenceRows: readonly PostReferenceRow[];
   timelineFilter: TimelineFilter;
   canTalk: boolean;
@@ -597,7 +609,8 @@ const TimelineTurn = memo(
     prev.isAdjacentReply === next.isAdjacentReply && prev.showDownstreamRefs === next.showDownstreamRefs &&
     prev.chainCount === next.chainCount && prev.omittedCount === next.omittedCount && prev.handlers === next.handlers &&
     arrayShallowEqual(prev.entry.runs, next.entry.runs) && arrayShallowEqual(prev.entry.events, next.entry.events) &&
-    arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.spawnRequests, next.entry.spawnRequests) && arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs) &&
+    arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.spawnRequests, next.entry.spawnRequests) &&
+    (!next.showDownstreamRefs || arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs)) &&
     arrayShallowEqual(prev.entry.foldedPosts, next.entry.foldedPosts) &&
     refRowsEqual(prev.referenceRows, next.referenceRows),
 );
@@ -609,10 +622,10 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 function ThreadStream({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
-  const { viewer, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
+  const { viewer, backendConnected, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
-        viewer: s.viewer, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds, spawnRequests: s.spawnRequests,
+        viewer: s.viewer, backendConnected: s.backendConnected, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds, spawnRequests: s.spawnRequests,
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
         scrollTargetSeq: s.scrollTargetSeq, threadFocusSeq: s.threadFocusSeq,
@@ -645,74 +658,85 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const evictObserverRef = useRef<IntersectionObserver | null>(null);
   const hydrationQueueRef = useRef<Set<string>>(new Set());
   const hydrationRafRef = useRef<number | null>(null);
-  const foldSentinelRef = useRef<HTMLDivElement | null>(null);
-  const userScrolledUpRef = useRef(false);
+  const earlierRef = useRef<HTMLDivElement | null>(null);
+  const newerRef = useRef<HTMLDivElement | null>(null);
   const lastScrollTopRef = useRef(0);
-  const preRevealScrollHeightRef = useRef<number | null>(null);
+  const jumpLatestRef = useRef(false);
   const scrollAnchorRef = useRef<{ key: string; topOffset: number } | null>(null);
   const wasNearBottomRef = useRef(false);
-  const prevPostsCountRef = useRef(0);
+  const prevLatestSeqRef = useRef<number | undefined>(undefined);
   const [streamWidthBucket, setStreamWidthBucket] = useState(640);
 
-  const [tailKeepCount, setTailKeepCount] = useState(DEFAULT_VISIBLE_TAIL_TURNS);
-  const [expandAll, setExpandAll] = useState(false);
-  const [pinnedSeqs, setPinnedSeqs] = useState<number[]>([]);
+  const [replyWindow, setReplyWindow] = useState<ReplyWindow>(LATEST_REPLIES);
   const [flashingSeq, setFlashingSeq] = useState<number | null>(null);
   const [pendingScrollSeq, setPendingScrollSeq] = useState<number | null>(null);
   const [selectionQuote, setSelectionQuote] = useState<PendingSelectionQuote | null>(null);
   const [returningFromChain, setReturningFromChain] = useState(false);
   const [hydratedKeys, setHydratedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [autoRevealingFold, setAutoRevealingFold] = useState(false);
   const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
-  const [includeFolded, setIncludeFolded] = useState(false);
+  const [includeFolded, setIncludeFolded] = useState(thread.postHistory?.includeFolded ?? false);
+  const [pageError, setPageError] = useState(false);
+  const [paging, setPaging] = useState(false);
+  const pageRequest = useRef(0);
+  const detached = thread.postHistory?.endSeq !== undefined;
+  const [pageMove, setPageMove] = useState<{
+    direction: 'earlier' | 'newer'; endSeq: number; previous: Thread['postHistory'];
+  } | null>(null);
 
 
   const threadHolds = useMemo(() => executionHolds.filter((h) => matchesThreadIdentity(thread, h)), [executionHolds, thread]);
   const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => matchesThreadIdentity(thread, r)), [spawnRequests, thread]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
+  const [buildStream] = useState(createThreadStreamBuilder);
   const streamData = useMemo(
-    () => buildThreadStreamData(thread, threadHolds, threadSpawnRequests, { includeFolded }),
-    [thread, threadHolds, threadSpawnRequests, includeFolded],
+    () => buildStream(timelineThread(thread), threadHolds, threadSpawnRequests, includeFolded),
+    [buildStream, thread, threadHolds, threadSpawnRequests, includeFolded],
   );
-  const pinnedSeqSet = useMemo(() => new Set<number>(pinnedSeqs), [pinnedSeqs]);
+  // The store subscription can publish the page one render after the
+  // request resolves. Move the fold only once the new posts are indexed.
+  if (pageMove && thread.postHistory !== pageMove.previous) {
+    setPageMove(null);
+    setReplyWindow(moveReplyWindow(streamData, { ...replyWindow, endSeq: pageMove.endSeq }, pageMove.direction));
+  }
+  const range = replyRange(streamData, replyWindow);
 
   const streamDataRef = useRef(streamData);
   const threadFocusSeqRef = useRef(threadFocusSeq);
 
   const units = useMemo(
-    () => buildStreamUnits(streamData, { viewer, tailKeepCount, expandAll, pinnedSeqs: pinnedSeqSet, includeAllActivity: timelineFilter === 'all', coalesceSameSpeaker: true }),
-    [expandAll, pinnedSeqSet, streamData, tailKeepCount, timelineFilter, viewer],
+    () => buildStreamUnits(streamData, { viewer, window: replyWindow, includeAllActivity: timelineFilter === 'all' }),
+    [replyWindow, streamData, timelineFilter, viewer],
   );
 
-  const postsCount = streamData.entries.length;
-  const hasFoldedUnits = useMemo(() => units.some((u) => u.kind === 'fold'), [units]);
-  const canFoldBack = !hasFoldedUnits && postsCount > DEFAULT_VISIBLE_TAIL_TURNS + 2 && (expandAll || tailKeepCount > DEFAULT_VISIBLE_TAIL_TURNS || pinnedSeqs.length > 0);
-
-  // Track whether the reader is pinned near the bottom so newly appended posts stay visible
-  // above the docked composer instead of landing out of view beneath it.
-  useEffect(() => {
-    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    if (!scroller) return undefined;
-    const syncNearBottom = () => {
-      const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      wasNearBottomRef.current = dist <= 120;
-    };
-    syncNearBottom();
-    scroller.addEventListener('scroll', syncNearBottom, { passive: true });
-    return () => scroller.removeEventListener('scroll', syncNearBottom);
-  }, [scrollContainerRef, thread.id]);
+  const postsCount = streamData.posts.length;
+  const latestSeq = streamData.posts.at(-1)?.seq;
+  const windowEnd = streamData.posts[range.end - 1]?.seq;
+  const earlierBoundary = streamData.posts[range.start - 1]?.seq;
+  const canLoadEarlier = backendConnected && range.start <= 1 &&
+    (thread.postHistory?.hasEarlier ?? (streamData.posts[0]?.seq ?? 1) > 1);
+  const canFoldBack = postsCount > LATEST_REPLIES.size + 1 && replyWindow.size > LATEST_REPLIES.size;
+  const isInChain = threadFocusSeq !== null;
 
   useIsomorphicLayoutEffect(() => {
-    const prev = prevPostsCountRef.current;
-    prevPostsCountRef.current = postsCount;
-    if (prev > 0 && postsCount > prev && wasNearBottomRef.current && threadFocusSeqRef.current === null) {
-      const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-      if (scroller) {
-        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
-      }
+    const prev = prevLatestSeqRef.current;
+    prevLatestSeqRef.current = latestSeq;
+    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll');
+    if (!scroller || isInChain) return;
+    const following = !paging && wasNearBottomRef.current && range.newer === 0 && prev !== undefined;
+    if (detached) wasNearBottomRef.current = false;
+    if (detached && following && latestSeq === prev && !jumpLatestRef.current) {
+      // A full cache rolled over while the reader was following live posts.
+      jumpLatestRef.current = true;
+      actions.returnToLatest(thread.id);
+    } else if (!detached && (jumpLatestRef.current || (following && latestSeq !== undefined && latestSeq > prev))) {
+      jumpLatestRef.current = false;
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
+      wasNearBottomRef.current = true;
+    } else if (prev === undefined) {
+      wasNearBottomRef.current = !detached && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120;
     }
-  }, [postsCount, scrollContainerRef]);
+  }, [actions, detached, paging, isInChain, latestSeq, range.newer, replyWindow, scrollContainerRef, thread.id]);
 
   useEffect(() => {
     const el = timelineWrapRef.current;
@@ -734,9 +758,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const estimatedCharsPerLine = Math.max(20, Math.min(72, Math.floor(Math.max(160, streamWidthBucket - 64) / 8.5)));
   const hasStaticActionRow = streamWidthBucket <= 672;
 
-  const captureScrollAnchor = useCallback(() => {
+  const captureScrollAnchor = useCallback((movingWindow = false) => {
     const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    if (!scroller || scroller.scrollTop <= 0) {
+    if (!scroller || (!movingWindow && scroller.scrollTop <= 0)) {
       scrollAnchorRef.current = null;
       return;
     }
@@ -744,7 +768,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     let bestKey: string | null = null;
     let bestTopOffset = Number.POSITIVE_INFINITY;
     for (const [key, el] of slotElementsRef.current) {
-      if (el.dataset.lazyState !== 'hydrated') continue;
+      if (movingWindow && key === streamDataRef.current.posts[0]?.id) continue;
+      if (!movingWindow && el.dataset.lazyState !== 'hydrated') continue;
       const rect = el.getBoundingClientRect();
       if (rect.bottom < scrollerTop) continue;
       const topOffset = rect.top - scrollerTop;
@@ -784,7 +809,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         post.seq === pendingScrollSeq ||
         post.seq === flashingSeq ||
         post.seq === activeReplySeq ||
-        pinnedSeqSet.has(post.seq) ||
         holds.some((h) => h.status === 'pending') ||
         runs.some((r) => r.status === 'running')
       ) {
@@ -792,7 +816,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       }
     }
     return keep;
-  }, [activeReplySeq, flashingSeq, pendingScrollSeq, pinnedSeqSet, shouldVirtualize, visibleTurnUnits]);
+  }, [activeReplySeq, flashingSeq, pendingScrollSeq, shouldVirtualize, visibleTurnUnits]);
 
   const alwaysHydratedKeysRef = useRef(alwaysHydratedKeys);
   const visibleTurnCountRef = useRef(visibleTurnCount);
@@ -855,6 +879,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       evictObserverRef.current?.observe(el);
     } else {
       slotElementsRef.current.delete(postKey);
+      hydrationQueueRef.current.delete(postKey);
     }
   }, []);
 
@@ -869,12 +894,12 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         const leavingPending: string[] = [];
         for (const entry of entries) {
           const key = (entry.target as HTMLElement).dataset.lazyTurnKey;
-          if (!key) continue;
+          if (!key || slotElementsRef.current.get(key) !== entry.target) continue;
           if (entry.isIntersecting) {
-            if (!alwaysHydratedKeysRef.current.has(key)) {
-              hydrationQueueRef.current.add(key);
-              entering.push(key);
-            }
+            // Track eager posts too. They can lose their eager status while
+            // still on screen when a newer page displaces the previous tail.
+            hydrationQueueRef.current.add(key);
+            if (!alwaysHydratedKeysRef.current.has(key)) entering.push(key);
           } else if (hydrationQueueRef.current.delete(key)) {
             leavingPending.push(key);
           }
@@ -901,7 +926,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           if (entry.isIntersecting) continue;
           const el = entry.target as HTMLElement;
           const key = el.dataset.lazyTurnKey;
-          if (!key || el.dataset.lazyState !== 'hydrated' || alwaysHydratedKeysRef.current.has(key)) continue;
+          if (!key || slotElementsRef.current.get(key) !== el || el.dataset.lazyState !== 'hydrated') continue;
           const h = el.offsetHeight;
           if (h > 0) heights.set(key, h);
           toEvict.push(key);
@@ -949,78 +974,137 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     if (!scroller || !el) return;
     const delta = (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - anchor.topOffset;
     if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
-  }, [hydratedKeys]);
-
-  // Preserve reading position when earlier folded turns are prepended
-  useIsomorphicLayoutEffect(() => {
-    if (preRevealScrollHeightRef.current === null) return;
-    const prevHeight = preRevealScrollHeightRef.current;
-    preRevealScrollHeightRef.current = null;
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    if (scroller) {
-      const delta = scroller.scrollHeight - prevHeight;
-      if (delta > 0) scroller.scrollTop += delta;
-    }
-    setAutoRevealingFold(false);
-  }, [tailKeepCount, expandAll]);
-
-  const revealMoreEarlier = useCallback((mode: 'step' | 'all') => {
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    if (scroller) preRevealScrollHeightRef.current = scroller.scrollHeight;
-    if (mode === 'all') setExpandAll(true);
-    else setTailKeepCount((cur) => cur + REVEAL_MORE_STEP);
-  }, []);
-
-  // Auto-reveal earlier folded replies when the user actively scrolls upward into the fold sentinel
-  useEffect(() => {
-    if (!CAN_OBSERVE_VIEWPORT || !hasFoldedUnits) return undefined;
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    const sentinel = foldSentinelRef.current;
-    if (!scroller || !sentinel) return undefined;
-
     lastScrollTopRef.current = scroller.scrollTop;
+  }, [hydratedKeys, units]);
+
+  // Keep the observer state bounded as whole windows leave the DOM.
+  const slotKeys = useMemo(() => new Set(visibleTurnUnits.map((u) => u.entry.post.id)), [visibleTurnUnits]);
+  if ([...hydratedKeys].some((k) => !slotKeys.has(k))) {
+    setHydratedKeys(new Set([...hydratedKeys].filter((k) => slotKeys.has(k))));
+  }
+  if ([...loadingKeys].some((k) => !slotKeys.has(k))) {
+    setLoadingKeys(new Set([...loadingKeys].filter((k) => slotKeys.has(k))));
+  }
+  if ([...measuredHeights.keys()].some((k) => !slotKeys.has(k))) {
+    setMeasuredHeights(new Map([...measuredHeights].filter(([k]) => slotKeys.has(k))));
+  }
+
+  const fetchPage = useCallback(async (
+    direction: 'earlier' | 'newer' | 'replace', folded: boolean, target?: number,
+  ) => {
+    const request = ++pageRequest.current;
+    wasNearBottomRef.current = false;
+    setPaging(true);
+    setPageError(false);
+    const result = await actions.loadThreadPage(thread.id, direction, folded, target);
+    if (pageRequest.current !== request) return;
+    setPaging(false);
+    if (result.error || (target !== undefined && !result.loaded)) {
+      setPageError(true);
+      return;
+    }
+    if (direction === 'replace') {
+      setIncludeFolded(folded);
+      setReplyWindow({ ...LATEST_REPLIES });
+      setPendingScrollSeq(target ?? null);
+    } else if (result.loaded && windowEnd) {
+      captureScrollAnchor(true);
+      setPageMove({ direction, endSeq: windowEnd, previous: thread.postHistory });
+    }
+  }, [actions, captureScrollAnchor, windowEnd, thread.id, thread.postHistory]);
+
+  const moveWindow = useCallback((direction: 'earlier' | 'newer') => {
+    if (paging) return;
+    if (direction === 'earlier' ? canLoadEarlier : detached && range.newer === 0) {
+      void fetchPage(direction, includeFolded);
+      return;
+    }
+    captureScrollAnchor(true);
+    setReplyWindow((prev) => moveReplyWindow(streamData, prev, direction));
+  }, [canLoadEarlier, captureScrollAnchor, detached, fetchPage, includeFolded, paging, range.newer, streamData]);
+
+  const jumpLatest = () => {
+    pageRequest.current++;
+    setPageMove(null);
+    setPaging(false);
+    setPageError(false);
+    if (thread.postHistory || paging) actions.returnToLatest(thread.id);
+    scrollAnchorRef.current = null;
+    jumpLatestRef.current = true;
+    setPendingScrollSeq(null);
+    setReplyWindow({ ...LATEST_REPLIES });
+  };
+
+  // Only move in the reader's scroll direction. Programmatic anchor corrections
+  // update lastScrollTopRef synchronously and cannot trigger a second page.
+  useIsomorphicLayoutEffect(() => {
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll');
+    if (!scroller || isInChain) return;
+    lastScrollTopRef.current = scroller.scrollTop;
+    let timer: number | undefined;
     const onScroll = () => {
-      const cur = scroller.scrollTop;
-      if (cur < lastScrollTopRef.current - 8) userScrolledUpRef.current = true;
-      lastScrollTopRef.current = cur;
+      // Freeze the end by sequence while reading history. Never replace an
+      // explicit older window with the live tail during a scroll correction.
+      const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120;
+      wasNearBottomRef.current = !detached && nearBottom && range.newer === 0;
+      if (range.newer === 0 && latestSeq) {
+        setReplyWindow((prev) => {
+          if (!nearBottom && prev.endSeq === undefined) return { ...prev, endSeq: latestSeq };
+          if (nearBottom && prev.endSeq === latestSeq) return { size: prev.size };
+          return prev;
+        });
+      }
+      const delta = scroller.scrollTop - lastScrollTopRef.current;
+      lastScrollTopRef.current = scroller.scrollTop;
+      if (Math.abs(delta) < 1) return;
+      const direction = delta < 0 ? 'earlier' : 'newer';
+      window.clearTimeout(timer);
+      const boundary = direction === 'earlier' ? earlierRef.current : newerRef.current;
+      if (!boundary) return;
+      const rect = boundary.getBoundingClientRect();
+      const viewport = scroller.getBoundingClientRect();
+      if (rect.bottom >= viewport.top - 160 && rect.top <= viewport.bottom + 160) {
+        timer = window.setTimeout(() => moveWindow(direction), 90);
+      }
     };
     scroller.addEventListener('scroll', onScroll, { passive: true });
-
-    let revealTimer: number | null = null;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (!userScrolledUpRef.current || !entries.some((e) => e.isIntersecting)) return;
-        setAutoRevealingFold(true);
-        if (revealTimer !== null) window.clearTimeout(revealTimer);
-        revealTimer = window.setTimeout(() => {
-          revealTimer = null;
-          revealMoreEarlier('step');
-        }, 90);
-      },
-      { root: scroller, rootMargin: '160px 0px 0px 0px', threshold: 0 },
-    );
-    obs.observe(sentinel);
     return () => {
       scroller.removeEventListener('scroll', onScroll);
-      obs.disconnect();
-      if (revealTimer !== null) window.clearTimeout(revealTimer);
+      window.clearTimeout(timer);
     };
-  }, [hasFoldedUnits, revealMoreEarlier, tailKeepCount, thread.id]);
+  }, [detached, isInChain, latestSeq, moveWindow, range.newer, range.start, range.end]);
 
   const jumpToPostInMain = useCallback((seq: number) => {
     if (!seq) return;
-    setPinnedSeqs((prev) => (prev.includes(seq) ? prev : [...prev, seq]));
+    const data = streamDataRef.current;
+    if (!data.entryBySeq.has(seq)) seq = data.resolvedAgreementBySeq.get(seq) ?? seq;
+    if (!data.entryBySeq.has(seq)) {
+      if (backendConnected) void fetchPage('replace', includeFolded, seq);
+      return;
+    }
+    scrollAnchorRef.current = null;
+    setReplyWindow(windowAroundPost(data, seq));
     setPendingScrollSeq(seq);
     setFlashingSeq(seq);
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => setFlashingSeq((cur) => (cur === seq ? null : cur)), 1600);
-  }, []);
+  }, [backendConnected, fetchPage, includeFolded]);
 
   useEffect(() => {
     if (!scrollTargetSeq || handledScrollNonceRef.current === scrollTargetSeq.nonce) return;
+    if (thread.detailLoaded === false) return;
     handledScrollNonceRef.current = scrollTargetSeq.nonce;
     jumpToPostInMain(scrollTargetSeq.seq);
-  }, [scrollTargetSeq, jumpToPostInMain]);
+  }, [scrollTargetSeq, jumpToPostInMain, thread.detailLoaded]);
+
+  const requestedFocusRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!backendConnected || thread.detailLoaded === false || requestedFocusRef.current === threadFocusSeq) return;
+    requestedFocusRef.current = threadFocusSeq;
+    if (threadFocusSeq !== null && !streamData.entryBySeq.has(threadFocusSeq)) {
+      jumpToPostInMain(threadFocusSeq);
+    }
+  }, [backendConnected, jumpToPostInMain, streamData, thread.detailLoaded, threadFocusSeq]);
 
   const popupChainEntries = useMemo(
     () => (threadFocusSeq !== null ? computeIsolatedChainEntries(streamData, threadFocusSeq) : []),
@@ -1036,6 +1120,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     if (scroller) {
       scroller.scrollTo({ top: Math.max(0, Math.round(getOffsetTopWithinScroller(el, scroller) - Math.max(24, (scroller.clientHeight - el.offsetHeight) * 0.3))), behavior: 'auto' });
     } else if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'auto', block: 'center' });
+    if (scroller) lastScrollTopRef.current = scroller.scrollTop;
     savedMainScrollRef.current = null;
     setPendingScrollSeq(null);
   }, [isChainOpen, pendingScrollSeq, scrollContainerRef, units, timelineFilter]);
@@ -1125,7 +1210,11 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const sharedTurnHandlers = useMemo(() => {
     const common = {
       openChain: (seq: number) => {
-        if (!seq || !streamDataRef.current.entryBySeq.has(seq)) return;
+        if (!seq) return;
+        if (!streamDataRef.current.entryBySeq.has(seq)) {
+          jumpToPostInMain(seq);
+          return;
+        }
         if (threadFocusSeqRef.current === null) {
           const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
           if (scroller) savedMainScrollRef.current = scroller.scrollTop;
@@ -1148,7 +1237,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   }, [actions, canTalk, commitQuote, jumpToPostInMain, scrollContainerRef, thread.id]);
 
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
-  const firstEntrySeq = streamData.entries[0]?.post.seq ?? 1;
+  const firstEntrySeq = streamData.posts[0]?.seq ?? 1;
   const activeFuseDrafts = useMemo(
     () => (thread.fuseDrafts ?? []).filter((d) => d.status === 'drafting' || d.status === 'reviewing'),
     [thread.fuseDrafts],
@@ -1169,28 +1258,22 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             <Button
               kind={includeFolded ? 'tertiary' : 'ghost'}
               size="sm"
+              disabled={paging}
               aria-pressed={includeFolded}
               data-testid="toggle-include-folded"
               onClick={() => {
                 const next = !includeFolded;
-                setIncludeFolded(next);
-                if (next) void actions.loadThreadPostsIncludingFolded(thread.id);
+                if (backendConnected) void fetchPage('replace', next, detached || range.newer ? windowEnd : undefined);
+                else setIncludeFolded(next);
               }}
             >
               {t('fuseIncludeFoldedLabel')}
             </Button>
-            {streamData.entries.length > 0 && streamData.entries[0]!.post.seq > 1 && (
-              <Button
-                kind="ghost"
-                size="sm"
-                data-testid="load-earlier-posts-btn"
-                onClick={() => void actions.loadOlderThreadPosts(thread.id)}
-              >
-                {t('loadEarlierPostsBtn')}
+            {!detached && range.newer === 0 && canFoldBack && (
+              <Button kind="ghost" size="sm" onClick={jumpLatest}>
+                {t('foldEarlierTurns')}
               </Button>
             )}
-            {hasFoldedUnits && <Button kind="ghost" size="sm" onClick={() => setExpandAll(true)}>{t('expandAllTurns')}</Button>}
-            {canFoldBack && <Button kind="ghost" size="sm" onClick={() => { setExpandAll(false); setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS); setPinnedSeqs([]); }}>{t('foldEarlierTurns')}</Button>}
             <div className="cb-activity-switcher">
               <FastTabs
                 selectedIndex={timelineFilter === 'all' ? 1 : 0}
@@ -1232,7 +1315,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             const turnClass = ['dl-turn', post.seq === threadFocusSeq ? 'is-focus' : '', isPopupAdjReply ? 'is-adj-reply' : '', hasPopupAdjBelow ? 'has-adj-reply-below' : '', isContinuousSame ? 'is-same-speaker' : ''].filter(Boolean).join(' ');
             return (
               <TimelineTurn
-                key={`chain-${post.id}`} mode="chain" threadId={thread.id} entry={entry} referenceRows={popupQuoteRows}
+                key={`chain-${post.id}`} mode="chain" threadId={thread.id} entry={turnContent(entry, false)} referenceRows={popupQuoteRows}
                 timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isContinuousSame}
                 isAdjacentReply={isPopupAdjReply} showDownstreamRefs={false} chainCount={0} omittedCount={omittedCount} handlers={sharedTurnHandlers.chain}
               />
@@ -1277,35 +1360,38 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
               <div className="cb-activity-stack">{streamData.leadingEvents.map((ev) => <EventRow key={ev.id} item={ev} />)}</div>
             )}
 
+            {pageError && (
+              <InlineNotification kind="error" lowContrast title={t('historyLoadError')} onCloseButtonClick={() => setPageError(false)} />
+            )}
+            {canLoadEarlier && (
+              <div ref={earlierRef} className="dl-collapsed-break">
+                <Button kind="ghost" size="sm" data-testid="load-earlier-posts-btn" disabled={paging}
+                  onClick={() => moveWindow('earlier')}>{t('loadEarlierPostsBtn')}</Button>
+              </div>
+            )}
             {units.map((unit) => {
               if (unit.kind === 'fold') {
+                const earlier = unit.direction === 'earlier';
+                const adjacent = !earlier || unit.endSeq === earlierBoundary;
                 return (
-                  <div key={unit.key} ref={foldSentinelRef} className={`dl-collapsed-break${autoRevealingFold ? ' is-loading' : ''}`}>
+                  <div key={unit.key} ref={!adjacent ? undefined : earlier ? earlierRef : newerRef} className="dl-collapsed-break">
                     <div className="dl-collapsed-break-actions">
-                      {autoRevealingFold ? (
-                        <div className="dl-collapsed-break-loading">
-                          <InlineLoading
-                            status="active"
-                            description={t('earlierTurnsRange', { count: unit.entries.length, start: unit.startSeq, end: unit.endSeq })}
-                          />
-                        </div>
-                      ) : (
-                        <>
-                          <Button kind="ghost" size="sm" onClick={() => revealMoreEarlier('step')}>
-                            {t('earlierTurnsRange', { count: unit.entries.length, start: unit.startSeq, end: unit.endSeq })} &middot; {t('showMoreTurns', { count: REVEAL_MORE_STEP })}
-                          </Button>
-                          <Button kind="ghost" size="sm" onClick={() => revealMoreEarlier('all')}>{t('expandAllTurns')}</Button>
-                        </>
-                      )}
+                      <Button kind="ghost" size="sm" data-testid={`show-${unit.direction}`}
+                        onClick={() => adjacent ? moveWindow(unit.direction) : jumpToPostInMain(unit.endSeq)}>
+                        {t(earlier ? 'earlierTurnsRange' : 'newerTurnsRange', { count: unit.count, start: unit.startSeq, end: unit.endSeq })}
+                        {' · '}{adjacent ? t('showMoreTurns', { count: Math.min(REVEAL_MORE_STEP, unit.count) }) : t('showRange')}
+                      </Button>
                     </div>
                   </div>
                 );
               }
               const { entry, referenceRows, isAdjacentReply, isDirectBeat, hasAdjacentReplyBelow, isFirstVisibleUnit, isSameSpeakerContinuation } = unit;
-              const { post, nonAdjacentChildSeqs } = entry;
+              const { post } = entry;
+              const degree = streamData.tree?.degree[entry.index] ?? entry.causalChildSeqs.length;
+              const hasDownstream = post.seq !== firstEntrySeq && degree > 0 && entry.nonAdjacentChildSeqs.length > 0;
               const isRef = referenceRows.length > 0;
-              const chainCount = isRef || isAdjacentReply || hasAdjacentReplyBelow || nonAdjacentChildSeqs.length > 0
-                ? computeIsolatedChainEntries(streamData, post.seq).length : 0;
+              const chainCount = isRef || isAdjacentReply || hasAdjacentReplyBelow || hasDownstream || (entry.index === 0 && degree > 0)
+                ? unit.chainCount : 0;
               const turnClass = [
                 'dl-turn', isFirstVisibleUnit ? 'is-first-visible' : '', isRef ? 'is-reference-turn' : '',
                 isAdjacentReply ? 'is-adj-reply' : '', isDirectBeat ? 'is-direct-beat' : '',
@@ -1316,9 +1402,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
 
               const turnNode = (
                 <TimelineTurn
-                  key={unit.key} mode="main" threadId={thread.id} entry={entry} referenceRows={referenceRows}
+                  key={unit.key} mode="main" threadId={thread.id} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
                   timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
-                  isAdjacentReply={isAdjacentReply} showDownstreamRefs={post.seq !== firstEntrySeq && nonAdjacentChildSeqs.length > 0}
+                  isAdjacentReply={isAdjacentReply} showDownstreamRefs={hasDownstream}
                   chainCount={chainCount} omittedCount={0} handlers={sharedTurnHandlers.main}
                 />
               );
@@ -1348,6 +1434,19 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
               );
             })}
 
+            {detached && range.newer === 0 && (
+              <div ref={newerRef} className="dl-collapsed-break">
+                <Button kind="ghost" size="sm" data-testid="load-newer-posts-btn" disabled={paging}
+                  onClick={() => moveWindow('newer')}>{t('loadNewerPostsBtn')}</Button>
+              </div>
+            )}
+            {(detached || range.newer > 0) && (
+              <div className="dl-jump-latest" aria-live="polite">
+                <Button kind="primary" size="sm" onClick={jumpLatest} data-testid="jump-latest">
+                  {detached ? t('jumpLatest') : t('jumpLatestCount', { count: range.newer })}
+                </Button>
+              </div>
+            )}
 
             {(streamData.orphanHolds.length > 0 || streamData.orphanSpawnRequests.length > 0) && (
               <div className="cb-activity-stack">
@@ -1416,7 +1515,7 @@ function ReplyChain({ thread, canTalk, popupChainEntries, postsBySeq, activeFuse
   thread: Thread;
   canTalk: boolean;
   popupChainEntries: StreamPostEntry[];
-  postsBySeq: ReadonlyMap<number, ThreadPostItem>;
+  postsBySeq: PostLookup;
   activeFuseDrafts: ThreadFuseDraft[];
   onLocate: () => void;
   children: ReactNode;

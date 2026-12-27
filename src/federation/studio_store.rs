@@ -3003,27 +3003,49 @@ impl FederationEngine {
         limit: i64,
         include_folded: bool,
     ) -> FedResult<Vec<ThreadTimelineItemDto>> {
-        let cap = limit.clamp(1, 50);
-        let mut rows = sqlx::query(
+        self.studio_post_page(tref, before, None, limit, include_folded).await
+    }
+
+    pub(crate) async fn studio_post_page(
+        &self,
+        tref: &ThreadRef,
+        before: Option<i64>,
+        after: Option<i64>,
+        limit: i64,
+        include_folded: bool,
+    ) -> FedResult<Vec<ThreadTimelineItemDto>> {
+        if before.is_some() && after.is_some() {
+            return Err(FedError::BadRequest("Choose either before or after".into()));
+        }
+        // Seek directly into the sequence index in either direction. Both
+        // directions return chronological order to the timeline.
+        let (comparison, order, cursor) = match after {
+            Some(seq) => (">", "ASC", seq),
+            None => ("<", "DESC", before.unwrap_or(i64::MAX)),
+        };
+        let query = format!(
             "SELECT seq, author, in_reply_to, body, mentions_json, attachments_json,
                     source_wake_id, hop_depth, is_agreement, reviewer, fused_into_seq,
                     fused_source_seqs_json, created_at
              FROM thread_posts
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND ($4 IS NULL OR seq < $4)
+               AND seq {comparison} $4
                AND ($5 = 1 OR fused_into_seq IS NULL)
-             ORDER BY seq DESC
-             LIMIT $6",
-        )
-        .bind(self.site_id())
-        .bind(&tref.home_site)
-        .bind(&tref.thread_id)
-        .bind(before)
-        .bind(if include_folded { 1 } else { 0 })
-        .bind(cap)
-        .fetch_all(self.db.pool())
-        .await?;
-        rows.reverse();
+             ORDER BY seq {order}
+             LIMIT $6"
+        );
+        let mut rows = sqlx::query(&query)
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(cursor)
+            .bind(if include_folded { 1 } else { 0 })
+            .bind(limit.clamp(1, 50))
+            .fetch_all(self.db.pool())
+            .await?;
+        if after.is_none() {
+            rows.reverse();
+        }
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {

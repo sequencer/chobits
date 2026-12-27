@@ -4,6 +4,7 @@ import {
 } from 'react';
 import { Add, ArrowRight, Bot, Chip, Flash } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
+import { mentionAddressKey as normalizeAddrKey, mentionAttendees } from '../lib/threadActivity';
 import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../features/modals/newThreadIsland';
 import { useI18n, useSliceT } from '../i18n';
@@ -50,7 +51,7 @@ const CREATE_ITEM: SelectableCompletionItem = { key: 'create', kind: 'create' };
 const EMPTY_STAGE = { items: [] as SelectableCompletionItem[], rootGroups: [] as SelectableCompletionItem[][], defaultRootActiveKey: '', visibleRowCount: 0 };
 
 const exitMsForRows = (n: number) => EXIT_BASE_MS + (Math.min(Math.max(1, n), EXIT_MAX_STAGGER_ITEMS) - 1) * EXIT_STAGGER_STEP_MS;
-const normalizeAddrKey = (raw: string) => { const p = parseIdentityAddress(raw); return (p.shortAtSite || p.canonical).toLowerCase(); };
+
 
 export interface UseMentionCompletionWizardOptions {
   text: string;
@@ -151,16 +152,7 @@ export function useMentionCompletionWizard({
       item: { key: `${id.kind}:${id.address}`, kind: id.kind, identity: id, ...(isThreadAttendee !== undefined ? { isThreadAttendee } : {}) },
       fields: normalizeSearchFields([id.displayName, id.name, id.address, formatMentionHandle(id.address), id.kind === 'human' ? id.role : id.harness, id.model, id.originThreadTitle]),
     });
-    const attendeeKeys = new Set<string>();
-    const lastActivity = new Map<string, number>();
-    if (originThread) {
-      if (originThread.starter) attendeeKeys.add(normalizeAddrKey(originThread.starter));
-      for (const p of originThread.participants) if (p.subscribed) attendeeKeys.add(normalizeAddrKey(p.address));
-      originThread.items.forEach((item, idx) => {
-        const addr = item.type === 'post' ? item.author : item.type === 'run' ? item.agent : null;
-        if (addr) { const k = normalizeAddrKey(addr); attendeeKeys.add(k); lastActivity.set(k, idx); }
-      });
-    }
+    const { attendeeKeys, lastActivity } = mentionAttendees(originThread);
 
     const attIds: Identity[] = [], humanIds: Identity[] = [];
     for (const id of activeIds) {

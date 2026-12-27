@@ -1,4 +1,5 @@
 import type { PendingThreadSubmission, ThreadEventItem, ThreadPostItem } from '../../types/models';
+import { updateThreadActivity } from '../../lib/threadActivity';
 import { formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
@@ -6,7 +7,7 @@ import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
 import {
-  buildCreatePostWirePayloadHelper, errMessage, getMaxSeq, makeEventItem, markPostsReadForViewer, mergeThreadPreservingLiveRuns,
+  buildCreatePostWirePayloadHelper, errMessage, getMaxSeq, makeEventItem, mergeThreadPreservingLiveRuns,
   nowTime, shortHex,
 } from '../studioHelpers';
 import * as api from '../httpClient';
@@ -224,7 +225,9 @@ export function createComposerActions({
       const newPost: ThreadPostItem = { type: 'post', seq: nextSeq, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: resolvedInReplyTo, body: rawDraft, mentions, attachments, triggeredRuns: [], unreadFor, unhandledMentionFor };
       mapThread(threadId, (t) => ({
         ...t, updatedAt: createdAt, participants: nextParticipants,
-        items: [...markPostsReadForViewer(t.items, cur.viewer).map((item) => (item.type === 'post' && item.unhandledMentionFor?.includes(cur.viewer) ? { ...item, unhandledMentionFor: item.unhandledMentionFor.filter((a) => a !== cur.viewer) } : item)), newPost, ...extraEvents],
+        items: updateThreadActivity(t.items, cur.viewer, {
+          read: true, handleMentions: 'all', reply: newPost, events: extraEvents,
+        }),
       }));
       if (!isDirect) {
         updateDrafts((p) => ({ ...p, [threadId]: '' })); setComposerAttachmentsByThread((p) => ({ ...p, [threadId]: [] }));

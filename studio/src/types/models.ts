@@ -186,6 +186,8 @@ export interface Thread {
   title: string; status: 'open' | 'closed';
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
   detailLoaded?: boolean;
+  // Studio-only paging state. An end sequence separates history from the live tail.
+  postHistory?: { hasEarlier: boolean; includeFolded: boolean; endSeq?: number };
   viewerRole?: ThreadRole;
   viewerSubscribed?: boolean;
   unreadCount?: number;

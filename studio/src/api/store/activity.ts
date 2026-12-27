@@ -1,3 +1,4 @@
+import { updateThreadActivity } from '../../lib/threadActivity';
 import { getMaxSeq, markPostsReadForViewer } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
@@ -15,10 +16,7 @@ export function createActivityActions({
       const v = read().viewer;
       mapThread(threadId, (t) => ({
         ...t,
-        items: t.items.map((item) =>
-          item.type === 'post' && item.seq === postSeq && item.unhandledMentionFor
-            ? { ...item, unhandledMentionFor: item.unhandledMentionFor.filter((a) => a !== v) } : item,
-        ),
+        items: updateThreadActivity(t.items, v, { handleMentions: postSeq }),
       }));
       if (connected) {
         void api.apiMarkMentionHandled(threadId, postSeq).catch((err) => handleMutationFailure(err));
@@ -28,7 +26,7 @@ export function createActivityActions({
       const cur = read();
       const wm = Object.fromEntries(cur.threads.filter((t) => cur.getThreadAccess(t).canRead).map((t) => [t.id, getMaxSeq(t.items)]));
       setThreads((prev) => prev.map((t) => (!cur.getThreadAccess(t).canRead ? t : {
-        ...t, items: t.items.map((item) => (item.type === 'post' && item.unhandledMentionFor?.includes(cur.viewer) ? { ...item, unhandledMentionFor: item.unhandledMentionFor.filter((a) => a !== cur.viewer) } : item)),
+        ...t, items: updateThreadActivity(t.items, cur.viewer, { handleMentions: 'all' }),
       })));
       if (connected) {
         void api.apiHandleAllMentions(wm).catch((err) => handleMutationFailure(err));

@@ -316,10 +316,11 @@
 }
 
 .dl-stream { contain: layout style; }
-.dl-collapsed-break-loading {
-  @include irow($spacing-02);
-  min-height: 2rem;
-  padding: 0 $spacing-03;
+.dl-jump-latest {
+  position: sticky;
+  bottom: calc(var(--cb-composer-height, 11.5rem) + #{$spacing-03});
+  align-self: center;
+  z-index: 6;
 }
 .dl-turn-slot {
   & + & > .dl-turn:not(.is-adj-reply):not(.is-same-speaker) {

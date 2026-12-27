@@ -291,7 +291,7 @@ export class DemoVirtualServer {
     if (root === 'inbox') return this.handleInboxRoute(upper, sub);
     if (root === 'projects') return this.handleProjectsRoute(upper, sub, body);
     if (root === 'turns' && upper === 'GET' && segments[1]) return this.handleTurnsRoute(segments[1], segments[2], parsedUrl);
-    if (root === 'threads') return this.handleThreadsRoute(upper, sub, body);
+    if (root === 'threads') return this.handleThreadsRoute(upper, sub, body, parsedUrl.searchParams);
     if (root === 'blobs' && upper === 'POST') {
       const name = parsedUrl.searchParams.get('name') || 'upload.bin';
       const sha256 = randomHex(64);
@@ -446,7 +446,7 @@ export class DemoVirtualServer {
     }
   }
 
-  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>): VirtualHttpResponse {
+  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, query: URLSearchParams): VirtualHttpResponse {
     if (method === 'POST' && sub.length === 0) return this.handleCreateThread(body);
     const thread = this.findThread(sub[0]);
     if (!thread) return err(404, 'Thread not found');
@@ -463,6 +463,15 @@ export class DemoVirtualServer {
     if (sub[1] === 'pin') {
       Object.assign(thread, method === 'PUT' ? { pinned: true, pinnedBy: this.state.viewer, pinnedAt: nowShortClock() } : { pinned: false, pinnedBy: undefined, pinnedAt: undefined });
       return this.persistOk(thread);
+    }
+    if (sub[1] === 'posts' && sub.length === 2 && method === 'GET') {
+      const before = query.get('before'), after = query.get('after');
+      if (before && after) return err(400, 'Choose either before or after');
+      const limit = Math.min(50, Math.max(1, Number(query.get('limit') ?? 50)));
+      const posts = thread.items.filter((item): item is ThreadPostItem =>
+        item.type === 'post' && (query.get('include_folded') === 'true' || !item.fusedIntoSeq) &&
+        (!before || item.seq < Number(before)) && (!after || item.seq > Number(after)));
+      return ok(after ? posts.slice(0, limit) : posts.slice(-limit));
     }
     if (sub[1] === 'posts' && sub.length === 2 && method === 'POST') return this.handleCreatePost(thread, body);
     if (sub[1] === 'posts' && sub[2] && sub[3] === 'mention-handled' && method === 'POST') {

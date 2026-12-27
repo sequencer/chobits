@@ -4,7 +4,7 @@ import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { useOptionalI18n } from '../i18n';
 import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
-import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
+import { AvatarImage } from './AvatarImage';
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
 
@@ -61,7 +61,6 @@ export const Avatar = memo(function Avatar({
   const i18n = useOptionalI18n();
 
   const px = SIZE_PX[size];
-  const src = getHarnessLogo(harness) ?? getAvatarSvgDataUri(resolvedAddress);
   const interactive = hasCustomClick || canOpenPopover;
 
   const cls = [
@@ -120,8 +119,9 @@ export const Avatar = memo(function Avatar({
       : formatMentionHandle(cleanAddr);
 
   return (
-    <img
-      src={src}
+    <AvatarImage
+      address={resolvedAddress}
+      logo={getHarnessLogo(harness)}
       alt={alt ?? visibleLabel}
       title={title ?? (isDeleted ? (i18n?.tc('deletedAccount') ?? 'Deleted account') : visibleLabel)}
       width={px}

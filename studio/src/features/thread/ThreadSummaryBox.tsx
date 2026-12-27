@@ -23,22 +23,25 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const actions = useStudioActions();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
-  const { identities, canTalk, canAdmin, isTurnActive, refreshAnchorSeq, summaryMode, summaryAddr, effectiveName } =
-    useStudioSelector((s) => {
-      const resolved = resolveEffectiveSummaryAgent(thread, s.identities);
-      const info = resolved.address ? s.getIdentity(resolved.address) : null;
-      const access = s.getThreadAccess(thread);
-      return {
-        identities: s.identities,
-        canTalk: access.canTalk,
-        canAdmin: access.canAdmin,
-        isTurnActive: hasActiveThreadTurn(thread, s.executionHolds),
-        refreshAnchorSeq: computeSummaryRefreshAnchor(thread, s.identities, s.executionHolds),
-        summaryMode: resolved.mode,
-        summaryAddr: resolved.address,
-        effectiveName: resolved.address ? info?.name || formatVisibleName(resolved.address) : '',
-      };
-    }, shallowEqual);
+  const { identities, executionHolds, canTalk, canAdmin, getIdentity } = useStudioSelector((s) => {
+    const access = s.getThreadAccess(thread);
+    return {
+      identities: s.identities, executionHolds: s.executionHolds, getIdentity: s.getIdentity,
+      canTalk: access.canTalk, canAdmin: access.canAdmin,
+    };
+  }, shallowEqual);
+
+  // Store selectors also run for unrelated interactions such as choosing a reply.
+  const { mode: summaryMode, address: summaryAddr } = useMemo(
+    () => resolveEffectiveSummaryAgent(thread, identities),
+    [thread, identities],
+  );
+  const effectiveName = summaryAddr ? getIdentity(summaryAddr)?.name || formatVisibleName(summaryAddr) : '';
+  const isTurnActive = useMemo(() => hasActiveThreadTurn(thread, executionHolds), [thread, executionHolds]);
+  const refreshAnchorSeq = useMemo(
+    () => computeSummaryRefreshAnchor(thread, identities, executionHolds),
+    [thread, identities, executionHolds],
+  );
 
   const [isEditing, setIsEditing] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);

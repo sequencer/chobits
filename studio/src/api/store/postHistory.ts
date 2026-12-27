@@ -1,77 +1,76 @@
-import type { ThreadPostItem } from '../../types/models';
+import { HISTORY_LIMIT, POST_PAGE_SIZE, latestPage, mergeHistoryPage, postsOf, timelineThread } from '../../lib/threadHistory';
+import { threadCanonicalId, type ThreadPostItem } from '../../types/models';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
 import { runCatch, type ReadState, type ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices, 'connected' | 'mapThread'> & ReadState<'threadsById'>;
+type PageRequest = { key: string; promise: ReturnType<StudioApi['loadThreadPage']> };
 
 export function createPostHistoryActions({ read, connected, mapThread }: Dependencies) {
+  const pending = new Map<string, PageRequest>();
+  const loadThreadPage: StudioApi['loadThreadPage'] = (threadId, direction, includeFolded, target) => {
+    const thread = read().threadsById.get(threadId);
+    const empty = Promise.resolve({ loaded: 0, hasMore: false });
+    if (!connected || !thread) return empty;
+    const history = thread.postHistory;
+    const first = postsOf(timelineThread(thread))[0]?.seq;
+    if (direction === 'earlier' && (!first || first <= 1 || history?.hasEarlier === false)) return empty;
+    if (direction === 'newer' && history?.endSeq === undefined) return empty;
+
+    const cursor = direction === 'earlier' ? { before: first }
+      : direction === 'newer' ? { after: history?.endSeq }
+      : target !== undefined ? { before: target + 1 } : {};
+    const options = { ...cursor, limit: POST_PAGE_SIZE, includeFolded };
+    const key = JSON.stringify([thread.hostSite, threadCanonicalId(thread), direction, options]);
+    const existing = pending.get(threadId);
+    if (existing?.key === key) return existing.promise;
+    const promise = runCatch(async () => {
+      const { posts } = await api.apiListThreadPosts(threadId, options);
+      if (pending.get(threadId)?.promise !== promise) return { loaded: 0 };
+      if (direction === 'replace' && target !== undefined && !posts.some((post) => post.seq === target)) {
+        return { loaded: 0 };
+      }
+      mapThread(threadId, (current) => {
+        if (current.hostSite !== thread.hostSite || threadCanonicalId(current) !== threadCanonicalId(thread)) return current;
+        return mergeHistoryPage(current, posts, direction, includeFolded);
+      });
+      return { loaded: posts.length, hasMore: posts.length === POST_PAGE_SIZE && (direction === 'newer' || posts[0]!.seq > 1) };
+    }).finally(() => {
+      if (pending.get(threadId)?.promise === promise) pending.delete(threadId);
+    });
+    pending.set(threadId, { key, promise });
+    return promise;
+  };
   return {
-    async loadOlderThreadPosts(threadId) {
-      if (!connected) return { loaded: 0, hasMore: false };
-      const th = read().threadsById.get(threadId);
-      if (!th) return { loaded: 0, hasMore: false, error: 'Thread not found' };
-      const minSeq = th.items.reduce((m, it) => (it.type === 'post' && it.seq < m ? it.seq : m), Infinity);
-      if (!Number.isFinite(minSeq) || minSeq <= 1) return { loaded: 0, hasMore: false };
-      return runCatch(async () => {
-        const { posts } = await api.apiListThreadPosts(threadId, { before: minSeq, limit: 50, includeFolded: false });
-        if (posts.length > 0) {
-          mapThread(threadId, (t) => {
-            const seen = new Set(t.items.filter((i): i is ThreadPostItem => i.type === 'post').map((i) => i.seq));
-            const add = posts.filter((p) => !seen.has(p.seq));
-            return add.length > 0 ? { ...t, items: [...add, ...t.items] } : t;
-          });
-        }
-        const nextMin = posts.reduce((m, p) => Math.min(m, p.seq), minSeq);
-        return { loaded: posts.length, hasMore: posts.length >= 50 && nextMin > 1 };
-      });
+    loadThreadPage,
+    loadOlderThreadPosts(threadId) {
+      const folded = read().threadsById.get(threadId)?.postHistory?.includeFolded ?? false;
+      return loadThreadPage(threadId, 'earlier', folded);
     },
-    async loadThreadPostsIncludingFolded(threadId) {
-      if (!connected) return { loaded: 0 };
-      return runCatch(async () => {
-        const { posts } = await api.apiListThreadPosts(threadId, { limit: 50, includeFolded: true });
-        if (posts.length > 0) {
-          mapThread(threadId, (t) => {
-            const bySeq = new Map<number, ThreadPostItem>();
-            for (const p of posts) bySeq.set(p.seq, p);
-            const seen = new Set<number>();
-            const updated = t.items.map((it) => {
-              if (it.type !== 'post') return it;
-              seen.add(it.seq);
-              return bySeq.get(it.seq) ?? it;
-            });
-            const extra = posts.filter((p) => !seen.has(p.seq));
-            return { ...t, items: [...extra, ...updated] };
-          });
-        }
-        return { loaded: posts.length };
-      });
+    returnToLatest(threadId) {
+      pending.delete(threadId);
+      mapThread(threadId, latestPage);
     },
     async loadThreadPostSources(threadId, seqs) {
       if (!connected || seqs.length === 0) return { loaded: 0 };
       return runCatch(async () => {
-        const fetched: ThreadPostItem[] = [];
-        for (const seq of Array.from(new Set(seqs))) {
+        const fetched = new Map<number, ThreadPostItem>();
+        for (const seq of new Set(seqs)) {
+          if (fetched.size >= HISTORY_LIMIT) break;
           try {
             const res = await api.apiGetThreadPost(threadId, seq, { chain: true, replies: false, includeFolded: true });
-            fetched.push(res.post, ...res.chain);
+            fetched.set(seq, res.post);
+            for (const post of res.chain) {
+              if (fetched.size >= HISTORY_LIMIT) break;
+              fetched.set(post.seq, post);
+            }
           } catch { /* skip unavailable source */ }
         }
-        if (fetched.length > 0) {
-          mapThread(threadId, (t) => {
-            const bySeq = new Map<number, ThreadPostItem>();
-            for (const p of fetched) bySeq.set(p.seq, p);
-            const seen = new Set<number>();
-            const updated = t.items.map((it) => {
-              if (it.type !== 'post') return it;
-              seen.add(it.seq);
-              return bySeq.get(it.seq) ?? it;
-            });
-            const extra = Array.from(bySeq.values()).filter((p) => !seen.has(p.seq));
-            return { ...t, items: [...extra, ...updated] };
-          });
+        if (fetched.size > 0) {
+          mapThread(threadId, (t) => mergeHistoryPage(t, [...fetched.values()].sort((a, b) => a.seq - b.seq), 'replace', true));
         }
-        return { loaded: fetched.length };
+        return { loaded: fetched.size };
       });
     },
   } satisfies Partial<StudioApi>;

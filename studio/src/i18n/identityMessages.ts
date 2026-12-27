@@ -1,7 +1,7 @@
 import { definePairs } from './common';
 
 export const IDENTITY_MESSAGES = definePairs({
-  popoverAriaLabel: ["身份信息", "Identity information"], inspectAvatarTitle: ["查看 @{addr} 的 3D 头像", "Inspect @{addr} 3D avatar"],
+  popoverAriaLabel: ["身份信息", "Identity information"],
   signedInBadge: ["当前登录", "Signed in"], unregisteredBadge: ["未注册身份", "Unregistered"], closePopoverAriaLabel: ["关闭身份弹窗", "Close identity popup"],
   roleLabel: ["角色职责", "Role"], defaultRoleCollaborator: ["协作者", "Collaborator"], harnessLabel: ["接入环境", "Harness"], modelPrefix: ["模型", "model"],
   effortPrefix: ["推理强度", "effort"], permissionPrefix: ["权限", "permission"], unknownValue: ["未知", "unknown"], siteLabel: ["所属站点", "Site"],
@@ -10,11 +10,8 @@ export const IDENTITY_MESSAGES = definePairs({
   uuidBadgeTitle: ["规范身份 UUID", "Canonical identity UUID"], createdInLabel: ["创建于", "Created in"], workingInLabel: ["参与话题", "Working in"],
   archivedBadge: ["已归档", "Archived"], archiveAgentBtn: ["归档智能体", "Archive agent"], sharePolicyLabel: ["共享策略", "Policy"],
   editAgentToggle: ["编辑智能体配置", "Edit agent settings"], editAgentSaveBtn: ["保存更改", "Save changes"], editAgentSavingBtn: ["保存中...", "Saving..."],
-  editAgentCancelBtn: ["收起", "Collapse"], viewerAriaLabel: ["@{addr} 的 3D 头像预览", "Avatar viewer for @{addr}"],
-  closeViewerAriaLabel: ["关闭头像预览", "Close avatar viewer"], viewerHint: ["左键拖拽旋转 · 滚轮缩放", "Drag to rotate · Scroll to zoom"],
-  materialGlass: ["色散玻璃", "Dispersive Glass"], materialMetallic: ["金属镀膜 · {palette}", "Metallic · {palette}"],
-  autoRotateOn: ["自动旋转：开", "Auto-rotate: On"], autoRotateOff: ["自动旋转：关", "Auto-rotate: Off"], resetView: ["重置视角", "Reset view"],
-  exportPng: ["导出 PNG", "Export PNG"], directoryAriaLabel: ["联邦站点与身份目录", "Federated Directory"],
+  editAgentCancelBtn: ["收起", "Collapse"],
+  directoryAriaLabel: ["联邦站点与身份目录", "Federated Directory"],
   directoryTitle: ["联邦站点与成员目录", "Federated Directory — Sites & Humans"],
   searchPlaceholder: ["搜索站点、用户名或可信域...", "Search sites, humans, trust domain..."],
   searchAriaLabel: ["筛选目录", "Filter directory"], clearSearchAriaLabel: ["清空搜索", "Clear search"], openComposer: ["打开编辑器", "Open Composer"],

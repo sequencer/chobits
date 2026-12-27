@@ -30,8 +30,9 @@ import {
 import { isAgentReadyToMention, extractMentions } from '../../api/wakePlan';
 import { findBlockIndexAtOffset, replaceBlockInDraft, splitMarkdownBlocks } from '../../lib/liveMarkdownBlocks';
 import { MarkdownBody } from '../../lib/markdownRenderer';
+import { getThreadMaxPostSeq } from '../../lib/threadSummaryController';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
-import type { Attachment, ComposerQuoteItem, Thread, ThreadPostItem, WakeEntry, WorkspaceFile } from '../../types/models';
+import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
 import '../../styles/carbon-tooltip.scss';
 import './thread.scss';
 
@@ -246,12 +247,18 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [actions, isChainMode, closeMention, closeSlash]);
 
-  const { maxPostSeq, postBySeq } = useMemo(() => {
-    let max = 0;
-    const bySeq = new Map<number, ThreadPostItem>();
-    for (const item of thread.items) if (item.type === 'post') { if (item.seq > max) max = item.seq; bySeq.set(item.seq, item); }
-    return { maxPostSeq: max, postBySeq: bySeq };
-  }, [thread.items]);
+  const maxPostSeq = getThreadMaxPostSeq(thread);
+  const targetPost = useMemo(() => {
+    if (replySeq == null) return null;
+    const direct = thread.items[replySeq - 1];
+    if (direct?.type === 'post' && direct.seq === replySeq) return direct;
+    // Paged and mixed activity histories need not have dense sequence numbers.
+    for (let i = thread.items.length - 1; i >= 0; i--) {
+      const item = thread.items[i]!;
+      if (item.type === 'post' && item.seq === replySeq) return item;
+    }
+    return null;
+  }, [thread.items, replySeq]);
 
   const attachedPathSet = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const replyPingEnabled = Boolean(replyTarget && replyTarget.author !== viewer && (replyTarget.pingAuthor ?? true) && !silentMode);
@@ -334,7 +341,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     );
   }
 
-  const targetPost = replyTarget ? (postBySeq.get(replyTarget.seq) ?? null) : null;
   const replySnippetSource = replyTarget?.quoteText ?? (targetPost ? extractPostQuotes(targetPost.body).displayBody || targetPost.body : '');
   const replySnippet = extractPlainSnippet(replySnippetSource, 78);
   const formatQuoteItemBlock = (q: ComposerQuoteItem) => formatStructuredQuoteBlock(q, ({ author, seq }) => t('quoteBlockHeader', { author, seq }));

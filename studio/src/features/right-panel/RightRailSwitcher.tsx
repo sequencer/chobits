@@ -1,3 +1,4 @@
+import { threadActivity } from '../../lib/threadActivity';
 import { memo, useEffect } from 'react';
 import { Activity, Code, Debug, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -27,11 +28,8 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
     };
   }, shallowEqual);
 
-  let runsCount = 0;
-  let runningCount = 0;
-  for (const item of thread.items) {
-    if (item.type === 'run') { runsCount++; if (item.status === 'running') runningCount++; }
-  }
+  const { runningCount, runIndexes } = threadActivity(thread.items);
+  const runsCount = runIndexes.length;
   const editorActive = rightPanelOpen && rightPanelMode === 'editor';
   const badgeNum = runningCount > 0 ? runningCount : runsCount;
 

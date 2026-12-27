@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { INITIAL_EXECUTION_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
 import type { Thread, ThreadPostItem } from '../types/models';
 import {
+  LATEST_REPLIES,
+  MAX_VISIBLE_REPLIES,
   buildStreamUnits,
+  createThreadStreamBuilder,
+  chainCountFor,
+  moveReplyWindow,
+  replyRange,
+  windowAroundPost,
   buildThreadStreamData,
   computeIsolatedChainEntries,
   extractPostQuotes,
@@ -107,7 +114,7 @@ describe('threadStream helpers', () => {
     ];
 
     const stream = buildThreadStreamData(makeThread(posts));
-    const units = buildStreamUnits(stream, { tailKeepCount: 3 });
+    const units = buildStreamUnits(stream, { window: { size: 3 } });
 
     // Expect #1, a middle fold (#2..#6), and tail #7, #8, #9
     expect(units.map((u) => u.kind)).toEqual(['post', 'fold', 'post', 'post', 'post']);
@@ -182,7 +189,7 @@ describe('threadStream helpers', () => {
     ];
 
     const stream = buildThreadStreamData(makeThread(posts));
-    const units = buildStreamUnits(stream, { expandAll: true });
+    const units = buildStreamUnits(stream);
     const postUnits = units.filter(
       (u): u is Extract<(typeof units)[number], { kind: 'post' }> => u.kind === 'post',
     );
@@ -222,7 +229,7 @@ describe('threadStream helpers', () => {
     expect(th58).toBeDefined();
 
     const stream = buildThreadStreamData(th58!, INITIAL_EXECUTION_HOLDS);
-    expect(stream.entries).toHaveLength(24);
+    expect(stream.posts).toHaveLength(24);
 
     // #2 is a 4-way fan-out hub; #17 is a visible-tail 3-way fan-out hub
     expect(stream.entryBySeq.get(2)?.causalChildSeqs).toEqual([3, 4, 5, 6]);
@@ -290,5 +297,146 @@ describe('threadStream helpers', () => {
     const stream = buildThreadStreamData(thread);
     expect(stream.orphanRuns.map((r) => r.runId)).toEqual(['r-live']);
     expect(stream.entryBySeq.get(3)?.foldedPosts.map((p) => p.seq)).toEqual([2]);
+  });
+});
+
+describe('bounded reply windows', () => {
+  const posts = Array.from({ length: 251 }, (_, i) => makePost(i + 1, 'alice@laptop', i ? 1 : null));
+  const data = buildThreadStreamData(makeThread(posts));
+
+  it('slides both ways without dropping the root, duplicating or skipping replies', () => {
+    let window = LATEST_REPLIES;
+    const visited = new Set<number>();
+    for (const direction of ['earlier', 'newer'] as const) {
+      for (let i = 0; i < 20; i++) {
+        const { start, end, newer } = replyRange(data, window);
+        const units = buildStreamUnits(data, { window });
+        const seqs = units.flatMap((u) => u.kind === 'post' ? [u.entry.post.seq] : []);
+        expect(seqs).toEqual([1, ...posts.slice(start, end).map((p) => p.seq)]);
+        expect(seqs.length).toBeLessThanOrEqual(MAX_VISIBLE_REPLIES + 1);
+        for (const seq of seqs) visited.add(seq);
+        expect(units.reduce((total, u) => total + (u.kind === 'fold' ? u.count : 1), 0)).toBe(posts.length);
+        if (direction === 'earlier' ? start === 1 : !newer) break;
+        window = moveReplyWindow(data, window, direction);
+        const next = replyRange(data, window);
+        if (direction === 'earlier') expect(next.start).toBe(Math.max(1, start - 20));
+        else expect(next.end).toBe(Math.min(posts.length, end + 20));
+      }
+      expect(visited.size).toBe(posts.length);
+      visited.clear();
+    }
+    expect(replyRange(data, window).newer).toBe(0);
+  });
+
+  it('holds the target in place as posts arrive or older history loads, even with sequence gaps', () => {
+    const initial = buildThreadStreamData(makeThread(posts.slice(30, 180).filter((p) => p.seq !== 100)));
+    const window = windowAroundPost(initial, 101);
+    const loaded = buildThreadStreamData(makeThread(posts.filter((p) => p.seq !== 100)));
+    const replies = (stream: typeof data) => buildStreamUnits(stream, { window })
+      .flatMap((u) => u.kind === 'post' ? [u.entry.post.seq] : []).slice(1);
+    expect(replies(initial)[10]).toBe(101);
+    expect(replies(loaded)).toEqual(replies(initial));
+    expect(replyRange(loaded, window).newer - replyRange(initial, window).newer).toBe(71);
+    expect(replyRange(loaded, LATEST_REPLIES).newer).toBe(0);
+  });
+
+  it('surfaces pending holds and viewer mentions while bounding even a full backlog', () => {
+    const thread = makeThread(posts.map((p) => p.seq === 20 ? { ...p, unhandledMentionFor: ['alice@laptop'] } : p));
+    const hold = { ...INITIAL_EXECUTION_HOLDS[0]!, threadId: thread.id, homeSite: thread.hostSite, triggerPostSeq: 10, status: 'pending' as const };
+    const units = buildStreamUnits(buildThreadStreamData(thread, [hold]), { viewer: 'alice@laptop' });
+    expect(units.flatMap((u) => u.kind === 'post' ? [u.entry.post.seq] : []).slice(0, 3)).toEqual([1, 10, 20]);
+    const backlog = buildThreadStreamData(makeThread(posts.map((p) => ({ ...p, unhandledMentionFor: ['alice@laptop'] }))));
+    expect(buildStreamUnits(backlog, { viewer: 'alice@laptop' }).filter((u) => u.kind === 'post')).toHaveLength(101);
+  });
+});
+
+describe('chain counts', () => {
+  it('matches the isolated chain for every node of branching trees, direct posts and overlapping quotes', () => {
+    const forest = Array.from({ length: 160 }, (_, i) =>
+      makePost(i + 1, 'bob@laptop', i % 23 === 0 ? null : Math.max(1, Math.floor(i / 3))));
+    const fused = [
+      makePost(1, 'alice@laptop', null),
+      { ...makePost(2, 'bob@laptop', 1), fusedIntoSeq: 4 },
+      makePost(3, 'alice@laptop', 2),
+      makePost(4, 'alice@laptop', 1),
+    ];
+    for (const thread of [makeThread(forest), makeThread(fused), INITIAL_THREADS.find((t) => t.id === 'th-58')!]) {
+      const data = buildThreadStreamData(thread);
+      for (const post of data.posts) {
+        const entry = data.entryBySeq.get(post.seq)!;
+        expect(chainCountFor(data, entry)).toBe(computeIsolatedChainEntries(data, entry.post.seq).length);
+      }
+    }
+  });
+
+  it('counts deep chains iteratively without filtering the full history for each visible post', () => {
+    const posts = Array.from({ length: 10_000 }, (_, i) => makePost(i + 1, 'bob@laptop', i || null));
+    const data = buildThreadStreamData(makeThread(posts));
+    expect(data.chainCounts).not.toBeNull();
+    const units = buildStreamUnits(data, { window: { size: 100 } });
+    expect(units.every((u) => u.kind !== 'post' || u.chainCount === posts.length)).toBe(true);
+  });
+});
+
+describe('incremental reply indexing', () => {
+  it('keeps old trees immutable and matches a fresh build as branches grow and fork', () => {
+    const build = createThreadStreamBuilder();
+    const posts: ThreadPostItem[] = [];
+    const parents = [null, 1, 2, 2, 4, 1, 2, null, 8, 1, 5, 5, 5, 12];
+    for (const [i, parent] of parents.entries()) {
+      const previous = build(makeThread(posts.slice()), [], [], false);
+      const before = previous.chainCounts?.slice();
+      posts.push(makePost(i + 1, 'alice@laptop', parent));
+      const next = build(makeThread(posts.slice()), [], [], false);
+      expect(next.tree).not.toBeNull();
+      expect(previous.chainCounts).toEqual(before);
+      expect(next.tree).toEqual(buildThreadStreamData(makeThread(posts.slice())).tree);
+      for (const post of posts) {
+        const entry = next.entryBySeq.get(post.seq)!;
+        expect(chainCountFor(next, entry)).toBe(computeIsolatedChainEntries(next, post.seq).length);
+        expect(entry.causalChildSeqs).toEqual(posts.filter((p) => p.inReplyTo === post.seq).map((p) => p.seq));
+      }
+    }
+  });
+
+  it('skips parsing prior bodies on append and reuses links with fresh receipts', () => {
+    const build = createThreadStreamBuilder();
+    let reads = 0;
+    const root = { ...makePost(1, 'alice@laptop', null), get body() { reads++; return 'Root'; } };
+    const child = makePost(3, 'bob@laptop', 1, '> @alice (#1) wrote: Root\n\nReply');
+    const first = build(makeThread([root]), [], [], false);
+    const initial = reads;
+    const next = build(makeThread([root, child]), [], [], false);
+    expect(reads).toBe(initial);
+    expect(first.entryBySeq.get(1)?.causalChildSeqs).toEqual([]);
+    expect(next.entryBySeq.get(3)?.extracted.stackedQuotes[0]?.seq).toBe(1);
+    const updated = { ...child, unhandledMentionFor: ['alice@laptop'] };
+    const refresh = build(makeThread([root, updated]), [], [], false);
+    expect(refresh.tree?.parent).toBe(next.tree?.parent);
+    expect(refresh.entryBySeq.get(3)?.post).toBe(updated);
+    expect(refresh.attention).toEqual([1]);
+    expect(next.attention).toEqual([]);
+  });
+
+  it('relinks gaps on prepend, replaces edited links and falls back for cross-post quotes', () => {
+    const build = createThreadStreamBuilder();
+    const root = makePost(5, 'alice@laptop', null);
+    const middle = makePost(10, 'bob@laptop', 5);
+    const tail = makePost(21, 'bob@laptop', 5);
+    const partial = build(makeThread([middle, tail]), [], [], false);
+    expect(partial.entryBySeq.get(21)?.causalParentSeqs).toEqual([]);
+    const loaded = build(makeThread([root, middle, tail]), [], [], false);
+    expect(loaded.entryBySeq.get(5)?.nonAdjacentChildSeqs).toEqual([21]);
+    expect(loaded.entryBySeq.has(11)).toBe(false);
+    const edited = build(makeThread([root, middle, { ...tail, inReplyTo: 10 }]), [], [], false);
+    expect(edited.entryBySeq.get(10)?.causalChildSeqs).toEqual([21]);
+    const cross = { ...tail, body: '> @bob (#10) wrote: Earlier\n\nSee both' };
+    const graph = build(makeThread([root, middle, cross]), [], [], false);
+    expect(graph.tree).toBeNull();
+    expect(graph.entryBySeq.get(21)?.causalParentSeqs).toEqual([5, 10]);
+    expect(computeIsolatedChainEntries(graph, 21).map((e) => e.post.seq)).toEqual([5, 10, 21]);
+    const unordered = build(makeThread([middle, root, tail]), [], [], false);
+    expect(unordered.tree).toBeNull();
+    expect(unordered.entryBySeq.get(5)?.causalChildSeqs).toEqual([10, 21]);
   });
 });

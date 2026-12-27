@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { Button, InlineLoading, Layer, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
@@ -10,14 +10,11 @@ import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
-import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
+import { AvatarImage } from './AvatarImage';
 import type { Identity, IdentityPopoverState, SiteInfo, ThreadAccessInfo } from '../types/models';
 import { IdentityBadge } from './IdentityBadge';
 import '../features/modals/modals.scss';
 
-const IdentityAvatar3DStage = lazy(() =>
-  import('./IdentityAvatar3DStage').then((m) => ({ default: m.IdentityAvatar3DStage })),
-);
 const SpawnAgentFields = lazy(() =>
   import('../features/modals/SpawnAgentFields').then((m) => ({ default: m.SpawnAgentFields })),
 );
@@ -64,7 +61,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const initialViewportWidthRef = useRef(typeof window !== 'undefined' ? window.innerWidth : 1024);
   const [copied, setCopied] = useState(false);
-  const [webglFailed, setWebglFailed] = useState(false);
   const [pos, setPos] = useState({ left: 24, top: 64 });
   const [viewportTick, setViewportTick] = useState(0);
   const [edit, setEdit] = useState<AgentEditState | null>(null);
@@ -72,7 +68,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const rawAddr = identityPopover.address.replace(/^@/, '');
   const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
   const addr = resolvedInfo?.address ?? rawAddr;
-  const handleWebglFailed = useCallback(() => setWebglFailed(true), []);
 
   useEffect(() => {
     if (!copied) return;
@@ -120,15 +115,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const participant = activeThread?.participants.find((p) => sameIdentity(p.address, addr));
   const isAgent = (participant?.kind ?? info?.kind) === 'agent';
   const logo = isAgent ? getHarnessLogo(info?.harness) : undefined;
-  const staticAvatar = (
-    <div className="cb-identity-popover-fallback">
-      <img
-        src={logo ?? getAvatarSvgDataUri(addr)}
-        alt={formatMentionHandle(addr)}
-        className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`}
-      />
-    </div>
-  );
   const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
   const canEditAgent = isAgent && !isArchivedAgent && workerResources.length > 0 && Boolean(info?.workerAddress);
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
@@ -155,16 +141,13 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
       <Layer withBackground>
         <div className="cb-identity-popover-layout">
           <div className="cb-identity-popover-stage-col">
-            {logo || webglFailed ? staticAvatar : (
-              <>
-                <div className="cb-identity-popover-canvas">
-                  <Suspense fallback={staticAvatar}>
-                    <IdentityAvatar3DStage address={addr} onWebglFailed={handleWebglFailed} />
-                  </Suspense>
-                </div>
-                <div className="cb-identity-popover-stage-hint">{t('viewerHint')}</div>
-              </>
-            )}
+            <AvatarImage
+              address={addr}
+              logo={logo}
+              priority
+              alt={formatMentionHandle(addr)}
+              className={`cb-identity-popover-image${isAgent ? ' is-agent' : ''}`}
+            />
           </div>
 
           <div className="cb-identity-popover-info">

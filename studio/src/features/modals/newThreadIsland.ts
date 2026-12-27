@@ -1,4 +1,4 @@
-import { parseIdentityAddress } from '../../api/wakePlan';
+import { mentionAddressKey as normalizeAddrKey, mentionAttendees } from '../../lib/threadActivity';
 import type { Identity, Thread, WorkerModelOption } from '../../types/models';
 
 export const NT_LINE_HEIGHT = 22;
@@ -152,11 +152,6 @@ export function getThinkingEffortsForModel(
   return deduped.map((value) => ({ value, isRecommended: value === rec }));
 }
 
-function normalizeAddrKey(raw: string): string {
-  const parsed = parseIdentityAddress(raw);
-  return (parsed.shortAtSite || parsed.canonical).toLowerCase();
-}
-
 export function buildRootMentionGroups(params: {
   query: string; identities: readonly Identity[]; viewer: string; localSite: string;
   originThread: Thread | null; createKeywords: readonly string[]; formatHandle?: (address: string) => string;
@@ -168,18 +163,7 @@ export function buildRootMentionGroups(params: {
   const createEntry: RootMentionGroupEntry | null = !q || createScore !== null ? { kind: 'create', key: 'create', score: q ? (createScore ?? 1) : 1 } : null;
 
   type Scored = { id: Identity; score: number };
-  const attendeeKeys = new Set<string>();
-  const lastActivityIdx = new Map<string, number>();
-  if (originThread) {
-    if (originThread.starter) attendeeKeys.add(normalizeAddrKey(originThread.starter));
-    for (const p of originThread.participants) if (p.subscribed) attendeeKeys.add(normalizeAddrKey(p.address));
-    originThread.items.forEach((item, idx) => {
-      const addr = item.type === 'post' ? item.author : item.type === 'run' ? item.agent : null;
-      if (!addr) return;
-      const k = normalizeAddrKey(addr);
-      attendeeKeys.add(k); lastActivityIdx.set(k, idx);
-    });
-  }
+  const { attendeeKeys, lastActivity: lastActivityIdx } = mentionAttendees(originThread);
 
   const attendees: Scored[] = [];
   const humans: Scored[] = [];

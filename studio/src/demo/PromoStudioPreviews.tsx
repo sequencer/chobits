@@ -18,7 +18,7 @@ import {
   SettingsAdjust,
 } from '@carbon/icons-react';
 import { getHarnessLogo } from '../lib/harnessLogo';
-import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
+import { AvatarImage } from '../components/AvatarImage';
 import type { DemoLocale } from './demoMessages';
 
 function usePreviewCycle(
@@ -92,8 +92,9 @@ function StaticAvatar({
 }): JSX.Element {
   const px = size === 'xs' ? 18 : 22;
   return (
-    <img
-      src={getHarnessLogo(harness) ?? getAvatarSvgDataUri(address)}
+    <AvatarImage
+      address={address}
+      logo={getHarnessLogo(harness)}
       alt=""
       width={px}
       height={px}

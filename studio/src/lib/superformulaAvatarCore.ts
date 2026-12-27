@@ -284,7 +284,11 @@ export function deriveAvatarRotation(seed: number): [number, number, number] {
   ];
 }
 
-const svgAvatarCache = new Map<string, string>();
+export function avatarSeed(address: string): number {
+  return stringToSeed(address.trim() || 'anonymous');
+}
+
+const svgAvatarCache = new Map<number, string>();
 
 export function buildFallbackSvgDataUri(
   params: SuperformulaParams,
@@ -336,17 +340,16 @@ export function buildFallbackSvgDataUri(
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-/** Zero-dependency, instant (<0.05ms) deterministic SVG superformula avatar Data URI. */
-export function getAvatarSvgDataUri(rawIdentity: string): string {
-  const input = (rawIdentity || 'anonymous').trim() || 'anonymous';
-  const cached = svgAvatarCache.get(input);
-  if (cached) return cached;
-  const seed = stringToSeed(input);
+// Keep placeholders available for SSR, loading and browsers without worker WebGL.
+export function getAvatarSvgDataUri(seed: number): string {
+  const cached = svgAvatarCache.get(seed);
+  if (cached) {
+    svgAvatarCache.delete(seed);
+    svgAvatarCache.set(seed, cached);
+    return cached;
+  }
   const uri = buildFallbackSvgDataUri(deriveSuperformulaParams(seed), resolveMetallicPaletteCore(seed), seed);
-  svgAvatarCache.set(input, uri);
+  if (svgAvatarCache.size >= 256) svgAvatarCache.delete(svgAvatarCache.keys().next().value!);
+  svgAvatarCache.set(seed, uri);
   return uri;
-}
-
-export function clearAvatarSvgCacheForTests(): void {
-  svgAvatarCache.clear();
 }

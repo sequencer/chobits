@@ -1,15 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  clearAvatarCacheForTests,
+  avatarSeed,
   createPRNG,
-  createSupershapeGeometry,
   deriveAvatarRotation,
   deriveSuperformulaParams,
-  getAvatarDataUri,
-  resolveMetallicPalette,
+  getAvatarSvgDataUri,
   stringToSeed,
   superformula,
-} from './superformulaAvatar';
+} from './superformulaAvatarCore';
+import { createSupershapeGeometry, resolveMetallicPalette } from './superformulaAvatar';
 
 const TEST_SEEDS = [
   'alice@laptop',
@@ -119,16 +118,25 @@ describe('superformulaAvatar', () => {
     }
   });
 
-  it('returns deterministic cached Data URIs with no options argument', () => {
-    clearAvatarCacheForTests();
-    const uriA1 = getAvatarDataUri('alice@laptop');
-    const uriA2 = getAvatarDataUri('alice@laptop');
-    const uriB = getAvatarDataUri('alice1@laptop');
-    const uriEmpty = getAvatarDataUri('   ');
+  it('preserves the original twisted and rippled surface after factoring out longitude', () => {
+    const params = deriveSuperformulaParams(avatarSeed('sample2@example.test'));
+    const geometry = createSupershapeGeometry(params, 96);
+    const position = geometry.getAttribute('position');
+    // Reference vertices from the original per-vertex theta + phi * twist formula.
+    expect(position.getX(17 * 97 + 32)).toBeCloseTo(0.652773, 5);
+    expect(position.getY(17 * 97 + 32)).toBeCloseTo(0.310571, 5);
+    expect(position.getX(79 * 97 + 81)).toBeCloseTo(0.616244, 5);
+    expect(position.getY(79 * 97 + 81)).toBeCloseTo(0.486790, 5);
+    geometry.dispose();
+  });
 
-    expect(uriA1.startsWith('data:image/')).toBe(true);
-    expect(uriA1).toBe(uriA2);
-    expect(uriA1).not.toBe(uriB);
-    expect(uriEmpty.startsWith('data:image/')).toBe(true);
+  it('returns deterministic SVG placeholders for normalized seeds', () => {
+    const seed = avatarSeed('alice@laptop');
+    expect(avatarSeed(' alice@laptop ')).toBe(seed);
+    expect(avatarSeed('   ')).toBe(avatarSeed('anonymous'));
+    const uri = getAvatarSvgDataUri(seed);
+    expect(uri).toMatch(/^data:image\/svg\+xml/);
+    expect(getAvatarSvgDataUri(seed)).toBe(uri);
+    expect(getAvatarSvgDataUri(avatarSeed('alice1@laptop'))).not.toBe(uri);
   });
 });

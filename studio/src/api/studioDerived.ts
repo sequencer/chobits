@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from 'react';
+import { threadAttention } from '../lib/threadActivity';
 import { isRemoteThread } from '../lib/studioRouter';
 import {
   threadCanonicalId,
@@ -334,11 +335,7 @@ export function useStudioDerived({
       if (!thread.detailLoaded && typeof thread.unreadCount === 'number' && sameIdentity(target, viewer)) {
         return thread.unreadCount;
       }
-      let count = 0;
-      for (const item of thread.items) {
-        if (item.type === 'post' && !sameIdentity(item.author, target) && item.unreadFor?.some((a) => sameIdentity(a, target))) count++;
-      }
-      return count;
+      return threadAttention(thread.items, target).unreadCount;
     },
     [isTargetSiteAdmin, projectsById, viewer],
   );
@@ -358,10 +355,8 @@ export function useStudioDerived({
         ) {
           continue;
         }
-        for (const item of thread.items) {
-          if (item.type === 'post' && !sameIdentity(item.author, target) && item.unhandledMentionFor?.some((a) => sameIdentity(a, target))) {
-            results.push({ thread, post: item });
-          }
+        for (const post of threadAttention(thread.items, target).mentions) {
+          results.push({ thread, post });
         }
       }
       results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));

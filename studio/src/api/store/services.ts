@@ -4,7 +4,7 @@ import type { useStudioDerived } from '../studioDerived';
 import type { useStudioHistorySync } from '../studioHistorySync';
 import type { createFrameRequests } from '../streamRecovery';
 import type { createStudioInputs } from '../studioSubscriptions';
-import { errMessage } from '../studioHelpers';
+import { errMessage, mergeThreadPreservingLiveRuns } from '../studioHelpers';
 import { canManageProjectHelper } from '../studioPermissions';
 import type { useStudioBackend } from './backend';
 import type { StudioData, StudioUpdates } from './state';
@@ -34,7 +34,7 @@ export function createActionServices({
 }: ActionInputs) {
   const { setThreads } = updates;
   const syncThread = (threadId: string, srv: Thread | undefined) => {
-    if (srv?.id) setThreads((prev) => prev.map((t) => (t.id === threadId ? srv : t)));
+    if (srv?.id) setThreads((prev) => prev.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, srv) : t)));
   };
   const mapThread = (threadId: string, fn: (t: Thread) => Thread) =>
     setThreads((prev) => prev.map((t) => (t.id === threadId ? fn(t) : t)));

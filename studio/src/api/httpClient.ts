@@ -421,10 +421,11 @@ export const apiUnpinThread = (threadId: string): Promise<{ pinned: boolean }> =
 
 export const apiListThreadPosts = async (
   threadId: string,
-  options?: { before?: number; limit?: number; includeFolded?: boolean },
+  options?: { before?: number; after?: number; limit?: number; includeFolded?: boolean },
 ): Promise<{ posts: ThreadPostItem[] }> => {
   const params = new URLSearchParams();
   if (typeof options?.before === 'number') params.set('before', String(options.before));
+  if (typeof options?.after === 'number') params.set('after', String(options.after));
   if (typeof options?.limit === 'number') params.set('limit', String(options.limit));
   if (options?.includeFolded) params.set('include_folded', 'true');
   const qs = params.toString();

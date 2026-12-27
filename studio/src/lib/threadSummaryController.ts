@@ -1,5 +1,6 @@
+import { threadActivity } from './threadActivity';
 import { parseIdentityAddress } from '../api/wakePlan';
-import { matchesThreadIdentity, type ExecutionGateHold, type Identity, type Thread, type ThreadRunItem } from '../types/models';
+import { matchesThreadIdentity, type ExecutionGateHold, type Identity, type Thread } from '../types/models';
 
 export const AUTO_SUMMARY_SETTLE_MS = 450;
 export interface ResolvedSummaryAgent { mode: 'auto' | 'pinned'; address: string | null; identity: Identity | null; }
@@ -30,39 +31,42 @@ export function resolveEffectiveSummaryAgent(thread: Thread, identities: readonl
     return { mode: 'pinned', address: thread.summaryAgent, identity: pinned };
   }
 
-  const pickLast = <T,>(list: readonly T[], getAddr: (item: T) => string | null): ResolvedSummaryAgent | null => {
-    for (let i = list.length - 1; i >= 0; i--) {
-      const addr = getAddr(list[i]!);
-      if (!addr) continue;
-      const agent = findActiveLocalAgent(addr, thread.hostSite, identities);
-      if (agent) return { mode: 'auto', address: agent.address, identity: agent };
+  const pickLast = (positions: ReadonlyMap<string, number>): Identity | null => {
+    let latest = -1;
+    let selected: Identity | null = null;
+    for (const [address, position] of positions) {
+      if (!address || position <= latest) continue;
+      const agent = findActiveLocalAgent(address, thread.hostSite, identities);
+      if (agent) {
+        latest = position;
+        selected = agent;
+      }
     }
-    return null;
+    return selected;
   };
 
-  return (
-    pickLast(thread.items, (it) => (it.type === 'post' ? it.author : null)) ??
-    pickLast(thread.items, (it) => (it.type === 'run' && it.kind !== 'summary_refresh' ? it.agent : null)) ??
-    pickLast(thread.participants, (p) => (p.subscribed ? p.address : null)) ??
-    { mode: 'auto', address: null, identity: null }
-  );
+  const { authors, runAgents } = threadActivity(thread.items);
+  let agent = pickLast(authors) ?? pickLast(runAgents);
+  for (let i = thread.participants.length - 1; !agent && i >= 0; i--) {
+    const participant = thread.participants[i]!;
+    if (participant.subscribed && participant.address) {
+      agent = findActiveLocalAgent(participant.address, thread.hostSite, identities);
+    }
+  }
+  return { mode: 'auto', address: agent?.address ?? null, identity: agent };
 }
 
 export function isThreadSummaryRefreshing(thread: Thread): boolean {
-  return thread.items.some((it): it is ThreadRunItem => it.type === 'run' && it.kind === 'summary_refresh' && it.status === 'running');
+  return threadActivity(thread.items).refreshing;
 }
 
 export function hasActiveThreadTurn(thread: Thread, executionHolds: readonly ExecutionGateHold[] = []): boolean {
-  return (
-    thread.items.some((it): it is ThreadRunItem => it.type === 'run' && it.status === 'running') ||
-    executionHolds.some((h) => matchesThreadIdentity(thread, h) && h.status === 'pending')
-  );
+  return threadActivity(thread.items).runningCount > 0 ||
+    executionHolds.some((h) => matchesThreadIdentity(thread, h) && h.status === 'pending');
 }
 
 export function getThreadMaxPostSeq(thread: Thread): number {
-  let maxSeq = 0;
-  for (const item of thread.items) if (item.type === 'post' && item.seq > maxSeq) maxSeq = item.seq;
-  return maxSeq;
+  return threadActivity(thread.items).maxPostSeq;
 }
 
 export function computeSummaryRefreshAnchor(
@@ -71,20 +75,8 @@ export function computeSummaryRefreshAnchor(
   executionHolds: readonly ExecutionGateHold[] = [],
 ): number | null {
   if (hasActiveThreadTurn(thread, executionHolds)) return null;
-  let maxPostSeq = 0;
-  let hasAgentActivity = false;
-
-  for (const item of thread.items) {
-    if (item.type === 'post') {
-      if (item.seq > maxPostSeq) maxPostSeq = item.seq;
-      if (!hasAgentActivity && identities.some((id) => id.kind === 'agent' && sameCanonicalAccount(id.address, item.author))) {
-        hasAgentActivity = true;
-      }
-    } else if (item.type === 'run' && item.kind !== 'summary_refresh' && item.status === 'completed') {
-      hasAgentActivity = true;
-    }
-  }
-  if (maxPostSeq <= 0 || !hasAgentActivity) return null;
+  const { maxPostSeq, completedTurn, authors } = threadActivity(thread.items);
+  if (maxPostSeq <= 0) return null;
 
   const coveredSeq =
     typeof thread.summaryPostSeq === 'number' && thread.summaryPostSeq > 0
@@ -92,5 +84,10 @@ export function computeSummaryRefreshAnchor(
       : thread.summary.trim().length > 0 && thread.summaryPostSeq === undefined
         ? maxPostSeq
         : 0;
-  return maxPostSeq > coveredSeq ? maxPostSeq : null;
+  if (maxPostSeq <= coveredSeq) return null;
+  if (completedTurn) return maxPostSeq;
+  for (const author of authors.keys()) {
+    if (identities.some((id) => id.kind === 'agent' && sameCanonicalAccount(id.address, author))) return maxPostSeq;
+  }
+  return null;
 }

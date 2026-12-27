@@ -1,8 +1,19 @@
+import { threadActivity } from './threadActivity';
+import { buildReplyTree, countReplyChains, postIndex, treeChildren, type ReplyTree } from './replyTree';
 import { matchesThreadIdentity, type AgentSpawnRequest, type ExecutionGateHold, type Thread, type ThreadEventItem, type ThreadPostItem, type ThreadRunItem } from '../types/models';
 import { formatVisibleAddress, prettifyPlainTextMentions } from './identityPrettifier';
 
 export const DEFAULT_VISIBLE_TAIL_TURNS = 8;
-export const REVEAL_MORE_STEP = 6;
+export const REVEAL_MORE_STEP = 20;
+export const MAX_VISIBLE_REPLIES = 100;
+
+// The first loaded post stays separate. Anchor paused windows by sequence so
+// prepending history or receiving new posts does not move the reader.
+export interface ReplyWindow {
+  size: number;
+  endSeq?: number;
+}
+export const LATEST_REPLIES: ReplyWindow = { size: DEFAULT_VISIBLE_TAIL_TURNS };
 
 export interface ParsedQuoteRef { seq: number; author: string; excerpt: string; }
 export interface ExtractedPostQuotes { stackedQuotes: ParsedQuoteRef[]; allQuotedSeqs: number[]; displayBody: string; }
@@ -16,25 +27,32 @@ export interface StreamPostEntry {
   foldedParentLinkSeq?: number | null;
 }
 
+export type PostLookup = Pick<ReadonlyMap<number, ThreadPostItem>, 'get'>;
+
 export interface ThreadStreamData {
-  entries: StreamPostEntry[]; entryBySeq: Map<number, StreamPostEntry>; postsBySeq: Map<number, ThreadPostItem>;
+  attention: number[];
+  tree: ReplyTree | null;
+  chainCounts: Uint32Array | null;
+  posts: readonly ThreadPostItem[];
+  entryAt(index: number): StreamPostEntry;
+  entryBySeq: Pick<ReadonlyMap<number, StreamPostEntry>, 'get' | 'has'>;
+  postsBySeq: PostLookup;
   leadingEvents: ThreadEventItem[]; orphanRuns: ThreadRunItem[]; orphanHolds: ExecutionGateHold[];
   orphanSpawnRequests: AgentSpawnRequest[]; maxSeq: number;
   resolvedAgreementBySeq: Map<number, number>;
 }
 
 export type StreamTimelineUnit =
-  | { kind: 'fold'; key: string; entries: StreamPostEntry[]; startSeq: number; endSeq: number }
+  | { kind: 'fold'; key: string; count: number; startSeq: number; endSeq: number; direction: 'earlier' | 'newer' }
   | {
-      kind: 'post'; key: string; entry: StreamPostEntry; referenceRows: PostReferenceRow[];
+      kind: 'post'; key: string; entry: StreamPostEntry; chainCount: number; referenceRows: PostReferenceRow[];
       isAdjacentReply: boolean; isDirectSend: boolean; isDirectBeat: boolean;
       hasAdjacentReplyBelow: boolean; isFirstVisibleUnit: boolean; isSameSpeakerContinuation: boolean;
     };
 
 export interface BuildStreamUnitsOptions {
-  viewer?: string; tailKeepCount?: number; expandAll?: boolean;
-  pinnedSeqs?: ReadonlySet<number>; includeAllActivity?: boolean; coalesceSameSpeaker?: boolean;
-  includeFolded?: boolean;
+  viewer?: string; window?: ReplyWindow;
+  includeAllActivity?: boolean; coalesceSameSpeaker?: boolean;
 }
 
 const QUOTE_HEADER_LINE_RE = /^@([^\s()]+)\s*\(#(\d+)\)(?:\s*(?:写道|wrote))?\s*[:：]\s*(.*)$/i;
@@ -129,7 +147,7 @@ export function extractPostQuotes(body: string): ExtractedPostQuotes {
 /** Resolves nested folds transitively to the latest active agreement post seq. */
 export function resolveLatestAgreementSeq(
   seq: number,
-  postsBySeq: ReadonlyMap<number, ThreadPostItem>,
+  postsBySeq: PostLookup,
 ): number | null {
   const start = postsBySeq.get(seq);
   if (!start || start.fusedIntoSeq == null) return null;
@@ -149,7 +167,7 @@ export function resolveLatestAgreementSeq(
 /** Validates whether selectedSeqs (>=2) form a single contiguous or ordered reply chain with no sibling branches. */
 export function isValidFuseReplyChain(
   selectedSeqs: readonly number[],
-  postsBySeq: ReadonlyMap<number, ThreadPostItem>,
+  postsBySeq: PostLookup,
 ): { valid: boolean; orderedSeqs: number[]; rootParentSeq: number | null; reason?: string } {
   const unique = Array.from(new Set(selectedSeqs)).sort((a, b) => a - b);
   if (unique.length < 2) {
@@ -185,13 +203,27 @@ export function isValidFuseReplyChain(
   return { valid: true, orderedSeqs: unique, rootParentSeq: rootParent };
 }
 
+// Keep one previous tree per mounted timeline. Never mutate a published tree:
+// React may still be rendering an older snapshot.
+export function createThreadStreamBuilder() {
+  let previous: ReplyTree | undefined;
+  return (thread: Thread, holds: readonly ExecutionGateHold[], requests: readonly AgentSpawnRequest[], includeFolded: boolean) => {
+    const data = buildThreadStreamData(thread, holds, requests, { includeFolded, previous });
+    previous = data.tree ?? undefined;
+    return data;
+  };
+}
+
 export function buildThreadStreamData(
   thread: Thread,
   holds: readonly ExecutionGateHold[] = [],
   spawnRequests: readonly AgentSpawnRequest[] = [],
-  options?: { includeFolded?: boolean },
+  options?: { includeFolded?: boolean; previous?: ReplyTree },
 ): ThreadStreamData {
-  const allPosts: ThreadPostItem[] = [];
+  const activity = threadActivity(thread.items);
+  const onlyPosts = activity.postCount === thread.items.length;
+  const allPosts = onlyPosts ? thread.items as ThreadPostItem[] : [];
+  const mentionIndexes: number[] = [];
   const runsBySeq = new Map<number, ThreadRunItem[]>();
   const eventsBySeq = new Map<number, ThreadEventItem[]>();
   const holdsBySeq = new Map<number, ExecutionGateHold[]>();
@@ -201,15 +233,79 @@ export function buildThreadStreamData(
   const orphanHolds: ExecutionGateHold[] = [];
   const orphanSpawnRequests: AgentSpawnRequest[] = [];
 
-  let lastPostSeq: number | null = null;
-  for (const item of thread.items) {
-    if (item.type === 'post') { allPosts.push(item); lastPostSeq = item.seq; }
-    else if (item.type === 'run' && item.kind !== 'summary_refresh') pushToMap(runsBySeq, item.triggeredBySeq, item);
-    else if (item.type === 'event') {
-      if (lastPostSeq === null) leadingEvents.push(item); else pushToMap(eventsBySeq, lastPostSeq, item);
+  if (onlyPosts) {
+    for (const i of activity.flagged) if (allPosts[i]!.unhandledMentionFor?.length) mentionIndexes.push(i);
+  } else {
+    let lastPostSeq: number | null = null;
+    for (const item of thread.items) {
+      if (item.type === 'post') {
+        if (item.unhandledMentionFor?.length) mentionIndexes.push(allPosts.length);
+        allPosts.push(item);
+        lastPostSeq = item.seq;
+      } else if (item.type === 'run' && item.kind !== 'summary_refresh') {
+        pushToMap(runsBySeq, item.triggeredBySeq, item);
+      } else if (item.type === 'event') {
+        if (lastPostSeq === null) leadingEvents.push(item); else pushToMap(eventsBySeq, lastPostSeq, item);
+      }
     }
   }
 
+  const tree = buildReplyTree(allPosts, extractPostQuotes, options?.previous);
+  if (tree) {
+    const posts = tree.posts;
+    const attention = new Set(mentionIndexes);
+    for (const [seq, runs] of runsBySeq) {
+      const index = postIndex(posts, seq);
+      if (index < 0) orphanRuns.push(...runs);
+      else if (runs.some((r) => r.status === 'running')) attention.add(index);
+    }
+    for (const hold of holds) {
+      if (!matchesThreadIdentity(thread, hold)) continue;
+      const index = postIndex(posts, hold.triggerPostSeq);
+      if (index < 0) orphanHolds.push(hold);
+      else {
+        pushToMap(holdsBySeq, hold.triggerPostSeq, hold);
+        if (hold.status === 'pending') attention.add(index);
+      }
+    }
+    for (const req of spawnRequests) {
+      if (!matchesThreadIdentity(thread, req)) continue;
+      if (req.triggeredBySeq == null || postIndex(posts, req.triggeredBySeq) < 0) orphanSpawnRequests.push(req);
+      else pushToMap(spawnReqsBySeq, req.triggeredBySeq, req);
+    }
+
+    // Only build rich rows for a visible post or a requested chain. The root
+    // may have millions of children, so even its links are resolved lazily.
+    const entryAt = (index: number): StreamPostEntry => {
+      const post = posts[index]!;
+      const parent = tree.parent[index]! - 1;
+      let children: number[] | undefined, downstream: number[] | undefined;
+      return {
+        index, post, extracted: extractPostQuotes(post.body),
+        runs: runsBySeq.get(post.seq) ?? [], events: eventsBySeq.get(post.seq) ?? [],
+        holds: holdsBySeq.get(post.seq) ?? [], spawnRequests: spawnReqsBySeq.get(post.seq) ?? [],
+        foldedPosts: [], causalParentSeqs: parent < 0 ? [] : [posts[parent]!.seq],
+        get causalChildSeqs() { return children ??= treeChildren(tree, index); },
+        get nonAdjacentChildSeqs() {
+          const all = this.causalChildSeqs;
+          return downstream ??= all.length && posts[index + 1]?.seq === all[0] ? all.slice(1) : all;
+        },
+      };
+    };
+    return {
+      posts, tree, entryAt, attention: [...attention].sort((a, b) => a - b), chainCounts: tree.counts,
+      entryBySeq: {
+        get(seq) { const index = postIndex(posts, seq); return index < 0 ? undefined : entryAt(index); },
+        has(seq) { return postIndex(posts, seq) >= 0; },
+      },
+      postsBySeq: { get: (seq) => posts[postIndex(posts, seq)] },
+      leadingEvents, orphanRuns, orphanHolds, orphanSpawnRequests,
+      maxSeq: posts.at(-1)?.seq ?? 0, resolvedAgreementBySeq: new Map(),
+    };
+  }
+
+  // Cross-post quotations, fused agreements and unordered history need the
+  // full graph, including links redirected through folded source posts.
   const postsBySeq = new Map<number, ThreadPostItem>();
   const foldedSeqSet = new Set<number>();
   let maxSeq = 0;
@@ -245,6 +341,7 @@ export function buildThreadStreamData(
   }
 
   const entries: StreamPostEntry[] = [];
+  const attention: number[] = [];
   const entryBySeq = new Map<number, StreamPostEntry>();
   posts.forEach((post, index) => {
     const extracted = extractPostQuotes(post.body);
@@ -281,6 +378,8 @@ export function buildThreadStreamData(
       causalParentSeqs: Array.from(parentSet), causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
       ...(foldedParentLinkSeq != null ? { foldedParentLinkSeq } : {}),
     };
+    if (post.unhandledMentionFor?.length || entry.runs.some((r) => r.status === 'running') ||
+        entry.holds.some((h) => h.status === 'pending')) attention.push(index);
     entries.push(entry);
     entryBySeq.set(post.seq, entry);
   });
@@ -295,7 +394,9 @@ export function buildThreadStreamData(
   }
 
   return {
-    entries,
+    posts, tree: null, entryAt: (index) => entries[index]!,
+    attention,
+    chainCounts: buildTreeChainCounts(entries, entryBySeq),
     entryBySeq,
     postsBySeq,
     leadingEvents,
@@ -307,9 +408,29 @@ export function buildThreadStreamData(
   };
 }
 
-export function computeIsolatedChainEntries(data: ThreadStreamData, seedSeq: number): StreamPostEntry[] {
-  const seedEntry = data.entryBySeq.get(seedSeq);
-  if (!seedEntry) return [];
+// A graph containing quotes can still be a simple tree. Verify that every
+// edge agrees with inReplyTo before using subtree sizes for the chain badges.
+function buildTreeChainCounts(entries: StreamPostEntry[], bySeq: Map<number, StreamPostEntry>): Uint32Array | null {
+  const n = entries.length;
+  const parents = new Uint32Array(n), degree = new Uint32Array(n), lastChild = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    const { post, causalParentSeqs } = entries[i]!;
+    const parent = post.inReplyTo == null ? undefined : bySeq.get(post.inReplyTo);
+    if (causalParentSeqs.length !== (parent ? 1 : 0) ||
+        (parent && (parent.index >= i || causalParentSeqs[0] !== parent.post.seq))) return null;
+    if (parent) {
+      parents[i] = parent.index + 1;
+      degree[parent.index] = degree[parent.index]! + 1;
+      lastChild[parent.index] = i + 1;
+    }
+  }
+  const counts = new Uint32Array(n);
+  countReplyChains(counts, parents, degree, lastChild);
+  return counts;
+}
+
+function isolatedChainSeqs(data: ThreadStreamData, seedEntry: StreamPostEntry): Set<number> {
+  const seedSeq = seedEntry.post.seq;
 
   const included = new Set<number>();
   for (const upStack = [seedSeq]; upStack.length > 0; ) {
@@ -321,14 +442,14 @@ export function computeIsolatedChainEntries(data: ThreadStreamData, seedSeq: num
     for (const pSeq of entry.causalParentSeqs) if (!included.has(pSeq)) upStack.push(pSeq);
   }
 
-  const rootSeq = data.entries[0]?.post.seq ?? 1;
+  const rootSeq = data.posts[0]?.seq ?? 1;
   if (seedSeq !== rootSeq) {
     let branchRoot = seedSeq;
     const visitedClimb = new Set<number>([seedSeq]);
     while (true) {
       const pSeq = data.entryBySeq.get(branchRoot)?.post.inReplyTo;
       const parent = typeof pSeq === 'number' ? data.entryBySeq.get(pSeq) : undefined;
-      if (!parent || pSeq === rootSeq || visitedClimb.has(pSeq!) || parent.causalChildSeqs.length >= 3) break;
+      if (!parent || pSeq === rootSeq || visitedClimb.has(pSeq!) || (data.tree?.degree[parent.index] ?? parent.causalChildSeqs.length) >= 3) break;
       visitedClimb.add(pSeq!);
       branchRoot = pSeq!;
     }
@@ -341,53 +462,97 @@ export function computeIsolatedChainEntries(data: ThreadStreamData, seedSeq: num
       for (const cSeq of data.entryBySeq.get(cur)?.causalChildSeqs ?? []) if (!visitedDown.has(cSeq)) downStack.push(cSeq);
     }
   } else {
-    for (let cursor: StreamPostEntry | undefined = seedEntry; cursor && cursor.causalChildSeqs.length === 1; ) {
+    for (let cursor: StreamPostEntry | undefined = seedEntry; cursor && (data.tree?.degree[cursor.index] ?? cursor.causalChildSeqs.length) === 1; ) {
       const nextSeq = cursor.causalChildSeqs[0]!;
       if (included.has(nextSeq)) break;
       included.add(nextSeq);
       cursor = data.entryBySeq.get(nextSeq);
     }
   }
-  return data.entries.filter((e) => included.has(e.post.seq));
+  return included;
+}
+
+export function computeIsolatedChainEntries(data: ThreadStreamData, seedSeq: number): StreamPostEntry[] {
+  const seed = data.entryBySeq.get(seedSeq);
+  if (!seed) return [];
+  const included = isolatedChainSeqs(data, seed);
+  return [...included].map((seq) => data.entryBySeq.get(seq)!).sort((a, b) => a.index - b.index);
+}
+
+export function chainCountFor(data: ThreadStreamData, entry: StreamPostEntry): number {
+  return data.chainCounts?.[entry.index] ?? isolatedChainSeqs(data, entry).size;
+}
+
+export function replyRange(data: ThreadStreamData, window: ReplyWindow) {
+  const { posts } = data;
+  const endSeq = window.endSeq;
+  const anchor = endSeq == null ? undefined : data.entryBySeq.get(endSeq)
+    ?? data.entryBySeq.get(data.resolvedAgreementBySeq.get(endSeq) ?? endSeq);
+  const end = anchor ? anchor.index + 1 : posts.length;
+  const start = Math.max(1, end - Math.min(window.size, MAX_VISIBLE_REPLIES));
+  return { start, end, newer: posts.length - end };
+}
+
+export function moveReplyWindow(
+  data: ThreadStreamData, window: ReplyWindow, direction: 'earlier' | 'newer',
+): ReplyWindow {
+  const range = replyRange(data, window);
+  const start = direction === 'earlier' ? Math.max(1, range.start - REVEAL_MORE_STEP) : range.start;
+  const end = direction === 'earlier'
+    ? Math.min(range.end, start + MAX_VISIBLE_REPLIES)
+    : Math.min(data.posts.length, range.end + REVEAL_MORE_STEP);
+  return { size: Math.min(MAX_VISIBLE_REPLIES, end - start), endSeq: data.posts[end - 1]?.seq };
+}
+
+export function windowAroundPost(data: ThreadStreamData, seq: number): ReplyWindow {
+  const index = data.entryBySeq.get(seq)?.index;
+  if (index == null || index === 0) return LATEST_REPLIES;
+  const size = REVEAL_MORE_STEP;
+  const end = Math.min(data.posts.length, Math.max(1 + size, index + Math.ceil(size / 2)));
+  return { size, endSeq: data.posts[end - 1]?.seq };
 }
 
 export function buildStreamUnits(data: ThreadStreamData, options: BuildStreamUnitsOptions = {}): StreamTimelineUnit[] {
-  const {
-    viewer, tailKeepCount = DEFAULT_VISIBLE_TAIL_TURNS, expandAll = false,
-    pinnedSeqs, includeAllActivity = false, coalesceSameSpeaker = true,
-  } = options;
-  const { entries } = data;
-  if (entries.length === 0) return [];
+  const { viewer, window = LATEST_REPLIES, includeAllActivity = false, coalesceSameSpeaker = true } = options;
+  const { posts } = data;
+  if (posts.length === 0) return [];
 
-  const mustShow = new Set<number>();
-  entries.forEach(({ post, runs, holds }, idx) => {
-    if (
-      expandAll || entries.length <= tailKeepCount + 2 || idx === 0 || idx >= entries.length - tailKeepCount ||
-      pinnedSeqs?.has(post.seq) || runs.some((r) => r.status === 'running') ||
-      holds.some((h) => h.status === 'pending') || Boolean(viewer && post.unhandledMentionFor?.includes(viewer))
-    ) mustShow.add(post.seq);
-  });
+  const { start, end } = replyRange(data, window);
+  const indexes = new Set([0]);
+  for (let i = start; i < end; i++) indexes.add(i);
+  // Surface live activity and pending decisions where space permits. Do not
+  // let a backlog of mentions turn into an unbounded collection of pins.
+  for (let i = data.attention.length - 1; i >= 0 && indexes.size <= MAX_VISIBLE_REPLIES; i--) {
+    const index = data.attention[i]!;
+    if (index >= start) continue;
+    const { post, runs, holds } = data.entryAt(index);
+    if (runs.some((r) => r.status === 'running') || holds.some((h) => h.status === 'pending') ||
+        (viewer && post.unhandledMentionFor?.includes(viewer))) indexes.add(index);
+  }
 
-  const rawBuckets: ({ kind: 'fold'; entries: StreamPostEntry[] } | { kind: 'post'; entry: StreamPostEntry })[] = [];
+  // Describe gaps by their bounds. Never copy the hidden history into a fold.
+  type Fold = Extract<StreamTimelineUnit, { kind: 'fold' }>;
+  const rawBuckets: (Fold | { kind: 'post'; entry: StreamPostEntry })[] = [];
   const visibleSeqSet = new Set<number>();
-  for (let i = 0; i < entries.length; ) {
-    if (mustShow.has(entries[i]!.post.seq)) {
-      visibleSeqSet.add(entries[i]!.post.seq);
-      rawBuckets.push({ kind: 'post', entry: entries[i++]! });
-    } else {
-      const folded: StreamPostEntry[] = [];
-      while (i < entries.length && !mustShow.has(entries[i]!.post.seq)) folded.push(entries[i++]!);
-      if (folded.length === 1) { visibleSeqSet.add(folded[0]!.post.seq); rawBuckets.push({ kind: 'post', entry: folded[0]! }); }
-      else rawBuckets.push({ kind: 'fold', entries: folded });
+  let cursor = 0;
+  for (const index of [...indexes].sort((a, b) => a - b).concat(posts.length)) {
+    if (cursor < index) {
+      const direction = cursor >= end ? 'newer' : 'earlier';
+      const startSeq = posts[cursor]!.seq;
+      const endSeq = posts[index - 1]!.seq;
+      rawBuckets.push({ kind: 'fold', key: `fold:${direction}:${startSeq}`, count: index - cursor, startSeq, endSeq, direction });
     }
+    if (index === posts.length) break;
+    const entry = data.entryAt(index);
+    visibleSeqSet.add(entry.post.seq);
+    rawBuckets.push({ kind: 'post', entry });
+    cursor = index + 1;
   }
 
   const units: StreamTimelineUnit[] = [];
   rawBuckets.forEach((bucket, bIdx) => {
     if (bucket.kind === 'fold') {
-      const startSeq = bucket.entries[0]!.post.seq;
-      const endSeq = bucket.entries[bucket.entries.length - 1]!.post.seq;
-      units.push({ kind: 'fold', key: `fold:${startSeq}-${endSeq}`, entries: bucket.entries, startSeq, endSeq });
+      units.push(bucket);
       return;
     }
     const { entry } = bucket;
@@ -430,6 +595,7 @@ export function buildStreamUnits(data: ThreadStreamData, options: BuildStreamUni
 
     units.push({
       kind: 'post', key: `post:${post.id}`, entry, referenceRows,
+      chainCount: chainCountFor(data, entry),
       isAdjacentReply: isAdj, isDirectSend: isDirect, isDirectBeat: !isRef && !isAdj && !isSame,
       hasAdjacentReplyBelow: false, isFirstVisibleUnit: bIdx === 0 || prevBucket?.kind === 'fold',
       isSameSpeakerContinuation: isSame,

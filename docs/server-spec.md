@@ -279,6 +279,14 @@ Changing them never changes membership or the shared history. Filter lists,
 search, dashboard counts, and live events by current access. File routes
 always address the viewer's local workspace under local authorization.
 
+Studio thread detail includes the latest 50 posts. For a history page, use
+`GET /fed/v1/threads/{id}/posts` with an exclusive `before` or `after` sequence
+cursor. Supplying both returns HTTP 400. With neither cursor the server returns
+the latest page. The server returns the nearest matching posts in ascending
+sequence order, applies `include_folded` before paging, and clamps `limit` to
+1–50 (default 50). For example, `?after=120&limit=20` returns up to 20 visible
+posts following #120. Paging does not mark posts read.
+
 Thread lists and details return `viewerSubscribed` even when a viewer has
 access through a project alone. Set `subscribed` with a participant PUT for
 the viewer. Omit it when updating roles or wake policies. DELETE ends

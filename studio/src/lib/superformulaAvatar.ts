@@ -1,32 +1,14 @@
 import * as THREE from 'three';
 import {
-  buildFallbackSvgDataUri,
-  clearAvatarSvgCacheForTests,
   createPRNG,
   deriveAvatarRotation,
   deriveSuperformulaParams,
-  getAvatarSvgDataUri,
   resolveMetallicPaletteCore,
-  stringToSeed,
   superformula,
   type MetallicPaletteKey,
-  type SuperformulaExponentSet,
   type SuperformulaParams,
   type SuperformulaStyle,
 } from './superformulaAvatarCore';
-
-export {
-  createPRNG,
-  deriveAvatarRotation,
-  deriveSuperformulaParams,
-  getAvatarSvgDataUri,
-  stringToSeed,
-  superformula,
-  type MetallicPaletteKey,
-  type SuperformulaExponentSet,
-  type SuperformulaParams,
-  type SuperformulaStyle,
-};
 
 export interface MetallicPalette {
   key: MetallicPaletteKey;
@@ -72,29 +54,35 @@ export function createSupershapeGeometry(
   const uvs = new Float32Array(vertCount * 2);
   const indices = new Uint32Array(resolution * resolution * 6);
 
-  // Precompute theta r1 table once instead of repeating (resolution+1) times
+  // Longitude and ripple are independent of latitude. Rotate each row by its twist.
+  const longitudeX = new Float64Array(stride);
+  const longitudeY = new Float64Array(stride);
+  for (let j = 0; j <= resolution; j++) {
+    const theta = -Math.PI + (j / resolution) * Math.PI * 2;
+    const r1 = superformula(theta, p1.m, p1.n1, p1.n2, p1.n3);
+    const r = rippleAmp > 0 ? r1 * (1 + rippleAmp * Math.sin(rippleFreq * theta)) : r1;
+    longitudeX[j] = r * Math.cos(theta);
+    longitudeY[j] = r * Math.sin(theta);
+  }
+
   let vOff = 0;
   let uvOff = 0;
   for (let i = 0; i <= resolution; i++) {
     const v = i / resolution;
     const phi = -Math.PI / 2 + v * Math.PI;
     const r2 = superformula(phi, p2.m, p2.n1, p2.n2, p2.n3);
-    const cosPhi = Math.cos(phi);
-    const sinPhi = Math.sin(phi);
-    const r2CosPhi = r2 * cosPhi;
-    const z = r2 * sinPhi;
+    const xy = r2 * Math.cos(phi);
+    const z = r2 * Math.sin(phi);
+    const cosTwist = xy * Math.cos(phi * twist);
+    const sinTwist = xy * Math.sin(phi * twist);
 
     for (let j = 0; j <= resolution; j++) {
-      const u = j / resolution;
-      const theta = -Math.PI + u * Math.PI * 2;
-      const r1 = superformula(theta, p1.m, p1.n1, p1.n2, p1.n3);
-      const twistedTheta = theta + phi * twist;
-      const r1Mod = rippleAmp > 0 ? r1 * (1 + rippleAmp * Math.sin(rippleFreq * theta)) : r1;
-      const xy = r1Mod * r2CosPhi;
-      vertices[vOff++] = xy * Math.cos(twistedTheta);
-      vertices[vOff++] = xy * Math.sin(twistedTheta);
+      const x = longitudeX[j]!;
+      const y = longitudeY[j]!;
+      vertices[vOff++] = x * cosTwist - y * sinTwist;
+      vertices[vOff++] = x * sinTwist + y * cosTwist;
       vertices[vOff++] = z;
-      uvs[uvOff++] = u;
+      uvs[uvOff++] = j / resolution;
       uvs[uvOff++] = v;
     }
   }
@@ -147,14 +135,12 @@ function createMicroGrainBumpMap(size = 256): THREE.DataTexture {
 }
 
 function createStudioEnvMap(
-  renderer: THREE.WebGLRenderer,
+  pmremGenerator: THREE.PMREMGenerator,
   seed: number,
   style: SuperformulaStyle,
   stripColors: readonly number[],
 ): THREE.WebGLRenderTarget {
   const rng = createPRNG(seed ^ 0x9e3779b9);
-  const pmremGenerator = new THREE.PMREMGenerator(renderer);
-  pmremGenerator.compileEquirectangularShader();
 
   const envScene = new THREE.Scene();
   envScene.background = new THREE.Color(style === 'glass' ? 0x000000 : 0x0d0f14);
@@ -179,188 +165,85 @@ function createStudioEnvMap(
     envScene.add(strip);
   }
 
-  const envRT = pmremGenerator.fromScene(envScene, 0.02);
-  stripGeo.dispose();
-  for (const m of stripMats) m.dispose();
-  pmremGenerator.dispose();
-  return envRT;
-}
-
-interface OffscreenRenderRig {
-  scene: THREE.Scene;
-  camera: THREE.PerspectiveCamera;
-  renderer: THREE.WebGLRenderer;
-  microGrainBumpMap: THREE.DataTexture;
-  thumbCanvas: HTMLCanvasElement;
-  thumbCtx: CanvasRenderingContext2D;
-}
-
-const AVATAR_SIZE = 256;
-const avatarCache = new Map<string, string>();
-let renderRig: OffscreenRenderRig | null = null;
-let webglUnavailable = false;
-
-function ensureRenderRig(): OffscreenRenderRig | null {
-  if (renderRig) return renderRig;
-  if (webglUnavailable || typeof document === 'undefined') return null;
   try {
-    const glCanvas = document.createElement('canvas');
-    glCanvas.width = AVATAR_SIZE * 2;
-    glCanvas.height = AVATAR_SIZE * 2;
-    const renderer = new THREE.WebGLRenderer({
-      canvas: glCanvas,
-      antialias: true,
-      alpha: false,
-      preserveDrawingBuffer: true,
-      powerPreference: 'high-performance',
-    });
-    renderer.setPixelRatio(2);
-    renderer.setSize(AVATAR_SIZE, AVATAR_SIZE, false);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.22;
-
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
-    camera.position.set(0, 0.25, 5.15);
-    camera.lookAt(0, 0, 0);
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
-    keyLight.position.set(4, 6, 5);
-    scene.add(keyLight);
-
-    const microGrainBumpMap = createMicroGrainBumpMap(256);
-    const thumbCanvas = document.createElement('canvas');
-    thumbCanvas.width = AVATAR_SIZE;
-    thumbCanvas.height = AVATAR_SIZE;
-    const thumbCtx = thumbCanvas.getContext('2d');
-    if (!thumbCtx) {
-      renderer.dispose();
-      microGrainBumpMap.dispose();
-      webglUnavailable = true;
-      return null;
-    }
-    renderRig = { scene, camera, renderer, microGrainBumpMap, thumbCanvas, thumbCtx };
-    return renderRig;
-  } catch {
-    webglUnavailable = true;
-    return null;
+    return pmremGenerator.fromScene(envScene, 0.02);
+  } finally {
+    stripGeo.dispose();
+    for (const m of stripMats) m.dispose();
   }
 }
 
-export interface MountedAvatarScene {
-  input: string;
-  seed: number;
-  params: SuperformulaParams;
-  metallicPalette: MetallicPalette;
-  initialRotation: [number, number, number];
-  mesh: THREE.Mesh;
-  dispose: () => void;
-}
+const AVATAR_SIZE = 256;
 
-export function mountIdentityAvatarScene(
-  renderer: THREE.WebGLRenderer,
-  scene: THREE.Scene,
-  rawIdentity: string,
-  sharedBumpMap?: THREE.DataTexture,
-): MountedAvatarScene {
-  const input = (rawIdentity || 'anonymous').trim() || 'anonymous';
-  const seed = stringToSeed(input);
-  const params = deriveSuperformulaParams(seed);
-  const metallicPalette = resolveMetallicPalette(seed);
-  const initialRotation = deriveAvatarRotation(seed);
+/** One rig per worker. The queue serializes access to both canvases. */
+export function createAvatarRenderer() {
+  const canvas = new OffscreenCanvas(AVATAR_SIZE * 2, AVATAR_SIZE * 2);
+  const thumbnail = new OffscreenCanvas(AVATAR_SIZE, AVATAR_SIZE);
+  const ctx = thumbnail.getContext('2d');
+  if (!ctx) throw new Error('Avatar thumbnail canvas unavailable');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.22;
 
-  const geometry = createSupershapeGeometry(params, 96);
-  const envRT = createStudioEnvMap(renderer, seed, params.effectiveStyle, metallicPalette.strips);
-  scene.background = new THREE.Color(params.effectiveStyle === 'glass' ? 0x000000 : 0xffffff);
-  scene.environment = envRT.texture;
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+  camera.position.set(0, 0.25, 5.15);
+  camera.lookAt(0, 0, 0);
+  const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+  keyLight.position.set(4, 6, 5);
+  scene.add(keyLight);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const bumpMap = createMicroGrainBumpMap();
 
-  const localBumpMap = sharedBumpMap ? null : createMicroGrainBumpMap(256);
-  const bumpMap = sharedBumpMap ?? localBumpMap!;
-  const material =
-    params.effectiveStyle === 'glass'
-      ? new THREE.MeshPhysicalMaterial({
-          color: 0xffffff,
-          metalness: 0.08,
-          roughness: 0.04,
-          transmission: 1.0,
-          ior: 1.5,
-          thickness: 1.8,
-          dispersion: 4.5,
-          clearcoat: 1.0,
-          clearcoatRoughness: 0.04,
-          envMapIntensity: 2.0,
-        })
-      : new THREE.MeshPhysicalMaterial({
-          color: metallicPalette.baseColor,
-          metalness: metallicPalette.metalness,
-          roughness: metallicPalette.roughness,
-          iridescence: metallicPalette.iridescence,
-          iridescenceIOR: metallicPalette.iridescenceIOR,
-          iridescenceThicknessRange: metallicPalette.iridescenceRange,
-          clearcoat: metallicPalette.clearcoat,
-          clearcoatRoughness: 0.08,
-          bumpMap,
-          bumpScale: 0.012,
-          envMapIntensity: 1.65,
-        });
+  return function render(seed: number): Promise<Blob> {
+    const params = deriveSuperformulaParams(seed);
+    const metallicPalette = resolveMetallicPalette(seed);
+    const envRT = createStudioEnvMap(pmrem, seed, params.effectiveStyle, metallicPalette.strips);
+    scene.background = new THREE.Color(params.effectiveStyle === 'glass' ? 0x000000 : 0xffffff);
+    scene.environment = envRT.texture;
+    const geometry = createSupershapeGeometry(params, 96);
+    const material =
+      params.effectiveStyle === 'glass'
+        ? new THREE.MeshPhysicalMaterial({
+            color: 0xffffff,
+            metalness: 0.08,
+            roughness: 0.04,
+            transmission: 1.0,
+            ior: 1.5,
+            thickness: 1.8,
+            dispersion: 4.5,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.04,
+            envMapIntensity: 2.0,
+          })
+        : new THREE.MeshPhysicalMaterial({
+            color: metallicPalette.baseColor,
+            metalness: metallicPalette.metalness,
+            roughness: metallicPalette.roughness,
+            iridescence: metallicPalette.iridescence,
+            iridescenceIOR: metallicPalette.iridescenceIOR,
+            iridescenceThicknessRange: metallicPalette.iridescenceRange,
+            clearcoat: metallicPalette.clearcoat,
+            clearcoatRoughness: 0.08,
+            bumpMap,
+            bumpScale: 0.012,
+            envMapIntensity: 1.65,
+          });
 
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.rotation.set(initialRotation[0], initialRotation[1], initialRotation[2]);
-  scene.add(mesh);
-
-  return {
-    input,
-    seed,
-    params,
-    metallicPalette,
-    initialRotation,
-    mesh,
-    dispose: () => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.rotation.set(...deriveAvatarRotation(seed));
+    scene.add(mesh);
+    try {
+      renderer.render(scene, camera);
+      if (renderer.getContext().isContextLost()) throw new Error('Avatar context lost');
+      ctx.drawImage(canvas, 0, 0, AVATAR_SIZE, AVATAR_SIZE);
+      return thumbnail.convertToBlob({ type: 'image/webp', quality: 0.88 });
+    } finally {
       scene.remove(mesh);
       scene.environment = null;
       geometry.dispose();
       material.dispose();
       envRT.dispose();
-      localBumpMap?.dispose();
-    },
+    }
   };
-}
-
-export function getAvatarDataUri(rawIdentity: string): string {
-  const input = (rawIdentity || 'anonymous').trim() || 'anonymous';
-  const cached = avatarCache.get(input);
-  if (cached) return cached;
-
-  const seed = stringToSeed(input);
-  const params = deriveSuperformulaParams(seed);
-  const paletteCore = resolveMetallicPaletteCore(seed);
-  const rig = ensureRenderRig();
-  if (!rig) {
-    const svgUri = buildFallbackSvgDataUri(params, paletteCore, seed);
-    avatarCache.set(input, svgUri);
-    return svgUri;
-  }
-
-  let mounted: MountedAvatarScene | null = null;
-  try {
-    mounted = mountIdentityAvatarScene(rig.renderer, rig.scene, input, rig.microGrainBumpMap);
-    rig.renderer.render(rig.scene, rig.camera);
-    const srcCanvas = rig.renderer.domElement;
-    rig.thumbCtx.clearRect(0, 0, AVATAR_SIZE, AVATAR_SIZE);
-    rig.thumbCtx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, 0, 0, AVATAR_SIZE, AVATAR_SIZE);
-    const webp = rig.thumbCanvas.toDataURL('image/webp', 0.88);
-    const dataUrl = webp.startsWith('data:image/webp') ? webp : rig.thumbCanvas.toDataURL('image/png');
-    avatarCache.set(input, dataUrl);
-    return dataUrl;
-  } catch {
-    const svgUri = buildFallbackSvgDataUri(params, paletteCore, seed);
-    avatarCache.set(input, svgUri);
-    return svgUri;
-  } finally {
-    mounted?.dispose();
-  }
-}
-
-export function clearAvatarCacheForTests(): void {
-  avatarCache.clear();
-  clearAvatarSvgCacheForTests();
 }
