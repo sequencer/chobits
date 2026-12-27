@@ -16,6 +16,7 @@ fn main() -> Result<()> {
     let session_dir = default_omp_session_dir();
     let state_dirs = default_omp_state_dirs(&session_dir);
     let mut cfg = load_worker_config("omp", Some(&state_dirs))?;
+    chobits_core::init_logging(cfg.log_filter());
     let omp_bin = resolve_omp_binary(&cfg);
 
     let raw_perm = std::env::var("CHOBITS_OMP_PERMISSION")

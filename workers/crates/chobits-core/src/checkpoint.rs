@@ -1028,7 +1028,7 @@ impl AttemptCheckpointer {
             self.state_cond.notify_all();
         }
         self.invoke_abort();
-        eprintln!("[chobits-worker] FATAL: {message}");
+        tracing::error!("[chobits-worker] FATAL: {message}");
         if let Some(cb) = &self.on_fatal {
             cb(message);
         }

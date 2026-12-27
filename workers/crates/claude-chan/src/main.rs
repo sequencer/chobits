@@ -60,6 +60,7 @@ fn main() -> Result<()> {
 
     let state_dirs = default_claude_state_dirs();
     let mut cfg = load_worker_config("claude", Some(&state_dirs))?;
+    chobits_core::init_logging(cfg.log_filter());
     let claude_bin = resolve_claude_binary(&cfg);
 
     let raw_perm = std::env::var("CHOBITS_CLAUDE_PERMISSION")
@@ -94,11 +95,9 @@ fn main() -> Result<()> {
             };
             let adapter = ClaudeWorkerAdapter::new(cfg, claude_bin);
             let inspected = run_interactive_cli_login_via_alacritty(&adapter, &target_home)?;
-            eprintln!(
-                "[claude-chan] login succeeded (fingerprint={}.. label={})",
-                &inspected.account_fingerprint[..12],
-                inspected.suggested_label.as_deref().unwrap_or("Claude Code"),
-            );
+            let short_fp = &inspected.account_fingerprint[..12];
+            let label = inspected.suggested_label.as_deref().unwrap_or("Claude Code");
+            tracing::info!(fingerprint = %short_fp, label = %label, "claude-chan login succeeded");
             return Ok(());
         } else {
             bail!("Unknown `claude-chan` subcommand '{first}' (run `claude-chan --help`)");

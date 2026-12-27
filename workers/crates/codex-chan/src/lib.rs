@@ -2645,7 +2645,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             if let Err(_panic) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()))
             {
-                eprintln!("[codex-chan] abort callback panicked");
+                tracing::error!("abort callback panicked");
             }
         }
     }

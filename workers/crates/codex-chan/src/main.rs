@@ -28,6 +28,7 @@ fn non_empty_str_field(map: Option<&serde_json::Map<String, Value>>, key: &str) 
 fn run() -> Result<()> {
     let default_state_dir = expand_user("~/.codex").to_string_lossy().into_owned();
     let mut cfg = load_worker_config("codex", Some(std::slice::from_ref(&default_state_dir)))?;
+    chobits_core::init_logging(cfg.log_filter());
     let codex_cfg = cfg
         .worker_section()
         .and_then(|w| w.get("codex"))
@@ -69,7 +70,8 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("[codex-chan] {err}");
+            chobits_core::init_logging(None);
+            tracing::error!(error = %err, "codex-chan exited with error");
             ExitCode::FAILURE
         }
     }
