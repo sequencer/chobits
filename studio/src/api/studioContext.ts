@@ -73,9 +73,9 @@ export interface StudioApi {
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): string | null;
   deleteProjectWikiPage(projectId: string, slug: string): void; moveThreadToProject(threadId: string, projectId: string | null): void;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
-  toggleUserThreadArchived(threadId: string): void; setArchivedThreadsOpen(open: boolean): void;
   createThread(input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
-  toggleThreadStatus(threadId: string): void; setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
+  setThreadStatus(threadId: string, status: Thread['status']): void;
+  setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
   refreshThreadSummary(threadId: string): void; updateThreadSummaryManual(threadId: string, summary: string): void;
   createFuseDraft(threadId: string, input: { sourceSeqs: number[]; agentAddress?: string | null; instruction?: string }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
   updateFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments?: FuseReviewComment[]; expectedVersion?: number }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
@@ -172,8 +172,8 @@ export interface StudioContextValue extends StudioApi {
   skippedWakeByThread: Record<string, Record<string, boolean>>;
   wikiByProject: Record<string, ProjectWikiPage[]>; activeWikiSlugByProject: Record<string, string>;
   wikiDraftMode: 'view' | 'edit' | 'new'; wikiDraftGroup: string; wikiDraftTitle: string; wikiDraftBody: string;
-  userPinnedByViewer: Record<string, string[]>; userArchivedByViewer: Record<string, string[]>;
-  archivedThreadsOpen: boolean; collapsedProjectsByViewer: Record<string, Record<string, boolean>>;
+  userPinnedByViewer: Record<string, string[]>;
+  collapsedProjectsByViewer: Record<string, Record<string, boolean>>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
   executionHolds: ExecutionGateHold[]; spawnRequests: AgentSpawnRequest[]; executionGatePolicy: ExecutionGatePolicy;
   invitations: ThreadInvitation[];
@@ -194,9 +194,9 @@ export interface StudioContextValue extends StudioApi {
   canMoveThreadToProject(thread: Thread, targetProjectId: string | null, viewerAddr?: string): boolean;
   canPinThread(thread: Thread, viewerAddr?: string): boolean;
   isThreadUserPinned(threadId: string, viewerAddr?: string): boolean;
-  isThreadUserArchived(threadId: string, viewerAddr?: string): boolean;
   getVisibleProjects(): Project[];
   getVisibleThreads(): Thread[];
+  openThreads: Thread[];
   getPendingExecutionHoldsForThread(threadId: string): ExecutionGateHold[];
   getVisiblePendingExecutionHolds(viewerAddr?: string): { hold: ExecutionGateHold; thread: Thread }[];
   getPendingInvitationsForThread(threadId: string): ThreadInvitation[];

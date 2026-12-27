@@ -1,7 +1,7 @@
-import { memo } from 'react';
-import { Breadcrumb, BreadcrumbItem, InlineNotification, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { memo, useRef, useState } from 'react';
+import { Breadcrumb, BreadcrumbItem, InlineNotification, Modal, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
-import { Archive, Locked, Pin, PinFilled, Reset, Unlocked } from '@carbon/icons-react';
+import { Locked, Pin, PinFilled, Unlocked } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -13,9 +13,44 @@ import { isRemoteThread } from '../../lib/studioRouter';
 import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
 import './thread.scss';
 import '../../styles/carbon-breadcrumb.scss';
+import '../../styles/carbon-modal.scss';
 
 export interface ThreadHeaderProps {
   thread: Thread;
+}
+
+function CloseThreadButton({ thread }: ThreadHeaderProps) {
+  const { tc } = useI18n();
+  const t = useSliceT(THREAD_MESSAGES);
+  const { setThreadStatus } = useStudioActions();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const launcher = useRef<HTMLButtonElement>(null);
+
+  return (
+    <>
+      <IconButton ref={launcher} kind="ghost" size="sm" label={t('closeThread')} aria-haspopup="dialog" onClick={() => setConfirmOpen(true)}>
+        <Locked size={16} />
+      </IconButton>
+      <Modal
+        open={confirmOpen}
+        danger
+        alert
+        size="sm"
+        launcherButtonRef={launcher}
+        modalHeading={t('closeThreadConfirmTitle', { iid: thread.iid })}
+        closeButtonLabel={tc('cancel')}
+        primaryButtonText={t('closeThread')}
+        secondaryButtonText={tc('cancel')}
+        onRequestClose={() => setConfirmOpen(false)}
+        onRequestSubmit={() => {
+          setConfirmOpen(false);
+          setThreadStatus(thread.id, 'closed');
+        }}
+      >
+        <p>{t('closeThreadConfirmBody', { title: thread.title })}</p>
+      </Modal>
+    </>
+  );
 }
 
 export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderProps) {
@@ -23,7 +58,7 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
   const t = useSliceT(THREAD_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { canRead, canTalk, canAdmin, roleLabel, project, canPin, isSidebarPinned, isSidebarArchived } =
+  const { canRead, canTalk, canAdmin, roleLabel, project, canPin, isSidebarPinned } =
     useStudioSelector((s) => {
       const access = s.getThreadAccess(thread);
       return {
@@ -34,7 +69,6 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
         project: thread.projectId !== null ? (access.project ?? s.getProject(thread.projectId)) : null,
         canPin: s.canPinThread(thread),
         isSidebarPinned: s.isThreadUserPinned(thread.id),
-        isSidebarArchived: s.isThreadUserArchived(thread.id),
       };
     }, shallowEqual);
 
@@ -64,7 +98,7 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
         </div>
 
         <div className="cb-thread-actions">
-          {canRead && (
+          {canRead && thread.status === 'open' && (
             <IconButton kind="ghost" size="sm" className={isSidebarPinned ? 'is-toggled' : undefined} aria-pressed={isSidebarPinned} label={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')} onClick={() => actions.toggleUserThreadPinned(thread.id)}>
               {isSidebarPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
@@ -74,16 +108,13 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
               {isProjectPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
           )}
-          {canRead && (
-            <IconButton kind="ghost" size="sm" className={isSidebarArchived ? 'is-toggled' : undefined} aria-pressed={isSidebarArchived} label={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')} onClick={() => actions.toggleUserThreadArchived(thread.id)}>
-              {isSidebarArchived ? <Reset size={16} /> : <Archive size={16} />}
+          {canAdmin && (thread.status === 'open' ? (
+            <CloseThreadButton key={thread.id} thread={thread} />
+          ) : (
+            <IconButton kind="ghost" size="sm" label={t('reopenThread')} onClick={() => actions.setThreadStatus(thread.id, 'open')}>
+              <Unlocked size={16} />
             </IconButton>
-          )}
-          {canAdmin && (
-            <IconButton kind="ghost" size="sm" label={thread.status === 'open' ? t('closeThread') : t('reopenThread')} onClick={() => actions.toggleThreadStatus(thread.id)}>
-              {thread.status === 'open' ? <Locked size={16} /> : <Unlocked size={16} />}
-            </IconButton>
-          )}
+          ))}
         </div>
       </div>
 

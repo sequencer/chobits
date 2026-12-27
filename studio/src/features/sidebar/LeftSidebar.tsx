@@ -2,7 +2,7 @@ import { memo, useState, type CSSProperties, type DragEvent, type ReactNode } fr
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Add, Archive, Book, Chat, ChevronDown, ChevronRight, Earth, EventSchedule, Folder, FolderAdd,
+  Add, Book, Chat, ChevronDown, ChevronRight, Earth, EventSchedule, Folder, FolderAdd,
   FolderOpen, Home, InProgress, Pin, PinFilled, SidePanelClose, SidePanelOpen,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
@@ -45,25 +45,24 @@ export const LeftSidebar = memo(function LeftSidebar({
   const sidebarSearch = useStudioChannelSelector('search', (s) => s.sidebarSearch);
   const {
     centerView, activeProjectId, activeThreadId,
-    directoryOpen, archivedThreadsOpen, viewerCollapsed, visibleProjects, visibleThreads,
+    directoryOpen, viewerCollapsed, visibleProjects, openThreads,
     actionableCount, enabledCronjobsCount, totalWikiPages,
     getProject, getThreadAccess, getUnreadCountForThread, canTalkInProject,
-    canMoveThreadToProject, isThreadUserPinned, isThreadUserArchived,
+    canMoveThreadToProject, isThreadUserPinned,
   } = useStudioSelector(
     (s) => {
       const projects = s.getVisibleProjects();
       return {
         centerView: s.centerView, activeProjectId: s.activeProjectId,
         activeThreadId: s.activeThreadId, directoryOpen: s.directoryOpen,
-        archivedThreadsOpen: s.archivedThreadsOpen, viewerCollapsed: s.collapsedProjectsByViewer[s.viewer],
-        visibleProjects: projects, visibleThreads: s.getVisibleThreads(),
+        viewerCollapsed: s.collapsedProjectsByViewer[s.viewer],
+        visibleProjects: projects, openThreads: s.openThreads,
         actionableCount: s.getDashboardActionableCount(),
         enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
         totalWikiPages: projects.reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
         getProject: s.getProject, getThreadAccess: s.getThreadAccess,
         getUnreadCountForThread: s.getUnreadCountForThread, canTalkInProject: s.canTalkInProject,
         canMoveThreadToProject: s.canMoveThreadToProject, isThreadUserPinned: s.isThreadUserPinned,
-        isThreadUserArchived: s.isThreadUserArchived,
       };
     },
     shallowEqual,
@@ -75,16 +74,13 @@ export const LeftSidebar = memo(function LeftSidebar({
   const trimmedQuery = sidebarSearch.trim();
   const uncategorizedLabel = t('sidebarDefaultFolderName');
   const isUncategorizedActive = centerView === 'project' && isUncategorizedProjectId(activeProjectId);
-  const archivedCount = visibleThreads.reduce((n, th) => n + (isThreadUserArchived(th.id) ? 1 : 0), 0);
 
   if (collapsed) {
-    const activeThreads = visibleThreads.filter((th) => !isThreadUserArchived(th.id));
-    const totalUnread = activeThreads.reduce((sum, th) => sum + (getUnreadCountForThread(th) > 0 ? 1 : 0), 0);
-    const hasRunning = activeThreads.some((th) => th.items.some((it) => it.type === 'run' && it.status === 'running'));
-    const latestThread = activeThreads.find((th) => th.id === activeThreadId) ?? [...activeThreads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const totalUnread = openThreads.reduce((sum, th) => sum + (getUnreadCountForThread(th) > 0 ? 1 : 0), 0);
+    const hasRunning = openThreads.some((th) => th.items.some((it) => it.type === 'run' && it.status === 'running'));
+    const latestThread = openThreads.find((th) => th.id === activeThreadId) ?? [...openThreads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     const newThreadLabel = t('sidebarNewThreadBtn').replace(/^\+\s*/, '');
-    const threadsLabel = `${t('sidebarThreads')} (${activeThreads.length})`;
-    const archivedLabel = t('sidebarArchivedThreadsTitle', { count: archivedCount });
+    const threadsLabel = `${t('sidebarThreads')} (${openThreads.length})`;
 
     return (
       <aside className="gl-left is-rail" aria-label={t('sidebarWorkspace')}>
@@ -111,15 +107,13 @@ export const LeftSidebar = memo(function LeftSidebar({
         <div className="cb-left-rail-bottom">
           <span className="cb-left-rail-divider" aria-hidden="true" />
           <button type="button" className="cb-left-rail-btn" aria-pressed={directoryOpen} aria-label={t('topbarDirectory')} title={t('topbarDirectory')} onClick={() => actions.setDirectoryOpen(!directoryOpen)}><Earth size={18} aria-hidden="true" /></button>
-          <button type="button" className="cb-left-rail-btn" aria-pressed={archivedThreadsOpen} aria-label={archivedLabel} title={archivedLabel} onClick={() => actions.setArchivedThreadsOpen(!archivedThreadsOpen)}><Archive size={18} aria-hidden="true" /></button>
         </div>
       </aside>
     );
   }
 
   const visibleProjectIds = new Set(visibleProjects.map((p) => p.id));
-  const rankedThreads: RankedThreadEntry[] = visibleThreads
-    .filter((thread) => !isThreadUserArchived(thread.id))
+  const rankedThreads: RankedThreadEntry[] = openThreads
     .map((thread) => {
       const proj = getProject(thread.projectId);
       return {
@@ -129,8 +123,6 @@ export const LeftSidebar = memo(function LeftSidebar({
     })
     .filter((e) => e.score > 0)
     .sort((a, b) => {
-      const closedDiff = Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed');
-      if (closedDiff !== 0) return closedDiff;
       if (trimmedQuery) return b.score - a.score;
       const pinDiff = Number(isThreadUserPinned(b.thread.id)) - Number(isThreadUserPinned(a.thread.id));
       return pinDiff !== 0 ? pinDiff : Number(Boolean(b.thread.pinned)) - Number(Boolean(a.thread.pinned));
@@ -155,12 +147,12 @@ export const LeftSidebar = memo(function LeftSidebar({
     .filter((e) => e.matches);
   if (trimmedQuery) displayedProjects.sort((a, b) => b.score - a.score);
 
-  const draggedThread = dragThreadId ? visibleThreads.find((th) => th.id === dragThreadId) ?? null : null;
+  const draggedThread = dragThreadId ? openThreads.find((th) => th.id === dragThreadId) ?? null : null;
   const clearDrag = () => { setDragThreadId(null); setDropTargetProjectId(undefined); };
   const handleDrop = (e: DragEvent<HTMLElement>, targetProjectId: string | null) => {
     e.preventDefault(); e.stopPropagation();
     const tid = readThreadDrag(e.dataTransfer, dragThreadId);
-    const thread = tid ? visibleThreads.find((th) => th.id === tid) ?? null : null;
+    const thread = tid ? openThreads.find((th) => th.id === tid) ?? null : null;
     if (thread && canMoveThreadToProject(thread, targetProjectId)) actions.moveThreadToProject(thread.id, targetProjectId);
     clearDrag();
   };
@@ -171,7 +163,6 @@ export const LeftSidebar = memo(function LeftSidebar({
     let postCount = 0; let runningCount = 0;
     for (const it of thread.items) { if (it.type === 'post') postCount++; else if (it.type === 'run' && it.status === 'running') runningCount++; }
     const userPinned = isThreadUserPinned(thread.id);
-    const isClosed = thread.status === 'closed';
 
     return (
       <div
@@ -187,7 +178,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         }}
         onDragEnd={clearDrag}
       >
-        <button type="button" className={`cb-nav-item is-thread-card${centerView === 'thread' && thread.id === activeThreadId ? ' is-active' : ''}${isClosed ? ' is-closed' : ''}`} style={{ '--nav-indent': '14px' } as CSSProperties} onClick={() => actions.openThread(thread.id)}>
+        <button type="button" className={`cb-nav-item is-thread-card${centerView === 'thread' && thread.id === activeThreadId ? ' is-active' : ''}`} style={{ '--nav-indent': '14px' } as CSSProperties} onClick={() => actions.openThread(thread.id)}>
           <div className="cb-row-between">
             <span className="cb-nav-item-main" title={thread.title}>
               {userPinned && <PinFilled size={12} className="cb-pin-inline" aria-hidden="true" />}{thread.title}
@@ -195,26 +186,20 @@ export const LeftSidebar = memo(function LeftSidebar({
             <span className="cb-nav-item-meta">
               {runningCount > 0 && <InProgress size={14} className="cb-running-icon" aria-label={tc('runRunning')} />}
               {unread > 0 && <Tag size="sm" type="blue">{unread}</Tag>}
-              {isClosed && <Tag size="sm" type="gray">{tc('statusClosed')}</Tag>}
             </span>
           </div>
-          {!isClosed && (
-            <div className="cb-thread-subrow">
-              <span className="mono cb-flex-1-truncate">
-                #{thread.iid} · {t(postCount === 1 ? 'messageCountOne' : 'messageCountMany', { count: postCount })}{!access.canTalk ? ` · ${tc('permRead')}` : ''}
-              </span>
-              {isRemoteThread(thread) && <Tag size="sm" type="blue">{thread.hostSite}</Tag>}
-              {thread.syncStatus === 'stale' && <Tag size="sm" type="warm-gray">stale</Tag>}
-              {(thread.pendingSubmissions?.length ?? 0) > 0 && <Tag size="sm" type="purple">{thread.pendingSubmissions!.length}</Tag>}
-            </div>
-          )}
+          <div className="cb-thread-subrow">
+            <span className="mono cb-flex-1-truncate">
+              #{thread.iid} · {t(postCount === 1 ? 'messageCountOne' : 'messageCountMany', { count: postCount })}{!access.canTalk ? ` · ${tc('permRead')}` : ''}
+            </span>
+            {isRemoteThread(thread) && <Tag size="sm" type="blue">{thread.hostSite}</Tag>}
+            {thread.syncStatus === 'stale' && <Tag size="sm" type="warm-gray">stale</Tag>}
+            {(thread.pendingSubmissions?.length ?? 0) > 0 && <Tag size="sm" type="purple">{thread.pendingSubmissions!.length}</Tag>}
+          </div>
         </button>
         <div className="cb-thread-quick-actions">
           <IconButton kind="ghost" size="sm" label={userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')} onClick={() => actions.toggleUserThreadPinned(thread.id)}>
             {userPinned ? <PinFilled size={14} /> : <Pin size={14} />}
-          </IconButton>
-          <IconButton kind="ghost" size="sm" label={t('sidebarArchiveThreadTitle')} data-archive-thread-btn={thread.id} onClick={() => actions.toggleUserThreadArchived(thread.id)}>
-            <Archive size={14} />
           </IconButton>
         </div>
       </div>
@@ -336,7 +321,6 @@ export const LeftSidebar = memo(function LeftSidebar({
 
       <div className="cb-sidebar-footer">
         <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>{t('topbarDirectory')}</Button>
-        <IconButton kind={archivedThreadsOpen ? 'secondary' : 'ghost'} size="sm" label={t('sidebarArchivedThreadsTitle', { count: archivedCount })} onClick={() => actions.setArchivedThreadsOpen(true)}><Archive size={16} /></IconButton>
       </div>
       {resizeHandle}
     </aside>

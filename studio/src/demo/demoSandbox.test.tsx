@@ -11,6 +11,7 @@ import {
   apiGetTurnActivities,
   apiGetTurnFrames,
   apiUpdateProject,
+  apiUpdateThread,
   completeWordPrediction,
   fetchStudioBootstrap,
   mapHumanUser,
@@ -59,6 +60,18 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
       );
       expect(activities.activities.length).toBeGreaterThan(1);
     }
+  });
+
+  it('cancels active work on close and keeps the closed thread readable until reopened', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 1000 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+    server.triggerLiveActivity('th-42');
+    const closed = await apiUpdateThread('th-42', { status: 'closed' });
+    expect(closed.items.at(-1)).toMatchObject({ type: 'run', status: 'cancelled' });
+    await expect(apiCreatePost('th-42', { body: 'Late reply', inReplyTo: null })).rejects.toMatchObject({ status: 409 });
+    expect((await fetchStudioBootstrap()).threads.find((t) => t.id === closed.id)?.status).toBe('closed');
+    const reopened = await apiUpdateThread('th-42', { status: 'open' });
+    expect(reopened.items.at(-1)).toMatchObject({ type: 'run', status: 'cancelled' });
   });
 
   it('streams SSE hello, agent run_frames, run_updated, and reply post_created when mentioning an agent', async () => {

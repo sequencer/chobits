@@ -29,7 +29,7 @@
 .cb-dir-search-bar { @include row($spacing-04); }
 .cb-dir-search-field { flex: 1; min-width: 15rem; }
 .cb-dir-section, .cb-wa-section, .cb-teams-section, .cb-spawn-fields { @include col($spacing-04); }
-.cb-dir-section-head, .cb-connect-status-row, .cb-archived-row-title-line { @include row($spacing-03); }
+.cb-dir-section-head, .cb-connect-status-row { @include row($spacing-03); }
 .cb-dir-section-title, .cb-identity-popover-name { @include type.type-style('heading-02'); margin: 0; color: var(--cds-text-primary); }
 
 .cb-dir-grid {
@@ -102,7 +102,7 @@
 .cb-connect-step-title { @include type.type-style('heading-04'); color: var(--cds-text-primary); margin: 0; }
 .cb-connect-step-desc { @include type.type-style('body-01'); color: var(--cds-text-secondary); margin: 0; max-inline-size: 36rem; }
 .cb-connect-fields { @include col($spacing-05); max-inline-size: 32rem; }
-.cb-connect-field-head, .cb-archived-meta-item { display: inline-flex; align-items: center; gap: $spacing-02; }
+.cb-connect-field-head { display: inline-flex; align-items: center; gap: $spacing-02; }
 
 .cb-connect-info-trigger {
   display: inline-flex;
@@ -150,41 +150,7 @@
 }
 .cb-connect-footer { margin-block-start: auto; }
 
-// Archived Threads, New Project & Spawn Agent Modals
-.cb-archived-list {
-  @include col($spacing-03);
-  list-style: none;
-  margin: $spacing-04 0 0;
-  padding: 0;
-  max-height: 24rem;
-  overflow-y: auto;
-}
-
-.cb-archived-row {
-  @include row($spacing-04, center, nowrap);
-  justify-content: space-between;
-  padding: $spacing-04;
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-archived-row-btn {
-  flex: 1;
-  min-width: 0;
-  @include col($spacing-02);
-  align-items: flex-start;
-  text-align: left;
-  background: transparent;
-  border: none;
-  padding: 0;
-  color: var(--cds-text-primary);
-  cursor: pointer;
-  &:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: 2px; }
-}
-
-.cb-archived-row-title { @include type.type-style('heading-compact-01'); color: var(--cds-text-primary); }
-.cb-archived-row-iid { @include type.type-style('code-01'); color: var(--cds-text-secondary); margin-right: $spacing-02; }
-.cb-archived-row-meta { @include row($spacing-04, center, nowrap); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
-
+// New Project & Spawn Agent Modals
 .cb-member-checklist { max-height: 14rem; overflow-y: auto; border: 1px solid var(--cds-border-subtle-01); padding: $spacing-03; }
 .cb-member-list { @include col($spacing-02); list-style: none; margin: 0; padding: 0; }
 .cb-member-row {

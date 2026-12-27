@@ -5787,19 +5787,6 @@ impl FederationEngine {
         .await
         .unwrap_or_default();
         let user_pinned_threads: Vec<String> = pin_rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
-        let arch_rows = sqlx::query(
-            "SELECT COALESCE(t.local_id, a.thread_id)
-             FROM user_archives a
-             LEFT JOIN threads t
-               ON t.site_id = a.site_id AND t.home_site = a.home_site AND t.thread_id = a.thread_id
-             WHERE a.site_id = $1 AND LOWER(a.viewer_address) = $2",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_lc)
-        .fetch_all(self.db.pool())
-        .await
-        .unwrap_or_default();
-        let user_archived_threads: Vec<String> = arch_rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
         let draft_rows = sqlx::query(
             "SELECT id, title, prompt, project_id, summary_agent, updated_at
              FROM user_thread_drafts
@@ -5840,7 +5827,6 @@ impl FederationEngine {
             },
             "preferences": prefs,
             "userPinnedThreads": user_pinned_threads,
-            "userArchivedThreads": user_archived_threads,
             "userThreadDrafts": user_thread_drafts,
             "sites": sites,
             "identities": identities,

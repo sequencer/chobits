@@ -133,8 +133,6 @@ export interface StudioBootstrapResponse {
   invitations?: ThreadInvitation[];
   userPinnedThreads?: string[];
   userPinnedByViewer?: Record<string, string[]>;
-  userArchivedThreads?: string[];
-  userArchivedByViewer?: Record<string, string[]>;
   userThreadDrafts?: NewThreadDraft[];
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
@@ -680,8 +678,6 @@ export const apiHandleAllMentions = (watermarks?: Record<string, number>) =>
 
 export const apiPinUserThread = (threadId: string) => put<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`);
 export const apiUnpinUserThread = (threadId: string) => del<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`);
-export const apiArchiveUserThread = (threadId: string) => put<void>(`/fed/v1/me/archived-threads/${enc(threadId)}`);
-export const apiUnarchiveUserThread = (threadId: string) => del<void>(`/fed/v1/me/archived-threads/${enc(threadId)}`);
 
 export const apiCreateThreadDraft = (input: {
   title: string;

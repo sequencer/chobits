@@ -38,9 +38,6 @@ import { isUncategorizedProjectId } from './types/models';
 const LazyNoDataEmptyState = lazy(() =>
   import('./components/CarbonEmptyState').then((m) => ({ default: m.NoDataEmptyState })),
 );
-const ArchivedThreadsModal = lazy(() =>
-  import('./components/ArchivedThreadsModal').then((m) => ({ default: m.ArchivedThreadsModal })),
-);
 const DirectoryModal = lazy(() =>
   import('./components/DirectoryModal').then((m) => ({ default: m.DirectoryModal })),
 );
@@ -127,7 +124,6 @@ function StudioWorkspaceShell(): JSX.Element {
     threadFocusSeq,
     fileBrowserOpen,
     identityPopoverOpen,
-    archivedThreadsOpen,
     directoryOpen,
     newThreadModalOpen,
     newProjectModalOpen,
@@ -156,7 +152,6 @@ function StudioWorkspaceShell(): JSX.Element {
       threadFocusSeq: s.threadFocusSeq,
       fileBrowserOpen: s.fileBrowserOpen,
       identityPopoverOpen: s.identityPopover !== null,
-      archivedThreadsOpen: s.archivedThreadsOpen,
       directoryOpen: s.directoryOpen,
       newThreadModalOpen: s.newThreadModalOpen,
       newProjectModalOpen: s.newProjectModalOpen,
@@ -229,8 +224,7 @@ function StudioWorkspaceShell(): JSX.Element {
   useEffect(() => {
     if (
       isMobile &&
-      (archivedThreadsOpen ||
-        directoryOpen ||
+      (directoryOpen ||
         newThreadModalOpen ||
         newProjectModalOpen ||
         spawnAgentModalOpen ||
@@ -239,7 +233,6 @@ function StudioWorkspaceShell(): JSX.Element {
       setMobileNavOpen(false);
     }
   }, [
-    archivedThreadsOpen,
     cronjobModalOpen,
     directoryOpen,
     isMobile,
@@ -427,7 +420,7 @@ function StudioWorkspaceShell(): JSX.Element {
 
               {centerView === 'wiki' && <GlobalWikiDashboard />}
               {centerView === 'cronjobs' && <CronjobsPage />}
-              {centerView === 'project' && <ProjectDashboard />}
+              {centerView === 'project' && <ProjectDashboard key={activeProjectId} />}
               {centerView === 'project-wiki' && (
                 <ProjectWikiPage
                   splitPct={sizes.wikiSplitPct}
@@ -538,7 +531,6 @@ function StudioWorkspaceShell(): JSX.Element {
       <Suspense fallback={null}>
         {identityPopoverOpen && <IdentityPopover />}
         {directoryOpen && <DirectoryModal />}
-        {archivedThreadsOpen && <ArchivedThreadsModal />}
         {newThreadModalOpen && <NewThreadModal />}
         {newProjectModalOpen && <NewProjectModal />}
         {spawnAgentModalOpen && <SpawnAgentModal />}

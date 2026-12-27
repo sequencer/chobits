@@ -911,6 +911,8 @@ diagnostic or cancellation reason into an instruction.
 
 When cancellation is requested, interrupt the active execution and commit
 `cancelled`. A 409 after forced cancellation requires immediate termination.
+Thread closure follows this cancellation path. Reopening a thread never
+resumes the cancelled turn. A new wake is required for new work.
 When steering is supported, forward instructions in ascending `steer_seq`
 order and advance `acked_steer_seq` cumulatively after delivery.
 
@@ -1157,6 +1159,8 @@ interface TurnContext:
 - Resume an agent that previously saw a folded discussion. Verify that the
   new agreement supersedes it in the prompt. Repeat with a fresh agent and
   with an agreement outside the context cap.
+- Close a thread during a turn, then reopen it. Verify that the worker stops
+  the attempt and publishes no late reply, even after reopening.
 - Verify a failed or cancelled turn cannot publish a final reply. Retry an
   explicit reply without duplicating it. Check that a side query changes no
   binding, cursor, workspace, or shared post.

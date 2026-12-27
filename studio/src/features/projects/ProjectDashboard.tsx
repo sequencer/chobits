@@ -40,12 +40,12 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const {
-    theme, viewer, threads, projects, wikiByProject, centerView, activeProjectId,
+    theme, viewer, projects, wikiByProject, centerView, activeProjectId,
     getIdentity, getVisibleThreads, canManageProject, getProjectRole, canPinThread,
     getPendingExecutionHoldsForThread, getProject, canViewProject, getUnreadCountForThread,
   } = useStudioSelector(
     (s) => ({
-      theme: s.theme, viewer: s.viewer, threads: s.threads, projects: s.projects,
+      theme: s.theme, viewer: s.viewer, projects: s.projects,
       wikiByProject: s.wikiByProject, centerView: s.centerView, activeProjectId: s.activeProjectId,
       executionHolds: s.executionHolds, getIdentity: s.getIdentity, getVisibleThreads: s.getVisibleThreads,
       canManageProject: s.canManageProject, getProjectRole: s.getProjectRole, canPinThread: s.canPinThread,
@@ -71,25 +71,21 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
   const canManage = activeProject ? canManageProject(activeProject) : false;
   const wikiPages = activeProject ? (wikiByProject[activeProject.id] ?? []) : [];
 
-  const allProjectThreads = isUncategorized
-    ? getVisibleThreads().filter((item) => item.projectId === null)
-    : threads.filter((item) => item.projectId === activeProject!.id);
-  const openCount = allProjectThreads.filter((th) => th.status === 'open').length;
+  const projectId = isUncategorized ? null : activeProject!.id;
+  const allProjectThreads = getVisibleThreads().filter((thread) => thread.projectId === projectId);
+  const openThreads = allProjectThreads.filter((thread) => thread.status === 'open');
+  const openCount = openThreads.length;
   const closedCount = allProjectThreads.length - openCount;
-
-  const filteredThreads = allProjectThreads
-    .filter((item) => (sortMode === 'open' ? item.status === 'open' : sortMode === 'closed' ? item.status === 'closed' : true))
-    .slice()
-    .sort((a, b) => {
-      const closedDiff = Number(a.status === 'closed') - Number(b.status === 'closed');
-      if (closedDiff !== 0) return closedDiff;
-      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-      if (pinDiff !== 0) return pinDiff;
-      if (sortMode === 'new') return b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
-      const score = (th: typeof a) => getUnreadCountForThread(th) * 10 + getPendingExecutionHoldsForThread(th.id).length * 8 + (th.status === 'open' ? 4 : 0);
-      const diff = score(b) - score(a);
-      return diff !== 0 ? diff : b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
-    });
+  const showClosed = sortMode === 'closed';
+  const filteredThreads = showClosed ? allProjectThreads.filter((thread) => thread.status === 'closed') : openThreads;
+  filteredThreads.sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    if (sortMode === 'new') return b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
+    const score = (th: typeof a) => getUnreadCountForThread(th) * 10 + getPendingExecutionHoldsForThread(th.id).length * 8;
+    const diff = score(b) - score(a);
+    return diff !== 0 ? diff : b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
+  });
 
   const memberCount = isUncategorized
     ? new Set([viewer, ...allProjectThreads.flatMap((th) => [th.starter, ...th.participants.filter((p) => p.subscribed).map((p) => p.address)])]).size
@@ -99,7 +95,7 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
     ? new Set(allProjectThreads.flatMap((th) => th.participants.filter((p) => p.subscribed && getIdentity(p.address)?.kind === 'agent').map((p) => p.address))).size
     : 0;
   const uncategorizedRunningTurns = isUncategorized
-    ? allProjectThreads.reduce((sum, th) => sum + th.items.filter((i) => i.type === 'run' && i.status === 'running').length, 0)
+    ? openThreads.reduce((sum, th) => sum + th.items.filter((i) => i.type === 'run' && i.status === 'running').length, 0)
     : 0;
 
   const statusDonutData = [
@@ -107,7 +103,7 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
     { group: tc('statusClosed'), value: closedCount },
   ].filter((d) => d.value > 0);
 
-  const topActiveThreadsData = allProjectThreads
+  const topActiveThreadsData = openThreads
     .map((th) => ({
       group: t('projectThreadsTitle'),
       key: `#${th.iid} ${th.title.length > 26 ? `${th.title.slice(0, 24)}…` : th.title}`,
@@ -385,8 +381,8 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
                   size="sm"
                   illustrationTheme={illustrationTheme}
                   title={t('projectThreadsTitle')}
-                  subtitle={t('projectEmptyThreads')}
-                  action={role.canTalk ? { text: t('projectNewThreadBtn').replace(/^\+\s*/, ''), kind: 'primary', onClick: () => openNewThreadModal(isUncategorized ? null : activeProject!.id) } : undefined}
+                  subtitle={t(showClosed ? 'projectNoClosedThreads' : 'projectNoOpenThreads')}
+                  action={!showClosed && role.canTalk ? { text: t('projectNewThreadBtn').replace(/^\+\s*/, ''), kind: 'primary', onClick: () => openNewThreadModal(isUncategorized ? null : activeProject!.id) } : undefined}
                 />
               </Tile>
             </Column>

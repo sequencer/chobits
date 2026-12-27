@@ -144,18 +144,18 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const t = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
   const {
-    theme, viewer, sites, identities, threads,
+    theme, viewer, sites, identities, openThreads,
     wikiByProject, centerView,
-    getIdentity, getProject, getProjectRole, isThreadUserArchived,
+    getIdentity, getProject, getProjectRole,
     getVisibleProjects, getVisiblePendingExecutionHolds, getPendingInvitationsForViewer,
     getVisiblePendingSpawnRequests, getUnreadCountForThread, getUnhandledMentionsForViewer,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
-      threads: s.threads,
+      openThreads: s.openThreads,
       wikiByProject: s.wikiByProject, centerView: s.centerView,
       getIdentity: s.getIdentity, getProject: s.getProject, getProjectRole: s.getProjectRole,
-      isThreadUserArchived: s.isThreadUserArchived, getVisibleProjects: s.getVisibleProjects,
+      getVisibleProjects: s.getVisibleProjects,
       getVisiblePendingExecutionHolds: s.getVisiblePendingExecutionHolds,
       getPendingInvitationsForViewer: s.getPendingInvitationsForViewer,
       getVisiblePendingSpawnRequests: s.getVisiblePendingSpawnRequests,
@@ -211,17 +211,11 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     const pendingInvitations = getPendingInvitationsForViewer();
     const unhandledMentions = getUnhandledMentionsForViewer();
     const visibleProjects = getVisibleProjects();
-    const visibleProjectIds = new Set(visibleProjects.map((p) => p.id));
-    const accessibleThreads: Thread[] = [];
-    let openThreadsCount = 0;
     const threadCountByProject = new Map<string, number>();
     const runningThreadByAgent = new Map<string, Thread>();
     const runningThreadIds = new Set<string>();
-    for (const th of threads) {
-      if ((!isRemoteThread(th) && th.projectId !== null && !visibleProjectIds.has(th.projectId)) || isThreadUserArchived(th.id)) continue;
-      accessibleThreads.push(th);
+    for (const th of openThreads) {
       if (th.projectId !== null && !isRemoteThread(th)) threadCountByProject.set(th.projectId, (threadCountByProject.get(th.projectId) ?? 0) + 1);
-      if (th.status === 'open') openThreadsCount++;
       for (const item of th.items) {
         if (item.type === 'run' && item.status === 'running') {
           runningThreadIds.add(th.id);
@@ -229,10 +223,8 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
         }
       }
     }
-    const recentThreads = [...accessibleThreads]
+    const recentThreads = [...openThreads]
       .sort((a, b) => {
-        const openDiff = Number(a.status === 'closed') - Number(b.status === 'closed');
-        if (openDiff !== 0) return openDiff;
         const aRun = runningThreadIds.has(a.id), bRun = runningThreadIds.has(b.id);
         return aRun !== bRun ? Number(bRun) - Number(aRun) : b.updatedAt.localeCompare(a.updatedAt);
       })
@@ -246,13 +238,13 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     return {
       pendingExecutionHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests, pendingInvitations,
       totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
-      openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount,
+      openThreadsCount: openThreads.length, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount,
       attentionCount: totalPendingCount + unhandledMentions.length,
     };
   }, [
-    isDash, threads, identities,
+    isDash, openThreads, identities,
     getVisiblePendingExecutionHolds, canDecideExecutionHold, getVisiblePendingSpawnRequests, canDecideSpawnRequest,
-    getPendingInvitationsForViewer, getUnhandledMentionsForViewer, getVisibleProjects, isThreadUserArchived,
+    getPendingInvitationsForViewer, getUnhandledMentionsForViewer, getVisibleProjects,
   ]);
 
   if (!derived) return null;

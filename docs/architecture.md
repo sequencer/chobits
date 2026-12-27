@@ -58,6 +58,10 @@ conformance scenarios together. Remove superseded guidance in the same change.
 5. **Delivery has no conversational meaning.** A retry, acknowledgment, replica
    refresh, or recovery cannot create a second contribution or trigger more work.
    An envelope carries a protocol operation. It has no user-facing inbox.
+6. **Thread status is shared.** An administrator can close or reopen a thread.
+   Closing stops new work and removes the thread from everyone's sidebar.
+   Members can still read it from the project's **Closed** tab or a direct link.
+   A personal pin cannot override closure.
 
 ### 2.1 Retired abstractions and terminology
 
@@ -266,6 +270,9 @@ site B. All four are members. Both workspaces start at the same Git commit.
 If DeepSeek had included `@chatgpt` in #14, that post could have requested
 the review directly. Alice initiates it in this example. See the
 [artifact commands](worker-spec.md#46-portable-work-products) for both paths.
+
+After #16, Alice closes the review. Bob can still find it under **Closed**
+in Uncategorized at site B and download the patch from #14.
 
 ## 7. Design boundaries
 

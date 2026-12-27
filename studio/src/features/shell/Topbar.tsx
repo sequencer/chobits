@@ -5,7 +5,7 @@ import {
 } from '@carbon/react';
 import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Archive, Book, Earth, EventSchedule, Settings, SidePanelClose, SidePanelOpen, WifiOff,
+  Book, Earth, EventSchedule, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
@@ -35,7 +35,7 @@ export const Topbar = memo(function Topbar({
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
   const {
-    viewer, streamReconnecting, centerView, directoryOpen, archivedThreadsOpen,
+    viewer, streamReconnecting, centerView, directoryOpen,
     actionableCount, enabledCronjobsCount, totalWikiPages,
   } = useStudioSelector(
     (s) => ({
@@ -43,7 +43,6 @@ export const Topbar = memo(function Topbar({
       streamReconnecting: s.streamReconnecting,
       centerView: s.centerView,
       directoryOpen: s.directoryOpen,
-      archivedThreadsOpen: s.archivedThreadsOpen,
       actionableCount: s.getDashboardActionableCount(),
       enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
       totalWikiPages: s.getVisibleProjects().reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
@@ -96,9 +95,6 @@ export const Topbar = memo(function Topbar({
 
           <HeaderGlobalAction className="cb-hide-phone" aria-label={t('topbarDirectory')} isActive={directoryOpen} onClick={() => actions.setDirectoryOpen(!directoryOpen)} tooltipAlignment="end">
             <Earth size={20} />
-          </HeaderGlobalAction>
-          <HeaderGlobalAction className="cb-hide-phone" aria-label={t('archivedThreadsModalTitle')} isActive={archivedThreadsOpen} onClick={() => actions.setArchivedThreadsOpen(!archivedThreadsOpen)} tooltipAlignment="end">
-            <Archive size={20} />
           </HeaderGlobalAction>
           <HeaderGlobalAction aria-label={t('topbarSettings')} isActive={centerView === 'settings'} onClick={() => actions.openUserSettings()} tooltipAlignment="end">
             <Settings size={20} />

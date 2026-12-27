@@ -251,14 +251,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     }
     return {};
   });
-  const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>(() => {
-    if (seedBootstrap.userArchivedByViewer) return seedBootstrap.userArchivedByViewer;
-    if (seedBootstrap.userArchivedThreads && seedBootstrap.viewer) {
-      return { [seedBootstrap.viewer]: seedBootstrap.userArchivedThreads };
-    }
-    return {};
-  });
-  const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState(false);
   const [collapsedProjectsByViewer, setCollapsedProjectsByViewer] = useState<Record<string, Record<string, boolean>>>({});
   const [userThreadDraftsByViewer, setUserThreadDraftsByViewer] = useState<Record<string, NewThreadDraft[]>>(() => {
     const clamped: Record<string, NewThreadDraft[]> = {};
@@ -289,7 +281,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
 
   const scrollNonceRef = useRef(initialRoute.postSeq !== undefined ? 1 : 0);
   const loadedWorkspacesRef = useRef<Set<string>>(new Set());
-  const pendingArchiveOpsRef = useRef(0);
   const optimisticSwapRef = useRef(false);
   const skipNextHistoryWriteRef = useRef(false);
   const hasSyncedInitialUrlRef = useRef(false);
@@ -308,7 +299,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     viewer,
     isSiteAdmin,
     userPinnedByViewer,
-    userArchivedByViewer,
     skippedWakeByThread,
   });
   const {
@@ -325,7 +315,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     canMoveThreadToProject,
     canPinThread,
     isThreadUserPinned,
-    isThreadUserArchived,
     getPendingExecutionHoldsForThread,
     getVisiblePendingExecutionHolds,
     getPendingInvitationsForThread,
@@ -333,7 +322,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     getPendingSpawnRequestsForThread,
     getVisiblePendingSpawnRequests,
     getVisibleProjects,
-    getVisibleThreads,
+    getVisibleThreads, openThreads,
     getUnreadCountForThread,
     getUnhandledMentionsForViewer,
     getSubscribedUpdatesForViewer,
@@ -348,7 +337,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     rightPanelOpen, rightPanelMode, openTabsByThread, previewTabByThread, activeFileByThread,
     filesByThread, gitByThread, composerDraftByThread, composerAttachmentsByThread,
     replyTargetByThread, composerQuotesByThread, composerQuoteModeByThread, skippedWakeByThread,
-    wikiByProject, activeWikiSlugByProject, userPinnedByViewer, userArchivedByViewer,
+    wikiByProject, activeWikiSlugByProject, userPinnedByViewer,
     userThreadDraftsByViewer, getProject, getThreadAccess, canPinThread,
   };
   const latestRef = useRef(latestState);
@@ -371,9 +360,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     if (data.viewer) {
       if (Array.isArray(data.userPinnedThreads)) {
         setUserPinnedByViewer((p) => ({ ...p, [data.viewer]: data.userPinnedThreads! }));
-      }
-      if (Array.isArray(data.userArchivedThreads)) {
-        setUserArchivedByViewer((p) => ({ ...p, [data.viewer]: data.userArchivedThreads! }));
       }
       if (Array.isArray(data.userThreadDrafts)) {
         setUserThreadDraftsByViewer((p) => ({ ...p, [data.viewer]: data.userThreadDrafts! }));
@@ -418,10 +404,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     if (data.gitByThread) setGitByThread((prev) => ({ ...prev, ...data.gitByThread }));
     if (data.userPinnedByViewer) setUserPinnedByViewer(data.userPinnedByViewer);
     else if (data.userPinnedThreads && data.viewer) setUserPinnedByViewer((prev) => ({ ...prev, [data.viewer]: data.userPinnedThreads! }));
-    if (pendingArchiveOpsRef.current === 0) {
-      if (data.userArchivedByViewer) setUserArchivedByViewer(data.userArchivedByViewer);
-      else if (data.userArchivedThreads && data.viewer) setUserArchivedByViewer((prev) => ({ ...prev, [data.viewer]: data.userArchivedThreads! }));
-    }
     if (data.userThreadDraftsByViewer) {
       const clamped: Record<string, NewThreadDraft[]> = {};
       for (const [k, list] of Object.entries(data.userThreadDraftsByViewer)) clamped[k] = list.slice(0, 1);
@@ -1193,35 +1175,9 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
             .catch((err) => handleMutationFailure(err));
         }
       },
-      toggleUserThreadArchived(threadId) {
-        const cur = latestRef.current;
-        const thread = cur.threadsById.get(threadId);
-        if (!thread || !cur.getThreadAccess(thread).canRead) return;
-        const prevList = cur.userArchivedByViewer[cur.viewer] ?? [];
-        const wasArchived = prevList.includes(threadId);
-        const nextList = wasArchived ? prevList.filter((id) => id !== threadId) : [threadId, ...prevList];
-        setUserArchivedByViewer((p) => ({ ...p, [cur.viewer]: nextList }));
-        if (!wasArchived && cur.centerView === 'thread' && cur.activeThreadId === threadId) {
-          const archivedSet = new Set(nextList);
-          const nextVisible = cur.threads.find((t) => t.id !== threadId && !archivedSet.has(t.id) && cur.getThreadAccess(t).canRead);
-          userNavigatedRef.current = true;
-          if (nextVisible) { setActiveThreadId(nextVisible.id); setCenterView('thread'); } else { setCenterView('dashboard'); setActiveProjectId(null); }
-        }
-        if (backendConnectedRef.current) {
-          pendingArchiveOpsRef.current += 1;
-          void (wasArchived ? api.apiUnarchiveUserThread(threadId) : api.apiArchiveUserThread(threadId))
-            .catch((err) => handleMutationFailure(err, { reconcile: false }))
-            .finally(() => {
-              pendingArchiveOpsRef.current = Math.max(0, pendingArchiveOpsRef.current - 1);
-              if (pendingArchiveOpsRef.current === 0) void refreshBootstrapFromBackend();
-            });
-        }
-      },
-      setArchivedThreadsOpen(open) { setArchivedThreadsOpenState(open); if (open) setIdentityPopoverState(null); },
-      toggleThreadStatus(threadId) {
+      setThreadStatus(threadId, nextStatus) {
         const thread = withCanAdmin(threadId);
-        if (!thread) return;
-        const nextStatus = thread.status === 'open' ? 'closed' : 'open';
+        if (!thread || thread.status === nextStatus) return;
         mapThread(threadId, (t) => ({
           ...t, status: nextStatus, updatedAt: nowTime(),
           items: [...t.items, makeEventItem(latestRef.current.viewer, tStore(loc(), nextStatus === 'closed' ? 'evClosedThread' : 'evReopenedThread', { iid: t.iid }))],
@@ -1771,7 +1727,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
         const thread = cur.threadsById.get(threadId);
         if (!thread) return false;
         const access = cur.getThreadAccess(thread);
-        if (!access.canTalk) return false;
+        if (thread.status !== 'open' || !access.canTalk) return false;
         const isDirect = override !== undefined && typeof override.body === 'string';
         const forceSilent = Boolean(override?.silent);
         const pendingQuotes = isDirect ? [] : (cur.composerQuotesByThread[threadId] ?? []);
@@ -2395,13 +2351,13 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     composerDraftByThread, composerAttachmentsByThread, replyTargetByThread, composerQuotesByThread,
     composerQuoteModeByThread, skippedWakeByThread,
     wikiByProject, activeWikiSlugByProject, wikiDraftMode,
-    wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer, userArchivedByViewer,
-    archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, executionHolds, spawnRequests,
+    wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer,
+    collapsedProjectsByViewer, userThreadDraftsByViewer, executionHolds, spawnRequests,
     executionGatePolicy, invitations, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,
     spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename, newProjectModalOpen,
     getIdentity, getProject, getThreadAccess, canViewProject, canTalkInProject, canManageProject, getProjectRole, canDeleteProject,
-    canMoveThreadToProject, canPinThread, isThreadUserPinned, isThreadUserArchived,
-    getVisibleProjects, getVisibleThreads, getPendingExecutionHoldsForThread, getVisiblePendingExecutionHolds,
+    canMoveThreadToProject, canPinThread, isThreadUserPinned,
+    getVisibleProjects, getVisibleThreads, openThreads, getPendingExecutionHoldsForThread, getVisiblePendingExecutionHolds,
     getPendingInvitationsForThread, getPendingInvitationsForViewer,
     getPendingSpawnRequestsForThread, getVisiblePendingSpawnRequests,
     getUnreadCountForThread, getUnhandledMentionsForViewer, getSubscribedUpdatesForViewer,

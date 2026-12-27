@@ -353,6 +353,26 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         409
     );
 
+    // Closed threads remain available to every authorized viewer via bootstrap.
+    for subject in ["sub-alice", "sub-admin"] {
+        let bootstrap: Value = http
+            .get(format!("{url}/fed/v1/studio/bootstrap"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", subject)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(bootstrap.get("userArchivedThreads").is_none());
+        assert!(bootstrap["threads"].as_array().unwrap().iter().any(|thread| {
+            thread["id"] == th_priv_id && thread["status"] == "closed"
+        }));
+    }
+
     let _ = alice;
     for h in handles {
         h.abort();

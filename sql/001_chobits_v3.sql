@@ -866,15 +866,6 @@ CREATE TABLE user_pins (
     PRIMARY KEY (site_id, viewer_address, home_site, thread_id)
 );
 
-CREATE TABLE user_archives (
-    site_id TEXT NOT NULL,
-    viewer_address TEXT NOT NULL,
-    home_site TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    archived_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
-    PRIMARY KEY (site_id, viewer_address, home_site, thread_id)
-);
-
 CREATE TABLE user_thread_drafts (
     id TEXT PRIMARY KEY,
     site_id TEXT NOT NULL,

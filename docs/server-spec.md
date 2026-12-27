@@ -274,11 +274,18 @@ already shared.
 ### 3.3 Studio
 
 The local list combines hosted and joined threads. Personal pins, drafts,
-subscription, read position, handled mentions, and archive preferences are
-local to each viewer. Changing them never changes membership or the shared
-history. Filter lists, search, dashboard counts, and live events by current
-access. File routes always address the viewer's local workspace under local
-authorization. Native frames and debugging tools remain on the executing site.
+subscription, read position, and handled mentions are local to each viewer.
+Changing them never changes membership or the shared history. Filter lists,
+search, dashboard counts, and live events by current access. File routes
+always address the viewer's local workspace under local authorization.
+Native frames and debugging tools remain on the executing site.
+
+Include both open and closed threads in Studio bootstrap. The sidebar,
+its search and counts, recent threads, and project activity chart use only
+open threads. Project totals include both states. Each project, including
+Uncategorized, starts with open threads and lists closed threads only on
+its **Closed** tab. Closing preserves membership, pins, and direct links.
+Reopening restores the thread to open lists.
 
 For `GET /fed/v1/studio/events`, sample `bootId` and `currentSeq` before the
 first bootstrap read. Connect with `?after=<bootId>:<currentSeq>`. On reconnect
@@ -976,6 +983,9 @@ cases both locally and across a peer link.
   disjoint histories, wake keys, artifact grants, and working directories.
 - Deliver a wake before its revision, duplicate it, drop an acknowledgment,
   then reconnect from a stale snapshot. Observe one run and at most one final reply.
+- Pin a thread and close it. Check both sidebar modes and project feeds at
+  each site. Only **Closed** lists it. Follow its link, reopen it, and verify
+  the sidebar pin returns. Repeat with an uncategorized thread.
 - Close, remove, and reinvite while an agent is running. Reject submissions
   carrying the retired membership. Do not resurrect old wakes on reopening.
 - Mention an agent on another site from an agent's final answer. Repeat the

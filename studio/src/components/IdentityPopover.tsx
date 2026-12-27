@@ -120,7 +120,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
   const canEditAgent = isAgent && !isArchivedAgent && workerResources.length > 0 && Boolean(info.workerAddress);
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
-  const canMention = !isArchivedAgent && (!isAgent || !info || isAgentReadyToMention(info)) && centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
+  const canMention = !isArchivedAgent && (!isAgent || !info || isAgentReadyToMention(info)) && centerView === 'thread' && activeThread?.status === 'open' && Boolean(viewerAccess?.canTalk);
   const participant = activeThread?.participants.find((p) => p.address === addr || p.address === rawAddr);
   const hasRunning =
     activeThread?.items.some((item) => item.type === 'run' && (item.agent === addr || item.agent === rawAddr) && item.status === 'running') ?? false;

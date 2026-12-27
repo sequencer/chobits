@@ -1,7 +1,7 @@
 import { memo, useState, type CSSProperties, type ReactNode } from 'react';
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
-import { Add, Archive, ArrowLeft, Book, ChevronDown, ChevronRight, Document, Earth, EventSchedule, FolderOpen, Home } from '@carbon/icons-react';
+import { Add, ArrowLeft, Book, ChevronDown, ChevronRight, Document, Earth, EventSchedule, FolderOpen, Home } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { useSliceT } from '../../i18n';
@@ -19,7 +19,7 @@ const EMPTY_PAGES: ProjectWikiPage[] = [];
 export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { pages, activeSlug, wikiDraftMode, canEdit, archivedCount, directoryOpen, archivedThreadsOpen, actionableCount, enabledCronjobsCount, totalWikiPages } =
+  const { pages, activeSlug, wikiDraftMode, canEdit, directoryOpen, actionableCount, enabledCronjobsCount, totalWikiPages } =
     useStudioSelector((s) => {
       const p = s.wikiByProject[project.id] ?? EMPTY_PAGES;
       const projects = s.getVisibleProjects();
@@ -28,9 +28,7 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
         activeSlug: s.activeWikiSlugByProject[project.id] ?? p[0]?.slug ?? '',
         wikiDraftMode: s.wikiDraftMode,
         canEdit: s.canTalkInProject(project),
-        archivedCount: s.threads.reduce((n, th) => n + (s.isThreadUserArchived(th.id) && s.getThreadAccess(th).canRead ? 1 : 0), 0),
         directoryOpen: s.directoryOpen,
-        archivedThreadsOpen: s.archivedThreadsOpen,
         actionableCount: s.getDashboardActionableCount(),
         enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
         totalWikiPages: projects.reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
@@ -130,7 +128,6 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
         <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>
           {t('topbarDirectory')}
         </Button>
-        <IconButton kind={archivedThreadsOpen ? 'secondary' : 'ghost'} size="sm" label={t('sidebarArchivedThreadsTitle', { count: archivedCount })} onClick={() => actions.setArchivedThreadsOpen(true)}><Archive size={16} /></IconButton>
       </div>
       {resizeHandle}
     </aside>

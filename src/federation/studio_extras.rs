@@ -2970,36 +2970,4 @@ impl FederationEngine {
         }
         Ok(json!({ "pinned": pinned }))
     }
-
-    pub async fn set_user_thread_archive(&self, actor: &Actor, route_id: &str, archived: bool) -> FedResult<Value> {
-        let (_local_id, tref) = self.resolve_thread_ref(route_id).await?;
-        if self.get_actor_thread_role_pool(&tref, actor).await?.is_none() {
-            return Err(FedError::Forbidden("Not a member of this thread".into()));
-        }
-        let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
-        if archived {
-            sqlx::query(
-                "INSERT OR REPLACE INTO user_archives (site_id, viewer_address, home_site, thread_id, archived_at)
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_lc)
-            .bind(&tref.home_site)
-            .bind(&tref.thread_id)
-            .bind(dt_to_ms(Utc::now()))
-            .execute(self.db.pool())
-            .await?;
-        } else {
-            sqlx::query(
-                "DELETE FROM user_archives WHERE site_id = $1 AND LOWER(viewer_address) = $2 AND home_site = $3 AND thread_id = $4",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_lc)
-            .bind(&tref.home_site)
-            .bind(&tref.thread_id)
-            .execute(self.db.pool())
-            .await?;
-        }
-        Ok(json!({ "archived": archived }))
-    }
 }

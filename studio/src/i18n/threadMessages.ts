@@ -1,8 +1,13 @@
 import { definePairs } from './common';
 
 export const THREAD_MESSAGES = definePairs({
-  closeThread: ["关闭话题", "Close thread"], reopenThread: ["重新打开话题", "Reopen thread"], archiveThread: ["归档", "Archive"],
-  unarchiveThread: ["取消归档", "Unarchive"], pinThread: ["置顶话题", "Pin thread"], unpinThread: ["取消置顶", "Unpin"], pinnedBadge: ["已置顶", "Pinned"],
+  closeThread: ["关闭话题", "Close thread"], reopenThread: ["重新打开话题", "Reopen thread"],
+  closeThreadConfirmTitle: ["关闭话题 #{iid}？", "Close thread #{iid}?"],
+  closeThreadConfirmBody: [
+    "关闭「{title}」后，所有人都将无法回复，正在运行的智能体任务将被取消，话题也会从所有人的侧边栏移除。你可以在项目页的「已关闭」标签下找到并重新打开该话题。",
+    "Closing “{title}” stops replies for everyone, cancels active agent work, and removes the thread from everyone’s sidebar. You can reopen it from the Closed tab on the project page.",
+  ],
+  pinThread: ["置顶话题", "Pin thread"], unpinThread: ["取消置顶", "Unpin"], pinnedBadge: ["已置顶", "Pinned"],
   pinProjectThread: ["项目置顶", "Pin in project"], unpinProjectThread: ["取消项目置顶", "Unpin from project"],
   projectPinnedBadge: ["项目置顶", "Pinned in project"], pinSidebarThread: ["固定到侧栏", "Pin to sidebar"],
   unpinSidebarThread: ["已固定侧栏", "Pinned to sidebar"], openProjectDashboard: ["打开项目面板：{name}", "Open project dashboard: {name}"],
@@ -77,6 +82,7 @@ export const THREAD_MESSAGES = definePairs({
   runExecutionValue: ["{events} 个事件 · {duration}", "{events} events · {duration}"], silentStageQueued: ["正在投递至 Worker…", "Routing to worker…"],
   silentStageClaimed: ["Worker 已接收消息…", "Worker received…"], silentStageRunning: ["智能体正在思考与执行…", "Running…"],
   silentStageReconciling: ["正在核对中断运行结果…", "Reconciling run state…"], silentStageDispatched: ["已送达智能体…", "Delivered to agent…"],
+  closedThreadNotice: ["话题已关闭，重新打开后才能回复。", "This thread is closed. Replies are available after it reopens."],
   readonlyTitle: ["只读权限：", "Read-only access:"], readonlyProjectBefore: ["你在项目", "has read permission on project"],
   readonlyProjectMiddle: ["中的权限为只读（管理员：", "(managed by"], readonlyProjectAfter: ["），无法在此话题发言。", ")."],
   readonlyNoProject: ["无法在此话题中发言。", "cannot post in this thread."], openProjectPermissions: ["打开项目与权限", "Open project & permissions"],

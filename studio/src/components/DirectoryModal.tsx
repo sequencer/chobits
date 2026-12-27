@@ -87,7 +87,7 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   );
 
   const { composerTextareaRef } = useStudioDom();
-  const canTalkInThread = activeThread !== null && Boolean(getThreadAccess(activeThread).canTalk);
+  const canTalkInThread = activeThread?.status === 'open' && getThreadAccess(activeThread).canTalk;
   const isViewingThread = centerView === 'thread' && activeThread !== null;
 
   const openAndFocusComposer = (mentionAddress?: string): void => {

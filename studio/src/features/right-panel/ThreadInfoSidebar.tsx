@@ -221,7 +221,7 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
           <div className="cb-wb-stack">
             <div className="cb-wb-section-head">
               <span className="cb-wb-section-label">{t('agentsSectionTitle', { count: agentSubs.length })}</span>
-              {access.canTalk && <Button kind="tertiary" size="sm" renderIcon={Add} title={t('spawnAgentQuickTitle')} onClick={() => actions.openSpawnAgentModal(thread.id)}>{t('spawnAgentQuickBtn')}</Button>}
+              {access.canTalk && thread.status === 'open' && <Button kind="tertiary" size="sm" renderIcon={Add} title={t('spawnAgentQuickTitle')} onClick={() => actions.openSpawnAgentModal(thread.id)}>{t('spawnAgentQuickBtn')}</Button>}
             </div>
 
             {agentSubs.length > 0 ? (

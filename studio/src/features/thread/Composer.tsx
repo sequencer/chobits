@@ -69,7 +69,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       workspaceFiles: s.filesByThread[thread.id] ?? EMPTY_FILES,
       skippedMap: s.skippedWakeByThread[thread.id],
       threadFocusSeq: s.threadFocusSeq,
-      canTalk: access.canTalk, accessProject: access.project,
+      canTalk: thread.status === 'open' && access.canTalk, accessProject: access.project,
     };
   }, shallowEqual);
   const actions = useStudioActions();
@@ -326,14 +326,14 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
         <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode}>
           <div className="cb-composer-readonly">
             <InlineNotification
-              kind="info" lowContrast hideCloseButton title={t('readonlyTitle')}
-              subtitle={
+              kind="info" lowContrast hideCloseButton title={t(thread.status === 'closed' ? 'closedThreadNotice' : 'readonlyTitle')}
+              subtitle={thread.status === 'closed' ? undefined :
                 accessProject
                   ? `${formatVisibleAddress(viewer)} ${t('readonlyProjectBefore')} ${accessProject.name} ${t('readonlyProjectMiddle')} ${formatVisibleAddress(accessProject.creator)}${t('readonlyProjectAfter')}`
                   : `${formatVisibleAddress(viewer)} ${t('readonlyNoProject')}`
               }
             />
-            {accessProject && <Button kind="tertiary" size="sm" onClick={() => actions.openProjectDashboard(accessProject.id)}>{t('openProjectPermissions')}</Button>}
+            {thread.status === 'open' && accessProject && <Button kind="tertiary" size="sm" onClick={() => actions.openProjectDashboard(accessProject.id)}>{t('openProjectPermissions')}</Button>}
           </div>
         </div>
         {chainExitDock}

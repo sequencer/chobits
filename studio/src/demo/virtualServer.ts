@@ -3,6 +3,8 @@ import type {
   SubmitWorkerLoginInput, TurnFramesResponse, UpdateWorkerAccountSlotPatch,
 } from '../api/httpClient';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
+import { COMMON_MESSAGES } from '../i18n/common';
+import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import {
   normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Attachment, type Cronjob,
@@ -155,6 +157,7 @@ export class DemoVirtualServer {
   triggerLiveActivity(preferredThreadId?: string): string {
     const targetThread = this.findThread(preferredThreadId) ?? this.findThread('th-42') ?? this.state.threads[0];
     if (!targetThread) return 'th-42';
+    if (targetThread.status === 'closed') return targetThread.id;
     const sender = sameDemoIdentity(this.state.viewer, 'carol@idc') ? 'bob@laptop' : 'carol@idc', agent = 'codex-5.3@laptop';
     const nextSeq = getMaxPostSeq(targetThread) + 1, createdAt = nowShortClock(), run = this.createRunningItem(targetThread, agent, nextSeq);
     const incomingPost: ThreadPostItem = {
@@ -320,8 +323,8 @@ export class DemoVirtualServer {
       this.state.preferencesByViewer[viewer] = next; return this.persistOk(next);
     }
     if (method === 'GET' && sub[0] === 'approval-history') return ok(this.state.approvalHistory);
-    if ((sub[0] === 'pinned-threads' || sub[0] === 'archived-threads') && sub[1]) {
-      const map = sub[0] === 'pinned-threads' ? this.state.userPinnedByViewer : this.state.userArchivedByViewer, cur = map[viewer] ?? [];
+    if (sub[0] === 'pinned-threads' && sub[1]) {
+      const map = this.state.userPinnedByViewer, cur = map[viewer] ?? [];
       if (method === 'PUT') map[viewer] = cur.includes(sub[1]) ? cur : [sub[1], ...cur];
       else if (method === 'DELETE') map[viewer] = cur.filter((id) => id !== sub[1]);
       return this.persistNoContent();
@@ -418,16 +421,44 @@ export class DemoVirtualServer {
     return ok();
   }
 
+  private cancelRun(run: ThreadRunItem): void {
+    this.clearRunTimer(run.runId);
+    const locale = this.state.preferencesByViewer[this.state.viewer]?.locale ?? 'zh-CN';
+    run.status = run.turnStatus = run.attemptStatus = 'cancelled';
+    run.finishedAt = nowShortClock();
+    run.deliveryStage = undefined;
+    run.streamPreview = undefined;
+    run.duration = COMMON_MESSAGES[locale].runCancelled;
+  }
+
+  private cancelThreadWork(thread: Thread): void {
+    const locale = this.state.preferencesByViewer[this.state.viewer]?.locale ?? 'zh-CN';
+    for (const item of thread.items) {
+      if (item.type !== 'run' || item.status !== 'running') continue;
+      this.cancelRun(item);
+      item.summary = tStore(locale, 'evClosedThread', { iid: thread.iid });
+    }
+    for (const hold of this.state.executionHolds) {
+      if (hold.threadId === thread.id && hold.status === 'pending') hold.status = 'invalidated';
+    }
+    for (const request of this.state.spawnRequests ?? []) {
+      if (request.threadId === thread.id && request.status === 'pending') request.status = 'cancelled';
+    }
+  }
+
   private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>): VirtualHttpResponse {
     if (method === 'POST' && sub.length === 0) return this.handleCreateThread(body);
     const thread = this.findThread(sub[0]);
     if (!thread) return err(404, 'Thread not found');
     if (sub.length === 1 && method === 'GET') return ok(thread);
     if (sub.length === 1 && method === 'PATCH') {
+      if (body.status === 'closed' && thread.status === 'open') this.cancelThreadWork(thread);
       if (body.status === 'open' || body.status === 'closed') thread.status = body.status;
       if ('projectId' in body) thread.projectId = (body.projectId as string | null) ?? null;
       if (typeof body.title === 'string') thread.title = body.title;
-      thread.updatedAt = nowShortClock(); return this.persistOk(thread);
+      thread.updatedAt = nowShortClock();
+      this.emitSse('thread_updated', { thread }, thread.id);
+      return ok(thread);
     }
     if (sub[1] === 'pin') {
       Object.assign(thread, method === 'PUT' ? { pinned: true, pinnedBy: this.state.viewer, pinnedAt: nowShortClock() } : { pinned: false, pinnedBy: undefined, pinnedAt: undefined });
@@ -515,6 +546,7 @@ export class DemoVirtualServer {
         return this.persistOk(draft);
       }
       if (sub.length === 4 && sub[3] === 'commit' && method === 'POST') {
+        if (thread.status === 'closed') return err(409, 'Thread closed');
         const finalBody = (typeof body.draftMarkdown === 'string' ? body.draftMarkdown : draft.draftMarkdown).trim();
         if (!finalBody) return err(400, 'Fused agreement body cannot be empty');
         const newSeq = getMaxPostSeq(thread) + 1;
@@ -600,7 +632,7 @@ export class DemoVirtualServer {
         }
         return this.persistOk();
       }
-      if (sub[3] === 'cancel') { this.clearRunTimer(run.runId); Object.assign(run, { status: 'cancelled', deliveryStage: undefined, duration: '已取消', streamPreview: undefined }); this.emitSse('run_updated', { threadId: thread.id, runId: run.runId, status: 'cancelled', streamPreview: null }, thread.id); return ok(); }
+      if (sub[3] === 'cancel') { this.cancelRun(run); this.emitSse('run_updated', { threadId: thread.id, runId: run.runId, status: 'cancelled', streamPreview: null }, thread.id); return ok(); }
       if (sub[3] === 'reconcile') { this.clearRunTimer(run.runId); run.status = (body.outcome as ThreadRunItem['status']) || 'completed'; run.deliveryStage = undefined; if (typeof body.summary === 'string' && body.summary.trim()) run.summary = body.summary.trim(); return this.persistOk(); }
     }
     if (sub[1] === 'files' && sub.length === 2 && method === 'GET') return ok({ files: this.state.filesByThread[thread.id] ?? [], folders: this.state.foldersByThread[thread.id] ?? [] });
@@ -741,6 +773,7 @@ export class DemoVirtualServer {
   }
 
   private handleCreatePost(thread: Thread, body: Record<string, unknown>): VirtualHttpResponse {
+    if (thread.status === 'closed') return err(409, 'Thread closed');
     const postBody = String(body.body ?? '').trim(), attachments = Array.isArray(body.attachments) ? (body.attachments as Attachment[]) : [];
     const skippedMap: Record<string, boolean> = {};
     if (Array.isArray(body.skippedTargets)) for (const s of body.skippedTargets) skippedMap[String(s)] = true;
@@ -792,6 +825,7 @@ export class DemoVirtualServer {
 
   private handleHoldDecision(holdId: string, req: HoldDecisionRequest): VirtualHttpResponse {
     const hold = this.state.executionHolds.find((h) => h.id === holdId); if (!hold) return err(404, 'Hold not found');
+    if (hold.status !== 'pending') return err(409, 'Hold is no longer pending');
     const thread = this.findThread(hold.threadId), decidedAt = nowShortClock(), isRelease = req.action === 'release';
     Object.assign(hold, { status: isRelease ? 'released' : 'rejected', decidedBy: this.state.viewer, decidedAt });
     const policyApplied: ResourceSharePolicy = isRelease ? (req.grant_policy ?? 'always_ask') : 'always_ask';
@@ -896,6 +930,7 @@ export class DemoVirtualServer {
   private handleSpawnAgent(input: SpawnAgentInput): VirtualHttpResponse {
     const worker = this.state.workerResources.find((w) => w.address === input.workerAddress); if (!worker) return err(400, 'Worker resource not found');
     const baseName = input.name?.trim() || `${worker.harness}-${randomHex(3)}`, originThread = this.findThread(input.originThreadId);
+    if (originThread?.status === 'closed') return err(409, 'Thread closed');
     const created: Identity = {
       address: `${baseName}@${worker.site}`, name: baseName, site: worker.site, kind: 'agent',
       displayName: input.displayName?.trim() || baseName, role: `由 @${this.state.viewer} 动态拉起的 ${worker.harness} 智能体实例`,

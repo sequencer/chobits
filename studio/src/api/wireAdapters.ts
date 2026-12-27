@@ -672,8 +672,6 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     invitations: Array.isArray(obj.invitations) ? obj.invitations.map(normalizeInvitation) : [],
     ...(Array.isArray(obj.userPinnedThreads) ? { userPinnedThreads: obj.userPinnedThreads as string[] } : {}),
     ...(isRecord(obj.userPinnedByViewer) ? { userPinnedByViewer: obj.userPinnedByViewer as Record<string, string[]> } : {}),
-    ...(Array.isArray(obj.userArchivedThreads) ? { userArchivedThreads: obj.userArchivedThreads as string[] } : {}),
-    ...(isRecord(obj.userArchivedByViewer) ? { userArchivedByViewer: obj.userArchivedByViewer as Record<string, string[]> } : {}),
     ...(Array.isArray(obj.userThreadDrafts) ? { userThreadDrafts: obj.userThreadDrafts as StudioBootstrapResponse['userThreadDrafts'] } : {}),
     ...(isRecord(obj.userThreadDraftsByViewer) ? { userThreadDraftsByViewer: obj.userThreadDraftsByViewer as StudioBootstrapResponse['userThreadDraftsByViewer'] } : {}),
     ...(Array.isArray(obj.resourceShares) ? { resourceShares: obj.resourceShares as StudioBootstrapResponse['resourceShares'] } : {}),

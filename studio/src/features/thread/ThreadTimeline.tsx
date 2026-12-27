@@ -614,7 +614,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
         scrollTargetSeq: s.scrollTargetSeq, threadFocusSeq: s.threadFocusSeq,
-        canTalk: s.getThreadAccess(thread).canTalk,
+        canTalk: thread.status === 'open' && s.getThreadAccess(thread).canTalk,
       }),
       shallowEqual,
     );
@@ -1259,7 +1259,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               <span className="avatar-stack">{chainParticipants.slice(0, 5).map((addr) => <Avatar key={addr} address={addr} size="xs" disablePopover />)}</span>
             </div>
             <div className="cb-activity-controls">
-              {canTalk && popupChainEntries.length >= 2 && thread.status !== 'closed' && (
+              {canTalk && popupChainEntries.length >= 2 && (
                 <Button
                   kind="tertiary"
                   size="sm"
@@ -1333,7 +1333,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
       {isChainOpen ? (
         <div key={`central-chain-${chainFirstSeq}-${chainTipSeq}`} className="dl-stream is-central-chain">
-          {canTalk && thread.status !== 'closed' && (
+          {canTalk && (
             <div className="cb-fused-bar" data-testid="fuse-chain-selector">
               {popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((entry) => {
                 const selected = selectedFuseSeqs.includes(entry.post.seq);

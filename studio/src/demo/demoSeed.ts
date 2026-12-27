@@ -40,7 +40,6 @@ export interface DemoWorldState {
   spawnRequests?: AgentSpawnRequest[];
   executionGatePolicy: ExecutionGatePolicy;
   userPinnedByViewer: Record<string, string[]>;
-  userArchivedByViewer: Record<string, string[]>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
   resourceShares: ResourceShare[];
   approvalHistory: ApprovalHistoryItem[];
@@ -272,7 +271,7 @@ export function createInitialDemoWorldState(): DemoWorldState {
     projects: INITIAL_PROJECTS, threads: [...enrichSeedThreads(structuredClone(INITIAL_THREADS), identities), structuredClone(REMOTE_JOINED_THREAD_SEED)],
     wikiByProject: INITIAL_WIKI_BY_PROJECT, executionHolds: INITIAL_EXECUTION_HOLDS, invitations: INITIAL_INVITATIONS,
     spawnRequests: INITIAL_SPAWN_REQUESTS, executionGatePolicy: INITIAL_EXECUTION_GATE_POLICY,
-    userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userArchivedByViewer: {}, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
+    userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
     resourceShares: INITIAL_RESOURCE_SHARES, approvalHistory: INITIAL_APPROVAL_HISTORY,
     preferencesByViewer: { 'alice@laptop': { ...DEFAULT_PREFS } },
     filesByThread, foldersByThread: deriveFoldersByThread(filesByThread), gitByThread: INITIAL_GIT_BY_THREAD, loginSessions: {},
@@ -290,7 +289,6 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
     teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,
     executionHolds: state.executionHolds, invitations: state.invitations ?? [], spawnRequests: state.spawnRequests ?? [], executionGatePolicy: state.executionGatePolicy,
     userPinnedThreads: state.userPinnedByViewer[viewer] ?? [], userPinnedByViewer: state.userPinnedByViewer,
-    userArchivedThreads: state.userArchivedByViewer[viewer] ?? [], userArchivedByViewer: state.userArchivedByViewer,
     userThreadDrafts: state.userThreadDraftsByViewer[viewer] ?? [], userThreadDraftsByViewer: state.userThreadDraftsByViewer,
     resourceShares: state.resourceShares, approvalHistory: state.approvalHistory,
     cronjobs: (state.cronjobs ?? []).filter((j) => isSiteAdmin || sameDemoIdentity(j.ownerAddress, viewer)),

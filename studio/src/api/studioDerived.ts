@@ -23,7 +23,6 @@ export interface UseStudioDerivedInput {
   viewer: string;
   isSiteAdmin: boolean;
   userPinnedByViewer: Record<string, string[]>;
-  userArchivedByViewer: Record<string, string[]>;
   skippedWakeByThread: Record<string, Record<string, boolean>>;
 }
 
@@ -37,7 +36,6 @@ export function useStudioDerived({
   viewer,
   isSiteAdmin,
   userPinnedByViewer,
-  userArchivedByViewer,
   skippedWakeByThread,
 }: UseStudioDerivedInput) {
   const identityIndex = useMemo(() => {
@@ -199,11 +197,6 @@ export function useStudioDerived({
     [userPinnedByViewer, viewer],
   );
 
-  const isThreadUserArchived = useCallback(
-    (threadId: string, viewerAddr?: string) => (userArchivedByViewer[viewerAddr ?? viewer] ?? []).includes(threadId),
-    [userArchivedByViewer, viewer],
-  );
-
   const getPendingExecutionHoldsForThread = useCallback(
     (threadId: string) => {
       const th = threadsById.get(threadId);
@@ -321,6 +314,7 @@ export function useStudioDerived({
       ),
     [isSiteAdmin, projectsById, threads, viewer],
   );
+  const openThreads = useMemo(() => visibleThreadsForViewer.filter((thread) => thread.status === 'open'), [visibleThreadsForViewer]);
   const getVisibleThreads = useCallback(() => visibleThreadsForViewer, [visibleThreadsForViewer]);
 
   const getUnreadCountForThread = useCallback(
@@ -470,7 +464,6 @@ export function useStudioDerived({
     canMoveThreadToProject,
     canPinThread,
     isThreadUserPinned,
-    isThreadUserArchived,
     getPendingExecutionHoldsForThread,
     getVisiblePendingExecutionHolds,
     getPendingInvitationsForThread,
@@ -479,6 +472,7 @@ export function useStudioDerived({
     getVisiblePendingSpawnRequests,
     getVisibleProjects,
     getVisibleThreads,
+    openThreads,
     getUnreadCountForThread,
     getUnhandledMentionsForViewer,
     getSubscribedUpdatesForViewer,

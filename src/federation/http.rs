@@ -240,10 +240,6 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/me/pinned-threads/{thread_id}",
             put(pin_user_thread).delete(unpin_user_thread),
         )
-        .route(
-            "/fed/v1/me/archived-threads/{thread_id}",
-            put(archive_user_thread).delete(unarchive_user_thread),
-        )
         .route("/fed/v1/me/thread-drafts", post(create_thread_draft))
         .route(
             "/fed/v1/me/thread-drafts/{draft_id}",
@@ -2015,22 +2011,6 @@ async fn unpin_user_thread(
     Path(tid): Path<String>,
 ) -> FedResult<Json<Value>> {
     Ok(Json(engine.set_user_thread_pin(&actor, &tid, false).await?))
-}
-
-async fn archive_user_thread(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(tid): Path<String>,
-) -> FedResult<Json<Value>> {
-    Ok(Json(engine.set_user_thread_archive(&actor, &tid, true).await?))
-}
-
-async fn unarchive_user_thread(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(tid): Path<String>,
-) -> FedResult<Json<Value>> {
-    Ok(Json(engine.set_user_thread_archive(&actor, &tid, false).await?))
 }
 
 async fn create_thread_draft(
