@@ -31,8 +31,8 @@ export function createComposerActions({
 }: Dependencies) {
   return {
     setComposerDraft(threadId, draft) {
-      const nextVal = prettifyComposerText(draft);
-      updateDrafts((prev) => (prev[threadId] === nextVal ? prev : { ...prev, [threadId]: nextVal }));
+      // The editor normalizes committed text. Preserve IME preedit text verbatim.
+      updateDrafts((prev) => (prev[threadId] === draft ? prev : { ...prev, [threadId]: draft }));
     },
     insertTextIntoComposer(threadId, snippet) {
       if (!snippet) return;

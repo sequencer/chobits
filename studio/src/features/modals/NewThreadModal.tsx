@@ -7,7 +7,7 @@ import { SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashC
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
-import { prettifyComposerChange, replaceAgentMentionHandles } from '../../lib/identityPrettifier';
+import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import type { SpawnAgentInput } from '../../types/models';
 import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
@@ -65,7 +65,8 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const ghostCompletion = useGhostWordCompletion({
     text: prompt, viewerScope: viewer, textareaRef: promptRef,
     disabled: Boolean(mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || draftConfirmOpen),
-    onApplyText: (nextValue, nextCursor) => { mentionWizard.scheduleCaret(nextCursor); setPrompt(nextValue); },
+    onApplyText: setPrompt,
+    interceptChange: (value, cursor) => mentionWizard.interceptTextareaChange(value, cursor) || slashWizard.interceptTextareaChange(value, cursor),
   });
 
   useEffect(() => {
@@ -123,17 +124,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               onSelect={ghostCompletion.handleSelect} onFocus={ghostCompletion.handleFocus} onBlur={ghostCompletion.handleBlur}
               onCompositionStart={ghostCompletion.handleCompositionStart} onCompositionEnd={ghostCompletion.handleCompositionEnd} onScroll={ghostCompletion.handleScroll}
               onMouseDown={() => { if (mentionWizard.isOpen) mentionWizard.closeReset(); if (slashWizard.isOpen) slashWizard.closeReset(); }}
-              onChange={(e) => {
-                const rawVal = e.target.value;
-                const rawCursor = e.target.selectionStart ?? rawVal.length;
-                if (mentionWizard.interceptTextareaChange(rawVal, rawCursor) || slashWizard.interceptTextareaChange(rawVal, rawCursor)) return;
-                const settled = ghostCompletion.preprocessChange(rawVal, rawCursor);
-                const prettified = prettifyComposerChange(settled.value, settled.cursor);
-                if (prettified.value !== rawVal) mentionWizard.scheduleCaret(prettified.cursor);
-                setPrompt(prettified.value);
-              }}
+              onChange={ghostCompletion.handleChange}
               onKeyDown={(e) => {
-                if (mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e) || ghostCompletion.handleKeyDown(e)) return;
+                if (ghostCompletion.handleKeyDown(e) || mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e)) return;
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(); }
               }}
             />

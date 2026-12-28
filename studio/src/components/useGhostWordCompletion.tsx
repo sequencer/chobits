@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX, type KeyboardEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CompositionEvent, type JSX, type KeyboardEvent, type RefObject } from 'react';
+import { prettifyComposerChange } from '../lib/identityPrettifier';
 import { completeWordPrediction } from '../api/httpClient';
 import {
   WordCompletionController, extractWordCompletionQuery, settleProvisionalSpaceOnInput,
@@ -10,7 +11,8 @@ export interface UseGhostWordCompletionOptions {
   viewerScope: string;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   disabled?: boolean;
-  onApplyText: (nextValue: string, nextCursor: number) => void;
+  onApplyText: (nextValue: string) => void;
+  interceptChange?: (value: string, cursor: number) => boolean;
   customFetcher?: WordCompleteFetcher;
 }
 
@@ -18,13 +20,13 @@ export interface GhostWordCompletionBinding {
   ghostSuffix: string | null;
   cursor: number;
   mirrorRef: RefObject<HTMLDivElement | null>;
-  preprocessChange: (rawValue: string, rawCursor: number) => { value: string; cursor: number };
+  handleChange: (e: ChangeEvent<HTMLTextAreaElement>) => void;
   handleKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => boolean;
   handleSelect: () => void;
   handleFocus: () => void;
   handleBlur: () => void;
   handleCompositionStart: () => void;
-  handleCompositionEnd: () => void;
+  handleCompositionEnd: (e: CompositionEvent<HTMLTextAreaElement>) => void;
   handleScroll: () => void;
   clearGhost: () => void;
 }
@@ -33,11 +35,13 @@ const defaultFetcher: WordCompleteFetcher = async (before, prefix) =>
   (await completeWordPrediction({ before, prefix })).suffix ?? null;
 
 export function useGhostWordCompletion({
-  text, viewerScope, textareaRef, disabled = false, onApplyText, customFetcher,
+  text, viewerScope, textareaRef, disabled = false, onApplyText, interceptChange, customFetcher,
 }: UseGhostWordCompletionOptions): GhostWordCompletionBinding {
   const [selection, setSelection] = useState({ start: text.length, end: text.length });
   const [focused, setFocused] = useState(false);
   const [composing, setComposing] = useState(false);
+  const composition = useRef<'explicit' | 'implicit' | null>(null);
+  const pendingCaret = useRef<{ value: string; cursor: number } | null>(null);
 
   const mirrorRef = useRef<HTMLDivElement | null>(null);
   const provisionalRef = useRef<ProvisionalSpaceState | null>(null);
@@ -84,40 +88,81 @@ export function useGhostWordCompletion({
     return () => window.cancelAnimationFrame(rafId);
   }, [ghostSuffix, syncMirrorScroll, text]);
 
-  const preprocessChange = useCallback((rawValue: string, rawCursor: number) => {
-    const settled = settleProvisionalSpaceOnInput(provisionalRef.current, rawValue, rawCursor);
+  // Only a deliberate replacement may move the caret. Never replay it on a later frame.
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current;
+    pendingCaret.current = null;
+    const el = textareaRef.current;
+    if (!pending || composition.current || !el || el.value !== pending.value || el.ownerDocument.activeElement !== el) return;
+    el.setSelectionRange(pending.cursor, pending.cursor);
+    syncMirrorScroll();
+  });
+
+  const beginComposition = useCallback((source: 'explicit' | 'implicit') => {
+    composition.current = source;
     provisionalRef.current = null;
-    const next = settled ?? { value: rawValue, cursor: rawCursor };
-    setSelection({ start: next.cursor, end: next.cursor });
-    return next;
+    pendingCaret.current = null;
+    setComposing(true);
   }, []);
 
+  const commitInput = (el: HTMLTextAreaElement) => {
+    const { value, selectionStart: start, selectionEnd: end } = el;
+    const settled = settleProvisionalSpaceOnInput(provisionalRef.current, value, start);
+    provisionalRef.current = null;
+    const next = prettifyComposerChange(settled?.value ?? value, settled?.cursor ?? start);
+    if (next.value !== value) {
+      pendingCaret.current = next;
+      setSelection({ start: next.cursor, end: next.cursor });
+    } else {
+      setSelection({ start, end });
+    }
+    onApplyText(next.value);
+  };
+
+  const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    const event = e.nativeEvent as InputEvent;
+    // Some keyboards only signal composition on input. Recover on the next ordinary edit.
+    if (composition.current === 'explicit' || event.isComposing ||
+        event.inputType === 'insertCompositionText' || event.inputType === 'deleteCompositionText') {
+      if (!composition.current) beginComposition('implicit');
+      onApplyText(el.value);
+      return;
+    }
+    if (composition.current) {
+      composition.current = null;
+      setComposing(false);
+    }
+    if (!interceptChange?.(el.value, el.selectionStart)) commitInput(el);
+  };
+
   const acceptGhost = useCallback((withTrailingSpace: boolean): boolean => {
-    if (!ghostSuffix) return false;
+    const el = textareaRef.current;
+    if (!ghostSuffix || !el || el.value !== text || el.selectionStart !== clampedCursor || el.selectionEnd !== clampedCursor) return false;
     const insert = withTrailingSpace ? `${ghostSuffix} ` : ghostSuffix;
     const nextValue = `${text.slice(0, clampedCursor)}${insert}${text.slice(clampedCursor)}`;
     const nextCursor = clampedCursor + insert.length;
     provisionalRef.current = withTrailingSpace ? { baseText: nextValue, spaceEnd: nextCursor } : null;
     setSelection({ start: nextCursor, end: nextCursor });
-    onApplyText(nextValue, nextCursor);
-    if (typeof window !== 'undefined') {
-      window.requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) { el.setSelectionRange(nextCursor, nextCursor); syncMirrorScroll(); }
-      });
-    }
+    pendingCaret.current = { value: nextValue, cursor: nextCursor };
+    onApplyText(nextValue);
     return true;
-  }, [clampedCursor, ghostSuffix, onApplyText, syncMirrorScroll, text, textareaRef]);
+  }, [clampedCursor, ghostSuffix, onApplyText, text, textareaRef]);
 
   const handleKeyDown = useCallback((e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (disabled || composing || e.nativeEvent.isComposing) return false;
+    // Leave IME navigation/confirmation to the browser, including legacy Process keys.
+    if (composition.current || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') return true;
+    if (disabled) return false;
     if (!ghostSuffix) {
       if (!/^(Shift|Control|Alt|Meta)$/.test(e.key)) provisionalRef.current = null;
       return false;
     }
     if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false;
-    if (e.key === 'Tab') { e.preventDefault(); return acceptGhost(true); }
-    if (e.key === 'ArrowRight' && !hasRangeSelection) { e.preventDefault(); return acceptGhost(false); }
+    if (e.key === 'Tab' || e.key === 'ArrowRight') {
+      if (!acceptGhost(e.key === 'Tab')) return false;
+      e.preventDefault();
+      return true;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -126,7 +171,7 @@ export function useGhostWordCompletion({
       return true;
     }
     return false;
-  }, [acceptGhost, clampedCursor, composing, controller, disabled, ghostSuffix, hasRangeSelection, text]);
+  }, [acceptGhost, clampedCursor, controller, disabled, ghostSuffix, text]);
 
   const handleFocus = useCallback(() => {
     setFocused(true);
@@ -134,13 +179,23 @@ export function useGhostWordCompletion({
     if (typeof window !== 'undefined') window.dispatchEvent(new Event('chobits:composer-focus'));
   }, [syncSelectionFromDom]);
 
-  const handleBlur = useCallback(() => { setFocused(false); provisionalRef.current = null; }, []);
-  const handleCompositionStart = useCallback(() => setComposing(true), []);
-  const handleCompositionEnd = useCallback(() => { setComposing(false); syncSelectionFromDom(); }, [syncSelectionFromDom]);
+  const handleBlur = useCallback(() => {
+    setFocused(false);
+    composition.current = null;
+    setComposing(false);
+    provisionalRef.current = null;
+    pendingCaret.current = null;
+  }, []);
+  const handleCompositionStart = () => beginComposition('explicit');
+  const handleCompositionEnd = (e: CompositionEvent<HTMLTextAreaElement>) => {
+    composition.current = null;
+    setComposing(false);
+    commitInput(e.currentTarget);
+  };
   const clearGhost = useCallback(() => { provisionalRef.current = null; controller.reset(); }, [controller]);
 
   return {
-    ghostSuffix, cursor: clampedCursor, mirrorRef, preprocessChange, handleKeyDown,
+    ghostSuffix, cursor: clampedCursor, mirrorRef, handleChange, handleKeyDown,
     handleSelect: syncSelectionFromDom, handleFocus, handleBlur,
     handleCompositionStart, handleCompositionEnd, handleScroll: syncMirrorScroll, clearGhost,
   };

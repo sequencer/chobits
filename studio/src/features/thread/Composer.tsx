@@ -1,6 +1,6 @@
 import {
   memo, useCallback, useEffect, useMemo, useRef, useState,
-  type ChangeEvent, type FocusEvent, type KeyboardEvent, type ReactNode,
+  type KeyboardEvent, type ReactNode,
 } from 'react';
 import {
   Button, DismissibleTag, InlineNotification, Layer,
@@ -9,12 +9,11 @@ import {
 import { FastIconButton as IconButton, FastOperationalTag as OperationalTag, FastTag as Tag } from '../../components/FastCarbon';
 import {
   Add, At, Attachment as AttachmentIcon, Checkmark, Close, Flash,
-  Locked, NotificationOff, Quotes, Return, SendAlt, Upload,
+  Locked, NotificationOff, Quotes, Return, SendAlt, Upload, View,
 } from '@carbon/icons-react';
 import { apiUploadBlob, apiUploadWorkspaceFile } from '../../api/httpClient';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
-import { useSafeTimeout } from '../../lib/useTimers';
 import { computeWakePlan } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { focusNoScroll, useIsomorphicLayoutEffect } from '../../components/completionPopup';
@@ -25,10 +24,9 @@ import { useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
   formatMentionHandle, formatVisibleAddress, formatVisibleName,
-  prettifyComposerChange, prettifyComposerText, prettifyPlainTextMentions,
+  prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { isAgentReadyToMention, extractMentions } from '../../api/wakePlan';
-import { findBlockIndexAtOffset, replaceBlockInDraft, splitMarkdownBlocks } from '../../lib/liveMarkdownBlocks';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { getThreadMaxPostSeq } from '../../lib/threadSummaryController';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
@@ -72,61 +70,33 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const capsuleRef = useRef<HTMLDivElement | null>(null);
   const composerInnerRef = useRef<HTMLDivElement | null>(null);
   const ghostRef = useRef<GhostWordCompletionBinding | null>(null);
-  const isComposingRef = useRef(false);
-  const pointerDownInCapsuleRef = useRef(false);
-  const pendingLocalCaretRef = useRef<number | null>(null);
-  const sizeStateRef = useRef({ height: -1, val: '', blockIdx: -1 });
-
-  const [activeBlockIndex, setActiveBlockIndex] = useState(0);
-  const [isEditorFocused, setIsEditorFocused] = useState(false);
-  const [composingRawOverride, setComposingRawOverride] = useState<string | null>(null);
+  const sizeStateRef = useRef({ height: -1, val: '' });
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [silentMode, setSilentMode] = useState(false);
 
-  const blocks = useMemo(() => splitMarkdownBlocks(draft), [draft]);
-  const clampedActiveIndex = Math.min(Math.max(0, activeBlockIndex), blocks.length - 1);
-  const activeBlock = blocks[clampedActiveIndex]!;
-  const isDraftEmpty = draft.trim().length === 0;
-  const showActiveBlockAsTextarea = isDraftEmpty || isEditorFocused;
-  const activeTextareaValue = composingRawOverride ?? activeBlock.raw;
-  const isActiveCodeFence = /^\s*(`{3,}|~{3,}|\$\$)/.test(activeTextareaValue);
   const isChainMode = threadFocusSeq !== null;
-
-  const applyActiveBlockText = useCallback(
-    (nextBlockRaw: string, localCursor?: number, restoreCaret = true) => {
-      const { nextDraft, nextGlobalOffset } = replaceBlockInDraft(draft, activeBlock, nextBlockRaw);
-      if (isComposingRef.current) { setComposingRawOverride(nextBlockRaw); actions.setComposerDraft(thread.id, nextDraft); return; }
-      setComposingRawOverride(null);
-      const globalPos = nextGlobalOffset(localCursor ?? nextBlockRaw.length);
-      const nextBlocks = splitMarkdownBlocks(nextDraft);
-      const nextIdx = findBlockIndexAtOffset(nextBlocks, globalPos);
-      setActiveBlockIndex(nextIdx);
-      if (restoreCaret || nextIdx !== clampedActiveIndex) {
-        pendingLocalCaretRef.current = Math.max(0, Math.min(globalPos - nextBlocks[nextIdx]!.start, nextBlocks[nextIdx]!.raw.length));
-      }
-      actions.setComposerDraft(thread.id, nextDraft);
-    },
-    [actions, activeBlock, clampedActiveIndex, draft, thread.id],
-  );
+  const setDraft = useCallback((text: string) => actions.setComposerDraft(thread.id, text), [actions, thread.id]);
 
   const mentionWizardRef = useRef<{ closeReset: () => void } | null>(null);
   const slashWizardRef = useRef<{ closeReset: () => void } | null>(null);
   const onCaretRestored = useCallback(() => { ghostRef.current?.handleSelect(); }, []);
   const beforeOpenWizard = (other: { closeReset: () => void } | null) => {
-    other?.closeReset(); ghostRef.current?.clearGhost(); setAttachOpen(false); setIsEditorFocused(true);
+    other?.closeReset(); ghostRef.current?.clearGhost(); setAttachOpen(false); setPreviewOpen(false);
   };
-  const sharedWizardOpts = { text: activeTextareaValue, onChangeText: applyActiveBlockText, textareaRef, anchorContainerRef: capsuleRef, placement: 'above-container' as const, active: canTalk && !isChainMode, onCaretRestored };
+  const sharedWizardOpts = { text: draft, onChangeText: setDraft, textareaRef, anchorContainerRef: capsuleRef, placement: 'above-container' as const, active: canTalk && !isChainMode, onCaretRestored };
 
   const mentionWizard = useMentionCompletionWizard({ ...sharedWizardOpts, originThread: thread, onBeforeOpen: () => beforeOpenWizard(slashWizardRef.current) });
   const slashWizard = useSlashCommandWizard({ ...sharedWizardOpts, onBeforeOpen: () => beforeOpenWizard(mentionWizardRef.current) });
 
   const ghostCompletion = useGhostWordCompletion({
-    text: activeTextareaValue, viewerScope: viewer, textareaRef,
-    disabled: mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || attachOpen || !showActiveBlockAsTextarea || isChainMode,
-    onApplyText: (nextVal, nextCur) => { applyActiveBlockText(nextVal, nextCur); mentionWizard.scheduleCaret(nextCur); },
+    text: draft, viewerScope: viewer, textareaRef,
+    disabled: mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || attachOpen || previewOpen || isChainMode,
+    onApplyText: setDraft,
+    interceptChange: (value, cursor) => mentionWizard.interceptTextareaChange(value, cursor) || slashWizard.interceptTextareaChange(value, cursor),
   });
 
   useIsomorphicLayoutEffect(() => {
@@ -136,7 +106,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   });
 
   const { centerContainerRef, scrollContainerRef, registerComposerTextarea } = useStudioDom();
-  const capsuleTimer = useSafeTimeout();
   const hasReplyTarget = Boolean(replyTarget);
   const replySeq = replyTarget?.seq;
   const replyQuoteText = replyTarget?.quoteText;
@@ -145,17 +114,12 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const slashOpen = slashWizard.isOpen;
   const closeSlash = slashWizard.closeReset;
 
-  // Layout-thrash-free textarea auto-resize + focus/caret restoration.
+  // Resize without rewriting the value or moving the native selection.
   useIsomorphicLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     const sz = sizeStateRef.current;
-    if (sz.blockIdx !== clampedActiveIndex) { sz.height = -1; sz.val = ''; sz.blockIdx = clampedActiveIndex; }
-    if (!showActiveBlockAsTextarea) {
-      if (sz.height !== 0) { el.style.height = '0px'; sz.height = 0; }
-      return;
-    }
-    const val = activeTextareaValue;
+    const val = draft;
     if (!val.includes('\n') && val.length < 60) {
       if (sz.height !== 32) { el.style.height = '32px'; sz.height = 32; }
       sz.val = val;
@@ -168,23 +132,13 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
         if (nextH !== sz.height || (shrank && sz.height > 32)) { el.style.height = `${nextH}px`; sz.height = nextH; }
       }
     }
-    if (isEditorFocused && typeof document !== 'undefined' && document.activeElement !== el) focusNoScroll(el);
-    if (pendingLocalCaretRef.current !== null) {
-      const pos = Math.max(0, Math.min(pendingLocalCaretRef.current, el.value.length));
-      pendingLocalCaretRef.current = null;
-      if (el.selectionStart !== pos || el.selectionEnd !== pos) {
-        try { el.setSelectionRange(pos, pos); } catch { /* synthetic env */ }
-      }
-    }
-  }, [activeTextareaValue, clampedActiveIndex, isEditorFocused, showActiveBlockAsTextarea]);
+  }, [draft]);
 
   useEffect(() => {
     if ((hasReplyTarget || pendingQuotes.length > 0) && canTalk) {
-      setIsEditorFocused(true);
-      setActiveBlockIndex(Math.max(0, blocks.length - 1));
       focusNoScroll(textareaRef.current);
     }
-  }, [hasReplyTarget, replySeq, replyQuoteText, pendingQuotes.length, canTalk, blocks.length]);
+  }, [hasReplyTarget, replySeq, replyQuoteText, pendingQuotes.length, canTalk]);
 
   useEffect(() => {
     if (!attachOpen && !mentionOpen && !slashOpen) return undefined;
@@ -337,31 +291,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const replySnippet = extractPlainSnippet(replySnippetSource, 78);
   const formatQuoteItemBlock = (q: ComposerQuoteItem) => formatStructuredQuoteBlock(q, ({ author, seq }) => t('quoteBlockHeader', { author, seq }));
 
-  const handleDraftChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
-    const rawVal = e.target.value, rawCursor = e.target.selectionStart ?? rawVal.length;
-    if (isComposingRef.current) { setComposingRawOverride(rawVal); actions.setComposerDraft(thread.id, replaceBlockInDraft(draft, activeBlock, rawVal).nextDraft); return; }
-    if (mentionWizard.interceptTextareaChange(rawVal, rawCursor) || slashWizard.interceptTextareaChange(rawVal, rawCursor)) return;
-    const settled = ghostCompletion.preprocessChange(rawVal, rawCursor);
-    const prettified = prettifyComposerChange(settled.value, settled.cursor);
-    const transformed = prettified.value !== rawVal || prettified.cursor !== rawCursor;
-    applyActiveBlockText(prettified.value, prettified.cursor, transformed);
-  };
-
-  const activateBlock = (idx: number, placeAt: 'start' | 'end' = 'end') => {
-    const safeIdx = Math.max(0, Math.min(idx, blocks.length - 1));
-    ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
-    setComposingRawOverride(null); setActiveBlockIndex(safeIdx); setIsEditorFocused(true);
-    pendingLocalCaretRef.current = placeAt === 'start' ? 0 : blocks[safeIdx]!.raw.length;
-  };
-
-  const handleTextareaBlur = (e: FocusEvent<HTMLTextAreaElement>) => {
-    ghostCompletion.handleBlur();
-    if (pointerDownInCapsuleRef.current) return;
-    const next = e.relatedTarget as Node | null;
-    if ((next && capsuleRef.current?.contains(next)) || mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease) return;
-    setComposingRawOverride(null); setIsEditorFocused(false);
-  };
-
   const handleAttachWorkspaceFile = async (wf: WorkspaceFile) => {
     if (uploadingFiles) return;
     setAttachOpen(false);
@@ -404,7 +333,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     if (!canSubmit || uploadingFiles || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     if (!actions.submitPost(thread.id, { silent: forceSilent || silentMode })) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
-    setComposingRawOverride(null); setActiveBlockIndex(0); setAttachOpen(false);
+    setPreviewOpen(false); setAttachOpen(false);
     if (typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
         const scroller = scrollContainerRef.current;
@@ -416,35 +345,15 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e) || ghostCompletion.handleKeyDown(e)) return;
+    if (ghostCompletion.handleKeyDown(e) || mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e)) return;
     if (e.altKey && e.key === 'Enter') { e.preventDefault(); if (canSubmit) handleSubmit(true); else setSilentMode((v) => !v); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(false); return; }
-    const el = e.currentTarget, selStart = el.selectionStart ?? 0, selEnd = el.selectionEnd ?? selStart;
-    if (!isComposingRef.current && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
-      if (e.key === 'Backspace' && selStart === 0 && selEnd === 0 && clampedActiveIndex > 0 && activeBlock.start > 0) {
-        e.preventDefault(); ghostCompletion.clearGhost();
-        const deleteAt = activeBlock.start - 1;
-        const nextDraft = draft.slice(0, deleteAt) + draft.slice(activeBlock.start);
-        const nextBlocks = splitMarkdownBlocks(nextDraft);
-        const nextIdx = findBlockIndexAtOffset(nextBlocks, deleteAt);
-        setActiveBlockIndex(nextIdx);
-        pendingLocalCaretRef.current = Math.max(0, deleteAt - nextBlocks[nextIdx]!.start);
-        actions.setComposerDraft(thread.id, nextDraft);
-        return;
-      }
-      if (e.key === 'ArrowUp' && selStart === selEnd && clampedActiveIndex > 0 && !activeTextareaValue.slice(0, selStart).includes('\n')) {
-        e.preventDefault(); activateBlock(clampedActiveIndex - 1, 'end'); return;
-      }
-      if (e.key === 'ArrowDown' && selStart === selEnd && clampedActiveIndex < blocks.length - 1 && !activeTextareaValue.slice(selStart).includes('\n')) {
-        e.preventDefault(); activateBlock(clampedActiveIndex + 1, 'start'); return;
-      }
-    }
     if (e.key === 'Escape') {
       if (attachOpen) { e.preventDefault(); setAttachOpen(false); }
       else if (replyTarget) { e.preventDefault(); actions.setReplyTarget(thread.id, null); }
       else if (pendingQuotes.length > 0) { e.preventDefault(); actions.clearComposerQuotes(thread.id); }
       else if (silentMode) { e.preventDefault(); setSilentMode(false); }
-      else if (!isDraftEmpty && isEditorFocused) { e.preventDefault(); el.blur(); setIsEditorFocused(false); }
+      else if (draft.trim()) { e.preventDefault(); e.currentTarget.blur(); }
     }
   };
 
@@ -452,8 +361,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     setAttachOpen(false);
     const [target, other] = which === 'mention' ? [mentionWizard, slashWizard] : [slashWizard, mentionWizard];
     other.closeReset();
-    if (!showActiveBlockAsTextarea) { activateBlock(blocks.length - 1, 'end'); window.requestAnimationFrame(() => target.toggleAtCursor()); }
-    else target.toggleAtCursor();
+    target.toggleAtCursor();
   };
 
   const renderWhisperWakeTag = (entry: WakeEntry, kind: 'wake' | 'notify') => {
@@ -488,12 +396,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       : pendingQuotes.length > 1 ? t('composerPlaceholderQuotesMany', { count: pendingQuotes.length })
         : replyTarget ? t('composerPlaceholderReply', { name: formatVisibleName(replyTarget.author), seq: replyTarget.seq })
           : t('composerPlaceholderDirect', { iid: thread.iid });
-  const handleFocus = () => { if (!isEditorFocused) setIsEditorFocused(true); ghostCompletion.handleFocus(); };
-  const baseTextareaProps = {
-    ref: attachTextareaRef, 'data-composer-input': 'true', rows: 1, 'aria-label': placeholderText,
-    value: activeTextareaValue, onChange: handleDraftChange, onKeyDown: handleKeyDown, onFocus: handleFocus, onBlur: handleTextareaBlur,
-  };
-
   return (
     <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}`}>
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
@@ -561,13 +463,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
           <div className="dl-row">
             <div className="dl-avatar-col"><Avatar address={viewer} size="sm" disablePopover /></div>
             <div className="dl-main-col">
-              <div
-                ref={capsuleRef} className="sc-capsule"
-                onMouseDownCapture={() => {
-                  pointerDownInCapsuleRef.current = true;
-                  capsuleTimer.schedule(() => { pointerDownInCapsuleRef.current = false; }, 0);
-                }}
-              >
+              <div ref={capsuleRef} className="sc-capsule">
                 <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="reply-completion" />
                 <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="reply-slash" />
 
@@ -584,60 +480,26 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                   </div>
                 )}
 
-                <div className={`cb-composer-input-row${blocks.length > 1 || draft.includes('\n') ? ' is-multiline' : ''}`}>
-                  <div className="gl-editor-body" onClick={(e) => { if (e.target === e.currentTarget && !showActiveBlockAsTextarea) activateBlock(blocks.length - 1, 'end'); }}>
-                    {blocks.map((blk) => {
-                      if (showActiveBlockAsTextarea && blk.index === clampedActiveIndex) {
-                        return (
-                          <div key="active-editor-block" className="cb-live-active-block">
-                            <GhostMirrorOverlay
-                              text={activeTextareaValue} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix}
-                              mirrorRef={ghostCompletion.mirrorRef}
-                              className={`cb-composer-ghost-mirror${isActiveCodeFence ? ' is-code-fence' : ''}`}
-                              testId="reply-composer-ghost"
-                            />
-                            <textarea
-                              {...baseTextareaProps}
-                              className={`cb-composer-textarea${isActiveCodeFence ? ' is-code-fence' : ''}`}
-                              onMouseDown={() => { if (mentionWizard.isOpen) mentionWizard.closeReset(); if (slashWizard.isOpen) slashWizard.closeReset(); }}
-                              onSelect={ghostCompletion.handleSelect} onScroll={ghostCompletion.handleScroll}
-                              onCompositionStart={() => { isComposingRef.current = true; ghostCompletion.handleCompositionStart(); }}
-                              onCompositionEnd={(e) => {
-                                isComposingRef.current = false; ghostCompletion.handleCompositionEnd();
-                                const val = e.currentTarget.value;
-                                const prettified = prettifyComposerChange(val, e.currentTarget.selectionStart ?? val.length);
-                                applyActiveBlockText(prettified.value, prettified.cursor);
-                              }}
-                              placeholder={blk.index === 0 && blocks.length === 1 ? placeholderText : ''}
-                            />
-                          </div>
-                        );
-                      }
-                      if (!blk.raw.trim()) return null;
-                      return (
-                        <div
-                          key={`md-block-${blk.index}-${blk.start}`} className="cb-live-md-block" data-live-md-block={blk.index}
-                          onClick={(e) => {
-                            if ((e.target as HTMLElement | null)?.closest('a, button')) return;
-                            if (typeof window !== 'undefined' && (window.getSelection()?.toString().length ?? 0) > 0) return;
-                            activateBlock(blk.index, 'end');
-                          }}
-                        >
-                          <MarkdownBody
-                            text={blk.raw} attachments={attachments} mode="streaming"
-                            onOpenFile={(path) => actions.openAttachmentInEditor(thread.id, path)}
-                            onJumpSeq={(seq) => actions.setThreadFocusSeq(seq)}
-                            onOpenChain={(seq) => actions.setThreadFocusSeq(seq)}
-                            openChainLabel={t('viewChain')}
-                          />
-                        </div>
-                      );
-                    })}
-                    {!showActiveBlockAsTextarea && (
-                      <div className="cb-live-active-block is-dormant">
-                        <textarea {...baseTextareaProps} className="cb-composer-textarea" />
-                      </div>
-                    )}
+                {previewOpen && (
+                  <div className="cb-composer-preview" role="region" aria-label={t('tabPreview')} tabIndex={0}>
+                    <MarkdownBody text={draft} attachments={attachments} mode="static" />
+                  </div>
+                )}
+                <div className={`cb-composer-input-row${draft.includes('\n') ? ' is-multiline' : ''}`}>
+                  <div className="gl-editor-body">
+                    <GhostMirrorOverlay
+                      text={draft} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix}
+                      mirrorRef={ghostCompletion.mirrorRef} className="cb-composer-ghost-mirror" testId="reply-composer-ghost"
+                    />
+                    <textarea
+                      ref={attachTextareaRef} data-composer-input="true" rows={1} className="cb-composer-textarea"
+                      aria-label={placeholderText} placeholder={placeholderText} value={draft}
+                      onChange={ghostCompletion.handleChange} onKeyDown={handleKeyDown}
+                      onFocus={() => { setPreviewOpen(false); ghostCompletion.handleFocus(); }}
+                      onBlur={ghostCompletion.handleBlur} onSelect={ghostCompletion.handleSelect} onScroll={ghostCompletion.handleScroll}
+                      onCompositionStart={ghostCompletion.handleCompositionStart} onCompositionEnd={ghostCompletion.handleCompositionEnd}
+                      onMouseDown={() => { if (mentionOpen) closeMention(); if (slashOpen) closeSlash(); }}
+                    />
                   </div>
 
                   <div className="cb-composer-tools">
@@ -688,6 +550,10 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                         <AttachmentIcon size={16} />
                       </IconButton>
                     )}
+                    <IconButton kind={previewOpen ? 'tertiary' : 'ghost'} size="sm" label={t('togglePreviewTitle')}
+                      disabled={!draft.trim()} aria-pressed={previewOpen} onClick={() => setPreviewOpen((open) => !open)}>
+                      <View size={16} />
+                    </IconButton>
                     <IconButton kind={silentMode ? 'tertiary' : 'ghost'} size="sm" label={t('silentModeTitle')} aria-pressed={silentMode} onClick={() => setSilentMode((v) => !v)}><NotificationOff size={16} /></IconButton>
                     <Button kind="primary" size="sm" renderIcon={SendAlt} disabled={!canSubmit || uploadingFiles} onClick={() => handleSubmit(false)}>{t('sendMessage')}</Button>
                   </div>

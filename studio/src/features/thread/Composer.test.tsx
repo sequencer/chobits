@@ -1,0 +1,131 @@
+// @vitest-environment happy-dom
+import '../../lib/carbonSetup';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, expect, it, vi } from 'vitest';
+import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
+import * as api from '../../api/httpClient';
+import { useStudioChannelSelector } from '../../api/studioContext';
+import { StudioProvider } from '../../api/studioStore';
+import { I18nProvider } from '../../i18n';
+import { Composer } from './Composer';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const thread = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
+
+function Draft() {
+  return <output>{useStudioChannelSelector('draft', (s) => s.composerDraftByThread[thread.id])}</output>;
+}
+
+const container = document.body.appendChild(document.createElement('div'));
+let root: ReturnType<typeof createRoot>;
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  vi.restoreAllMocks();
+});
+
+async function mount() {
+  const predict = vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: 'p', confidence: 1 });
+  root = createRoot(container);
+  await act(async () => root.render(
+    <I18nProvider>
+      <StudioProvider initialBootstrap={{
+        viewer: 'alice@laptop', identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread],
+      }}>
+        <Composer thread={thread} />
+        <Draft />
+      </StudioProvider>
+    </I18nProvider>,
+  ));
+  const el = container.querySelector<HTMLTextAreaElement>('[data-composer-input]')!;
+  await act(async () => el.focus());
+  const dispatch = async (event: Event) => {
+    await act(async () => { el.dispatchEvent(event); });
+    return event;
+  };
+  const input = async (value: string, start = value.length, end = start, init: InputEventInit = {}) => {
+    // Simulate a native edit, bypassing React's controlled-value tracker.
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(el, value);
+    el.setSelectionRange(start, end);
+    await dispatch(new InputEvent('input', { bubbles: true, inputType: 'insertText', ...init }));
+  };
+  return { el, input, dispatch, predict, draft: () => container.querySelector('output')!.textContent };
+}
+
+it('preserves native caret and range without replaying a stale draft', async () => {
+  const { el, input, draft } = await mount();
+  await input('abcd');
+  await input('abncd', 3);
+  expect(el.selectionStart).toBe(3);
+  await input('abnicd', 2, 4);
+  expect([el.selectionStart, el.selectionEnd]).toEqual([2, 4]);
+  expect(draft()).toBe('abnicd');
+});
+
+it('keeps IME updates in one textarea across Markdown boundaries and previews only on request', async () => {
+  const { el, input, dispatch, predict, draft } = await mount();
+  const prefix = 'line\n# ';
+  await input(prefix);
+  await dispatch(new Event('compositionstart', { bubbles: true }));
+  for (const value of ['n', 'ni', '你']) {
+    await input(prefix + value);
+    expect(draft()).toBe(prefix + value);
+    expect(el.value).toBe(prefix + value);
+  }
+  expect(predict).not.toHaveBeenCalled();
+  await dispatch(new Event('compositionend', { bubbles: true }));
+  expect(draft()).toBe(prefix + '你');
+  await act(async () => el.blur());
+  expect(container.querySelector('.cb-composer-preview')).toBeNull();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="切换 Markdown 预览"]')!.click());
+  expect(container.querySelector('.cb-composer-preview h1')?.textContent).toContain('你');
+  await act(async () => el.focus());
+  expect(container.querySelector('.cb-composer-preview')).toBeNull();
+  expect(container.querySelector('[data-composer-input]')).toBe(el);
+  expect(el.value).toBe(prefix + '你');
+});
+
+it('honors native composition signals even without compositionstart and resumes on the next ordinary edit', async () => {
+  const { el, input, dispatch, predict, draft } = await mount();
+  await input('ni', 2, 2, { isComposing: true });
+  expect(predict).not.toHaveBeenCalled();
+  const marked = '@alice@local~af17423b-5499-86f2-b35c-80ee61dd2617';
+  await input(marked, 0, marked.length, { inputType: 'insertCompositionText' });
+  expect(draft()).toBe(marked);
+  expect([el.selectionStart, el.selectionEnd]).toEqual([0, marked.length]);
+  const enter = await dispatch(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+  expect(enter.defaultPrevented).toBe(false);
+  expect(draft()).toBe(marked);
+  await input('hel');
+  expect(predict).toHaveBeenCalledWith({ before: '', prefix: 'hel' });
+});
+
+it('leaves IME confirmation keys alone and accepts explicit desktop completion once', async () => {
+  const { el, input, dispatch, draft } = await mount();
+  await input('hel');
+  expect(container.querySelector('.cb-ghost-mirror-suffix')?.textContent).toBe('p');
+  const key = (keyCode: number) => new KeyboardEvent('keydown', { key: 'ArrowRight', keyCode, bubbles: true, cancelable: true });
+  expect((await dispatch(key(229))).defaultPrevented).toBe(false);
+  expect(draft()).toBe('hel');
+  expect((await dispatch(key(39))).defaultPrevented).toBe(true);
+  expect(draft()).toBe('help');
+  expect(el.selectionStart).toBe(4);
+});
+
+it('ignores a prediction that arrives while the IME owns the selection', async () => {
+  const { el, input, dispatch, predict, draft } = await mount();
+  let resolvePrediction!: (result: api.PredictWordCompleteResponse) => void;
+  predict.mockReturnValueOnce(new Promise((resolve) => { resolvePrediction = resolve; }));
+  await input('ni');
+  expect(predict).toHaveBeenCalledOnce();
+  await dispatch(new Event('compositionstart', { bubbles: true }));
+  await input('nihao', 0, 5, { isComposing: true });
+  await act(async () => resolvePrediction({ suffix: 'ght', confidence: 1 }));
+  expect(container.querySelector('.cb-ghost-mirror-suffix')).toBeNull();
+  const tab = await dispatch(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  expect(tab.defaultPrevented).toBe(false);
+  expect([el.selectionStart, el.selectionEnd]).toEqual([0, 5]);
+  expect(draft()).toBe('nihao');
+});

@@ -30,7 +30,7 @@
 
 @mixin compact-composer {
   .cb-composer-input-row { flex-direction: column; align-items: stretch; gap: $spacing-02; padding: $spacing-03; }
-  .cb-composer-tools { justify-content: flex-end; flex-wrap: wrap; }
+  .cb-composer-tools { justify-content: flex-end; flex-wrap: wrap; gap: 0; }
   .cb-whisper-hint { display: none; }
 }
 
@@ -830,28 +830,12 @@
 
 .gl-editor-body { @include col($spacing-02); position: relative; flex: 1; min-width: 0; max-height: 18rem; overflow: hidden auto; }
 
-.cb-live-active-block {
-  position: relative;
-  display: flex;
-  width: 100%;
-  flex-shrink: 0;
-  &.is-dormant {
-    height: 0;
-    overflow: hidden;
-    opacity: 0;
-    pointer-events: none;
-    .cb-composer-textarea { min-height: 0; height: 0; padding: 0; }
-  }
-}
-
-.cb-live-md-block {
-  padding: $spacing-01 $spacing-02;
-  border-left: 2px solid transparent;
-  cursor: text;
-  transition: background-color $duration-fast-01 motion(standard, productive), border-color $duration-fast-01 motion(standard, productive);
-  &:hover { background: var(--cds-layer-hover-01); border-left-color: var(--cds-border-subtle-01); }
-  [data-streamdown='code-block'] { margin: $spacing-02 0; }
-  [data-streamdown='code-block-actions'] { display: none; }
+.cb-composer-preview {
+  padding: $spacing-04;
+  max-block-size: min(13rem, calc(var(--cb-vvh, 100dvh) / 4));
+  overflow: auto;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  &:focus-visible { @include focus-ring; }
 }
 
 .cb-composer-textarea {
@@ -859,7 +843,8 @@
   z-index: 1;
   width: 100%;
   min-height: 2rem;
-  max-height: 13rem;
+  // The software keyboard may shrink only the visual viewport.
+  max-height: min(13rem, calc(var(--cb-vvh, 100dvh) / 4));
   padding: $spacing-02 0;
   border: none;
   background: transparent;
@@ -872,12 +857,6 @@
   resize: none;
   outline: none;
   &::placeholder { color: var(--cds-text-placeholder); }
-}
-
-.cb-composer-textarea.is-code-fence, .cb-composer-ghost-mirror.is-code-fence {
-  font-family: var(--mono);
-  @include type.type-style('code-02');
-  line-height: 1.55;
 }
 
 .cb-ghost-mirror {
@@ -919,10 +898,8 @@
 @media (max-width: 41.99rem) {
   .dl-composer-wrap .dl-row > .dl-avatar-col { display: none; }
   @include compact-composer;
-  // Keep the input at 16px to avoid focus zoom on iOS, including in code blocks.
-  .cb-live-active-block {
-    .cb-composer-textarea, .cb-composer-ghost-mirror { @include type.type-style('body-02'); }
-  }
+  // Keep the input at 16px to avoid focus zoom on iOS.
+  .cb-composer-textarea, .cb-composer-ghost-mirror { @include type.type-style('body-02'); }
   .dl-stream.is-central-chain { padding: $spacing-05 $spacing-04 6.5rem; }
   .cb-chain-exit-dock { right: $spacing-04; bottom: calc(#{$spacing-04} + env(safe-area-inset-bottom, 0px)); }
   .cb-chain-exit-btn { min-width: auto; block-size: auto; min-block-size: 2.75rem; padding-block: $spacing-03; padding-inline: $spacing-04 $spacing-08; }
@@ -932,7 +909,7 @@
   .cb-composer-inner { padding-top: $spacing-02; padding-bottom: calc(#{$spacing-02} + env(safe-area-inset-bottom, 0px)); }
   .cb-composer-input-row { padding: $spacing-02 $spacing-03; gap: $spacing-01; }
   .gl-editor-body { max-height: 6.5rem; }
-  .cb-composer-textarea { max-height: 5rem; padding: $spacing-01 0; }
+  .cb-composer-textarea { max-height: min(5rem, calc(var(--cb-vvh, 100dvh) / 4)); padding: $spacing-01 0; }
   .cb-composer-ghost-mirror { padding: $spacing-01 0; }
 }
 
