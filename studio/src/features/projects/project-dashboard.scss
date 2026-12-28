@@ -33,24 +33,24 @@
     border-block-end: 1px solid var(--cds-border-subtle-01);
   }
   .cb-project-panel { padding: $spacing-05 0 $spacing-08; }
-  .cb-project-panel:has(> .cb-project-overview) {
-    container: overview / size;
-    flex: 1 1 0;
-    min-block-size: 0;
-    padding-block: $spacing-05;
-  }
-  &:has(.cb-project-overview) > .cb-project-header {
-    max-block-size: 36%;
-    overflow-y: auto;
+  @media (width > 540px) {
+    .cb-project-panel:has(> .cb-project-overview) {
+      container: overview / size;
+      flex: 1 1 0;
+      min-block-size: 0;
+      padding-block: $spacing-05;
+    }
+    &:has(.cb-project-overview) > .cb-project-header {
+      max-block-size: 36%;
+      overflow-y: auto;
+      @media (height < 30rem) { max-block-size: $spacing-09; }
+    }
   }
   @media (max-height: 40rem) {
     .c4p--page-header__content { padding-block-start: $spacing-03; }
     .c4p--page-header__content__title-wrapper { margin-block-end: $spacing-03; }
     .cb-page-header-subtitle { padding-block-end: $spacing-03; }
     .cb-project-panel:has(> .cb-project-overview) { padding-block: $spacing-03; }
-  }
-  @media (height < 30rem) {
-    &:has(.cb-project-overview) > .cb-project-header { max-block-size: $spacing-09; }
   }
   .cb-project-grid {
     padding-inline: 0;
@@ -87,35 +87,36 @@
 
 .cb-project-browser { gap: $spacing-03; }
 
-// Divide the space left by the project header and tabs, independent of row counts.
-.cb-project-overview {
-  block-size: 100%;
-  grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
-  align-items: stretch;
-
-  .cb-project-grid, .cb-project-columns {
-    grid-template-rows: minmax(0, 1fr);
-    min-block-size: 0;
-    align-items: stretch;
-  }
-  .cb-project-grid > * { min-block-size: 0; }
-  .cb-project-columns { block-size: 100%; }
-  .cb-project-columns:has(.cb-project-shortcuts) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .cb-project-section {
-    display: flex;
-    flex-direction: column;
+// Only wider screens divide the available height between independently scrolling feeds.
+@media (width > 540px) {
+  .cb-project-overview {
     block-size: 100%;
-    min-block-size: 0;
-  }
-  .cb-project-section-heading { flex: none; }
-  .cb-project-list, .cb-project-empty {
-    flex: 1;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    min-block-size: 0;
-    &:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: -2px; }
+    grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
+    align-items: stretch;
+
+    .cb-project-grid, .cb-project-columns {
+      grid-template-rows: minmax(0, 1fr);
+      min-block-size: 0;
+      align-items: stretch;
+    }
+    .cb-project-grid > * { min-block-size: 0; }
+    .cb-project-columns { block-size: 100%; }
+    .cb-project-columns:has(.cb-project-shortcuts) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .cb-project-section {
+      display: flex;
+      flex-direction: column;
+      block-size: 100%;
+      min-block-size: 0;
+    }
+    .cb-project-section-heading { flex: none; }
+    .cb-project-list, .cb-project-empty {
+      flex: 1;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      min-block-size: 0;
+    }
   }
 }
 
@@ -204,6 +205,16 @@
     grid-template-rows: auto 1fr;
     .cb-project-members { grid-area: 1 / 1 / 3 / 2; }
   }
+}
+
+// On phones the square action grid determines the height of the shortcut row.
+@media (width <= 540px) {
+  .cb-project-shortcuts {
+    container-type: inline-size;
+    grid-row: 1;
+    gap: $spacing-03;
+  }
+  .cb-project-actions { inline-size: 100%; }
 }
 
 @container overview (width < 30rem) or ((width < 40rem) and (height >= 18rem)) {
@@ -314,6 +325,7 @@
   list-style: none;
   padding: 0;
   margin: 0;
+  &:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: -2px; }
   > li { border-block-start: 1px solid var(--cds-border-subtle-01); }
 }
 
