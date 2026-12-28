@@ -529,7 +529,6 @@ class LiveSite:
         env.update(
             {
                 "HOME": str(worker_home),
-                "CHOBITS_BWRAP_BIN": shutil.which("bwrap") or "auto",
                 "CHOBITS_WORKER_TOKEN": self.worker_token,
                 "CHOBITS_WORKER_ID": worker_id,
                 "CHOBITS_HARNESS_NAME": harness_name,

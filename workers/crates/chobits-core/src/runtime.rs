@@ -8,16 +8,10 @@ use crate::checkpoint::{
     AbortCallback, AttemptCheckpointer, CheckpointerOptions, FatalCallback, SteerSecretSink,
 };
 use crate::client::WorkerApi;
-use crate::config::{
-    WorkerConfig, resolve_accounts_root, resolve_effective_permission, resolve_turn_workspace,
-    resolve_workspaces_root,
-};
+use crate::config::{WorkerConfig, resolve_effective_permission, resolve_turn_workspace};
 use crate::prompt::{BtwRequest, build_btw_prompt, build_turn_prompt, parse_btw_request};
 use crate::pty::{PtySession, ScreenSnapshot};
-use crate::sandbox::{
-    ProcessSpawner, build_sandboxed_command_for_slot_with_bridge, get_default_spawner,
-    scrub_child_environment,
-};
+use crate::sandbox::{ProcessSpawner, get_default_spawner, scrub_child_environment};
 use crate::types::{
     BatchBalanceReportRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent,
     DEFAULT_WAIT_MS, HarnessBinding, HarnessModelSpec, ParsedAddress,
@@ -332,27 +326,11 @@ impl TurnContext {
         active_slot_home: Option<&Path>,
         agent_bridge_dir: Option<&Path>,
     ) -> Result<Vec<String>, WorkerError> {
-        let perm = if self.is_btw_fallback {
-            "read-only"
-        } else {
-            self.effective_permission.as_str()
-        };
-        let ws_root = resolve_workspaces_root(&self.config);
-        let accounts_root = resolve_accounts_root(&self.config);
-        let state_dir = self.config.state_dir.as_deref().map(Path::new);
-        build_sandboxed_command_for_slot_with_bridge(
+        self.config.harness_command(
             cmd,
-            perm,
-            &self.working_dir,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
+            Some(&self.working_dir),
             active_slot_home,
             agent_bridge_dir,
-            self.config.bwrap_bin.as_deref(),
-            &self.config.sandbox_mask_paths,
-            &self.config.harness_state_dirs,
-            Some(&self.config.working_dir),
         )
     }
 

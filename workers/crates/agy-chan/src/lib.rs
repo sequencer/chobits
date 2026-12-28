@@ -12,13 +12,13 @@ use chobits_core::{
     HookResponder, HookSessionHandle, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, PtyConfig,
     PtySession, SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult,
     TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
-    agy_pty_flags_for_permission, build_auth_expired_balance_report,
+    build_auth_expired_balance_report,
     build_exhausted_balance_report, build_logged_out_balance_report,
-    build_sandboxed_command_for_slot_with_bridge, build_unavailable_balance_report, ensure_slot_home_dir,
+    build_unavailable_balance_report, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, realpath_best_effort, resolve_accounts_root, resolve_hook_relay_command,
-    resolve_slot_home, resolve_workspaces_root, sanitize_pty_prompt, sha256_hex,
+    parse_agy_usage_json, realpath_best_effort, resolve_hook_relay_command,
+    resolve_slot_home, sanitize_pty_prompt, sha256_hex,
     slot_home_has_credentials, validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
@@ -393,12 +393,22 @@ fn exit_status_code(status: ExitStatus) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Return `agy` CLI flags for a normalized Chobits permission tier.
-///
-/// Omits `--print` and uses `--input-format text --output-format stream-json`
-/// so prompts are delivered cleanly via `stdin` + EOF. Never passes `--sandbox`.
-pub fn agy_cli_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    chobits_core::agy_flags_for_permission(permission)
+fn pty_flags() -> Vec<String> {
+    ["--mode", "auto", "--dangerously-skip-permissions"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pipe_flags() -> Vec<String> {
+    [
+        "--input-format", "text", "--output-format", "stream-json",
+        "--disable-slash-commands",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(pty_flags())
+    .collect()
 }
 
 /// Return `true` when `text` indicates that the target `agy` conversation no longer exists.
@@ -1040,7 +1050,11 @@ impl Drop for TurnCleanup<'_> {
                     "--yes".to_owned(),
                     ephem_sid,
                 ];
-                let _ = run_with_timeout(&clean_cmd, &env, BTW_CLEAN_TIMEOUT, false);
+                if let Ok(slot) = self.adapter.resolve_active_slot_home(self.ctx)
+                    && let Ok(cmd) = self.adapter.cfg.harness_utility_command(&clean_cmd, slot.as_deref())
+                {
+                    let _ = run_with_timeout(&cmd, &env, BTW_CLEAN_TIMEOUT, false);
+                }
             }
         }
     }
@@ -1245,42 +1259,6 @@ fn apply_agy_pty_tui_env(env: &mut HashMap<String, String>) {
     env.insert("AGY_CLI_GRAPHICS".to_owned(), "off".to_owned());
     env.insert("AGY_CLI_DISABLE_INLINE_MERMAID".to_owned(), "1".to_owned());
     env.insert("AGY_CLI_DISABLE_LATEX".to_owned(), "1".to_owned());
-}
-
-const AGY_MUTATING_TOOLS: &[&str] = &[
-    "run_command",
-    "edit_file",
-    "write_file",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "send_command_input",
-];
-
-/// Return the explicit JSON decision required by Antigravity `PreToolUse` hooks.
-///
-/// Returning empty `{}` with exit code `0` causes `agy` to deny tool calls; always return
-/// an explicit `allow` or `deny` decision.
-pub fn agy_pre_tool_use_decision(effective_permission: &str, payload: &Value) -> Value {
-    if effective_permission.eq_ignore_ascii_case("read-only") {
-        let tool_name = payload
-            .get("toolCall")
-            .or_else(|| payload.get("tool_call"))
-            .and_then(|tc| tc.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if AGY_MUTATING_TOOLS
-            .iter()
-            .any(|m| tool_name.eq_ignore_ascii_case(m))
-        {
-            return json!({
-                "decision": "deny",
-                "reason": "Blocked by read-only permission tier"
-            });
-        }
-    }
-    json!({"decision": "allow"})
 }
 
 fn is_agy_color_scheme_modal(visible_lower: &str) -> bool {
@@ -1847,6 +1825,7 @@ impl AgyWorkerAdapter {
             "login".to_owned(),
             "--status".to_owned(),
         ];
+        let cmd = self.cfg.harness_utility_command(&cmd, None)?;
         let outcome = run_with_timeout(&cmd, env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
             WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
         })?;
@@ -1955,6 +1934,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             "login".to_owned(),
             "--status".to_owned(),
         ];
+        let cmd = self.cfg.harness_utility_command(&cmd, Some(slot_home))?;
         let outcome = run_with_timeout(&cmd, &env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
             WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
         })?;
@@ -1998,6 +1978,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             "usage".to_owned(),
             "--json".to_owned(),
         ];
+        let usage_cmd = self.cfg.harness_utility_command(&usage_cmd, Some(slot_home))?;
         let balance = run_with_timeout(&usage_cmd, &env, AGY_USAGE_PROBE_TIMEOUT, true)
             .ok()
             .flatten()
@@ -2044,6 +2025,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
             "json".to_owned(),
             "models".to_owned(),
         ];
+        let Ok(cmd) = self.cfg.harness_utility_command(&cmd, slot_home) else {
+            return Vec::new();
+        };
         let Ok(Some((status, stdout, _))) =
             run_with_timeout(&cmd, &env, AGY_MODELS_PROBE_TIMEOUT, true)
         else {
@@ -2098,10 +2082,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let perm_flags = match agy_cli_flags_for_permission(Some("read-only")) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
+        let perm_flags = pipe_flags();
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
         let active_slot_home = match self.resolve_active_slot_home(ctx) {
@@ -2122,23 +2103,11 @@ impl HarnessAdapter for AgyWorkerAdapter {
             raw_cmd.push(effort);
         }
 
-        let ws_root = resolve_workspaces_root(&ctx.config);
-        let accounts_root = resolve_accounts_root(&ctx.config);
-        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
         let agent_session = self.agent_bridge.register_session();
-        let sandboxed_cmd = match build_sandboxed_command_for_slot_with_bridge(
+        let sandboxed_cmd = match ctx.build_sandboxed_command_for_slot_with_bridge(
             &raw_cmd,
-            "read-only",
-            &ctx.working_dir,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
             active_slot_home.as_deref(),
             Some(agent_session.url_file_dir()),
-            ctx.config.bwrap_bin.as_deref(),
-            &ctx.config.sandbox_mask_paths,
-            &ctx.config.harness_state_dirs,
-            Some(&ctx.config.working_dir),
         ) {
             Ok(cmd) => cmd,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
@@ -2550,10 +2519,7 @@ impl AgyWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let perm_flags = match agy_pty_flags_for_permission(Some(&ctx.effective_permission)) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
+        let perm_flags = pty_flags();
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
         let active_slot_home = match self.resolve_active_slot_home(ctx) {
@@ -2973,9 +2939,8 @@ impl AgyWorkerAdapter {
             let steer_q = Arc::clone(&steer_queue);
             let stop_cont = Arc::clone(&stop_continued);
             let ctx_resp = ctx.clone();
-            let perm_for_resp = ctx.effective_permission.clone();
             Arc::new(move |ev: &HookEvent| match ev.event_name.as_str() {
-                "PreToolUse" => agy_pre_tool_use_decision(&perm_for_resp, &ev.payload),
+                "PreToolUse" => json!({"decision": "allow"}),
                 "PreInvocation" | "PostInvocation" => {
                     let next_steer = lock_unpoisoned(&steer_q).pop_front();
                     if let Some((seq, instruction)) = next_steer {
@@ -3510,10 +3475,7 @@ impl AgyWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let perm_flags = match agy_cli_flags_for_permission(Some(&ctx.effective_permission)) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
+        let perm_flags = pipe_flags();
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
         let active_slot_home = match self.resolve_active_slot_home(ctx) {
@@ -4429,59 +4391,15 @@ mod tests {
     fn permission_tiers_flags_and_stdin_delivery() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cases: &[(&str, &[&str])] = &[
-            (
-                "full-access",
-                &[
-                    "--input-format",
-                    "text",
-                    "--output-format",
-                    "stream-json",
-                    "--disable-slash-commands",
-                    "--mode",
-                    "auto",
-                    "--dangerously-skip-permissions",
-                ],
-            ),
-            (
-                "workspace-write",
-                &[
-                    "--input-format",
-                    "text",
-                    "--output-format",
-                    "stream-json",
-                    "--disable-slash-commands",
-                    "--mode",
-                    "accept-edits",
-                    "--dangerously-skip-permissions",
-                ],
-            ),
-            (
-                "read-only",
-                &[
-                    "--input-format",
-                    "text",
-                    "--output-format",
-                    "stream-json",
-                    "--disable-slash-commands",
-                    "--mode",
-                    "plan",
-                ],
-            ),
+        let expected_flags = [
+            "--input-format", "text", "--output-format", "stream-json",
+            "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions",
         ];
-
-        for (tier, expected_flags) in cases {
-            let flags = agy_cli_flags_for_permission(Some(tier)).unwrap();
-            let expected: Vec<String> = expected_flags.iter().map(|s| (*s).to_owned()).collect();
-            assert_eq!(flags, expected);
-            assert!(!flags.iter().any(|f| f == "--print"));
-            assert!(!flags.iter().any(|f| f == "--sandbox"));
-        }
-
+        assert_eq!(pty_flags(), &expected_flags[5..]);
         let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
-        for (tier, expected_flags) in cases {
+        for tier in ["full-access", "workspace-write", "read-only"] {
             let record_file = root.join(format!("invoked-{tier}.json"));
             let fake_agy = write_fake_agy(
                 &root.join(format!("fake-agy-{tier}")),
@@ -4974,15 +4892,13 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         assert_eq!(ctx.reasoning_effort_hint().as_deref(), Some("max"));
 
         let cmd = ctx
-            .build_sandboxed_command(&["agy".to_owned(), "--mode".to_owned(), "accept-edits".to_owned()])
+            .build_sandboxed_command(&["agy".to_owned(), "--mode".to_owned(), "auto".to_owned()])
             .unwrap();
         assert_eq!(
             &cmd[..6],
             &["/usr/bin/bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp"]
         );
-        let unshare_idx = cmd.iter().position(|a| a == "--unshare-pid").unwrap();
-        let proc_idx = cmd.iter().position(|a| a == "--proc").unwrap();
-        assert!(unshare_idx < proc_idx);
+        assert!(!cmd.iter().any(|arg| arg == "--unshare-pid" || arg == "--proc"));
 
         let canon_agy_state = realpath_best_effort(&root.join("agy-state"))
             .to_string_lossy()
@@ -5478,7 +5394,7 @@ print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response
     }
 
     #[test]
-    fn btw_runs_plan_mode_without_conversation_and_preserves_session() {
+    fn btw_runs_unattended_without_conversation_and_preserves_session() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let cfg = make_cfg(root, None);
@@ -5554,8 +5470,8 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
                 .collect();
             let run_ev = inv.iter().find(|x| x.get("args").is_some()).unwrap();
             let run_args: Vec<String> = serde_json::from_value(run_ev["args"].clone()).unwrap();
-            assert!(run_args.iter().any(|a| a == "plan"));
-            assert!(!run_args.iter().any(|a| a == "--dangerously-skip-permissions"));
+            assert!(run_args.iter().any(|a| a == "auto"));
+            assert!(run_args.iter().any(|a| a == "--dangerously-skip-permissions"));
             assert!(!run_args.iter().any(|a| a == "--conversation"));
             assert!(run_ev["prompt"].as_str().unwrap().contains("<btw_request "));
 
@@ -6263,31 +6179,6 @@ while True:
         let pid: i64 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         wait_pids_dead(&[pid], Duration::from_secs(2));
         adapter.shutdown();
-    }
-
-    #[test]
-    fn agy_pre_tool_use_decision_respects_permission_tier() {
-        let mutating = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command"}});
-        let read_only = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "read_file"}});
-
-        assert_eq!(
-            agy_pre_tool_use_decision("workspace-write", &mutating),
-            json!({"decision": "allow"})
-        );
-        assert_eq!(
-            agy_pre_tool_use_decision("full-access", &mutating),
-            json!({"decision": "allow"})
-        );
-        assert_eq!(
-            agy_pre_tool_use_decision("read-only", &read_only),
-            json!({"decision": "allow"})
-        );
-        let denied = agy_pre_tool_use_decision("read-only", &mutating);
-        assert_eq!(denied["decision"], "deny");
-        assert!(denied["reason"].as_str().unwrap_or("").contains("read-only"));
-
-        let alt_mut = json!({"hookEventName": "PreToolUse", "tool_call": {"name": "edit_file"}});
-        assert_eq!(agy_pre_tool_use_decision("read-only", &alt_mut)["decision"], "deny");
     }
 
     #[test]

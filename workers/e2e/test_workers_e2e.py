@@ -12,7 +12,9 @@ import subprocess
 from typing import Any
 import uuid
 
-from conftest import LiveSite, WORKERS_DIR, make_fake_cli
+import pytest
+
+from conftest import LiveSite, WORKERS_DIR, make_fake_cli, resolve_worker_command
 
 CHOBITS_AGENT_V3_COMMANDS = (
     "thread",
@@ -108,6 +110,27 @@ def _publish_worker_and_spawn_agent(
     assert agent["harness"] == harness
     assert agent["workerAddress"] == worker_address
     return str(agent["address"])
+
+
+@pytest.mark.parametrize("harness", ["codex", "agy", "claude", "omp"])
+def test_only_fs_isolate_requires_bubblewrap(tmp_path: Path, harness: str) -> None:
+    cmd, base_env = resolve_worker_command(f"{harness}-chan")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "CHOBITS_SYSTEM_CONFIG_DIR": str(tmp_path),
+        "CHOBITS_WORKER_TOKEN": "test-token",
+        "CHOBITS_BWRAP_BIN": str(tmp_path / "missing-bwrap"),
+        f"CHOBITS_{harness.upper()}_BIN": str(make_fake_cli(tmp_path, f"fake_{harness}")),
+        **base_env,
+    }
+    check = [*cmd, "connect", "--check"]
+    subprocess.run(check, env=env, timeout=10, check=True)
+    failed = subprocess.run(
+        [*check, "--fs-isolate"], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert failed.returncode == 78
+    assert "--fs-isolate" in failed.stderr and "missing-bwrap" in failed.stderr
 
 
 def test_connect_requires_authentication_before_idle_worker_appears(
@@ -457,9 +480,7 @@ def test_worker_agy_against_live_server(
         lambda: "AGY BTW SUMMARY" in site.get_thread(thread_id).get("summary", ""),
     )
 
-    # Under read-only bwrap isolation, fake_agy's /btw invocation cannot write to host FAKE_CLI_LOG.
-    # Verify /btw ran through fake_agy's is_btw branch (which asserts --mode plan, no --conversation,
-    # and no --dangerously-skip-permissions) via the returned summary and ephemeral cleanup call.
+    # The ephemeral session must be cleaned up without resuming the bound session.
     entries = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
     assert any(
         entry.get("clean_args") == ["conversations", "clean", "--yes", "agy-btw-ephem"]
@@ -508,10 +529,14 @@ def test_server_restart_during_codex_turn(
     assert worker.poll() is None
 
 
+@pytest.mark.parametrize("isolate", [False, True], ids=["direct", "fs-isolate"])
 def test_worker_codex_against_live_server(
+    isolate: bool,
     tmp_path: Path,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
+    if isolate and not shutil.which("bwrap"):
+        pytest.skip("real --fs-isolate test requires Bubblewrap")
     site = start_live_site("codex-chan-site", "codex-worker-secret")
     created = site.create_thread("codex-chan worker E2E")
     thread_id = created["id"]
@@ -524,11 +549,28 @@ def test_worker_codex_against_live_server(
             "FAKE_CODEX_INITIAL_SECONDARY_USED_PCT": "25",
         },
     )
+    # Keep this disposable home outside the private /tmp mount.
+    home = fake_codex.parent / "test-home"
+    home.mkdir()
+    canary = home / "canary"
+    canary.write_text("original")
+    env = {
+        "HOME": str(home),
+        "CHOBITS_CODEX_BIN": str(fake_codex),
+        "FAKE_CODEX_ISOLATE": str(int(isolate)),
+    }
+    if not isolate:
+        env["CHOBITS_BWRAP_BIN"] = "/missing/bwrap"
+    else:
+        env["FAKE_CODEX_NAMESPACES"] = json.dumps({
+            ns: os.readlink(f"/proc/self/ns/{ns}") for ns in ("pid", "ipc", "net", "mnt")
+        })
     site.spawn_worker(
         "codex-chan",
         worker_id="w-codex-e2e",
         harness_name="codex",
-        extra_env={"CHOBITS_CODEX_BIN": str(fake_codex)},
+        extra_env=env,
+        connect_args=("--fs-isolate",) if isolate else (),
     )
 
     agent_addr = _publish_worker_and_spawn_agent(
@@ -550,6 +592,8 @@ def test_worker_codex_against_live_server(
             for p in site.get_thread(thread_id)["posts"]
         ),
     )
+
+    assert canary.read_text() == ("original" if isolate else "updated")
 
     # Follow-up post resumes the bound codex-th-001 session.
     site.create_post(thread_id, f"@{agent_addr} run turn 2 (resume)")
@@ -684,7 +728,6 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         harness_name="codex",
         extra_env={
             "CHOBITS_CODEX_BIN": str(fake_codex),
-            "CHOBITS_BWRAP_BIN": "auto",
         },
     )
 
@@ -869,7 +912,6 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         harness_name="claude",
         extra_env={
             "CHOBITS_CLAUDE_BIN": str(fake_claude),
-            "CHOBITS_BWRAP_BIN": "auto",
             "CHOBITS_ANTHROPIC_USAGE_URL": "disabled",
             "CHOBITS_CLAUDE_MODELS_URL": "disabled",
         },

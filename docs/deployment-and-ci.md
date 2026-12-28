@@ -34,7 +34,12 @@ You can also override the package derivation directly with `chobits-worker-packa
 
 ## Worker configuration and startup
 
-Each `chobits-worker@<name>.service` runs `<name>-chan connect`.
+Each `chobits-worker@<name>.service` runs `<name>-chan connect` with the
+worker account's file access. To protect host files against accidental
+writes, set `services.chobits.worker.fsIsolate = true;`. This adds
+`--fs-isolate` to all instances. The default is off. When upgrading a
+deployment that relies on Bubblewrap masks, enable this option explicitly.
+Configuring the binary alone no longer activates masking.
 The site service runs `chobits serve` independently. When upgrading, move
 worker packages and harness overrides under `services.chobits.worker` and
 list the desired adapters in `services.chobits.worker.instances`. Configure

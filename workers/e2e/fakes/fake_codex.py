@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,25 @@ def _handle_api_key_login() -> int:
     return 0
 
 
+def _check_filesystem() -> None:
+    if "FAKE_CODEX_ISOLATE" in os.environ:
+        isolated = os.environ["FAKE_CODEX_ISOLATE"] == "1"
+        Path("workspace-probe").write_text("ok")
+        canary = Path.home() / "canary"
+        if isolated:
+            for ns, host in json.loads(os.environ["FAKE_CODEX_NAMESPACES"]).items():
+                assert (os.readlink(f"/proc/self/ns/{ns}") == host) == (ns != "mnt"), ns
+            assert canary.read_text() == "original"
+            try:
+                canary.write_text("updated")
+            except OSError as err:
+                assert err.errno == errno.EROFS, err
+            else:
+                raise AssertionError("host home is writable")
+        else:
+            canary.write_text("updated")
+
+
 def main() -> int:
     if sys.argv[1:3] == ["login", "status"]:
         print("Logged in", flush=True)
@@ -82,6 +102,12 @@ def main() -> int:
         req_id = msg.get("id")
         params = msg.get("params") or {}
 
+        if method in ("thread/start", "thread/resume", "thread/fork"):
+            assert Path.cwd() == Path(params["cwd"])
+            _check_filesystem()
+            assert params.get("sandbox") == "danger-full-access", params
+            assert params.get("approvalPolicy") == "never", params
+
         if method == "initialize":
             _emit({"jsonrpc": "2.0", "id": req_id, "result": {"userAgent": "fake-codex/1.0"}})
         elif method == "initialized":
@@ -92,7 +118,6 @@ def main() -> int:
         elif method == "thread/fork":
             active_tid = f"fork-{params.get('threadId') or 'codex-th-001'}"
             assert params.get("ephemeral") is True, params
-            assert params.get("sandbox") == "read-only", params
             _emit({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": active_tid}}})
         elif method == "thread/resume":
             active_tid = params.get("threadId") or "codex-th-001"

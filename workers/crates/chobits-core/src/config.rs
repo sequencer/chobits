@@ -70,133 +70,6 @@ pub fn normalize_permission_value(raw: Option<&Value>) -> Result<Option<String>,
     }
 }
 
-pub fn codex_sandbox_for_permission(permission: Option<&str>) -> Result<&'static str, WorkerError> {
-    match normalize_permission(permission)?.as_deref() {
-        Some("workspace-write") => Ok("workspace-write"),
-        Some("full-access") => Ok("danger-full-access"),
-        _ => Ok("read-only"),
-    }
-}
-
-pub fn omp_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
-    let mut base = vec!["--mode".to_owned(), "rpc".to_owned()];
-    if norm == "read-only" {
-        base.push("--tools".to_owned());
-        base.push("read,grep,find,ls".to_owned());
-    }
-    Ok(base)
-}
-
-pub fn agy_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
-    let mut base = vec![
-        "--input-format".to_owned(),
-        "text".to_owned(),
-        "--output-format".to_owned(),
-        "stream-json".to_owned(),
-        "--disable-slash-commands".to_owned(),
-    ];
-    match norm.as_str() {
-        "full-access" => {
-            base.extend(["--mode", "auto", "--dangerously-skip-permissions"].into_iter().map(str::to_owned));
-        }
-        "workspace-write" => {
-            base.extend(
-                ["--mode", "accept-edits", "--dangerously-skip-permissions"]
-                    .into_iter()
-                    .map(str::to_owned),
-            );
-        }
-        _ => {
-            base.extend(["--mode", "plan"].into_iter().map(str::to_owned));
-        }
-    }
-    Ok(base)
-}
-
-pub fn claude_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
-    let mut base = vec![
-        "-p".to_owned(),
-        "--input-format".to_owned(),
-        "text".to_owned(),
-        "--output-format".to_owned(),
-        "stream-json".to_owned(),
-        "--verbose".to_owned(),
-        "--disable-slash-commands".to_owned(),
-    ];
-    match norm.as_str() {
-        "full-access" => {
-            base.extend(
-                [
-                    "--permission-mode",
-                    "bypassPermissions",
-                    "--dangerously-skip-permissions",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
-        }
-        "workspace-write" => {
-            base.extend(
-                [
-                    "--permission-mode",
-                    "acceptEdits",
-                    "--dangerously-skip-permissions",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
-        }
-        _ => {
-            base.extend(
-                [
-                    "--permission-mode",
-                    "plan",
-                    "--permission-prompts",
-                    "none",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
-        }
-    }
-    Ok(base)
-}
-
-/// Interactive PTY CLI permission flags for Antigravity (`agy`) without `-p` or `--output-format`.
-pub fn agy_pty_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
-    let flags = match norm.as_str() {
-        "full-access" => vec!["--mode", "auto", "--dangerously-skip-permissions"],
-        "workspace-write" => vec!["--mode", "accept-edits", "--dangerously-skip-permissions"],
-        _ => vec!["--mode", "plan"],
-    };
-    Ok(flags.into_iter().map(str::to_owned).collect())
-}
-
-/// Interactive PTY CLI permission flags for Claude Code (`claude`) without `-p` or `--output-format`.
-pub fn claude_pty_flags_for_permission(
-    permission: Option<&str>,
-) -> Result<Vec<String>, WorkerError> {
-    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
-    let flags = match norm.as_str() {
-        "full-access" => vec![
-            "--permission-mode",
-            "bypassPermissions",
-            "--dangerously-skip-permissions",
-        ],
-        "workspace-write" => vec![
-            "--permission-mode",
-            "acceptEdits",
-            "--dangerously-skip-permissions",
-        ],
-        _ => vec!["--permission-mode", "plan"],
-    };
-    Ok(flags.into_iter().map(str::to_owned).collect())
-}
-
 fn trimmed_env(env: &HashMap<String, String>, name: &str) -> Option<String> {
     env.get(name)
         .map(|s| s.trim().to_owned())
@@ -508,6 +381,7 @@ pub struct WorkerConfig {
     pub max_warm_sessions: usize,
     pub session_idle_ttl_secs: u64,
     pub working_dir: PathBuf,
+    /// Resolved and probed only for `connect --fs-isolate`.
     pub bwrap_bin: Option<String>,
     pub sandbox_mask_paths: Vec<String>,
     pub harness_state_dirs: Vec<String>,
@@ -811,12 +685,6 @@ pub fn load_worker_config_from_env_with(
         1,
     )? as u64;
 
-    let bwrap_bin = if env.contains_key("CHOBITS_BWRAP_BIN") {
-        trimmed_env(env, "CHOBITS_BWRAP_BIN")
-    } else {
-        trimmed_value(scfg.get("bwrap_bin"))
-    };
-
     let default_masks = vec!["/run/spire".to_owned(), "/run/openbao".to_owned()];
     let mut sandbox_mask_paths = parse_path_list(
         env,
@@ -892,7 +760,7 @@ pub fn load_worker_config_from_env_with(
         max_warm_sessions,
         session_idle_ttl_secs,
         working_dir,
-        bwrap_bin,
+        bwrap_bin: None,
         sandbox_mask_paths,
         harness_state_dirs,
         file_cfg,
@@ -1015,32 +883,6 @@ fn validate_dir_or_creatable(path_val: &str, label: &str) -> Result<(), WorkerEr
 
 /// Validate configured worker and sandbox paths at startup (`worker-spec.md` §2.1).
 pub fn validate_worker_paths(config: &WorkerConfig) -> Result<(), WorkerError> {
-    if let Some(raw_bwrap) = &config.bwrap_bin {
-        let bwrap = raw_bwrap.trim();
-        if bwrap.contains('\0') {
-            return Err(WorkerError::Config(
-                "Invalid bwrap_bin: contains NUL byte".into(),
-            ));
-        }
-        let is_auto = bwrap.eq_ignore_ascii_case("auto")
-            || bwrap
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("auto:"));
-        if !bwrap.is_empty() && !is_auto {
-            if bwrap.contains('/') {
-                if !is_executable_file(Path::new(bwrap)) {
-                    return Err(WorkerError::Config(format!(
-                        "Invalid bwrap_bin '{bwrap}': does not exist or is not executable"
-                    )));
-                }
-            } else if which(bwrap).is_none() {
-                return Err(WorkerError::Config(format!(
-                    "Invalid bwrap_bin '{bwrap}': not found on PATH"
-                )));
-            }
-        }
-    }
-
     if let Some(sd) = config.state_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         validate_dir_or_creatable(sd, "state_dir")?;
     }
@@ -1362,7 +1204,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn permission_normalization_and_flags() {
+    fn permission_normalization() {
         assert_eq!(normalize_permission(None).unwrap(), None);
         assert_eq!(normalize_permission(Some("  ")).unwrap(), None);
         assert_eq!(normalize_permission(Some("default")).unwrap(), None);
@@ -1384,28 +1226,6 @@ mod tests {
             Some("full-access")
         );
         assert!(normalize_permission(Some("yolo")).is_err());
-
-        assert_eq!(
-            codex_sandbox_for_permission(Some("full-access")).unwrap(),
-            "danger-full-access"
-        );
-        assert_eq!(
-            omp_flags_for_permission(Some("read-only")).unwrap(),
-            vec!["--mode", "rpc", "--tools", "read,grep,find,ls"]
-        );
-        assert_eq!(
-            agy_flags_for_permission(Some("workspace-write")).unwrap(),
-            vec![
-                "--input-format",
-                "text",
-                "--output-format",
-                "stream-json",
-                "--disable-slash-commands",
-                "--mode",
-                "accept-edits",
-                "--dangerously-skip-permissions",
-            ]
-        );
     }
 
     #[test]
@@ -1582,6 +1402,7 @@ mod tests {
         let cfg = load_worker_config_from_env("codex", None, &env, dir.path().to_owned()).unwrap();
         assert_eq!(cfg.server_url, "http://127.0.0.1:9000");
         assert_eq!(cfg.default_permission, "workspace-write");
+        assert!(cfg.bwrap_bin.is_none());
         assert_eq!(cfg.token.as_deref(), Some("test-token"));
         assert_eq!(cfg.worker_section().unwrap()["codex"]["binary"], "/opt/bin/codex");
         assert_eq!(cfg.state_dir.as_deref(), dir.path().to_str());
@@ -1765,45 +1586,6 @@ mod tests {
         assert!(
             load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).is_err()
         );
-    }
-
-    #[test]
-    fn pty_permission_flags_for_agy_and_claude() {
-        assert_eq!(
-            agy_pty_flags_for_permission(Some("full-access")).unwrap(),
-            vec!["--mode", "auto", "--dangerously-skip-permissions"]
-        );
-        assert_eq!(
-            agy_pty_flags_for_permission(Some("workspace-write")).unwrap(),
-            vec!["--mode", "accept-edits", "--dangerously-skip-permissions"]
-        );
-        assert_eq!(
-            agy_pty_flags_for_permission(Some("read-only")).unwrap(),
-            vec!["--mode", "plan"]
-        );
-        assert!(agy_pty_flags_for_permission(Some("bogus")).is_err());
-
-        assert_eq!(
-            claude_pty_flags_for_permission(Some("full-access")).unwrap(),
-            vec![
-                "--permission-mode",
-                "bypassPermissions",
-                "--dangerously-skip-permissions"
-            ]
-        );
-        assert_eq!(
-            claude_pty_flags_for_permission(Some("workspace-write")).unwrap(),
-            vec![
-                "--permission-mode",
-                "acceptEdits",
-                "--dangerously-skip-permissions"
-            ]
-        );
-        assert_eq!(
-            claude_pty_flags_for_permission(Some("read-only")).unwrap(),
-            vec!["--permission-mode", "plan"]
-        );
-        assert!(claude_pty_flags_for_permission(Some("bogus")).is_err());
     }
 
     #[test]

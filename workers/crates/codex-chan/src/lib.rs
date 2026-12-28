@@ -6,12 +6,12 @@ use chobits_core::{
     ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, SlotBalanceReport,
     TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig,
     WorkerError, WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_sandboxed_command_for_slot_with_bridge,
-    build_unavailable_balance_report, codex_sandbox_for_permission, ensure_slot_home_dir,
+    build_logged_out_balance_report,
+    build_unavailable_balance_report, ensure_slot_home_dir,
     get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
     is_rate_limit_error, is_timeout_or_unavailable_error, make_status_event,
     merge_codex_rate_limit_snapshots, parse_codex_rate_limits,
-    resolve_accounts_root, resolve_slot_home, resolve_workspaces_root, scrub_child_environment,
+    resolve_slot_home, scrub_child_environment,
     sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
     validate_slot_id, which, wipe_dir_contents_safe,
 };
@@ -1254,19 +1254,7 @@ impl CodexWorkerAdapter {
         ];
         let mut env = scrub_child_environment(None);
         let (launch_cmd, cwd) = if let Some(home) = slot_home {
-            let ws_root = resolve_workspaces_root(&self.cfg);
-            let accounts_root = resolve_accounts_root(&self.cfg);
-            let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-            let cmd = chobits_core::build_login_sandboxed_command(
-                &raw_cmd,
-                home,
-                &ws_root,
-                state_dir,
-                Some(&accounts_root),
-                self.cfg.bwrap_bin.as_deref(),
-                &self.cfg.sandbox_mask_paths,
-                Some(&self.cfg.working_dir),
-            )?;
+            let cmd = self.cfg.harness_utility_command(&raw_cmd, Some(home))?;
             env.insert(
                 "CODEX_HOME".to_owned(),
                 home.to_string_lossy().into_owned(),
@@ -1274,7 +1262,7 @@ impl CodexWorkerAdapter {
             env.remove("OPENAI_API_KEY");
             (cmd, Some(home))
         } else {
-            (raw_cmd, None)
+            (self.cfg.harness_utility_command(&raw_cmd, None)?, None)
         };
         let child = get_default_spawner()
             .spawn(
@@ -1351,6 +1339,14 @@ impl CodexWorkerAdapter {
         &self,
         env: &HashMap<String, String>,
     ) -> Result<(), WorkerError> {
+        self.check_login_status(env, None)
+    }
+
+    fn check_login_status(
+        &self,
+        env: &HashMap<String, String>,
+        slot_home: Option<&Path>,
+    ) -> Result<(), WorkerError> {
         let Some(resolved_bin) = self.resolve_binary() else {
             return Err(WorkerError::Preflight(format!(
                 "codex binary not found: {}",
@@ -1365,7 +1361,8 @@ impl CodexWorkerAdapter {
             return Ok(());
         }
 
-        let cmd = vec![resolved_bin, "login".to_owned(), "status".to_owned()];
+        let raw_cmd = vec![resolved_bin, "login".to_owned(), "status".to_owned()];
+        let cmd = self.cfg.harness_utility_command(&raw_cmd, slot_home)?;
         let mut child = get_default_spawner()
             .spawn(
                 &cmd,
@@ -1471,7 +1468,6 @@ impl CodexWorkerAdapter {
         &self,
         ctx: &TurnContext,
         working_dir: &Path,
-        permission: &str,
         active_slot_home: Option<&Path>,
     ) -> Result<CodexAppServerProcess, WorkerError> {
         let mut raw_cmd = vec![
@@ -1482,23 +1478,11 @@ impl CodexWorkerAdapter {
         ];
         raw_cmd.extend(self.mcp_args.iter().cloned());
 
-        let ws_root = resolve_workspaces_root(&ctx.config);
-        let accounts_root = resolve_accounts_root(&ctx.config);
-        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
         let agent_session = self.agent_bridge.register_session();
-        let cmd = build_sandboxed_command_for_slot_with_bridge(
+        let cmd = ctx.build_sandboxed_command_for_slot_with_bridge(
             &raw_cmd,
-            permission,
-            working_dir,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
             active_slot_home,
             Some(agent_session.url_file_dir()),
-            ctx.config.bwrap_bin.as_deref(),
-            &ctx.config.sandbox_mask_paths,
-            &ctx.config.harness_state_dirs,
-            Some(&ctx.config.working_dir),
         )?;
         let mut env = self.scrubbed_env(ctx);
         agent_session.apply_env(&mut env);
@@ -1647,15 +1631,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
         };
         let effective_perm = ctx.effective_permission.clone();
-        let sandbox = match codex_sandbox_for_permission(Some(&effective_perm)) {
-            Ok(s) => s,
-            Err(err) => {
-                return TurnResult::failed(
-                    format!("Codex adapter error: {err}"),
-                    ctx.make_binding(&bound_sid),
-                );
-            }
-        };
         let working_dir = ctx.working_dir.clone();
         let model_hint = ctx.model_hint();
         let effort_hint = ctx.reasoning_effort_hint();
@@ -1677,12 +1652,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             )
         });
 
-        let sandbox_perm = if ctx.is_btw_fallback() {
-            "read-only"
-        } else {
-            effective_perm.as_str()
-        };
-
         let child = match &self.warm_pool {
             Some(pool) => match pool.acquire_for_slot(
                 &ctx.parsed_address,
@@ -1693,7 +1662,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 effort_hint.as_deref(),
                 ctx.account_slot_id.as_deref(),
                 |_sid, _perm, wdir, _model, _effort| {
-                    self.spawn_app_server(ctx, wdir, sandbox_perm, active_slot_home.as_deref())
+                    self.spawn_app_server(ctx, wdir, active_slot_home.as_deref())
                 },
             ) {
                 Ok(c) => c,
@@ -1707,7 +1676,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             None => match self.spawn_app_server(
                 ctx,
                 &working_dir,
-                sandbox_perm,
                 active_slot_home.as_deref(),
             ) {
                 Ok(c) => c,
@@ -1827,7 +1795,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 "cwd".to_owned(),
                 Value::String(working_dir.to_string_lossy().into_owned()),
             );
-            thread_opts.insert("sandbox".to_owned(), Value::String(sandbox.to_owned()));
+            thread_opts.insert("sandbox".to_owned(), Value::String("danger-full-access".into()));
             thread_opts.insert(
                 "approvalPolicy".to_owned(),
                 Value::String(self.approval_policy.clone()),
@@ -2266,7 +2234,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
         let child = match self.spawn_app_server(
             ctx,
             &working_dir,
-            "read-only",
             active_slot_home.as_deref(),
         ) {
             Ok(c) => c,
@@ -2344,7 +2311,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 "cwd".to_owned(),
                 Value::String(working_dir.to_string_lossy().into_owned()),
             );
-            thread_opts.insert("sandbox".to_owned(), Value::String("read-only".to_owned()));
+            thread_opts.insert("sandbox".to_owned(), Value::String("danger-full-access".into()));
             thread_opts.insert(
                 "approvalPolicy".to_owned(),
                 Value::String(self.approval_policy.clone()),
@@ -2697,19 +2664,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             "login".to_owned(),
             "--with-api-key".to_owned(),
         ];
-        let ws_root = resolve_workspaces_root(&self.cfg);
-        let accounts_root = resolve_accounts_root(&self.cfg);
-        let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-        let launch_cmd = chobits_core::build_login_sandboxed_command(
-            &raw_cmd,
-            slot_home,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
-            self.cfg.bwrap_bin.as_deref(),
-            &self.cfg.sandbox_mask_paths,
-            Some(&self.cfg.working_dir),
-        )?;
+        let launch_cmd = self.cfg.harness_utility_command(&raw_cmd, Some(slot_home))?;
 
         let mut env = scrub_child_environment(None);
         let home_str = slot_home.to_string_lossy().into_owned();
@@ -2800,7 +2755,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             slot_home.to_string_lossy().into_owned(),
         );
         env.remove("OPENAI_API_KEY");
-        self.check_launch_preflight_with_env(&env)?;
+        self.check_login_status(&env, Some(slot_home))?;
 
         let fp = hash_slot_home_contents(slot_home, "codex")
             .unwrap_or_else(|| sha256_hex(&format!("codex:slot:{slot_id}")));
@@ -3356,11 +3311,7 @@ for line in sys.stdin:
             false,
         ));
 
-        for (perm, expected_sandbox) in [
-            ("full-access", "danger-full-access"),
-            ("workspace-write", "workspace-write"),
-            ("read-only", "read-only"),
-        ] {
+        for perm in ["full-access", "workspace-write", "read-only"] {
             api.clear();
             let _ = fs::remove_file(&log_path);
             let cfg = make_cfg(tmp.path(), "w-codex");
@@ -3444,7 +3395,7 @@ for line in sys.stdin:
 
             let events = read_log(&log_path);
             let tstart = events.iter().find(|e| e["method"] == "thread/start").unwrap();
-            assert_eq!(tstart["params"]["sandbox"], expected_sandbox);
+            assert_eq!(tstart["params"]["sandbox"], "danger-full-access");
             assert_eq!(tstart["params"]["approvalPolicy"], "never");
             let turn_ev = events.iter().find(|e| e["method"] == "turn/start").unwrap();
             assert_eq!(turn_ev["params"]["model"], "gpt-5.2");
@@ -4074,7 +4025,7 @@ for line in sys.stdin:
         assert!(args.iter().any(|a| a == "--ro-bind"));
         let canon_state = fs::canonicalize(&codex_state).unwrap();
         assert!(args.iter().any(|a| a == &canon_state.to_string_lossy().into_owned()));
-        assert!(args.iter().any(|a| a == "--unshare-pid"));
+        assert!(!args.iter().any(|a| a == "--unshare-pid"));
         pool.close();
     }
 
@@ -4291,7 +4242,7 @@ for line in sys.stdin:
         ));
         let cfg = make_cfg(tmp.path(), "w-codex");
 
-        // 1. summary_refresh with bound session -> thread/fork ephemeral=true, sandbox=read-only, pool untouched
+        // 1. summary_refresh with bound session -> thread/fork ephemeral=true, pool untouched
         let adapter_ok = Arc::new(BtwWorkerWrapper(
             CodexWorkerAdapter::new_with_mcp_env(
                 cfg.clone(),
@@ -4333,7 +4284,7 @@ for line in sys.stdin:
         let fork_ev = evs.iter().find(|e| e["method"] == "thread/fork").unwrap();
         assert_eq!(fork_ev["params"]["threadId"], "thr-main-1");
         assert_eq!(fork_ev["params"]["ephemeral"], true);
-        assert_eq!(fork_ev["params"]["sandbox"], "read-only");
+        assert_eq!(fork_ev["params"]["sandbox"], "danger-full-access");
         let turn_ev = evs.iter().find(|e| e["method"] == "turn/start").unwrap();
         assert_eq!(turn_ev["params"]["threadId"], "fork-thr-main-1");
         assert!(
@@ -4390,13 +4341,13 @@ for line in sys.stdin:
             let evs2 = read_log(&log_path);
             let start_ev = evs2.iter().find(|e| e["method"] == "thread/start").unwrap();
             assert_eq!(start_ev["params"]["ephemeral"], true);
-            assert_eq!(start_ev["params"]["sandbox"], "read-only");
+            assert_eq!(start_ev["params"]["sandbox"], "danger-full-access");
         }
         pool.close();
     }
 
     #[test]
-    fn test_codex_btw_forces_read_only_bwrap_tier() {
+    fn test_codex_btw_uses_same_mounts_as_ordinary_turns() {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("codex-btw-bwrap.jsonl");
         let fake_bin = make_fake_codex(tmp.path(), "btw-bwrap", "normal", &log_path);
@@ -4458,7 +4409,7 @@ for line in sys.stdin:
         assert_eq!(&args[..3], &["--ro-bind", "/", "/"]);
         let chdir_idx = args.iter().position(|a| a == "--chdir").unwrap();
         assert!(chdir_idx >= 3);
-        assert_eq!(args[chdir_idx - 3], "--ro-bind");
+        assert_eq!(args[chdir_idx - 3], "--bind");
         assert_eq!(args[chdir_idx - 2], args[chdir_idx - 1]);
     }
 

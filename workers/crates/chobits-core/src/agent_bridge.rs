@@ -1,7 +1,7 @@
 //! Per-child loopback HTTP bridge backing the `chobits-agent` v3 CLI.
 //!
-//! Each spawned harness child receives a private `0700` directory bind-mounted
-//! read-only into its sandbox and `CHOBITS_AGENT_URL_FILE` pointing at `<dir>/url`.
+//! Each harness receives `CHOBITS_AGENT_URL_FILE` pointing at `<dir>/url` in a
+//! private `0700` directory. With `--fs-isolate` the directory is mounted read-only.
 //! On every claimed turn the worker mints a fresh unguessable per-attempt token,
 //! atomically writes `http://127.0.0.1:<port>/agent/<attempt_token>` (`0600`) to
 //! the URL file, binds the turn's credentials in memory, and revokes the token and

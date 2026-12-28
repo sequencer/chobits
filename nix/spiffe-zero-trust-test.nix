@@ -228,6 +228,7 @@ let
 
         worker = {
           enable = true;
+          fsIsolate = true;
           workersPackage = workersPkg;
           instances = [ ];
           harnessPackages = [ mockCodex ];

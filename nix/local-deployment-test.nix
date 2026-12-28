@@ -268,7 +268,7 @@ pkgs.testers.runNixOSTest {
     SOLO_SOCK = "/tmp/solo-run/proxy/http.sock"
     auth = "CHOBITS_WORKER_TOKEN=solo-worker-secret"
     serve = "${chobitsPkg}/bin/chobits serve --config /tmp/solo.json"
-    connect = "${workersPkg}/bin/codex-chan connect --config /tmp/solo.json"
+    connect = "${workersPkg}/bin/codex-chan connect --fs-isolate --config /tmp/solo.json"
     workstation.succeed(f"{auth} {serve} --check")
     workstation.succeed(f"{auth} nohup {serve} >/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid")
     solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())

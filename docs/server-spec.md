@@ -1073,10 +1073,15 @@ configuration and exits before binding listeners or opening site storage.
 | **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_AUTH_GATEWAY_SOCKET` / `site.auth_gateway.socket_path`). |
 
 - **System vs. user path rule:** Dot-prefixed XDG paths (`.config`, `.local`) are strictly for regular non-system user homes (or explicit `XDG_*` overrides) and MUST never be placed under system paths (such as `/var/lib`, `/var`, `/run`, `/etc`, `/root`, `/`) or used when running as a system account.
-- **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/chobits`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and the auth gateway socket's parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).
+- **Filesystem protection** is a local worker launch option. No claim,
+  agent setting or site permission turns it on or off. A worker launched
+  with `--fs-isolate` applies the [worker mount policy](worker-spec.md#52-filesystem-masking-and-child-cleanup)
+  to every tier. By default the harness inherits the worker account's
+  access, including to site state if both services share a Unix account.
 - **Worker permissions** use the lower of `site.max_worker_permission`
   (default `workspace-write`) and `site.harness_permission_limits.<name>`.
   Apply this ceiling to catalog choices, policy versioning and authorization.
+  This ceiling does not configure harness tools or filesystem access.
 
 ### 8.3 Clean-cut v3 baseline
 
@@ -1118,7 +1123,8 @@ cases both locally and across a peer link.
   and check unstarted requeue and running reconciliation separately.
 - Configure a read-only harness and another with no explicit limit. Check
   the catalog and resulting claims against the site ceiling. Raising the
-  second harness to full access requires an explicit site opt-in.
+  second harness to full access requires an explicit site opt-in. Repeat
+  with `--fs-isolate` and verify identical authorizations and agent API checks.
 - Invite a human, join through their site, expand a folded source, and fetch an
   older attachment. Verify unrelated local users see no thread or dashboard count.
 - Host the same thread ID at two homes. Join both from one site and verify

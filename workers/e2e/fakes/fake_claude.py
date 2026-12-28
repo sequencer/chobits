@@ -473,6 +473,8 @@ def main() -> int:
     if args[:2] == ["auth", "login"]:
         return _handle_auth_login()
 
+    assert "--permission-mode" in args and "bypassPermissions" in args, args
+    assert "--dangerously-skip-permissions" in args, args
     if "-p" not in args:
         return _run_interactive_pty(args)
 
@@ -487,7 +489,6 @@ def main() -> int:
     resume_sid = args[args.index("--resume") + 1] if "--resume" in args else None
 
     if is_btw:
-        assert "--permission-mode" in args and "plan" in args, args
         assert "--no-session-persistence" in args, args
         fork_sid = f"fork-{resume_sid}" if ("--fork-session" in args and resume_sid) else "claude-btw-ephem"
         print(json.dumps({"type": "system", "subtype": "init", "session_id": fork_sid}), flush=True)

@@ -199,11 +199,37 @@ with `name`, `url` and optional `tool_timeout_secs`.
 }
 ```
 
-The site caps execution at `workspace-write` by default. A harness limit can
-only lower `site.max_worker_permission`. The supported tiers are `read-only`,
-`workspace-write` and `full-access`. Review existing installations that relied
-on implicit full access. Ensure workers can use bubblewrap for restricted
-turns. Changing a CLI default cannot grant an agent a higher tier.
+The default Chobits permission ceiling is `workspace-write`. A harness limit
+can only lower `site.max_worker_permission`. The values `read-only`,
+`workspace-write` and `full-access` apply to claim authorization and agent
+commands. For example, a read-only agent cannot use `chobits-agent spawn`.
+These settings do not restrict the files a harness can change.
+
+**By default, harnesses run unattended with the worker account's access.**
+This includes side queries. Use workers only with participants you trust
+with that access. A process can read and write other workspaces or account
+credentials accessible to the same Unix user. Changing the working directory
+or removing credentials from the child environment does not prevent this.
+
+For a service running as your home user, add `--fs-isolate` once to the
+worker command to guard against accidental writes to your files.
+
+```sh
+codex-chan connect --fs-isolate --check
+codex-chan connect --fs-isolate
+```
+
+This requires Bubblewrap. The harness sees a read-only host filesystem,
+a private `/tmp`, and writable mounts for the active workspace and existing
+harness state directories or active account home. It shares host processes,
+network and devices. Home files remain readable. Use a separate account
+or machine for workloads that need a stronger boundary.
+
+Only the flag enables this behavior. With it, the worker probes `bwrap` on
+its `PATH` and fails before polling if the mount setup is unavailable.
+To select another binary, set `worker.sandbox.bubblewrap_binary` or
+`CHOBITS_BWRAP_BIN`. Existing deployments relying on filesystem masks must
+add the flag on upgrade. Remove any old `CHOBITS_OUTER_ISOLATION` setting.
 
 Worker defaults are four concurrent turns, eight idle sessions, a 180 second
 idle timeout, 5000 ms between heartbeats and 200 ms between polls. Set

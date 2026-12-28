@@ -44,7 +44,7 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// Execution permission ceiling tier for workers and harnesses.
+/// Chobits authorization tier for worker claims and agent commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Permission {
@@ -344,7 +344,7 @@ pub struct WorkerSection {
     /// Idle warm session time-to-live in seconds (default: `180`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_session_timeout_secs: Option<u64>,
-    /// Bubblewrap sandbox configuration for restricted turns.
+    /// Optional filesystem settings for workers started with `--fs-isolate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfig>,
     /// Per-harness settings keyed by harness name (e.g. `codex`, `claude`, `agy`, `omp`).
@@ -356,7 +356,7 @@ pub struct WorkerSection {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
-    /// Bubblewrap (`bwrap`) executable name or path.
+    /// Executable for `--fs-isolate` (default: `bwrap` on PATH). Setting this alone does not enable isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bubblewrap_binary: Option<String>,
     /// Absolute paths masked inside the sandbox.
@@ -374,7 +374,7 @@ pub struct HarnessConfig {
     /// Default Codex approval policy (`codex` harness only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
-    /// Default CLI permission tier (`codex`, `agy`, `omp`, or `claude` harnesses only).
+    /// Retained for configuration compatibility. Does not restrict harness tools or file access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_permission: Option<Permission>,
     /// Underlying harness CLI binary name or path (e.g. `codex`).

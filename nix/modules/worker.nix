@@ -17,6 +17,8 @@ in
   options.services.chobits.worker = {
     enable = lib.mkEnableOption "Chobits worker node environment and chobits-worker@ template service";
 
+    fsIsolate = lib.mkEnableOption "Bubblewrap filesystem write protection for worker harnesses";
+
     workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
       extraDescription = ''
         By default (`chobits-worker-package`), bundles `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`,
@@ -198,7 +200,7 @@ in
                 "worker-token:chobits-worker-token"
             )
           ];
-          ExecStart = "${cfg.workersPackage}/bin/%i-chan connect";
+          ExecStart = "${cfg.workersPackage}/bin/%i-chan connect${lib.optionalString cfg.fsIsolate " --fs-isolate"}";
           Restart = "on-failure";
           RestartPreventExitStatus = [ 78 ];
           RestartSec = 5;

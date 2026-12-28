@@ -8,11 +8,11 @@ use chobits_core::{
     SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
     WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_sandboxed_command_for_slot_with_bridge,
+    build_logged_out_balance_report,
     build_unavailable_balance_report, decode_utf8_lossy, ensure_slot_home_dir, expand_user,
     get_default_spawner, hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
-    is_timeout_or_unavailable_error, make_status_event, omp_flags_for_permission,
-    resolve_accounts_root, resolve_slot_home, resolve_workspaces_root, scrub_child_environment,
+    is_timeout_or_unavailable_error, make_status_event,
+    resolve_slot_home, scrub_child_environment,
     sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
     validate_slot_id, which, wipe_dir_contents_safe,
 };
@@ -1300,7 +1300,6 @@ impl OmpWorkerAdapter {
         &self,
         ctx: &TurnContext,
         working_dir: &Path,
-        effective_perm: &str,
         model_hint: Option<&str>,
         effort_hint: Option<&str>,
         no_session: bool,
@@ -1309,8 +1308,7 @@ impl OmpWorkerAdapter {
         let resolved_bin = self
             .resolve_binary()
             .unwrap_or_else(|| self.omp_bin.clone());
-        let mut raw_cmd = vec![resolved_bin];
-        raw_cmd.extend(omp_flags_for_permission(Some(effective_perm))?);
+        let mut raw_cmd = vec![resolved_bin, "--mode".into(), "rpc".into()];
         if no_session {
             raw_cmd.push("--no-session".to_owned());
         } else if let Some(slot_home) = active_slot_home {
@@ -1334,23 +1332,11 @@ impl OmpWorkerAdapter {
             raw_cmd.push(effort.to_owned());
         }
 
-        let ws_root = resolve_workspaces_root(&self.cfg);
-        let accounts_root = resolve_accounts_root(&self.cfg);
-        let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
         let agent_session = self.agent_bridge.register_session();
-        let cmd = build_sandboxed_command_for_slot_with_bridge(
+        let cmd = ctx.build_sandboxed_command_for_slot_with_bridge(
             &raw_cmd,
-            effective_perm,
-            working_dir,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
             active_slot_home,
             Some(agent_session.url_file_dir()),
-            self.cfg.bwrap_bin.as_deref(),
-            &self.cfg.sandbox_mask_paths,
-            &self.cfg.harness_state_dirs,
-            Some(&self.cfg.working_dir),
         )?;
 
         #[cfg(test)]
@@ -1966,7 +1952,8 @@ impl HarnessAdapter for OmpWorkerAdapter {
         };
 
         let env = scrub_child_environment(None);
-        let cmd = vec![resolved_bin, "--version".to_owned()];
+        let raw_cmd = vec![resolved_bin, "--version".to_owned()];
+        let cmd = self.cfg.harness_utility_command(&raw_cmd, None)?;
         let mut child = get_default_spawner()
             .spawn(
                 &cmd,
@@ -2108,11 +2095,10 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 ctx.account_slot_id.as_deref(),
-                |_sid, perm, wdir, model, effort| {
+                |_sid, _perm, wdir, model, effort| {
                     self.spawn_rpc(
                         ctx,
                         wdir,
-                        perm,
                         model,
                         effort,
                         false,
@@ -2134,7 +2120,6 @@ impl HarnessAdapter for OmpWorkerAdapter {
             match self.spawn_rpc(
                 ctx,
                 &working_dir,
-                &effective_perm,
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 false,
@@ -2358,7 +2343,6 @@ impl HarnessAdapter for OmpWorkerAdapter {
             let cand = match self.spawn_rpc(
                 ctx,
                 &working_dir,
-                "read-only",
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 false,
@@ -2394,7 +2378,6 @@ impl HarnessAdapter for OmpWorkerAdapter {
             let ephem = match self.spawn_rpc(
                 ctx,
                 &working_dir,
-                "read-only",
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 true,
@@ -2514,7 +2497,6 @@ impl HarnessAdapter for OmpWorkerAdapter {
                     let ephem = match self.spawn_rpc(
                         ctx,
                         &working_dir,
-                        "read-only",
                         model_hint.as_deref(),
                         effort_hint.as_deref(),
                         true,
@@ -2684,19 +2666,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
         let raw_cmd = vec![resolved_bin, "models".to_owned(), "--json".to_owned()];
         let mut env = scrub_child_environment(None);
         let (launch_cmd, cwd) = if let Some(home) = slot_home {
-            let ws_root = resolve_workspaces_root(&self.cfg);
-            let accounts_root = resolve_accounts_root(&self.cfg);
-            let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-            let Ok(cmd) = chobits_core::build_login_sandboxed_command(
-                &raw_cmd,
-                home,
-                &ws_root,
-                state_dir,
-                Some(&accounts_root),
-                self.cfg.bwrap_bin.as_deref(),
-                &self.cfg.sandbox_mask_paths,
-                Some(&self.cfg.working_dir),
-            ) else {
+            let Ok(cmd) = self.cfg.harness_utility_command(&raw_cmd, Some(home)) else {
                 return Vec::new();
             };
             let home_str = home.to_string_lossy().into_owned();
@@ -2746,7 +2716,10 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 "HOME".to_owned(),
                 readable_home.to_string_lossy().into_owned(),
             );
-            (raw_cmd, None)
+            let Ok(cmd) = self.cfg.harness_utility_command(&raw_cmd, None) else {
+                return Vec::new();
+            };
+            (cmd, None)
         };
         let Ok(mut child) = get_default_spawner().spawn(
             &launch_cmd,
@@ -2925,7 +2898,7 @@ mod tests {
     use chobits_core::{
         BtwWorkerWrapper, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, HarnessBinding,
         InputSnapshot, Payload, TurnSteerDirective, execute_claimed_attempt,
-        load_worker_config_from_env, omp_flags_for_permission,
+        load_worker_config_from_env,
     };
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
@@ -3322,19 +3295,6 @@ for raw in sys.stdin:
 
     #[test]
     fn config_flags_and_preflight() {
-        assert_eq!(
-            omp_flags_for_permission(Some("full-access")).unwrap(),
-            vec!["--mode", "rpc"]
-        );
-        assert_eq!(
-            omp_flags_for_permission(Some("workspace-write")).unwrap(),
-            vec!["--mode", "rpc"]
-        );
-        assert_eq!(
-            omp_flags_for_permission(Some("read-only")).unwrap(),
-            vec!["--mode", "rpc", "--tools", "read,grep,find,ls"]
-        );
-
         let tmp = tempfile::tempdir().unwrap();
         let fake_bin = write_fake_omp(tmp.path(), "fake-omp", "normal", None, None);
         let empty_env = HashMap::new();
@@ -3655,7 +3615,7 @@ for raw in sys.stdin:
         cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
         let sess_dir = tmp.path().join("sess").to_string_lossy().into_owned();
 
-        // 1. Native `btw` command on loaded bound_sid (read-only tools, warm pool untouched).
+        // 1. Native `btw` command on loaded bound_sid (warm pool untouched).
         let adapter_native = Arc::new(BtwWorkerWrapper(OmpWorkerAdapter::with_warm_pool(
             cfg.clone(),
             fake_normal.to_string_lossy().into_owned(),
@@ -3689,8 +3649,7 @@ for raw in sys.stdin:
         let evs1 = read_log(&log_path);
         let btw_ev = evs1.iter().find(|e| e["cmd"] == "btw").unwrap();
         let btw_args = btw_ev["args"].as_array().unwrap();
-        assert!(btw_args.iter().any(|a| a == "--tools"));
-        assert!(btw_args.iter().any(|a| a == "read,grep,find,ls"));
+        assert!(!btw_args.iter().any(|a| a == "--tools"));
 
         // 1b. Real Oh My Pi v19.8+ `btw_record` (`running` -> `btw_delta` -> `complete`) lifecycle.
         api.clear();

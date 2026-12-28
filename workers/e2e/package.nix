@@ -24,9 +24,6 @@ runCommand "chobits-workers-e2e"
     env = {
       CHOBITS_BIN = "${chobits}/bin/chobits";
       CHOBITS_WORKERS_BIN_DIR = "${chobits-workers}/bin";
-      # The Nix build sandbox provides outer isolation where nested bwrap is unavailable;
-      # real bwrap isolation is exercised by the NixOS VM tests and host pytest runs.
-      CHOBITS_OUTER_ISOLATION = "1";
     };
   }
   ''

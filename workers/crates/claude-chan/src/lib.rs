@@ -23,14 +23,12 @@ use chobits_core::{
     ScreenSnapshot, SlotBalanceReport, SlotHealth, TerminalKey, TranscriptTailer, TurnContext,
     TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
     WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_login_sandboxed_command,
-    build_sandboxed_command_for_slot_with_bridge, build_unavailable_balance_report,
-    claude_flags_for_permission, claude_pty_flags_for_permission, decode_base64url,
+    build_logged_out_balance_report, build_unavailable_balance_report, decode_base64url,
     ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge, hash_slot_home_contents,
     is_auth_expired_error, is_local_oauth_callback_url, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    probe_anthropic_models_at, resolve_accounts_root, resolve_hook_relay_command,
-    resolve_slot_home, resolve_workspaces_root, sanitize_pty_prompt, sha256_hex,
+    probe_anthropic_models_at, resolve_hook_relay_command,
+    resolve_slot_home, sanitize_pty_prompt, sha256_hex,
     slot_home_has_credentials, try_deliver_local_oauth_callback, validate_oauth_login_submission,
     validate_slot_id, which, wipe_dir_contents_safe,
 };
@@ -131,9 +129,22 @@ pub fn default_claude_state_dirs() -> Vec<String> {
     dirs
 }
 
-/// Return `claude` CLI flags for a normalized Chobits permission tier.
-pub fn claude_cli_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    claude_flags_for_permission(permission)
+fn pty_flags() -> Vec<String> {
+    ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pipe_flags() -> Vec<String> {
+    [
+        "-p", "--input-format", "text", "--output-format", "stream-json",
+        "--verbose", "--disable-slash-commands",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(pty_flags())
+    .collect()
 }
 
 /// Resolve the configured Claude Code execution transport:
@@ -938,19 +949,7 @@ where
 {
     ensure_slot_home_dir(slot_home)?;
     let (raw_cmd, extra_env) = adapter.build_login_command(slot_home)?;
-    let ws_root = resolve_workspaces_root(&adapter.cfg);
-    let accounts_root = resolve_accounts_root(&adapter.cfg);
-    let state_dir = adapter.cfg.state_dir.as_deref().map(Path::new);
-    let launch_cmd = build_login_sandboxed_command(
-        &raw_cmd,
-        slot_home,
-        &ws_root,
-        state_dir,
-        Some(&accounts_root),
-        adapter.cfg.bwrap_bin.as_deref(),
-        &adapter.cfg.sandbox_mask_paths,
-        Some(&adapter.cfg.working_dir),
-    )?;
+    let launch_cmd = adapter.cfg.harness_utility_command(&raw_cmd, Some(slot_home))?;
 
     let pty_cfg = PtyConfig {
         cols: LOGIN_PTY_COLS,
@@ -1785,6 +1784,7 @@ impl ClaudeWorkerAdapter {
             "status".to_owned(),
             "--json".to_owned(),
         ];
+        let cmd = self.cfg.harness_utility_command(&cmd, None)?;
         let outcome =
             run_with_timeout(&cmd, None, env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
                 WorkerError::Preflight(format!("failed to invoke claude auth status: {err}"))
@@ -3699,19 +3699,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             "status".to_owned(),
             "--json".to_owned(),
         ];
-        let ws_root = resolve_workspaces_root(&self.cfg);
-        let accounts_root = resolve_accounts_root(&self.cfg);
-        let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-        let launch_cmd = build_login_sandboxed_command(
-            &raw_cmd,
-            slot_home,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
-            self.cfg.bwrap_bin.as_deref(),
-            &self.cfg.sandbox_mask_paths,
-            Some(&self.cfg.working_dir),
-        )?;
+        let launch_cmd = self.cfg.harness_utility_command(&raw_cmd, Some(slot_home))?;
 
         let mut env = self.scrubbed_env_for_child(None);
         Self::apply_slot_env(&mut env, slot_home);
@@ -3834,11 +3822,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         let model_hint = ctx.model_hint();
 
         if resolve_claude_transport(&ctx.config) != CLAUDE_TRANSPORT_PIPE {
-            let perm_flags =
-                match claude_pty_flags_for_permission(Some(&ctx.effective_permission)) {
-                    Ok(flags) => flags,
-                    Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-                };
+            let perm_flags = pty_flags();
             return self.execute_turn_pty(
                 ctx,
                 &resolved_bin,
@@ -3851,10 +3835,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             );
         }
 
-        let perm_flags = match claude_cli_flags_for_permission(Some(&ctx.effective_permission)) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
+        let perm_flags = pipe_flags();
 
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 8);
         raw_cmd.push(resolved_bin);
@@ -3953,10 +3934,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let perm_flags = match claude_cli_flags_for_permission(Some("read-only")) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
+        let perm_flags = pipe_flags();
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
         let active_slot_home = match self.resolve_active_slot_home(ctx) {
@@ -3987,29 +3965,17 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             cmd
         };
 
-        let ws_root = resolve_workspaces_root(&ctx.config);
-        let accounts_root = resolve_accounts_root(&ctx.config);
-        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
         let agent_session = self.agent_bridge.register_session();
-        let wrap_readonly = |raw: &[String]| -> Result<Vec<String>, WorkerError> {
-            build_sandboxed_command_for_slot_with_bridge(
+        let wrap_query = |raw: &[String]| -> Result<Vec<String>, WorkerError> {
+            ctx.build_sandboxed_command_for_slot_with_bridge(
                 raw,
-                "read-only",
-                &ctx.working_dir,
-                &ws_root,
-                state_dir,
-                Some(&accounts_root),
                 active_slot_home.as_deref(),
                 Some(agent_session.url_file_dir()),
-                ctx.config.bwrap_bin.as_deref(),
-                &ctx.config.sandbox_mask_paths,
-                &ctx.config.harness_state_dirs,
-                Some(&ctx.config.working_dir),
             )
         };
 
         let try_fork = !bound_sid.is_empty();
-        let primary_cmd = match wrap_readonly(&build_btw_raw_cmd(try_fork)) {
+        let primary_cmd = match wrap_query(&build_btw_raw_cmd(try_fork)) {
             Ok(cmd) => cmd,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
         };
@@ -4078,7 +4044,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             && !aborted.load(Ordering::Acquire)
         {
             *lock_unpoisoned(&proc_slot) = None;
-            let fallback_cmd = match wrap_readonly(&build_btw_raw_cmd(false)) {
+            let fallback_cmd = match wrap_query(&build_btw_raw_cmd(false)) {
                 Ok(cmd) => cmd,
                 Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
             };
@@ -4602,7 +4568,7 @@ if resume_sid == "missing-session-uuid":
     sys.exit(1)
 
 if "<btw_request " in prompt:
-    assert "--permission-mode" in args and "plan" in args, args
+    assert "--permission-mode" in args and "bypassPermissions" in args and "--dangerously-skip-permissions" in args, args
     assert no_persist, args
     sid = f"fork-{resume_sid}" if (is_fork and resume_sid) else "ephem-btw"
     print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}), flush=True)

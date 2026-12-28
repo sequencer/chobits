@@ -362,6 +362,8 @@ def main() -> int:
         _append_log({"clean_args": args})
         return 0
 
+    assert "--mode" in args and "auto" in args, args
+    assert "--dangerously-skip-permissions" in args, args
     if "--input-format" not in args:
         return _run_pty_mode(args)
 
@@ -377,12 +379,10 @@ def main() -> int:
     )
 
     if is_btw:
-        assert "--mode" in args and "plan" in args, args
         assert "--conversation" not in args, args
-        assert "--dangerously-skip-permissions" not in args, args
         print(json.dumps({"event": "init", "session_id": "agy-btw-ephem"}), flush=True)
         print(
-            json.dumps({"event": "btw_marker", "is_btw": True, "mode": "plan"}),
+            json.dumps({"event": "btw_marker", "is_btw": True, "mode": "auto"}),
             flush=True,
         )
         print(
@@ -400,8 +400,6 @@ def main() -> int:
 
     assert "--input-format" in args and "text" in args, args
     assert "--output-format" in args and "stream-json" in args, args
-    assert "--mode" in args and "auto" in args, args
-    assert "--dangerously-skip-permissions" in args, args
 
     conv = args[args.index("--conversation") + 1] if "--conversation" in args else None
     if conv == "agy-sid-001" and "TRIGGER_SESSION_LOST" in prompt:

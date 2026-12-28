@@ -22,6 +22,9 @@ pub struct ConnectArgs {
     /// Read this JSON configuration instead of CHOBITS_CONFIG_FILE or the default file.
     #[arg(long, value_name = "PATH")]
     config: Option<String>,
+    /// Protect host files against accidental writes with a Bubblewrap mount namespace.
+    #[arg(long)]
+    fs_isolate: bool,
     /// Validate local settings and run harness preflight, then exit without polling.
     #[arg(long)]
     check: bool,
@@ -54,7 +57,17 @@ impl ConnectArgs {
         if self.token_file.is_some() {
             env.remove("CHOBITS_WORKER_TOKEN");
         }
-        load_runtime_config(harness, state_dirs, &env)
+        let mut cfg = load_runtime_config(harness, state_dirs, &env)?;
+        if self.fs_isolate {
+            let binary = env
+                .get("CHOBITS_BWRAP_BIN")
+                .map(String::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| cfg.file_cfg.get("sandbox")?.get("bwrap_bin")?.as_str())
+                .unwrap_or("bwrap");
+            cfg.bwrap_bin = Some(crate::sandbox::preflight_bwrap(binary)?);
+        }
+        Ok(cfg)
     }
 
     /// Both modes go through the same startup checks before any server request.
@@ -115,6 +128,41 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn only_the_flag_enables_filesystem_isolation() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.json");
+        fs::write(
+            &file,
+            r#"{"worker":{"sandbox":{"bubblewrap_binary":"/missing/file-bwrap"}}}"#,
+        )
+        .unwrap();
+        let mut env = HashMap::from([
+            ("CHOBITS_WORKER_TOKEN".into(), "test-token".into()),
+            ("CHOBITS_CONFIG_FILE".into(), file.display().to_string()),
+        ]);
+        let mut args = ConnectArgs::default();
+        assert!(
+            args.load_config("codex", None, env.clone())
+                .unwrap()
+                .bwrap_bin
+                .is_none()
+        );
+        args.fs_isolate = true;
+        let err = args.load_config("codex", None, env.clone()).unwrap_err();
+        assert!(matches!(err, WorkerError::Preflight(msg) if msg.contains("/missing/file-bwrap")));
+        env.insert("CHOBITS_BWRAP_BIN".into(), "/missing/env-bwrap".into());
+        let err = args.load_config("codex", None, env.clone()).unwrap_err();
+        assert!(matches!(err, WorkerError::Preflight(msg) if msg.contains("/missing/env-bwrap")));
+        args.fs_isolate = false;
+        assert!(
+            args.load_config("codex", None, env)
+                .unwrap()
+                .bwrap_bin
+                .is_none()
+        );
+    }
+
+    #[test]
     fn explicit_connection_settings_win_and_private_paths_are_masked() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -150,6 +198,7 @@ mod tests {
             config: Some(config.display().to_string()),
             token_file: Some(token.display().to_string()),
             server_url: Some("https://cli:9999/".into()),
+            fs_isolate: false,
             check: true,
         };
         let cfg = args.load_config("codex", None, env.clone()).unwrap();

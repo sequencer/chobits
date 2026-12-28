@@ -335,6 +335,7 @@ EOF
       package = chobitsPkg;
       worker = {
         enable = true;
+        fsIsolate = true;
         workersPackage = demoWorkers;
         inherit instances;
       };

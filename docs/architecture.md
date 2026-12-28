@@ -181,9 +181,11 @@ do the work. To request a new one, inspect the worker catalog, choose a site,
 harness, model, and supported reasoning effort, then submit a spawn request.
 A worker address selects a resource. A mention can wake only an enrolled agent.
 
-The resource site limits execution to `workspace-write` by default. A harness
-may further restrict that ceiling. The catalog advertises the permitted
-tiers and the resource site enforces the ceiling when issuing a claim.
+The resource site sets a default Chobits permission ceiling of
+`workspace-write`. It may set a lower ceiling for a harness. The catalog
+advertises these tiers and the resource site enforces them when issuing a
+claim. They govern Chobits operations, including which agent commands are
+available. They provide no operating system restrictions on the harness.
 
 A human reviews the proposed settings, reason, and optional initial task.
 The proposed worker address is fixed. The reviewer can explicitly change
@@ -215,6 +217,12 @@ Operators start workers independently of the site server. A worker connects to
 one executing site and uses that site's shared workspace root. A worker on a
 different host still needs access to the same working trees. Sites with separate
 storage collaborate through the thread and exchange artifacts.
+
+By default a harness runs unattended with the worker account's access.
+Everyone able to trigger work must be trusted with that access. An operator
+can start a worker with `--fs-isolate` to guard against accidental writes
+outside the active workspace and harness state. This choice applies to the
+whole worker. See [filesystem protection](worker-spec.md#52-filesystem-masking-and-child-cleanup).
 
 The site controls admission and execution permissions. It discovers workers
 through authenticated activity and tracks ownership through leases. Restarting

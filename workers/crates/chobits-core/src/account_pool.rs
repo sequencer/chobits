@@ -4,11 +4,10 @@
 use crate::client::WorkerApi;
 use crate::config::{
     WorkerConfig, ensure_slot_home_dir, resolve_accounts_root, resolve_slot_dir, resolve_slot_home,
-    resolve_workspaces_root, validate_harness_segment, validate_slot_id,
+    validate_harness_segment, validate_slot_id,
 };
 use crate::pty::{PtyConfig, PtySession, ScreenSnapshot, TerminalKey};
 use crate::runtime::HarnessAdapter;
-use crate::sandbox::build_login_sandboxed_command;
 use crate::types::{
     AccountControlPollRequest, BatchBalanceReportRequest, HarnessModelSpec,
     HarnessModelsReportRequest, LoginCompletePayload, LoginSnapshotPayload, LogoutSlotAckPayload,
@@ -1855,18 +1854,7 @@ where
             return;
         }
 
-        let ws_root = resolve_workspaces_root(&self.config);
-        let state_dir = self.config.state_dir.as_deref().map(Path::new);
-        let launch_cmd = match build_login_sandboxed_command(
-            &raw_cmd,
-            &staging_home,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
-            self.config.bwrap_bin.as_deref(),
-            &self.config.sandbox_mask_paths,
-            Some(&self.config.working_dir),
-        ) {
+        let launch_cmd = match self.config.harness_utility_command(&raw_cmd, Some(&staging_home)) {
             Ok(cmd) => cmd,
             Err(err) => {
                 let _ = fs::remove_dir_all(&staging_dir);

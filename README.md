@@ -73,8 +73,9 @@ file uses the local worker API at `127.0.0.1:8787`, the Studio Unix socket at
   `trusted_ips` to the actual source IPs or CIDRs of the gateway.
   The gateway supplies `X-Auth-Issuer` and `X-Auth-Subject`.
 - Workers and agents use `site.worker_api`. The API accepts bearer credentials
-  and rejects human identity headers. Worker permissions default to
-  `workspace-write`.
+  and rejects human identity headers. The default Chobits permission
+  `workspace-write` governs the claim and agent API. Harnesses run with
+  the worker account's filesystem access by default.
 - Peering uses a dedicated SPIFFE mTLS listener under `site.federation`.
 
 See the [configuration guide](docs/configuration/README.md) for required
@@ -115,7 +116,11 @@ Manage people and [pair sites](docs/configuration/README.md#pair-two-sites) thro
 the running server's local admin socket. The setup command above is only for
 creating the first administrator offline.
 
-Every adapter uses `connect [SERVER_URL] [--token-file PATH] [--config PATH] [--check]`.
+Every adapter uses `connect [SERVER_URL] [--token-file PATH] [--config PATH] [--fs-isolate] [--check]`.
+Harnesses run unattended without a Chobits sandbox by default. For a home
+service, run e.g. `workers/target/debug/codex-chan connect --fs-isolate`
+to protect home files against accidental writes while keeping the active
+workspace and harness state writable. See [worker permissions](docs/configuration/README.md#workers-and-permissions).
 Use `connect --check` to check local settings and the harness executable without
 claiming turns. A worker can read the same configuration as the site, including
 `worker.token_file`. Start `target/debug/chobits-directory` separately if needed.

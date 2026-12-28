@@ -52,7 +52,7 @@ The operator or service manager owns the process lifecycle.
 
 ```sh
 codex-chan connect http://127.0.0.1:8787 --token-file /run/secrets/worker-token
-claude-chan connect --config /etc/chobits/config.json
+claude-chan connect --config /etc/chobits/config.json --fs-isolate
 ```
 
 Use `connect --check` to run local startup checks and exit without polling.
@@ -74,7 +74,7 @@ If `worker.api_url` is absent, derive it from `site.worker_api.listen_addr`
 when available. The server and worker must share the executing site's workspace
 tree. A URL alone provides no access to files on another host.
 
-Explicit `connect [SERVER_URL] [--token-file PATH] [--config PATH]` arguments
+Explicit `connect [SERVER_URL] [--token-file PATH] [--config PATH] [--fs-isolate]` arguments
 take precedence over the environment. Environment values take precedence
 over the selected JSON document, followed by defaults. An explicit token
 file overrides all other token sources. A malformed value fails startup.
@@ -93,9 +93,9 @@ file overrides all other token sources. A malformed value fails startup.
 | `CHOBITS_WORKER_MAX_CONCURRENCY` | `worker.max_concurrency` | integer | `4` | Maximum concurrent active Turns per Worker Process. |
 | `CHOBITS_MAX_WARM_SESSIONS` | `worker.max_idle_sessions` | integer | `8` | Maximum pooled `Warm-Idle` harness child processes. |
 | `CHOBITS_SESSION_IDLE_TTL_SECS` | `worker.idle_session_timeout_secs` | integer | `180` | Idle TTL after which a `Warm-Idle` child process MUST be terminated by the pool reaper. |
-| `CHOBITS_BWRAP_BIN` | `worker.sandbox.bubblewrap_binary` | string \| null | `null` | Path to `bwrap` binary for mount/PID isolation. |
+| `CHOBITS_BWRAP_BIN` | `worker.sandbox.bubblewrap_binary` | string | `"bwrap"` | Executable name or path used only with `--fs-isolate`. The worker also accepts `auto` and `auto:/path/to/bwrap`. |
 | `CHOBITS_SANDBOX_MASK_PATHS` | `worker.sandbox.mask_paths` | colon list \| string[] | `"/run/spire:/run/openbao"` *(plus `workspaces_root`, `<state_dir>`, `<cwd>/.chobits`)* | Host paths overlaid with empty `--tmpfs` (dirs) or `--ro-bind /dev/null` (regular files) inside child processes. |
-| `CHOBITS_HARNESS_STATE_DIRS` | `worker.sandbox.writable_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
+| `CHOBITS_HARNESS_STATE_DIRS` | `worker.sandbox.writable_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` with `--fs-isolate` so harnesses can persist native session state without `EROFS`. |
 
 ---
 
@@ -955,63 +955,34 @@ local bridge to this attempt.
 
 ### 5.2 Filesystem masking and child cleanup
 
-Use the [site runtime layout](server-spec.md#82-startup-and-recovery).
-Include the runtime and auth gateway socket directories in `safe_runtime_masks()`.
-Choose a dedicated subdirectory when a path names a shared system root.
+By default, run the harness directly as the worker account in the selected
+workspace. No Bubblewrap installation or probe is required. Environment
+scrubbing, claim checks and process cleanup apply in both modes.
 
-```pseudocode
-function build_sandboxed_command(
-    cmd: list<string>,
-    effective_permission: "read-only" | "workspace-write" | "full-access",
-    turn_working_dir: Path,
-    workspaces_root: Path,
-    state_dir: Path?,
-    bwrap_bin: Path?,
-    configured_mask_paths: list<Path>,
-    harness_state_dirs: list<Path>
-) -> list<string>:
-    if bwrap_bin is null:
-        require equivalent_outer_isolation(effective_permission)
-        return cmd
+Only `connect --fs-isolate` enables filesystem protection. This option applies
+to the worker for its lifetime. A configured executable alone has no effect.
+Resolve the executable once and probe the mount setup before polling, including
+during `--check`. A missing executable or failed probe fails preflight. Never
+retry a failed mount by running the command directly.
 
-    canon_turn_dir = canonicalize_realpath(turn_working_dir)
-    raw_masks = configured_mask_paths ++ safe_runtime_masks() ++ {"/run/spire", "/run/openbao", workspaces_root, process_cwd + "/.chobits"}
-                ++ ([state_dir] if state_dir is not null else [])
-    masks = unique(canonicalize_realpath(m) for m in raw_masks if path_exists_on_host(m))
+Apply the same filesystem policy to ordinary turns, side queries, logins and
+harness utility commands. The worker stays on the host. Bubblewrap gives the
+child a private mount namespace and may need a user namespace for unprivileged
+mounts. Keep the host PID, IPC and network namespaces, existing procfs and
+devices. This protects against accidental writes. It does not provide tenant
+isolation, prevent reading home files, or prevent access via host processes.
 
-    // 1. Permission-tiered root filesystem mount:
-    if effective_permission == "full-access":
-        wrapped = [bwrap_bin, "--bind", "/", "/"]
-    else:
-        // "workspace-write" and "read-only" mount host filesystem read-only + private /tmp
-        wrapped = [bwrap_bin, "--ro-bind", "/", "/", "--tmpfs", "/tmp"]
-
-    // 2. PID & device isolation (--unshare-pid MUST precede --proc /proc):
-    wrapped.extend(["--unshare-pid", "--dev", "/dev", "--proc", "/proc"])
-
-    // 3. Under "workspace-write" / "read-only", bind-mount harness native session state dirs writable
-    //    so harnesses (codex, agy) can persist session storage without EROFS (never overriding masked secrets).
-    if effective_permission in {"workspace-write", "read-only"}:
-        for d in unique(canonicalize_realpath(p) for p in harness_state_dirs if path_exists_on_host(p)):
-            if not (d is_inside any m in masks):
-                wrapped.extend(["--bind", d, d])
-
-    // 4. Mask secrets, site state, and sibling workspaces (directories via --tmpfs, regular files via /dev/null):
-    for m in masks:
-        if is_directory(m):
-            wrapped.extend(["--tmpfs", m])
-        else if is_regular_file(m):
-            wrapped.extend(["--ro-bind", "/dev/null", m])
-
-    // 5. Mount ONLY the active turn's workspace LAST (after masks), keeping secrets and sibling workspaces hidden:
-    if effective_permission == "read-only":
-        wrapped.extend(["--ro-bind", canon_turn_dir, canon_turn_dir])
-    else:
-        wrapped.extend(["--bind", canon_turn_dir, canon_turn_dir])
-
-    wrapped.extend(["--chdir", canon_turn_dir, "--die-with-parent", "--"])
-    return wrapped ++ cmd
-```
+1. Start with `--ro-bind / / --tmpfs /tmp --dev-bind /dev /dev`.
+2. Without an account slot, bind existing harness state directories writable.
+   Skip broad roots and directories inside a masked path.
+3. Hide sibling workspaces, worker and account state, configuration, credentials,
+   configured masks, and [site runtime paths](server-spec.md#82-startup-and-recovery).
+   Use temporary mounts for directories and bind `/dev/null` read-only over files.
+   Use a dedicated subdirectory for runtime paths that name a shared root.
+4. Restore the active account or login home writable and the session bridge
+   directory read-only when present. Bind only the active workspace writable
+   and set the working directory there. Utility commands have no workspace.
+5. Use `--die-with-parent` and pass the harness command after `--`.
 
 On Linux, spawn children from a dedicated OS thread that lives as long as
 the worker. In the child set `PR_SET_PDEATHSIG` to SIGTERM and immediately
@@ -1043,15 +1014,17 @@ function resolve_effective_permission(claimed: ClaimedTurn) -> Permission:
     return "read-only" if is_side_query(claimed) else tier
 ```
 
-Order tiers from least to most permissive as `read-only`, `workspace-write`,
-and `full-access`. A worker unable to enforce the requested isolation must
-fail preflight.
+The order is `read-only`, `workspace-write`, `full-access`. These tiers control
+claim and agent API authorization. They do not select a harness sandbox,
+approval mode, tool list or mount policy. Apply the same unattended defaults
+to every turn, including side queries.
 
-| Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) *(PTY default)* | Claude Code (`claude`) *(PTY default)* |
-|---|---|---|---|---|
-| `full-access` | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--mode auto --dangerously-skip-permissions` | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
-| `workspace-write` *(default)* | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--mode accept-edits --dangerously-skip-permissions` | `--permission-mode acceptEdits --dangerously-skip-permissions` |
-| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--mode plan` | `--permission-mode plan` |
+| Harness | Launch defaults |
+|---|---|
+| Codex | `sandbox="danger-full-access"`, `approvalPolicy="never"` |
+| Oh My Pi | `--mode rpc` with no tool filter |
+| Antigravity | `--mode auto --dangerously-skip-permissions` |
+| Claude Code | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
 
 The `agy-chan` and `claude-chan` adapters default to pooled interactive PTYs
 with loopback hooks and JSONL output. Claude uses inline settings for session
@@ -1066,16 +1039,18 @@ Use the server-issued `metadata.wake_mode`. Ordinary turns use `thread_wake`.
 Side queries use `summary_refresh`, `fuse_draft`, `next_prompt`, or `quote_ask`.
 Text from a participant cannot change the mode.
 
-Run a dedicated read-only child. Preserve the claimed binding in every
-checkpoint, suppress new session IDs, and leave the warm pool untouched.
+Run a dedicated child. Request read-only behavior in the prompt and enforce
+read-only agent commands. The harness still has local write access.
+Preserve the claimed binding in every checkpoint, suppress new session IDs,
+and leave the warm pool untouched.
 Report failure if the query cannot run. Never initiate session replacement.
 
 | Harness | Side query |
 |---|---|
-| Codex | Fork an ephemeral read-only thread. Fall back to a fresh ephemeral thread. |
-| Oh My Pi | Use native `btw` with read tools. Fall back to a temporary fork or stateless prompt and clean up. |
-| Antigravity | Use plan mode without resuming the bound session. Clean up the temporary session. |
-| Claude | Use plan mode with no persistence. Fork the bound session if available, otherwise use a stateless prompt. |
+| Codex | Fork an ephemeral thread. Fall back to a fresh ephemeral thread. |
+| Oh My Pi | Use native `btw`. Fall back to a temporary fork or stateless prompt and clean up. |
+| Antigravity | Start without resuming the bound session. Clean up the temporary session. |
+| Claude | Disable session persistence. Fork the bound session if available, otherwise use a stateless prompt. |
 
 ## 6. Concurrency and the warm session pool
 
@@ -1153,6 +1128,13 @@ interface TurnContext:
   non-default local API port. Verify the derived URL, explicit URL and token
   file precedence, and rejection of missing credentials before polling.
   Verify `--check` exits without claiming work.
+- Start each adapter with an unavailable Bubblewrap path. Verify that ordinary
+  startup ignores the path and `--fs-isolate --check` fails before polling.
+  Verify the same unattended flags on all claim tiers and side queries.
+- With Bubblewrap available, compare a direct run to `--fs-isolate`. Both
+  can write the workspace. Only the direct run can overwrite a regular file
+  in the user's home outside harness state. Check that the isolated child
+  shares the worker's PID, IPC and network namespaces.
 - Move a thread into review and change its human owner while a worker runs.
   Verify the same attempt continues, no extra wake appears and the final
   reply leaves the board stage unchanged.

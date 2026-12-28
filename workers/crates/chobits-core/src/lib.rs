@@ -45,11 +45,10 @@ pub use checkpoint::AttemptCheckpointer;
 pub use cli::ConnectArgs;
 pub use client::{WorkerApi, WorkerClient};
 pub use config::{
-    WorkerConfig, agy_flags_for_permission, agy_pty_flags_for_permission,
-    claude_flags_for_permission, claude_pty_flags_for_permission, codex_sandbox_for_permission,
+    WorkerConfig,
     ensure_slot_home_dir, expand_user, is_executable_file, load_file_settings,
     load_file_settings_with, load_worker_config, load_worker_config_from_env,
-    load_worker_config_from_env_with, normalize_permission, omp_flags_for_permission,
+    load_worker_config_from_env_with, normalize_permission,
     realpath_best_effort, resolve_accounts_root, resolve_effective_permission, resolve_slot_dir,
     resolve_slot_home, resolve_turn_workspace, resolve_worker_config_path, resolve_workspaces_root,
     validate_harness_segment, validate_slot_id, validate_worker_paths, which,
@@ -72,10 +71,8 @@ pub use runtime::{
     worker_claim_loop,
 };
 pub use sandbox::{
-    BwrapCapability, ProcessSpawner, build_login_sandboxed_command, build_sandboxed_command,
-    build_sandboxed_command_for_slot, build_sandboxed_command_for_slot_with_bridge,
-    deliver_prompt_stdin, get_default_spawner,
-    is_sensitive_sandbox_env, probe_bwrap_capability, read_stream_lines, scrub_child_environment,
+    ProcessSpawner, deliver_prompt_stdin, get_default_spawner,
+    is_sensitive_sandbox_env, read_stream_lines, scrub_child_environment,
     stream_process_pipes, terminate_child_process_group, terminate_process_group,
 };
 pub use types::*;
