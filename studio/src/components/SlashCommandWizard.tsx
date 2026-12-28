@@ -238,14 +238,14 @@ export function useSlashCommandWizard({
         } else if (wizard.stage === 'secrets') advanceToLease();
       },
       onBackspaceEmpty: stepBack,
-      onEscape: () => (wizard.stage === 'command' ? dismissKeepSlash(false) : replaceTriggerAndClose('')),
+      onEscape: () => dismissKeepSlash(),
     });
   };
 
   const handleLeaseKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
     if (!wizard || wizard.stage !== 'lease' || e.nativeEvent.isComposing) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); void confirmLease(); }
-    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); replaceTriggerAndClose(''); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissKeepSlash(); }
   };
 
   const openAtAnchor = (anchorStart: number, anchorEnd: number, stage: SlashWizardStage, el?: HTMLTextAreaElement | null) =>

@@ -253,7 +253,7 @@ export const SHELL_MESSAGES = definePairs({
   newThreadModalTitle: ["新建协同话题", "Start New Thread"], newThreadDefaultTitle: ["新对话", "New conversation"], newThreadFallbackHello: ["你好！", "Hello!"],
   newThreadFallbackHelloLower: ["你好！", "hello!"], newThreadInitialPrompt: ["初始提示词", "Initial prompt"],
   newThreadPromptHint: ["以 #1 开启新话题 · @提及 已加入成员或智能体请求注意/唤醒", "Starts a new thread as #1 · @mention admitted participants or agents to request attention/wake"],
-  newThreadPromptPlaceholder: ["输入内容，键入 @ 提及成员或新建智能体…", "Write a message, type @ to mention or create an agent…"],
+  newThreadPromptPlaceholder: ["输入 @ 提及成员或新建智能体，/ 使用命令…", "Type @ to mention someone or create an agent, or / for commands…"],
   newThreadSubmitTitle: ["发起话题 (Ctrl+Enter)", "Start thread (Ctrl+Enter)"], newThreadExitBtn: ["退出", "Exit"], newThreadCreateBtn: ["创建", "Create"],
   newThreadMentionCreateTitle: ["新建智能体", "Create new agent"],
   newThreadMentionCreateSub: ["选择 Harness · 模型 · 思考强度", "Choose harness · model · thinking effort"],

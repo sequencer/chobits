@@ -56,6 +56,31 @@ async function mount(completionModel: string | null = null) {
   return { el, input, dispatch, predict, draft: () => container.querySelector('output')!.textContent };
 }
 
+it.each([
+  ['@', 'completion', 'root'],
+  ['/', 'slash', 'command'],
+  ['/', 'slash', 'secrets'],
+])('keeps a literal %s when Escape closes the %s menu at %s', async (trigger, menu, stage) => {
+  const { el, input, draft } = await mount();
+  expect(el.placeholder).toContain('@ 提及成员');
+  expect(el.placeholder).toContain('/ 使用命令');
+  if (stage === 'secrets') {
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="/ 插入密钥租约"]')!.click());
+  } else {
+    await input(trigger);
+  }
+  const selector = `[data-testid="reply-${menu}-menu"]`;
+  expect(container.querySelector(selector)?.getAttribute('data-stage')).toBe(stage);
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(container.querySelector(selector)).toBeNull();
+  expect(draft()).toBe(trigger);
+  expect(el.value).toBe(trigger);
+  expect(document.activeElement).toBe(el);
+  expect(el.selectionStart).toBe(1);
+});
+
 it('preserves native caret and range without replaying a stale draft', async () => {
   const { el, input, draft } = await mount();
   await input('abcd');

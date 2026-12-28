@@ -493,7 +493,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                     />
                     <textarea
                       ref={attachTextareaRef} data-composer-input="true" rows={1} className="cb-composer-textarea"
-                      aria-label={placeholderText} placeholder={placeholderText} value={draft}
+                      aria-label={placeholderText} placeholder={`${placeholderText} ${t('composerShortcutHint')}`} value={draft}
                       onChange={ghostCompletion.handleChange} onKeyDown={handleKeyDown}
                       onFocus={() => { setPreviewOpen(false); ghostCompletion.handleFocus(); }}
                       onBlur={ghostCompletion.handleBlur} onSelect={ghostCompletion.handleSelect} onScroll={ghostCompletion.handleScroll}
