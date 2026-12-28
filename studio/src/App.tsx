@@ -377,6 +377,7 @@ function StudioWorkspaceShell(): JSX.Element {
           ) : (
             <LeftSidebar
               collapsed={isLeftRail}
+              onNavigate={mobileNavOpen ? closeMobilePanels : undefined}
               onExpand={() => setPanel({ ...panelRoute, kind: 'dashboard' })}
               onCollapse={
                 isDashboardView && !isMobile && dashboardNavExpanded

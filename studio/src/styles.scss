@@ -110,7 +110,6 @@ html, body, #root {
   padding: 0;
   height: 100%;
   height: 100dvh;
-  height: var(--cb-vvh, 100dvh);
   min-height: 0;
   overscroll-behavior: none;
   font-family: var(--sans);
@@ -126,7 +125,8 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
 .cb-shell-frame {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  // Keep the clipping ancestors full-height when the keyboard pans the frame down.
+  flex: 0 0 var(--cb-vvh, 100%);
   min-height: 0;
   width: 100%;
   overflow: hidden;
@@ -476,6 +476,12 @@ $proj-colors: (
   .cb-thread-quick-actions { display: none; align-items: center; flex-shrink: 0; padding-right: 0; }
   &:hover .cb-thread-quick-actions, &:focus-within .cb-thread-quick-actions { display: inline-flex; }
   .cds--popover-container { display: inline-flex; }
+}
+
+// Revealing controls on simulated hover can consume the first tap and move its target.
+@media (hover: none), (any-pointer: coarse) {
+  .cb-vdir-row .cb-vdir-actions,
+  .cb-thread-row-wrap .cb-thread-quick-actions { display: inline-flex; }
 }
 
 .cb-sidebar-footer {

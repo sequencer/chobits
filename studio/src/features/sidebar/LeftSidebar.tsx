@@ -33,13 +33,14 @@ function readThreadDrag(dt: DataTransfer | null, fallback: string | null): strin
 
 export interface LeftSidebarProps {
   collapsed?: boolean;
+  onNavigate?: () => void;
   onExpand?: () => void;
   onCollapse?: () => void;
   resizeHandle?: ReactNode;
 }
 
 export const LeftSidebar = memo(function LeftSidebar({
-  collapsed = false, onExpand, onCollapse, resizeHandle,
+  collapsed = false, onNavigate, onExpand, onCollapse, resizeHandle,
 }: LeftSidebarProps) {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
@@ -183,7 +184,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         }}
         onDragEnd={clearDrag}
       >
-        <button type="button" className={`cb-nav-item is-thread-card${centerView === 'thread' && thread.id === activeThreadId ? ' is-active' : ''}`} style={{ '--nav-indent': '14px' } as CSSProperties} onClick={() => actions.openThread(thread.id)}>
+        <button type="button" className={`cb-nav-item is-thread-card${centerView === 'thread' && thread.id === activeThreadId ? ' is-active' : ''}`} style={{ '--nav-indent': '14px' } as CSSProperties} onClick={() => { actions.openThread(thread.id); onNavigate?.(); }}>
           <div className="cb-row-between">
             <span className="cb-nav-item-main" title={thread.title}>
               {userPinned && <PinFilled size={12} className="cb-pin-inline" aria-hidden="true" />}{thread.title}
@@ -237,7 +238,7 @@ export const LeftSidebar = memo(function LeftSidebar({
           <button type="button" className="cb-folder-collapse-btn" aria-expanded={isExpanded} aria-label={toggleAria} title={toggleAria} onClick={() => actions.toggleProjectFolderCollapsed(opts.folderId)}>
             {isExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           </button>
-          <button type="button" className="cb-nav-item cb-folder-title-btn is-flex-1" title={opts.title} onClick={() => actions.openProjectDashboard(opts.folderId)}>
+          <button type="button" className="cb-nav-item cb-folder-title-btn is-flex-1" title={opts.title} onClick={() => { actions.openProjectDashboard(opts.folderId); onNavigate?.(); }}>
             {opts.icon}<span className="cb-nav-item-main">{opts.name}</span><span className="cb-helper-mono">{opts.threads.length}</span>
           </button>
           {opts.allowNewThread && (
@@ -278,17 +279,17 @@ export const LeftSidebar = memo(function LeftSidebar({
 
       <div className="cb-sidebar-scroll">
         <nav className="cb-mobile-nav-section" aria-label={t('topbarNavAria')}>
-          <button type="button" className={`cb-nav-item${centerView === 'dashboard' ? ' is-active' : ''}`} onClick={() => actions.openDashboard()}>
+          <button type="button" className={`cb-nav-item${centerView === 'dashboard' ? ' is-active' : ''}`} onClick={() => { actions.openDashboard(); onNavigate?.(); }}>
             <Home size={16} className="cb-icon-fixed" aria-hidden="true" />
             <span className="cb-nav-item-main">{t('topbarDashboard')}</span>
             {actionableCount > 0 && <Tag size="sm" type="blue">{actionableCount}</Tag>}
           </button>
-          <button type="button" className={`cb-nav-item${centerView === 'wiki' ? ' is-active' : ''}`} onClick={() => actions.openGlobalWiki()}>
+          <button type="button" className={`cb-nav-item${centerView === 'wiki' ? ' is-active' : ''}`} onClick={() => { actions.openGlobalWiki(); onNavigate?.(); }}>
             <Book size={16} className="cb-icon-fixed" aria-hidden="true" />
             <span className="cb-nav-item-main">{t('topbarWiki')}</span>
             {totalWikiPages > 0 && <Tag size="sm" type="gray">{totalWikiPages}</Tag>}
           </button>
-          <button type="button" className={`cb-nav-item${centerView === 'cronjobs' ? ' is-active' : ''}`} onClick={() => actions.openCronjobsPage()}>
+          <button type="button" className={`cb-nav-item${centerView === 'cronjobs' ? ' is-active' : ''}`} onClick={() => { actions.openCronjobsPage(); onNavigate?.(); }}>
             <EventSchedule size={16} className="cb-icon-fixed" aria-hidden="true" />
             <span className="cb-nav-item-main">{t('topbarCronjobs')}</span>
             {enabledCronjobsCount > 0 && <Tag size="sm" type="gray">{enabledCronjobsCount}</Tag>}
