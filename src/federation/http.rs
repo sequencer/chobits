@@ -237,7 +237,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route("/fed/v1/studio/events", get(studio_events_sse))
         .route("/fed/v1/studio/predict/complete", post(studio_predict_complete))
-        .route("/fed/v1/studio/predict/provider", patch(super::completion::configure))
+        .route("/fed/v1/studio/predict/provider", get(super::completion::settings).patch(super::completion::configure))
         .route("/fed/v1/studio/predict/continue", post(super::completion::suggest))
         .route("/fed/v1/me/preferences", patch(update_my_preferences))
         .route("/fed/v1/me/approval-history", get(list_approval_history))

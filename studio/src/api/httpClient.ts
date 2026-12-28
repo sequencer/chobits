@@ -887,7 +887,16 @@ export const completeWordPrediction = (input: PredictWordCompleteInput) =>
     prefix: input.prefix,
   });
 
-export type ProviderChange = { action: 'enable'; model: string; apiKey: string } | { action: 'disable' };
+export interface CompletionProvider {
+  mode: 'completion' | 'chat';
+  baseUrl: string;
+  model: string;
+}
+
+export type ProviderChange = ({ action: 'enable'; apiKey: string } & CompletionProvider) | { action: 'disable' };
+
+export const fetchCompletionProvider = (signal: AbortSignal) =>
+  get<CompletionProvider | null>('/fed/v1/studio/predict/provider', { signal });
 
 export const configureCompletion = (change: ProviderChange) =>
   patch<{ completionModel: string | null }>('/fed/v1/studio/predict/provider', change);

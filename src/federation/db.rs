@@ -283,9 +283,23 @@ impl FedDb {
             }
             tx.commit().await?;
         }
+        let mut tx = self.begin_write().await?;
         sqlx::raw_sql(include_str!("../../sql/003_studio_completion.sql"))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        let provider_column: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('studio_completion_provider')
+             WHERE name = 'provider_json')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !provider_column {
+            // NULL preserves the original DeepSeek endpoint and credential binding.
+            sqlx::query("ALTER TABLE studio_completion_provider ADD COLUMN provider_json TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

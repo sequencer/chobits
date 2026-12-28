@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore } from 'react';
 import type { ProjectRoleInfo } from './studioPermissions';
 import type {
-  BorrowWorkerAccountResponse, HoldHashBinding, RelatedHoldWarningDetails,
+  BorrowWorkerAccountResponse, HoldHashBinding, ProviderChange, RelatedHoldWarningDetails,
   StartWorkerLoginSessionInput, SubmitWorkerLoginInput, UpdateWorkerAccountSlotPatch,
 } from './httpClient';
 import type {
@@ -107,7 +107,7 @@ export interface StudioApi {
   canDecideExecutionHold(hold: ExecutionGateHold, viewerAddr?: string): boolean;
   decideSpawnRequest(requestId: string, input: DecideSpawnRequestInput): Promise<{ ok: boolean; spawnRequest?: AgentSpawnRequest; agent?: Identity; thread?: Thread; error?: string }>;
   canDecideSpawnRequest(req: AgentSpawnRequest, viewerAddr?: string): boolean;
-  configureCompletion(change: import('./httpClient').ProviderChange): Promise<void>;
+  configureCompletion(change: ProviderChange): Promise<void>;
   updateExecutionGatePolicy(patch: Partial<ExecutionGatePolicy>): void;
   loadThreadWorkspace(threadId: string, force?: boolean): Promise<void>;
   openThreadInfoPanel(): void; openStudioEditorAlone(threadId: string): void;

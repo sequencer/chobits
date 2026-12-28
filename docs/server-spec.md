@@ -978,7 +978,7 @@ Do not expose peer credentials to browsers or harnesses.
 | Route family | Responsibility |
 |---|---|
 | `GET /studio/bootstrap`, `GET /studio/events`, `/me/*`, `/inbox/*` | Authorized views, activity, personal preferences and receipts |
-| `POST /studio/predict/complete`, `POST /studio/predict/continue`, `PATCH /studio/predict/provider` | Local word completion, optional DeepSeek phrase completion and site-admin configuration |
+| `POST /studio/predict/complete`, `POST /studio/predict/continue`, `GET, PATCH /studio/predict/provider` | Local word completion, optional phrase completion and site-admin configuration |
 | `/users/map`, `/peers/{site_id}/health`, `/directory/*`, `GET /discover` | Identity, peer health, publication, discovery |
 | `GET /studio/project-activity`, `PUT /projects/{id}/threads/{localId}/plan`, `/threads/{id}/pin` | Project previews, planning and shared pins |
 | `/projects`, `/projects/{id}/members`, `/projects/{id}/wiki`, `/wikis` | Home project governance and knowledge |
@@ -994,24 +994,49 @@ Do not expose peer credentials to browsers or harnesses.
 | `POST /blobs`, `GET /blobs/{sha256}` | Stage and retrieve authorized artifacts |
 | `POST /worker/claim`, `POST /worker/attempts/{attempt_id}/checkpoint` | Worker protocol only |
 
-Local word completion works without a provider. A site administrator can
-enable DeepSeek in **Studio → Settings → General** by selecting a model and
-supplying a key. This applies to all users on the site and can incur API
-charges. Users can turn off DeepSeek for their account in the current browser.
-The provider route accepts `{"action":"enable","model":"deepseek-flash","apiKey":"…"}`
-or `{"action":"disable"}`. The other supported model is `deepseek-v4-pro`.
-The server encrypts the key under the site secrets key. Disabling deletes the
-configuration. Bootstrap and the `completion_provider_updated` event expose
-only `completionModel`, which is null when disabled.
+Local word completion works without a provider. In **Studio → Settings →
+General**, a site administrator can select the DeepSeek preset or a custom
+OpenAI-compatible API. Enabling phrase completion applies to everyone on
+the site and can incur charges. Users can turn it off for their account in
+the current browser. Existing DeepSeek configurations and browser opt-outs
+continue to work.
+
+Only site administrators can read or change `/studio/predict/provider`. A
+GET returns `null` or the saved base URL, mode and model. A PATCH enables or
+replaces the provider with a fresh key, or disables it with
+`{"action":"disable"}`. For services without authentication, select the
+no-key option to send an empty key. The server encrypts keys under the site
+secrets key and never returns them. Disabling deletes the configuration.
+Bootstrap and the `completion_provider_updated` event expose only
+`completionModel`, which is null when disabled.
+
+For example, to use a local chat server running on the Chobits host, send
+the following PATCH body.
+
+```json
+{
+  "action": "enable",
+  "baseUrl": "http://127.0.0.1:8000/v1",
+  "mode": "chat",
+  "model": "my-model",
+  "apiKey": ""
+}
+```
+
+Use an HTTPS base URL or loopback HTTP, without credentials, query string,
+fragment or completion path. The site appends `/completions` in
+`completion` mode or `/chat/completions` in `chat` mode. The DeepSeek preset
+uses `https://api.deepseek.com/beta` with `completion` and `deepseek-flash`.
+Only configure providers trusted to receive unsent drafts.
 
 After an edit and a 250 ms pause, Studio can request a phrase when no local
 word suggestion is available and IME composition has finished. The request
 contains only `prompt`, up to the last 512 characters of the current unsent
-prose line. That text can include private information. Studio sends no thread
-history or attachments to DeepSeek. The site calls the DeepSeek beta
-completions endpoint with a 16-token limit and a two-second timeout.
-Disabled, throttled or failed requests return `{"suffix":null}`.
-Accepting a suggestion edits the draft and never publishes a post.
+prose line. Studio excludes thread history and attachments. Both modes use
+a 16-token limit and a two-second timeout and return the same
+`{"suffix":"…"}` shape to Studio. Disabled, throttled or failed requests
+return `{"suffix":null}`. Accepting a suggestion edits the draft and never
+publishes a post.
 
 Studio direct creation uses `POST /studio/agents` with the local route
 `threadId` and the exact local `workerAddress`. Human thread administrators

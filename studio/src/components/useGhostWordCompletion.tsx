@@ -88,18 +88,14 @@ export function useGhostWordCompletion({
   // saved draft, moving the caret, or receiving an SSE update cannot send it.
   const allowRemote = usePhrasePreference(viewerScope);
   const model = allowRemote ? completionModel : null;
-  const [edit, setEdit] = useState<{ value: string; model: string; viewer: string } | null>(null);
-  const [phrase, setPhrase] = useState<{ edit: typeof edit; suffix: string } | null>(null);
-  const eligible = enabled && model && edit?.model === model && edit.viewer === viewerScope &&
-    edit.value === text && !wordSuffix && clampedCursor === text.length;
-  useEffect(() => {
-    if (!enabled || !model || (edit && (edit.model !== model || edit.viewer !== viewerScope ||
-      edit.value !== text || clampedCursor !== text.length))) {
-      setEdit(null);
-      setPhrase(null);
-    }
-  }, [enabled, model, viewerScope, edit, text, clampedCursor]);
-  const remoteSuffix = eligible && phrase?.edit === edit ? phrase.suffix : null;
+  const [edit, setEdit] = useState<{ value: string; model: string; viewer: string; suffix?: string } | null>(null);
+  // Invalidate an edit permanently on selection or provider changes. Returning
+  // to the same caret position must not replay an old request.
+  const validEdit = enabled && model && edit?.model === model && edit.viewer === viewerScope &&
+    edit.value === text && clampedCursor === text.length;
+  if (edit && !validEdit) setEdit(null);
+  const eligible = validEdit && !wordSuffix;
+  const remoteSuffix = eligible ? edit?.suffix ?? null : null;
   const ghostSuffix = wordSuffix || remoteSuffix;
   useEffect(() => {
     if (!eligible || !edit || remoteSuffix) return;
@@ -108,7 +104,7 @@ export function useGhostWordCompletion({
     const request = new AbortController();
     const timer = window.setTimeout(() => {
       void completePhrase(prompt, request.signal).then(({ suffix }) => {
-        if (suffix && !request.signal.aborted) setPhrase({ edit, suffix });
+        if (suffix && !request.signal.aborted) setEdit((current) => current === edit ? { ...edit, suffix } : current);
       }).catch(() => { /* Local word completion remains available. */ });
     }, 250);
     return () => { window.clearTimeout(timer); request.abort(); };
@@ -209,7 +205,7 @@ export function useGhostWordCompletion({
       return true;
     }
     return false;
-  }, [acceptGhost, clampedCursor, controller, disabled, ghostSuffix, text]);
+  }, [acceptGhost, clampedCursor, controller, disabled, ghostSuffix, remoteSuffix, text]);
 
   const handleFocus = useCallback(() => {
     setFocused(true);

@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { getDevtoolsCaptureSnapshot } from '../../api/devtoolsRecorder';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
-import { CompletionSettings } from './UserSettingsPage';
+import { CompletionSettings } from './CompletionSettings';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const container = document.body.appendChild(document.createElement('div'));
@@ -31,6 +31,7 @@ afterEach(async () => {
 it('enables site completion, clears the key and removes it without capturing any credentials', async () => {
   const fetchMock = vi.fn()
     .mockResolvedValueOnce(Response.json({ completionModel: 'deepseek-flash' }))
+    .mockResolvedValueOnce(Response.json({ model: 'deepseek-flash', mode: 'completion', baseUrl: 'https://api.deepseek.com/beta' }))
     .mockResolvedValueOnce(Response.json({ completionModel: null }));
   vi.stubGlobal('fetch', fetchMock);
   await mount(true, null);
@@ -42,9 +43,9 @@ it('enables site completion, clears the key and removes it without capturing any
   await act(async () => { password.dispatchEvent(new Event('input', { bubbles: true })); });
   await act(async () => save.click());
   expect(fetchMock).toHaveBeenCalledWith('/fed/v1/studio/predict/provider', expect.objectContaining({
-    method: 'PATCH', body: JSON.stringify({ action: 'enable', model: 'deepseek-flash', apiKey: 'test-private-credential' }),
+    method: 'PATCH', body: JSON.stringify({ action: 'enable', mode: 'completion', baseUrl: 'https://api.deepseek.com/beta', model: 'deepseek-flash', apiKey: 'test-private-credential' }),
   }));
-  expect(password.value).toBe('');
+  expect(container.querySelector<HTMLInputElement>('#completion-api-key')?.value).toBe('');
   expect(JSON.stringify(getDevtoolsCaptureSnapshot())).not.toContain('test-private-credential');
   expect(container.querySelector('#completion-browser')).not.toBeNull();
   await act(async () => container.querySelectorAll<HTMLButtonElement>('.cb-completion-actions button')[1]!.click());
@@ -55,4 +56,25 @@ it('offers only a browser preference to non-admins on enabled sites', async () =
   await mount(false, 'deepseek-flash');
   expect(container.querySelector('#completion-api-key')).toBeNull();
   expect(container.querySelector('#completion-browser')).not.toBeNull();
+});
+
+it('loads a custom chat endpoint for admins and can switch to keyless text completion', async () => {
+  const config = { mode: 'chat', baseUrl: 'http://127.0.0.1:8000/v1', model: 'my/model:small' };
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json(config))
+    .mockResolvedValueOnce(Response.json({ completionModel: config.model }));
+  vi.stubGlobal('fetch', fetchMock);
+  await mount(true, config.model);
+  expect(container.querySelector<HTMLInputElement>('#completion-url')?.value).toBe(config.baseUrl);
+  const mode = container.querySelector<HTMLSelectElement>('#completion-mode')!;
+  expect(mode.value).toBe('chat');
+  await act(async () => {
+    mode.value = 'completion';
+    mode.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await act(async () => container.querySelector<HTMLInputElement>('#completion-no-key')!.click());
+  await act(async () => container.querySelector<HTMLButtonElement>('.cb-completion-actions button')!.click());
+  expect(JSON.parse(fetchMock.mock.calls[1]![1].body as string)).toEqual({
+    action: 'enable', ...config, mode: 'completion', apiKey: '',
+  });
 });

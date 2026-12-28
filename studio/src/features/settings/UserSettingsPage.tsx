@@ -1,7 +1,7 @@
 import { matchesThreadIdentity } from '../../types/models';
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile, Select, SelectItem,
+  Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
   StructuredListBody, StructuredListCell, StructuredListHead,
   StructuredListRow, StructuredListWrapper,
   Table, TableBody, TableCell, TableContainer, TableExpandHeader, TableExpandRow,
@@ -24,7 +24,7 @@ import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import { setPhrasePreference, usePhrasePreference } from '../../lib/phraseCompletion';
+import { CompletionSettings } from './CompletionSettings';
 import { setBrowserNotifications, useBrowserNotificationStatus } from '../shell/BrowserNotifications';
 import type { Identity, ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
 import '../../styles/carbon-data-table.scss';
@@ -76,67 +76,6 @@ function SectionHeader({ id, title, count, subtitle, action }: { id: string; tit
       </div>
       {action && <div className="cb-section-actions">{action}</div>}
     </div>
-  );
-}
-
-export function CompletionSettings({ viewer, admin }: { viewer: string; admin: boolean }) {
-  const t = useSliceT(SHELL_MESSAGES);
-  const current = useStudioSelector((s) => s.completionModel);
-  const { configureCompletion } = useStudioActions();
-  const enabled = usePhrasePreference(viewer);
-  const [selection, setSelection] = useState<string>();
-  const [apiKey, setApiKey] = useState('');
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<'saved' | 'failed'>();
-  const model = selection ?? current ?? 'deepseek-flash';
-  if (current === undefined || (!admin && !current)) return null;
-  const save = async (enable: boolean) => {
-    setPending(true);
-    setNotice(undefined);
-    try {
-      await configureCompletion(enable ? { action: 'enable', model, apiKey: apiKey.trim() } : { action: 'disable' });
-      setApiKey('');
-      setSelection(undefined);
-      setNotice('saved');
-    } catch { setNotice('failed'); }
-    finally { setPending(false); }
-  };
-  return (
-    <Grid fullWidth className="cb-grid-default">
-      <Column sm={4} md={8} lg={16}>
-        <Tile className="cb-settings-card">
-          <div>
-            <h2 className="cb-section-title">{t('completionTitle')}</h2>
-            <p className="cb-section-subtitle">{current ? t('completionActive', { model: current }) : t('completionInactive')}</p>
-            <p className="cb-section-subtitle">{t('completionPrivacy')}</p>
-          </div>
-          {current && (
-            <Toggle id="completion-browser" labelText={t('completionBrowser')} toggled={enabled}
-              labelA={t('completionOff')} labelB={t('completionOn')}
-              onToggle={(next) => { try { setPhrasePreference(viewer, next); } catch { setNotice('failed'); } }} />
-          )}
-          {admin && <>
-            <Select id="completion-model" labelText={t('completionModel')} value={model}
-              disabled={pending} onChange={(event) => setSelection(event.target.value)}>
-              <SelectItem value="deepseek-flash" text="DeepSeek Flash" />
-              <SelectItem value="deepseek-v4-pro" text="DeepSeek V4 Pro" />
-            </Select>
-            <PasswordInput id="completion-api-key" labelText={t('completionKey')} autoComplete="new-password"
-              disabled={pending} value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
-            <div className="cb-section-actions cb-completion-actions">
-              <Button size="sm" disabled={pending || !apiKey.trim()} onClick={() => void save(true)}>
-                {current ? t('completionUpdate') : t('completionEnable')}
-              </Button>
-              {current && <Button kind="danger--tertiary" size="sm" disabled={pending} onClick={() => void save(false)}>
-                {t('completionRemove')}
-              </Button>}
-            </div>
-          </>}
-          {notice && <InlineNotification lowContrast kind={notice === 'saved' ? 'success' : 'error'}
-            title={notice === 'saved' ? t('completionSaved') : t('completionFailed')} onCloseButtonClick={() => setNotice(undefined)} />}
-        </Tile>
-      </Column>
-    </Grid>
   );
 }
 

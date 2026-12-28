@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import { extractWordCompletionQuery } from './wordCompletion';
 
-function preferenceKey(viewer: string) { return `chobits:deepseek-off:${viewer}`; }
-const changed = 'chobits:deepseek-preference';
+function preferenceKey(viewer: string) { return `chobits:phrase-off:${viewer}`; }
+const changed = 'chobits:phrase-preference';
 
 function subscribe(notify: () => void) {
   window.addEventListener(changed, notify);
@@ -15,7 +15,11 @@ function subscribe(notify: () => void) {
 
 export function usePhrasePreference(viewer: string) {
   return useSyncExternalStore(subscribe, () => {
-    try { return localStorage.getItem(preferenceKey(viewer)) !== '1'; }
+    try {
+      // Carry forward existing opt-outs when upgrading a DeepSeek-only site.
+      const value = localStorage.getItem(preferenceKey(viewer)) ?? localStorage.getItem(`chobits:deepseek-off:${viewer}`);
+      return value !== '1';
+    }
     catch { return false; }
   }, () => false);
 }
@@ -23,6 +27,7 @@ export function usePhrasePreference(viewer: string) {
 export function setPhrasePreference(viewer: string, enabled: boolean) {
   if (enabled) localStorage.removeItem(preferenceKey(viewer));
   else localStorage.setItem(preferenceKey(viewer), '1');
+  localStorage.removeItem(`chobits:deepseek-off:${viewer}`);
   window.dispatchEvent(new Event(changed));
 }
 
