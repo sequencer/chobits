@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Button, Checkbox, Column, Grid, InlineNotification, PasswordInput, Select, SelectItem, TextInput, Tile, Toggle } from '@carbon/react';
+import { Button, Checkbox, Column, Grid, InlineNotification, PasswordInput, TextInput, Tile, Toggle } from '@carbon/react';
 import { fetchCompletionProvider, type CompletionProvider } from '../../api/httpClient';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { DropdownField } from '../../components/DropdownField';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { setPhrasePreference, usePhrasePreference } from '../../lib/phraseCompletion';
@@ -48,23 +49,22 @@ function ProviderForm({ current, onNotice }: {
   const canSave = config && config.baseUrl.trim() && config.model.trim() && (noKey || apiKey.trim());
   return <>
     {config && <>
-      <Select id="completion-preset" labelText={t('completionPreset')} disabled={pending}
-        value={custom ? 'custom' : 'deepseek'} onChange={(event) => {
-          const next = event.target.value === 'custom';
+      <DropdownField id="completion-preset" label={t('completionPreset')} disabled={pending}
+        value={custom ? 'custom' : 'deepseek'}
+        options={[['deepseek', 'DeepSeek'], ['custom', t('completionCustom')]]}
+        onChange={(preset) => {
+          const next = preset === 'custom';
+          if (next === custom) return;
           setCustom(next);
           setApiKey('');
           setNoKey(false);
           setConfig(next ? { mode: 'completion', baseUrl: '', model: '' } : deepSeek);
-        }}>
-        <SelectItem value="deepseek" text="DeepSeek" />
-        <SelectItem value="custom" text={t('completionCustom')} />
-      </Select>
+        }} />
       {custom && <>
-        <Select id="completion-mode" labelText={t('completionMode')} disabled={pending} value={config.mode}
-          onChange={(event) => setConfig({ ...config, mode: event.target.value === 'chat' ? 'chat' : 'completion' })}>
-          <SelectItem value="completion" text={t('completionText')} />
-          <SelectItem value="chat" text={t('completionChat')} />
-        </Select>
+        <DropdownField<CompletionProvider['mode']> id="completion-mode" label={t('completionMode')}
+          disabled={pending} value={config.mode}
+          options={[['completion', t('completionText')], ['chat', t('completionChat')]]}
+          onChange={(mode) => setConfig({ ...config, mode })} />
         <TextInput id="completion-url" labelText={t('completionUrl')} value={config.baseUrl}
           placeholder="https://example.com/v1" helperText={t('completionUrlHint')} disabled={pending}
           onChange={(event) => { setConfig({ ...config, baseUrl: event.target.value }); setApiKey(''); }} />

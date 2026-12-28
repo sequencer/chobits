@@ -28,6 +28,24 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+async function choose(id: string, text: string) {
+  const trigger = container.querySelector<HTMLButtonElement>(`#${id} [role="combobox"]`)!;
+  await act(async () => trigger.click());
+  const options = Array.from(container.querySelectorAll<HTMLElement>('[role="option"]'));
+  const option = options.find((item) => item.textContent?.includes(text));
+  expect(option).toBeDefined();
+  await act(async () => option!.click());
+}
+
+it('switches provider presets through the Carbon dropdown', async () => {
+  await mount(true, null);
+  await choose('completion-preset', 'OpenAI');
+  expect(container.querySelector('#completion-mode [role="combobox"]')?.textContent).toContain('(/completions)');
+  await choose('completion-preset', 'DeepSeek');
+  expect(container.querySelector('#completion-mode')).toBeNull();
+  expect(container.querySelector<HTMLInputElement>('#completion-model')?.value).toBe('deepseek-flash');
+});
+
 it('enables site completion, clears the key and removes it without capturing any credentials', async () => {
   const fetchMock = vi.fn()
     .mockResolvedValueOnce(Response.json({ completionModel: 'deepseek-flash' }))
@@ -66,12 +84,8 @@ it('loads a custom chat endpoint for admins and can switch to keyless text compl
   vi.stubGlobal('fetch', fetchMock);
   await mount(true, config.model);
   expect(container.querySelector<HTMLInputElement>('#completion-url')?.value).toBe(config.baseUrl);
-  const mode = container.querySelector<HTMLSelectElement>('#completion-mode')!;
-  expect(mode.value).toBe('chat');
-  await act(async () => {
-    mode.value = 'completion';
-    mode.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+  expect(container.querySelector('#completion-mode [role="combobox"]')?.textContent).toContain('/chat/completions');
+  await choose('completion-mode', '(/completions)');
   await act(async () => container.querySelector<HTMLInputElement>('#completion-no-key')!.click());
   await act(async () => container.querySelector<HTMLButtonElement>('.cb-completion-actions button')!.click());
   expect(JSON.parse(fetchMock.mock.calls[1]![1].body as string)).toEqual({
