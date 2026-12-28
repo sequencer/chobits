@@ -115,6 +115,22 @@ schedules no work. Publish assignments and results in the thread. A running
 agent and a pending approval can coexist on a card at any stage. Closing the
 thread removes its card until it reopens.
 
+### 2.3 Project repositories
+
+A project administrator can connect one Git repository as a starting point
+for new threads at the home site. The server uses the administrator’s saved
+credential for the selected URL. Connecting a repository authorizes sharing
+the resulting source with local thread workspace readers and agents. Consider
+that audience when admitting participants or moving threads. Remote sites
+receive neither the connection nor its credential.
+
+For example, Alice sets the project default to `main`. Bob creates a thread
+from `release/2` and posts a request. When the first agent needs the workspace,
+the server checks out `release/2` and records the commit. The agent starts
+in that checkout. Later agents at the same site see local edits. A change to
+the project default leaves this thread alone. Bob can choose an empty
+workspace for a separate planning thread.
+
 ## 3. Joining from another site
 
 A thread administrator invites an identity. After admission, the thread appears

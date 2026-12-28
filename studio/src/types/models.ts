@@ -200,6 +200,7 @@ export function isThreadPlan(value: unknown): value is ThreadPlan {
 }
 
 export interface Thread {
+  checkoutFailed?: boolean;
   id: string; threadId?: string; iid: number; projectId: string | null; hostSite: string; localSiteId?: string;
   title: string; status: 'open' | 'closed';
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
@@ -371,6 +372,8 @@ export interface ThreadAccessInfo {
 }
 
 export interface NewThreadDraft {
+  baseRef?: string | null;
+  emptyWorkspace?: boolean;
   spawnAgent?: SpawnAgentInput | null;
   id: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; updatedAt: string;
 }

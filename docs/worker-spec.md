@@ -192,6 +192,7 @@ with no work returns 204. A competing process receives 409 and retries after
         "post_seq": 5,
         "in_reply_to": 4,
         "wake_mode": "thread_wake",
+        "git_base": {"ref": "main", "commit": "82de1410123456789abcdef0123456789abcdef0"},
         "reasoning_effort": "high",
         "permission": "workspace-write"
       }
@@ -622,6 +623,12 @@ Validate the server-assigned `workspace_id` as a canonical UUIDv4. Open only
 The server initializes it before claim. Fail preflight if the mapping is missing,
 ambiguous, or unsafe. Never use a directory supplied by a peer, post, agent
 name, or process working directory.
+
+For a Git checkout the server adds `payload.metadata.git_base` to the claim.
+Render the starting `ref` (or HEAD if null) and `commit` as escaped data in
+`<context>`. The current working tree can have changed since checkout.
+Scratchpads omit this field. A connection supplies no Git credentials to a
+worker. Leave the triggering post unchanged and do not repeat initialization.
 
 A local path is meaningful only at this site. Do not prefetch or unpack
 attachments. Keep native session data outside the shared working tree and
@@ -1165,6 +1172,9 @@ interface TurnContext:
 - Drop checkpoint responses, replay sealed data, expire a running lease,
   and transfer harness ownership. Verify ordered frames, bounded memory,
   the 4 MiB request limit, and rejection of stale writers.
+- Claim a Git-backed thread after its first checkout. Verify the base commit
+  and escaped branch in context, original trigger text and absence of Git
+  credentials. Resume after a local edit and verify the edit survives.
 - Run a remote and a local thread with the same display number. Verify the
   correct workspace and participant map. Reuse a warm child and verify the
   old bridge capability can no longer execute commands.

@@ -392,6 +392,8 @@ export const apiDeleteWikiPage = (projectId: string, slug: string) =>
 
 // Threads, Posts, Agents & Runs
 export const apiCreateThread = async (input: {
+  baseRef?: string;
+  emptyWorkspace?: boolean;
   title: string;
   prompt: string;
   projectId: string | null;
@@ -405,6 +407,7 @@ export const apiCreateThread = async (input: {
   const body = {
     title: input.title,
     prompt: input.prompt,
+    ...(input.emptyWorkspace ? { emptyWorkspace: true } : input.baseRef ? { baseRef: input.baseRef } : {}),
     projectId: input.projectId,
     summaryAgent: input.summaryAgent,
     ...(input.spawnAgent ? { spawnAgent: input.spawnAgent } : {}),
@@ -1021,3 +1024,22 @@ export async function apiUploadWorkspaceFile(threadId: string, filePath: string)
   const uploaded = await apiUploadBlob(new File([file.content], name, { type: 'text/plain' }), threadId);
   return { ...uploaded, path: file.path };
 }
+
+export interface RepositoryConfig {
+  repoUrl: string;
+  baseRef: string;
+  shallow: boolean;
+  auth: 'none' | 'token' | 'password' | 'sshKey';
+  username: string;
+  secretId: string | null;
+}
+
+export interface RepositoryBranches { baseRef: string; branches: string[] }
+const repositoryPath = (project: string) => `/fed/v1/projects/${enc(project)}/repository`;
+export const fetchProjectRepository = (project: string, signal: AbortSignal) =>
+  get<(RepositoryBranches & Partial<RepositoryConfig>) | null>(repositoryPath(project), { signal });
+export const testProjectRepository = (project: string, input: RepositoryConfig) =>
+  post<RepositoryBranches>(repositoryPath(project) + '/test', input);
+export const saveProjectRepository = (project: string, input: RepositoryConfig) =>
+  put<RepositoryBranches>(repositoryPath(project), input);
+export const disconnectProjectRepository = (project: string) => del(repositoryPath(project));

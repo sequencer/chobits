@@ -6,6 +6,9 @@ import { MentionCompletionMenu, useMentionCompletionWizard } from '../../compone
 import { SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { useI18n, useSliceT } from '../../i18n';
+import { DropdownField } from '../../components/DropdownField';
+import { fetchProjectRepository, type RepositoryBranches } from '../../api/httpClient';
+import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import type { SpawnAgentInput } from '../../types/models';
@@ -35,6 +38,23 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const spawnAgent = selectedThreadAgent(prompt, agentDraft);
   const preferredProject = defaultProjectId ?? savedDraft?.projectId;
   const resolvedProjectId = preferredProject && talkableProjects.some((p) => p.id === preferredProject) ? preferredProject : null;
+  const live = useStudioSelector((s) => s.isLiveSession);
+  const git = useSliceT(REPOSITORY_MESSAGES);
+  const [repository, setRepository] = useState<RepositoryBranches | null>(null);
+  const [workspace, setWorkspace] = useState(() => savedDraft?.projectId === resolvedProjectId
+    ? savedDraft.emptyWorkspace ? ':empty' : savedDraft.baseRef ?? '' : '');
+  const workspaceChoice = workspace === ':empty' ? { emptyWorkspace: true } : workspace ? { baseRef: workspace } : {};
+  const [lookupFailed, setLookupFailed] = useState(false);
+  useEffect(() => {
+    if (!live || !resolvedProjectId) return;
+    const request = new AbortController();
+    void fetchProjectRepository(resolvedProjectId, request.signal).then((repo) => {
+      if (request.signal.aborted) return;
+      setRepository(repo);
+      setWorkspace((value) => value === ':empty' || (value !== repo?.baseRef && repo?.branches.includes(value)) ? value : '');
+    }).catch(() => { if (!request.signal.aborted) setLookupFailed(true); });
+    return () => request.abort();
+  }, [live, resolvedProjectId]);
   const [draftConfirmOpen, setDraftConfirmOpen] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -100,6 +120,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     if (!trimmed || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     const createdId = actions.createThread({
+      ...workspaceChoice,
       title: '', prompt: trimmed, projectId: resolvedProjectId, summaryAgent: null, spawnAgent, draftId: savedDraft?.id,
     });
     actions.closeNewThreadModal();
@@ -135,6 +156,11 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="nt-slash" />
           </div>
           {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
+          {lookupFailed && <p className="cb-modal-helper" role="alert">{git('loadError')}</p>}
+          {repository && <DropdownField id="thread-workspace" label={git('workspace')} value={workspace}
+            onChange={setWorkspace} size="sm" type="inline"
+            options={[['', repository.baseRef], ...repository.branches.filter((b) => b !== repository.baseRef)
+              .map((b): [string, string] => [b, b]), [':empty', git('empty')]]} />}
           <div className="cb-nt-actions-bar">
             <Button kind="secondary" size="2xl" className="cb-nt-action-btn" onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
             <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={handleSubmit} data-testid="new-thread-create-btn">{t('newThreadCreateBtn')}</Button>
@@ -152,7 +178,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
         <ModalFooter>
           <Button kind="danger--tertiary" data-testid="new-thread-draft-discard-btn" onClick={() => { actions.deleteThreadDraft(savedDraft?.id); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadDraftDiscard')}</Button>
           <Button kind="secondary" data-testid="new-thread-draft-keep-btn" onClick={handleCloseConfirm}>{t('newThreadDraftKeep')}</Button>
-          <Button kind="primary" disabled={!prompt.trim()} data-testid="new-thread-draft-save-btn" onClick={() => { actions.saveThreadDraft({ id: savedDraft?.id ?? null, title: '', prompt, projectId: resolvedProjectId, summaryAgent: null, spawnAgent }); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadSaveDraftBtn')}</Button>
+          <Button kind="primary" disabled={!prompt.trim()} data-testid="new-thread-draft-save-btn" onClick={() => { actions.saveThreadDraft({ ...workspaceChoice, id: savedDraft?.id ?? null, title: '', prompt, projectId: resolvedProjectId, summaryAgent: null, spawnAgent }); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadSaveDraftBtn')}</Button>
         </ModalFooter>
       </ComposedModal>
     </Theme>

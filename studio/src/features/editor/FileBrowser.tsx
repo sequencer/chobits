@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Breadcrumb, BreadcrumbItem } from '@carbon/react';
+import { Breadcrumb, BreadcrumbItem, Button } from '@carbon/react';
 import { FastTabs } from '../../components/FastCarbon';
 import { ArrowUp, At, CollapseAll, Compare, Copy, DocumentAdd, Download, Edit, FolderAdd, FolderOpen, TrashCan, View, ViewOff } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -9,6 +9,7 @@ import { basename, crumbs, join, parent, relative, within } from '../../files/pa
 import { entryRows, rangeOf, shownFolders, treeRows } from '../../files/tree-model';
 import { buildWorkspaceListings, deriveWorkspaceGitRepos } from '../../files/workspaceGit';
 import { useI18n, useSliceT } from '../../i18n';
+import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import type { Thread, WorkspaceFile } from '../../types/models';
 import { copyToClipboard, downloadTextFile } from './editorUtils';
@@ -35,8 +36,10 @@ export const FileBrowser = memo(function FileBrowser({
 }: FileBrowserProps) {
   const { locale } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
+  const git = useSliceT(REPOSITORY_MESSAGES);
   const s = useStudioSelector(
     (st) => ({
+      load: st.workspaceLoad?.[thread.id],
       theme: st.theme, extraFolders: st.foldersByThread[thread.id] ?? EMPTY_FOLDERS,
       repo: st.gitByThread[thread.id], slug: st.getThreadWorkspaceSlug(thread),
       revealFileRequest: st.revealFileRequest?.threadId === thread.id ? st.revealFileRequest : null,
@@ -225,6 +228,11 @@ export const FileBrowser = memo(function FileBrowser({
 
   return (
     <aside className="cb-file-browser" aria-label={t('browseWorkdirTitle')}>
+      {s.load?.pending && <p className="cb-workspace-notice" role="status">{git('loading')}</p>}
+      {s.load?.error && <div className="cb-workspace-notice">
+        <p role="alert">{git('failed')} · {s.load.error}</p>
+        <Button size="sm" kind="tertiary" onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>{git('retry')}</Button>
+      </div>}
       <div className="cb-path-bar">
         {folder !== repoRoot && <ToolBtn icon={ArrowUp} label={t('goParentFolder')} onClick={() => go(parent(folder))} />}
         <Breadcrumb noTrailingSlash aria-label={t('browseWorkdirTitle')}>

@@ -259,6 +259,16 @@ $git-colors: (
 .cb-line-counts-removed { color: var(--cds-support-error); }
 
 // 7. FileBrowser (PathBar, ContentSwitcher, Toolbar)
+.cb-workspace-notice {
+  @include col($spacing-03);
+  @include type.type-style('body-compact-01');
+  align-items: flex-start;
+  padding: $spacing-04;
+  overflow-wrap: anywhere;
+  color: var(--cds-text-primary);
+  background: var(--cds-layer-01);
+}
+
 .cb-file-browser { @include col; flex: 1; min-width: 0; min-height: 0; background: var(--cds-layer-01); color: var(--cds-text-primary); }
 
 .cb-path-bar {

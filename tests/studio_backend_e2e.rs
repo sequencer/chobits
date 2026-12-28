@@ -244,6 +244,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .json(&json!({
             "title": "Draft 1",
             "prompt": "Buffered prompt",
+            "baseRef": "feature/test",
             "spawnAgent": { "workerAddress": "codex@studio-a", "name": "draft-helper", "model": "test-model" },
             "projectId": proj_id
         }))
@@ -260,6 +261,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(fresh["userThreadDrafts"][0]["baseRef"], "feature/test");
     assert_eq!(fresh["userThreadDrafts"][0]["spawnAgent"]["model"], "test-model");
     assert_eq!(fresh["userThreadDrafts"][0]["spawnAgent"], draft["spawnAgent"]);
     http.delete(format!("{url}/fed/v1/me/thread-drafts/{draft_id}"))
@@ -3766,6 +3768,8 @@ async fn e2e_r01_workspace_init_worker_first_concurrent_failure_and_reconcile() 
         .send();
     let (claim_res, files_res) = tokio::join!(claim_fut, files_fut);
     let claimed = claim_res.unwrap().expect("turn must be claimed");
+    assert_eq!(claimed.input_snapshot.payload.metadata["git_base"]["commit"], base_commit);
+    assert!(build_turn_prompt(&url, &claimed).contains(&format!("Workspace started from Git main at {base_commit}.")));
     let files_resp = files_res.unwrap().error_for_status().unwrap();
     let files_json: Value = files_resp.json().await.unwrap();
     assert!(
@@ -5172,6 +5176,8 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
             &alice,
             None,
             chobits::federation::studio_store::UpsertDraftReq {
+                base_ref: None,
+                empty_workspace: false,
                 title: "Alice private".into(),
                 prompt: "secret".into(),
                 project_id: None,
@@ -5186,6 +5192,8 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
             &bob,
             alice_draft["id"].as_str(),
             chobits::federation::studio_store::UpsertDraftReq {
+                base_ref: None,
+                empty_workspace: false,
                 title: "Hijacked".into(),
                 prompt: "evil".into(),
                 project_id: None,
@@ -5498,6 +5506,196 @@ async fn e2e_r19_context_suffix_agreements_and_local_read_optimizations() {
     assert_eq!(pv["hasMoreReplies"], true);
 
     let _ = tref;
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn project_git_checkout() {
+    // Keep the SSH transport fixture out of other tests' environment. Git, including
+    // upload-pack, runs unmodified, with no external network or Git accounts.
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("CHOBITS_SSH_FIXTURE").is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ssh = fixture.path().join("ssh");
+        let origin = fixture.path().join("origin");
+        init_local_git_fixture_repo(&origin);
+        assert!(
+            Command::new("git")
+                .current_dir(&origin)
+                .args(["branch", "topic"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            &ssh,
+            r#"#!/bin/sh
+set -eu
+test "$(cat "$HOME/credential")" = test-private-key
+exec git upload-pack "$(dirname "$0")/origin"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut paths = vec![fixture.path().to_owned()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "project_git_checkout", "--nocapture"])
+                .env("CHOBITS_SSH_FIXTURE", "1")
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "git-site", |_| {}).await;
+    let http = reqwest::Client::new();
+    let alice = map_user(&http, &url, "idp", "alice", "alice").await;
+    engine.grant_console_admin(&alice.as_canonical()).await.unwrap();
+    let admin = engine.resolve_local_actor(&alice).await.unwrap();
+    poll_idle_worker(&engine, "codex").await;
+    let bob = map_user(&http, &url, "idp", "bob", "bob").await;
+    let user = |req: reqwest::RequestBuilder, subject: &str| {
+        req.header("x-auth-issuer", "idp")
+            .header("x-auth-subject", subject)
+    };
+    let ok = async |req: reqwest::RequestBuilder| {
+        let response = req.send().await.unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let project = ok(user(http.post(format!("{url}/fed/v1/projects")),"alice")
+        .json(&json!({"name":"Git", "initialMembers":[{"address":bob.as_canonical(),"permission":"talk"}]}))).await;
+    let id = project["id"].as_str().unwrap();
+    let secret = ok(user(http.post(format!("{url}/fed/v1/me/secrets")), "alice")
+        .json(&json!({"name":"DEPLOY_KEY","value":"test-private-key"})))
+    .await;
+    let endpoint = format!("{url}/fed/v1/projects/{id}/repository");
+    let config = json!({"repoUrl":"git@example.test:team/project.git","secretId":secret["id"],"auth":"sshKey","shallow":true});
+    assert_eq!(
+        user(http.put(&endpoint), "bob")
+            .json(&config)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let mut wrong = config.clone();
+    wrong["secretId"] = json!("missing");
+    assert_eq!(
+        user(http.post(format!("{endpoint}/test")), "alice")
+            .json(&wrong)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let probe = ok(user(http.post(format!("{endpoint}/test")), "alice").json(&config)).await;
+    assert_eq!(probe["branches"], json!(["main", "topic"]));
+    assert_eq!(probe["baseRef"], "main");
+    assert!(ok(user(http.get(&endpoint), "alice")).await.is_null());
+    ok(user(http.put(&endpoint), "alice").json(&config)).await;
+    let summary = ok(user(http.get(&endpoint), "bob")).await;
+    assert_eq!(summary, probe);
+    let threads = format!("{url}/fed/v1/threads");
+    let create = async |mut body: Value| {
+        body["title"] = json!("Git thread");
+        body["projectId"] = json!(id);
+        let result = ok(user(http.post(&threads), "bob").json(&body)).await;
+        assert!(!result.to_string().contains("test-private-key"));
+        result["id"].as_str().unwrap().to_owned()
+    };
+    let tid = create(json!({"baseRef":"topic"})).await;
+    let scratch = create(json!({"emptyWorkspace":true})).await;
+    let later = create(json!({})).await;
+    let revoked = create(json!({})).await;
+    let explicit = create(json!({"repoUrl":config["repoUrl"]})).await;
+    let ws = async |tid: &str| {
+        let key: String =
+            sqlx::query_scalar("SELECT workspace_id FROM thread_workspaces WHERE thread_id=$1")
+                .bind(tid)
+                .fetch_one(engine.db.pool())
+                .await
+                .unwrap();
+        engine.config.effective_workspaces_dir().join(key)
+    };
+    let path = ws(&tid).await;
+    assert!(!path.exists());
+    let files = |tid: &str| user(http.get(format!("{threads}/{tid}/files")), "bob");
+    // Even an identical client-supplied URL gets no implicit secret grant.
+    assert_eq!(files(&explicit).send().await.unwrap().status(), 400);
+    ok(files(&scratch)).await;
+    assert!(!ws(&scratch).await.join(".git").exists());
+    let mut updated = config.clone();
+    updated["shallow"] = json!(false);
+    ok(user(http.put(&endpoint), "alice").json(&updated)).await;
+    ok(files(&tid)).await;
+    assert!(path.join(".git/shallow").exists());
+    assert_eq!(
+        fs::read_to_string(path.join(".git/HEAD")).unwrap().trim(),
+        "ref: refs/heads/topic"
+    );
+    assert!(
+        !fs::read_to_string(path.join(".git/config"))
+            .unwrap()
+            .contains("test-private-key")
+    );
+    let full = create(json!({})).await;
+    ok(files(&full)).await;
+    assert!(!ws(&full).await.join(".git/shallow").exists());
+    ok(user(http.delete(&endpoint), "alice")).await;
+    let queue = async |thread: &str, name: &str| {
+        let agent = engine.spawn_direct_agent(&admin, SpawnAgentDirectReq {
+            thread_id: thread.into(), harness: Some("codex".into()), name: Some(name.into()),
+            sandbox_mode: Some("workspace-write".into()), ..Default::default()
+        }).await.unwrap();
+        let address = agent["address"].as_str().unwrap();
+        engine.submit_studio_post(&admin,thread,SubmitPostReq {
+            body: Some(format!("@{address} inspect files")), ..Default::default()
+        },None,0).await.unwrap();
+    };
+    queue(&later,"gitbot").await;
+    let claim = ClaimTurnRequest {
+        worker_id: "test-codex".into(), worker_instance_id: Uuid::new_v4(), harness: "codex".into(),
+        supports_steer: true, lease_seconds: 60, wait_ms: 0,
+    };
+    // A disconnected repository must not claim a worker or starve another thread.
+    assert!(engine.claim_turn(claim.clone()).await.unwrap().is_none());
+    queue(&scratch,"scratchbot").await;
+    let ready = engine.claim_turn(claim.clone()).await.unwrap().unwrap();
+    assert_eq!(ready.thread.thread_id, scratch);
+    assert!(ready.input_snapshot.payload.metadata.get("git_base").is_none());
+    assert_eq!(files(&later).send().await.unwrap().status(), 403);
+    let detail = || user(http.get(format!("{threads}/{later}")), "bob");
+    assert_eq!(ok(detail()).await["checkoutFailed"], true);
+    fs::write(path.join("README.md"), "local work").unwrap();
+    ok(files(&tid)).await;
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "local work"
+    );
+    ok(user(http.put(&endpoint), "alice").json(&updated)).await;
+    ok(files(&later)).await;
+    assert_eq!(ok(detail()).await["checkoutFailed"], false);
+    let recovered = engine.claim_turn(claim).await.unwrap().unwrap();
+    assert_eq!(recovered.thread.thread_id, later);
+    assert_eq!(recovered.input_snapshot.payload.metadata["git_base"]["ref"], "main");
+    assert!(recovered.secret_leases.is_empty());
+    let wire = serde_json::to_string(&recovered).unwrap();
+    assert!(!wire.contains("test-private-key") && !wire.contains("git@example.test"));
+    let delete_secret = http.delete(format!("{url}/fed/v1/me/secrets/{}", secret["id"].as_str().unwrap()));
+    assert!(user(delete_secret, "alice").send().await.unwrap().status().is_success());
+    assert_eq!(files(&revoked).send().await.unwrap().status(), 403);
+    ok(files(&tid)).await;
     for h in handles {
         h.abort();
     }

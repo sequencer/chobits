@@ -1822,6 +1822,10 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         .join("\n\n")
 }
 
+fn xml_escape(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn format_thread_wake_context(
     _server_url: &str,
     claimed: &ClaimedTurn,
@@ -1858,6 +1862,13 @@ fn format_thread_wake_context(
             snap.revision
         ),
     ];
+
+    if let Some(base) = snap.payload.metadata.get("git_base")
+        && let Some(commit) = base.get("commit").and_then(Value::as_str)
+    {
+        let branch = base.get("ref").and_then(Value::as_str).unwrap_or("HEAD");
+        lines.push(format!("Workspace started from Git {} at {}.", xml_escape(branch), xml_escape(commit)));
+    }
 
     if !omit_anchor && let Some(seq) = post_seq {
         let sender_canon = meta

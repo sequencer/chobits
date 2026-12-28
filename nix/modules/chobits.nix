@@ -503,7 +503,7 @@ in
           ++ lib.optional dirCfg.enable "chobits-directory.service"
           ++ lib.optional cfg.spiffe.enable "spire-agent.service";
         wantedBy = [ "multi-user.target" ];
-        path = [ pkgs.gitMinimal ];
+        path = [ pkgs.gitMinimal pkgs.openssh ];
         environment =
           { CHOBITS_CONFIG_FILE = "/etc/chobits/config.json"; }
           // lib.optionalAttrs (cfg.studioDist != null) {

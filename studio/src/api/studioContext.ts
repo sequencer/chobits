@@ -53,7 +53,7 @@ export interface StudioApi {
   setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setDirectoryOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
-  saveThreadDraft(input: { spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
+  saveThreadDraft(input: { baseRef?: string; emptyWorkspace?: boolean; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
   deleteThreadDraft(draftId?: string): void; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
   markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;
@@ -72,7 +72,7 @@ export interface StudioApi {
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): string | null;
   deleteProjectWikiPage(projectId: string, slug: string): void; moveThreadToProject(threadId: string, projectId: string | null): Promise<{ error?: string }>;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
-  createThread(input: { draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
+  createThread(input: { baseRef?: string; emptyWorkspace?: boolean; draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
   setThreadStatus(threadId: string, status: Thread['status']): void;
   setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
   refreshThreadSummary(threadId: string): void; updateThreadSummaryManual(threadId: string, summary: string): void;
@@ -162,6 +162,8 @@ export interface StudioContextValue extends StudioApi {
   selectedRunIdByThread: Record<string, string | null>; openTabsByThread: Record<string, string[]>;
   previewTabByThread: Record<string, string | null>; activeFileByThread: Record<string, string | null>;
   filesByThread: Record<string, WorkspaceFile[]>; foldersByThread: Record<string, string[]>;
+  isLiveSession: boolean;
+  workspaceLoad: Record<string, { error?: string; pending: boolean }>;
   gitByThread: Record<string, WorkspaceGitRepo>; compareFileByThread: Record<string, Record<string, boolean>>;
   languageOverridesByThread: Record<string, Record<string, string | undefined>>;
   markdownPreviewByThread: Record<string, Record<string, boolean>>;

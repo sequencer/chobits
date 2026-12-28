@@ -930,6 +930,52 @@ or equivalent. Validate regular files by descriptor. Apply the same checks to
 both parents of renames, deletions, archive traversal, and attachment staging.
 Verify a real local `.git` directory before a non-executing Git status query.
 
+#### Project repositories
+
+The executing server handles Git. The project connection belongs to the
+home site. All routes below are relative to `/fed/v1/projects/{id}`.
+
+| Method and path | Access and effect |
+|---|---|
+| `GET /repository` | Talk or higher. Return null or the saved branch list and default. Admins also see the URL, authentication method and depth. Only the binding owner sees their secret ID and username. |
+| `POST /repository/test` | Admin. Probe the submitted configuration with `git ls-remote --symref`. Return `branches` and `baseRef` without saving. |
+| `PUT /repository` | Admin. Probe, require an existing default branch and save the connection and branch list. |
+| `DELETE /repository` | Admin. Disconnect without deleting workspaces or the user’s saved secret. |
+
+For example, a public connection can use the following body for both test
+and save. An empty `baseRef` selects the remote’s default branch.
+
+```json
+{"repoUrl":"https://git.example.org/team/app.git","auth":"none","baseRef":"main","shallow":true}
+```
+
+For `token` and `password`, require HTTPS, `username` and the administrator’s
+own `secretId`. For `sshKey`, require SSH and a saved unencrypted private key
+identified by `secretId`. Verify SSH host keys strictly. Disable ambient Git
+credentials, SSH agent access, HTTP redirects, hooks and interactive prompts.
+Use private temporary files outside the workspace, remove them after the
+operation and suppress remote error output. Keep secrets out of URLs, claims,
+agent leases, workspace configuration, posts and federation. Use a dedicated
+read-only credential. Workers running under the server OS account share its
+access unless separately isolated.
+
+Thread drafts retain the optional branch override or empty workspace choice.
+At thread creation, snapshot the project ID, URL, requested branch and depth
+in the local workspace mapping. `baseRef` overrides the project default.
+`emptyWorkspace: true` excludes a URL and branch. An explicit thread
+`repoUrl` uses anonymous access even if identical to the project URL.
+At first use, require a matching live binding in the original project and
+check the credential owner’s current admin permission. Secret rotation takes
+effect on the next checkout. Stage a full clone or a depth-one clone under
+the workspace lock, verify HEAD and publish it before issuing a claim.
+Preserve initialized trees across moves, settings changes and retries.
+
+On checkout failure, set `checkoutFailed` in local Studio thread views.
+Skip its queued turns during claims and continue serving other threads.
+Retry on the next authorized workspace request. Clear the failure after
+successful initialization and signal waiting workers. This recovery creates
+no post or wake. A remote site initializes its own workspace independently.
+
 ### 7.2 Sharing artifacts
 
 A manifest contains `name` (display basename), `media_type`, `size_bytes`,
@@ -1154,6 +1200,12 @@ implement the v3 claim schema and reject any claim without a `ThreadRef`.
 Use at least two independently stored sites. Run the ordinary collaboration
 cases both locally and across a peer link.
 
+- Test a connection as a project admin. Reject a non-admin update and a
+  credential owned by someone else. Create a branch override and a scratchpad.
+  Verify lazy, independent checkouts, preserved edits and the recorded commit.
+  Revoke a key before first use and verify an unrelated turn can still run.
+  Restore access and retry without creating another turn. Verify a peer
+  receives no repository credential.
 - Insert the same secret in a reply and a new thread. Submit the opening
   post first. Verify distinct lease IDs, reject reuse of either ID in the
   other thread and confirm exhausting one leaves the other usable.

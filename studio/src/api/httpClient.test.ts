@@ -110,6 +110,16 @@ describe('httpClient v2 wire contracts', () => {
     expect(result.spawnRequest).toMatchObject({ id: 'request-1', status: 'rejected', decisionNote: 'Already reviewed' });
   });
 
+  it('keeps repository choices separate from the opening post', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => Response.json({ id: 'thread', items: [] }));
+    globalThis.fetch = fetchMock as typeof fetch;
+    const input = { title: 'Review', prompt: 'Review this', projectId: 'proj', summaryAgent: null };
+    await apiCreateThread({ ...input, baseRef: 'feature/login' });
+    await apiCreateThread({ ...input, emptyWorkspace: true });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ ...input, baseRef: 'feature/login' });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ ...input, emptyWorkspace: true });
+  });
+
   it('submits a new thread and selected agent in the same create request', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'created-thread', items: [] }), {
       headers: { 'Content-Type': 'application/json' },

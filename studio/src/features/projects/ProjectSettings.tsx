@@ -5,6 +5,7 @@ import { FastIconButton as IconButton, FastTag as Tag } from '../../components/F
 import { Close, TrashCan, UserFollow } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { sameIdentity } from '../../api/studioPermissions';
+import { RepositorySettings } from './RepositorySettings';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -60,6 +61,7 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
   const [selectedPerm, setSelectedPerm] = useState<ProjectPermission>('talk');
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
+  const live = useStudioSelector((s) => s.isLiveSession);
   const canManage = canManageProject(project);
   const canDelete = canDeleteProject(project);
   const memberList = useMemo(() => project.members.filter((m) => !sameIdentity(m.address, project.creator)), [project.creator, project.members]);
@@ -91,6 +93,8 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
           <p className="cb-wb-helper">{t('projectCascadeHint')}</p>
         </div>
       </Tile>
+
+      {canManage && live && <RepositorySettings key={project.id} project={project.id} />}
 
       <Tile className="cb-wb-card cb-project-members">
         <Layer withBackground>

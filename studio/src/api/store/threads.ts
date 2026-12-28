@@ -32,7 +32,7 @@ export function createThreadActions({
       const cur = read();
       const existingId = input.id || cur.userThreadDraftsByViewer[cur.viewer]?.[0]?.id || null;
       const id = existingId || `draft-${shortHex(6)}`;
-      const payload = { title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent };
+      const payload = { baseRef: input.baseRef, emptyWorkspace: input.emptyWorkspace, title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent };
       const draft: NewThreadDraft = { id, ...payload, updatedAt: nowTime() };
       setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], draft) }));
       if (connected) {
@@ -81,6 +81,7 @@ export function createThreadActions({
       const idemKey = api.createIdempotencyKey();
       void api.apiCreateThread({
         ...buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent }, cur.identities),
+        baseRef: input.baseRef, emptyWorkspace: input.emptyWorkspace,
         idempotencyKey: idemKey,
       }).then(async (res) => {
         if (!res?.thread) return;

@@ -387,6 +387,7 @@ export function normalizeThread(raw: unknown): Thread {
     threadId: canonicalThreadId,
     iid: typeof obj.iid === 'number' ? obj.iid : 0,
     projectId: typeof obj.projectId === 'string' ? obj.projectId : null,
+    ...(typeof obj.checkoutFailed === 'boolean' ? { checkoutFailed: obj.checkoutFailed } : {}),
     ...(typeof obj.currentSeq === 'number' ? { currentSeq: obj.currentSeq } : {}),
     ...(isThreadPlan(obj.plan) ? { plan: obj.plan } : {}),
     hostSite,

@@ -1808,7 +1808,16 @@ impl FederationEngine {
                 ClaimAttemptOutcome::Claimed(claimed) => return Ok(Some(*claimed)),
                 ClaimAttemptOutcome::InitWorkspace(tref) => {
                     // Run workspace/Git initialization strictly outside the DB write lock (R01).
-                    self.ensure_workspace_initialized(&tref).await?;
+                    if let Err(error) = self.ensure_workspace_initialized(&tref).await {
+                        if !sqlx::query_scalar::<_,bool>(
+                            "SELECT EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
+                             WHERE w.site_id=$1 AND w.home_site=$2 AND w.thread_id=$3)")
+                            .bind(self.site_id()).bind(&tref.home_site).bind(&tref.thread_id)
+                            .fetch_one(self.db.pool()).await?
+                        {
+                            return Err(error);
+                        }
+                    }
                     continue;
                 }
                 ClaimAttemptOutcome::Empty => {}
@@ -1889,6 +1898,8 @@ impl FederationEngine {
                  WHERE t.site_id = $1 AND t.status = 'queued'
                    AND LOWER(a.harness) = LOWER($2)
                    AND a.archived = 0 AND a.retired = 0
+                   AND NOT EXISTS (SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
+                       WHERE w.site_id=t.site_id AND w.home_site=t.home_site AND w.thread_id=t.thread_id)
                    AND ($3 IS NULL OR t.created_at > $3 OR (t.created_at = $3 AND t.id > $4))
                  ORDER BY t.created_at ASC, t.id ASC
                  LIMIT $5",
@@ -2226,7 +2237,7 @@ impl FederationEngine {
 
             // Check workspace initialization WITHOUT doing filesystem/Git work inside the DB write lock (R01).
             let ws_state = sqlx::query(
-                "SELECT workspace_id, initialized FROM thread_workspaces
+                "SELECT workspace_id, initialized, base_ref, base_commit FROM thread_workspaces
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
@@ -2236,6 +2247,13 @@ impl FederationEngine {
             .await?;
             let workspace_id = match ws_state {
                 Some(wsr) if wsr.try_get::<i64, _>("initialized")? != 0 => {
+                    if let Some(meta) = snapshot.payload.metadata.as_object_mut() {
+                        meta.remove("git_base");
+                        if let Some(commit) = wsr.try_get::<Option<String>, _>("base_commit")? {
+                            let base_ref: Option<String> = wsr.try_get("base_ref")?;
+                            meta.insert("git_base".into(), json!({"commit": commit, "ref": base_ref}));
+                        }
+                    }
                     parse_uuid(&wsr.try_get::<String, _>("workspace_id")?)?
                 }
                 _ => {

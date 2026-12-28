@@ -175,7 +175,7 @@ impl SiteSecretsKey {
     }
 }
 
-fn secret_aad(site_id: &str, secret_id: &str, owner_address: &str) -> Vec<u8> {
+pub(super) fn secret_aad(site_id: &str, secret_id: &str, owner_address: &str) -> Vec<u8> {
     format!("chobits/secret/v1\0{site_id}\0{secret_id}\0{owner_address}").into_bytes()
 }
 

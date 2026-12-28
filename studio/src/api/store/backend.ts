@@ -19,7 +19,7 @@ export function mergeWorkspaceFiles(previous: WorkspaceFile[], serverFiles: Work
   return [...merged, ...drafts.values()];
 }
 
-function useWorkspaceLoader(connected: boolean, { setFilesByThread, setFoldersByThread, setGitByThread }: StudioUpdates) {
+function useWorkspaceLoader(connected: boolean, { setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad }: StudioUpdates) {
   const loadedWorkspacesRef = useRef(new Set<string>());
   const requestByThread = useRef(new Map<string, number>());
   return useCallback(async (threadId: string, force = false) => {
@@ -28,17 +28,25 @@ function useWorkspaceLoader(connected: boolean, { setFilesByThread, setFoldersBy
     const request = (requestByThread.current.get(threadId) ?? 0) + 1;
     requestByThread.current.set(threadId, request);
     loadedWorkspacesRef.current.add(threadId);
-    const [filesRes, gitRes] = await Promise.allSettled([api.apiListWorkspaceFiles(threadId), api.apiGetWorkspaceGitStatus(threadId)]);
+    setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: true } }));
+    // A failed checkout should trigger only one attempt per click.
+    const [filesRes] = await Promise.allSettled([api.apiListWorkspaceFiles(threadId)]);
     if (requestByThread.current.get(threadId) !== request) return;
     if (filesRes.status === 'fulfilled' && filesRes.value) {
+      setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false } }));
       const serverFiles = filesRes.value.files ?? [];
       setFilesByThread((prev) => ({ ...prev, [threadId]: mergeWorkspaceFiles(prev[threadId] ?? [], serverFiles) }));
       if (filesRes.value.folders) setFoldersByThread((prev) => ({ ...prev, [threadId]: filesRes.value.folders! }));
     } else {
       loadedWorkspacesRef.current.delete(threadId);
+      const error = filesRes.status === 'rejected' ? errMessage(filesRes.reason) : '';
+      setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false, error } }));
+      return;
     }
+    const [gitRes] = await Promise.allSettled([api.apiGetWorkspaceGitStatus(threadId)]);
+    if (requestByThread.current.get(threadId) !== request) return;
     if (gitRes.status === 'fulfilled' && gitRes.value) setGitByThread((prev) => ({ ...prev, [threadId]: gitRes.value }));
-  }, [connected, setFilesByThread, setFoldersByThread, setGitByThread]);
+  }, [connected, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad]);
 }
 
 export function useStudioBackend(

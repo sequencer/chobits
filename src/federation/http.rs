@@ -273,6 +273,16 @@ fn human_routes_inner() -> Router<FederationEngine> {
                 .delete(delete_studio_project),
         )
         .route(
+            "/fed/v1/projects/{project_id}/repository",
+            get(super::repositories::get_repository)
+                .put(super::repositories::save_repository)
+                .delete(super::repositories::disconnect_repository),
+        )
+        .route(
+            "/fed/v1/projects/{project_id}/repository/test",
+            post(super::repositories::test_repository),
+        )
+        .route(
             "/fed/v1/projects/{project_id}/members",
             get(list_studio_project_members).post(upsert_studio_project_member),
         )

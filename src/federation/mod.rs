@@ -23,6 +23,7 @@ pub use studio_replay::EventAudience;
 pub mod studio_extras;
 pub mod studio_store;
 mod project_dashboard;
+mod repositories;
 pub mod thread_sync;
 pub mod types;
 pub mod worker_api;
@@ -807,13 +808,30 @@ impl FederationEngine {
             let base_ref: Option<String> = wr.try_get("base_ref")?;
             if initialized == 0 {
                 if let Some(url) = repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
-                    let (commit, resolved_ref) = workspace_fs::init_thread_workspace_git(
-                        &ws_root,
-                        ws_id,
-                        url,
-                        base_ref.as_deref(),
-                    )
-                    .await?;
+                    let checkout = async {
+                        let (credential, shallow) = self.checkout_access(&ws_key, url).await?;
+                        workspace_fs::init_thread_workspace_git(
+                            &ws_root, ws_id, url, base_ref.as_deref(), credential, shallow,
+                        ).await
+                    }.await;
+                    let (commit, resolved_ref) = match checkout {
+                        Ok(result) => result,
+                        Err(error) => {
+                            // Park queued turns until a local workspace request retries the checkout.
+                            let failure = sqlx::query("INSERT OR IGNORE INTO workspace_checkout_failures (workspace_id) VALUES ($1)")
+                                .bind(&ws_key).execute(self.db.pool()).await?;
+                            if failure.rows_affected() > 0 {
+                                self.publish_studio_event_with_audience(
+                                    "thread_updated", Some(&tref.thread_id), None, &json!({"checkoutFailed": true}),
+                                    EventAudience::Thread(tref.clone()),
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let mut tx = self.db.begin_write().await?;
+                    let recovered = sqlx::query("DELETE FROM workspace_checkout_failures WHERE workspace_id=$1")
+                        .bind(&ws_key).execute(&mut *tx).await?;
                     sqlx::query(
                         "UPDATE thread_workspaces SET base_commit = $4, base_ref = COALESCE($5, base_ref), initialized = 1,
                              updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
@@ -824,8 +842,16 @@ impl FederationEngine {
                     .bind(&tref.thread_id)
                     .bind(&commit)
                     .bind(resolved_ref.as_deref())
-                    .execute(self.db.pool())
+                    .execute(&mut *tx)
                     .await?;
+                    tx.commit().await?;
+                    if recovered.rows_affected() > 0 {
+                        self.publish_studio_event_with_audience(
+                            "thread_updated", Some(&tref.thread_id), None, &json!({"checkoutFailed": false}),
+                            EventAudience::Thread(tref.clone()),
+                        );
+                        self.notify_turn_queued();
+                    }
                 } else {
                     let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
                     sqlx::query(

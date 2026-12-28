@@ -151,6 +151,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const [editingSecret, setEditingSecret] = useState<UserSecret | null>(null);
   const [formName, setFormName] = useState('');
   const [formDesc, setFormDesc] = useState('');
+  const [multiline, setMultiline] = useState(false);
   const [formValue, setFormValue] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [formSubmitting, setFormSubmitting] = useState(false);
@@ -210,6 +211,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     setFormName(sec?.name ?? '');
     setFormDesc(sec?.description ?? '');
     setFormValue('');
+    setMultiline(false);
     setFormError(null);
     setSecretModalOpen(true);
   };
@@ -226,6 +228,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     setFormSubmitting(false);
     if (res.error) return setFormError(res.error);
     setFormValue('');
+    setMultiline(false);
     setSecretModalOpen(false);
   };
 
@@ -775,7 +778,10 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
             {formError && <InlineNotification kind="error" lowContrast title={t('settingsTabSecrets')} subtitle={formError} onCloseButtonClick={() => setFormError(null)} />}
             <TextInput id="secret-form-name" labelText={t('settingsSecretsNameLabel')} placeholder={t('settingsSecretsNamePlaceholder')} helperText={t('settingsSecretsNameHint')} value={formName} onChange={(e) => setFormName(e.target.value)} data-modal-primary-focus />
             <TextInput id="secret-form-desc" labelText={t('settingsSecretsDescLabel')} placeholder={t('settingsSecretsDescPlaceholder')} value={formDesc} onChange={(e) => setFormDesc(e.target.value)} />
-            {formValue.includes('\n') ? (
+            <Toggle id="secret-input-format" labelText={t('settingsSecretsFormat')}
+              labelA={t('settingsSecretsSingle')} labelB={t('settingsSecretsMulti')}
+              toggled={multiline} disabled={Boolean(formValue)} onToggle={setMultiline} />
+            {multiline ? (
               <TextArea id="secret-form-value-multiline" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} rows={4} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
             ) : (
               <PasswordInput id="secret-form-value" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} value={formValue} onChange={(e) => setFormValue(e.target.value)} />

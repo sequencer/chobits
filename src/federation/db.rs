@@ -287,6 +287,23 @@ impl FedDb {
         sqlx::raw_sql(include_str!("../../sql/003_studio_completion.sql"))
             .execute(&mut *tx)
             .await?;
+        sqlx::raw_sql(include_str!("../../sql/004_project_repositories.sql"))
+            .execute(&mut *tx)
+            .await?;
+        let draft_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('user_thread_drafts')")
+                .fetch_all(&mut *tx)
+                .await?;
+        if !draft_columns.iter().any(|name| name == "base_ref") {
+            sqlx::query("ALTER TABLE user_thread_drafts ADD COLUMN base_ref TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !draft_columns.iter().any(|name| name == "empty_workspace") {
+            sqlx::query("ALTER TABLE user_thread_drafts ADD COLUMN empty_workspace INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
+        }
         let provider_column: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('studio_completion_provider')
              WHERE name = 'provider_json')",

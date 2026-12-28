@@ -83,6 +83,26 @@ fields, defaults, examples and migration. Inspect keys and documentation with
 `chobits config describe`. See [deployment and CI](docs/deployment-and-ci.md)
 for service configuration and release checks.
 
+## Connect a project repository
+
+1. For a private remote, save a read-only token, password or SSH deploy key in
+   **User Settings → Secrets**. Choose multiline input before pasting an SSH
+   key. Use an unencrypted key and install the verified SSH host key in the
+   site server account's known hosts or the system known hosts.
+2. Open **Project Settings → Git repository → Connect repository**. Enter a
+   credential-free HTTPS or SSH clone URL. For HTTPS authentication, enter the
+   Git username expected by the host. Choose your saved secret, then **Test
+   connection** to list branches. Select the default branch and either the
+   latest commit or full history. **Save** verifies the connection again.
+3. Create a thread. Keep the project default, select another branch or choose
+   **Empty workspace**. Opening Files or starting an agent prepares the
+   checkout. If it fails, fix access and click **Retry** in the thread.
+
+The site server needs Git and, for SSH, OpenSSH. A checkout shares source
+with everyone who can access the local thread workspace. Use trusted members
+and worker accounts. Disconnecting stops pending checkouts and leaves existing
+files in place. See [repository access](docs/server-spec.md#project-repositories).
+
 ## Run locally
 
 Inside `nix develop` (provides Rust, SQLite, `zstd`, Node 24, Python 3, `codex`, and `bubblewrap`):

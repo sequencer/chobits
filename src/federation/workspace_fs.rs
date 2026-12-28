@@ -2201,56 +2201,46 @@ pub fn ensure_workspace_uuid_dir_on_disk(workspaces_dir: &Path, workspace_id: uu
 /// Allows HTTPS, SSH, and SCP-style Git addresses only; rejects local paths, option injection,
 /// embedded credentials, and executable URL helpers.
 pub fn validate_git_repo_url(raw: &str) -> FedResult<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(FedError::BadRequest("Repository URL must not be empty".into()));
-    }
-    if trimmed.starts_with('-') {
-        return Err(FedError::BadRequest("Repository URL must not start with '-'".into()));
-    }
-    if trimmed.contains('\0') || trimmed.chars().any(char::is_whitespace) {
-        return Err(FedError::BadRequest("Repository URL contains invalid characters".into()));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file://")
-        || lower.starts_with("ext::")
-        || lower.starts_with('/')
-        || lower.starts_with('.')
-        || lower.starts_with("git::")
+    let url = raw.trim();
+    let invalid = || FedError::BadRequest("Use an HTTPS or SSH Git URL without embedded credentials, queries or fragments".into());
+    if url.starts_with('-') || url.contains(['\\', '?', '#'])
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(FedError::BadRequest(format!(
-            "Forbidden repository URL scheme/path: '{trimmed}'"
-        )));
+        return Err(invalid());
     }
-    if trimmed.contains("://") {
-        let parsed = reqwest::Url::parse(trimmed)
-            .map_err(|e| FedError::BadRequest(format!("Invalid repository URL: {e}")))?;
-        let scheme = parsed.scheme();
-        if !matches!(scheme, "https" | "ssh") {
-            return Err(FedError::BadRequest(format!(
-                "Unsupported Git URL scheme '{scheme}' (allowed: https, ssh)"
-            )));
+    let valid_name = |s: &str| !s.is_empty() && !s.starts_with(['-', '.'])
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if url.starts_with("https://") || url.starts_with("ssh://") {
+        let parsed = reqwest::Url::parse(url).map_err(|_| invalid())?;
+        let authority = url.split_once("://").unwrap().1.split('/').next().unwrap_or("");
+        if parsed.host_str().is_none_or(|h| h.starts_with('-')) || parsed.password().is_some()
+            || parsed.path().len() <= 1 || authority.is_empty()
+            || (authority.contains('@') && (parsed.scheme() != "ssh" || !valid_name(parsed.username())))
+        {
+            return Err(invalid());
         }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            if scheme == "https" || parsed.password().is_some() {
-                return Err(FedError::BadRequest(
-                    "Embedded credentials in repository URL are forbidden".into(),
-                ));
-            }
+    } else {
+        let (host, path) = url.split_once(':').ok_or_else(invalid)?;
+        let host = if let Some((user, host)) = host.split_once('@') {
+            if !valid_name(user) { return Err(invalid()); }
+            host
+        } else { host };
+        if !valid_name(host) || path.is_empty() || path.starts_with(['/', ':', '-']) || url.contains("://") {
+            return Err(invalid());
         }
-        return Ok(trimmed.to_owned());
     }
-    if let Some((left, right)) = trimmed.split_once(':') {
-        if left.is_empty() || right.is_empty() || right.starts_with('/') || left.contains('/') {
-            return Err(FedError::BadRequest(format!(
-                "Invalid SCP-style Git URL: '{trimmed}'"
-            )));
-        }
-        return Ok(trimmed.to_owned());
+    Ok(url.to_owned())
+}
+
+pub(super) fn validate_git_ref(name: &str) -> FedResult<()> {
+    if name.is_empty() || name.starts_with('-') || name.ends_with('.') || name.contains("..")
+        || name.contains("@{") || name.contains(['~','^',':','?','*','[','\\'])
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        || name.split('/').any(|s| s.is_empty() || s.starts_with('.') || s.ends_with(".lock"))
+    {
+        return Err(FedError::BadRequest("Invalid Git branch".into()));
     }
-    Err(FedError::BadRequest(format!(
-        "Repository URL must be HTTPS, SSH, or SCP-style address: '{trimmed}'"
-    )))
+    Ok(())
 }
 
 /// RAII guard that cleans up only the per-attempt staging directory on failure/drop.
@@ -2337,11 +2327,13 @@ async fn verify_git_head(dir: &Path) -> FedResult<String> {
 
 /// Initialize a thread workspace from a safe remote Git URL with hooks, prompts, and ext protocols disabled.
 /// Stages into a unique sibling directory and NEVER deletes contents of the live target directory (`server-spec.md` §7.1).
-pub async fn init_thread_workspace_git(
+pub(super) async fn init_thread_workspace_git(
     workspaces_dir: &Path,
     workspace_id: uuid::Uuid,
     repo_url: &str,
     base_ref: Option<&str>,
+    credential: super::repositories::Credential,
+    shallow: bool,
 ) -> FedResult<(String, Option<String>)> {
     let url = validate_git_repo_url(repo_url)?;
     ensure_dir_0700(workspaces_dir)?;
@@ -2371,31 +2363,20 @@ pub async fn init_thread_workspace_git(
     ensure_dir_0700(&stage_dir)?;
     let mut stage_guard = StageCleanupGuard::new(stage_dir.clone());
 
-    let mut cmd = Command::new("git");
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/bin/false")
-        .args([
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.fsmonitor=false",
-            "-c", "protocol.ext.allow=never",
-            "-c", "protocol.file.allow=never",
-            "clone", "--depth", "1",
-        ]);
-    if let Some(r) = base_ref.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')) {
-        cmd.args(["--branch", r]);
+    let mut git = super::repositories::RemoteGit::new(credential)?;
+    git.command.arg("clone");
+    if shallow {
+        git.command.args(["--depth", "1"]);
     }
-    cmd.arg("--").arg(&url).arg(&stage_dir);
-
-    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| FedError::Unavailable("Git clone timed out".into()))?
-        .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed spawning git clone: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(FedError::BadRequest(format!("Git clone failed: {}", stderr.trim())));
+    if let Some(branch) = base_ref {
+        validate_git_ref(branch)?;
+        git.command.args(["--branch", branch]);
     }
+    // RemoteGit runs from a private directory, independent of the server cwd.
+    let destination = std::path::absolute(&stage_dir).map_err(|e| FedError::Internal(e.into()))?;
+    git.command.arg("--").arg(&url).arg(destination);
+    git.run(120).await?;
+    drop(git);
 
     let commit = verify_git_head(&stage_dir).await?;
 

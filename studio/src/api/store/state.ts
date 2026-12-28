@@ -76,6 +76,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   );
   const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(() => seedBootstrap.filesByThread ?? {});
   const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>(() => seedBootstrap.foldersByThread ?? {});
+  const [workspaceLoad, setWorkspaceLoad] = useState<Record<string, { error?: string; pending: boolean }>>({});
   const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>(() => seedBootstrap.gitByThread ?? {});
   const [compareFileByThread, setCompareFileByThread] = useState<Record<string, Record<string, boolean>>>({});
   const [languageOverridesByThread, setLanguageOverridesByThread] = useState<Record<string, Record<string, string | undefined>>>({});
@@ -137,7 +138,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setSecrets, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
     dispatchNavigation, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
     setTimelineFilterState, setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState,
-    setSelectedRunIdByThread, dispatchTabs, setFilesByThread, setFoldersByThread, setGitByThread,
+    setSelectedRunIdByThread, dispatchTabs, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad,
     setCompareFileByThread, setLanguageOverridesByThread, setMarkdownPreviewByThread, setRevealFileRequest,
     setEditorWordWrapState, setCompareSideBySideState, setComposerAttachmentsByThread, setReplyTargetByThread,
     setComposerQuotesByThread, setComposerQuoteModeByThread, setSkippedWakeByThread, setWikiByProject,
@@ -152,12 +153,12 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     reconciledInit,
     updates,
     state: {
-      streamReconnecting, peeringEnabled, isSiteAdmin, actionError, resourceShares, approvalHistory,
+      isLiveSession, streamReconnecting, peeringEnabled, isSiteAdmin, actionError, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,
-      foldersByThread, gitByThread, compareFileByThread, languageOverridesByThread, markdownPreviewByThread,
+      foldersByThread, gitByThread, workspaceLoad, compareFileByThread, languageOverridesByThread, markdownPreviewByThread,
       revealFileRequest, editorWordWrap, compareSideBySide, composerAttachmentsByThread, replyTargetByThread,
       composerQuotesByThread, composerQuoteModeByThread, skippedWakeByThread, wikiByProject,
       activeWikiSlugByProject, wikiDraftMode, wikiDraftGroup, wikiDraftTitle, wikiDraftBody,
