@@ -119,6 +119,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   const [executionHolds, setExecutionHolds] = useState<ExecutionGateHold[]>(() => seedBootstrap.executionHolds ?? []);
   const [invitations, setInvitations] = useState<ThreadInvitation[]>(() => seedBootstrap.invitations ?? []);
   const [spawnRequests, setSpawnRequests] = useState<AgentSpawnRequest[]>(() => seedBootstrap.spawnRequests ?? []);
+  const [completionModel, setCompletionModel] = useState(seedBootstrap.completionModel);
   const [executionGatePolicy, setExecutionGatePolicy] = useState<ExecutionGatePolicy>(() => seedBootstrap.executionGatePolicy ?? EMPTY_EXECUTION_GATE_POLICY);
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState(false);
@@ -142,7 +143,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setComposerQuotesByThread, setComposerQuoteModeByThread, setSkippedWakeByThread, setWikiByProject,
     setActiveWikiSlugByProject, setWikiDraftMode, setWikiDraftGroup, setWikiDraftTitle, setWikiDraftBody,
     setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, setExecutionHolds,
-    setInvitations, setSpawnRequests, setExecutionGatePolicy, setIdentityPopoverState, setDirectoryOpenState,
+    setInvitations, setSpawnRequests, setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setDirectoryOpenState,
     setNewThreadModalOpen, setNewThreadDefaultProjectId, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
     setLastAgentRename, setNewProjectModalOpenState,
   }), []);
@@ -161,7 +162,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
       composerQuotesByThread, composerQuoteModeByThread, skippedWakeByThread, wikiByProject,
       activeWikiSlugByProject, wikiDraftMode, wikiDraftGroup, wikiDraftTitle, wikiDraftBody,
       userPinnedByViewer, collapsedProjectsByViewer, userThreadDraftsByViewer, executionHolds, invitations,
-      spawnRequests, executionGatePolicy, identityPopover, directoryOpen, newThreadModalOpen,
+      spawnRequests, completionModel, executionGatePolicy, identityPopover, directoryOpen, newThreadModalOpen,
       newThreadDefaultProjectId, spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename,
       newProjectModalOpen,
     },

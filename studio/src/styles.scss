@@ -1086,3 +1086,10 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 }
 
 
+
+// Only the visible continuation is a tap target. The rest of the mirror
+// passes selection and scroll gestures through to the native textarea.
+.cb-ghost-mirror.cb-ghost-tappable {
+  z-index: 2;
+  .cb-ghost-mirror-suffix { pointer-events: auto; cursor: pointer; }
+}

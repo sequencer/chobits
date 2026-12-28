@@ -107,6 +107,7 @@ export interface StudioApi {
   canDecideExecutionHold(hold: ExecutionGateHold, viewerAddr?: string): boolean;
   decideSpawnRequest(requestId: string, input: DecideSpawnRequestInput): Promise<{ ok: boolean; spawnRequest?: AgentSpawnRequest; agent?: Identity; thread?: Thread; error?: string }>;
   canDecideSpawnRequest(req: AgentSpawnRequest, viewerAddr?: string): boolean;
+  configureCompletion(change: import('./httpClient').ProviderChange): Promise<void>;
   updateExecutionGatePolicy(patch: Partial<ExecutionGatePolicy>): void;
   loadThreadWorkspace(threadId: string, force?: boolean): Promise<void>;
   openThreadInfoPanel(): void; openStudioEditorAlone(threadId: string): void;
@@ -148,6 +149,7 @@ export interface StudioApi {
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
+  completionModel?: string | null;
   isSiteAdmin: boolean; actionError: { id: number; message: string } | null;
   resourceShares: ResourceShare[]; approvalHistory: ApprovalHistoryItem[]; workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];

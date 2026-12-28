@@ -283,6 +283,9 @@ impl FedDb {
             }
             tx.commit().await?;
         }
+        sqlx::raw_sql(include_str!("../../sql/003_studio_completion.sql"))
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }

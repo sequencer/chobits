@@ -6176,6 +6176,7 @@ impl FederationEngine {
             "invitations": invitations,
             "executionHolds": holds,
             "executionGatePolicy": gate_policy,
+            "completionModel": self.completion_model().await?,
             "spawnRequests": spawn_requests,
             "workers": workers,
             "workerResources": workers,

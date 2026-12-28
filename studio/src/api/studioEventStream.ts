@@ -51,6 +51,7 @@ export interface UseStudioEventStreamInput {
   setWorkerResources: Dispatch<SetStateAction<WorkerResource[]>>;
   setWorkerAccounts: Dispatch<SetStateAction<WorkerAccountSlot[]>>;
   setTeams: Dispatch<SetStateAction<StudioTeam[]>>;
+  setCompletionModel: Dispatch<SetStateAction<string | null | undefined>>;
   setExecutionGatePolicy: Dispatch<SetStateAction<ExecutionGatePolicy>>;
   setExecutionHolds: Dispatch<SetStateAction<ExecutionGateHold[]>>;
   setInvitations: Dispatch<SetStateAction<ThreadInvitation[]>>;
@@ -76,7 +77,7 @@ export function useStudioEventStream({
   setWorkerResources,
   setWorkerAccounts,
   setTeams,
-  setExecutionGatePolicy,
+  setCompletionModel, setExecutionGatePolicy,
   setExecutionHolds,
   setInvitations,
   setSpawnRequests,
@@ -346,6 +347,12 @@ export function useStudioEventStream({
         return;
       }
 
+      if (evt.type === 'completion_provider_updated' && innerPayload && typeof innerPayload === 'object') {
+        const model = (innerPayload as { completionModel?: unknown }).completionModel;
+        if (model === null || typeof model === 'string') setCompletionModel(model);
+        return;
+      }
+
       if (evt.type === 'gate_policy_updated' && innerPayload && typeof innerPayload === 'object') {
         setExecutionGatePolicy(innerPayload as ExecutionGatePolicy);
         return;
@@ -600,7 +607,7 @@ export function useStudioEventStream({
     setApprovalHistory,
     setCronjobs,
     setIdentities,
-    setExecutionGatePolicy,
+    setCompletionModel, setExecutionGatePolicy,
     setExecutionHolds,
     setInvitations,
     setResourceShares,

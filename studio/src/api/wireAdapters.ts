@@ -679,6 +679,7 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     ...(typeof obj.peeringEnabled === 'boolean' ? { peeringEnabled: obj.peeringEnabled } : {}),
     viewer,
     isSiteAdmin,
+    ...(obj.completionModel === null || typeof obj.completionModel === 'string' ? { completionModel: obj.completionModel } : {}),
     sites: Array.isArray(obj.sites) ? (obj.sites as SiteInfo[]) : [],
     identities: Array.isArray(obj.identities) ? (obj.identities as Identity[]) : [],
     workerResources: workersRaw as WorkerResource[],

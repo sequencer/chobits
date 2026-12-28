@@ -7,6 +7,7 @@
 pub mod account_pool;
 pub mod blobs;
 pub mod checkpoint_fsm;
+mod completion;
 pub mod cronjob;
 pub mod crypto;
 pub mod db;
@@ -301,6 +302,7 @@ pub struct FederationEngine {
     human_presence: Arc<Mutex<HashMap<String, usize>>>,
     peer_health_cache: Arc<tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>>>,
     account_pool: Arc<account_pool::AccountPoolRuntime>,
+    completion: Arc<completion::CompletionClient>,
     pub(crate) user_predict: Arc<crate::predict::UserPredictRuntime>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -429,6 +431,7 @@ impl FederationEngine {
             human_presence: Arc::new(Mutex::new(HashMap::new())),
             peer_health_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             account_pool: Arc::new(account_pool::AccountPoolRuntime::new()),
+            completion: Arc::new(completion::CompletionClient::new()?),
             user_predict: Arc::new(crate::predict::UserPredictRuntime::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };

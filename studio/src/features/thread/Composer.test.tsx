@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import * as api from '../../api/httpClient';
+import { setPhrasePreference } from '../../lib/phraseCompletion';
 import { useStudioChannelSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
@@ -23,16 +24,17 @@ let root: ReturnType<typeof createRoot>;
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-async function mount() {
+async function mount(completionModel: string | null = null) {
   const predict = vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: 'p', confidence: 1 });
   root = createRoot(container);
   await act(async () => root.render(
     <I18nProvider>
       <StudioProvider initialBootstrap={{
-        viewer: 'alice@laptop', identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread],
+        viewer: 'alice@laptop', completionModel, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread],
       }}>
         <Composer thread={thread} />
         <Draft />
@@ -128,4 +130,74 @@ it('ignores a prediction that arrives while the IME owns the selection', async (
   expect(tab.defaultPrevented).toBe(false);
   expect([el.selectionStart, el.selectionEnd]).toEqual([0, 5]);
   expect(draft()).toBe('nihao');
+});
+
+it('requests only the current committed line after a pause and accepts CJK without extra spaces', async () => {
+  const remote = vi.spyOn(api, 'completePhrase').mockResolvedValue({ suffix: '连接' });
+  const { input, dispatch, predict, draft } = await mount('deepseek-flash');
+  predict.mockResolvedValue({ suffix: null, confidence: 0 });
+  vi.useFakeTimers();
+  const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  await dispatch(new Event('compositionstart', { bubbles: true }));
+  await input('private line\nqingjiancha');
+  await wait(400);
+  expect(remote).not.toHaveBeenCalled();
+  await input('private line\n请检查数据库');
+  await dispatch(new Event('compositionend', { bubbles: true }));
+  await wait(249);
+  expect(remote).not.toHaveBeenCalled();
+  await wait(1);
+  expect(remote).toHaveBeenCalledWith('请检查数据库', expect.anything());
+  expect(container.querySelector('.cb-ghost-mirror-suffix')?.textContent).toBe('连接');
+  await dispatch(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  expect(draft()).toBe('private line\n请检查数据库连接');
+  await wait(500);
+  expect(remote).toHaveBeenCalledOnce();
+});
+
+it('cancels stale phrase requests and leaves native edits and local suggestions intact', async () => {
+  const remote = vi.spyOn(api, 'completePhrase');
+  let finish!: (value: { suffix: string }) => void;
+  remote.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const { input, predict, draft } = await mount('deepseek-flash');
+  vi.useFakeTimers();
+  const wait = () => act(async () => { await vi.advanceTimersByTimeAsync(300); });
+  await input('hel');
+  await wait();
+  expect(remote).not.toHaveBeenCalled();
+  predict.mockResolvedValue({ suffix: null, confidence: 0 });
+  await input('Please check ');
+  await wait();
+  expect(remote).toHaveBeenCalledOnce();
+  await input('Please check again');
+  expect(remote.mock.calls[0]![1].aborted).toBe(true);
+  await act(async () => finish({ suffix: 'stale' }));
+  expect(container.querySelector('.cb-ghost-mirror-suffix')).toBeNull();
+  remote.mockResolvedValue({ suffix: ' later' });
+  await wait();
+  await act(async () => container.querySelector<HTMLElement>('.cb-ghost-mirror-suffix')!.click());
+  expect(draft()).toBe('Please check again later');
+});
+
+it('keeps remote prediction off by default', async () => {
+  const remote = vi.spyOn(api, 'completePhrase');
+  const { input, predict } = await mount();
+  vi.useFakeTimers();
+  predict.mockResolvedValue({ suffix: null, confidence: 0 });
+  await input('请检查数据库');
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(remote).not.toHaveBeenCalled();
+});
+
+it('respects the per-browser opt-out even when the site has a provider', async () => {
+  const remote = vi.spyOn(api, 'completePhrase');
+  const { input, predict } = await mount('deepseek-flash');
+  predict.mockResolvedValue({ suffix: null, confidence: 0 });
+  vi.useFakeTimers();
+  await act(async () => setPhrasePreference('alice@laptop', false));
+  await input('请检查数据库');
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  await act(async () => setPhrasePreference('alice@laptop', true));
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(remote).not.toHaveBeenCalled();
 });

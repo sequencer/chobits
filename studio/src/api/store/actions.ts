@@ -1,3 +1,4 @@
+import { configureCompletion } from '../httpClient';
 import type { StudioApi } from '../studioContext';
 import type { ActionServices } from './services';
 import { createAccountActions } from './accounts';
@@ -21,6 +22,10 @@ import { createWorkspaceActions } from './workspace';
 
 export function createStudioActions(services: ActionServices): StudioApi {
   return {
+    async configureCompletion(change) {
+      const result = await configureCompletion(change);
+      services.setCompletionModel(result.completionModel);
+    },
     ...createAccountActions(services),
     ...createActivityActions(services),
     ...createAgentActions(services),

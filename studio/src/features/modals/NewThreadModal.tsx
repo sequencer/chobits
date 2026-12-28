@@ -17,9 +17,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { theme, viewer, projects, identities, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
+  const { theme, viewer, completionModel, projects, identities, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
     (s) => ({
-      theme: s.theme, viewer: s.viewer, projects: s.projects, identities: s.identities, defaultProjectId: s.newThreadDefaultProjectId,
+      theme: s.theme, viewer: s.viewer, completionModel: s.completionModel, projects: s.projects, identities: s.identities, defaultProjectId: s.newThreadDefaultProjectId,
       savedDraft: (s.userThreadDraftsByViewer[s.viewer] ?? [])[0] ?? null, lastAgentRename: s.lastAgentRename,
       canTalkInProject: s.canTalkInProject,
     }),
@@ -63,7 +63,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   });
 
   const ghostCompletion = useGhostWordCompletion({
-    text: prompt, viewerScope: viewer, textareaRef: promptRef,
+    text: prompt, viewerScope: viewer, completionModel, textareaRef: promptRef,
     disabled: Boolean(mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || draftConfirmOpen),
     onApplyText: setPrompt,
     interceptChange: (value, cursor) => mentionWizard.interceptTextareaChange(value, cursor) || slashWizard.interceptTextareaChange(value, cursor),
@@ -117,7 +117,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       >
         <ModalBody className="cb-nt-floating-body">
           <div ref={canvasRef} className="cb-nt-canvas">
-            <GhostMirrorOverlay text={prompt} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix} mirrorRef={ghostCompletion.mirrorRef} className="cb-nt-ghost-mirror" testId="new-thread-ghost" />
+            <GhostMirrorOverlay text={prompt} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix} onAccept={ghostCompletion.acceptSuggestion} mirrorRef={ghostCompletion.mirrorRef} className="cb-nt-ghost-mirror" testId="new-thread-ghost" />
             <textarea
               id="new-thread-prompt-input" ref={promptRef} className="cb-nt-borderless-textarea"
               aria-label={t('newThreadInitialPrompt')} placeholder={t('newThreadPromptPlaceholder')} value={prompt}

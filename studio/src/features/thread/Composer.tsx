@@ -47,12 +47,12 @@ const WAKE_REASON_KEY: Record<WakeEntry['reason'], 'reasonMention' | 'reasonAuto
 export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const draft = useStudioChannelSelector('draft', (s) => s.composerDraftByThread[thread.id] ?? '');
   const {
-    viewer, identities, attachments, replyTarget, pendingQuotes,
+    viewer, completionModel, identities, attachments, replyTarget, pendingQuotes,
     quoteMode, workspaceFiles, skippedMap, threadFocusSeq, canTalk, accessProject,
   } = useStudioSelector((s) => {
     const access = s.getThreadAccess(thread);
     return {
-      viewer: s.viewer, identities: s.identities,
+      viewer: s.viewer, completionModel: s.completionModel, identities: s.identities,
       attachments: s.composerAttachmentsByThread[thread.id] ?? EMPTY_ATTACHMENTS,
       replyTarget: s.replyTargetByThread[thread.id] ?? null,
       pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
@@ -93,7 +93,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const slashWizard = useSlashCommandWizard({ ...sharedWizardOpts, onBeforeOpen: () => beforeOpenWizard(mentionWizardRef.current) });
 
   const ghostCompletion = useGhostWordCompletion({
-    text: draft, viewerScope: viewer, textareaRef,
+    text: draft, viewerScope: viewer, completionModel, textareaRef,
     disabled: mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || attachOpen || previewOpen || isChainMode,
     onApplyText: setDraft,
     interceptChange: (value, cursor) => mentionWizard.interceptTextareaChange(value, cursor) || slashWizard.interceptTextareaChange(value, cursor),
@@ -489,7 +489,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                   <div className="gl-editor-body">
                     <GhostMirrorOverlay
                       text={draft} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix}
-                      mirrorRef={ghostCompletion.mirrorRef} className="cb-composer-ghost-mirror" testId="reply-composer-ghost"
+                      onAccept={ghostCompletion.acceptSuggestion} mirrorRef={ghostCompletion.mirrorRef} className="cb-composer-ghost-mirror" testId="reply-composer-ghost"
                     />
                     <textarea
                       ref={attachTextareaRef} data-composer-input="true" rows={1} className="cb-composer-textarea"

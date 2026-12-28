@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CompositionEvent, type JSX, type KeyboardEvent, type RefObject } from 'react';
 import { prettifyComposerChange } from '../lib/identityPrettifier';
-import { completeWordPrediction } from '../api/httpClient';
+import { phrasePrompt, usePhrasePreference } from '../lib/phraseCompletion';
+import { completePhrase, completeWordPrediction } from '../api/httpClient';
 import {
   WordCompletionController, extractWordCompletionQuery, settleProvisionalSpaceOnInput,
   type ProvisionalSpaceState, type WordCompleteFetcher,
@@ -14,6 +15,7 @@ export interface UseGhostWordCompletionOptions {
   onApplyText: (nextValue: string) => void;
   interceptChange?: (value: string, cursor: number) => boolean;
   customFetcher?: WordCompleteFetcher;
+  completionModel?: string | null;
 }
 
 export interface GhostWordCompletionBinding {
@@ -29,13 +31,14 @@ export interface GhostWordCompletionBinding {
   handleCompositionEnd: (e: CompositionEvent<HTMLTextAreaElement>) => void;
   handleScroll: () => void;
   clearGhost: () => void;
+  acceptSuggestion?: () => void;
 }
 
 const defaultFetcher: WordCompleteFetcher = async (before, prefix) =>
   (await completeWordPrediction({ before, prefix })).suffix ?? null;
 
 export function useGhostWordCompletion({
-  text, viewerScope, textareaRef, disabled = false, onApplyText, interceptChange, customFetcher,
+  text, viewerScope, textareaRef, disabled = false, onApplyText, interceptChange, customFetcher, completionModel,
 }: UseGhostWordCompletionOptions): GhostWordCompletionBinding {
   const [selection, setSelection] = useState({ start: text.length, end: text.length });
   const [focused, setFocused] = useState(false);
@@ -75,11 +78,41 @@ export function useGhostWordCompletion({
   const query = useMemo(() => enabled ? extractWordCompletionQuery(text, clampedCursor) : undefined,
     [enabled, text, clampedCursor]);
   const readSuffix = useCallback(() => controller.peek(query), [controller, query]);
-  const ghostSuffix = useSyncExternalStore(controller.subscribe, readSuffix, readSuffix);
+  const wordSuffix = useSyncExternalStore(controller.subscribe, readSuffix, readSuffix);
   useEffect(() => {
     controller.request(query);
     return () => { controller.request(undefined); };
-  }, [controller, query, ghostSuffix]);
+  }, [controller, query, wordSuffix]);
+
+  // Only an edit after enablement can trigger an external request. Focusing a
+  // saved draft, moving the caret, or receiving an SSE update cannot send it.
+  const allowRemote = usePhrasePreference(viewerScope);
+  const model = allowRemote ? completionModel : null;
+  const [edit, setEdit] = useState<{ value: string; model: string; viewer: string } | null>(null);
+  const [phrase, setPhrase] = useState<{ edit: typeof edit; suffix: string } | null>(null);
+  const eligible = enabled && model && edit?.model === model && edit.viewer === viewerScope &&
+    edit.value === text && !wordSuffix && clampedCursor === text.length;
+  useEffect(() => {
+    if (!enabled || !model || (edit && (edit.model !== model || edit.viewer !== viewerScope ||
+      edit.value !== text || clampedCursor !== text.length))) {
+      setEdit(null);
+      setPhrase(null);
+    }
+  }, [enabled, model, viewerScope, edit, text, clampedCursor]);
+  const remoteSuffix = eligible && phrase?.edit === edit ? phrase.suffix : null;
+  const ghostSuffix = wordSuffix || remoteSuffix;
+  useEffect(() => {
+    if (!eligible || !edit || remoteSuffix) return;
+    const prompt = phrasePrompt(edit.value, clampedCursor);
+    if (!prompt) return;
+    const request = new AbortController();
+    const timer = window.setTimeout(() => {
+      void completePhrase(prompt, request.signal).then(({ suffix }) => {
+        if (suffix && !request.signal.aborted) setPhrase({ edit, suffix });
+      }).catch(() => { /* Local word completion remains available. */ });
+    }, 250);
+    return () => { window.clearTimeout(timer); request.abort(); };
+  }, [eligible, edit, clampedCursor, remoteSuffix]);
 
   // Sync mirror scroll in RAF only when a ghost completion is visible (zero forced sync layout).
   useEffect(() => {
@@ -99,6 +132,7 @@ export function useGhostWordCompletion({
   });
 
   const beginComposition = useCallback((source: 'explicit' | 'implicit') => {
+    setEdit(null);
     composition.current = source;
     provisionalRef.current = null;
     pendingCaret.current = null;
@@ -116,6 +150,8 @@ export function useGhostWordCompletion({
     } else {
       setSelection({ start, end });
     }
+    setEdit(model && next.cursor === next.value.length && start === end
+      ? { value: next.value, model, viewer: viewerScope } : null);
     onApplyText(next.value);
   };
 
@@ -139,6 +175,7 @@ export function useGhostWordCompletion({
   const acceptGhost = useCallback((withTrailingSpace: boolean): boolean => {
     const el = textareaRef.current;
     if (!ghostSuffix || !el || el.value !== text || el.selectionStart !== clampedCursor || el.selectionEnd !== clampedCursor) return false;
+    setEdit(null);
     const insert = withTrailingSpace ? `${ghostSuffix} ` : ghostSuffix;
     const nextValue = `${text.slice(0, clampedCursor)}${insert}${text.slice(clampedCursor)}`;
     const nextCursor = clampedCursor + insert.length;
@@ -159,7 +196,7 @@ export function useGhostWordCompletion({
     }
     if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false;
     if (e.key === 'Tab' || e.key === 'ArrowRight') {
-      if (!acceptGhost(e.key === 'Tab')) return false;
+      if (!acceptGhost(e.key === 'Tab' && !remoteSuffix)) return false;
       e.preventDefault();
       return true;
     }
@@ -167,6 +204,7 @@ export function useGhostWordCompletion({
       e.preventDefault();
       e.stopPropagation();
       provisionalRef.current = null;
+      setEdit(null);
       controller.dismissCurrent(text, clampedCursor);
       return true;
     }
@@ -180,6 +218,7 @@ export function useGhostWordCompletion({
   }, [syncSelectionFromDom]);
 
   const handleBlur = useCallback(() => {
+    setEdit(null);
     setFocused(false);
     composition.current = null;
     setComposing(false);
@@ -192,9 +231,10 @@ export function useGhostWordCompletion({
     setComposing(false);
     commitInput(e.currentTarget);
   };
-  const clearGhost = useCallback(() => { provisionalRef.current = null; controller.reset(); }, [controller]);
+  const clearGhost = useCallback(() => { setEdit(null); provisionalRef.current = null; controller.reset(); }, [controller]);
 
   return {
+    acceptSuggestion: remoteSuffix ? () => acceptGhost(false) : undefined,
     ghostSuffix, cursor: clampedCursor, mirrorRef, handleChange, handleKeyDown,
     handleSelect: syncSelectionFromDom, handleFocus, handleBlur,
     handleCompositionStart, handleCompositionEnd, handleScroll: syncMirrorScroll, clearGhost,
@@ -208,19 +248,20 @@ export interface GhostMirrorOverlayProps {
   mirrorRef?: RefObject<HTMLDivElement | null>;
   className?: string;
   testId?: string;
+  onAccept?: () => void;
 }
 
 export function GhostMirrorOverlay({
-  text, cursor, ghostSuffix, mirrorRef, className = '', testId = 'ghost-word-overlay',
+  text, cursor, ghostSuffix, mirrorRef, onAccept, className = '', testId = 'ghost-word-overlay',
 }: GhostMirrorOverlayProps): JSX.Element | null {
   if (!ghostSuffix) return null;
   const clamped = Math.max(0, Math.min(cursor, text.length));
   const before = text.slice(0, clamped), after = text.slice(clamped);
   const pad = after.endsWith('\n') || (after.length === 0 && before.endsWith('\n')) ? '\u200b' : '';
   return (
-    <div ref={mirrorRef} aria-hidden="true" className={`cb-ghost-mirror ${className}`.trim()} data-testid={testId}>
+    <div ref={mirrorRef} aria-hidden="true" className={`cb-ghost-mirror ${onAccept ? 'cb-ghost-tappable' : ''} ${className}`.trim()} data-testid={testId}>
       <span className="cb-ghost-mirror-hidden">{before}</span>
-      <span className="cb-ghost-mirror-suffix" data-testid={`${testId}-suffix`}>{ghostSuffix}</span>
+      <span className="cb-ghost-mirror-suffix" onPointerDown={onAccept ? (e) => e.preventDefault() : undefined} onClick={onAccept} data-testid={`${testId}-suffix`}>{ghostSuffix}</span>
       <span className="cb-ghost-mirror-hidden">{after}{pad}</span>
     </div>
   );

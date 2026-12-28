@@ -121,6 +121,7 @@ export interface StudioBootstrapResponse {
   peeringEnabled?: boolean;
   viewer: string;
   isSiteAdmin?: boolean;
+  completionModel?: string | null;
   sites: SiteInfo[];
   identities: Identity[];
   workerResources?: WorkerResource[];
@@ -171,7 +172,9 @@ async function requestJson<T>(path: string, init?: RequestInit, transform?: (val
     parsedReqBody = String(init.body);
   }
 
-  const captureId = recordHttpStart({
+  // Provider configuration carries a write-only API key. Prediction requests
+  // contain unsent drafts and must also stay out of the diagnostics recorder.
+  const captureId = path.startsWith('/fed/v1/studio/predict/') ? -1 : recordHttpStart({
     method: init?.method ?? 'GET',
     url: path,
     requestHeaders: headers,
@@ -250,7 +253,7 @@ const del = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('DE
 
 const SSE_EVENTS = [
   'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
-  'hold_created', 'hold_updated', 'hold_decided', 'gate_policy_updated',
+  'hold_created', 'hold_updated', 'hold_decided', 'gate_policy_updated', 'completion_provider_updated',
   'spawn_request_created', 'spawn_request_decided',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
   'thread_fuse_updated', 'thread_sync_updated',
@@ -883,6 +886,14 @@ export const completeWordPrediction = (input: PredictWordCompleteInput) =>
     before: input.before ?? '',
     prefix: input.prefix,
   });
+
+export type ProviderChange = { action: 'enable'; model: string; apiKey: string } | { action: 'disable' };
+
+export const configureCompletion = (change: ProviderChange) =>
+  patch<{ completionModel: string | null }>('/fed/v1/studio/predict/provider', change);
+
+export const completePhrase = (prompt: string, signal: AbortSignal) =>
+  post<{ suffix: string | null }>('/fed/v1/studio/predict/continue', { prompt }, { signal });
 
 // Cronjobs & URL Event Pollers
 export interface CronjobDetailResponse {
