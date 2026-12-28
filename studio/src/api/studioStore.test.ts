@@ -891,6 +891,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
     expect(prettyDraft).toBe('Hi @agy-delta-302@local, check user@example.com and `@agy-delta-302@local`');
 
     const postWire = buildCreatePostWirePayloadHelper(
+      'thread-1',
       {
         body: [
           prettyDraft,

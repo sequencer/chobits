@@ -334,6 +334,14 @@ Studio bootstrap includes the viewer-authorized `workerAccounts`, `teams`,
 entries contain metadata only. The cronjob, secret, lease minting and gate
 hold list responses are JSON arrays.
 
+An owner can mint independent leases for the same saved secret through
+`POST /fed/v1/me/secrets/leases`. Studio supplies the destination
+`threadId` for a reply and omits it for a new thread. It sends
+`secretLeaseIds` separately from post text. Each draft uses the most
+recently minted lease for each referenced name. Submitting the draft
+clears its pending leases. A lease binds to one thread, target agent and
+trigger. Reject attempts to move it to another thread or post.
+
 Thread summaries include the visible post count, running agents, unread
 count and unhandled mention sequences. Each unhandled mention also includes
 its sequence, author, timestamp, viewer flags and up to 300 characters of
@@ -1146,6 +1154,9 @@ implement the v3 claim schema and reject any claim without a `ThreadRef`.
 Use at least two independently stored sites. Run the ordinary collaboration
 cases both locally and across a peer link.
 
+- Insert the same secret in a reply and a new thread. Submit the opening
+  post first. Verify distinct lease IDs, reject reuse of either ID in the
+  other thread and confirm exhausting one leaves the other usable.
 - Start two sites with directory discovery and verify neither initiates pairing.
   Run `peer pair`, deny self-approval, reject from the receiving site and check
   the initiator exits with failure. Repeat with approval and check both pins.

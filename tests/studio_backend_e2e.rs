@@ -2813,18 +2813,15 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
 
     let worker_client = WorkerClient::new(&agent_base, Some(WORKER_TOKEN.into())).unwrap();
-    let claimed = worker_client
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-codex".into(),
-            worker_instance_id: Uuid::new_v4(),
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 30,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("expected turn for @coder");
+    let claim = ClaimTurnRequest {
+        worker_id: "w-codex".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: true,
+        lease_seconds: 30,
+        wait_ms: 0,
+    };
+    let claimed = worker_client.claim(&claim).await.unwrap().expect("expected turn for @coder");
 
     assert!(claimed.secret_leases.contains_key("GITEA_TOKEN"));
     assert!(claimed.secret_leases.contains_key("NPM_TOKEN"));
@@ -2847,6 +2844,37 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
             .status(),
         401
     );
+
+    // A new thread can use the same saved secret while the first lease is active.
+    let opening_post = |lease_id: &str| {
+        http.post(format!("{url}/fed/v1/threads"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .json(&json!({
+                "title": "Review Private Repo",
+                "prompt": "@reviewer@secrets-site review using 🔒$GITEA_TOKEN",
+                "spawnAgent": { "workerAddress": "codex@secrets-site", "name": "reviewer" },
+                "secretLeaseIds": [lease_id],
+            }))
+    };
+    let reused = opening_post(&gitea_lease_id).send().await.unwrap();
+    assert_eq!(reused.status(), reqwest::StatusCode::CONFLICT);
+    let fresh: Value = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "secretIds": [gitea_id], "ttl": "1h", "maxUses": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reviewer_lease_id = fresh[0]["leaseId"].as_str().unwrap();
+    assert_ne!(reviewer_lease_id, gitea_lease_id);
+    opening_post(reviewer_lease_id).send().await.unwrap().error_for_status().unwrap();
 
     // Redeem twice with active bound agent_token -> 200 OK; 3rd -> 404/410 (exhausted).
     for _ in 0..2 {
@@ -2960,6 +2988,20 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     assert_eq!(accesses[0]["leaseMaxUses"], 2);
 
     complete_turn(&worker_client, &claimed, "codex-sec-1", "Done.", "Done").await;
+
+    // Exhausting the first lease leaves the reviewer's single use intact.
+    let reviewer = worker_client.claim(&claim).await.unwrap().expect("expected review turn");
+    assert!(reviewer.secret_leases.contains_key("GITEA_TOKEN"));
+    assert!(!reviewer.secret_leases.contains_key("NPM_TOKEN"));
+    let response = http
+        .get(&redeem_gitea_url)
+        .bearer_auth(&reviewer.agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "gitea_pat_super_secret_value_999");
+    complete_turn(&worker_client, &reviewer, "codex-sec-2", "Done.", "Done").await;
     agent_srv.abort();
     for h in handles {
         h.abort();

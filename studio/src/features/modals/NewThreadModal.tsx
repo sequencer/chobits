@@ -55,6 +55,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     onCaretRestored: () => ghostRef.current?.handleSelect(),
   });
   const slashWizard = useSlashCommandWizard({
+    threadId: null,
     text: prompt, onChangeText: setPrompt, textareaRef: promptRef, anchorContainerRef: canvasRef,
     placement: 'below-caret', active: true, paused: draftConfirmOpen,
     onBeforeOpen: () => { mentionWizard.closeReset(); ghostRef.current?.clearGhost(); },
@@ -89,7 +90,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const requestExit = useCallback((): boolean => {
     mentionWizard.closeReset(); slashWizard.closeReset();
     if (prompt.trim().length > 0) { setDraftConfirmOpen(true); return false; }
-    if (savedDraft) actions.deleteThreadDraft(savedDraft.id);
+    actions.deleteThreadDraft(savedDraft?.id);
     actions.closeNewThreadModal();
     return true;
   }, [actions, mentionWizard, prompt, savedDraft, slashWizard]);
@@ -149,7 +150,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
         <ModalHeader title={t('newThreadDraftConfirmTitle')} iconDescription={tc('close')} />
         <ModalBody><p>{t('newThreadDraftConfirmBody')}</p></ModalBody>
         <ModalFooter>
-          <Button kind="danger--tertiary" data-testid="new-thread-draft-discard-btn" onClick={() => { if (savedDraft) actions.deleteThreadDraft(savedDraft.id); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadDraftDiscard')}</Button>
+          <Button kind="danger--tertiary" data-testid="new-thread-draft-discard-btn" onClick={() => { actions.deleteThreadDraft(savedDraft?.id); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadDraftDiscard')}</Button>
           <Button kind="secondary" data-testid="new-thread-draft-keep-btn" onClick={handleCloseConfirm}>{t('newThreadDraftKeep')}</Button>
           <Button kind="primary" disabled={!prompt.trim()} data-testid="new-thread-draft-save-btn" onClick={() => { actions.saveThreadDraft({ id: savedDraft?.id ?? null, title: '', prompt, projectId: resolvedProjectId, summaryAgent: null, spawnAgent }); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadSaveDraftBtn')}</Button>
         </ModalFooter>

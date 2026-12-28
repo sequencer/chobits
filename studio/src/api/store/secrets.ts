@@ -26,7 +26,7 @@ export function createSecretActions({ setSecrets }: Dependencies) {
     }),
     deleteUserSecret: (secretId) => runCatch(async () => { await api.apiDeleteUserSecret(secretId); setSecrets((p) => p.filter((s) => s.id !== secretId)); return { deleted: true }; }),
     fetchUserSecretAccesses: (secretId) => runCatch(async () => ({ detail: await api.fetchUserSecretAccesses(secretId) })),
-    mintSecretLeases: (input) => runCatch(async () => { const leases = await api.apiMintSecretLeases(input); recordMintedSecretLeases(leases); refreshSecretsBg(); return { leases }; }),
+    mintSecretLeases: (input) => runCatch(async () => { const leases = await api.apiMintSecretLeases(input); recordMintedSecretLeases(input.threadId ?? null, leases); refreshSecretsBg(); return { leases }; }),
     revokeSecretLease: (leaseId) => runCatch(async () => { const lease = await api.apiRevokeSecretLease(leaseId); refreshSecretsBg(); return { lease }; }),
   } satisfies Partial<StudioApi>;
 }

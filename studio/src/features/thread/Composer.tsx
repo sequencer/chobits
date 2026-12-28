@@ -90,7 +90,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const sharedWizardOpts = { text: draft, onChangeText: setDraft, textareaRef, anchorContainerRef: capsuleRef, placement: 'above-container' as const, active: canTalk && !isChainMode, onCaretRestored };
 
   const mentionWizard = useMentionCompletionWizard({ ...sharedWizardOpts, originThread: thread, onBeforeOpen: () => beforeOpenWizard(slashWizardRef.current) });
-  const slashWizard = useSlashCommandWizard({ ...sharedWizardOpts, onBeforeOpen: () => beforeOpenWizard(mentionWizardRef.current) });
+  const slashWizard = useSlashCommandWizard({ ...sharedWizardOpts, threadId: thread.id, onBeforeOpen: () => beforeOpenWizard(mentionWizardRef.current) });
 
   const ghostCompletion = useGhostWordCompletion({
     text: draft, viewerScope: viewer, completionModel, textareaRef,

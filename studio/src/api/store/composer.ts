@@ -127,6 +127,12 @@ export function createComposerActions({
         ...Object.entries(effectiveSkipped).filter(([, s]) => s).map(([a]) => a),
       ]));
 
+      const payload = buildCreatePostWirePayloadHelper(
+        isDirect ? undefined : threadId,
+        { body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll, ...(forceSilent ? { silent: true } : {}) },
+        cur.identities,
+      );
+
       // Remote threads: NEVER assign a provisional canonical seq; track pending submission cleanly.
       if (remote) {
         const pendingOp: PendingThreadSubmission = {
@@ -150,7 +156,7 @@ export function createComposerActions({
           setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
         }
         void api.apiCreatePost(threadId, {
-          ...buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll, ...(forceSilent ? { silent: true } : {}) }, cur.identities),
+          ...payload,
           idempotencyKey: api.createIdempotencyKey(),
         }).then((res) => {
           const durableOpId = res?.operationId ?? pendingOp.operationId;
@@ -234,7 +240,7 @@ export function createComposerActions({
         setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
         setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
       }
-      void api.apiCreatePost(threadId, buildCreatePostWirePayloadHelper({ body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll, ...(forceSilent ? { silent: true } : {}) }, cur.identities)).then((res) => {
+      void api.apiCreatePost(threadId, payload).then((res) => {
         if (res?.thread?.id) setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
         if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
       }).catch((err) => handleMutationFailure(err));

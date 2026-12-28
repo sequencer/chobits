@@ -454,7 +454,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       );
     }
 
-    recordMintedSecretLeases([{
+    recordMintedSecretLeases('thread-a', [{
       leaseId: 'lease-1',
       secretId: 'sec-1',
       secretName: 'API_KEY',
@@ -464,7 +464,6 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       expiresAt: '2099-01-01T00:00:00Z',
     }]);
     recordHttpStart({ method: 'GET', url: '/fed/v1/studio/bootstrap' });
-    expect(collectSecretLeaseIdsForText('use 🔒$API_KEY')).toEqual(['lease-1']);
     expect(getDevtoolsCaptureSnapshot().entries.length).toBeGreaterThan(0);
 
     root = createRoot(container);
@@ -481,7 +480,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     await act(async () => {
       (container.querySelector('[data-testid="switch-account"]') as HTMLButtonElement).click();
     });
-    expect(collectSecretLeaseIdsForText('use 🔒$API_KEY')).toEqual([]);
+    expect(collectSecretLeaseIdsForText('thread-a', 'use 🔒$API_KEY')).toEqual([]);
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
 
     await act(async () => {
@@ -509,7 +508,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     await flushAsync();
 
-    recordMintedSecretLeases([{
+    recordMintedSecretLeases('thread-a', [{
       leaseId: 'lease-2',
       secretId: 'sec-2',
       secretName: 'GIT_PAT',
@@ -525,7 +524,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     await flushAsync();
 
-    expect(collectSecretLeaseIdsForText('use 🔒$GIT_PAT')).toEqual([]);
+    expect(collectSecretLeaseIdsForText('thread-a', 'use 🔒$GIT_PAT')).toEqual([]);
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
   });
 

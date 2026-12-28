@@ -36,6 +36,7 @@ const INSERT_SECRET_ITEMS: SlashSelectableItem[] = [{ key: 'cmd:insert-secret', 
 const OPEN_SETTINGS_ITEMS: SlashSelectableItem[] = [{ key: 'action:open-settings', kind: 'open-settings' }];
 
 export interface UseSlashCommandWizardOptions {
+  threadId: string | null;
   text: string;
   onChangeText: (nextValue: string) => void;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -81,12 +82,11 @@ export interface SlashCommandMenuProps {
 }
 
 export function useSlashCommandWizard({
-  text, onChangeText, textareaRef, anchorContainerRef, placement,
+  threadId, text, onChangeText, textareaRef, anchorContainerRef, placement,
   active = true, paused = false, onBeforeOpen, onCaretRestored, onNavigateSettings,
 }: UseSlashCommandWizardOptions): SlashCommandWizardController {
   const t = useSliceT(SHELL_MESSAGES);
   const secrets = useStudioSelector((s) => s.secrets);
-  const activeThreadId = useStudioSelector((s) => s.activeThreadId);
   const { mintSecretLeases, openUserSettings } = useStudioActions();
 
   const [wizard, setWizard] = useState<SlashWizardState | null>(null);
@@ -207,7 +207,7 @@ export function useSlashCommandWizard({
       secretIds: wizard.selectedSecretIds,
       ttl: ttlTrimmed,
       maxUses: parsedMaxUses,
-      ...(activeThreadId ? { threadId: activeThreadId } : {}),
+      ...(threadId ? { threadId } : {}),
     });
     setMintingLease(false);
     if (res.error || !res.leases || res.leases.length === 0) { core.patchState({ error: res.error ?? t('slashSecretMintFailed') }); return; }

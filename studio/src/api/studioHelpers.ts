@@ -249,7 +249,7 @@ export function buildCreateThreadWirePayloadHelper(
   identities: readonly Identity[],
 ) {
   const prompt = canonicalizeMentionsForWire(input.prompt, identities);
-  const secretLeaseIds = collectSecretLeaseIdsForText(prompt);
+  const secretLeaseIds = collectSecretLeaseIdsForText(null, prompt);
   return {
     ...input,
     prompt,
@@ -258,11 +258,12 @@ export function buildCreateThreadWirePayloadHelper(
 }
 
 export function buildCreatePostWirePayloadHelper(
+  threadId: string | undefined,
   input: { body: string; inReplyTo: number | null; attachments: Attachment[]; skippedTargets: string[]; silent?: boolean },
   identities: readonly Identity[],
 ) {
   const body = canonicalizeMentionsForWire(input.body, identities);
-  const secretLeaseIds = collectSecretLeaseIdsForText(body);
+  const secretLeaseIds = threadId === undefined ? [] : collectSecretLeaseIdsForText(threadId, body);
   return {
     ...input,
     body,

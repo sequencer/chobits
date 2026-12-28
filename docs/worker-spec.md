@@ -697,6 +697,10 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | `blob REF` | Read a referenced blob without modifying the workspace. |
 | `secret NAME` | Use a separately authorized local lease. Never attach a lease or publish its value. |
 
+Resolve a secret name only for the current claim's thread, agent, requester
+and trigger. A lease for the same name in another thread cannot authorize
+this attempt.
+
 The bridge assigns a stable operation ID per invocation and reuses it for
 transport retries. Return committed post sequence or pending operation ID
 for a reply. Show failures explicitly. The bridge offers no direct send,
@@ -1124,6 +1128,9 @@ interface TurnContext:
 
 ### 7.2 Conformance scenarios
 
+- Claim turns in two threads whose posts both mention `🔒$REPO_TOKEN`.
+  Grant a lease only in the first. Verify that the second claim omits
+  the name and that redemption from that attempt fails.
 - Load the [shared example](configuration/examples/shared.json) with a
   non-default local API port. Verify the derived URL, explicit URL and token
   file precedence, and rejection of missing credentials before polling.

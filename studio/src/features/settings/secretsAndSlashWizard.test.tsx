@@ -25,8 +25,7 @@ import { MarkdownBody } from '../../lib/markdownRenderer';
 import {
   clearMintedSecretLeases,
   collectSecretLeaseIdsForText,
-  createSecretLeaseRegistry,
-  expandSecretMagicTokensForWire,
+  discardDraftSecretLeases,
   recordMintedSecretLeases,
 } from '../../lib/secretLeaseTokens';
 import { buildStudioUrl, parseStudioLocation } from '../../lib/studioRouter';
@@ -49,89 +48,52 @@ function SettingsSectionHarness({ section }: { section: SettingsSection }) {
 }
 
 describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pill Badge', () => {
-  it('collects bound secretLeaseIds in FIFO order outside Markdown code blocks without placing raw chobits-secret:// URIs in text', () => {
-    const reg = createSecretLeaseRegistry();
-    reg.record([
-      {
-        leaseId: 'l-1',
-        secretId: 's-1',
-        secretName: 'GITEA_TOKEN',
-        uri: 'chobits-secret-ref://GITEA_TOKEN',
-        ttlSpec: '1h',
-        maxUses: 1,
-        expiresAt: '2026-12-25T00:00:00Z',
-      },
-      {
-        leaseId: 'l-2',
-        secretId: 's-2',
-        secretName: 'NPM_TOKEN',
-        uri: 'chobits-secret-ref://NPM_TOKEN',
-        ttlSpec: '1h',
-        maxUses: 3,
-        expiresAt: '2026-12-25T00:00:00Z',
-      },
-      {
-        leaseId: 'l-3',
-        secretId: 's-1',
-        secretName: 'GITEA_TOKEN',
-        uri: 'chobits-secret-ref://GITEA_TOKEN',
-        ttlSpec: '15m',
-        maxUses: 1,
-        expiresAt: '2026-12-25T00:15:00Z',
-      },
-    ]);
-
-    const input = [
-      'First clone with 🔒$GITEA_TOKEN and publish with 🔒$NPM_TOKEN.',
-      'Do not touch `🔒$GITEA_TOKEN` in inline code or:',
-      '```bash',
-      'echo 🔒$GITEA_TOKEN',
-      '```',
-      'Second lease of same secret: 🔒$GITEA_TOKEN!',
-    ].join('\n');
-
-    expect(expandSecretMagicTokensForWire(input, reg)).toBe(input);
-    expect(collectSecretLeaseIdsForText(input, reg)).toEqual(['l-1', 'l-2', 'l-3']);
+  const lease = (leaseId: string, secretName = 'GITEA_TOKEN') => ({
+    leaseId, secretId: `id-${secretName}`, secretName, uri: `chobits-secret-ref://${secretName}`,
+    ttlSpec: '1h', maxUses: 2, expiresAt: '2099-01-01T00:00:00Z',
   });
 
-  it('wires out-of-band secretLeaseIds into buildCreateThreadWirePayloadHelper and buildCreatePostWirePayloadHelper without mutating text', () => {
-    clearMintedSecretLeases();
-    recordMintedSecretLeases([
-      {
-        leaseId: 'l-wire-1',
-        secretId: 's-wire-1',
-        secretName: 'GH_PAT',
-        uri: 'chobits-secret-ref://GH_PAT',
-        ttlSpec: '1d',
-        maxUses: 2,
-        expiresAt: '2026-12-25T00:00:00Z',
-      },
-    ]);
+  it('uses one lease per name and ignores removed placeholders and Markdown code', () => {
+    recordMintedSecretLeases('a', [lease('old'), lease('npm', 'NPM_TOKEN'), lease('removed', 'OTHER')]);
+    recordMintedSecretLeases('a', [lease('new')]);
+    const input = [
+      'Ignore `🔒$NPM_TOKEN` and:',
+      '```bash',
+      'echo 🔒$NPM_TOKEN',
+      '```',
+      'Clone with 🔒$GITEA_TOKEN, reuse 🔒$GITEA_TOKEN and publish with 🔒$NPM_TOKEN.',
+    ].join('\n');
+    expect(collectSecretLeaseIdsForText('a', input)).toEqual(['new', 'npm']);
+    expect(collectSecretLeaseIdsForText('a', '🔒$GITEA_TOKEN 🔒$OTHER')).toEqual([]);
+  });
 
-    const threadPayload = buildCreateThreadWirePayloadHelper(
-      {
-        title: 'Repo setup',
-        prompt: 'Use 🔒$GH_PAT to clone.',
-        projectId: null,
-        summaryAgent: null,
-      },
-      INITIAL_IDENTITIES,
-    );
-    expect(threadPayload.prompt).toBe('Use 🔒$GH_PAT to clone.');
-    expect(threadPayload.secretLeaseIds).toEqual(['l-wire-1']);
-
-    const postPayload = buildCreatePostWirePayloadHelper(
-      {
-        body: 'Retry with 🔒$GH_PAT',
-        inReplyTo: 1,
-        attachments: [],
-        skippedTargets: [],
-      },
-      INITIAL_IDENTITIES,
-    );
-    expect(postPayload.body).toBe('Retry with 🔒$GH_PAT');
-    expect(postPayload.secretLeaseIds).toEqual(['l-wire-1']);
+  it('keeps pending leases separate when the same secret is submitted out of order', () => {
     clearMintedSecretLeases();
+    recordMintedSecretLeases('a', [lease('lease-a')]);
+    recordMintedSecretLeases(null, [lease('opening')]);
+    recordMintedSecretLeases('b', [lease('lease-b')]);
+    const body = 'Clone with 🔒$GITEA_TOKEN';
+    const post = (threadId: string) => buildCreatePostWirePayloadHelper(
+      threadId, { body, inReplyTo: 1, attachments: [], skippedTargets: [] }, INITIAL_IDENTITIES,
+    );
+
+    expect(post('c').secretLeaseIds).toBeUndefined();
+    expect(post('b')).toMatchObject({ body, secretLeaseIds: ['lease-b'] });
+    const opening = buildCreateThreadWirePayloadHelper(
+      { title: 'Repo setup', prompt: body, projectId: null, summaryAgent: null }, INITIAL_IDENTITIES,
+    );
+    expect(opening).toMatchObject({ prompt: body, secretLeaseIds: ['opening'] });
+    expect(post('a')).toMatchObject({ body, secretLeaseIds: ['lease-a'] });
+    expect(post('a').secretLeaseIds).toBeUndefined();
+    expect(collectSecretLeaseIdsForText(null, body)).toEqual([]);
+  });
+
+  it('discards a new thread draft without losing the open thread’s pending lease', () => {
+    recordMintedSecretLeases('a', [lease('lease-a')]);
+    recordMintedSecretLeases(null, [lease('discarded')]);
+    discardDraftSecretLeases(null);
+    expect(collectSecretLeaseIdsForText(null, '🔒$GITEA_TOKEN')).toEqual([]);
+    expect(collectSecretLeaseIdsForText('a', '🔒$GITEA_TOKEN')).toEqual(['lease-a']);
   });
 
   it('renders chobits-secret:// capability URIs as Carbon lock pill badges without leaking raw tokens in MarkdownBody and GfmMarkdown', () => {

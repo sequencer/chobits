@@ -5,62 +5,33 @@ import { findMarkdownCodeRanges } from './identityPrettifier';
 export const SECRET_MAGIC_PREFIX = '🔒$';
 const SECRET_IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/y;
 
-export interface SecretLeaseRegistry {
-  record(leases: readonly MintedSecretLease[]): void;
-  consume(secretName: string): string | undefined;
-  consumeLeaseId(secretName: string): string | undefined;
-  clear(): void;
+// Studio has one draft per local thread and one new-thread draft (null).
+// Re-inserting a name replaces its pending lease so redemption is unambiguous.
+const pending = new Map<string | null, Map<string, string>>();
+
+export function recordMintedSecretLeases(threadId: string | null, leases: readonly MintedSecretLease[]): void {
+  const byName = pending.get(threadId) ?? new Map<string, string>();
+  for (const lease of leases) {
+    const name = lease.secretName.trim();
+    const id = lease.leaseId.trim();
+    if (name && id) byName.set(name, id);
+  }
+  if (byName.size) pending.set(threadId, byName);
 }
 
-interface RecordedLeaseEntry {
-  leaseId: string;
-  uri: string;
+export function discardDraftSecretLeases(threadId: string | null): void {
+  pending.delete(threadId);
 }
 
-export function createSecretLeaseRegistry(): SecretLeaseRegistry {
-  const queues = new Map<string, RecordedLeaseEntry[]>();
-  const latest = new Map<string, RecordedLeaseEntry>();
-  return {
-    record(leases) {
-      for (const lease of leases) {
-        const name = lease.secretName.trim();
-        const leaseId = lease.leaseId.trim();
-        const uri = lease.uri.trim();
-        if (!name || (!leaseId && !uri)) continue;
-        const entry: RecordedLeaseEntry = { leaseId, uri };
-        const q = queues.get(name);
-        if (q) q.push(entry); else queues.set(name, [entry]);
-        latest.set(name, entry);
-      }
-    },
-    consume: (secretName) => {
-      const q = queues.get(secretName);
-      return q && q.length > 0 ? q.shift()?.uri : latest.get(secretName)?.uri;
-    },
-    consumeLeaseId: (secretName) => {
-      const q = queues.get(secretName);
-      const entry = q && q.length > 0 ? q.shift() : latest.get(secretName);
-      return entry?.leaseId || undefined;
-    },
-    clear: () => { queues.clear(); latest.clear(); },
-  };
-}
-
-const defaultRegistry = createSecretLeaseRegistry();
-export const recordMintedSecretLeases = (leases: readonly MintedSecretLease[]): void => defaultRegistry.record(leases);
-export const clearMintedSecretLeases = (): void => defaultRegistry.clear();
+export const clearMintedSecretLeases = (): void => pending.clear();
 registerSessionCleanup(clearMintedSecretLeases);
 export const formatSecretMagicPlaceholder = (secretName: string): string => `${SECRET_MAGIC_PREFIX}${secretName}`;
 
-/**
- * Scan `text` for `🔒$SECRET_NAME` placeholders outside Markdown code ranges and collect
- * their bound `leaseId`s in FIFO order without placing raw `chobits-secret://` URIs in text.
- */
-export function collectSecretLeaseIdsForText(
-  text: string,
-  registry: SecretLeaseRegistry = defaultRegistry,
-): string[] {
-  if (!text || !text.includes(SECRET_MAGIC_PREFIX)) return [];
+/** Take the draft's leases once, ignoring deleted placeholders and Markdown code. */
+export function collectSecretLeaseIdsForText(threadId: string | null, text: string): string[] {
+  const byName = pending.get(threadId);
+  pending.delete(threadId);
+  if (!byName || !text.includes(SECRET_MAGIC_PREFIX)) return [];
   const codeRanges = findMarkdownCodeRanges(text);
   const prefixLen = SECRET_MAGIC_PREFIX.length;
   const leaseIds: string[] = [];
@@ -75,7 +46,7 @@ export function collectSecretLeaseIdsForText(
     const nameStart = i + prefixLen;
     SECRET_IDENT_RE.lastIndex = nameStart;
     const match = SECRET_IDENT_RE.exec(text);
-    const leaseId = match ? registry.consumeLeaseId(match[0]) : undefined;
+    const leaseId = match ? byName.get(match[0]) : undefined;
     if (match && leaseId && !seen.has(leaseId)) {
       seen.add(leaseId);
       leaseIds.push(leaseId);
@@ -83,12 +54,4 @@ export function collectSecretLeaseIdsForText(
     i = text.indexOf(SECRET_MAGIC_PREFIX, match ? nameStart + match[0].length : nameStart);
   }
   return leaseIds;
-}
-
-/**
- * Legacy helper retained as a safe pass-through: v3 forbids placing raw `chobits-secret://`
- * capability URIs inside shared post text. Use `collectSecretLeaseIdsForText` instead.
- */
-export function expandSecretMagicTokensForWire(text: string, _registry: SecretLeaseRegistry = defaultRegistry): string {
-  return text;
 }

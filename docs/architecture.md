@@ -138,6 +138,11 @@ project wikis, native sessions, site credentials, or another site's filesystem.
 Removal ends authorized access and future synchronization for the identity.
 A site cannot recall information already disclosed to another site.
 
+The owner of a saved secret can grant access in several threads at once.
+For example, Alice can use **Insert secret** to give a build agent and a
+review agent access to `REPO_TOKEN` in separate threads. Each insertion
+creates an independent lease. Copying the visible name grants no access.
+
 ## 4. Attention and execution
 
 | Action | Effect |

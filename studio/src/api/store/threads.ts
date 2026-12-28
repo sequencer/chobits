@@ -1,5 +1,6 @@
 import type { NewThreadDraft, Thread, ThreadPostItem } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
+import { discardDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canTalkInProjectHelper, canViewProjectHelper } from '../studioPermissions';
@@ -42,6 +43,7 @@ export function createThreadActions({
       return id;
     },
     deleteThreadDraft(draftId) {
+      discardDraftSecretLeases(null);
       const cur = read();
       const existingIds = (cur.userThreadDraftsByViewer[cur.viewer] ?? []).map((d) => d.id);
       const targets = draftId ? Array.from(new Set([draftId, ...existingIds])) : existingIds;
