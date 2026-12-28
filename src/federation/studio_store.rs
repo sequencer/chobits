@@ -6186,6 +6186,7 @@ impl FederationEngine {
             "viewer": actor.address.as_canonical(),
             "isSiteAdmin": is_admin,
             "peeringEnabled": self.config.spiffe_svid.is_some(),
+            "previewsConfigured": self.previews.is_some(),
             "me": {
                 "address": actor.address.as_canonical(),
                 "name": actor.address.short_name(),

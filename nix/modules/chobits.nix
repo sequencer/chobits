@@ -82,6 +82,34 @@ in
       description = "TCP port for the Chobits worker/agent HTTP listener.";
     };
 
+    preview = {
+      enable = lib.mkEnableOption "the isolated Chobits preview gateway";
+      domain = lib.mkOption {
+        type = lib.types.str;
+        description = "Preview DNS suffix without a wildcard, e.g. preview.example.org.";
+      };
+      studioOrigin = lib.mkOption {
+        type = lib.types.str;
+        description = "Public HTTPS Studio origin without a trailing slash.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8790;
+        description = "Loopback HTTP listener for the wildcard TLS proxy.";
+      };
+      plugins = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            directory = lib.mkOption { type = lib.types.str; };
+            bin = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
+            assets = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
+          };
+        });
+        default = [ ];
+        description = "Installed plugin directories and optional tool and asset paths. Site admins enable individual plugins in Studio.";
+      };
+    };
+
     authGatewayListenAddress = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -503,9 +531,17 @@ in
           ++ lib.optional dirCfg.enable "chobits-directory.service"
           ++ lib.optional cfg.spiffe.enable "spire-agent.service";
         wantedBy = [ "multi-user.target" ];
-        path = [ pkgs.gitMinimal pkgs.openssh ];
+        path = [ pkgs.gitMinimal pkgs.openssh ]
+          ++ lib.optionals cfg.preview.enable [ pkgs.bubblewrap pkgs.python3 ];
         environment =
           { CHOBITS_CONFIG_FILE = "/etc/chobits/config.json"; }
+          // lib.optionalAttrs cfg.preview.enable {
+            CHOBITS_PREVIEW_CONFIG = pkgs.writeText "chobits-previews.json" (builtins.toJSON {
+              listen_addr = "127.0.0.1:${toString cfg.preview.port}";
+              studio_origin = cfg.preview.studioOrigin;
+              inherit (cfg.preview) domain plugins;
+            });
+          }
           // lib.optionalAttrs (cfg.studioDist != null) {
             CHOBITS_STUDIO_DIST = toString cfg.studioDist;
           }

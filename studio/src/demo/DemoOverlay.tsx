@@ -34,6 +34,7 @@ const SCENARIO_ROUTES: Record<DemoScenarioCopy['id'], Partial<StudioUrlState> & 
   'live-runs': { centerView: 'thread', threadId: 'th-42', rightPanelMode: 'runs' },
   'monaco-diff': { centerView: 'thread', threadId: 'th-42', rightPanelMode: 'editor', fileBrowserOpen: true, activeEditorFile: 'rtl/cache_ctrl.sv' },
   'account-pool': { centerView: 'settings', settingsSection: 'resources', rightPanelOpen: false },
+  preview: { centerView: 'thread', threadId: 'th-42', rightPanelMode: 'preview' },
   'wiki-governance': { centerView: 'project-wiki', projectId: 'proj-axi' },
 };
 
@@ -48,6 +49,7 @@ function shouldOpenTourInitially(): boolean {
   const p = getParams();
   if (!p || p.get('demo_ui') === '0' || p.get('demo_tour') === '0' || p.get('embed') === '1') return false;
   if (p.get('demo_tour') === '1') return true;
+  if (p.has('demo_scenario')) return false;
   try { return sessionStorage.getItem(TOUR_SEEN_KEY) !== '1'; } catch { return false; }
 }
 
@@ -116,7 +118,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
   const [activeScenarioIdx, setActiveScenarioIdx] = useState(0);
 
   useEffect(() => {
-    if (!shouldOpenTourInitially() || typeof window === 'undefined') return undefined;
+    if (initialScenarioId || !shouldOpenTourInitially() || typeof window === 'undefined') return undefined;
     let timer: number | null = null;
     const raf = window.requestAnimationFrame(() => {
       timer = window.setTimeout(() => setTourOpen(true), 0);
@@ -125,7 +127,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
       window.cancelAnimationFrame(raf);
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, []);
+  }, [initialScenarioId]);
 
   useEffect(() => server.subscribeState(setSnap), [server]);
 
@@ -156,6 +158,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
     (scenarioId: DemoScenarioCopy['id']) => {
       const idx = scenarios.findIndex((s) => s.id === scenarioId);
       if (idx >= 0) setActiveScenarioIdx(idx);
+      if (scenarioId === 'preview' && window.matchMedia('(max-width: 920px)').matches) setExpanded(false);
       markTourSeen();
       setTourOpen(false);
       if (snap.authMode.kind !== 'ok') {

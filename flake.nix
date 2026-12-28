@@ -11,6 +11,8 @@
       url = "github:numtide/llm-agents.nix";
       inputs.flake-parts.follows = "flake-parts";
     };
+    offshape.url = "github:xinpian-tech/offshape/88933317e5f0b1b85c9edc23709a90eba8effbf7";
+    lefdef.url = "github:xinpian-tech/lefdef-web-viewer/44968ad90f1b3d444f0816f71447066490f92418";
     origami.url = "github:xinpian-tech/origami";
   };
 
@@ -54,7 +56,7 @@
         let
           llmAgents = inputs.llm-agents.packages.${system};
           packages = import ./pkgs {
-            inherit pkgs llmAgents;
+            inherit pkgs llmAgents inputs;
             rev = self.rev or null;
           };
         in

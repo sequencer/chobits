@@ -153,6 +153,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     reconciledInit,
     updates,
     state: {
+      previewsConfigured: seedBootstrap.previewsConfigured,
       isLiveSession, streamReconnecting, peeringEnabled, isSiteAdmin, actionError, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,

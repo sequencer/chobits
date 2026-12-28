@@ -23,6 +23,7 @@ import {
   AccountPoolStudioPreview,
   ExecutionGateStudioPreview,
   StudioWorkbenchPreview,
+  WorkspacePreviewShowcase,
   TeamThreadStudioPreview,
   WorkbenchFlowStudioPreview,
 } from './PromoStudioPreviews';
@@ -47,11 +48,13 @@ function ComparisonSection({
   alt,
   locale,
   section,
+  onTryPreviews,
 }: {
   id: string;
   alt?: boolean;
   locale: DemoLocale;
   section: PromoComparisonSection;
+  onTryPreviews?: () => void;
 }): JSX.Element {
   return (
     <section
@@ -82,6 +85,13 @@ function ComparisonSection({
                   <p className="cb-promo-feature-contrast">{item.contrast}</p>
                   <h3 className="cb-promo-feature-title">{item.title}</h3>
                   <p className="cb-promo-feature-body">{item.body}</p>
+                  {item.id === 'previews' && onTryPreviews && (
+                    <div className="cb-promo-cta-row">
+                      <Button size="sm" kind="tertiary" renderIcon={ArrowRight} onClick={onTryPreviews}>
+                        {PROMO_CATALOG[locale].showcase.try}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </Column>
               <Column sm={4} md={8} lg={9}>
@@ -89,6 +99,8 @@ function ComparisonSection({
                   <WorkbenchFlowStudioPreview locale={locale} />
                 ) : item.id === 'collab' ? (
                   <TeamThreadStudioPreview locale={locale} />
+                ) : item.id === 'previews' ? (
+                  <WorkspacePreviewShowcase copy={PROMO_CATALOG[locale].showcase} />
                 ) : item.id === 'pool' ? (
                   <AccountPoolStudioPreview locale={locale} />
                 ) : item.id === 'gate' ? (
@@ -257,6 +269,7 @@ export function PromoLandingPage({
             alt
             locale={locale}
             section={promo.beyondCli}
+            onTryPreviews={() => onLaunchFullscreenStudio({ scenarioId: 'preview' })}
           />
 
           {/* 02 · Beyond Other Web Harnesses */}

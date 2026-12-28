@@ -228,6 +228,7 @@ fn agent_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
 
 fn human_routes_inner() -> Router<FederationEngine> {
     Router::new()
+        .merge(super::preview::routes())
         // Studio bootstrap, live SSE, personal preferences & activity dashboard
         .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
         .route("/fed/v1/studio/project-activity", get(project_activity))
@@ -683,6 +684,12 @@ async fn authenticate_proxy_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    if let Some(previews) = &engine.previews
+        && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        && !previews.permits_studio_mutation(req.headers())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (issuer, subject) = match extract_proxy_identity(req.headers()) {
         Ok(pair) => pair,
         Err(e) => return e.into_response(),

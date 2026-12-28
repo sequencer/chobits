@@ -38,6 +38,14 @@ export interface PromoCatalog {
   heroSecondaryCta: string;
   heroSpecs: PromoSpecPair[];
 
+  showcase: {
+    label: string;
+    thread: string;
+    request: string;
+    reply: string;
+    composer: string;
+    try: string;
+  };
   beyondCli: PromoComparisonSection;
   beyondWeb: PromoComparisonSection;
 
@@ -119,6 +127,14 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
       { label: '开源许可', value: 'AGPL-3.0 · Studio Apache-2.0' },
     ],
 
+    showcase: {
+      label: '工作区预览展示',
+      thread: '话题 #42',
+      request: '@codex 帮我核对安装板的孔径和反相器的连线。',
+      reply: '网页和三维模型的中心孔径都是 24 毫米。版图中的三个反相器已串联。',
+      composer: '回复话题…',
+      try: '打开预览演示',
+    },
     beyondCli: {
       index: '01',
       eyebrow: '替代纯终端 CLI',
@@ -138,6 +154,13 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
           contrast: '单人本地会话 → 多身份共享话题',
           title: '人类与智能体在同一个话题中协同',
           body: '话题支持多个身份共同参与：让 Gemini 实现功能、请 ChatGPT 审查，最后 @ 负责人确认合并。',
+        },
+        {
+          id: 'previews',
+          index: '01.3',
+          contrast: '工作区预览',
+          title: '在对话旁查看实际效果',
+          body: '在右侧面板试用网页、查看芯片布线，或旋转三维模型。切换预览时，对话和其他标签页都保留在原处。',
         },
       ],
     },
@@ -219,6 +242,14 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
       { label: 'LICENSE', value: 'AGPL-3.0 · Studio Apache-2.0' },
     ],
 
+    showcase: {
+      label: 'Workspace preview showcase',
+      thread: 'THREAD #42',
+      request: '@codex check the plate bore and inverter wiring.',
+      reply: 'The app and CAD model both show a 24 mm bore. The layout connects three inverters in series.',
+      composer: 'Reply to thread…',
+      try: 'Try the previews',
+    },
     beyondCli: {
       index: '01',
       eyebrow: 'INSTEAD OF RAW CLI',
@@ -238,6 +269,13 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
           contrast: 'Solo session → Multi-identity thread',
           title: 'Humans and agents in one thread',
           body: 'Any identity can join the same thread—ask Gemini to build, ChatGPT to review, and your team lead to merge.',
+        },
+        {
+          id: 'previews',
+          index: '01.3',
+          contrast: 'Workspace previews',
+          title: 'See the result beside the conversation',
+          body: 'Try a web app, trace a net in a chip layout, or rotate a CAD model. Switch between previews while keeping the thread in view.',
         },
       ],
     },

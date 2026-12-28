@@ -117,6 +117,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             "site.federation.listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
         );
     }
+    let previews = chobits::federation::preview::PreviewManager::load(&site.state_dir)?;
+    anyhow::ensure!(
+        previews.is_none() || !matches!(site.auth_gateway, AuthGateway::Disabled),
+        "Studio authentication is required for previews"
+    );
     if serve_args.check {
         println!("Site {} configuration OK", site.site_id);
         return Ok(());
@@ -138,10 +143,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     };
 
     let endpoint_addr = peer_local_addr.unwrap_or(local_addr);
-    let engine = chobits::federation::FederationEngine::open(
+    let mut engine = chobits::federation::FederationEngine::open(
         chobits::federation::SiteConfig::from_settings(&site, endpoint_addr, &transport),
     )
     .await?;
+    engine.previews = previews;
     let _bg = engine.spawn_background_tasks();
 
     let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -151,6 +157,17 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         shutdown_engine.mark_shutting_down();
         let _ = srv_shutdown_tx.send(true);
     });
+
+    let preview_engine = engine.clone();
+    let preview_shutdown = srv_shutdown_rx.clone();
+    let preview_fut = async move {
+        if let Some(manager) = &preview_engine.previews {
+            let listener = tokio::net::TcpListener::bind(manager.listen_addr).await?;
+            let app = manager.gateway(preview_engine.clone());
+            serve_axum_connect_info_until(listener, app, preview_shutdown).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
 
     let worker_agent_app = chobits::federation::http::worker_agent_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
@@ -248,6 +265,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             let mut m_rx = srv_shutdown_rx.clone();
             tokio::try_join!(
                 gateway_fut,
+                preview_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
                     local_listener,
@@ -278,6 +296,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             );
             tokio::try_join!(
                 gateway_fut,
+                preview_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
                     local_listener,

@@ -704,6 +704,20 @@ pub async fn list_workspace_tree(
     workspaces_dir: &Path,
     thread_id: &str,
 ) -> FedResult<WorkspaceTreeDto> {
+    walk_workspace_tree(workspaces_dir, thread_id, true).await
+}
+
+/// File selectors also need large and binary paths. Never load their bytes for the picker.
+pub(crate) async fn list_workspace_paths(workspaces_dir: &Path, thread_id: &str) -> FedResult<Vec<String>> {
+    let tree = walk_workspace_tree(workspaces_dir, thread_id, false).await?;
+    Ok(tree.files.into_iter().map(|f| f.path).collect())
+}
+
+async fn walk_workspace_tree(
+    workspaces_dir: &Path,
+    thread_id: &str,
+    read_content: bool,
+) -> FedResult<WorkspaceTreeDto> {
     let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
     let ws_clone = ws_dir.clone();
     tokio::task::spawn_blocking(move || -> FedResult<WorkspaceTreeDto> {
@@ -795,6 +809,13 @@ pub async fn list_workspace_tree(
                         let Ok(meta) = file.metadata() else {
                             continue;
                         };
+                        if !read_content && meta.is_file() {
+                            files.push(WorkspaceFileDto {
+                                path: child_rel, content: String::new(), saved_content: String::new(),
+                                etag: String::new(), updated_at: String::new(),
+                            });
+                            continue;
+                        }
                         if !meta.is_file() || meta.len() > MAX_WORKSPACE_FILE_BYTES {
                             continue;
                         }

@@ -121,6 +121,7 @@ export interface StudioBootstrapResponse {
   peeringEnabled?: boolean;
   viewer: string;
   isSiteAdmin?: boolean;
+  previewsConfigured?: boolean;
   completionModel?: string | null;
   sites: SiteInfo[];
   identities: Identity[];
@@ -174,7 +175,8 @@ async function requestJson<T>(path: string, init?: RequestInit, transform?: (val
 
   // Provider configuration carries a write-only API key. Prediction requests
   // contain unsent drafts and must also stay out of the diagnostics recorder.
-  const captureId = path.startsWith('/fed/v1/studio/predict/') ? -1 : recordHttpStart({
+  // Launch inputs and single-use tickets must stay out of Studio diagnostics.
+  const captureId = path.startsWith('/fed/v1/studio/predict/') || path.includes('/previews') ? -1 : recordHttpStart({
     method: init?.method ?? 'GET',
     url: path,
     requestHeaders: headers,
@@ -1043,3 +1045,33 @@ export const testProjectRepository = (project: string, input: RepositoryConfig) 
 export const saveProjectRepository = (project: string, input: RepositoryConfig) =>
   put<RepositoryBranches>(repositoryPath(project), input);
 export const disconnectProjectRepository = (project: string) => del(repositoryPath(project));
+
+export type PreviewInputs = Record<string, string | boolean | string[]>;
+export interface PreviewPlugin {
+  id: string; name: string; version: string; description: string; minimumWidth?: number;
+  inputs: Array<{
+    id: string; label: string; optional: boolean; extensions: string[];
+    type: 'file' | 'files' | 'directory' | 'string' | 'boolean' | 'secret' | 'command';
+    default: string | boolean | string[] | null;
+  }>;
+}
+export interface PreviewCatalog {
+  installed: boolean;
+  plugins: Array<{ enabled: boolean; manifest: PreviewPlugin }>;
+}
+export interface PreviewWorkspace {
+  site: string; user: string; workspace: string;
+  active: Array<{ id: string; plugin: string; name: string }>;
+}
+const previewRoot = (thread: string) => `/fed/v1/threads/${enc(thread)}/previews`;
+export const previewApi = {
+  catalog: (signal?: AbortSignal) => get<PreviewCatalog>('/fed/v1/studio/previews', { signal }),
+  enable: (id: string, enabled: boolean) => put(`/fed/v1/studio/previews/${enc(id)}`, { enabled }),
+  list: (thread: string) => get<PreviewWorkspace>(previewRoot(thread)),
+  files: (thread: string) => get<string[]>(`${previewRoot(thread)}/files`),
+  launch: (thread: string, plugin: string, name: string, inputs: PreviewInputs) =>
+    post<{ id: string }>(previewRoot(thread), { plugin, name, inputs }),
+  stop: (thread: string, id: string) => del(`${previewRoot(thread)}/${enc(id)}`),
+  ticket: (thread: string, id: string) =>
+    post<{ origin: string; ticket: string }>(`${previewRoot(thread)}/${enc(id)}/ticket`, {}),
+};

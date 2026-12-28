@@ -20,27 +20,27 @@ import {
 import { getHarnessLogo } from '../lib/harnessLogo';
 import { AvatarImage } from '../components/AvatarImage';
 import type { DemoLocale } from './demoMessages';
+import { staticPreviewUrl } from './previewPlugins';
+import type { PromoCatalog } from './promoMessages';
 
 function usePreviewCycle(
   stepCount: number,
   intervalMs: number,
   initialStep = 0,
   containerRef?: RefObject<HTMLDivElement | null>,
-): number {
+  cycleWithReducedMotion = false,
+) {
   const [step, setStep] = useState(initialStep);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
-    const reduced =
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced) return undefined;
+    const reduced = !cycleWithReducedMotion ? window.matchMedia?.('(prefers-reduced-motion: reduce)') : undefined;
 
     let timer: number | null = null;
     let inView = !containerRef || typeof IntersectionObserver === 'undefined';
 
     const sync = () => {
-      const shouldRun = inView && (typeof document === 'undefined' || !document.hidden);
+      const shouldRun = !reduced?.matches && inView && (typeof document === 'undefined' || !document.hidden);
       if (shouldRun && timer === null) {
         timer = window.setInterval(() => {
           setStep((prev) => (prev + 1) % stepCount);
@@ -63,6 +63,7 @@ function usePreviewCycle(
       obs.observe(containerRef.current);
     }
 
+    reduced?.addEventListener('change', sync);
     const onVisibility = () => sync();
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibility);
@@ -72,13 +73,14 @@ function usePreviewCycle(
     return () => {
       if (timer !== null) window.clearInterval(timer);
       obs?.disconnect();
+      reduced?.removeEventListener('change', sync);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [containerRef, intervalMs, stepCount]);
+  }, [containerRef, cycleWithReducedMotion, intervalMs, stepCount]);
 
-  return step;
+  return [step, setStep] as const;
 }
 
 function StaticAvatar({
@@ -158,7 +160,7 @@ export function WorkbenchFlowStudioPreview({
 }): JSX.Element {
   const stageRef = useRef<HTMLDivElement | null>(null);
   // Default to phase 3 (diff open) for SSR and reduced-motion readability.
-  const phase = usePreviewCycle(4, 2400, 3, stageRef);
+  const [phase] = usePreviewCycle(4, 2400, 3, stageRef);
   const zh = locale === 'zh-CN';
   const submitted = phase >= 1;
   const diffFocused = phase >= 2;
@@ -299,6 +301,86 @@ export function WorkbenchFlowStudioPreview({
   );
 }
 
+const slides = [
+  { plugin: 'web', label: 'Web' },
+  { plugin: 'lefdef', label: 'LEF/DEF Viewer' },
+  { plugin: 'offshape', label: 'Offshape' },
+] as const;
+
+export function WorkspacePreviewShowcase({ copy }: { copy: PromoCatalog['showcase'] }): JSX.Element {
+  const stage = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const [nearby, setNearby] = useState(false);
+  // Reduced motion keeps the same rotation with instant cuts instead of fades.
+  const [active, select] = usePreviewCycle(slides.length, 4500, 0, stage, true);
+
+  useEffect(() => {
+    const element = stage.current;
+    if (!element) return;
+    const resize = new ResizeObserver(([entry]) => {
+      if (entry) setWidth(entry.contentRect.width);
+    });
+    resize.observe(element);
+    // Warm the viewers just before scrolling into view. Release their workers
+    // and WebGL contexts when the visitor moves on to another section.
+    const proximity = new IntersectionObserver(([entry]) => setNearby(Boolean(entry?.isIntersecting)), {
+      rootMargin: '400px 0px',
+    });
+    proximity.observe(element);
+    return () => {
+      proximity.disconnect();
+      resize.disconnect();
+    };
+  }, []);
+
+  return (
+    <div className="cb-promo-showcase" data-preview="workspace-previews" role="group" aria-label={copy.label}>
+      <div className="cb-preview-wf-thread">
+        <div className="cb-preview-wf-pane-head">
+          <span className="cb-preview-mono">{copy.thread}</span>
+          <Tag size="sm" type="cool-gray">2</Tag>
+        </div>
+        <div className="cb-preview-wf-posts">
+          <div className="cb-preview-post">
+            <StaticAvatar address="alice@laptop" size="xs" />
+            <div className="cb-preview-post-body">
+              <StaticIdentity name="alice" />
+              <p className="cb-preview-post-text">{copy.request}</p>
+            </div>
+          </div>
+          <div className="cb-preview-post cb-preview-post--reply">
+            <StaticAvatar address="codex@laptop" harness="codex" size="xs" />
+            <div className="cb-preview-post-body">
+              <StaticIdentity name="codex" agent />
+              <p className="cb-preview-post-text">{copy.reply}</p>
+            </div>
+          </div>
+        </div>
+        <div className="cb-preview-composer" aria-hidden="true">
+          <span className="cb-preview-composer-hint">{copy.composer}</span>
+          <SendAlt size={16} />
+        </div>
+      </div>
+      <div>
+        <div className="cb-promo-showcase-controls">
+          {slides.map(({ plugin, label }, index) => (
+            <button key={plugin} type="button" aria-pressed={active === index} onClick={() => select(index)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="cb-promo-showcase-stage" ref={stage} inert>
+          {nearby && width > 0 && slides.map(({ plugin, label }, index) => (
+            <iframe key={plugin} title={label} src={staticPreviewUrl({ plugin })}
+              className={active === index ? 'is-active' : undefined}
+              width={1120} height={730} style={{ transform: `scale(${width / 1120})` }} />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function TeamThreadStudioPreview({
   locale,
 }: {
@@ -306,7 +388,7 @@ export function TeamThreadStudioPreview({
 }): JSX.Element {
   const stageRef = useRef<HTMLDivElement | null>(null);
   // Default to phase 2 (all 3 steps visible) for SSR and reduced-motion readability.
-  const phase = usePreviewCycle(3, 2600, 2, stageRef);
+  const [phase] = usePreviewCycle(3, 2600, 2, stageRef);
   const zh = locale === 'zh-CN';
 
   return (
@@ -453,7 +535,7 @@ export function AccountPoolStudioPreview({
   locale: DemoLocale;
 }): JSX.Element {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const cycle = usePreviewCycle(2, 3200, 0, stageRef);
+  const [cycle] = usePreviewCycle(2, 3200, 0, stageRef);
   const zh = locale === 'zh-CN';
   const borrowGranted = cycle === 1;
 
@@ -599,7 +681,7 @@ export function ExecutionGateStudioPreview({
 }): JSX.Element {
   const stageRef = useRef<HTMLDivElement | null>(null);
   // Default to phase 1 (Confirm & policy) for SSR and reduced-motion readability.
-  const phase = usePreviewCycle(3, 2800, 1, stageRef);
+  const [phase] = usePreviewCycle(3, 2800, 1, stageRef);
   const zh = locale === 'zh-CN';
   const isReleased = phase === 2;
 

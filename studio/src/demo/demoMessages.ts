@@ -7,7 +7,8 @@ export interface DemoScenarioCopy {
     | 'live-runs'
     | 'monaco-diff'
     | 'account-pool'
-    | 'wiki-governance';
+    | 'wiki-governance'
+    | 'preview';
   badge: string;
   badgeType: 'blue' | 'purple' | 'teal' | 'cyan' | 'magenta' | 'green';
   title: string;
@@ -104,7 +105,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillar3Body:
       '在右侧工作台查看文件与 Git 差异、跟踪执行步骤、引导或中止当前轮次，也可以在开发者工具中分析运行情况。',
 
-    scenariosHeading: '六大交互体验场景（点击即可跳转实操）',
+    scenariosHeading: '七大交互体验场景（点击即可跳转实操）',
     scenariosSubheading: '在底部控制浮层中可随时切换前/后导览步骤、切换人员身份视角或一键重置沙盒。',
     scenarioTryLabel: '动手试试：',
     scenarioLaunchBtn: '前往体验',
@@ -114,7 +115,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       '当前页面直接渲染真实的生产级 Carbon 组件与 StudioProvider（零上下文污染）。修改 studio/src/ 下任意组件或 SCSS 均可毫秒级热更新；按 Alt+Shift+D 可彻底隐藏演示控制浮层以校验标准布局与截图。',
 
     modalCloseBtn: '自由探索',
-    modalStartTourBtn: '开始第 1/6 步导览',
+    modalStartTourBtn: '开始第 1/7 步导览',
 
     scenarios: [
       {
@@ -177,6 +178,14 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         tryHint:
           '点击「编辑此页」体验 GFM + KaTeX 实时分屏预览，或在左侧目录切换不同知识库页面查看治理结构。',
       },
+      {
+        id: 'preview',
+        badge: '预览插件',
+        badgeType: 'cyan',
+        title: '7. 工作区预览',
+        summary: '在右侧面板中试用网页、LEF/DEF Viewer 和 Offshape。静态演示加载内置数据，不会运行命令或重建模型。',
+        tryHint: '选择插件并点击「启动预览」。试着调整孔径、检查芯片布线或旋转三维模型。点击加号打开另一个预览。',
+      },
     ],
   },
   en: {
@@ -218,7 +227,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillar3Body:
       'Inspect files and Git diffs in Monaco, follow live steps, steer or cancel an active turn, and profile runs in DevTools.',
 
-    scenariosHeading: '6 Guided Feature Walkthroughs (Click to Jump & Try)',
+    scenariosHeading: '7 Guided Feature Walkthroughs (Click to Jump & Try)',
     scenariosSubheading:
       'Use the corner Demo Pill anytime to step Prev/Next, switch user personas, trigger live streaming runs, or reset sandbox data.',
     scenarioTryLabel: 'Try this:',
@@ -229,7 +238,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       'This demo renders the exact production Carbon components and StudioProvider with zero context pollution. Edit any component or SCSS under studio/src/ with instant HMR, and press Alt+Shift+D to hide the demo pill for pixel-accurate layout checks.',
 
     modalCloseBtn: 'Explore Freely',
-    modalStartTourBtn: 'Start Guided Tour (1/6)',
+    modalStartTourBtn: 'Start Guided Tour (1/7)',
 
     scenarios: [
       {
@@ -291,6 +300,14 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
           'Author GFM + KaTeX + Shiki project documentation and test Creator / Admin / Talk / Read-only permissions across identities.',
         tryHint:
           'Click Edit Page for live GFM + KaTeX split-pane preview, or switch wiki pages in the sidebar to inspect governance structure.',
+      },
+      {
+        id: 'preview',
+        badge: 'Preview plugins',
+        badgeType: 'cyan',
+        title: '7. Workspace previews',
+        summary: 'Open a web app, LEF/DEF Viewer or Offshape in the right panel. The static demo loads bundled data without running commands or rebuilding models.',
+        tryHint: 'Choose a plugin and click Start preview. Adjust the bore diameter, inspect a routed net or rotate the plate. Use + to open another preview.',
       },
     ],
   },

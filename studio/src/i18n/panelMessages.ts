@@ -1,6 +1,8 @@
 import { definePairs } from './common';
 
 export const PANEL_MESSAGES = definePairs({
+  previewDisabled: ["此站点未配置预览。", "Previews are not configured for this site."],
+  tabPreview: ["预览", "Preview"],
   collapse: ["收起", "Collapse"], view: ["查看", "View"], removeBtn: ["移除", "Remove"], fileModified: ["已修改", "Modified"],
   projectRenameBtn: ["重命名项目", "Rename project"], projectNameLabel: ["项目名称", "Project name"],
   projectNamePlaceholder: ["输入项目名称...", "Enter project name..."], projectDescTitle: ["项目简介", "Project Description"],

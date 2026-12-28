@@ -25,6 +25,14 @@
   &--collapsed { width: auto; max-width: calc(100vw - #{$spacing-07}); }
 }
 
+// Leave the right panel available for interacting with the viewers.
+@media (min-width: 921px) {
+  body:has(.cb-previews:not([hidden])) .cb-demo-dock {
+    left: $spacing-05;
+    right: auto;
+  }
+}
+
 .cb-demo-bar {
   display: flex;
   align-items: center;

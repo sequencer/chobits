@@ -16,6 +16,7 @@ pub mod gate;
 pub mod http;
 pub mod outbox;
 pub mod peering;
+pub mod preview;
 pub(crate) mod people;
 pub mod secrets;
 pub(crate) mod studio_replay;
@@ -277,6 +278,7 @@ impl Drop for HarnessWaiterGuard {
 /// durable outbox notifications, long-poll turn wakeups, deadline timer, and Studio SSE events.
 #[derive(Clone)]
 pub struct FederationEngine {
+    pub previews: Option<Arc<preview::PreviewManager>>,
     pub config: Arc<SiteConfig>,
     pub identity: Arc<SiteIdentity>,
     pub(crate) secrets_key: Arc<secrets::SiteSecretsKey>,
@@ -406,6 +408,7 @@ impl FederationEngine {
         let boot_id = Uuid::new_v4();
 
         let engine = Self {
+            previews: None,
             config: Arc::new(config),
             identity: Arc::new(identity),
             secrets_key: Arc::new(secrets_key),

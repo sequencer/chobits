@@ -1,9 +1,9 @@
 import type {
-  BorrowWorkerAccountResponse, HoldDecisionRequest, StartWorkerLoginSessionInput,
+  PreviewInputs, PreviewPlugin, BorrowWorkerAccountResponse, HoldDecisionRequest, StartWorkerLoginSessionInput,
   SubmitWorkerLoginInput, TurnFramesResponse, UpdateWorkerAccountSlotPatch,
 } from '../api/httpClient';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
-import { canManageProjectHelper, projectPlanOwners } from '../api/studioPermissions';
+import { canManageProjectHelper, getThreadAccessHelper, projectPlanOwners } from '../api/studioPermissions';
 import { COMMON_MESSAGES } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
@@ -22,6 +22,7 @@ import {
   buildBootstrapForWorld, computeAccountSlotForViewer, computeTeamForViewer, createInitialDemoWorldState,
   isDemoViewerSiteAdmin, sameDemoIdentity, type DemoAuthMode, type DemoWorldState,
 } from './demoSeed';
+import { layoutFiles, loadPreviewPlugins, plate, selectedFiles, staticPreviewUrl } from './previewPlugins';
 import { DemoPredictRuntime } from './demoWordPredictor';
 
 export interface VirtualHttpResponse { status: number; body?: unknown; }
@@ -459,10 +460,57 @@ export class DemoVirtualServer {
     }
   }
 
-  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, query: URLSearchParams, headers: Headers): VirtualHttpResponse {
+  private manifests?: Promise<PreviewPlugin[]>;
+
+  private async previewCatalog() {
+    this.manifests ??= loadPreviewPlugins().catch((error) => {
+      this.manifests = undefined;
+      throw error;
+    });
+    return (await this.manifests).map((manifest) => ({
+      manifest, enabled: !this.state.disabledPreviewPlugins?.includes(manifest.id),
+    }));
+  }
+
+  readonly previewUrl = (id: string) => staticPreviewUrl(
+    this.state.previews?.find((p) => p.id === id && p.user === this.state.viewer),
+  );
+
+  private async handleThreadPreviews(thread: Thread, method: string, sub: string[], body: Record<string, unknown>): Promise<VirtualHttpResponse> {
+    const { viewer, projects, previews = [] } = this.state;
+    const project = projects.find((p) => p.id === thread.projectId) ?? null;
+    if (!getThreadAccessHelper(thread, project, viewer, isDemoViewerSiteAdmin(viewer)).canTalk) {
+      return err(403, 'Workspace access required');
+    }
+    const mine = previews.filter((p) => p.threadId === thread.id && p.user === viewer);
+    if (!sub.length && method === 'GET') {
+      const active = mine.map(({ id, name, plugin }) => ({ id, name, plugin }));
+      return ok({ site: 'demo', user: viewer, workspace: thread.id, active });
+    }
+    if (sub[0] === 'files' && method === 'GET') return ok([plate, ...layoutFiles]);
+    if (!sub.length && method === 'POST') {
+      const plugin = (await this.previewCatalog()).find((p) => p.enabled && p.manifest.id === body.plugin);
+      if (!plugin) return err(403, 'Preview plugin unavailable');
+      const id = randomHex(16);
+      const name = String(body.name ?? '').trim() || plugin.manifest.name;
+      const inputs = (body.inputs ?? {}) as PreviewInputs;
+      const files = body.plugin === 'lefdef' ? selectedFiles(inputs) : undefined;
+      this.state.previews ??= [];
+      this.state.previews.push({ id, name, plugin: plugin.manifest.id, user: viewer, threadId: thread.id, files });
+      return this.persistOk({ id });
+    }
+    if (sub.length === 1 && method === 'DELETE' && mine.some((p) => p.id === sub[0])) {
+      this.state.previews = previews.filter((p) => p.id !== sub[0]);
+      return this.persistOk({ stopped: true });
+    }
+    return err(404, 'Preview not found');
+  }
+
+  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, query: URLSearchParams, headers: Headers): VirtualHttpResponse | Promise<VirtualHttpResponse> {
     if (method === 'POST' && sub.length === 0) return this.handleCreateThread(body);
     const thread = this.findThread(sub[0]);
     if (!thread) return err(404, 'Thread not found');
+    if (sub[1] === 'previews') return this.handleThreadPreviews(thread, method, sub.slice(2), body);
     if (sub.length === 1 && method === 'GET') return ok(thread);
     if (sub.length === 1 && method === 'PATCH') {
       if (body.status === 'closed' && thread.status === 'open') this.cancelThreadWork(thread);
@@ -735,6 +783,25 @@ export class DemoVirtualServer {
   }
 
   private async handleStudioRoute(method: string, sub: string[], body: Record<string, unknown>): Promise<VirtualHttpResponse> {
+    if (sub[0] === 'previews') {
+      const admin = isDemoViewerSiteAdmin(this.state.viewer);
+      const plugins = await this.previewCatalog();
+      if (method === 'GET' && sub.length === 1) {
+        return ok({ installed: true, plugins: plugins.filter((p) => admin || p.enabled) });
+      }
+      if (!admin) return err(403, 'Site admin required');
+      const id = sub[1];
+      if (method !== 'PUT' || !id || !plugins.some((p) => p.manifest.id === id)) return err(404, 'Unknown plugin');
+      if (typeof body.enabled !== 'boolean') return err(400, 'Expected enabled flag');
+      const disabled = new Set(this.state.disabledPreviewPlugins);
+      if (body.enabled) disabled.delete(id);
+      else {
+        disabled.add(id);
+        this.state.previews = this.state.previews?.filter((p) => p.plugin !== id);
+      }
+      this.state.disabledPreviewPlugins = [...disabled];
+      return this.persistOk();
+    }
     if (method === 'GET' && sub.length === 1 && sub[0] === 'bootstrap') {
       if (this.state.authMode.kind === 'unmapped') return err(401, 'OIDC subject is not mapped to a local Chobits handle', { code: 'unmapped_user', issuer: this.state.authMode.issuer, subject: this.state.authMode.subject });
       return ok(buildBootstrapForWorld(this.state));

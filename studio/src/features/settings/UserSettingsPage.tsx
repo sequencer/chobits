@@ -24,6 +24,7 @@ import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
+import { PreviewSettings } from '../preview/PreviewSettings';
 import { CompletionSettings } from './CompletionSettings';
 import { setBrowserNotifications, useBrowserNotificationStatus } from '../shell/BrowserNotifications';
 import type { Identity, ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
@@ -416,6 +417,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                 </Column>
               </Grid>
 
+              {isSiteAdmin && <PreviewSettings key={viewer} />}
               <CompletionSettings key={viewer} viewer={viewer} admin={isSiteAdmin} />
 
               <Grid fullWidth className="cb-grid-default">

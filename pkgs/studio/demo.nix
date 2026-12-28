@@ -2,6 +2,7 @@
   lib,
   buildNpmPackage,
   nodejs_24,
+  chobits-studio-demo-assets,
   baseUrl ? "/",
 }:
 
@@ -25,6 +26,7 @@ buildNpmPackage {
   npmDepsHash = "sha256-fSaF69VIYeRfIrGmso8STZlpHMLvJa8uXieAn8Zillo=";
   npmBuildScript = "build:demo";
 
+  env.CHOBITS_DEMO_PUBLIC_DIR = chobits-studio-demo-assets;
   env.VITE_BASE_URL = baseUrl;
 
   # Unit & SSR tests run in `chobits-studio` (`doCheck = true`); skip duplicate Vitest pass here.

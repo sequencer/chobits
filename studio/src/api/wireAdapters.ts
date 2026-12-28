@@ -677,6 +677,7 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
   return {
     ...(typeof obj.bootId === 'string' ? { bootId: obj.bootId } : {}),
     currentSeq,
+    ...(obj.previewsConfigured === true ? { previewsConfigured: true } : {}),
     ...(typeof obj.peeringEnabled === 'boolean' ? { peeringEnabled: obj.peeringEnabled } : {}),
     viewer,
     isSiteAdmin,

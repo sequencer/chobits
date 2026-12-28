@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import react from '@vitejs/plugin-react';
@@ -249,6 +250,10 @@ export default defineConfig(({ mode }) => {
 
   return {
     base,
+    // The Nix build passes the prepared directory. Local demo commands use the same derivation.
+    publicDir: isDemo ? process.env.CHOBITS_DEMO_PUBLIC_DIR || execFileSync('nix', [
+      'build', '--no-link', '--print-out-paths', '.#chobits-studio-demo-assets',
+    ], { cwd: resolve(process.cwd(), '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim() : undefined,
     plugins: isDemo
       ? [studioDemoEntryPlugin(outDir), react(), dedupeEntryCssPlugin()]
       : [react(), dedupeEntryCssPlugin()],

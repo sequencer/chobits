@@ -1,19 +1,20 @@
 import { threadActivity } from '../../lib/threadActivity';
 import { memo, useEffect } from 'react';
-import { Activity, Code, Debug, SettingsAdjust } from '@carbon/icons-react';
+import { Activity, ApplicationWeb, Code, Debug, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
-import type { Thread } from '../../types/models';
+import type { RightPanelMode, Thread } from '../../types/models';
 
 export interface RightRailSwitcherProps {
   thread: Thread;
+  previewAvailable?: boolean;
   variant?: 'rail' | 'bar';
 }
 
 export const RightRailSwitcher = memo(function RightRailSwitcher({
   thread,
-  variant = 'rail',
+  variant = 'rail', previewAvailable,
 }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const actions = useStudioActions();
@@ -45,7 +46,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [actions, thread.id, variant]);
 
-  const selectMode = (mode: 'info' | 'runs' | 'editor' | 'devtools') => {
+  const selectMode = (mode: RightPanelMode) => {
     if (variant === 'bar' && rightPanelOpen && rightPanelMode === mode) return;
     actions.toggleRightPanelMode(mode, thread.id);
   };
@@ -72,6 +73,13 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
         {openCount > 0 && <span className="session-rail-count" aria-hidden="true">{openCount > 99 ? '99+' : openCount}</span>}
         {hasDirty && !editorActive && <span className="session-rail-dot" aria-hidden="true" />}
       </button>
+
+      {previewAvailable && (
+        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'preview'}
+          aria-label={t('tabPreview')} title={t('tabPreview')} onClick={() => selectMode('preview')}>
+          <ApplicationWeb size={18} aria-hidden="true" />
+        </button>
+      )}
 
       {variant === 'rail' ? (
         <div className="session-rail-bottom">

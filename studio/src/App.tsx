@@ -7,7 +7,7 @@ import {
   ToastNotification,
 } from '@carbon/react';
 import { Close } from '@carbon/icons-react';
-import type { StudioBootstrapResponse } from './api/httpClient';
+import { previewApi, type StudioBootstrapResponse } from './api/httpClient';
 import { SessionProvider, useSession } from './api/sessionStore';
 import { StudioProvider } from './api/studioStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
@@ -48,6 +48,7 @@ const IdentityPopover = lazy(() =>
 const CronjobsPage = lazy(() =>
   import('./features/cronjobs/CronjobsPage').then((m) => ({ default: m.CronjobsPage })),
 );
+const PreviewPane = lazy(() => import('./features/preview/PreviewPane'));
 const StudioEditorPane = lazy(() =>
   import('./features/editor/StudioEditorPane').then((m) => ({ default: m.StudioEditorPane })),
 );
@@ -201,7 +202,22 @@ function StudioWorkspaceShell(): JSX.Element {
   const hasRightPane = hasThreadRightOpen || (isProjectWikiView && (!isMobile || mobileAuxRightOpen));
   const hasRightEditor = isThreadView && rightPanelOpen && rightPanelMode === 'editor';
   const hasRightDevtools = isThreadView && rightPanelOpen && rightPanelMode === 'devtools';
-  const hasRightWide = hasRightEditor || hasRightDevtools;
+  const hasRightPreview = hasThreadRightOpen && rightPanelMode === 'preview';
+  const hasRightWide = hasRightEditor || hasRightDevtools || hasRightPreview;
+  const previewConfigured = useStudioSelector((s) => s.isLiveSession && s.previewsConfigured);
+  const [previewAvailable, setPreviewAvailable] = useState(false);
+  const [previewThread, setPreviewThread] = useState<string>();
+  useEffect(() => {
+    if (!previewConfigured || !isThreadView) return;
+    const controller = new AbortController();
+    void previewApi.catalog(controller.signal).then(({ plugins }) => {
+      if (!controller.signal.aborted) setPreviewAvailable(plugins.some((p) => p.enabled));
+    }).catch(() => { if (!controller.signal.aborted) setPreviewAvailable(false); });
+    return () => controller.abort();
+  }, [previewConfigured, isThreadView]);
+  // Preserve live iframes across workbench modes, only for the open thread.
+  if (hasRightPreview && previewThread !== activeThread?.id) setPreviewThread(activeThread?.id);
+  else if (previewThread && (!hasThreadRightOpen || activeThread?.id !== previewThread)) setPreviewThread(undefined);
   const hasEditorFiles = hasRightEditor && fileBrowserOpen;
 
   const closeMobilePanels = useCallback(() => {
@@ -294,6 +310,7 @@ function StudioWorkspaceShell(): JSX.Element {
 
   const mobileSheetTitle = isProjectWikiView
     ? ts('topbarWikiTocTitle')
+    : hasRightPreview ? tp('tabPreview')
     : rightPanelMode === 'editor'
       ? tp('tabStudioEditor')
       : rightPanelMode === 'devtools'
@@ -308,7 +325,7 @@ function StudioWorkspaceShell(): JSX.Element {
       <div className="gl-mobile-sheet-bar-actions">
         {isPhone && isThreadView && activeThread && (
           <Suspense fallback={null}>
-            <RightRailSwitcher thread={activeThread} variant="bar" />
+            <RightRailSwitcher previewAvailable={previewAvailable} thread={activeThread} variant="bar" />
           </Suspense>
         )}
         <IconButton kind="ghost" size="sm" label={ts('topbarClosePanel')} onClick={closeMobilePanels}>
@@ -456,7 +473,11 @@ function StudioWorkspaceShell(): JSX.Element {
               {rightResizeHandle}
               {mobileSheetBar}
               <Suspense fallback={null}>
-                {rightPanelMode === 'editor' ? (
+                {previewConfigured && (hasRightPreview || previewThread === activeThread.id) && (
+                  <PreviewPane key={`preview-${activeThread.id}`} threadId={activeThread.id} visible={hasRightPreview} />
+                )}
+                {hasRightPreview && !previewConfigured && <div className="gl-right-scroll">{tp('previewDisabled')}</div>}
+                {hasRightPreview ? null : rightPanelMode === 'editor' ? (
                   <StudioEditorPane
                     key={activeThread.id}
                     thread={activeThread}
@@ -486,7 +507,7 @@ function StudioWorkspaceShell(): JSX.Element {
 
           {isThreadView && activeThread && !isPhone && (
             <Suspense fallback={null}>
-              <RightRailSwitcher thread={activeThread} />
+              <RightRailSwitcher previewAvailable={previewAvailable} thread={activeThread} />
             </Suspense>
           )}
         </div>

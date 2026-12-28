@@ -1,6 +1,6 @@
 import '../lib/carbonSetup';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   apiCreatePost,
@@ -17,6 +17,7 @@ import {
   fetchStudioBootstrap,
   mapHumanUser,
   openStudioEventStream,
+  previewApi,
   startWorkerLoginSession,
   submitWorkerLoginSession,
   type StudioStreamEvent,
@@ -34,8 +35,52 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
   afterEach(() => {
     transport?.restore();
     transport = null;
+    vi.unstubAllGlobals();
     server?.dispose();
     server = null;
+  });
+
+  it('opens only bundled preview applications and applies site and viewer permissions', async () => {
+    const assets = vi.fn(async () => Response.json([
+      { id: 'web', name: 'Web', inputs: [{ id: 'command', type: 'command', default: 'npm run dev' }] },
+      { id: 'offshape', name: 'Offshape', minimumWidth: 1080, inputs: [{ id: 'model', type: 'file' }] },
+      { id: 'lefdef', name: 'LEF/DEF', inputs: [{ id: 'files', type: 'files' }] },
+    ]));
+    vi.stubGlobal('fetch', assets);
+    server = new DemoVirtualServer({ storageKey: null });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+    const thread = 'th-42';
+    expect((await fetchStudioBootstrap()).previewsConfigured).toBe(true);
+    const { plugins } = await previewApi.catalog();
+    expect(plugins).toHaveLength(3);
+    expect(plugins[1]?.manifest).toMatchObject({ minimumWidth: 1080, inputs: [{ default: 'models/plate.py' }] });
+    expect(await previewApi.files(thread)).toEqual(['models/plate.py', 'layout/inverter.lef', 'layout/chain.def']);
+    const web = await previewApi.launch(thread, 'web', 'App', { command: 'never-run', directory: '../elsewhere' });
+    const cad = await previewApi.launch(thread, 'offshape', 'Model', {});
+    const layout = await previewApi.launch(thread, 'lefdef', 'Layout', { files: ['layout/chain.def'] });
+    expect(server.previewUrl(web.id)).toBe('/previews/web/index.html');
+    expect(server.previewUrl(cad.id)).toBe('/previews/offshape/index.html');
+    expect(server.previewUrl(layout.id)).toBe('/previews/lefdef/index.html?inverter.lef=0');
+    await expect(previewApi.launch(thread, '../other', 'Unknown', {})).rejects.toMatchObject({ status: 403 });
+    await previewApi.stop(thread, cad.id);
+    await previewApi.enable('lefdef', false);
+    expect(server.previewUrl(cad.id)).toBe('about:blank');
+    expect(server.previewUrl(layout.id)).toBe('about:blank');
+    expect((await previewApi.list(thread)).active).toEqual([{ id: web.id, name: 'App', plugin: 'web' }]);
+    await expect(previewApi.launch(thread, 'lefdef', 'Disabled', {})).rejects.toMatchObject({ status: 403 });
+
+    server.setPersona('bob@laptop');
+    expect((await previewApi.catalog()).plugins).toHaveLength(2);
+    expect(server.previewUrl(web.id)).toBe('about:blank');
+    await expect(previewApi.enable('lefdef', true)).rejects.toMatchObject({ status: 403 });
+    server.setPersona('carol@idc');
+    expect((await previewApi.list(thread)).active).toEqual([]);
+    await expect(previewApi.stop(thread, web.id)).rejects.toMatchObject({ status: 404 });
+    server.resetWorld();
+    expect((await previewApi.list(thread)).active).toEqual([]);
+    expect((await previewApi.catalog()).plugins.every((p) => p.enabled)).toBe(true);
+    expect(assets).toHaveBeenCalledTimes(1);
+    expect(assets).toHaveBeenCalledWith('/previews/catalog.json', undefined);
   });
 
   it('serves full federated bootstrap with accounts, teams, peers, and turn frames through unmodified httpClient', async () => {
@@ -234,6 +279,10 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(promoHtml).toContain('cb-diagram-svg');
     expect(promoHtml).toContain('cb-preview-workflow');
     expect(promoHtml).toContain('cb-preview-collab');
+    const sectionOne = promoHtml.slice(promoHtml.indexOf('id="beyond-cli"'), promoHtml.indexOf('id="beyond-web"'));
+    expect(sectionOne).toContain('01.3');
+    expect(sectionOne).toMatch(/data-preview="workspace-previews".*?cb-preview-wf-thread.*?24 毫米.*?>Web<.*?>LEF\/DEF Viewer<.*?>Offshape</s);
+    expect(sectionOne).not.toContain('暂停轮播');
     expect(promoHtml).toContain('cb-preview-pool');
     expect(promoHtml).toContain('cb-preview-gate');
     expect(promoHtml).toContain('cb-preview-studio');

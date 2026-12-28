@@ -1,3 +1,4 @@
+import type { DemoPreview } from './previewPlugins';
 import type { StudioBootstrapResponse } from '../api/httpClient';
 import { parseIdentityAddress } from '../api/wakePlan';
 import {
@@ -22,6 +23,8 @@ export interface DemoWorldState {
   authMode: DemoAuthMode;
   viewer: string;
   peeringEnabled: boolean;
+  disabledPreviewPlugins?: string[];
+  previews?: DemoPreview[];
   sites: SiteInfo[];
   identities: Identity[];
   workerResources: WorkerResource[];
@@ -293,7 +296,7 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
   const isSiteAdmin = isDemoViewerSiteAdmin(viewer);
   const teams = state.teams.map((tm) => computeTeamForViewer(tm, viewer, isSiteAdmin));
   return structuredClone({
-    bootId: state.bootId, currentSeq: state.currentSeq, peeringEnabled: state.peeringEnabled, viewer, isSiteAdmin,
+    previewsConfigured: true, bootId: state.bootId, currentSeq: state.currentSeq, peeringEnabled: state.peeringEnabled, viewer, isSiteAdmin,
     sites: state.sites, identities: state.identities, workerResources: state.workerResources,
     workerAccounts: state.workerAccounts.map((s) => computeAccountSlotForViewer(s, viewer, teams, isSiteAdmin)),
     teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,

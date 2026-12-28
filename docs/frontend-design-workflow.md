@@ -22,6 +22,7 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
    # or: nix develop -c sh -c 'cd studio && npm run dev:demo'
    ```
    Boots [`studio/src/demo/main.tsx`](../studio/src/demo/main.tsx), opening the pure static **Product Advertisement & Live Showcase Page** ([`PromoLandingPage.tsx`](../studio/src/demo/PromoLandingPage.tsx)) at `/` (with an interactive embedded Studio sandbox) and switching one-click (or via `/?studio=1` or any deep link like `/threads/th-58`) into **Full-Screen Studio Workbench** mode with sibling `<DemoOverlay />` (`Alt+Shift+D` or `?demo_ui=0` hides the pill for clean screenshots).
+   Open `/?demo_scenario=preview` to try the [three preview plugins](workspace-previews.md#try-the-static-demo) using the bundled viewer applications and example files.
    Build the pure static showcase site (`studio/dist-demo/` with `404.html`, `_redirects`, `.nojekyll`, and OpenGraph tags — **0 bytes** shared with production `studio/dist/`):
    ```sh
    nix build .#chobits-studio-demo

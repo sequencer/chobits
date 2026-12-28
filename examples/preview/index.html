@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mounting plate</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 1rem system-ui; margin: 2rem auto; max-width: 38rem; padding: 0 1rem; }
+    h1 { font-weight: 550; }
+    svg { width: 100%; background: #172439; border-radius: 6px; }
+    label { display: flex; gap: 1rem; align-items: center; margin: 1rem 0; flex-wrap: wrap; }
+    input { flex: 1; }
+  </style>
+  <h1>Mounting plate</h1>
+  <p>Adjust the center bore to calculate the remaining volume of an 80 × 50 × 6 mm plate with four mounting holes.</p>
+  <svg viewBox="-50 -35 100 70" aria-label="Plate with four mounting holes">
+    <rect x="-40" y="-25" width="80" height="50" rx="3" fill="#8abaff"/>
+    <g fill="#172439">
+      <circle cx="-32" cy="-17" r="3"/><circle cx="32" cy="-17" r="3"/>
+      <circle cx="-32" cy="17" r="3"/><circle cx="32" cy="17" r="3"/>
+      <circle id="bore" r="12"/>
+    </g>
+  </svg>
+  <label>Bore diameter <input type="range" min="8" max="40" value="24"><output>24 mm</output></label>
+  <p>Material volume <output id="volume"></output></p>
+  <script type="module">
+    const slider = document.querySelector('input')
+    function update() {
+      const diameter = Number(slider.value)
+      const area = 80 * 50 - (4 - Math.PI) * 3 ** 2 - Math.PI * (4 * 3 ** 2 + (diameter / 2) ** 2)
+      document.querySelector('#volume').value = (area * 6).toFixed(2) + ' mm³'
+      document.querySelector('output').value = diameter + ' mm'
+      document.querySelector('#bore').setAttribute('r', diameter / 2)
+    }
+    slider.oninput = update
+    update()
+  </script>
+</html>

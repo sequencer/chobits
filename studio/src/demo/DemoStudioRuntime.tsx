@@ -1,5 +1,6 @@
 import { useEffect, type JSX } from 'react';
 import App from '../App';
+import { StaticPreviewContext } from '../features/preview/StaticPreviewContext';
 import type { DemoScenarioCopy } from './demoMessages';
 import { DemoOverlay } from './DemoOverlay';
 import { preloadDemoWebPrior } from './demoWordPredictor';
@@ -53,7 +54,7 @@ export function DemoStudioRuntime({
 
   return (
     <>
-      <App />
+      <StaticPreviewContext.Provider value={server.previewUrl}><App /></StaticPreviewContext.Provider>
       <DemoOverlay
         server={server}
         initialScenarioId={pendingScenario}

@@ -28,6 +28,7 @@ function resolveInitialDemoMode(): 'promo' | 'studio' {
   }
   if (
     params.get('studio') === '1' ||
+    params.has('demo_scenario') ||
     params.get('embed') === '1' ||
     params.get('demo_persona') !== null ||
     window.self !== window.top ||

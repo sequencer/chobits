@@ -5,6 +5,7 @@ export type PromoSvgDiagramId = 'federation';
 export type PromoDiagramId =
   | 'workspace'
   | 'collab'
+  | 'previews'
   | 'pool'
   | 'gate'
   | PromoSvgDiagramId;

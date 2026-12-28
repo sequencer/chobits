@@ -25,6 +25,11 @@ Each harness has a worker process that claims turns through the
 `share/chobits/studio` and serves it automatically; local dev builds use `studio/dist/index.html` (or an explicit
 `CHOBITS_STUDIO_DIST` / `site.studio_assets_dir` override).
 
+Studio can also run [workspace preview plugins](docs/workspace-previews.md) for web
+development, Offshape and LEF/DEF Viewer. The site operator installs the plugins
+and a site administrator enables them in Studio. Run [`just demo-ui`](docs/workspace-previews.md#try-the-static-demo)
+and open `/?demo_scenario=preview` to try all three with bundled example data.
+
 ## Specifications
 
 - [Architecture](docs/architecture.md) defines the terms, collaboration rules, and design boundaries.

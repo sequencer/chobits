@@ -23,6 +23,7 @@ let
           ../../Cargo.toml
           ../../Cargo.lock
           ../../src
+          ../../preview-plugins
           ../../workers/crates/chobits-config
           ../../sql
           ../../tests

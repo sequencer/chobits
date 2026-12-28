@@ -241,6 +241,53 @@
   max-width: 42ch;
 }
 
+// 01.3 · Keep all three applications at desktop scale during the crossfade.
+.cb-promo-showcase {
+  display: grid;
+  grid-template-columns: max(12rem, 32%) minmax(0, 1fr);
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-background);
+}
+
+.cb-promo-showcase-controls {
+  @include row(0, center, nowrap);
+  border-block-end: 1px solid var(--cds-border-subtle-01);
+
+  button[aria-pressed] {
+    @include type.type-style('body-compact-01');
+    background: transparent;
+    color: var(--cds-text-secondary);
+    padding: $spacing-03 $spacing-04;
+    border: 0;
+    cursor: pointer;
+    &:hover { background: var(--cds-layer-hover-01); }
+    &:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: -2px; }
+    &[aria-pressed='true'] {
+      color: var(--cds-text-primary);
+      box-shadow: inset 0 -2px var(--cds-border-interactive);
+    }
+    @media (max-width: 26rem) {
+      @include type.type-style('label-01');
+      padding-inline: $spacing-02;
+    }
+  }
+}
+
+.cb-promo-showcase-stage {
+  position: relative;
+  aspect-ratio: 1120 / 730;
+  overflow: hidden;
+  iframe {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    transform-origin: top left;
+    opacity: 0;
+    transition: opacity $duration-slow-02 motion(standard, expressive);
+    &.is-active { opacity: 1; }
+  }
+}
+
 .cb-promo-diagram-frame {
   border: 1px solid var(--cds-border-subtle-01);
   background: var(--cds-background);
@@ -1312,6 +1359,7 @@
     padding: $spacing-07 0;
   }
 
+  .cb-promo-showcase,
   .cb-preview-pool-grid,
   .cb-preview-wf-shell {
     grid-template-columns: 1fr;
@@ -1344,6 +1392,8 @@
 
 // Motion accessibility
 @media (prefers-reduced-motion: reduce) {
+  .cb-promo-showcase-stage iframe { transition: none; }
+
   .cb-promo-root {
     scroll-behavior: auto;
   }

@@ -1,0 +1,10 @@
+{
+  "apiVersion": 1, "id": "offshape", "version": "1.0", "name": "Offshape",
+  "description": "Review a CAD model in 3D and inspect engineering drawings.",
+  "minimumWidth": 1080,
+  "privateDirectory": ".offshape",
+  "inputs": [
+    {"id":"model","label":"Python model","type":"file","extensions":[".py"],"optional":true},
+    {"id":"watch","label":"Rebuild when the model changes","type":"boolean","default":true}
+  ]
+}

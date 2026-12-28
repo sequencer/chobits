@@ -1034,6 +1034,8 @@ Do not expose peer credentials to browsers or harnesses.
 | `GET /studio/bootstrap`, `GET /studio/events`, `/me/*`, `/inbox/*` | Authorized views, activity, personal preferences and receipts |
 | `POST /studio/predict/complete`, `POST /studio/predict/continue`, `GET, PATCH /studio/predict/provider` | Local word completion, optional phrase completion and site-admin configuration |
 | `/users/map`, `/peers/{site_id}/health`, `/directory/*`, `GET /discover` | Identity, peer health, publication, discovery |
+| `GET /studio/previews`, `PUT /studio/previews/{plugin}` | Installed preview catalog and site-admin enablement |
+| `GET/POST /threads/{id}/previews`, `GET …/files`, `POST …/{instance}/ticket`, `DELETE …/{instance}` | Owner-scoped preview lifecycle and workspace path picker |
 | `GET /studio/project-activity`, `PUT /projects/{id}/threads/{localId}/plan`, `/threads/{id}/pin` | Project previews, planning and shared pins |
 | `/projects`, `/projects/{id}/members`, `/projects/{id}/wiki`, `/wikis` | Home project governance and knowledge |
 | `GET, POST /threads`, `GET, PATCH /threads/{id}` | List, create, inspect, change lifecycle and metadata |
@@ -1047,6 +1049,17 @@ Do not expose peer credentials to browsers or harnesses.
 | `/threads/{id}/files`, `/folders`, `/files-rename`, `/git/status` under the thread | Local workspace operations |
 | `POST /blobs`, `GET /blobs/{sha256}` | Stage and retrieve authorized artifacts |
 | `POST /worker/claim`, `POST /worker/attempts/{attempt_id}/checkpoint` | Worker protocol only |
+
+The optional [preview gateway](workspace-previews.md) accepts only local
+reverse-proxy connections on its own loopback listener. Studio bootstrap
+advertises `previewsConfigured`. The authenticated human APIs authorize a local
+workspace writer on an open thread and scope instances to the launcher's user ID.
+The browser submits a single-use, 30-second ticket to the exact preview host
+at `POST /__chobits/session` from the configured Studio origin. The gateway
+sets a Secure, HttpOnly, host-only cookie, checks access on each HTTP request
+and WebSocket upgrade, and forwards only to the registered instance socket.
+Disabling the plugin stops its previews. No federation or worker operation
+is involved.
 
 Local word completion works without a provider. In **Studio → Settings →
 General**, a site administrator can select the DeepSeek preset or a custom

@@ -149,6 +149,7 @@ export interface StudioApi {
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
+  previewsConfigured?: boolean;
   completionModel?: string | null;
   isSiteAdmin: boolean; actionError: { id: number; message: string } | null;
   resourceShares: ResourceShare[]; approvalHistory: ApprovalHistoryItem[]; workerResources: WorkerResource[];
