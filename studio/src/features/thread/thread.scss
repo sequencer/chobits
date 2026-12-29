@@ -844,6 +844,11 @@
 @container gl-center (max-width: 38rem) { @include compact-composer; }
 @container gl-center (max-width: 28rem) { .dl-composer-wrap .dl-row > .dl-avatar-col { display: none; } }
 
+@media (pointer: coarse) {
+  .cb-composer-textarea, .cb-composer-ghost-mirror { @include type.type-style('body-02'); }
+  .cb-composer-tools .cds--btn--icon-only { min-inline-size: 2.5rem; min-block-size: 2.5rem; }
+}
+
 @media (max-width: 41.99rem) {
   .dl-composer-wrap .dl-row > .dl-avatar-col { display: none; }
   @include compact-composer;
@@ -854,12 +859,26 @@
   .cb-chain-exit-btn { min-width: auto; block-size: auto; min-block-size: 2.75rem; padding-block: $spacing-03; padding-inline: $spacing-04 $spacing-08; }
 }
 
+@mixin keyboard-compact-composer {
+  .cb-composer-input-row { padding: $spacing-02 $spacing-03; gap: $spacing-01; }
+  .gl-editor-body { max-height: min(6.5rem, calc(var(--cb-vvh, 100dvh) * 0.28)); }
+  .cb-composer-textarea { max-height: min(5rem, calc(var(--cb-vvh, 100dvh) * 0.24)); padding: $spacing-01 0; }
+  .cb-composer-ghost-mirror { padding: $spacing-01 0; }
+}
+
 @media (max-height: 540px) {
   .cb-composer-inner { padding-top: $spacing-02; padding-bottom: calc(#{$spacing-02} + env(safe-area-inset-bottom, 0px)); }
-  .cb-composer-input-row { padding: $spacing-02 $spacing-03; gap: $spacing-01; }
-  .gl-editor-body { max-height: 6.5rem; }
-  .cb-composer-textarea { max-height: min(5rem, calc(var(--cb-vvh, 100dvh) / 4)); padding: $spacing-01 0; }
-  .cb-composer-ghost-mirror { padding: $spacing-01 0; }
+  @include keyboard-compact-composer;
+}
+
+html[data-vv-keyboard='true'] {
+  // Drop safe-area bottom inset while the software keyboard covers the home indicator.
+  .cb-composer-inner { padding-top: $spacing-02; padding-bottom: $spacing-02; }
+  @include keyboard-compact-composer;
+  @media (max-width: 41.99rem) {
+    .cb-whisper-bar { padding-top: 0; gap: $spacing-01; }
+    .cb-whisper-hint { display: none; }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

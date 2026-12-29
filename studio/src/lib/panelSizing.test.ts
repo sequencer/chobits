@@ -3,7 +3,9 @@ import {
   clampPanelSize,
   computeEffectiveFileBrowserWidth,
   computeEffectiveShellWidths,
+  computeVisualViewportState,
   DEFAULT_PANEL_SIZES,
+  isEditableElement,
   isMobileViewport,
   isPhoneViewport,
   LEFT_RAIL_WIDTH_PX,
@@ -80,5 +82,62 @@ describe('panelSizing helpers', () => {
     expect(isPhoneViewport(PHONE_BREAKPOINT_PX)).toBe(true);
     expect(isPhoneViewport(PHONE_BREAKPOINT_PX + 1)).toBe(false);
     expect(isPhoneViewport(Number.NaN)).toBe(false);
+  });
+
+  it('classifies editable elements accurately', () => {
+    const fakeEl = (tagName: string, attrs: Record<string, string> = {}, isContentEditable = false) =>
+      ({
+        tagName,
+        isContentEditable,
+        getAttribute: (name: string) => attrs[name] ?? null,
+      }) as unknown as Element;
+
+    expect(isEditableElement(null)).toBe(false);
+    expect(isEditableElement(fakeEl('DIV'))).toBe(false);
+    expect(isEditableElement(fakeEl('DIV', {}, true))).toBe(true);
+    expect(isEditableElement(fakeEl('TEXTAREA'))).toBe(true);
+    expect(isEditableElement(fakeEl('SELECT'))).toBe(true);
+    expect(isEditableElement(fakeEl('INPUT'))).toBe(true);
+    expect(isEditableElement(fakeEl('INPUT', { type: 'search' }))).toBe(true);
+    expect(isEditableElement(fakeEl('INPUT', { type: 'checkbox' }))).toBe(false);
+    expect(isEditableElement(fakeEl('INPUT', { type: 'radio' }))).toBe(false);
+    expect(isEditableElement(fakeEl('INPUT', { type: 'file' }))).toBe(false);
+    expect(isEditableElement(fakeEl('INPUT', { type: 'range' }))).toBe(false);
+    expect(isEditableElement(fakeEl('INPUT', { type: 'hidden' }))).toBe(false);
+  });
+
+  it('computes visual viewport keyboard state across resize, keyboard open, pinch-zoom, and close', () => {
+    // Normal viewport
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 844, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false }),
+    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0 });
+
+    // Address-bar resize (~70px inset) is not a keyboard
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 774, vvOffsetTop: 0, vvScale: 1, isEditableFocused: true }),
+    ).toEqual({ height: 774, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0 });
+
+    // iOS keyboard open with focused input (~300px inset + viewport pan)
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 544, vvOffsetTop: 120, vvScale: 1, isEditableFocused: true }),
+    ).toEqual({ height: 544, offsetTop: 120, shifted: true, keyboardOpen: true, keyboardInset: 300 });
+
+    // Moderate 130px inset opens keyboard only when an editable control is focused
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 714, vvOffsetTop: 0, vvScale: 1, isEditableFocused: true }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 714, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false }).keyboardOpen,
+    ).toBe(false);
+
+    // Pinch-zoom should never be mistaken for a virtual keyboard
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 500, vvOffsetTop: 40, vvScale: 1.5, isEditableFocused: true }),
+    ).toEqual({ height: 500, offsetTop: 40, shifted: true, keyboardOpen: false, keyboardInset: 0 });
+
+    // Keyboard dismissed
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 844, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false }),
+    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0 });
   });
 });

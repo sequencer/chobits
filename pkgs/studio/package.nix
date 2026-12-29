@@ -18,6 +18,7 @@ buildNpmPackage {
       ../../studio/tsconfig.json
       ../../studio/vite.config.ts
       ../../studio/eslint.config.mjs
+      ../../studio/public
       ../../studio/src
     ];
   };

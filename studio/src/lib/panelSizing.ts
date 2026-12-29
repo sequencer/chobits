@@ -124,10 +124,54 @@ export function usePanelSizes() {
   return { sizes, viewportWidth, setPanelSize, resetPanelSize };
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit',
+]);
+
+export interface VisualViewportInput {
+  innerHeight: number;
+  vvHeight?: number;
+  vvOffsetTop?: number;
+  vvScale?: number;
+  isEditableFocused: boolean;
+}
+
+export interface VisualViewportState {
+  height: number;
+  offsetTop: number;
+  shifted: boolean;
+  keyboardOpen: boolean;
+  keyboardInset: number;
+}
+
+export function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  if (tag === 'INPUT') {
+    const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
+}
+
+export function computeVisualViewportState(input: VisualViewportInput): VisualViewportState {
+  const height = Math.max(200, Math.round(input.vvHeight ?? input.innerHeight));
+  const offsetTop = Math.max(0, Math.round(input.vvOffsetTop ?? 0));
+  const shifted = offsetTop > 0;
+  const scale = input.vvScale ?? 1;
+  const rawInset = input.vvHeight != null ? Math.max(0, Math.round(input.innerHeight - input.vvHeight)) : 0;
+  const keyboardOpen = scale <= 1.05 && rawInset >= 120 && (input.isEditableFocused || rawInset >= 150);
+  const keyboardInset = keyboardOpen ? rawInset : 0;
+  return { height, offsetTop, shifted, keyboardOpen, keyboardInset };
+}
+
 /**
- * Syncs CSS custom properties (`--cb-vvh`, `--cb-vv-top`) with `window.visualViewport`
- * via RAF so mobile browsers (iOS Safari keyboard pan, Android address-bar resize)
- * keep the shell frame, fixed header, and docked composer stable without React re-renders.
+ * Syncs CSS custom properties (`--cb-vvh`, `--cb-vv-top`, `--cb-vv-kb-inset`) and
+ * `data-vv-shifted` / `data-vv-keyboard` attributes with `window.visualViewport` via RAF
+ * so mobile browsers (iOS Safari keyboard pan, Android address-bar resize) keep the
+ * shell frame, header, modals, and docked composer stable without React re-renders.
  */
 export function useVisualViewportSync(): void {
   useEffect(() => {
@@ -135,22 +179,55 @@ export function useVisualViewportSync(): void {
     const root = document.documentElement;
     const vv = window.visualViewport;
     let rafId: number | null = null;
+    let scrollResetRafId: number | null = null;
     let lastH = -1;
     let lastTop = -1;
+    let lastKbInset = -1;
+    let lastKeyboardOpen = false;
+
+    const scheduleScrollReset = () => {
+      if (scrollResetRafId !== null) return;
+      scrollResetRafId = window.requestAnimationFrame(() => {
+        scrollResetRafId = null;
+        if (window.scrollY > 0 || window.scrollX > 0) {
+          window.scrollTo(0, 0);
+        }
+      });
+    };
 
     const apply = () => {
       rafId = null;
-      const nextH = Math.max(200, Math.round(vv ? vv.height : window.innerHeight));
-      const nextTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
-      if (nextH !== lastH) {
-        lastH = nextH;
-        root.style.setProperty('--cb-vvh', `${nextH}px`);
+      const isEditableFocused = isEditableElement(document.activeElement);
+      const next = computeVisualViewportState({
+        innerHeight: window.innerHeight,
+        vvHeight: vv?.height,
+        vvOffsetTop: vv?.offsetTop,
+        vvScale: vv?.scale,
+        isEditableFocused,
+      });
+
+      if (next.height !== lastH) {
+        lastH = next.height;
+        root.style.setProperty('--cb-vvh', `${next.height}px`);
       }
-      if (nextTop !== lastTop) {
-        lastTop = nextTop;
-        root.style.setProperty('--cb-vv-top', `${nextTop}px`);
-        if (nextTop > 0) root.setAttribute('data-vv-shifted', 'true');
+      if (next.offsetTop !== lastTop) {
+        lastTop = next.offsetTop;
+        root.style.setProperty('--cb-vv-top', `${next.offsetTop}px`);
+        if (next.shifted) root.setAttribute('data-vv-shifted', 'true');
         else root.removeAttribute('data-vv-shifted');
+      }
+      if (next.keyboardInset !== lastKbInset) {
+        lastKbInset = next.keyboardInset;
+        root.style.setProperty('--cb-vv-kb-inset', `${next.keyboardInset}px`);
+      }
+      if (next.keyboardOpen !== lastKeyboardOpen) {
+        const wasOpen = lastKeyboardOpen;
+        lastKeyboardOpen = next.keyboardOpen;
+        if (next.keyboardOpen) root.setAttribute('data-vv-keyboard', 'true');
+        else {
+          root.removeAttribute('data-vv-keyboard');
+          if (wasOpen) scheduleScrollReset();
+        }
       }
     };
 
@@ -159,18 +236,32 @@ export function useVisualViewportSync(): void {
       rafId = window.requestAnimationFrame(apply);
     };
 
+    const handleFocusOut = () => {
+      schedule();
+      if (!isEditableElement(document.activeElement) && (window.scrollY > 0 || window.scrollX > 0)) {
+        scheduleScrollReset();
+      }
+    };
+
     apply();
     window.addEventListener('resize', schedule, { passive: true });
     vv?.addEventListener('resize', schedule, { passive: true });
     vv?.addEventListener('scroll', schedule, { passive: true });
+    document.addEventListener('focusin', schedule, { passive: true });
+    document.addEventListener('focusout', handleFocusOut, { passive: true });
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (scrollResetRafId !== null) window.cancelAnimationFrame(scrollResetRafId);
       window.removeEventListener('resize', schedule);
       vv?.removeEventListener('resize', schedule);
       vv?.removeEventListener('scroll', schedule);
+      document.removeEventListener('focusin', schedule);
+      document.removeEventListener('focusout', handleFocusOut);
       root.style.removeProperty('--cb-vvh');
       root.style.removeProperty('--cb-vv-top');
+      root.style.removeProperty('--cb-vv-kb-inset');
       root.removeAttribute('data-vv-shifted');
+      root.removeAttribute('data-vv-keyboard');
     };
   }, []);
 }

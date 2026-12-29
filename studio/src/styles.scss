@@ -123,16 +123,29 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
 
 // 2. Carbon UI Shell Header, Content & 3-Pane Responsive Workbench Grid
 .cb-shell-frame {
+  position: fixed;
+  top: var(--cb-vv-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--cb-vvh, 100%);
+  height: var(--cb-vvh, 100dvh);
   display: flex;
   flex-direction: column;
-  // Keep the clipping ancestors full-height when the keyboard pans the frame down.
-  flex: 0 0 var(--cb-vvh, 100%);
   min-height: 0;
   width: 100%;
   overflow: hidden;
-}
-html[data-vv-shifted='true'] .cb-shell-frame {
-  transform: translateY(var(--cb-vv-top, 0px));
+
+  > .cds--g100 { flex-shrink: 0; }
+  .cds--header {
+    position: relative;
+    inset: auto;
+    z-index: 6200;
+    block-size: auto;
+    min-block-size: calc(3rem + env(safe-area-inset-top, 0px));
+    padding-block-start: env(safe-area-inset-top, 0px);
+    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  }
+  .cds--content.cb-shell-content { margin-block-start: 0; }
 }
 
 .cb-shell-content {
@@ -938,10 +951,13 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     bottom: 0;
     left: 0;
     width: min(320px, 86vw);
+    padding-left: env(safe-area-inset-left, 0px);
     z-index: 6100;
     transform: translateX(-100%);
     transition: transform $duration-moderate-01 motion(exit, productive);
     box-shadow: var(--cds-shadow);
+    touch-action: pan-y;
+    &.is-swiping { transition: none !important; }
   }
   .gl-shell.mobile-nav-open > .gl-left { transform: translateX(0); transition-timing-function: motion(entrance, productive); }
   .gl-shell > .gl-right {
@@ -952,7 +968,11 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     width: min(440px, 92vw);
     z-index: 6100;
     box-shadow: var(--cds-shadow);
+    padding-right: env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
+    touch-action: pan-y;
+    animation: cb-mobile-drawer-in-right $duration-moderate-01 motion(entrance, productive);
+    &.is-swiping { transition: none !important; animation: none; }
   }
   .gl-shell.has-session-rail > .gl-right { right: var(--rail-width); width: min(440px, calc(100% - var(--rail-width))); }
   .gl-shell.mobile-right-open > .session-rail { z-index: 6110; }
@@ -980,6 +1000,14 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     max-width: 100%;
     border-left: none;
   }
+  html[data-vv-keyboard='true'] .cb-shell-frame:has([data-composer-input='true']:focus) > .cds--g100 {
+    display: none;
+  }
+}
+
+@keyframes cb-mobile-drawer-in-right {
+  from { transform: translate3d(100%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
 }
 
 .cb-route-loading {
@@ -1006,7 +1034,7 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gl-left, .gl-resize-handle, .cb-nav-item { transition: none; }
+  .gl-left, .gl-right, .gl-resize-handle, .cb-nav-item { transition: none; animation: none; }
   .cb-route-loading::before { animation: none; inline-size: 100%; opacity: 0.35; }
 }
 
@@ -1045,9 +1073,84 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 .cb-action-toast {
   position: fixed;
   right: $spacing-05;
-  bottom: $spacing-05;
+  bottom: calc(#{$spacing-05} + env(safe-area-inset-bottom, 0px));
   z-index: 9500;
   max-width: min(26rem, calc(100vw - 2rem));
+}
+
+html[data-vv-keyboard='true'] {
+  .cb-action-toast {
+    top: calc(var(--cb-vv-top, 0px) + #{$spacing-04});
+    bottom: auto;
+  }
+
+  .cds--modal,
+  .c4p--tearsheet {
+    top: var(--cb-vv-top, 0px);
+    bottom: auto;
+    height: var(--cb-vvh, 100dvh);
+    align-items: flex-start;
+  }
+
+  .cds--modal-container,
+  .c4p--tearsheet__container {
+    max-height: calc(var(--cb-vvh, 100dvh) - #{$spacing-04});
+    margin-block: $spacing-02;
+  }
+}
+
+@media (pointer: coarse) {
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button, a, [role='button'], [role='tab'], input, select, textarea {
+    touch-action: manipulation;
+  }
+
+  // Prevent iOS Safari auto-zoom on focus for controls computed below 16px.
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='hidden']),
+  textarea,
+  select,
+  [contenteditable='true'],
+  .cds--text-input,
+  .cds--text-area,
+  .cds--search-input,
+  .cds--select-input,
+  .cds--number input[type='number'],
+  .cds--dropdown__wrapper .cds--list-box__field,
+  .monaco-editor textarea.inputarea {
+    font-size: max(16px, 1rem);
+  }
+
+  .cds--header,
+  .gl-mobile-sheet-bar,
+  .cb-sidebar-header,
+  .cb-sidebar-footer,
+  .cb-nav-item,
+  .session-rail {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .cb-nav-item {
+    min-height: 2.75rem;
+    &:active { background: var(--cds-layer-active-01); }
+  }
+
+  .cb-folder-collapse-btn {
+    width: 2.75rem;
+    min-height: 2.75rem;
+    &:active { background: var(--cds-layer-active-01); }
+  }
+
+  .cb-left-rail-btn,
+  .session-rail-btn {
+    min-width: 2.5rem;
+    min-height: 2.5rem;
+    &:active { background: var(--cds-layer-active-01); }
+  }
 }
 
 .cb-offline-title {

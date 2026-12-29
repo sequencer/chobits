@@ -34,6 +34,7 @@ import {
   usePanelSizes,
   useVisualViewportSync,
 } from './lib/panelSizing';
+import { useMobileDrawerSwipe } from './lib/useMobileDrawerSwipe';
 import { isUncategorizedProjectId } from './types/models';
 
 const LazyNoDataEmptyState = lazy(() =>
@@ -351,6 +352,10 @@ function StudioWorkspaceShell(): JSX.Element {
     }
   };
 
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const openDrawerSide = isMobile ? (mobileNavOpen ? 'left' : isMobileRightOpen ? 'right' : null) : null;
+  useMobileDrawerSwipe({ openSide: openDrawerSide, shellRef, onDismiss: closeMobilePanels });
+
   const shellWrapperRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = shellWrapperRef.current;
@@ -383,7 +388,7 @@ function StudioWorkspaceShell(): JSX.Element {
         onToggleMobileRight={handleToggleMobileRight}
       />
       <Content className="cb-shell-content">
-        <div className={shellCls} style={shellStyle} data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
+        <div ref={shellRef} className={shellCls} style={shellStyle} data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
           {isMobile && (mobileNavOpen || isMobileRightOpen) && (
             <div className="gl-mobile-backdrop" aria-hidden="true" onClick={closeMobilePanels} />
           )}

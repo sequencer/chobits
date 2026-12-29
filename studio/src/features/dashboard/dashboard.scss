@@ -227,7 +227,7 @@
     grid-template-columns: 3fr 6.2fr 3.4fr 3.4fr;
     grid-template-rows: 5fr 2.2fr 2.8fr;
     height: clamp(27rem, calc(100vh - 12.25rem), 56rem);
-    height: clamp(27rem, calc(100dvh - 12.25rem), 56rem);
+    height: clamp(27rem, calc(var(--cb-vvh, 100dvh) - 12.25rem), 56rem);
     transition:
       grid-template-columns $duration-moderate-02 motion(standard, expressive),
       grid-template-rows $duration-moderate-02 motion(standard, expressive);

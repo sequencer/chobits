@@ -103,8 +103,11 @@ export function measureTextareaCaretCoords(
     const ctTop = container.getBoundingClientRect().top;
     if (ctTop > 0) {
       const vvTop = typeof window !== 'undefined' ? (window.visualViewport?.offsetTop ?? 0) : 0;
-      // Reserve Carbon 48px fixed header + 12px top gap + ~52px menu header/borders/gap above capsule
-      const availableList = Math.floor(ctTop - vvTop - 60 - 56);
+      const header = doc.querySelector<HTMLElement>('.cds--header');
+      const headerRect = header?.getBoundingClientRect();
+      const headerClearance = headerRect && headerRect.height > 0 ? Math.max(0, headerRect.bottom - vvTop) + 12 : 12;
+      // Reserve actual visible header clearance + ~56px menu header/borders/gap above capsule
+      const availableList = Math.floor(ctTop - vvTop - headerClearance - 56);
       maxHeight = Math.max(88, Math.min(256, availableList));
     }
   }

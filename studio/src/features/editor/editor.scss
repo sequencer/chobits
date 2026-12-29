@@ -405,6 +405,13 @@ $git-colors: (
   &:focus-visible { @include focus-inset(-1px); }
 }
 
+@media (pointer: coarse) {
+  .cb-file-tree-input {
+    min-height: 2rem;
+    font-size: max(16px, 1rem);
+  }
+}
+
 .cb-changes-list { list-style: none; margin: 0; padding: 0; }
 .cb-changes-row { padding: 0; }
 

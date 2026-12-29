@@ -207,6 +207,13 @@
   &:focus { @include focus-inset; }
 }
 
+@media (pointer: coarse) {
+  .cb-nt-completion-search,
+  .cb-slash-input {
+    font-size: max(16px, 1rem);
+  }
+}
+
 @media (max-width: 42rem) {
   .cb-nt-completion-menu { left: $spacing-03 !important; right: $spacing-03; inline-size: auto; }
   .cb-nt-completion-main { overflow: hidden; }
