@@ -29,7 +29,7 @@ export function recentArtifacts(props: ProjectKnowledgeProps) {
       // Fuse retains the files on the agreement. Avoid listing those copies twice.
       const retained = agreement ? bySeq.get(agreement)?.attachments : undefined;
       const files = retained ? post.attachments.filter((file) => !retained.some((copy) =>
-        copy.name === file.name && copy.uri === file.uri)) : post.attachments;
+        copy.name === file.name && (copy.sha256 ? copy.sha256 === file.sha256 : copy.uri === file.uri))) : post.attachments;
       return { thread, post, files, agreement };
     });
   })

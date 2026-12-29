@@ -38,7 +38,7 @@ pub use agent_bridge::{
 };
 pub use artifacts::{
     DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES, PackagedArchive, Sha256Hasher,
-    extract_tar_zst_safe, format_blob_ref, guess_media_type, package_directory_tar_zst,
+    extract_tar_zst_safe, guess_media_type, package_directory_tar_zst,
     validate_rel_components, validate_single_file, write_file_noreplace_in_workspace,
 };
 pub use checkpoint::AttemptCheckpointer;
@@ -61,9 +61,8 @@ pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{
     BTW_PURPOSES, BTW_WAKE_MODES, BtwRequest, build_btw_prompt, build_turn_prompt,
     extract_secret_lease_tokens, extract_secret_leases, format_thread_wake_context,
-    normalize_btw_purpose, parse_btw_request, rewrite_blobs_for_cli, rewrite_blobs_to_http,
-    rewrite_secrets_for_cli, rewrite_secrets_to_http, rewrite_turn_uris,
-    rewrite_turn_uris_for_cli, unique_attachments, xml_escape, xml_escape_attr,
+    normalize_btw_purpose, parse_btw_request, rewrite_secrets_for_cli, rewrite_secrets_to_http,
+    rewrite_turn_uris, rewrite_turn_uris_for_cli, unique_attachments, xml_escape, xml_escape_attr,
 };
 pub use pty::{PtyConfig, PtyError, PtySession, ScreenSnapshot, TerminalKey, VirtualTerminal};
 pub use runtime::{

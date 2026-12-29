@@ -228,6 +228,14 @@
   .cb-ghost-mirror-suffix { color: var(--cds-text-placeholder); }
 }
 
+.cb-nt-file-section {
+  @include col($spacing-02);
+  padding: $spacing-02 $spacing-06 $spacing-03;
+  border-top: 1px solid var(--cds-border-subtle-00);
+}
+.cb-nt-file-toolbar { @include row($spacing-02); }
+.cb-nt-attached-copies { @include row($spacing-02, center, wrap); }
+
 .cb-nt-actions-bar {
   display: grid;
   grid-template-columns: 1fr 1fr;

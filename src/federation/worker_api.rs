@@ -2,9 +2,6 @@
 //! Bounded `session_lost` Recovery & Startup Recovery (`docs/server-spec.md` §6, §8.2; `docs/worker-spec.md` §3).
 
 use crate::federation::FederationEngine;
-use crate::federation::blobs::{
-    CHOBITS_BLOB_PREFIX, publish_staged_blobs, purge_staging_dir, stage_workspace_files_privately,
-};
 use crate::federation::crypto::{checkpoint_hash, sha256_hex};
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid, to_json};
 use crate::federation::gate::{resolve_authorized_permission, resolve_configured_permission};
@@ -53,33 +50,6 @@ fn truncate_valid_utf8(s: &str, max_bytes: usize) -> String {
 
 fn generate_ephemeral_agent_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-}
-
-fn extract_chobits_blob_refs(text: &str) -> Vec<String> {
-    let mut refs = Vec::new();
-    let mut seen_shas = BTreeSet::new();
-    let mut cursor = 0usize;
-    while let Some(off) = text[cursor..].find(CHOBITS_BLOB_PREFIX) {
-        let ref_start = cursor + off;
-        let start = ref_start + CHOBITS_BLOB_PREFIX.len();
-        let rest = &text[start..];
-        let token_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | '"' | '\'' | ']' | '`'))
-            .unwrap_or(rest.len());
-        let token = &rest[..token_end];
-        let sha_end = token.find('/').unwrap_or(token.len());
-        let sha = &token[..sha_end];
-        if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let lower = sha.to_ascii_lowercase();
-            if seen_shas.insert(lower) {
-                let name_part = token.get(sha_end..).unwrap_or("");
-                let trimmed_name = name_part.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
-                refs.push(format!("{CHOBITS_BLOB_PREFIX}{}{trimmed_name}", &sha.to_ascii_lowercase()));
-            }
-        }
-        cursor = start + token_end;
-    }
-    refs
 }
 
 fn compute_wake_input_hash(
@@ -685,8 +655,8 @@ impl FederationEngine {
     }
 
     /// Startup recovery (`server-spec.md` §8.2).
+    /// Core recovery touches only core state (`site.db`); services clean up their own files.
     pub async fn recover_on_startup(&self) -> FedResult<()> {
-        let _ = purge_staging_dir(self.blobs.staging_root());
         // Workers survive site restarts. Only elapsed deadlines release ownership
         // or requeue unstarted attempts, exactly as during normal operation.
         self.materialize_due_expirations(ExpiryScope::All).await?;
@@ -1798,23 +1768,45 @@ impl FederationEngine {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let notifier = self.turn_notify_for_harness(harness);
 
+        let mut skipped_uninit_threads: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         loop {
             // Register & enable notifier BEFORE querying DB so an enqueue at the boundary is never lost (R04).
             let notified = notifier.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            match self.try_claim_once(&req, lease_secs).await? {
+            match self
+                .try_claim_once(&req, lease_secs, &skipped_uninit_threads)
+                .await?
+            {
                 ClaimAttemptOutcome::Claimed(claimed) => return Ok(Some(*claimed)),
                 ClaimAttemptOutcome::InitWorkspace(tref) => {
                     // Run workspace/Git initialization strictly outside the DB write lock (R01).
                     if let Err(error) = self.ensure_workspace_initialized(&tref).await {
-                        if !sqlx::query_scalar::<_,bool>(
+                        let is_checkout_failed = sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
-                             WHERE w.site_id=$1 AND w.home_site=$2 AND w.thread_id=$3)")
-                            .bind(self.site_id()).bind(&tref.home_site).bind(&tref.thread_id)
-                            .fetch_one(self.db.pool()).await?
-                        {
+                             WHERE w.site_id=$1 AND w.home_site=$2 AND w.thread_id=$3)",
+                        )
+                        .bind(self.site_id())
+                        .bind(&tref.home_site)
+                        .bind(&tref.thread_id)
+                        .fetch_one(self.db.pool())
+                        .await?;
+                        let is_conflict = sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_preparations p USING(workspace_id)
+                             WHERE w.site_id=$1 AND w.home_site=$2 AND w.thread_id=$3 AND p.state = 'conflict')",
+                        )
+                        .bind(self.site_id())
+                        .bind(&tref.home_site)
+                        .bind(&tref.thread_id)
+                        .fetch_one(self.db.pool())
+                        .await?;
+                        if error.is_workspace_unavailable() || is_checkout_failed || is_conflict {
+                            // Queue blocked uninitialized turn and continue scanning for ready initialized turns (`worker-spec.md` §3.1).
+                            skipped_uninit_threads
+                                .insert((tref.home_site.clone(), tref.thread_id.clone()));
+                        } else {
                             return Err(error);
                         }
                     }
@@ -1827,6 +1819,7 @@ impl FederationEngine {
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let _ = tokio::time::timeout(remaining, notified).await;
+            skipped_uninit_threads.clear();
         }
     }
 
@@ -1834,7 +1827,12 @@ impl FederationEngine {
         &self,
         req: &ClaimTurnRequest,
         lease_secs: i64,
+        skipped_uninit_threads: &std::collections::HashSet<(String, String)>,
     ) -> FedResult<ClaimAttemptOutcome> {
+        // When workspace is explicitly disabled, queue all tree-dependent claims (`server-spec.md` §8.4).
+        if self.workspace.is_disabled() {
+            return Ok(ClaimAttemptOutcome::Empty);
+        }
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
         let expires_at = now + ChronoDuration::seconds(lease_secs);
@@ -1900,6 +1898,8 @@ impl FederationEngine {
                    AND a.archived = 0 AND a.retired = 0
                    AND NOT EXISTS (SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
                        WHERE w.site_id=t.site_id AND w.home_site=t.home_site AND w.thread_id=t.thread_id)
+                   AND NOT EXISTS (SELECT 1 FROM thread_workspaces w JOIN workspace_preparations p USING(workspace_id)
+                       WHERE w.site_id=t.site_id AND w.home_site=t.home_site AND w.thread_id=t.thread_id AND p.state = 'conflict')
                    AND ($3 IS NULL OR t.created_at > $3 OR (t.created_at = $3 AND t.id > $4))
                  ORDER BY t.created_at ASC, t.id ASC
                  LIMIT $5",
@@ -2257,6 +2257,11 @@ impl FederationEngine {
                     parse_uuid(&wsr.try_get::<String, _>("workspace_id")?)?
                 }
                 _ => {
+                    if skipped_uninit_threads
+                        .contains(&(thread.home_site.clone(), thread.thread_id.clone()))
+                    {
+                        continue;
+                    }
                     // Release write lock so claim_turn runs the shared locked initializer outside tx.
                     tx.commit().await?;
                     for h in notify_harnesses {
@@ -2396,52 +2401,6 @@ impl FederationEngine {
         Ok(ClaimAttemptOutcome::Empty)
     }
 
-    /// Stage workspace `chobits-file://` / markdown image attachments outside any DB write lock (R02, Finding 20, 25).
-    /// `chobits-blob://` references are strictly resolved & authorized inside the commit transaction
-    /// via the shared `validate_and_resolve_attachments_tx`.
-    async fn prepare_completed_attachments(
-        &self,
-        attempt_id: Uuid,
-        thread: &ThreadRef,
-        final_text: &str,
-    ) -> FedResult<(String, Vec<AttachmentManifest>)> {
-        let mut published_text = final_text.to_owned();
-        let mut published_attachments: Vec<AttachmentManifest> = Vec::new();
-
-        if final_text.contains("chobits-file://") || final_text.contains("![") {
-            let ws_key: Option<String> = sqlx::query_scalar(
-                "SELECT workspace_id FROM thread_workspaces
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-            )
-            .bind(self.site_id())
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .fetch_optional(self.db.pool())
-            .await?;
-            if let Some(ws_key) = ws_key {
-                let mut staged = stage_workspace_files_privately(
-                    self.blobs.staging_root(),
-                    &self.config.effective_workspaces_dir(),
-                    &ws_key,
-                    attempt_id,
-                    final_text,
-                    self.config.max_blob_bytes,
-                )
-                .await?;
-                let atts = publish_staged_blobs(
-                    &self.blobs,
-                    &mut staged.stage,
-                    self.config.max_blob_bytes,
-                )
-                .await?;
-                published_text = staged.rewritten_text;
-                published_attachments.extend(atts);
-            }
-        }
-
-        Ok((published_text, published_attachments))
-    }
-
     /// Process a worker checkpoint with strict sequence ordering, sealed-batch replay dedup,
     /// `session_lost` bounded recovery, and atomic publication/outbox commit (`worker-spec.md` §3.2).
     pub async fn process_checkpoint(
@@ -2455,97 +2414,6 @@ impl FederationEngine {
         let req_hash = checkpoint_hash(&req);
         let seq = req.checkpoint_seq();
         let acked_steer_seq = req.acked_steer_seq();
-
-        // Pre-stage workspace files outside DB write transaction ONLY for live non-replay
-        // completed checkpoints owned by this attempt (R02, Finding 20, 25).
-        let prepared_atts = if let CheckpointRequest::Completed { final_text, .. } = &req {
-            let trimmed = final_text.trim();
-            if !trimmed.is_empty()
-                && trimmed != "[NO_REPLY]"
-                && (final_text.contains("chobits-file://") || final_text.contains("!["))
-            {
-                let meta_row = sqlx::query(
-                    "SELECT a.worker_instance_id, a.harness, a.status, a.last_checkpoint_seq,
-                            a.last_checkpoint_hash, t.current_attempt_id, t.status AS turn_status,
-                            t.home_site, t.thread_id, t.input_snapshot
-                     FROM turn_attempts a
-                     JOIN turns t ON t.id = a.turn_id
-                     WHERE a.site_id = $1 AND a.id = $2",
-                )
-                .bind(self.site_id())
-                .bind(attempt_id.hyphenated().to_string())
-                .fetch_optional(self.db.pool())
-                .await?;
-                if let Some(mr) = meta_row {
-                    let last_seq_pre: i64 = mr.try_get("last_checkpoint_seq")?;
-                    let last_hash_pre: String = mr.try_get("last_checkpoint_hash")?;
-                    let att_status_pre: String = mr.try_get("status")?;
-                    let cur_att_pre: Option<String> = mr.try_get("current_attempt_id")?;
-                    let att_inst_pre: String = mr.try_get("worker_instance_id")?;
-                    let harness_pre: String = mr.try_get("harness")?;
-                    let is_exact_replay = seq == (last_seq_pre as u64)
-                        && !last_hash_pre.is_empty()
-                        && req_hash == last_hash_pre;
-                    let is_terminal_pre =
-                        crate::federation::checkpoint_fsm::is_terminal_attempt_status(
-                            &att_status_pre,
-                        );
-                    let is_current_pre =
-                        cur_att_pre.as_deref() == Some(&attempt_id.hyphenated().to_string());
-                    let owner_pre = sqlx::query(
-                        "SELECT worker_instance_id, lease_expires_at FROM harness_worker_leases
-                         WHERE site_id = $1 AND LOWER(harness) = LOWER($2)",
-                    )
-                    .bind(self.site_id())
-                    .bind(&harness_pre)
-                    .fetch_optional(self.db.pool())
-                    .await?;
-                    let can_stage_owner = match owner_pre {
-                        Some(ref r) => {
-                            let oi: String = r.try_get("worker_instance_id")?;
-                            let oe: i64 = r.try_get("lease_expires_at")?;
-                            if oe > now_ms {
-                                oi == att_inst_pre
-                            } else {
-                                oi == att_inst_pre && att_status_pre == "expired_reconciling" && seq >= 1
-                            }
-                        }
-                        None => att_status_pre == "expired_reconciling" && seq >= 1,
-                    };
-                    if !is_exact_replay && !is_terminal_pre && is_current_pre && can_stage_owner {
-                        let snap: InputSnapshot =
-                            serde_json::from_str(&mr.try_get::<String, _>("input_snapshot")?)
-                                .map_err(|e| FedError::Internal(e.into()))?;
-                        let is_eph = snap
-                            .payload
-                            .metadata
-                            .get("wake_mode")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_ephemeral_wake_mode);
-                        if !is_eph {
-                            let tref = ThreadRef {
-                                home_site: mr.try_get("home_site")?,
-                                thread_id: mr.try_get("thread_id")?,
-                            };
-                            Some(
-                                self.prepare_completed_attachments(attempt_id, &tref, final_text)
-                                    .await?,
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         let mut wake_to_admit: Option<ThreadRef> = None;
         let mut notify_outbox = false;
@@ -3426,54 +3294,12 @@ impl FederationEngine {
                 if final_state == "completed" && !is_ephemeral {
                     let trimmed = final_text.trim();
                     let silent = trimmed.is_empty() || trimmed == "[NO_REPLY]";
-                    let (published_text, mut published_attachments) = if silent {
-                        (String::new(), Vec::new())
-                    } else if let Some((pt, pa)) = prepared_atts {
-                        for att in &pa {
-                            sqlx::query(
-                                "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
-                                 VALUES ($1, $2, $3, $4)",
-                            )
-                            .bind(self.site_id())
-                            .bind(&att.sha256)
-                            .bind(&att.media_type)
-                            .bind(att.size_bytes as i64)
-                            .execute(&mut *tx)
-                            .await?;
-                        }
-                        (pt, pa)
+                    let published_text = if silent {
+                        String::new()
                     } else {
-                        (final_text.clone(), Vec::new())
+                        final_text.clone()
                     };
-                    // Resolve and strictly authorize any `chobits-blob://` references from the ORIGINAL
-                    // `final_text` INSIDE the commit transaction using the shared actor+thread-scoped
-                    // resolver (R02, S §§6.4, 7.2). Refs freshly promoted from `chobits-file://` by
-                    // `prepare_completed_attachments` live only in `published_text`/`published_attachments`
-                    // and do not require a prior `blob_stages` row.
-                    if !silent && final_text.contains(CHOBITS_BLOB_PREFIX) {
-                        let blob_refs = extract_chobits_blob_refs(&final_text);
-                        if !blob_refs.is_empty() {
-                            let author_addr = Address::from_str(&conv_addr_str)?;
-                            let mut seen_shas: BTreeSet<String> = published_attachments
-                                .iter()
-                                .map(|a| a.sha256.to_ascii_lowercase())
-                                .collect();
-                            let resolved = self
-                                .validate_and_resolve_attachments_tx(
-                                    &mut *tx,
-                                    &thread,
-                                    &author_addr,
-                                    &blob_refs,
-                                    &[],
-                                )
-                                .await?;
-                            for att in resolved {
-                                if seen_shas.insert(att.sha256.to_ascii_lowercase()) {
-                                    published_attachments.push(att);
-                                }
-                            }
-                        }
-                    }
+                    let published_attachments: Vec<AttachmentManifest> = Vec::new();
 
                     if silent && published_attachments.is_empty() {
                         pub_status = "silent";
@@ -3562,24 +3388,6 @@ impl FederationEngine {
                     } else {
                         pub_status = "pending";
                         let op_id = new_uuid_v4();
-                        let grant_exp = dt_to_ms(now + ChronoDuration::hours(24));
-                        for att in &published_attachments {
-                            sqlx::query(
-                                "INSERT INTO blob_transfer_grants
-                                 (id, site_id, peer_site_id, home_site, thread_id, operation_id, sha256, expires_at)
-                                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                            )
-                            .bind(new_uuid_v4().hyphenated().to_string())
-                            .bind(self.site_id())
-                            .bind(&thread.home_site)
-                            .bind(&thread.home_site)
-                            .bind(&thread.thread_id)
-                            .bind(op_id.hyphenated().to_string())
-                            .bind(&att.sha256)
-                            .bind(grant_exp)
-                            .execute(&mut *tx)
-                            .await?;
-                        }
                         let run_seq: i64 = sqlx::query_scalar(
                             "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1, updated_at = $5
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
@@ -3609,7 +3417,7 @@ impl FederationEngine {
                                 "status": "completed",
                                 "final_text": published_text,
                                 "summary": summary,
-                                "attachments": published_attachments,
+                                "attachments": [],
                             }),
                         };
                         self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
@@ -3705,7 +3513,7 @@ impl FederationEngine {
                             .and_then(Value::as_str);
                         if is_home {
                             let updated = sqlx::query(
-                                "UPDATE threads SET summary = $4, summary_updated_at = $5,
+                                "UPDATE threads SET summary = $4, summary_author = $7, summary_updated_at = $5,
                                      summary_revision = current_revision, summary_post_seq = current_seq
                                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
                                    AND (summary_updated_at IS $6 OR ($6 IS NULL AND summary_updated_at IS NULL))",
@@ -3716,6 +3524,7 @@ impl FederationEngine {
                             .bind(final_text.trim())
                             .bind(&now_str)
                             .bind(base_ts)
+                            .bind(&conv_addr_str)
                             .execute(&mut *tx)
                             .await?;
                             if updated.rows_affected() > 0 {
@@ -3977,7 +3786,7 @@ impl FederationEngine {
     ) -> FedResult<Value> {
         let trow = sqlx::query(
             "SELECT iid, title, status, creator, labels_json, current_seq, current_revision,
-                    summary_agent, summary, summary_updated_at, summary_revision, summary_post_seq,
+                    summary_agent, summary_author, summary, summary_updated_at, summary_revision, summary_post_seq,
                     created_at, updated_at
              FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
@@ -3997,6 +3806,7 @@ impl FederationEngine {
             "current_seq": trow.try_get::<i64, _>("current_seq")?,
             "current_revision": trow.try_get::<i64, _>("current_revision")?,
             "summary_agent": trow.try_get::<Option<String>, _>("summary_agent")?,
+            "summary_author": trow.try_get::<Option<String>, _>("summary_author")?,
             "summary": trow.try_get::<String, _>("summary")?,
             "summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
             "summary_revision": trow.try_get::<i64, _>("summary_revision")?,

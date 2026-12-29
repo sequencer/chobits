@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+import hashlib
 import http.client
 import json
 import os
@@ -61,6 +62,75 @@ def resolve_chobits_bin() -> Path:
     raise RuntimeError(
         "Could not locate `chobits` binary via CHOBITS_BIN, CARGO_TARGET_DIR, target/{debug,release}/chobits, or PATH"
     )
+
+
+def resolve_service_bin(
+    bin_name: str,
+    env_var: str,
+    chobits_bin: Path | None = None,
+) -> Path:
+    explicit = os.environ.get(env_var)
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise FileNotFoundError(f"{env_var} does not exist: {path}")
+        return path
+
+    if chobits_bin is not None:
+        sibling = chobits_bin.parent / bin_name
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return sibling
+
+    target_roots: list[Path] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        target_roots.append(Path(env_target))
+    target_roots.append(REPO_ROOT / "target")
+    for target_root in target_roots:
+        for profile in ("debug", "release"):
+            candidate = target_root / profile / bin_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+
+    found = shutil.which(bin_name)
+    if found:
+        return Path(found)
+
+    raise RuntimeError(
+        f"Could not locate `{bin_name}` binary via {env_var}, beside `chobits`, CARGO_TARGET_DIR, target/{{debug,release}}/{bin_name}, or PATH"
+    )
+
+
+def _http_origin_request(
+    origin: str,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout: float = 10.0,
+) -> tuple[int, bytes, http.client.HTTPMessage]:
+    parsed = urllib.parse.urlparse(origin)
+    host = parsed.hostname or "127.0.0.1"
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host,
+            parsed.port or 443,
+            timeout=timeout,
+        )
+    else:
+        conn = http.client.HTTPConnection(
+            host,
+            parsed.port or 80,
+            timeout=timeout,
+        )
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, raw, resp.headers
+    finally:
+        conn.close()
 
 
 def resolve_worker_command(worker_bin_name: str) -> tuple[list[str], dict[str, str]]:
@@ -193,6 +263,8 @@ class LiveSite:
     site_id: str
     worker_token: str
     worker_url: str
+    share_origin: str
+    workspace_origin: str
     proxy_socket: Path
     state_dir: Path
     workspaces_dir: Path
@@ -200,6 +272,10 @@ class LiveSite:
     server_proc: subprocess.Popen[str]
     server_log: Path
     server_env: dict[str, str]
+    share_proc: subprocess.Popen[str] | None = None
+    share_log: Path | None = None
+    workspace_proc: subprocess.Popen[str] | None = None
+    workspace_log: Path | None = None
     _worker_procs: list[tuple[str, subprocess.Popen[str], Path]] = field(default_factory=list)
 
     def restart_server(self) -> None:
@@ -207,6 +283,7 @@ class LiveSite:
         self.server_proc.wait(timeout=5)
         self.server_proc = _start_server(self.server_proc.args, self.server_env, self.server_log)
         self.wait_for_startup()
+        self.wait_for_services_ready()
 
     def wait_for_startup(self) -> None:
         def _ready() -> bool:
@@ -221,6 +298,25 @@ class LiveSite:
             return bool(health)
 
         self.wait_for(f"{self.site_id} server startup", _ready, timeout=15.0)
+
+    def wait_for_services_ready(self) -> None:
+        def _services_ready() -> bool:
+            if self.server_proc.poll() is not None:
+                raise RuntimeError(f"chobits exited early ({self.server_proc.returncode})")
+            if self.share_proc is not None and self.share_proc.poll() is not None:
+                raise RuntimeError(f"babylon exited early ({self.share_proc.returncode})")
+            if self.workspace_proc is not None and self.workspace_proc.poll() is not None:
+                raise RuntimeError(f"aigis exited early ({self.workspace_proc.returncode})")
+            status, payload = self.worker_raw_api("GET", "/readyz")
+            return (
+                status == 200
+                and isinstance(payload, dict)
+                and bool(payload.get("ready"))
+                and payload.get("share") == "ok"
+                and payload.get("workspace") in ("ok", "disabled")
+            )
+
+        self.wait_for(f"{self.site_id} separated services ready", _services_ready, timeout=15.0)
 
     def raw_api(
         self,
@@ -338,6 +434,88 @@ class LiveSite:
             raise RuntimeError(f"{method} {path} failed with HTTP {status}: {parsed}")
         return parsed
 
+    def request_studio_grant(
+        self,
+        service: str,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, str] | None = None,
+        thread_id: str | None = None,
+        intent: dict[str, Any] | None = None,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "service": service,
+            "method": method,
+            "path": path,
+            "query": query if query is not None else {},
+            "threadId": thread_id,
+        }
+        if intent is not None:
+            payload["intent"] = intent
+        return dict(
+            self.api(
+                "POST",
+                "/fed/v1/studio/grants",
+                payload,
+                issuer=issuer,
+                subject=subject,
+            )
+        )
+
+    def request_agent_grant(
+        self,
+        agent_token: str,
+        service: str,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, str] | None = None,
+        intent: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "service": service,
+            "method": method,
+            "path": path,
+            "query": query if query is not None else {},
+        }
+        if intent is not None:
+            payload["intent"] = intent
+        return dict(
+            self.worker_api(
+                "POST",
+                "/fed/v1/agent/grants",
+                payload,
+                token=agent_token,
+            )
+        )
+
+    def share_raw_api(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        *,
+        token: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        origin: str | None = None,
+    ) -> tuple[int, bytes]:
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if extra_headers:
+            headers.update(extra_headers)
+        status, raw, _resp_headers = _http_origin_request(
+            origin or self.share_origin,
+            method,
+            path,
+            body=body,
+            headers=headers,
+        )
+        return status, raw
+
     def upload_blob(
         self,
         name: str,
@@ -348,28 +526,41 @@ class LiveSite:
         issuer: str = DEFAULT_ISSUER,
         subject: str = DEFAULT_SUBJECT,
     ) -> dict[str, Any]:
-        qs = f"?thread_id={urllib.parse.quote(thread_id, safe='')}" if thread_id else ""
-        conn = _UnixHTTPConnection(self.proxy_socket)
-        try:
-            conn.request(
-                "POST",
-                f"/fed/v1/blobs{qs}",
-                body=data,
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": media_type,
-                    "x-auth-issuer": issuer,
-                    "x-auth-subject": subject,
-                    "x-chobits-filename": name,
-                },
+        sha256 = hashlib.sha256(data).hexdigest()
+        grant_resp = self.request_studio_grant(
+            "share",
+            "POST",
+            "/fed/v1/blobs",
+            query={"name": name},
+            thread_id=thread_id,
+            intent={
+                "media_type": media_type,
+                "size_bytes": len(data),
+                "sha256": sha256,
+            },
+            issuer=issuer,
+            subject=subject,
+        )
+        grant = str(grant_resp["grant"])
+        origin = str(
+            grant_resp.get("shareOrigin")
+            or grant_resp.get("origin")
+            or self.share_origin
+        )
+        encoded_name = urllib.parse.quote(name, safe="")
+        status, raw = self.share_raw_api(
+            "POST",
+            f"/fed/v1/blobs?name={encoded_name}",
+            body=data,
+            token=grant,
+            extra_headers={"Content-Type": media_type},
+            origin=origin,
+        )
+        if not (200 <= status < 300):
+            raise RuntimeError(
+                f"POST {origin}/fed/v1/blobs failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}"
             )
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8")
-        finally:
-            conn.close()
-        if not (200 <= resp.status < 300):
-            raise RuntimeError(f"POST /fed/v1/blobs failed with HTTP {resp.status}: {raw}")
-        return dict(json.loads(raw))
+        return dict(json.loads(raw.decode("utf-8")))
 
     def upload_blob_agent(
         self,
@@ -379,31 +570,56 @@ class LiveSite:
         *,
         media_type: str = "application/octet-stream",
     ) -> dict[str, Any]:
-        parsed_url = urllib.parse.urlparse(self.worker_url)
-        conn = http.client.HTTPConnection(
-            parsed_url.hostname or "127.0.0.1",
-            parsed_url.port or 8787,
-            timeout=10.0,
+        sha256 = hashlib.sha256(data).hexdigest()
+        grant_resp = self.request_agent_grant(
+            agent_token,
+            "share",
+            "POST",
+            "/fed/v1/blobs",
+            query={"name": name},
+            intent={
+                "media_type": media_type,
+                "size_bytes": len(data),
+                "sha256": sha256,
+            },
         )
-        try:
-            conn.request(
-                "POST",
-                "/fed/v1/blobs",
-                body=data,
-                headers={
-                    "Accept": "application/json",
-                    "Authorization": f"Bearer {agent_token}",
-                    "Content-Type": media_type,
-                    "x-chobits-filename": name,
-                },
+        grant = str(grant_resp["grant"])
+        origin = str(grant_resp.get("shareOrigin") or grant_resp.get("origin"))
+        encoded_name = urllib.parse.quote(name, safe="")
+        status, raw = self.share_raw_api(
+            "POST",
+            f"/fed/v1/blobs?name={encoded_name}",
+            body=data,
+            token=grant,
+            extra_headers={"Content-Type": media_type},
+            origin=origin,
+        )
+        if not (200 <= status < 300):
+            raise RuntimeError(
+                f"POST {origin}/fed/v1/blobs (agent) failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}"
             )
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8")
-        finally:
-            conn.close()
-        if not (200 <= resp.status < 300):
-            raise RuntimeError(f"POST /fed/v1/blobs (agent) failed with HTTP {resp.status}: {raw}")
-        return dict(json.loads(raw))
+        return dict(json.loads(raw.decode("utf-8")))
+
+    def download_blob_agent(
+        self,
+        agent_token: str,
+        sha256: str,
+    ) -> tuple[int, bytes]:
+        grant_resp = self.request_agent_grant(
+            agent_token,
+            "share",
+            "GET",
+            f"/fed/v1/blobs/{sha256}",
+            query={},
+        )
+        grant = str(grant_resp["grant"])
+        origin = str(grant_resp.get("shareOrigin") or grant_resp.get("origin"))
+        return self.share_raw_api(
+            "GET",
+            f"/fed/v1/blobs/{sha256}",
+            token=grant,
+            origin=origin,
+        )
 
     def create_thread(
         self,
@@ -442,7 +658,6 @@ class LiveSite:
         *,
         in_reply_to: int | None = None,
         attachments: list[dict[str, Any]] | None = None,
-        attach_refs: list[str] | None = None,
         issuer: str = DEFAULT_ISSUER,
         subject: str = DEFAULT_SUBJECT,
     ) -> dict[str, Any]:
@@ -451,8 +666,6 @@ class LiveSite:
             payload["inReplyTo"] = in_reply_to
         if attachments:
             payload["attachments"] = attachments
-        if attach_refs:
-            payload["attachRefs"] = attach_refs
         return dict(
             self.api(
                 "POST",
@@ -562,6 +775,10 @@ class LiveSite:
         sections: list[str] = []
         if self.server_log.is_file():
             sections.append(f"--- chobits ({self.site_id}) log ---\n{self.server_log.read_text(encoding='utf-8', errors='replace')[-4000:]}")
+        if self.share_log is not None and self.share_log.is_file():
+            sections.append(f"--- babylon ({self.site_id}) log ---\n{self.share_log.read_text(encoding='utf-8', errors='replace')[-4000:]}")
+        if self.workspace_log is not None and self.workspace_log.is_file():
+            sections.append(f"--- aigis ({self.site_id}) log ---\n{self.workspace_log.read_text(encoding='utf-8', errors='replace')[-4000:]}")
         for wid, _proc, wlog in self._worker_procs:
             if wlog.is_file():
                 sections.append(f"--- worker ({wid}) log ---\n{wlog.read_text(encoding='utf-8', errors='replace')[-4000:]}")
@@ -584,13 +801,14 @@ class LiveSite:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-        if self.server_proc.poll() is None:
-            self.server_proc.terminate()
-            try:
-                self.server_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.server_proc.kill()
-                self.server_proc.wait(timeout=5)
+        for proc in (self.server_proc, self.share_proc, self.workspace_proc):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 @pytest.fixture
@@ -608,20 +826,61 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         state_dir = site_root / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
         config_file = site_root / "config.json"
-        site_settings = {"id": site_id}
-        if max_permission is not None:
-            site_settings["max_worker_permission"] = max_permission
-        config_file.write_text(json.dumps({"site": site_settings}), encoding="utf-8")
-        server_log = site_root / "server.log"
 
         port = _allocate_free_port()
+        core_internal_port = _allocate_free_port()
+        share_internal_port = _allocate_free_port()
+        share_ingress_port = _allocate_free_port()
+        workspace_internal_port = _allocate_free_port()
+        workspace_ingress_port = _allocate_free_port()
+
         worker_url = f"http://127.0.0.1:{port}"
+        share_origin = f"http://127.0.0.1:{share_ingress_port}"
+        workspace_origin = f"http://127.0.0.1:{workspace_ingress_port}"
+
+        site_settings: dict[str, Any] = {
+            "id": site_id,
+            "internal": {
+                "core_listen_addr": f"127.0.0.1:{core_internal_port}",
+            },
+            "share": {
+                "internal_listen_addr": f"127.0.0.1:{share_internal_port}",
+                "listen_addr": f"127.0.0.1:{share_ingress_port}",
+                "public_origin": share_origin,
+            },
+            "workspace": {
+                "enabled": True,
+                "internal_listen_addr": f"127.0.0.1:{workspace_internal_port}",
+                "listen_addr": f"127.0.0.1:{workspace_ingress_port}",
+                "public_origin": workspace_origin,
+            },
+        }
+        if max_permission is not None:
+            site_settings["max_worker_permission"] = max_permission
+        config_doc = {
+            "site": site_settings,
+            "paths": {
+                "state_dir": str(state_dir),
+                "runtime_dir": str(proxy_socket.parent),
+                "workspaces_dir": str(state_dir / "workspaces"),
+            },
+        }
+        config_file.write_text(json.dumps(config_doc, indent=2), encoding="utf-8")
+
+        server_log = site_root / "server.log"
+        share_log = site_root / "share.log"
+        workspace_log = site_root / "workspace.log"
+
         chobits_bin = resolve_chobits_bin()
+        share_bin = resolve_service_bin("babylon", "BABYLON_BIN", chobits_bin)
+        workspace_bin = resolve_service_bin("aigis", "AIGIS_BIN", chobits_bin)
 
         env = os.environ.copy()
         for key in list(env):
             if key.startswith("CHOBITS_"):
                 env.pop(key, None)
+        env["CHOBITS_CONFIG_FILE"] = str(config_file)
+        service_env = env.copy()
         env["CHOBITS_WORKER_TOKEN"] = worker_token
 
         admin_socket = proxy_socket.parent / "admin.sock"
@@ -647,6 +906,8 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
             site_id=site_id,
             worker_token=worker_token,
             worker_url=worker_url,
+            share_origin=share_origin,
+            workspace_origin=workspace_origin,
             proxy_socket=proxy_socket,
             state_dir=state_dir,
             workspaces_dir=state_dir / "workspaces",
@@ -654,10 +915,25 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
             server_proc=server_proc,
             server_log=server_log,
             server_env=env,
+            share_log=share_log,
+            workspace_log=workspace_log,
         )
         active_sites.append(site)
 
+        # Wait for core first so state_dir & local internal mTLS credentials are initialized.
         site.wait_for_startup()
+
+        site.share_proc = _start_server(
+            [str(share_bin), "--config", str(config_file)],
+            service_env,
+            share_log,
+        )
+        site.workspace_proc = _start_server(
+            [str(workspace_bin), "--config", str(config_file)],
+            service_env,
+            workspace_log,
+        )
+        site.wait_for_services_ready()
         mapped = site.api(
             "POST",
             "/fed/v1/users/map",

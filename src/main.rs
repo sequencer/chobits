@@ -1,13 +1,25 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use chobits::cli::{
-    Cli, CliCommand, run_config_command, run_peer_command, run_person_command, run_status_command,
+    Cli, CliCommand, run_blobs_command, run_config_command, run_peer_command, run_person_command,
+    run_status_command,
 };
 use chobits::config::{AuthGateway, Settings};
-use chobits::spiffe::SpiffeTransport;
+use chobits::federation::internal_rpc::{
+    HttpShareClient, HttpWorkspaceClient, InternalRpcBudgets, core_internal_routes,
+};
+use chobits::federation::service_boundaries::{
+    DisabledWorkspaceService, ShareService, WorkspaceService,
+};
+use chobits::spiffe::{
+    SpiffeTransport,
+    internal_pki::{configured_internal_mtls, load_or_provision_internal_mtls},
+    serve_axum_with_internal_loopback_mtls_until,
+};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tower_http::services::{ServeDir, ServeFile};
 
 fn resolve_studio_dist(explicit: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
@@ -79,6 +91,10 @@ async fn main() -> Result<()> {
             run_peer_command(cmd).await?;
             return Ok(());
         }
+        CliCommand::Blobs(cmd) => {
+            run_blobs_command(cmd).await?;
+            return Ok(());
+        }
         CliCommand::Status(args) => {
             run_status_command(args).await?;
             return Ok(());
@@ -117,12 +133,8 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             "site.federation.listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
         );
     }
-    let previews = chobits::federation::preview::PreviewManager::load(&site.state_dir)?;
-    anyhow::ensure!(
-        previews.is_none() || !matches!(site.auth_gateway, AuthGateway::Disabled),
-        "Studio authentication is required for previews"
-    );
     if serve_args.check {
+        configured_internal_mtls(&site.internal, &site.site_id, "core", &transport)?;
         println!("Site {} configuration OK", site.site_id);
         return Ok(());
     }
@@ -143,11 +155,48 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     };
 
     let endpoint_addr = peer_local_addr.unwrap_or(local_addr);
-    let mut engine = chobits::federation::FederationEngine::open(
-        chobits::federation::SiteConfig::from_settings(&site, endpoint_addr, &transport),
-    )
-    .await?;
-    engine.previews = previews;
+    let site_cfg = chobits::federation::SiteConfig::from_settings(&site, endpoint_addr, &transport);
+
+    let (engine, internal_listener, mtls) = {
+        let mtls = load_or_provision_internal_mtls(
+            &site.internal,
+            &site.site_id,
+            "core",
+            &transport,
+            &site.state_dir,
+        )?;
+        let budgets = InternalRpcBudgets::default();
+        let share_client: Arc<dyn ShareService> = Arc::new(HttpShareClient::new(
+            site.share.internal_listen_addr,
+            &site.site_id,
+            &mtls,
+            budgets.clone(),
+        )?);
+        let (workspace_client, workspace_rpc): (
+            Arc<dyn WorkspaceService>,
+            Option<Arc<HttpWorkspaceClient>>,
+        ) = if site.workspace.enabled {
+            let client = Arc::new(HttpWorkspaceClient::new(
+                site.workspace.internal_listen_addr,
+                &site.site_id,
+                &mtls,
+                budgets,
+            )?);
+            (client.clone() as Arc<dyn WorkspaceService>, Some(client))
+        } else {
+            (Arc::new(DisabledWorkspaceService), None)
+        };
+        let mut eng = chobits::federation::FederationEngine::open_with_services(
+            site_cfg,
+            workspace_client,
+            share_client,
+        )
+        .await?;
+        eng.workspace_rpc = workspace_rpc;
+        let internal_listener =
+            tokio::net::TcpListener::bind(site.internal.core_listen_addr).await?;
+        (eng, internal_listener, mtls)
+    };
     let _bg = engine.spawn_background_tasks();
 
     let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -158,14 +207,18 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         let _ = srv_shutdown_tx.send(true);
     });
 
-    let preview_engine = engine.clone();
-    let preview_shutdown = srv_shutdown_rx.clone();
-    let preview_fut = async move {
-        if let Some(manager) = &preview_engine.previews {
-            let listener = tokio::net::TcpListener::bind(manager.listen_addr).await?;
-            let app = manager.gateway(preview_engine.clone());
-            serve_axum_connect_info_until(listener, app, preview_shutdown).await?;
-        }
+    let internal_engine = engine.clone();
+    let internal_shutdown = srv_shutdown_rx.clone();
+    let internal_cb_fut = async move {
+        let app = core_internal_routes(internal_engine, vec![mtls.trust_domain.clone()]);
+        serve_axum_with_internal_loopback_mtls_until(
+            internal_listener,
+            app,
+            mtls.svid,
+            vec![mtls.trust_domain],
+            internal_shutdown,
+        )
+        .await?;
         Ok::<(), anyhow::Error>(())
     };
 
@@ -265,7 +318,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             let mut m_rx = srv_shutdown_rx.clone();
             tokio::try_join!(
                 gateway_fut,
-                preview_fut,
+                internal_cb_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
                     local_listener,
@@ -296,7 +349,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             );
             tokio::try_join!(
                 gateway_fut,
-                preview_fut,
+                internal_cb_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
                     local_listener,

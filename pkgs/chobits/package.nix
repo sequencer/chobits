@@ -23,6 +23,7 @@ let
           ../../Cargo.toml
           ../../Cargo.lock
           ../../src
+          ../../crates
           ../../preview-plugins
           ../../workers/crates/chobits-config
           ../../sql
@@ -36,7 +37,10 @@ let
       nativeBuildInputs = [ pkg-config ];
       buildInputs = [ sqlite ];
 
+      cargoBuildFlags = [ "--workspace" "--bins" ];
+      cargoTestFlags = [ "--workspace" ];
       doCheck = true;
+      preCheck = "bash ${../../scripts/check-site-dependencies.sh}";
       nativeCheckInputs = [ git ];
 
       meta = {

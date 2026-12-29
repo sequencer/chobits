@@ -12,6 +12,7 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { STORE_MESSAGES } from '../../i18n/storeMessages';
 
 export interface TopbarProps {
   mobileNavAvailable?: boolean;
@@ -33,14 +34,16 @@ export const Topbar = memo(function Topbar({
   onToggleMobileRight,
 }: TopbarProps) {
   const t = useSliceT(SHELL_MESSAGES);
+  const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
   const {
-    viewer, streamReconnecting, centerView, directoryOpen,
+    viewer, streamReconnecting, serviceReadiness, centerView, directoryOpen,
     enabledCronjobsCount, totalWikiPages,
   } = useStudioSelector(
     (s) => ({
       viewer: s.viewer,
       streamReconnecting: s.streamReconnecting,
+      serviceReadiness: s.serviceReadiness,
       centerView: s.centerView,
       directoryOpen: s.directoryOpen,
       enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
@@ -48,6 +51,16 @@ export const Topbar = memo(function Topbar({
     }),
     shallowEqual,
   );
+  const wsUnavailable = serviceReadiness?.workspace === 'unavailable';
+  const shareUnavailable = serviceReadiness?.share === 'unavailable';
+  const degradedLabel =
+    wsUnavailable && shareUnavailable
+      ? tStore('serviceDegradedBoth')
+      : wsUnavailable
+        ? tStore('serviceDegradedWorkspace')
+        : shareUnavailable
+          ? tStore('serviceDegradedShare')
+          : null;
 
   return (
     <Theme theme="g100">
@@ -77,6 +90,12 @@ export const Topbar = memo(function Topbar({
         </HeaderNavigation>
 
         <HeaderGlobalBar>
+          {degradedLabel && (
+            <div className="cb-header-degraded" role="status" data-testid="topbar-service-degraded">
+              <Tag size="sm" type="warm-gray" title={degradedLabel}>{degradedLabel}</Tag>
+            </div>
+          )}
+
           {streamReconnecting && (
             <div className="cb-header-reconnecting" role="status" aria-label={t('topbarReconnecting')} title={t('topbarReconnecting')}>
               <WifiOff size={16} aria-hidden="true" />

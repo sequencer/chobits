@@ -3,7 +3,10 @@
 mod site;
 
 pub use chobits_config::{AuthGateway, parse_gateway_net};
-pub use site::{SiteSettings, is_trusted_gateway_peer};
+pub use site::{
+    ResolvedInternalSettings, ResolvedShareSettings, ResolvedWorkspaceSettings, ShareSiteSettings,
+    SiteSettings, WorkspaceSiteSettings, is_trusted_gateway_peer,
+};
 
 use anyhow::{Context, Result};
 
@@ -72,10 +75,7 @@ const SYSTEM_HOME_PREFIXES: &[&str] = &[
 /// Return true when `path` is a system path where dot-prefixed XDG directories
 /// (`.config`, `.local`) must never be placed.
 pub fn is_system_home_path(path: &Path) -> bool {
-    if path.as_os_str().is_empty()
-        || path == Path::new("/")
-        || path == Path::new("/var")
-    {
+    if path.as_os_str().is_empty() || path == Path::new("/") || path == Path::new("/var") {
         return true;
     }
     SYSTEM_HOME_PREFIXES
@@ -210,7 +210,7 @@ fn resolve_config_defaults_with(
     }
 }
 
-pub(crate) fn resolve_config_defaults(explicit_config: Option<&Path>) -> ResolvedConfigDefaults {
+pub fn resolve_config_defaults(explicit_config: Option<&Path>) -> ResolvedConfigDefaults {
     resolve_config_defaults_with(explicit_config, is_running_as_system_uid(), |key| {
         std::env::var_os(key)
     })
@@ -327,7 +327,8 @@ impl Settings {
         env: impl Fn(&str) -> Option<OsString>,
         allow_default_etc: bool,
     ) -> Result<Self> {
-        let resolved_config = resolve_active_config_path_with(explicit_config, &env, allow_default_etc);
+        let resolved_config =
+            resolve_active_config_path_with(explicit_config, &env, allow_default_etc);
 
         let mut settings: Settings = match resolved_config.as_deref() {
             Some(path) => {
@@ -351,7 +352,9 @@ impl Settings {
             let system_home = non_empty_env_str(&env, "HOME")
                 .is_some_and(|home| is_system_home_path(Path::new(&home)));
             settings.site.runtime_dir = if using_system_config
-                || (system_home && settings.site.state_dir.is_none() && default_runtime_dir_with(&env).is_none())
+                || (system_home
+                    && settings.site.state_dir.is_none()
+                    && default_runtime_dir_with(&env).is_none())
             {
                 Some(PathBuf::from("/run/chobits"))
             } else {
@@ -461,7 +464,6 @@ impl Settings {
                 .unwrap_or(default_db),
         })
     }
-
 }
 
 fn split_list(raw: &str, separator: char) -> impl Iterator<Item = &str> {
@@ -513,7 +515,10 @@ pub fn detect_default_site_domain() -> Option<String> {
     let trimmed = candidate.trim_matches('.').to_owned();
     if trimmed.is_empty()
         || trimmed.len() > 128
-        || matches!(trimmed.as_str(), "local" | "localhost" | "localhost.localdomain")
+        || matches!(
+            trimmed.as_str(),
+            "local" | "localhost" | "localhost.localdomain"
+        )
     {
         None
     } else {
@@ -522,19 +527,20 @@ pub fn detect_default_site_domain() -> Option<String> {
 }
 
 /// Detect static host capabilities (OS, arch, hostname, CPU cores, memory) via stdlib.
-pub fn detect_site_features() -> crate::federation::types::SiteFeatures {
+pub fn detect_site_features() -> crate::types::SiteFeatures {
     let memory_gb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
         .and_then(parse_proc_meminfo_gb);
-    crate::federation::types::SiteFeatures {
+    crate::types::SiteFeatures {
         os: Some(std::env::consts::OS.to_owned()),
         arch: Some(std::env::consts::ARCH.to_owned()),
         hostname: detect_hostname(),
         cpu_cores: std::thread::available_parallelism().ok().map(|n| n.get()),
         memory_gb,
         harnesses: Vec::new(),
-        protocol_version: Some(crate::federation::types::PROTOCOL_VERSION),
+        protocol_version: Some(crate::types::PROTOCOL_VERSION),
+        share_origin: None,
     }
 }
 
@@ -549,6 +555,50 @@ mod tests {
     use super::*;
     use crate::spiffe::{SpiffeSettings, SvidSourceSettings};
     use serde_json::json;
+
+    #[test]
+    fn companions_resolve_settings_without_the_worker_token_or_each_others_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let pki = dir.path().join("internal-pki");
+        crate::spiffe::internal_pki::ensure_dev_internal_pki(&pki, "dev", "chobits.local").unwrap();
+        std::fs::write(
+            &file,
+            json!({
+                "site": {
+                    "id":"dev",
+                    "internal": {
+                        "ca_cert_file": pki.join("ca.crt"),
+                        "workspace_cert": pki.join("workspace.crt"),
+                        "workspace_key": pki.join("workspace.key"),
+                        "share_cert": pki.join("share.crt"),
+                        "share_key": pki.join("missing.key")
+                    }
+                },
+                "worker": {"token_file": dir.path().join("missing-token")}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = Settings::load_with_override(Some(&file), |name| match name {
+            "CHOBITS_STUDIO_ORIGIN" => Some("http://127.0.0.1:8080".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(settings.site().is_err());
+        let ws = settings.workspace_site().unwrap();
+        use crate::spiffe::internal_pki::configured_internal_mtls;
+        let transport = crate::spiffe::SpiffeTransport::default();
+        configured_internal_mtls(&ws.internal, "dev", "workspace", &transport).unwrap();
+        assert!(configured_internal_mtls(&ws.internal, "other", "workspace", &transport).is_err());
+        let share = settings.share_site().unwrap();
+        assert!(configured_internal_mtls(&share.internal, "dev", "share", &transport).is_err());
+        assert_eq!(
+            ws.workspace.studio_origin.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(ws.workspace.studio_origin, share.share.studio_origin);
+    }
 
     #[test]
     fn file_and_env_resolve_to_a_stable_site_config() {
@@ -575,14 +625,10 @@ mod tests {
         let server = settings.site().unwrap();
         assert_eq!(server.listen_addr.port(), 0);
         assert_eq!(server.max_body_bytes, 1024);
-        let local = "127.0.0.1:54321".parse().unwrap();
-        let site =
-            crate::federation::SiteConfig::from_settings(&server, local, &Default::default());
-        assert_eq!(site.site_id, "from-env");
-        assert_eq!(site.endpoint, "http://127.0.0.1:54321");
-        assert_eq!(site.database_url, "dbname=test");
-        assert_eq!(site.worker_token.as_deref(), Some(""));
-        assert!(site.validate_worker_token().is_err());
+        assert_eq!(server.site_id, "from-env");
+        assert_eq!(server.database_url, "dbname=test");
+        assert_eq!(server.worker_token.as_deref(), Some(""));
+        assert!(server.validate_worker_token().is_err());
         assert!(!settings.directory().unwrap().require_read);
     }
 
@@ -642,7 +688,10 @@ mod tests {
         assert_eq!(mcp_servers[0].name, "one");
         let sandbox = settings.sandbox.mask_paths.as_ref().unwrap();
         assert_eq!(sandbox[1], Path::new("/run/with:colon"));
-        assert_eq!(settings.site().unwrap().database_url, "/var/lib/chobits/site.db");
+        assert_eq!(
+            settings.site().unwrap().database_url,
+            "/var/lib/chobits/site.db"
+        );
     }
 
     #[test]
@@ -741,11 +790,11 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let default_site = default_settings.site().unwrap();
+        let default_site = default_settings.share_site().unwrap();
         assert_eq!(default_site.site_id, "fs.example.org");
         assert_eq!(
             default_site.storage,
-            crate::federation::blobs::BlobStorageConfig::Fs {
+            crate::blobs::BlobStorageConfig::Fs {
                 root: dir.path().join("chobits").join("blobs"),
             }
         );
@@ -760,8 +809,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            s3_settings.site().unwrap().storage,
-            crate::federation::blobs::BlobStorageConfig::S3 {
+            s3_settings.share_site().unwrap().storage,
+            crate::blobs::BlobStorageConfig::S3 {
                 bucket: "chobits-blobs".into(),
                 root: Some("prod/".into()),
                 region: None,
@@ -778,7 +827,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert!(bad_settings.site().is_err());
+        assert!(bad_settings.share_site().is_err());
+        assert!(bad_settings.site().is_ok());
     }
 
     #[test]
@@ -787,7 +837,11 @@ mod tests {
         let xdg_cfg_dir = dir.path().join("xdg-cfg").join("chobits");
         std::fs::create_dir_all(&xdg_cfg_dir).unwrap();
         // Legacy config.toml is ignored
-        std::fs::write(xdg_cfg_dir.join("config.toml"), "[site]\nid = \"ignored\"\n").unwrap();
+        std::fs::write(
+            xdg_cfg_dir.join("config.toml"),
+            "[site]\nid = \"ignored\"\n",
+        )
+        .unwrap();
         std::fs::write(
             xdg_cfg_dir.join("config.json"),
             json!({
@@ -868,18 +922,34 @@ mod tests {
         assert!(bad_hop_settings.site().is_err());
 
         // Unknown fields and TOML inputs rejected (including removed legacy fallbacks)
-        assert!(parse_settings_str("[site]\nid = \"site-a\"\n", Some(Path::new("config.toml"))).is_err());
+        assert!(
+            parse_settings_str("[site]\nid = \"site-a\"\n", Some(Path::new("config.toml")))
+                .is_err()
+        );
         assert!(parse_settings_str(r#"{"federation":{"unknown_key":1}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"federation":{"workspaces_dir":"/tmp/x"}}"#, None).is_err());
-        assert!(parse_settings_str(r#"{"site":{"workers":{"workspaces_dir":"/tmp/x"}}}"#, None).is_err());
+        assert!(
+            parse_settings_str(r#"{"site":{"workers":{"workspaces_dir":"/tmp/x"}}}"#, None)
+                .is_err()
+        );
         assert!(parse_settings_str(r#"{"worker":{"accounts_dir":"/tmp/x"}}"#, None).is_err());
-        assert!(parse_settings_str(r#"{"worker":{"omp":{"session_dir":"/tmp/x"}}}"#, None).is_err());
+        assert!(
+            parse_settings_str(r#"{"worker":{"omp":{"session_dir":"/tmp/x"}}}"#, None).is_err()
+        );
         assert!(parse_settings_str(r#"{"federation":{"worker_token":"x"}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"token":"x"}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"managed":true}}}"#, None).is_err());
-        assert!(parse_settings_str(r#"{"site":{"workers":{"auto_discover":true}}}"#, None).is_err());
+        assert!(
+            parse_settings_str(r#"{"site":{"workers":{"auto_discover":true}}}"#, None).is_err()
+        );
         assert!(parse_settings_str(r#"{"site":{"admins":["alice@site-a"]}}"#, None).is_err());
-        assert!(parse_settings_str(r#"{"site":{"id":"site-a","workers":{"local_owners":{}}}}"#, None).is_err());
+        assert!(
+            parse_settings_str(
+                r#"{"site":{"id":"site-a","workers":{"local_owners":{}}}}"#,
+                None
+            )
+            .is_err()
+        );
 
         // Valid v2 config resolves all v2 fields
         let v2_json = json!({
@@ -1120,12 +1190,21 @@ mod tests {
             assert_eq!(site.state_dir, PathBuf::from("/var/lib/chobits"));
             assert_eq!(site.runtime_dir, PathBuf::from("/run/chobits"));
             let state_str = site.state_dir.to_string_lossy();
-            assert!(!state_str.contains("/.local"), "home={sys_home}: {state_str}");
-            assert!(!state_str.contains("/.config"), "home={sys_home}: {state_str}");
+            assert!(
+                !state_str.contains("/.local"),
+                "home={sys_home}: {state_str}"
+            );
+            assert!(
+                !state_str.contains("/.config"),
+                "home={sys_home}: {state_str}"
+            );
 
             let resolved = resolve_config_defaults_with(None, false, env);
             assert!(resolved.is_system, "home={sys_home}");
-            assert_eq!(resolved.config_path, PathBuf::from("/etc/chobits/config.json"));
+            assert_eq!(
+                resolved.config_path,
+                PathBuf::from("/etc/chobits/config.json")
+            );
             assert_eq!(resolved.state_dir, PathBuf::from("/var/lib/chobits"));
             assert_eq!(resolved.runtime_dir, PathBuf::from("/run/chobits"));
         }
@@ -1188,7 +1267,10 @@ mod tests {
             (k == "HOME").then(|| OsString::from("/home/svc"))
         });
         assert!(uid_defaults.is_system);
-        assert_eq!(uid_defaults.config_path, PathBuf::from("/etc/chobits/config.json"));
+        assert_eq!(
+            uid_defaults.config_path,
+            PathBuf::from("/etc/chobits/config.json")
+        );
         assert_eq!(uid_defaults.state_dir, PathBuf::from("/var/lib/chobits"));
         assert_eq!(uid_defaults.runtime_dir, PathBuf::from("/run/chobits"));
     }

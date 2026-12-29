@@ -1,7 +1,9 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Breadcrumb, BreadcrumbItem, Button } from '@carbon/react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent } from 'react';
+import { Breadcrumb, BreadcrumbItem, Button, InlineNotification, Modal, TextInput } from '@carbon/react';
 import { FastTabs } from '../../components/FastCarbon';
-import { ArrowUp, At, CollapseAll, Compare, Copy, DocumentAdd, Download, Edit, FolderAdd, FolderOpen, TrashCan, View, ViewOff } from '@carbon/icons-react';
+import { ArrowUp, At, CollapseAll, Compare, Copy, Download, Edit, FolderAdd, FolderOpen, TrashCan, Upload, View, ViewOff } from '@carbon/icons-react';
+import { ApiError, apiDownloadWorkspaceFile, apiUploadWorkspaceFile } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { LETTERS, markWords, type GitMark, type GitMarks, type GitStatus } from '../../files/git';
 import { fileIconName, iconUrl } from '../../files/icons';
@@ -11,41 +13,59 @@ import { buildWorkspaceListings, deriveWorkspaceGitRepos } from '../../files/wor
 import { useI18n, useSliceT } from '../../i18n';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import { STORE_MESSAGES } from '../../i18n/storeMessages';
+import { formatWorkspaceLink, sanitizeUploadBasename, validateWorkspaceUploadPath } from '../../lib/workspaceLink';
 import type { Thread, WorkspaceFile } from '../../types/models';
-import { copyToClipboard, downloadTextFile } from './editorUtils';
+import { copyToClipboard, downloadBlobFile, downloadTextFile } from './editorUtils';
 import { DRAGGED_PATHS, FileTree, menuAction, ToolBtn, type Choosing, type ContextMenuAction } from './FileTree';
 import { GitBranchPopover } from './GitBranchPopover';
 import { LineCounts } from './LineCounts';
 import { treeMeasures } from './fileTreeMeasures';
 import '../../styles/carbon-breadcrumb.scss';
+import '../../styles/carbon-modal.scss';
 import '../../styles/carbon-tabs.scss';
 import './editor.scss';
 
 export interface FileBrowserProps {
-
   thread: Thread; files: WorkspaceFile[]; activeFile: string | null;
   canTalk: boolean; fontSize: number; onZoom: (step: -1 | 0 | 1) => void;
   gitStatus?: GitStatus; marks?: GitMarks;
 }
 
+interface CollisionPrompt {
+  file: File;
+  collidedPath: string;
+  draftPath: string;
+  remaining: { file: File; destPath: string }[];
+  error?: string;
+}
+
 const EMPTY_FOLDERS: string[] = [];
 
-/** Carbon workspace FileBrowser with Breadcrumb, Files/Changes tabs, toolbar, GitBranchPopover, and virtualized FileTree. */
+/** Carbon workspace FileBrowser with Breadcrumb, Files/Changes tabs, toolbar, GitBranchPopover, create-only Upload, and virtualized FileTree. */
 export const FileBrowser = memo(function FileBrowser({
   thread, files, activeFile, canTalk, fontSize, onZoom, gitStatus: propGitStatus, marks: propMarks,
 }: FileBrowserProps) {
-  const { locale } = useI18n();
+  const { locale, tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
+  const tStore = useSliceT(STORE_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
+  const collisionInputId = useId();
   const s = useStudioSelector(
     (st) => ({
       load: st.workspaceLoad?.[thread.id],
+      backendConnected: st.backendConnected,
+      workspaceOrigin: st.workspaceOrigin,
+      workspaceReadiness: st.serviceReadiness?.workspace,
       theme: st.theme, extraFolders: st.foldersByThread[thread.id] ?? EMPTY_FOLDERS,
       repo: st.gitByThread[thread.id], slug: st.getThreadWorkspaceSlug(thread),
       revealFileRequest: st.revealFileRequest?.threadId === thread.id ? st.revealFileRequest : null,
     }),
     shallowEqual,
   );
+  const workspaceDisabled = s.workspaceOrigin === null || s.workspaceReadiness === 'disabled';
+  const workspaceUnavailable = !workspaceDisabled && s.workspaceReadiness === 'unavailable';
+  const canMutateWorkspace = canTalk && !workspaceDisabled;
   const actions = useStudioActions();
   const dark = s.theme === 'dark';
   const repoRoot = `/workspaces/${s.slug}`;
@@ -60,7 +80,13 @@ export const FileBrowser = memo(function FileBrowser({
   const [creating, setCreating] = useState<{ parent: string; folder: boolean } | undefined>(undefined);
   const [renaming, setRenaming] = useState<string | undefined>(undefined);
   const [dropTarget, setDropTarget] = useState<string | undefined>(undefined);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [failedUploads, setFailedUploads] = useState<{ file: File; destPath: string }[]>([]);
+  const [collision, setCollision] = useState<CollisionPrompt | null>(null);
   const dragged = useRef<string[] | undefined>(undefined);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadTargetDirRef = useRef<string>(repoRoot);
 
   useEffect(() => { setFolder(repoRoot); setCreating(undefined); setRenaming(undefined); setSelected(new Set()); }, [repoRoot]);
   useEffect(() => { if (activeFile) setFocused(join(repoRoot, activeFile)); }, [activeFile, repoRoot]);
@@ -133,18 +159,126 @@ export const FileBrowser = memo(function FileBrowser({
     } else { setSelected(new Set([path])); setAnchor(path); }
   };
 
-  const startCreating = useCallback((isDir: boolean, targetParent?: string) => {
+  const resolveSelectedDir = useCallback((targetParent?: string): string => {
+    if (targetParent) return targetParent;
+    const cur = focused && selected.has(focused) ? focused : [...selected][0];
+    const row = cur ? entryByPath.get(cur) : undefined;
+    return row ? (row.folder ? row.path : row.parent) : folder;
+  }, [entryByPath, focused, folder, selected]);
+
+  const startCreatingFolder = useCallback((targetParent?: string) => {
     if (!canTalk) return;
     setBrowserTab('files');
-    let target = targetParent;
-    if (!target) {
-      const cur = focused && selected.has(focused) ? focused : [...selected][0];
-      const row = cur ? entryByPath.get(cur) : undefined;
-      target = row ? (row.folder ? row.path : row.parent) : folder;
-    }
+    const target = resolveSelectedDir(targetParent);
     if (target !== folder) setOpenFolders((prev) => new Set([...prev, target]));
-    setRenaming(undefined); setCreating({ parent: target, folder: isDir });
-  }, [canTalk, entryByPath, focused, folder, selected]);
+    setRenaming(undefined); setCreating({ parent: target, folder: true });
+  }, [canTalk, folder, resolveSelectedDir]);
+
+  const uploadQueue = useCallback(async (items: { file: File; destPath: string }[]) => {
+    if (!canMutateWorkspace || items.length === 0) return;
+    setUploadError(null);
+    setFailedUploads([]);
+    setUploading(true);
+    let uploadedAny = false;
+    const failed: { file: File; destPath: string }[] = [];
+    try {
+      for (let i = 0; i < items.length; i += 1) {
+        const entry = items[i]!;
+        const validPath = validateWorkspaceUploadPath(entry.destPath);
+        if (!validPath) {
+          setUploadError(`${entry.destPath}: ${t('uploadInvalidPath')}`);
+          continue;
+        }
+        try {
+          await apiUploadWorkspaceFile(thread.id, validPath, entry.file);
+          uploadedAny = true;
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            if (uploadedAny) void actions.loadThreadWorkspace(thread.id, true);
+            setCollision({
+              file: entry.file,
+              collidedPath: validPath,
+              draftPath: validPath,
+              remaining: items.slice(i + 1),
+            });
+            return;
+          }
+          failed.push(entry);
+          setUploadError(formatServiceErrorMessage(err, locale));
+        }
+      }
+      if (failed.length > 0) setFailedUploads(failed);
+      if (uploadedAny) void actions.loadThreadWorkspace(thread.id, true);
+    } finally {
+      setUploading(false);
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+    }
+  }, [actions, canMutateWorkspace, locale, t, thread.id]);
+
+  const startUploadToFolder = useCallback((targetDir?: string) => {
+    if (!canTalk || uploading) return;
+    uploadTargetDirRef.current = resolveSelectedDir(targetDir);
+    uploadInputRef.current?.click();
+  }, [canTalk, resolveSelectedDir, uploading]);
+
+  const handleUploadFilesToDir = useCallback((targetDirAbs: string, fileList: FileList | File[]) => {
+    const relDir = relative(targetDirAbs, repoRoot) ?? '';
+    const queue = Array.from(fileList).map((file) => {
+      const safeName = sanitizeUploadBasename(file.name);
+      return { file, destPath: relDir ? `${relDir}/${safeName}` : safeName };
+    });
+    if (targetDirAbs !== folder) setOpenFolders((prev) => new Set([...prev, targetDirAbs]));
+    void uploadQueue(queue);
+  }, [folder, repoRoot, uploadQueue]);
+
+  const handleCollisionSubmit = async () => {
+    if (!collision || uploading) return;
+    const validPath = validateWorkspaceUploadPath(collision.draftPath);
+    if (!validPath) {
+      setCollision((prev) => (prev ? { ...prev, error: t('uploadInvalidPath') } : null));
+      return;
+    }
+    setUploading(true);
+    try {
+      await apiUploadWorkspaceFile(thread.id, validPath, collision.file);
+      const rest = collision.remaining;
+      setCollision(null);
+      void actions.loadThreadWorkspace(thread.id, true);
+      if (rest.length > 0) {
+        setUploading(false);
+        void uploadQueue(rest);
+        return;
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setCollision((prev) => (prev ? { ...prev, collidedPath: validPath, error: t('uploadCollisionTitle') } : null));
+      } else {
+        setCollision((prev) => (prev ? { ...prev, error: err instanceof Error ? err.message : String(err) } : null));
+      }
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleCollisionSkip = () => {
+    if (!collision) return;
+    const rest = collision.remaining;
+    setCollision(null);
+    if (rest.length > 0) void uploadQueue(rest);
+  };
+
+  const handleDownloadFile = useCallback(async (file: WorkspaceFile) => {
+    if (!s.backendConnected) {
+      downloadTextFile(basename(file.path), file.content);
+      return;
+    }
+    try {
+      const blob = await apiDownloadWorkspaceFile(thread.id, file.path);
+      downloadBlobFile(basename(file.path), blob);
+    } catch (err) {
+      setUploadError(formatServiceErrorMessage(err, locale));
+    }
+  }, [locale, s.backendConnected, thread.id]);
 
   const handleDelete = useCallback((pathsAbs: string[]) => {
     if (!canTalk || !pathsAbs.length) return;
@@ -153,10 +287,11 @@ export const FileBrowser = memo(function FileBrowser({
   }, [actions, canTalk, repoRoot, thread.id]);
 
   const handleCreate = (parentAbs: string, name: string, isDir: boolean): boolean => {
+    if (!isDir) { setCreating(undefined); return false; }
     const targetAbs = join(parentAbs, name);
     const relPath = canTalk ? relative(targetAbs, repoRoot) : undefined;
     if (!relPath) return false;
-    const ok = isDir ? actions.createWorkspaceFolder(thread.id, relPath) : actions.createWorkspaceFile(thread.id, relPath, '');
+    const ok = actions.createWorkspaceFolder(thread.id, relPath);
     setCreating(undefined);
     if (ok) { setSelected(new Set([targetAbs])); setFocused(targetAbs); }
     return true;
@@ -173,18 +308,24 @@ export const FileBrowser = memo(function FileBrowser({
   };
 
   const handleDrop = (intoAbs: string, e: DragEvent) => {
-    const raw = canTalk ? e.dataTransfer.getData(DRAGGED_PATHS) : '';
-    if (!raw) return;
-    dragged.current = undefined;
-    try {
-      for (const p of JSON.parse(raw) as string[]) {
-        if (parent(p) === intoAbs || within(intoAbs, p)) continue;
-        const fromRel = relative(p, repoRoot);
-        const toRel = relative(join(intoAbs, basename(p)), repoRoot);
-        if (fromRel && toRel) actions.renameWorkspaceEntry(thread.id, fromRel, toRel);
-      }
-      if (intoAbs !== folder) setOpenFolders((prev) => new Set([...prev, intoAbs]));
-    } catch { /* ignore invalid drag payload */ }
+    if (!canTalk) return;
+    const raw = e.dataTransfer.getData(DRAGGED_PATHS);
+    if (raw) {
+      dragged.current = undefined;
+      try {
+        for (const p of JSON.parse(raw) as string[]) {
+          if (parent(p) === intoAbs || within(intoAbs, p)) continue;
+          const fromRel = relative(p, repoRoot);
+          const toRel = relative(join(intoAbs, basename(p)), repoRoot);
+          if (fromRel && toRel) actions.renameWorkspaceEntry(thread.id, fromRel, toRel);
+        }
+        if (intoAbs !== folder) setOpenFolders((prev) => new Set([...prev, intoAbs]));
+      } catch { /* ignore invalid drag payload */ }
+      return;
+    }
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleUploadFilesToDir(intoAbs, e.dataTransfer.files);
+    }
   };
 
   const buildRowMenuActions = useCallback((pathsAbs: string[]): ContextMenuAction[] => {
@@ -198,29 +339,29 @@ export const FileBrowser = memo(function FileBrowser({
 
     if (single && !firstRow.folder && relPath) {
       list.push(menuAction('keep-open', t('ctxKeepOpen'), () => actions.openWorkspaceFile(thread.id, relPath, { preview: false }), FolderOpen));
-      if (mark && mark.kind !== 'ignored' && gitModel.getHeadText(relPath) !== undefined) {
+      if (mark && mark.kind !== 'ignored' && !singleFile?.isBinary && !singleFile?.tooLarge && gitModel.getHeadText(relPath) !== undefined) {
         list.push(menuAction('compare', t('ctxCompareChanges'), () => actions.openWorkspaceFile(thread.id, relPath, { preview: false, compare: true }), Compare));
       }
     }
     if (single && firstRow.folder && canTalk) {
       list.push(
-        menuAction('new-file', t('newFileBtn'), () => startCreating(false, firstRow.path), DocumentAdd),
-        menuAction('new-folder', t('newFolderBtn'), () => startCreating(true, firstRow.path), FolderAdd),
+        menuAction('upload-here', t('ctxUploadHere'), () => startUploadToFolder(firstRow.path), Upload),
+        menuAction('new-folder', t('newFolderBtn'), () => startCreatingFolder(firstRow.path), FolderAdd),
       );
     }
-    if (single && relPath && canTalk) list.push(menuAction('mention', t('ctxMention'), () => actions.insertTextIntoComposer(thread.id, `chobits-file://${relPath} `), At));
+    if (single && relPath && canTalk) list.push(menuAction('mention', t('ctxMention'), () => actions.insertTextIntoComposer(thread.id, `${formatWorkspaceLink(relPath)} `), At));
     let div = list.length > 0;
     if (single && canTalk) { list.push(menuAction('rename', t('ctxRename'), () => { setCreating(undefined); setRenaming(firstRow.path); }, Edit, { hasDivider: div })); div = false; }
     if (relPath) { list.push(menuAction('copy-path', t('ctxCopyPath'), () => void copyToClipboard(relPath), Copy, { hasDivider: div })); div = false; }
-    if (singleFile) list.push(menuAction('download', t('ctxDownload'), () => downloadTextFile(basename(singleFile.path), singleFile.content), Download, { hasDivider: div }));
+    if (singleFile) list.push(menuAction('download', t('ctxDownload'), () => void handleDownloadFile(singleFile), Download, { hasDivider: div }));
     if (canTalk) list.push(menuAction('delete', t('ctxDelete'), () => handleDelete(pathsAbs), TrashCan, { danger: true, hasDivider: list.length > 0 }));
     return list;
-  }, [actions, canTalk, entryByPath, fileByPath, gitModel, handleDelete, marks, repoRoot, startCreating, t, thread.id]);
+  }, [actions, canTalk, entryByPath, fileByPath, gitModel, handleDelete, handleDownloadFile, marks, repoRoot, startCreatingFolder, startUploadToFolder, t, thread.id]);
 
   const buildRootMenuActions = (): ContextMenuAction[] =>
     canTalk ? [
-      menuAction('root-new-file', t('newFileBtn'), () => startCreating(false, folder), DocumentAdd),
-      menuAction('root-new-folder', t('newFolderBtn'), () => startCreating(true, folder), FolderAdd),
+      menuAction('root-upload', t('ctxUploadHere'), () => startUploadToFolder(folder), Upload),
+      menuAction('root-new-folder', t('newFolderBtn'), () => startCreatingFolder(folder), FolderAdd),
     ] : [];
 
   const { style: listMeasures } = treeMeasures(fontSize, false);
@@ -228,11 +369,44 @@ export const FileBrowser = memo(function FileBrowser({
 
   return (
     <aside className="cb-file-browser" aria-label={t('browseWorkdirTitle')}>
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        hidden
+        aria-hidden="true"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            handleUploadFilesToDir(uploadTargetDirRef.current, e.target.files);
+          }
+        }}
+      />
+      {workspaceDisabled && (
+        <div className="cb-workspace-notice" data-testid="workspace-disabled-notice">
+          <InlineNotification kind="info" lowContrast hideCloseButton title={tStore('serviceDisabledWorkspace')} subtitle={tStore('workspaceDisabledError')} />
+        </div>
+      )}
+      {workspaceUnavailable && !s.load?.error && (
+        <div className="cb-workspace-notice" data-testid="workspace-unavailable-notice">
+          <InlineNotification kind="warning" lowContrast hideCloseButton title={tStore('serviceDegradedWorkspace')} subtitle={tStore('workspaceUnavailableError')} />
+          <Button size="sm" kind="tertiary" onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>{git('retry')}</Button>
+        </div>
+      )}
       {s.load?.pending && <p className="cb-workspace-notice" role="status">{git('loading')}</p>}
-      {s.load?.error && <div className="cb-workspace-notice">
+      {s.load?.error && !workspaceDisabled && <div className="cb-workspace-notice">
         <p role="alert">{git('failed')} · {s.load.error}</p>
         <Button size="sm" kind="tertiary" onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>{git('retry')}</Button>
       </div>}
+      {uploadError && (
+        <div className="cb-workspace-notice" data-testid="workspace-upload-error">
+          <InlineNotification kind="error" lowContrast title={uploadError} onCloseButtonClick={() => { setUploadError(null); setFailedUploads([]); }} />
+          {failedUploads.length > 0 && (
+            <Button size="sm" kind="tertiary" disabled={uploading} onClick={() => void uploadQueue(failedUploads)}>
+              {tStore('retryUploadBtn')}
+            </Button>
+          )}
+        </div>
+      )}
       <div className="cb-path-bar">
         {folder !== repoRoot && <ToolBtn icon={ArrowUp} label={t('goParentFolder')} onClick={() => go(parent(folder))} />}
         <Breadcrumb noTrailingSlash aria-label={t('browseWorkdirTitle')}>
@@ -262,7 +436,12 @@ export const FileBrowser = memo(function FileBrowser({
       <div className="cb-file-toolbar" role="toolbar" aria-label={t('filesTabFiles')}>
         {browserTab === 'files' && (
           <>
-            {canTalk && <><ToolBtn icon={DocumentAdd} label={t('newFileBtn')} onClick={() => startCreating(false)} /><ToolBtn icon={FolderAdd} label={t('newFolderBtn')} onClick={() => startCreating(true)} /></>}
+            {canMutateWorkspace && (
+              <>
+                <ToolBtn icon={Upload} label={t('uploadToFolderBtn')} disabled={uploading} onClick={() => startUploadToFolder()} />
+                <ToolBtn icon={FolderAdd} label={t('newFolderBtn')} onClick={() => startCreatingFolder()} />
+              </>
+            )}
             <ToolBtn icon={showHidden ? ViewOff : View} label={showHidden ? t('hideHiddenFiles') : t('showHiddenFiles')} isSelected={showHidden} onClick={() => setShowHidden((p) => !p)} />
             <ToolBtn icon={CollapseAll} label={t('collapseFolders')} disabled={shownOpenCount <= 0} onClick={() => setOpenFolders(new Set())} />
           </>
@@ -327,6 +506,33 @@ export const FileBrowser = memo(function FileBrowser({
             <p className="cb-empty-folder">{t('gitCleanState')}</p>
           )}
         </div>
+      )}
+
+      {collision && (
+        <Modal
+          open
+          size="sm"
+          modalHeading={t('uploadCollisionTitle')}
+          primaryButtonText={t('uploadRetryBtn')}
+          secondaryButtonText={t('uploadSkipBtn')}
+          primaryButtonDisabled={uploading || !validateWorkspaceUploadPath(collision.draftPath)}
+          shouldSubmitOnEnter
+          onRequestClose={handleCollisionSkip}
+          onSecondarySubmit={handleCollisionSkip}
+          onRequestSubmit={() => void handleCollisionSubmit()}
+        >
+          <p className="cb-modal-desc">{t('uploadCollisionDesc', { path: collision.collidedPath })}</p>
+          <TextInput
+            data-modal-primary-focus
+            id={collisionInputId}
+            labelText={t('uploadDestPathLabel')}
+            value={collision.draftPath}
+            invalid={Boolean(collision.error)}
+            invalidText={collision.error}
+            onChange={(e) => setCollision((prev) => (prev ? { ...prev, draftPath: e.target.value, error: undefined } : null))}
+          />
+          <Button kind="ghost" size="sm" onClick={() => setCollision(null)}>{tc('cancel')}</Button>
+        </Modal>
       )}
     </aside>
   );

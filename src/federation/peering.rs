@@ -21,7 +21,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
-use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 use uuid::Uuid;
@@ -165,96 +164,7 @@ fn pattern_matches_wildcard(value: &str, pattern: &str) -> bool {
     }
 }
 
-/// Validate a peer endpoint URL per §3.1:
-/// Must be an `https://` origin without userinfo, path, query, fragment, link-local IP
-/// (`169.254.0.0/16` / `fe80::/10`), or loopback IP (unless `allow_loopback == true`).
-pub fn validate_peer_endpoint_url(endpoint: &str, allow_loopback: bool) -> FedResult<String> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Err(FedError::BadRequest("Peer endpoint must not be empty".into()));
-    }
-    let url = reqwest::Url::parse(trimmed)
-        .map_err(|e| FedError::BadRequest(format!("Invalid peer endpoint URL '{trimmed}': {e}")))?;
-    if url.scheme() != "https" {
-        return Err(FedError::BadRequest(format!(
-            "Peer endpoint '{trimmed}' must use https:// scheme"
-        )));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(FedError::BadRequest(format!(
-            "Peer endpoint '{trimmed}' must not contain userinfo"
-        )));
-    }
-    if url.path() != "/" && !url.path().is_empty() {
-        return Err(FedError::BadRequest(format!(
-            "Peer endpoint '{trimmed}' must be an origin without a path"
-        )));
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(FedError::BadRequest(format!(
-            "Peer endpoint '{trimmed}' must not contain query or fragment"
-        )));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| FedError::BadRequest(format!("Peer endpoint '{trimmed}' missing host")))?;
-    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-
-    let check_ip = |ip: IpAddr| -> FedResult<()> {
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
-                    return Err(FedError::BadRequest(format!(
-                        "Peer endpoint host '{host}' uses forbidden IP range"
-                    )));
-                }
-                if v4.is_loopback() && !allow_loopback {
-                    return Err(FedError::BadRequest(format!(
-                        "Loopback peer endpoint '{trimmed}' is disabled (set allow_loopback_peers = true to enable)"
-                    )));
-                }
-            }
-            IpAddr::V6(v6) => {
-                if (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified() || v6.is_multicast() {
-                    return Err(FedError::BadRequest(format!(
-                        "Peer endpoint host '{host}' uses forbidden IPv6 range"
-                    )));
-                }
-                if v6.is_loopback() && !allow_loopback {
-                    return Err(FedError::BadRequest(format!(
-                        "Loopback peer endpoint '{trimmed}' is disabled (set allow_loopback_peers = true to enable)"
-                    )));
-                }
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    if mapped.is_link_local() || mapped.is_unspecified() || mapped.is_multicast() {
-                        return Err(FedError::BadRequest(format!(
-                            "Peer endpoint host '{host}' uses forbidden IPv4-mapped range"
-                        )));
-                    }
-                    if mapped.is_loopback() && !allow_loopback {
-                        return Err(FedError::BadRequest(format!(
-                            "Loopback peer endpoint '{trimmed}' is disabled"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-
-    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-        check_ip(ip)?;
-    } else {
-        let lower = host_unbracketed.to_ascii_lowercase();
-        if (lower == "localhost" || lower.ends_with(".localhost")) && !allow_loopback {
-            return Err(FedError::BadRequest(format!(
-                "Loopback peer endpoint '{trimmed}' is disabled (set allow_loopback_peers = true to enable)"
-            )));
-        }
-    }
-
-    Ok(trimmed.trim_end_matches('/').to_owned())
-}
+pub use chobits_protocol::validate_peer_endpoint_url;
 
 /// Evaluate a single `AgentPolicyRule` against `(caller, invoked_by, sponsored_by)` per §3.3.
 pub fn evaluate_policy_rule(
@@ -2002,14 +1912,22 @@ impl FederationEngine {
     ) -> FedResult<PeerRequestRecord> {
         let raw_str = std::str::from_utf8(raw_body)
             .map_err(|_| FedError::BadRequest("Pair payload must be valid UTF-8".into()))?;
-        let signed: SignedPeerPair = serde_json::from_str(raw_str)
+        let raw_val: Value = serde_json::from_str(raw_str)
             .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPair JSON: {e}")))?;
         let raw_payload = extract_raw_json_member(raw_str, "payload")
             .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPair payload JSON: {e}")))?
             .ok_or_else(|| FedError::BadRequest("Missing 'payload' member in SignedPeerPair".into()))?;
-        verify_signed_peer_pair_verbatim(&raw_payload, &signed.signature_b64)
+        let sig_b64 = raw_val
+            .get("signature_b64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FedError::BadRequest("Missing 'signature_b64' in SignedPeerPair".into()))?
+            .to_owned();
+        verify_signed_peer_pair_verbatim(&raw_payload, &sig_b64)
             .map_err(|e| FedError::Forbidden(format!("PeerPair PoP verification failed: {e}")))?;
-        self.receive_peer_pair_request(signed, peer_site, peer_spiffe, peer_trust_domain)
+
+        let signed: SignedPeerPair = serde_json::from_value(raw_val)
+            .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPair JSON: {e}")))?;
+        self.receive_peer_pair_request_verified(signed, peer_site, peer_spiffe, peer_trust_domain, true)
             .await
     }
 
@@ -2025,8 +1943,23 @@ impl FederationEngine {
         peer_spiffe: Option<&str>,
         peer_trust_domain: Option<&str>,
     ) -> FedResult<PeerRequestRecord> {
-        verify_signed_peer_pair(&signed)
-            .map_err(|e| FedError::Forbidden(format!("PeerPair PoP verification failed: {e}")))?;
+        self.receive_peer_pair_request_verified(signed, peer_site, peer_spiffe, peer_trust_domain, false)
+            .await
+    }
+
+    async fn receive_peer_pair_request_verified(
+        &self,
+        signed: SignedPeerPair,
+        peer_site: Option<&str>,
+        peer_spiffe: Option<&str>,
+        peer_trust_domain: Option<&str>,
+        already_verified_verbatim: bool,
+    ) -> FedResult<PeerRequestRecord> {
+        if !already_verified_verbatim {
+            verify_signed_peer_pair(&signed).map_err(|e| {
+                FedError::Forbidden(format!("PeerPair PoP verification failed: {e}"))
+            })?;
+        }
 
         let payload = signed.payload;
         let peer_site_id = payload.site_id.trim().to_owned();
@@ -2076,6 +2009,9 @@ impl FederationEngine {
 
         let uuid_str = payload.site_uuid.to_string();
         let nonce_str = payload.pair_nonce.to_string();
+        if let Some(origin) = &payload.features.share_origin {
+            validate_peer_endpoint_url(origin, self.config.allow_loopback_peers)?;
+        }
         let features_json = to_json(&payload.features)?;
         let mut tx = self.db.begin_write().await?;
         let now = Utc::now();
@@ -2841,6 +2777,9 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         entry: &SiteDirectoryEntry,
     ) -> FedResult<()> {
+        if let Some(origin) = &entry.features.share_origin {
+            validate_peer_endpoint_url(origin, self.config.allow_loopback_peers)?;
+        }
         let features_str = to_json(&entry.features)?;
         let refreshed_ms = dt_to_ms(entry.refreshed_at);
         let uuid_str = entry.site_uuid.map(|u| u.to_string());
@@ -2961,14 +2900,14 @@ mod tests {
         let spiffe_svid = if with_spiffe {
             let ca_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
             let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-            let snap = crate::spiffe::test_support::make_test_ca_and_svid(
+            let snap = crate::spiffe::internal_pki::make_ca_and_svid_materials(
                 &ca_key,
                 "chobits-test-ca",
                 &leaf_key,
                 &format!("spiffe://chobits.test/site/{site_id}"),
                 1,
             );
-            Some(crate::spiffe::SpiffeSvidSource::from_snapshot(snap))
+            Some(crate::spiffe::SpiffeSvidSource::from_snapshot(snap.snapshot))
         } else {
             None
         };
@@ -2981,7 +2920,7 @@ mod tests {
             .spiffe_svid(spiffe_svid)
             .worker_token(Some("test-worker-token".into()))
             .build();
-        FederationEngine::open(cfg).await.unwrap()
+        crate::test_services::open(cfg).await.unwrap()
     }
 
     #[tokio::test]

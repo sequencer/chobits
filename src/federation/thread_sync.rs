@@ -6,11 +6,12 @@
 //! remote worker catalogs, agent provisioning, and thread-scoped streaming blob fetches.
 
 use crate::federation::FederationEngine;
-use crate::federation::blobs::{BLOB_STREAM_CHUNK_BYTES, BlobStore};
+use crate::federation::blobs::validate_digest;
 use crate::federation::crypto::{
     canonical_hash, extract_raw_json_member, sha256_hex, verify_signed_thread_op_verbatim,
 };
 use crate::federation::db::{dt_to_ms, parse_json, parse_uuid, to_json};
+use crate::federation::service_boundaries::{SharePeerFetchReq, ShareService};
 use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, AttachmentManifest, FedError, FedResult,
@@ -19,11 +20,10 @@ use crate::federation::types::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
 use std::str::FromStr;
-use tokio::io::AsyncWriteExt;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const DELTA_PAGE_LIMIT: i64 = 200;
@@ -32,33 +32,26 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-/// RAII temp file under `<staging_root>/peer-fetch/<uuid>` deleted on drop unless promoted/cleaned.
-struct TempStageFile {
-    path: std::path::PathBuf,
+enum PeerOpLookup {
+    Missing,
+    Pending(SignedThreadReceipt),
+    Terminal(SignedThreadReceipt),
 }
 
-impl TempStageFile {
-    fn new(staging_root: &std::path::Path) -> FedResult<Self> {
-        let dir = staging_root.join("peer-fetch");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let _ = std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir);
-        }
-        #[cfg(not(unix))]
-        let _ = std::fs::create_dir_all(&dir);
-        Ok(Self {
-            path: dir.join(format!("{}.part", Uuid::new_v4().hyphenated())),
-        })
-    }
-}
-
-impl Drop for TempStageFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+fn is_deferrable_blob_fetch_error(err: &FedError) -> bool {
+    match err {
+        FedError::Unavailable(_) | FedError::UnavailableWithDetails { .. } => true,
+        FedError::BadRequest(_)
+        | FedError::BadRequestWithDetails { .. }
+        | FedError::Unauthorized(_)
+        | FedError::UnauthorizedWithDetails { .. }
+        | FedError::Forbidden(_)
+        | FedError::ForbiddenWithDetails { .. }
+        | FedError::NotFound(_)
+        | FedError::Gone(_)
+        | FedError::Conflict { .. }
+        | FedError::PayloadTooLarge(_) => false,
+        FedError::Internal(_) => true,
     }
 }
 
@@ -316,6 +309,8 @@ impl FederationEngine {
     }
 
     /// Sign a `ThreadReceiptPayload` and optionally persist `(origin_site, operation_id)` idempotency.
+    /// When settling a previously `'pending'` operation, atomically replaces the pending receipt with
+    /// the terminal receipt and clears `pending_op_json` while keeping already-terminal rows immutable.
     pub(crate) async fn commit_and_sign_receipt_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -339,8 +334,16 @@ impl FederationEngine {
         })?;
         if store_idempotency {
             sqlx::query(
-                "INSERT INTO peer_operations (site_id, origin_site, operation_id, request_hash, status, revision, receipt_json, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                "INSERT INTO peer_operations (
+                    site_id, origin_site, operation_id, request_hash, status,
+                    revision, receipt_json, pending_op_json, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8)
+                 ON CONFLICT (site_id, origin_site, operation_id) DO UPDATE SET
+                    status = excluded.status,
+                    revision = excluded.revision,
+                    receipt_json = excluded.receipt_json,
+                    pending_op_json = NULL
+                 WHERE peer_operations.status = 'pending'",
             )
             .bind(self.site_id())
             .bind(origin_site)
@@ -356,17 +359,17 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// Look up an existing `(origin_site, operation_id)` idempotency outcome.
-    /// Returns 409 if the same `operation_id` is reused with a different `request_hash`.
-    pub(crate) async fn check_peer_idempotency_tx(
+    /// Look up an existing `(origin_site, operation_id)` row, distinguishing pending vs terminal
+    /// receipts and rejecting payload hash mismatches with `409 idempotency_conflict`.
+    async fn lookup_peer_operation_tx(
         &self,
         tx: &mut SqliteConnection,
         origin_site: &str,
         operation_id: Uuid,
         request_hash: &str,
-    ) -> FedResult<Option<SignedThreadReceipt>> {
+    ) -> FedResult<PeerOpLookup> {
         let row = sqlx::query(
-            "SELECT request_hash, receipt_json FROM peer_operations
+            "SELECT request_hash, status, receipt_json FROM peer_operations
              WHERE site_id = $1 AND origin_site = $2 AND operation_id = $3",
         )
         .bind(self.site_id())
@@ -376,7 +379,7 @@ impl FederationEngine {
         .await?;
 
         let Some(row) = row else {
-            return Ok(None);
+            return Ok(PeerOpLookup::Missing);
         };
         let stored_hash: String = row.try_get("request_hash")?;
         if stored_hash != request_hash {
@@ -387,10 +390,184 @@ impl FederationEngine {
                 None,
             ));
         }
+        let status: String = row.try_get("status")?;
         let receipt_json: String = row.try_get("receipt_json")?;
         let receipt: SignedThreadReceipt = serde_json::from_str(&receipt_json)
             .map_err(|e| FedError::Internal(anyhow::anyhow!("Corrupt stored receipt: {e}")))?;
-        Ok(Some(receipt))
+        if status == "pending" {
+            Ok(PeerOpLookup::Pending(receipt))
+        } else {
+            Ok(PeerOpLookup::Terminal(receipt))
+        }
+    }
+
+    /// Look up an existing terminal `(origin_site, operation_id)` idempotency outcome.
+    /// Returns 409 if the same `operation_id` is reused with a different `request_hash`.
+    /// Returns `Ok(None)` for `'pending'` rows so callers may retry settling them.
+    pub(crate) async fn check_peer_idempotency_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        origin_site: &str,
+        operation_id: Uuid,
+        request_hash: &str,
+    ) -> FedResult<Option<SignedThreadReceipt>> {
+        match self
+            .lookup_peer_operation_tx(tx, origin_site, operation_id, request_hash)
+            .await?
+        {
+            PeerOpLookup::Terminal(receipt) => Ok(Some(receipt)),
+            PeerOpLookup::Pending(_) | PeerOpLookup::Missing => Ok(None),
+        }
+    }
+
+    /// Atomically persist a `'pending'` peer operation receipt, its recoverable `pending_op_json`,
+    /// and `blob_pending_holds` for any digests already materialized locally for this `operation_id`.
+    async fn persist_pending_peer_submit(
+        &self,
+        op: &ThreadOpPayload,
+        req_hash: &str,
+        held_shas: &[String],
+        reason: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        let op_json = to_json(op)?;
+        let op_id_str = op.operation_id.hyphenated().to_string();
+        let now_ms = dt_to_ms(Utc::now());
+        let mut tx = self.db.begin_write().await?;
+        match self
+            .lookup_peer_operation_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+            .await?
+        {
+            PeerOpLookup::Terminal(cached) => return Ok(cached),
+            PeerOpLookup::Pending(existing) => {
+                for sha in held_shas {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO blob_pending_holds (
+                            site_id, operation_id, home_site, thread_id, sha256, created_at
+                         ) VALUES ($1, $2, $3, $4, $5, $6)",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op_id_str)
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(sha)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE peer_operations
+                     SET pending_op_json = COALESCE(pending_op_json, $4)
+                     WHERE site_id = $1 AND origin_site = $2 AND operation_id = $3 AND status = 'pending'",
+                )
+                .bind(self.site_id())
+                .bind(&op.origin_site)
+                .bind(&op_id_str)
+                .bind(&op_json)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(existing);
+            }
+            PeerOpLookup::Missing => {}
+        }
+
+        let receipt = self.identity.sign_thread_receipt(ThreadReceiptPayload {
+            version: PROTOCOL_VERSION,
+            operation_id: op.operation_id,
+            origin_site: self.site_id().to_owned(),
+            destination_site: op.origin_site.clone(),
+            request_hash: req_hash.to_owned(),
+            status: "pending".to_owned(),
+            revision: None,
+            result: json!({
+                "committed_seq": null,
+                "reason": reason,
+            }),
+        })?;
+
+        sqlx::query(
+            "INSERT INTO peer_operations (
+                site_id, origin_site, operation_id, request_hash, status,
+                revision, receipt_json, pending_op_json, created_at
+             ) VALUES ($1, $2, $3, $4, 'pending', NULL, $5, $6, $7)",
+        )
+        .bind(self.site_id())
+        .bind(&op.origin_site)
+        .bind(&op_id_str)
+        .bind(req_hash)
+        .bind(to_json(&receipt)?)
+        .bind(&op_json)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        for sha in held_shas {
+            sqlx::query(
+                "INSERT OR IGNORE INTO blob_pending_holds (
+                    site_id, operation_id, home_site, thread_id, sha256, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(self.site_id())
+            .bind(&op_id_str)
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(sha)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    async fn settle_pending_peer_op_rejected_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        origin_site: &str,
+        operation_id: Uuid,
+        req_hash: &str,
+        reason: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        let op_id_str = operation_id.hyphenated().to_string();
+        sqlx::query(
+            "DELETE FROM blob_pending_holds WHERE site_id = $1 AND operation_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(&op_id_str)
+        .execute(&mut *tx)
+        .await?;
+        self.commit_and_sign_receipt_tx(
+            tx,
+            origin_site,
+            operation_id,
+            req_hash,
+            "rejected",
+            None,
+            json!({ "error": reason }),
+            true,
+        )
+        .await
+    }
+
+    async fn settle_pending_peer_op_rejected(
+        &self,
+        origin_site: &str,
+        operation_id: Uuid,
+        req_hash: &str,
+        reason: &str,
+    ) -> FedResult<SignedThreadReceipt> {
+        let mut tx = self.db.begin_write().await?;
+        if let PeerOpLookup::Terminal(cached) = self
+            .lookup_peer_operation_tx(&mut *tx, origin_site, operation_id, req_hash)
+            .await?
+        {
+            return Ok(cached);
+        }
+        let receipt = self
+            .settle_pending_peer_op_rejected_tx(&mut *tx, origin_site, operation_id, req_hash, reason)
+            .await?;
+        tx.commit().await?;
+        Ok(receipt)
     }
 
     /// Append a contiguous revision to `thread_revisions`, advance `threads.current_revision`,
@@ -643,7 +820,7 @@ impl FederationEngine {
     ) -> FedResult<Value> {
         let trow = sqlx::query(
             "SELECT local_id, iid, project_id, title, status, creator, labels_json,
-                    current_seq, current_revision, summary_agent, summary,
+                    current_seq, current_revision, summary_agent, summary_author, summary,
                     summary_updated_at, summary_revision, summary_post_seq, created_at, updated_at
              FROM threads
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
@@ -667,6 +844,7 @@ impl FederationEngine {
             "current_seq": trow.try_get::<i64, _>("current_seq")?,
             "current_revision": revision,
             "summary_agent": trow.try_get::<Option<String>, _>("summary_agent")?,
+            "summary_author": trow.try_get::<Option<String>, _>("summary_author")?,
             "summary": trow.try_get::<String, _>("summary")?,
             "summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
             "summary_revision": trow.try_get::<i64, _>("summary_revision")?,
@@ -896,6 +1074,7 @@ impl FederationEngine {
                     .unwrap_or_else(|| "[]".into());
                 let current_seq = v.get("current_seq").and_then(Value::as_i64).unwrap_or(0);
                 let summary_agent = v.get("summary_agent").and_then(Value::as_str);
+                let summary_author = v.get("summary_author").and_then(Value::as_str);
                 let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
                 let summary_updated_at = v.get("summary_updated_at").and_then(Value::as_str);
                 let summary_revision = v.get("summary_revision").and_then(Value::as_i64).unwrap_or(0);
@@ -910,7 +1089,7 @@ impl FederationEngine {
                 sqlx::query(
                     "UPDATE threads
                      SET title = $2, status = $3, labels_json = $4, current_seq = MAX(current_seq, $5),
-                         summary_agent = $6, summary = $7, summary_updated_at = $8,
+                         summary_agent = $6, summary_author = $14, summary = $7, summary_updated_at = $8,
                          summary_revision = $9, summary_post_seq = $10,
                          created_at = $11, updated_at = $12,
                          last_synced_at = $13
@@ -929,6 +1108,7 @@ impl FederationEngine {
                 .bind(created_at)
                 .bind(updated_at)
                 .bind(&now)
+                .bind(summary_author)
                 .execute(&mut *tx)
                 .await?;
                 if status == "closed" {
@@ -3203,45 +3383,26 @@ impl FederationEngine {
             .unwrap_or("running");
         let summary = op.body.get("summary").and_then(Value::as_str).unwrap_or("");
         let final_text = op.body.get("final_text").and_then(Value::as_str).unwrap_or("");
-        let attachments: Vec<AttachmentManifest> = op
-            .body
-            .get("attachments")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
-        if is_final && status == "completed" && !attachments.is_empty() {
-            Self::reject_raw_secret_uris(final_text)?;
-            // Fetch/verify attachments NOT yet published in this thread outside write lock (Finding 21).
-            for att in &attachments {
-                let sha = att.sha256.trim().to_ascii_lowercase();
-                let published_here: Option<i64> = sqlx::query_scalar(
-                    "SELECT 1 FROM blob_post_refs
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4 LIMIT 1",
-                )
-                .bind(self.site_id())
-                .bind(&op.thread.home_site)
-                .bind(&op.thread.thread_id)
-                .bind(&sha)
-                .fetch_optional(self.db.pool())
-                .await?;
-                if published_here.is_none() {
-                    self.fetch_blob_from_peer_for_thread(
-                        &op.origin_site,
-                        &op.thread,
-                        Some(op.operation_id),
-                        &sha,
-                        att.size_bytes,
-                        Some(&att.media_type),
-                    )
-                    .await?;
+        if let Some(raw_atts) = op.body.get("attachments")
+            && !raw_atts.is_null()
+        {
+            match raw_atts.as_array() {
+                Some(arr) if arr.is_empty() => {}
+                _ => {
+                    return Err(FedError::BadRequest(
+                        "Terminal run updates must be text-only; publish attachments via explicit post"
+                            .into(),
+                    ));
                 }
             }
+        }
+        if is_final && status == "completed" {
+            Self::reject_raw_secret_uris(final_text)?;
         }
 
         let outcome_hash = if is_final {
             Some(sha256_hex(
-                format!("{status}|{final_text}|{summary}|{}", to_json(&attachments)?).as_bytes(),
+                format!("{status}|{final_text}|{summary}|[]").as_bytes(),
             ))
         } else {
             None
@@ -3597,7 +3758,7 @@ impl FederationEngine {
                 .await?;
             } else {
                 let trimmed = final_text.trim();
-                let is_silent = (trimmed.is_empty() || trimmed == "[NO_REPLY]") && attachments.is_empty();
+                let is_silent = trimmed.is_empty() || trimmed == "[NO_REPLY]";
                 if is_silent {
                     pub_status = Some("silent");
                     sqlx::query(
@@ -3625,7 +3786,7 @@ impl FederationEngine {
                             &author,
                             trigger_seq,
                             final_text,
-                            &attachments,
+                            &[],
                             Some(wake_id_str),
                             (hop_depth + 1) as u32,
                             false,
@@ -3802,7 +3963,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/submit` (member site -> home) (Findings 10, 15, 16, 21, 22).
+    /// `POST /fed/v1/peer/threads/submit` (member site -> home) (Findings 10, 15, 16, 21, 22; `server-spec.md` §4.4).
     pub async fn handle_peer_thread_submit(
         &self,
         op: ThreadOpPayload,
@@ -3819,7 +3980,106 @@ impl FederationEngine {
             .membership_id
             .ok_or_else(|| FedError::BadRequest("Submit requires membership_id".into()))?;
 
-        // Pre-fetch/verify attachments NOT yet published in this thread outside write lock (Finding 10, 21).
+        // 1. Replay-before-fetch & pre-fetch authority check (`server-spec.md` §4.4).
+        // Never fetch missing attachment bytes for an already-terminal replay or an unauthorized/revoked sender.
+        let was_pending: bool;
+        {
+            let mut conn = self.db.pool().acquire().await?;
+            match self
+                .lookup_peer_operation_tx(&mut conn, &op.origin_site, op.operation_id, req_hash)
+                .await?
+            {
+                PeerOpLookup::Terminal(cached) => return Ok(cached),
+                PeerOpLookup::Pending(_) => was_pending = true,
+                PeerOpLookup::Missing => was_pending = false,
+            }
+
+            let thread_status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM threads
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(tstatus) = thread_status else {
+                drop(conn);
+                if was_pending {
+                    return self
+                        .settle_pending_peer_op_rejected(
+                            &op.origin_site,
+                            op.operation_id,
+                            req_hash,
+                            "Thread no longer exists",
+                        )
+                        .await;
+                }
+                return Err(FedError::NotFound(format!(
+                    "Thread {} not found",
+                    op.thread
+                )));
+            };
+
+            let role = match self
+                .require_active_membership_tx(&mut conn, &op.thread, membership_id, actor)
+                .await
+            {
+                Ok(role) => role,
+                Err(err) => {
+                    drop(conn);
+                    if was_pending {
+                        return self
+                            .settle_pending_peer_op_rejected(
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                &err.to_string(),
+                            )
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if op.kind == "post" {
+                if !role.can_talk() {
+                    drop(conn);
+                    if was_pending {
+                        return self
+                            .settle_pending_peer_op_rejected(
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                "Insufficient role to post",
+                            )
+                            .await;
+                    }
+                    return Err(FedError::Forbidden("Insufficient role to post".into()));
+                }
+                if tstatus != "open" {
+                    drop(conn);
+                    if was_pending {
+                        return self
+                            .settle_pending_peer_op_rejected(
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                "Thread is closed",
+                            )
+                            .await;
+                    }
+                    return Err(FedError::with_code(
+                        409,
+                        "thread_closed",
+                        "Thread is closed",
+                        None,
+                    ));
+                }
+            }
+        }
+
+        // 2. Fetch/verify missing attachments NOT yet published in this thread outside the write lock (Finding 10, 21).
         let mut attachments: Vec<AttachmentManifest> = Vec::new();
         if op.kind == "post" {
             let text = op.body.get("text").and_then(Value::as_str).unwrap_or("");
@@ -3830,11 +4090,23 @@ impl FederationEngine {
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let op_id_str = op.operation_id.hyphenated().to_string();
+            let share = self.share_service_for_sync();
+            let all_pending_shas: Vec<String> = attachments
+                .iter()
+                .map(|a| a.sha256.trim().to_ascii_lowercase())
+                .collect();
+
             for att in &attachments {
                 let sha = att.sha256.trim().to_ascii_lowercase();
+                let _ = validate_digest(&sha)?;
+
+                // Reuse already-published thread artifact bytes using core records alone (`server-spec.md` §7.2).
                 let published_here: Option<i64> = sqlx::query_scalar(
-                    "SELECT 1 FROM blob_post_refs
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4 LIMIT 1",
+                    "SELECT 1 FROM blob_post_refs r
+                     JOIN blobs b ON b.site_id = r.site_id AND b.sha256 = r.sha256
+                     WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3 AND r.sha256 = $4
+                     LIMIT 1",
                 )
                 .bind(self.site_id())
                 .bind(&op.thread.home_site)
@@ -3842,8 +4114,44 @@ impl FederationEngine {
                 .bind(&sha)
                 .fetch_optional(self.db.pool())
                 .await?;
-                if published_here.is_none() {
-                    self.fetch_blob_from_peer_for_thread(
+                if published_here.is_some() {
+                    continue;
+                }
+
+                // If a prior attempt of THIS operation already fetched and held `sha`, verify it is still present.
+                let held_here: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM blob_pending_holds h
+                     JOIN blobs b ON b.site_id = h.site_id AND b.sha256 = h.sha256
+                     WHERE h.site_id = $1 AND h.operation_id = $2 AND h.sha256 = $3
+                     LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&op_id_str)
+                .bind(&sha)
+                .fetch_optional(self.db.pool())
+                .await?;
+                if held_here.is_some() {
+                    match share.exists(sha.clone()).await {
+                        Ok(true) => {
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(err) if is_deferrable_blob_fetch_error(&err) => {
+                            return self
+                                .persist_pending_peer_submit(
+                                    &op,
+                                    req_hash,
+                                    &all_pending_shas,
+                                    &err.to_string(),
+                                )
+                                .await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                match self
+                    .fetch_blob_from_peer_for_thread(
                         &op.origin_site,
                         &op.thread,
                         Some(op.operation_id),
@@ -3851,7 +4159,32 @@ impl FederationEngine {
                         att.size_bytes,
                         Some(&att.media_type),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err) if is_deferrable_blob_fetch_error(&err) => {
+                        return self
+                            .persist_pending_peer_submit(
+                                &op,
+                                req_hash,
+                                &all_pending_shas,
+                                &err.to_string(),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        if was_pending {
+                            return self
+                                .settle_pending_peer_op_rejected(
+                                    &op.origin_site,
+                                    op.operation_id,
+                                    req_hash,
+                                    &err.to_string(),
+                                )
+                                .await;
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -3963,16 +4296,37 @@ impl FederationEngine {
         }
 
         let mut tx = self.db.begin_write().await?;
-        if let Some(cached) = self
-            .check_peer_idempotency_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
+        let is_settling_pending = match self
+            .lookup_peer_operation_tx(&mut *tx, &op.origin_site, op.operation_id, req_hash)
             .await?
         {
-            return Ok(cached);
-        }
+            PeerOpLookup::Terminal(cached) => return Ok(cached),
+            PeerOpLookup::Pending(_) => true,
+            PeerOpLookup::Missing => false,
+        };
 
-        let role = self
+        let role = match self
             .require_active_membership_tx(&mut *tx, &op.thread, membership_id, actor)
-            .await?;
+            .await
+        {
+            Ok(role) => role,
+            Err(err) => {
+                if is_settling_pending {
+                    let receipt = self
+                        .settle_pending_peer_op_rejected_tx(
+                            &mut *tx,
+                            &op.origin_site,
+                            op.operation_id,
+                            req_hash,
+                            &err.to_string(),
+                        )
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(receipt);
+                }
+                return Err(err);
+            }
+        };
         let actor_kind: String = sqlx::query_scalar(
             "SELECT member_kind FROM thread_memberships
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
@@ -3988,7 +4342,50 @@ impl FederationEngine {
         let (revision, result) = match op.kind.as_str() {
             "post" => {
                 if !role.can_talk() {
+                    if is_settling_pending {
+                        let receipt = self
+                            .settle_pending_peer_op_rejected_tx(
+                                &mut *tx,
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                "Insufficient role to post",
+                            )
+                            .await?;
+                        tx.commit().await?;
+                        return Ok(receipt);
+                    }
                     return Err(FedError::Forbidden("Insufficient role to post".into()));
+                }
+                let thread_status: Option<String> = sqlx::query_scalar(
+                    "SELECT status FROM threads
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if thread_status.as_deref() != Some("open") {
+                    if is_settling_pending {
+                        let receipt = self
+                            .settle_pending_peer_op_rejected_tx(
+                                &mut *tx,
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                "Thread is closed or no longer exists",
+                            )
+                            .await?;
+                        tx.commit().await?;
+                        return Ok(receipt);
+                    }
+                    return Err(FedError::with_code(
+                        409,
+                        "thread_closed",
+                        "Thread is closed",
+                        None,
+                    ));
                 }
                 let in_reply_to = op.body.get("in_reply_to").and_then(Value::as_i64);
                 let text = op.body.get("text").and_then(Value::as_str).unwrap_or("");
@@ -4003,11 +4400,23 @@ impl FederationEngine {
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
-                        let wid = claimed_wid.ok_or_else(|| {
-                            FedError::Forbidden(
-                                "Agent peer post requires a recorded source_wake_id".into(),
-                            )
-                        })?;
+                        let Some(wid) = claimed_wid else {
+                            let msg = "Agent peer post requires a recorded source_wake_id";
+                            if is_settling_pending {
+                                let receipt = self
+                                    .settle_pending_peer_op_rejected_tx(
+                                        &mut *tx,
+                                        &op.origin_site,
+                                        op.operation_id,
+                                        req_hash,
+                                        msg,
+                                    )
+                                    .await?;
+                                tx.commit().await?;
+                                return Ok(receipt);
+                            }
+                            return Err(FedError::Forbidden(msg.into()));
+                        };
                         let wrow = sqlx::query(
                             "SELECT hop_depth FROM thread_wakes
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
@@ -4021,12 +4430,24 @@ impl FederationEngine {
                         .bind(membership_id.to_string())
                         .bind(actor.as_canonical())
                         .fetch_optional(&mut *tx)
-                        .await?
-                        .ok_or_else(|| {
-                            FedError::Forbidden(
-                                "source_wake_id does not match a recorded wake for this agent and membership".into(),
-                            )
-                        })?;
+                        .await?;
+                        let Some(wrow) = wrow else {
+                            let msg = "source_wake_id does not match a recorded wake for this agent and membership";
+                            if is_settling_pending {
+                                let receipt = self
+                                    .settle_pending_peer_op_rejected_tx(
+                                        &mut *tx,
+                                        &op.origin_site,
+                                        op.operation_id,
+                                        req_hash,
+                                        msg,
+                                    )
+                                    .await?;
+                                tx.commit().await?;
+                                return Ok(receipt);
+                            }
+                            return Err(FedError::Forbidden(msg.into()));
+                        };
                         let w_depth = wrow.try_get::<i64, _>("hop_depth")?.max(0) as u32;
                         (Some(wid.to_owned()), w_depth.saturating_add(1))
                     };
@@ -4067,6 +4488,14 @@ impl FederationEngine {
                         &skipped_targets,
                     )
                     .await?;
+                // Atomically release any pending holds now that `blob_post_refs` are committed.
+                sqlx::query(
+                    "DELETE FROM blob_pending_holds WHERE site_id = $1 AND operation_id = $2",
+                )
+                .bind(self.site_id())
+                .bind(op.operation_id.hyphenated().to_string())
+                .execute(&mut *tx)
+                .await?;
                 (Some(rev), json!({ "seq": seq, "revision": rev, "wakes": wakes }))
             }
             "thread_status" => {
@@ -4367,9 +4796,10 @@ impl FederationEngine {
                 let base_ts = op.body.get("base_summary_updated_at").and_then(Value::as_str);
                 let has_base = op.body.get("base_summary_updated_at").is_some();
                 let now = now_iso();
+                let actor_canon = actor.as_canonical();
                 let updated = if has_base {
                     sqlx::query(
-                        "UPDATE threads SET summary = $4, summary_updated_at = $5,
+                        "UPDATE threads SET summary = $4, summary_author = $7, summary_updated_at = $5,
                              summary_revision = current_revision, summary_post_seq = current_seq, updated_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
                            AND (summary_updated_at IS $6 OR ($6 IS NULL AND summary_updated_at IS NULL))",
@@ -4380,11 +4810,12 @@ impl FederationEngine {
                     .bind(new_summary)
                     .bind(&now)
                     .bind(base_ts)
+                    .bind(&actor_canon)
                     .execute(&mut *tx)
                     .await?
                 } else {
                     sqlx::query(
-                        "UPDATE threads SET summary = $4, summary_updated_at = $5,
+                        "UPDATE threads SET summary = $4, summary_author = $6, summary_updated_at = $5,
                              summary_revision = current_revision, summary_post_seq = current_seq, updated_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
                     )
@@ -4393,6 +4824,7 @@ impl FederationEngine {
                     .bind(&op.thread.thread_id)
                     .bind(new_summary)
                     .bind(&now)
+                    .bind(&actor_canon)
                     .execute(&mut *tx)
                     .await?
                 };
@@ -4746,8 +5178,84 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// Stream a thread-scoped blob from a pinned peer, verifying exact size (including 0-byte)
-    /// and SHA-256 before promoting into CAS (Findings 21, 24).
+    /// Resume any pending home peer submissions waiting for attachment bytes (`server-spec.md` §4.4).
+    ///
+    /// Called on startup and Share Server recovery. Re-attempts missing blob fetches under the original
+    /// `operation_id`, rechecks live membership and open thread state, and atomically settles each
+    /// resolved submission to `'committed'` or `'rejected'` (releasing `blob_pending_holds`).
+    /// Returns the number of pending submissions settled to a terminal state.
+    pub async fn resume_pending_peer_submissions(&self) -> FedResult<usize> {
+        let rows = sqlx::query(
+            "SELECT origin_site, operation_id, request_hash, pending_op_json
+             FROM peer_operations
+             WHERE site_id = $1 AND status = 'pending' AND pending_op_json IS NOT NULL
+             ORDER BY created_at ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut settled = 0usize;
+        for row in rows {
+            let origin_site: String = match row.try_get("origin_site") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let op_id_str: String = match row.try_get("operation_id") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let request_hash: String = match row.try_get("request_hash") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let pending_op_json: String = match row.try_get("pending_op_json") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let op: ThreadOpPayload = match serde_json::from_str(&pending_op_json) {
+                Ok(op) => op,
+                Err(err) => {
+                    tracing::warn!(
+                        site = self.site_id(),
+                        origin_site = %origin_site,
+                        operation_id = %op_id_str,
+                        error = %err,
+                        "Skipping pending peer submission with corrupt pending_op_json"
+                    );
+                    continue;
+                }
+            };
+            match self.handle_peer_thread_submit(op, &request_hash).await {
+                Ok(receipt)
+                    if receipt.payload.status == "committed"
+                        || receipt.payload.status == "rejected" =>
+                {
+                    settled += 1;
+                }
+                Ok(_) => {
+                    // Still waiting on bytes / Share Server availability.
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        site = self.site_id(),
+                        origin_site = %origin_site,
+                        operation_id = %op_id_str,
+                        error = %err,
+                        "Resuming pending peer submission failed"
+                    );
+                }
+            }
+        }
+        Ok(settled)
+    }
+
+    fn share_service_for_sync(&self) -> Arc<dyn ShareService> {
+        Arc::clone(&self.share)
+    }
+
+    /// Stream a thread-scoped blob from a pinned peer through the single Share Server ingest pipeline,
+    /// verifying exact size (including 0-byte) and SHA-256 before recording local presence (Findings 21, 24).
     pub(crate) async fn fetch_blob_from_peer_for_thread(
         &self,
         peer_site: &str,
@@ -4758,117 +5266,53 @@ impl FederationEngine {
         media_type_hint: Option<&str>,
     ) -> FedResult<()> {
         let sha_lower = sha256.trim().to_ascii_lowercase();
-        let _ = BlobStore::blob_key(&sha_lower)?;
+        let _ = validate_digest(&sha_lower)?;
         if expected_size > self.config.max_blob_bytes {
             return Err(FedError::PayloadTooLarge(format!(
                 "Blob {sha_lower} size {expected_size} exceeds max_blob_bytes"
             )));
         }
 
-        let peer = self.require_pinned_peer(peer_site).await?;
-        let client = self.http_client_for_pinned_peer(peer_site).await?;
-        let mut url = reqwest::Url::parse(&format!(
-            "{}/fed/v1/peer/blobs/{}",
-            peer.endpoint.trim_end_matches('/'),
-            sha_lower
-        ))
-        .map_err(|e| FedError::BadRequest(format!("Invalid peer blob URL: {e}")))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("home_site", &thread.home_site);
-            pairs.append_pair("thread_id", &thread.thread_id);
-            if let Some(op_id) = operation_id {
-                pairs.append_pair("operation_id", &op_id.hyphenated().to_string());
-            }
-        }
-
-        let mut resp = client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|e| FedError::Unavailable(format!("Blob fetch from {url} failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let msg = format!("Blob fetch from {url} returned HTTP {status}");
-            return Err(match status {
-                reqwest::StatusCode::NOT_FOUND => FedError::NotFound(msg),
-                reqwest::StatusCode::FORBIDDEN => FedError::Forbidden(msg),
-                reqwest::StatusCode::BAD_REQUEST => FedError::BadRequest(msg),
-                reqwest::StatusCode::PAYLOAD_TOO_LARGE => FedError::PayloadTooLarge(msg),
-                _ => FedError::Unavailable(msg),
-            });
-        }
-
-        let media_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .or(media_type_hint)
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-
-        let temp = TempStageFile::new(self.blobs.staging_root())?;
-        let mut file = tokio::fs::File::create(&temp.path)
-            .await
-            .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed creating blob stage file: {e}")))?;
-        let mut hasher = Sha256::new();
-        let mut total_bytes = 0u64;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| FedError::Unavailable(format!("Failed reading blob stream: {e}")))?
-        {
-            for slice in chunk.chunks(BLOB_STREAM_CHUNK_BYTES) {
-                total_bytes = total_bytes
-                    .checked_add(slice.len() as u64)
-                    .ok_or_else(|| FedError::PayloadTooLarge("Blob size overflow".into()))?;
-                if total_bytes > self.config.max_blob_bytes {
-                    return Err(FedError::PayloadTooLarge(format!(
-                        "Streamed blob {sha_lower} exceeds max_blob_bytes"
-                    )));
-                }
-                if total_bytes > expected_size {
-                    return Err(FedError::BadRequest(format!(
-                        "Fetched blob {sha_lower} exceeded expected size {expected_size}"
-                    )));
-                }
-                hasher.update(slice);
-                file.write_all(slice)
-                    .await
-                    .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed writing blob stage file: {e}")))?;
-            }
-        }
-        file.flush()
-            .await
-            .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed flushing blob stage file: {e}")))?;
-        drop(file);
-
-        if total_bytes != expected_size {
-            return Err(FedError::BadRequest(format!(
-                "Fetched blob {sha_lower} size mismatch: expected {expected_size}, got {total_bytes}"
-            )));
-        }
-        let actual_sha = hex::encode(hasher.finalize());
-        if actual_sha != sha_lower {
-            return Err(FedError::BadRequest(format!(
-                "Fetched blob SHA-256 mismatch: expected {sha_lower}, got {actual_sha}"
-            )));
-        }
-
-        self.blobs
-            .put_file_streaming(&temp.path, Some(&sha_lower), self.config.max_blob_bytes)
+        let peer = self
+            .resolve_pinned_peer(peer_site)
+            .await?
+            .filter(|pin| !pin.blocked)
+            .ok_or_else(|| FedError::Forbidden(format!("No active pairing with '{peer_site}'")))?;
+        let origin = self.peer_share_origin(peer_site).await?.ok_or_else(|| {
+            FedError::share_unavailable(format!(
+                "Peer '{peer_site}' has no configured Share Server origin"
+            ))
+        })?;
+        let peer_share_origin =
+            super::peering::validate_peer_endpoint_url(&origin, self.config.allow_loopback_peers)?;
+        let share = self.share_service_for_sync();
+        let stored = share
+            .fetch_from_peer(
+                SharePeerFetchReq {
+                    source_site: peer_site.to_owned(),
+                    peer_share_origin,
+                    peer_trust_domain: peer.trust_domain,
+                    thread: thread.clone(),
+                    operation_id,
+                    sha256: sha_lower,
+                    expected_size,
+                    max_bytes: self.config.max_blob_bytes,
+                },
+                self.site_id().to_owned(),
+            )
             .await?;
 
+        let media_type = media_type_hint
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("application/octet-stream");
         sqlx::query(
             "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
              VALUES ($1, $2, $3, $4)",
         )
         .bind(self.site_id())
-        .bind(&sha_lower)
-        .bind(&media_type)
-        .bind(total_bytes as i64)
+        .bind(&stored.sha256)
+        .bind(media_type)
+        .bind(stored.size_bytes as i64)
         .execute(self.db.pool())
         .await?;
         Ok(())

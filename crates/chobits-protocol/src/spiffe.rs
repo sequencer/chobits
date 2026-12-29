@@ -124,9 +124,9 @@ impl SpiffeId {
         anyhow::ensure!(
             !td.is_empty()
                 && td.len() <= 255
-                && td.bytes().all(|b| {
-                    matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_')
-                }),
+                && td
+                    .bytes()
+                    .all(|b| { matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_') }),
             "Invalid SPIFFE trust domain: {td}"
         );
         if !path.is_empty() {
@@ -163,6 +163,7 @@ impl SpiffeId {
 
     /// Returns `<site_id>` if this SPIFFE ID belongs to one of `allowed_trust_domains`
     /// and has the exact site role path `/site/<site_id>`.
+    /// Explicitly rejects `/site/<site_id>/share` and `/site/<site_id>/workspace`.
     pub fn site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
         if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
             return None;
@@ -172,6 +173,92 @@ impl SpiffeId {
             return None;
         }
         Some(site_id)
+    }
+
+    /// Returns `<site_id>` if this SPIFFE ID belongs to one of `allowed_trust_domains`
+    /// and has the exact Share Server transfer identity `/site/<site_id>/share`.
+    pub fn share_site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
+        if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
+            return None;
+        }
+        let rest = self.path.strip_prefix("/site/")?;
+        let site_id = rest.strip_suffix("/share")?;
+        if site_id.is_empty() || site_id.contains('/') {
+            return None;
+        }
+        Some(site_id)
+    }
+
+    /// Returns `<site_id>` if this SPIFFE ID belongs to one of `allowed_trust_domains`
+    /// and has the exact Workspace identity `/site/<site_id>/workspace`.
+    pub fn workspace_site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
+        if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
+            return None;
+        }
+        let rest = self.path.strip_prefix("/site/")?;
+        let site_id = rest.strip_suffix("/workspace")?;
+        if site_id.is_empty() || site_id.contains('/') {
+            return None;
+        }
+        Some(site_id)
+    }
+
+    /// Returns `<service>` (`"core"`, `"workspace"`, or `"share"`) if this SPIFFE ID
+    /// has the exact internal loopback path `/internal/<site_id>/<service>` and
+    /// `<service>` is in `allowed_services`.
+    pub fn internal_service_in(&self, site_id: &str, allowed_services: &[&str]) -> Option<&str> {
+        let rest = self.path.strip_prefix("/internal/")?;
+        let (cert_site, service) = rest.split_once('/')?;
+        if cert_site != site_id || service.is_empty() || service.contains('/') {
+            return None;
+        }
+        if allowed_services.contains(&service) {
+            Some(service)
+        } else {
+            None
+        }
+    }
+
+    /// Match either a local internal PKI identity (`/internal/<site_id>/<service>`)
+    /// or a SPIRE workload identity (`/site/<site_id>` for `"core"`,
+    /// `/site/<site_id>/share` for `"share"`, `/site/<site_id>/workspace` for `"workspace"`)
+    /// within `allowed_trust_domains`.
+    pub fn internal_service_or_spiffe_in(
+        &self,
+        allowed_trust_domains: &[String],
+        site_id: &str,
+        allowed_services: &[&str],
+    ) -> Option<&str> {
+        if !allowed_trust_domains.is_empty()
+            && !trust_domain_allowed(&self.trust_domain, allowed_trust_domains)
+        {
+            return None;
+        }
+        if let Some(svc) = self.internal_service_in(site_id, allowed_services) {
+            return Some(svc);
+        }
+        if allowed_services.contains(&"core") && self.path.strip_prefix("/site/") == Some(site_id) {
+            return Some("core");
+        }
+        if allowed_services.contains(&"share")
+            && self
+                .path
+                .strip_prefix("/site/")
+                .and_then(|r| r.strip_suffix("/share"))
+                == Some(site_id)
+        {
+            return Some("share");
+        }
+        if allowed_services.contains(&"workspace")
+            && self
+                .path
+                .strip_prefix("/site/")
+                .and_then(|r| r.strip_suffix("/workspace"))
+                == Some(site_id)
+        {
+            return Some("workspace");
+        }
+        None
     }
 
     /// Returns `<worker_name>` if this SPIFFE ID belongs to `allowed_trust_domains`
@@ -250,7 +337,10 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
 /// must be a valid `spiffe://` URI.
 pub fn extract_spiffe_id_from_der(cert_der: &[u8]) -> Result<SpiffeId> {
     let (cert_tag, cert_val, tail) = read_der_tlv(cert_der)?;
-    anyhow::ensure!(cert_tag == 0x30 && tail.is_empty(), "Invalid X.509 DER envelope");
+    anyhow::ensure!(
+        cert_tag == 0x30 && tail.is_empty(),
+        "Invalid X.509 DER envelope"
+    );
     let (tbs_tag, tbs_val, _) = read_der_tlv(cert_val)?;
     anyhow::ensure!(tbs_tag == 0x30, "Invalid TBSCertificate SEQUENCE");
 
@@ -267,7 +357,10 @@ pub fn extract_spiffe_id_from_der(cert_der: &[u8]) -> Result<SpiffeId> {
         }
         // [3] EXPLICIT Extensions -> SEQUENCE OF Extension
         let (exts_tag, mut exts_cursor, exts_tail) = read_der_tlv(val)?;
-        anyhow::ensure!(exts_tag == 0x30 && exts_tail.is_empty(), "Invalid X.509 Extensions");
+        anyhow::ensure!(
+            exts_tag == 0x30 && exts_tail.is_empty(),
+            "Invalid X.509 Extensions"
+        );
         while !exts_cursor.is_empty() {
             let (ext_tag, ext_val, ext_rest) = read_der_tlv(exts_cursor)?;
             exts_cursor = ext_rest;
@@ -281,7 +374,10 @@ pub fn extract_spiffe_id_from_der(cert_der: &[u8]) -> Result<SpiffeId> {
             let octets = if next_tag == 0x01 {
                 // Skip optional BOOLEAN `critical` flag
                 let (val_tag, oct_val, _) = read_der_tlv(after_next)?;
-                anyhow::ensure!(val_tag == 0x04, "Expected OCTET STRING after SAN critical flag");
+                anyhow::ensure!(
+                    val_tag == 0x04,
+                    "Expected OCTET STRING after SAN critical flag"
+                );
                 oct_val
             } else {
                 anyhow::ensure!(next_tag == 0x04, "Expected OCTET STRING for SAN extension");
@@ -289,7 +385,10 @@ pub fn extract_spiffe_id_from_der(cert_der: &[u8]) -> Result<SpiffeId> {
             };
 
             let (gns_tag, mut gns_cursor, gns_tail) = read_der_tlv(octets)?;
-            anyhow::ensure!(gns_tag == 0x30 && gns_tail.is_empty(), "Invalid GeneralNames");
+            anyhow::ensure!(
+                gns_tag == 0x30 && gns_tail.is_empty(),
+                "Invalid GeneralNames"
+            );
             while !gns_cursor.is_empty() {
                 let (gn_tag, gn_val, gn_rest) = read_der_tlv(gns_cursor)?;
                 gns_cursor = gn_rest;
@@ -439,8 +538,8 @@ fn load_pem_snapshot(
     );
     let priv_key = PrivateKeyDer::from_pem_slice(&key_pem)
         .with_context(|| format!("Parsing PEM private key in {}", key_path.display()))?;
-    let signing_key = any_supported_type(&priv_key)
-        .map_err(|e| anyhow!("Loading PEM private key: {e:?}"))?;
+    let signing_key =
+        any_supported_type(&priv_key).map_err(|e| anyhow!("Loading PEM private key: {e:?}"))?;
 
     let bundle_pem = std::fs::read(bundle_path)
         .with_context(|| format!("Reading trust bundle {}", bundle_path.display()))?;
@@ -476,9 +575,7 @@ impl SpiffeSvidSource {
                 .initial_sync_timeout(Duration::from_secs(30))
                 .build()
                 .await
-                .with_context(|| {
-                    format!("Connecting to SPIFFE Workload API at {endpoint_uri}")
-                })?,
+                .with_context(|| format!("Connecting to SPIFFE Workload API at {endpoint_uri}"))?,
         );
         let initial = snapshot_from_x509_source(&x509_source)?;
         let snapshot = Arc::new(RwLock::new(Arc::new(initial)));
@@ -589,8 +686,9 @@ impl ClientCertVerifier for SpiffeClientCertVerifier {
         now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
         let snap = self.source.snapshot();
-        let ee = webpki::EndEntityCert::try_from(end_entity)
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let ee = webpki::EndEntityCert::try_from(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         ee.verify_for_usage(
             self.provider.signature_verification_algorithms.all,
             &snap.roots.roots,
@@ -603,12 +701,12 @@ impl ClientCertVerifier for SpiffeClientCertVerifier {
         .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))?;
 
         let spiffe_id = extract_spiffe_id_from_der(end_entity.as_ref()).map_err(|e| {
-            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
-                rustls::OtherError(Arc::from(std::io::Error::new(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+                Arc::from(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     e.to_string(),
-                ))),
-            ))
+                )),
+            )))
         })?;
         if !trust_domain_allowed(spiffe_id.trust_domain(), &self.allowed_trust_domains) {
             return Err(rustls::Error::InvalidCertificate(
@@ -654,12 +752,12 @@ impl ClientCertVerifier for SpiffeClientCertVerifier {
 }
 
 /// Verifies server X.509-SVIDs against the SPIFFE trust bundle, allowed trust domains, and
-/// an optional exact pinned SPIFFE path (e.g., `/site/site-b` or `/directory`).
+/// an optional set of accepted pinned SPIFFE paths (e.g., `/site/site-b` or `/internal/s1/share`).
 #[derive(Debug)]
 pub struct SpiffeServerCertVerifier {
     source: Arc<SpiffeSvidSource>,
     allowed_trust_domains: Vec<String>,
-    expected_spiffe_path: Option<String>,
+    expected_spiffe_paths: Vec<String>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -683,20 +781,23 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
         )?;
 
         let spiffe_id = extract_spiffe_id_from_der(end_entity.as_ref()).map_err(|e| {
-            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
-                rustls::OtherError(Arc::from(std::io::Error::new(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+                Arc::from(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     e.to_string(),
-                ))),
-            ))
+                )),
+            )))
         })?;
         if !trust_domain_allowed(spiffe_id.trust_domain(), &self.allowed_trust_domains) {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::NotValidForName,
             ));
         }
-        if let Some(expected_path) = &self.expected_spiffe_path
-            && spiffe_id.path() != expected_path
+        if !self.expected_spiffe_paths.is_empty()
+            && !self
+                .expected_spiffe_paths
+                .iter()
+                .any(|expected| expected == spiffe_id.path())
         {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::NotValidForName,
@@ -740,6 +841,32 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
     }
 }
 
+/// Build a `rustls::ClientConfig` presenting our X.509-SVID and validating the remote
+/// server's X.509-SVID against the trust bundle, allowed trust domains, and accepted SPIFFE paths.
+pub fn build_client_tls_config(
+    source: &Arc<SpiffeSvidSource>,
+    allowed_trust_domains: Vec<String>,
+    expected_server_paths: Vec<String>,
+) -> Result<ClientConfig> {
+    let provider = Arc::new(default_provider());
+    let verifier = Arc::new(SpiffeServerCertVerifier {
+        source: source.clone(),
+        allowed_trust_domains,
+        expected_spiffe_paths: expected_server_paths,
+        provider: provider.clone(),
+    });
+    let resolver = Arc::new(SpiffeCertResolver {
+        source: source.clone(),
+    });
+    let mut tls = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_cert_resolver(resolver);
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
 /// Build a `reqwest::Client` presenting our hot-reloading X.509-SVID and validating the remote
 /// server's X.509-SVID against the SPIFFE trust bundle and optional pinned SPIFFE path.
 pub fn build_reqwest_client(
@@ -748,27 +875,32 @@ pub fn build_reqwest_client(
     expected_server_path: Option<String>,
     timeout: Duration,
 ) -> Result<reqwest::Client> {
-    let provider = Arc::new(default_provider());
-    let verifier = Arc::new(SpiffeServerCertVerifier {
-        source: source.clone(),
-        allowed_trust_domains,
-        expected_spiffe_path: expected_server_path,
-        provider: provider.clone(),
-    });
-    let resolver = Arc::new(SpiffeCertResolver {
-        source: source.clone(),
-    });
-    let tls = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_cert_resolver(resolver);
-
+    let expected_paths = expected_server_path.into_iter().collect();
+    let tls = build_client_tls_config(source, allowed_trust_domains, expected_paths)?;
     reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(tls)
         .build()
         .context("Building SPIFFE mTLS reqwest client")
+}
+
+/// Build an internal loopback mTLS `reqwest::Client` (no proxy, no redirects) pinning exact
+/// internal/SPIFFE server paths.
+pub fn build_internal_reqwest_client(
+    source: &Arc<SpiffeSvidSource>,
+    allowed_trust_domains: Vec<String>,
+    expected_server_paths: Vec<String>,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    let tls = build_client_tls_config(source, allowed_trust_domains, expected_server_paths)?;
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .use_preconfigured_tls(tls)
+        .build()
+        .context("Building internal loopback mTLS reqwest client")
 }
 
 /// Build a `reqwest::Client` presenting our SPIFFE X.509-SVID while validating a standard HTTPS
@@ -788,10 +920,12 @@ pub fn build_reqwest_client_with_ca_pem(
     }
     anyhow::ensure!(!roots.is_empty(), "No CA certificates found in PEM input");
 
-    let verifier =
-        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .map_err(|e| anyhow!("Building WebPKI server verifier: {e:?}"))?;
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|e| anyhow!("Building WebPKI server verifier: {e:?}"))?;
     let resolver = Arc::new(SpiffeCertResolver {
         source: source.clone(),
     });
@@ -917,9 +1051,156 @@ pub async fn serve_axum_with_spiffe_mtls(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+/// Spawn an accept loop serving an Axum `Router` over internal loopback mTLS.
+/// Rejects non-loopback bind addresses and closes any non-loopback peer sockets before TLS handshake.
+pub fn spawn_axum_with_internal_loopback_mtls(
+    listener: TcpListener,
+    router: Router,
+    source: Arc<SpiffeSvidSource>,
+    allowed_trust_domains: Vec<String>,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let local_addr = listener.local_addr()?;
+    anyhow::ensure!(
+        local_addr.ip().is_loopback(),
+        "Internal mTLS listener MUST bind strictly to loopback (got {local_addr})"
+    );
+    let tls_cfg = build_server_tls_config(&source, allowed_trust_domains, true)?;
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let (tcp_stream, remote) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Internal loopback mTLS accept failed");
+                    continue;
+                }
+            };
+            if !remote.ip().to_canonical().is_loopback() {
+                tracing::warn!(peer = %remote, "Rejected non-loopback connection to internal mTLS listener");
+                continue;
+            }
+            let acceptor = acceptor.clone();
+            let router = router.clone();
+            tokio::spawn(async move {
+                let tls_stream = match acceptor.accept(tcp_stream).await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let peer_spiffe = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .and_then(|leaf| extract_spiffe_id_from_der(leaf.as_ref()).ok())
+                    .map(PeerSpiffeId);
+
+                let service = TowerToHyperService::new(tower::service_fn(
+                    move |mut req: hyper::Request<Incoming>| {
+                        let router = router.clone();
+                        let peer_id = peer_spiffe.clone();
+                        async move {
+                            if let Some(id) = peer_id {
+                                req.extensions_mut().insert(id);
+                            }
+                            tower::ServiceExt::oneshot(router, req).await
+                        }
+                    },
+                ));
+
+                let io = TokioIo::new(tls_stream);
+                if let Err(err) = HttpConnBuilder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, service)
+                    .await
+                {
+                    let msg = err.to_string();
+                    if !msg.contains("connection closed") && !msg.contains("broken pipe") {
+                        tracing::warn!(error = %msg, "Internal loopback mTLS HTTP connection failed");
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(handle)
+}
+
+/// Serve an Axum `Router` over internal loopback mTLS until shutdown is signaled.
+pub async fn serve_axum_with_internal_loopback_mtls_until(
+    listener: TcpListener,
+    router: Router,
+    source: Arc<SpiffeSvidSource>,
+    allowed_trust_domains: Vec<String>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let handle =
+        spawn_axum_with_internal_loopback_mtls(listener, router, source, allowed_trust_domains)?;
+    if *shutdown_rx.borrow() {
+        handle.abort();
+        return Ok(());
+    }
+    tokio::select! {
+        res = handle => { res?; }
+        _ = async {
+            while shutdown_rx.changed().await.is_ok() {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        } => {}
+    }
+    Ok(())
+}
+
+/// Loaded/provisioned internal loopback mTLS identity for `core`, `share`, or `workspace`.
+#[derive(Clone)]
+pub struct InternalMtlsMaterial {
+    pub svid: Arc<SpiffeSvidSource>,
+    pub trust_domain: String,
+}
+
+impl InternalMtlsMaterial {
+    pub fn expected_paths_for(site_id: &str, service: &str) -> Vec<String> {
+        let mut paths = vec![format!("/internal/{site_id}/{service}")];
+        match service {
+            "core" => paths.push(format!("/site/{site_id}")),
+            "share" => paths.push(format!("/site/{site_id}/share")),
+            "workspace" => paths.push(format!("/site/{site_id}/workspace")),
+            _ => {}
+        }
+        paths
+    }
+
+    pub fn build_client_for_service(
+        &self,
+        site_id: &str,
+        target_service: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::Client> {
+        build_internal_reqwest_client(
+            &self.svid,
+            vec![self.trust_domain.clone()],
+            Self::expected_paths_for(site_id, target_service),
+            timeout,
+        )
+    }
+
+    pub fn build_tls_client_config_for_service(
+        &self,
+        site_id: &str,
+        target_service: &str,
+    ) -> Result<Arc<ClientConfig>> {
+        Ok(Arc::new(build_client_tls_config(
+            &self.svid,
+            vec![self.trust_domain.clone()],
+            Self::expected_paths_for(site_id, target_service),
+        )?))
+    }
+}
+
+pub mod internal_pki {
     use super::*;
+    use base64::Engine;
     use ed25519_dalek::{Signer, SigningKey};
 
     fn der_len(len: usize) -> Vec<u8> {
@@ -953,28 +1234,36 @@ pub(crate) mod test_support {
         seq(&[&set])
     }
 
-    /// Raw DER test fixtures plus parsed `SvidSnapshot`.
-    pub struct TestCaAndSvid {
+    pub fn der_to_pem(label: &str, der: &[u8]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem
+    }
+
+    /// Raw DER materials plus parsed `SvidSnapshot`.
+    pub struct GeneratedSvidMaterials {
         pub snapshot: SvidSnapshot,
         pub leaf_der: Vec<u8>,
         pub ca_der: Vec<u8>,
         pub pkcs8_key_der: Vec<u8>,
     }
 
-    /// Generate a self-contained Ed25519 CA + signed X.509-SVIDs in memory for pure-Rust tests.
-    pub fn make_test_ca_and_svid_materials(
+    /// Generate a self-contained Ed25519 CA + signed X.509-SVID in memory.
+    pub fn make_ca_and_svid_materials(
         ca_key: &SigningKey,
         ca_cn: &str,
         leaf_key: &SigningKey,
         spiffe_uri: &str,
         serial: u8,
-    ) -> TestCaAndSvid {
+    ) -> GeneratedSvidMaterials {
         let alg_ed25519 = seq(&[&tlv(0x06, &[0x2b, 0x65, 0x70])]);
         let ca_name = rdn_cn(ca_cn);
-        let validity = seq(&[
-            &tlv(0x17, b"250101000000Z"),
-            &tlv(0x17, b"350101000000Z"),
-        ]);
+        let validity = seq(&[&tlv(0x17, b"250101000000Z"), &tlv(0x17, b"350101000000Z")]);
 
         // CA cert (self-signed)
         let mut ca_spki_bits = vec![0u8];
@@ -1013,18 +1302,12 @@ pub(crate) mod test_support {
         leaf_spki_bits.extend_from_slice(leaf_key.verifying_key().as_bytes());
         let leaf_spki = seq(&[&alg_ed25519, &tlv(0x03, &leaf_spki_bits)]);
         let san_val = seq(&[&tlv(0x86, spiffe_uri.as_bytes())]);
-        let san_ext = seq(&[
-            &tlv(0x06, &[0x55, 0x1d, 0x11]),
-            &tlv(0x04, &san_val),
-        ]);
+        let san_ext = seq(&[&tlv(0x06, &[0x55, 0x1d, 0x11]), &tlv(0x04, &san_val)]);
         let eku_val = seq(&[
             &tlv(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]), // serverAuth
             &tlv(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]), // clientAuth
         ]);
-        let eku_ext = seq(&[
-            &tlv(0x06, &[0x55, 0x1d, 0x25]),
-            &tlv(0x04, &eku_val),
-        ]);
+        let eku_ext = seq(&[&tlv(0x06, &[0x55, 0x1d, 0x25]), &tlv(0x04, &eku_val)]);
         let leaf_bc_val = seq(&[]); // CA=FALSE (DEFAULT FALSE)
         let leaf_bc_ext = seq(&[
             &tlv(0x06, &[0x55, 0x1d, 0x13]),
@@ -1060,14 +1343,15 @@ pub(crate) mod test_support {
             0x04, 0x20,
         ];
         pkcs8.extend_from_slice(&leaf_key.to_bytes());
-        let signing_key =
-            any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.clone())))
-                .unwrap();
+        let signing_key = any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            pkcs8.clone(),
+        )))
+        .unwrap();
 
         let mut roots = RootCertStore::empty();
         roots.add(ca_der).unwrap();
 
-        TestCaAndSvid {
+        GeneratedSvidMaterials {
             snapshot: SvidSnapshot {
                 spiffe_id: SpiffeId::parse(spiffe_uri).unwrap(),
                 certified_key: Arc::new(CertifiedKey::new(vec![leaf_der], signing_key)),
@@ -1079,7 +1363,220 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Generate a self-contained Ed25519 CA + signed X.509-SVIDs in memory for pure-Rust tests.
+    fn write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+        let tmp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp_path, bytes)
+            .with_context(|| format!("Writing {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("Setting permissions on {}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("Renaming {} to {}", tmp_path.display(), path.display()))?;
+        Ok(())
+    }
+
+    /// Provision (or reuse) a dev/test Ed25519 internal loopback mTLS PKI bundle under `pki_dir`
+    /// (`ca.crt`, `core.{crt,key}`, `share.{crt,key}`, `workspace.{crt,key}`).
+    pub fn ensure_dev_internal_pki(
+        pki_dir: &Path,
+        site_id: &str,
+        trust_domain: &str,
+    ) -> Result<()> {
+        let ca_crt_path = pki_dir.join("ca.crt");
+        let core_crt = pki_dir.join("core.crt");
+        let share_crt = pki_dir.join("share.crt");
+        let workspace_crt = pki_dir.join("workspace.crt");
+        if ca_crt_path.is_file()
+            && core_crt.is_file()
+            && share_crt.is_file()
+            && workspace_crt.is_file()
+        {
+            // Verify existing core leaf matches site_id & trust_domain; regenerate if different site.
+            if let Ok(snap) = load_pem_snapshot(&core_crt, &pki_dir.join("core.key"), &ca_crt_path)
+                && snap.spiffe_id.trust_domain() == trust_domain
+                && snap
+                    .spiffe_id
+                    .internal_service_in(site_id, &["core"])
+                    .is_some()
+            {
+                return Ok(());
+            }
+        }
+        std::fs::create_dir_all(pki_dir)
+            .with_context(|| format!("Creating internal PKI directory {}", pki_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(pki_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut ca_seed = [0u8; 32];
+        rand::fill(&mut ca_seed);
+        let ca_key = SigningKey::from_bytes(&ca_seed);
+        let ca_cn = format!("chobits-internal-{site_id}");
+
+        let services = [("core", 2u8), ("share", 3u8), ("workspace", 4u8)];
+        let mut ca_pem_written = false;
+        for (svc, serial) in services {
+            let mut leaf_seed = [0u8; 32];
+            rand::fill(&mut leaf_seed);
+            let leaf_key = SigningKey::from_bytes(&leaf_seed);
+            let uri = format!("spiffe://{trust_domain}/internal/{site_id}/{svc}");
+            let mat = make_ca_and_svid_materials(&ca_key, &ca_cn, &leaf_key, &uri, serial);
+            if !ca_pem_written {
+                let ca_pem = der_to_pem("CERTIFICATE", &mat.ca_der);
+                write_file_mode(&ca_crt_path, ca_pem.as_bytes(), 0o644)?;
+                ca_pem_written = true;
+            }
+            let cert_pem = der_to_pem("CERTIFICATE", &mat.leaf_der);
+            let key_pem = Zeroizing::new(der_to_pem("PRIVATE KEY", &mat.pkcs8_key_der));
+            write_file_mode(
+                &pki_dir.join(format!("{svc}.crt")),
+                cert_pem.as_bytes(),
+                0o644,
+            )?;
+            write_file_mode(
+                &pki_dir.join(format!("{svc}.key")),
+                key_pem.as_bytes(),
+                0o600,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Generate an in-memory internal PKI bundle `(core, share, workspace)` for split-process tests.
+    pub fn generate_in_memory_internal_bundle(
+        site_id: &str,
+        trust_domain: &str,
+    ) -> (
+        InternalMtlsMaterial,
+        InternalMtlsMaterial,
+        InternalMtlsMaterial,
+    ) {
+        let mut ca_seed = [0u8; 32];
+        rand::fill(&mut ca_seed);
+        let ca_key = SigningKey::from_bytes(&ca_seed);
+        let ca_cn = format!("chobits-internal-{site_id}");
+        let mk = |svc: &str, serial: u8| {
+            let mut leaf_seed = [0u8; 32];
+            rand::fill(&mut leaf_seed);
+            let leaf_key = SigningKey::from_bytes(&leaf_seed);
+            let uri = format!("spiffe://{trust_domain}/internal/{site_id}/{svc}");
+            let mat = make_ca_and_svid_materials(&ca_key, &ca_cn, &leaf_key, &uri, serial);
+            InternalMtlsMaterial {
+                svid: SpiffeSvidSource::from_snapshot(mat.snapshot),
+                trust_domain: trust_domain.to_owned(),
+            }
+        };
+        (mk("core", 2), mk("share", 3), mk("workspace", 4))
+    }
+
+    /// Resolve the selected role's credentials without creating a development PKI.
+    fn configured_identity(
+        ca: Option<&Path>,
+        cert: Option<&Path>,
+        key: Option<&Path>,
+    ) -> Result<Option<Arc<SpiffeSvidSource>>> {
+        if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+            let dir = PathBuf::from(dir);
+            let files = [
+                "internal-mtls-ca",
+                "internal-mtls-cert",
+                "internal-mtls-key",
+            ]
+            .map(|name| dir.join(name));
+            if files.iter().any(|file| file.is_file()) {
+                let [ca, cert, key] = files;
+                return SpiffeSvidSource::from_pem_files(cert, key, ca).map(Some);
+            }
+        }
+        match (ca, cert, key) {
+            (None, None, None) => Ok(None),
+            (Some(ca), Some(cert), Some(key)) => {
+                SpiffeSvidSource::from_pem_files(cert, key, ca).map(Some)
+            }
+            _ => bail!("Missing CA, certificate or key for the selected service in site.internal"),
+        }
+    }
+
+    /// Check credentials without creating files. Prefer the systemd identity,
+    /// then explicit files, then the role's SPIFFE workload identity.
+    pub fn configured_internal_mtls(
+        settings: &crate::config::ResolvedInternalSettings,
+        site_id: &str,
+        service: &str,
+        transport: &SpiffeTransport,
+    ) -> Result<Option<InternalMtlsMaterial>> {
+        let (cert, key) = settings.cert_and_key_for(service);
+        let Some(svid) = configured_identity(settings.ca_cert_file.as_deref(), cert, key)?
+            .or_else(|| transport.svid.clone())
+        else {
+            return Ok(None);
+        };
+        let identity = svid.current_spiffe_id();
+        let trust_domain = settings
+            .trust_domain
+            .clone()
+            .unwrap_or_else(|| identity.trust_domain().to_owned());
+        anyhow::ensure!(
+            identity.internal_service_or_spiffe_in(
+                std::slice::from_ref(&trust_domain),
+                site_id,
+                &[service]
+            ) == Some(service),
+            "Internal TLS identity {} does not match site {site_id} role {service}",
+            identity.as_str()
+        );
+        Ok(Some(InternalMtlsMaterial { svid, trust_domain }))
+    }
+
+    /// Provision shared development credentials only when running a service
+    /// without a configured identity.
+    pub fn load_or_provision_internal_mtls(
+        settings: &crate::config::ResolvedInternalSettings,
+        site_id: &str,
+        service: &str,
+        transport: &SpiffeTransport,
+        state_dir: &Path,
+    ) -> Result<InternalMtlsMaterial> {
+        if let Some(identity) = configured_internal_mtls(settings, site_id, service, transport)? {
+            return Ok(identity);
+        }
+        let td = settings.trust_domain.as_deref().unwrap_or("chobits.local");
+        let pki_dir = state_dir.join("internal-pki");
+        ensure_dev_internal_pki(&pki_dir, site_id, td)?;
+        let svid = SpiffeSvidSource::from_pem_files(
+            pki_dir.join(format!("{service}.crt")),
+            pki_dir.join(format!("{service}.key")),
+            pki_dir.join("ca.crt"),
+        )?;
+        Ok(InternalMtlsMaterial {
+            svid,
+            trust_domain: td.to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::internal_pki::{GeneratedSvidMaterials, make_ca_and_svid_materials};
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    pub type TestCaAndSvid = GeneratedSvidMaterials;
+
+    pub fn make_test_ca_and_svid_materials(
+        ca_key: &SigningKey,
+        ca_cn: &str,
+        leaf_key: &SigningKey,
+        spiffe_uri: &str,
+        serial: u8,
+    ) -> TestCaAndSvid {
+        make_ca_and_svid_materials(ca_key, ca_cn, leaf_key, spiffe_uri, serial)
+    }
+
     pub fn make_test_ca_and_svid(
         ca_key: &SigningKey,
         ca_cn: &str,
@@ -1087,7 +1584,7 @@ pub(crate) mod test_support {
         spiffe_uri: &str,
         serial: u8,
     ) -> SvidSnapshot {
-        make_test_ca_and_svid_materials(ca_key, ca_cn, leaf_key, spiffe_uri, serial).snapshot
+        make_ca_and_svid_materials(ca_key, ca_cn, leaf_key, spiffe_uri, serial).snapshot
     }
 }
 

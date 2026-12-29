@@ -216,6 +216,29 @@ $git-colors: (
 .cb-code-preview-inner { max-width: var(--read-max-width, 76ch); margin: 0 auto; }
 .cb-editor-empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: $spacing-06; background: var(--cds-background); }
 
+.cb-editor-binary-panel {
+  flex: 1;
+  @include col($spacing-04);
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-07;
+  text-align: center;
+  background: var(--cds-background);
+}
+.cb-editor-binary-icon { width: 2.5rem; height: 2.5rem; object-fit: contain; }
+.cb-editor-binary-title { @include type.type-style('heading-compact-02'); margin: 0; color: var(--cds-text-primary); }
+.cb-editor-binary-hint { @include type.type-style('body-compact-01'); margin: 0; color: var(--cds-text-secondary); max-width: 34rem; }
+.cb-editor-binary-meta {
+  @include row($spacing-06, flex-start);
+  margin: 0;
+  padding: $spacing-03 $spacing-05;
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-subtle-01);
+  text-align: left;
+  dt { @include type.type-style('label-01'); color: var(--cds-text-helper); }
+  dd { @include type.type-style('code-01'); margin: 0; color: var(--cds-text-primary); max-width: 24rem; @include ellipsis; }
+}
+
 // 5. Editor Bottom Status Bar & 6. Diff LineCounts
 .cb-editor-status {
   @include row($spacing-04);

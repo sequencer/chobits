@@ -39,6 +39,7 @@ conformance scenarios together. Remove superseded guidance in the same change.
 | Workspace | The working directory shared by authorized participants at one site for one thread. |
 | Artifact | An immutable work product attached to a post, such as a patch, a report, or a directory snapshot. |
 | Blob | The bytes of an artifact, addressed by their SHA-256 digest. |
+| Share Server | The site service that keeps and delivers immutable copies explicitly shared as thread artifacts. |
 
 ## 2. Collaboration rules
 
@@ -255,6 +256,59 @@ must not carry hidden task instructions. A live correction that changes the task
 must reference a committed post. A scheduled task must publish its prompt in
 the designated thread before it requests execution.
 
+### 4.4 Site services
+
+Three independently supervised binaries make up a site. The role names
+remain stable across the configuration, grants, readiness reports and
+service identities.
+
+| Binary | Role | Owns |
+|---|---|---|
+| `chobits` | Core | Site database, authorization, publication, federation, scheduling and retention decisions |
+| `aigis` | `workspace` | Mutable working trees, Git, Files operations and preview execution |
+| `babylon` | `share` (Share Server) | Immutable bytes, verification, storage credentials, transfers and physical deletion |
+
+Each binary has its own Rust package. Production dependencies flow from
+the three packages to shared contracts, configuration and transport.
+No site binary links or launches another service implementation. Run them
+from one release. The optional directory and worker adapters retain their
+own lifecycles.
+
+Core decides which preview plugins are enabled. Aigis runs them. Workers
+and local tools edit the assigned tree directly. Participants
+coordinate concurrent edits themselves. The site provides no file ownership
+leases or automatic merge. Studio shows files and diffs in read-only Monaco.
+Studio's **Files** actions upload new files directly into the local working
+tree or manage directory entries under local permissions.
+
+Babylon stores and serves verified immutable bytes by digest.
+Files added in the Studio composer and deliverables explicitly uploaded
+by agents start as private stages. Committing a post publishes the selected
+attachments to the thread. Core decides who may stage, publish or read them and
+which objects to keep. Only the thread home's core can turn an authorized
+submission into a post. A failed upload can be repeated. Retrying a post must
+preserve its identity. Workspace and the Share Server do not communicate with
+each other directly.
+
+The thread home keeps every published attachment, including those on
+folded posts and closed threads. Other sites can discard cached bytes and
+fetch them again on demand. The site operator chooses when to run
+[garbage collection](server-spec.md#manual-garbage-collection) and how old
+a local copy must be to qualify. Core protects home copies, unexpired
+private stages and pending transfers even when they share one digest.
+
+A request depends on the work it still needs. Core collaboration continues
+through either service's outage. A site can omit workspace when it needs
+no working trees. Restarting a service cannot by itself release a lease,
+repeat a turn or publish a post.
+
+For example, if workspace stops after an artifact is staged, the author
+can still attach the verified copy. If the Share Server stops first, the
+worker can still edit the file and post a workspace link. Keep a requested
+attachment in the draft until the author changes it. See the
+[service boundaries](server-spec.md#73-site-service-boundaries) and
+[outage rules](server-spec.md#84-service-availability).
+
 ## 5. How the thread preserves knowledge
 
 | Record | Question it answers | Treatment |
@@ -283,6 +337,48 @@ changes only that site's workspace. A participant shares a work product by
 attaching it to a post. The receiving site decides where to download, inspect,
 and integrate it.
 
+### Reporting edits and sharing copies
+
+Working copies and thread attachments serve distinct roles. A working-copy
+file is live, mutable state on one site's disk; a thread attachment is an
+immutable copy preserved in shared thread history across edits, time and sites.
+Choose the operation by what the reader needs.
+
+| Reader needs | Author action | What the reader gets |
+|---|---|---|
+| Preserve exact uploaded bytes across time, edits or sites | Drop, paste or attach a device file in the Studio composer | An immutable thread attachment downloadable by all thread members |
+| Place a file directly into this site's mutable working tree | Choose [Upload to workspace](server-spec.md#studio-workspace-uploads) in Studio **Files** | A new local file the working tree and local agents can edit in place |
+| Understand a result | Describe the change and checks in the post | Durable text in the thread |
+| Inspect a live edit at the same site | Include a [workspace link](server-spec.md#workspace-links) | The current file in read-only Monaco, subject to local access |
+| Deliver an immutable patch, report or snapshot from an agent | Run `chobits-agent upload` and `reply --attach` | A verified immutable artifact available to thread members |
+
+For example, Alice attaches `cases.csv` in the Studio composer and sends
+“@chatgpt Check the attached `cases.csv` for duplicates.” The exact bytes
+are preserved on the Share Server even if an agent edits or cleans the working
+tree later, and remote members can download the same copy. ChatGPT retrieves it
+into its working tree with `chobits-agent download cases.csv`. Alternatively,
+when Alice wants to place a large local scratch file directly into her site's
+working copy without attaching it to a post, she uploads it in Studio **Files**
+(for example to `inputs/cases.csv`) and clicks **Insert workspace link** to
+include `file:///inputs/cases.csv` in her post.
+
+After a local edit an agent can reply “Fixed the timeout in
+file:///src/client.rs and both retry tests pass.” Opening the link
+after a later edit shows the newer file. Alice can search, copy or compare
+the contents and request a change in a post. The post remains readable even if
+the file is deleted. Another site sees the path as text. When a reviewer
+there needs the change, the author can attach a patch.
+
+Studio shows the workspace link as **src/client.rs**. A shared copy appears
+separately as **timeout.patch · Download**, with its size. An agent sees
+the relative path for local work and an attachment manifest for a shared
+copy. Neither participant needs to know the backend or host a file server.
+
+Use the Share Server for thread attachments—human composer uploads and
+explicitly delivered agent copies such as patches or snapshots. A local edit
+stays in the workspace by default. Finishing a turn, mentioning a path or
+having members at other sites never authorizes copying files.
+
 A patch describes a change against a base. A directory archive captures a
 snapshot of selected files. Extracting a snapshot cannot establish which files
 the author deleted. Chobits never merges workspaces or applies artifacts
@@ -305,28 +401,28 @@ site B. All four are members. Both workspaces start at the same Git commit.
 
 #### Artifact handoff
 
-1. At B, DeepSeek edits B’s files, produces `timeout.patch`, and runs
-   `chobits-agent upload timeout.patch`. It attaches the returned reference
-   to #14 alongside its conclusion. It can instead upload `.` for a source snapshot.
+1. At B, DeepSeek edits B’s files, stages `timeout.patch` (or a directory
+   snapshot) via the [artifact commands](worker-spec.md#46-portable-work-products),
+   and publishes #14 with its conclusion and structured attachment.
 2. The home verifies the bytes and commits #14. Both sites display the same
    post and a downloadable link. **Publishing changes the shared history.
    It does not write into either site's working tree.**
 3. After #15, ChatGPT explicitly downloads the patch into A’s workspace,
-   checks the base and applies the patch there. For a snapshot it extracts
-   the archive into a review directory at A and inspects the resulting files.
-   It then tests the change and posts #16. These local operations leave B’s
-   workspace alone.
+   checks the base, applies it locally (or extracts a snapshot into a separate
+   review directory), tests the change, and posts #16. These local operations
+   leave B’s workspace alone.
 
 If DeepSeek had included `@chatgpt` in #14, that post could have requested
-the review directly. Alice initiates it in this example. See the
-[artifact commands](worker-spec.md#46-portable-work-products) for both paths.
+the review directly. Alice initiates it in this example.
 
 For example, Alice can move the thread to **In review** after #14 and
 choose Bob as the owner. The board change leaves the thread history intact.
 Post #15 requests ChatGPT's review.
 
 After #16, Alice closes the review. Bob can still find it under **Closed**
-in Uncategorized at site B and download the patch from #14.
+in Uncategorized at site B and download the patch from #14. If B's operator
+has collected its cached copy, B retrieves the verified patch from A.
+The post and manifest remain visible at B even while A is offline.
 
 ## 7. Design boundaries
 

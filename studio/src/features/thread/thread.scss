@@ -812,6 +812,7 @@
     transform $duration-moderate-02 motion(entrance, expressive) $duration-fast-01,
     border-color $duration-fast-02 motion(standard, productive);
   &:focus-within { border-color: var(--cds-focus); outline: 1px solid var(--cds-focus); outline-offset: -1px; }
+  &.is-drag-over { border-color: var(--cds-interactive); background: var(--cds-layer-selected-01); }
 }
 
 .cb-composer-atts { @include row($spacing-02, center, wrap); padding: $spacing-02 $spacing-04; border-bottom: 1px solid var(--cds-border-subtle-00); }
@@ -876,9 +877,21 @@
 .cb-ghost-mirror-suffix { color: var(--cds-text-placeholder); }
 
 // Workspace Attach Popover & Wake Plan Whisper Bar
-.cb-attach-popover-content { min-width: 260px; max-width: 380px; max-height: 240px; overflow-y: auto; padding: $spacing-02 0; }
+.cb-attach-popover-content { min-width: 260px; max-width: 380px; max-height: 280px; overflow-y: auto; padding: $spacing-02 0; }
+.cb-attach-section-head {
+  padding: $spacing-02 $spacing-04 $spacing-01;
+  font-family: var(--sans);
+  @include type.type-style('label-01');
+  color: var(--cds-text-helper);
+}
+.cb-attach-device-btn {
+  font-family: var(--sans);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  margin-bottom: $spacing-01;
+}
 .cb-attach-option { justify-content: space-between; font-family: var(--mono); font-size: 0.75rem; }
-.cb-attach-path { @include ellipsis; }
+.cb-attach-path { @include ellipsis; flex: 1; min-width: 0; }
+.cb-attach-size { @include mono-xs; flex-shrink: 0; }
 
 .cb-whisper-bar { @include row($spacing-03, center, wrap); justify-content: space-between; padding-top: $spacing-01; }
 .cb-whisper-left {

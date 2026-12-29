@@ -10,16 +10,13 @@ function makeFile(path: string, content = ''): WorkspaceFile {
   return {
     path,
     content,
-    savedContent: content,
+    contentLoaded: true,
     updatedAt: '2026-12-09T00:00:00Z',
   };
 }
 
 describe('normalizeWorkspacePath', () => {
-  it('strips chobits-file:// prefix and leading slashes or ./', () => {
-    expect(normalizeWorkspacePath('chobits-file://rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
-    expect(normalizeWorkspacePath('chobits-file:///rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
-    expect(normalizeWorkspacePath('chobits-file://./src/lib.rs')).toBe('src/lib.rs');
+  it('strips leading slashes or ./ and collapses duplicate slashes without stripping retired schemes', () => {
     expect(normalizeWorkspacePath('./rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
     expect(normalizeWorkspacePath('/rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
     expect(normalizeWorkspacePath('///././src//main.ts')).toBe('src/main.ts');
@@ -27,9 +24,8 @@ describe('normalizeWorkspacePath', () => {
 
   it('preserves dot-directories and handles empty or whitespace inputs', () => {
     expect(normalizeWorkspacePath('.chobits/thread.json')).toBe('.chobits/thread.json');
-    expect(normalizeWorkspacePath('  chobits-file://.chobits/thread.json  ')).toBe('.chobits/thread.json');
+    expect(normalizeWorkspacePath('  .chobits/thread.json  ')).toBe('.chobits/thread.json');
     expect(normalizeWorkspacePath('   ')).toBe('');
-    expect(normalizeWorkspacePath('chobits-file://')).toBe('');
     expect(normalizeWorkspacePath('./')).toBe('');
   });
 
@@ -64,8 +60,8 @@ describe('detectMonacoLanguage', () => {
     expect(detectMonacoLanguage('web/styles.css')).toBe('css');
   });
 
-  it('handles chobits-file:// prefixes, uppercase extensions, dotfiles, and unknown extensions', () => {
-    expect(detectMonacoLanguage('chobits-file://RTL/CACHE.SV')).toBe('systemverilog');
+  it('handles uppercase extensions, dotfiles, and unknown extensions', () => {
+    expect(detectMonacoLanguage('RTL/CACHE.SV')).toBe('systemverilog');
     expect(detectMonacoLanguage('Dockerfile')).toBe('dockerfile');
     expect(detectMonacoLanguage('.gitignore')).toBe('plaintext');
     expect(detectMonacoLanguage('data/archive.bin')).toBe('plaintext');
@@ -124,9 +120,9 @@ describe('buildWorkspaceTree', () => {
     ]);
   });
 
-  it('normalizes dirty input paths when building the tree', () => {
+  it('normalizes leading slashes when building the tree', () => {
     const files: WorkspaceFile[] = [
-      makeFile('chobits-file:///src/main.ts', 'export {};'),
+      makeFile('/src/main.ts', 'export {};'),
       makeFile('./NOTES.md', '# Notes'),
       makeFile('   ', 'ignored'),
     ];

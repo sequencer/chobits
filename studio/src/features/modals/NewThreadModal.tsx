@@ -1,24 +1,32 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, ComposedModal, ModalBody, ModalFooter, ModalHeader, Theme } from '@carbon/react';
+import { Button, ComposedModal, DismissibleTag, InlineNotification, ModalBody, ModalFooter, ModalHeader, Theme } from '@carbon/react';
+import { Attachment as AttachmentIcon } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
 import { SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { useI18n, useSliceT } from '../../i18n';
 import { DropdownField } from '../../components/DropdownField';
-import { fetchProjectRepository, type RepositoryBranches } from '../../api/httpClient';
+import {
+  apiUploadBlob,
+  fetchProjectRepository,
+  type RepositoryBranches,
+} from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
-import type { SpawnAgentInput } from '../../types/models';
+import type { Attachment, SpawnAgentInput } from '../../types/models';
 import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
 import '../../styles/carbon-modal.scss';
 
 const NewThreadModalBody = memo(function NewThreadModalBody() {
-  const { tc } = useI18n();
+  const { locale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
   const { theme, viewer, completionModel, projects, identities, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
     (s) => ({
@@ -45,6 +53,14 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     ? savedDraft.emptyWorkspace ? ':empty' : savedDraft.baseRef ?? '' : '');
   const workspaceChoice = workspace === ':empty' ? { emptyWorkspace: true } : workspace ? { baseRef: workspace } : {};
   const [lookupFailed, setLookupFailed] = useState(false);
+
+  const [attachedCopies, setAttachedCopies] = useState<Attachment[]>([]);
+  const [attachingCopy, setAttachingCopy] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
+
+  const copyFileInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     if (!live || !resolvedProjectId) return;
     const request = new AbortController();
@@ -115,13 +131,78 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     return true;
   }, [actions, mentionWizard, prompt, savedDraft, slashWizard]);
 
+  const handleSelectAttachCopies = async (files: readonly File[] | FileList | null) => {
+    const list = files ? Array.from(files) : [];
+    if (!list.length || attachingCopy) return;
+    setAttachError(null);
+    setFailedAttachFiles([]);
+    setAttachingCopy(true);
+    const failed: File[] = [];
+    let firstErr: unknown = null;
+    try {
+      const staged: Attachment[] = [];
+      for (const file of list) {
+        try {
+          staged.push(await apiUploadBlob(file));
+        } catch (err) {
+          if (!firstErr) firstErr = err;
+          failed.push(file);
+        }
+      }
+      if (staged.length > 0) {
+        setAttachedCopies((prev) => {
+          const seen = new Set(prev.map((a) => a.uri));
+          return [...prev, ...staged.filter((a) => !seen.has(a.uri))];
+        });
+      }
+      if (failed.length > 0 && firstErr) {
+        setFailedAttachFiles(failed);
+        setAttachError(formatServiceErrorMessage(firstErr, locale));
+      }
+    } finally {
+      setAttachingCopy(false);
+      if (copyFileInputRef.current) copyFileInputRef.current.value = '';
+    }
+  };
+
+  const handleCanvasDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+    e.preventDefault();
+    void handleSelectAttachCopies(e.dataTransfer.files);
+  };
+
+  const handlePromptPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles: File[] = [];
+    if (e.clipboardData?.files?.length) {
+      pastedFiles.push(...Array.from(e.clipboardData.files));
+    } else if (e.clipboardData?.items?.length) {
+      for (const item of Array.from(e.clipboardData.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void handleSelectAttachCopies(pastedFiles);
+    }
+  };
+
   const handleSubmit = () => {
     const trimmed = prompt.trim();
-    if (!trimmed || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
+    if (!trimmed || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
+
     const createdId = actions.createThread({
       ...workspaceChoice,
-      title: '', prompt: trimmed, projectId: resolvedProjectId, summaryAgent: null, spawnAgent, draftId: savedDraft?.id,
+      title: '',
+      prompt: trimmed,
+      projectId: resolvedProjectId,
+      summaryAgent: null,
+      spawnAgent,
+      draftId: savedDraft?.id,
+      ...(attachedCopies.length > 0 ? { attachments: attachedCopies } : {}),
     });
     actions.closeNewThreadModal();
     if (createdId) actions.openThread(createdId);
@@ -135,10 +216,15 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     <Theme theme={carbonTheme}>
       <ComposedModal
         open size="lg" isFullWidth className="cb-stacked-modal cb-nt-floating-modal" containerClassName="cb-nt-floating-container"
-        preventCloseOnClickOutside={blockingOverlay} onClose={() => (blockingOverlay ? false : requestExit())} data-testid="new-thread-floating-modal"
+        preventCloseOnClickOutside={blockingOverlay || attachingCopy} onClose={() => (blockingOverlay || attachingCopy ? false : requestExit())} data-testid="new-thread-floating-modal"
       >
         <ModalBody className="cb-nt-floating-body">
-          <div ref={canvasRef} className="cb-nt-canvas">
+          <div
+            ref={canvasRef}
+            className="cb-nt-canvas"
+            onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
+            onDrop={handleCanvasDrop}
+          >
             <GhostMirrorOverlay text={prompt} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix} onAccept={ghostCompletion.acceptSuggestion} mirrorRef={ghostCompletion.mirrorRef} className="cb-nt-ghost-mirror" testId="new-thread-ghost" />
             <textarea
               id="new-thread-prompt-input" ref={promptRef} className="cb-nt-borderless-textarea"
@@ -147,6 +233,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               onCompositionStart={ghostCompletion.handleCompositionStart} onCompositionEnd={ghostCompletion.handleCompositionEnd} onScroll={ghostCompletion.handleScroll}
               onMouseDown={() => { if (mentionWizard.isOpen) mentionWizard.closeReset(); if (slashWizard.isOpen) slashWizard.closeReset(); }}
               onChange={ghostCompletion.handleChange}
+              onPaste={handlePromptPaste}
               onKeyDown={(e) => {
                 if (ghostCompletion.handleKeyDown(e) || mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e)) return;
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(); }
@@ -155,6 +242,67 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="nt-completion" />
             <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="nt-slash" />
           </div>
+
+          <div className="cb-nt-file-section">
+            <input
+              ref={copyFileInputRef}
+              type="file"
+              multiple
+              hidden
+              aria-hidden="true"
+              data-testid="new-thread-attach-copy-input"
+              onChange={(e) => void handleSelectAttachCopies(e.target.files)}
+            />
+            <div className="cb-nt-file-toolbar">
+              <Button
+                kind="ghost"
+                size="sm"
+                renderIcon={AttachmentIcon}
+                disabled={attachingCopy}
+                data-testid="new-thread-attach-copy-btn"
+                onClick={() => copyFileInputRef.current?.click()}
+              >
+                {attachingCopy ? t('newThreadAttachingStatus') : t('newThreadAttachCopyBtn')}
+              </Button>
+            </div>
+
+            {attachedCopies.length > 0 && (
+              <div className="cb-nt-attached-copies" data-testid="new-thread-attached-copies">
+                {attachedCopies.map((att) => (
+                  <DismissibleTag
+                    key={att.uri}
+                    size="sm"
+                    type="cool-gray"
+                    text={att.name}
+                    onClose={() => setAttachedCopies((prev) => prev.filter((a) => a.uri !== att.uri))}
+                  />
+                ))}
+              </div>
+            )}
+
+            {attachError && (
+              <div className="cb-nt-attach-error">
+                <InlineNotification
+                  kind="error"
+                  lowContrast
+                  title={t('newThreadAttachFailedTitle')}
+                  subtitle={attachError}
+                  onCloseButtonClick={() => { setAttachError(null); setFailedAttachFiles([]); }}
+                />
+                {failedAttachFiles.length > 0 && (
+                  <Button
+                    kind="tertiary"
+                    size="sm"
+                    disabled={attachingCopy}
+                    onClick={() => void handleSelectAttachCopies(failedAttachFiles)}
+                  >
+                    {tStore('retryUploadBtn')}
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+
           {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
           {lookupFailed && <p className="cb-modal-helper" role="alert">{git('loadError')}</p>}
           {repository && <DropdownField id="thread-workspace" label={git('workspace')} value={workspace}
@@ -162,8 +310,10 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             options={[['', repository.baseRef], ...repository.branches.filter((b) => b !== repository.baseRef)
               .map((b): [string, string] => [b, b]), [':empty', git('empty')]]} />}
           <div className="cb-nt-actions-bar">
-            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
-            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={handleSubmit} data-testid="new-thread-create-btn">{t('newThreadCreateBtn')}</Button>
+            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
+            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => handleSubmit()} data-testid="new-thread-create-btn">
+              {t('newThreadCreateBtn')}
+            </Button>
           </div>
         </ModalBody>
       </ComposedModal>

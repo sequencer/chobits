@@ -250,7 +250,7 @@ def _run_pty_mode(args: list[str]) -> int:
                     {"type": "GENERIC", "content": "report.txt"},
                     {
                         "type": "PLANNER_RESPONSE",
-                        "content": f"Fake agy reply on {sid} with chobits-file://report.txt",
+                        "content": f"Fake agy reply on {sid} with file:///report.txt",
                     },
                 ],
             )
@@ -302,7 +302,7 @@ def _run_pty_mode(args: list[str]) -> int:
                     [
                         {
                             "type": "PLANNER_RESPONSE",
-                            "content": f"Fake agy reply on {sid} with chobits-file://report.txt [steer: {note_text}]",
+                            "content": f"Fake agy reply on {sid} with file:///report.txt [steer: {note_text}]",
                         }
                     ],
                 )
@@ -338,7 +338,7 @@ def _run_pty_mode(args: list[str]) -> int:
                         {"type": "USER_INPUT", "content": cont_reason},
                         {
                             "type": "PLANNER_RESPONSE",
-                            "content": f"Fake agy reply on {sid} with chobits-file://report.txt [continued: {cont_reason}]",
+                            "content": f"Fake agy reply on {sid} with file:///report.txt [continued: {cont_reason}]",
                         },
                     ],
                 )
@@ -458,7 +458,7 @@ def main() -> int:
                 "event": "result",
                 "status": "COMPLETED",
                 "session_id": sid,
-                "response": f"Fake agy reply on {sid} with chobits-file://report.txt",
+                "response": f"Fake agy reply on {sid} with file:///report.txt",
             }
         ),
         flush=True,

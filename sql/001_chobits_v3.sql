@@ -173,6 +173,7 @@ CREATE TABLE threads (
     revoked_revision INTEGER,
     last_synced_at TEXT,
     summary_agent TEXT,
+    summary_author TEXT,
     summary TEXT NOT NULL DEFAULT '',
     summary_updated_at TEXT,
     summary_revision INTEGER NOT NULL DEFAULT 0,

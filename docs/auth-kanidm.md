@@ -124,6 +124,22 @@ in
         reverse_proxy 127.0.0.1:4180
       }
 
+      # Direct grants authorize these requests at Aigis and Babylon.
+      @workspace path_regexp ^/fed/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
+      handle @workspace {
+        reverse_proxy 127.0.0.1:${toString config.services.chobits.workspace.ingressPort} {
+          header_up -Cookie
+          flush_interval -1
+        }
+      }
+      @blobs path /fed/v1/blobs /fed/v1/blobs/*
+      handle @blobs {
+        reverse_proxy 127.0.0.1:${toString config.services.chobits.share.ingressPort} {
+          header_up -Cookie
+          flush_interval -1
+        }
+      }
+
       handle {
         forward_auth 127.0.0.1:4180 {
           uri /oauth2/auth
@@ -147,6 +163,8 @@ in
   services.chobits = {
     enable = true;
     siteId = "team-a.example.com";
+    workspace.publicOrigin = "https://${domain}";
+    share.publicOrigin = "https://${domain}";
     workerTokenFile = "/run/secrets/chobits-worker-token";
   };
 }

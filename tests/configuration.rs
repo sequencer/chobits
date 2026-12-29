@@ -7,7 +7,7 @@ use std::{fs, process::Command};
 fn documented_configurations_round_trip() {
     for raw in [
         include_str!("../docs/configuration/examples/site.json"),
-        include_str!("../docs/configuration/examples/wuh.json"),
+        include_str!("../docs/configuration/examples/tcp-gateway.json"),
         include_str!("../docs/configuration/examples/shared.json"),
         include_str!("../docs/configuration/examples/worker.json"),
         include_str!("../docs/configuration/examples/directory.json"),
@@ -47,7 +47,7 @@ fn studio_transport_and_permission_defaults() {
         "full-access"
     );
     let site = parse_settings_str(
-        include_str!("../docs/configuration/examples/wuh.json"),
+        include_str!("../docs/configuration/examples/tcp-gateway.json"),
         None,
     )
     .unwrap()
@@ -191,9 +191,11 @@ fn interactive_config_init_keeps_credentials_separate_and_preserves_worker_setti
     assert!(output.status.success());
     let path = dir.join("worker-token");
     let token = fs::read_to_string(&path).unwrap();
-    assert!(
-        !token.trim().is_empty() && !String::from_utf8_lossy(&output.stdout).contains(token.trim())
-    );
+    let instructions = String::from_utf8_lossy(&output.stdout);
+    assert!(!token.trim().is_empty() && !instructions.contains(token.trim()));
+    for command in ["chobits serve", "aigis", "babylon"] {
+        assert!(instructions.contains(&format!("{command} --config ")));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -310,6 +312,8 @@ fn invalid_config_mutations_never_write_and_removed_commands_are_rejected() {
     fs::write(&path, original).unwrap();
     for args in [
         &["config", "validate"][..],
+        &["serve-share", "--help"],
+        &["serve-workspace", "--help"],
         &["harness", "set", "codex"],
         &["configure"],
         &["config", "init", "--set", "site.id=other"],

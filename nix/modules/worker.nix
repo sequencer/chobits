@@ -8,6 +8,10 @@
 let
   cfg = config.services.chobits.worker;
   coLocatedSite = config.services.chobits.enable or false;
+  coLocatedWorkspace =
+    coLocatedSite
+    && (config.services.chobits.workspace.enable or true)
+    && cfg.workspacesDir == config.services.chobits.workspacesDir;
 in
 {
   imports = [
@@ -82,29 +86,43 @@ in
 
     user = lib.mkOption {
       type = lib.types.singleLineStr;
-      default = if coLocatedSite then config.services.chobits.user else "chobits-worker";
-      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.user else "chobits-worker"'';
-      description = "Unix user running `chobits-worker@` instances.";
+      default = "chobits-worker";
+      description = ''
+        Dedicated Unix user running `chobits-worker@` instances. Kept distinct from
+        `chobits`, `chobits-share`, and `chobits-workspace` even when co-located on a site host
+        so harnesses never inherit access to `site.db`, `blobs/`, or site/service keys.
+      '';
     };
 
     group = lib.mkOption {
       type = lib.types.singleLineStr;
-      default = if coLocatedSite then config.services.chobits.group else "chobits-worker";
-      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.group else "chobits-worker"'';
-      description = "Unix group running `chobits-worker@` instances.";
+      default = "chobits-worker";
+      description = "Dedicated Unix group running `chobits-worker@` instances.";
+    };
+
+    workspaceGroup = lib.mkOption {
+      type = lib.types.singleLineStr;
+      default =
+        if coLocatedSite then config.services.chobits.workspaceGroup else "chobits-worktree";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.workspaceGroup else "chobits-worktree"'';
+      description = ''
+        Shared Unix group granting `chobits-worker` persistent traversal/read-write access to
+        published `<workspaces_dir>/<workspace_id>` trees independently of whether
+        `aigis.service` is running.
+      '';
     };
 
     stateDir = lib.mkOption {
       type = lib.types.str;
-      default = if coLocatedSite then config.services.chobits.stateDir else "/var/lib/chobits";
-      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.stateDir else "/var/lib/chobits"'';
-      description = "Base worker state directory storing `accounts/` and `workspaces/`.";
+      default = "/var/lib/chobits-worker";
+      description = "Private worker state directory storing worker-owned `accounts/` (`0700`, separate from the site's `stateDir`).";
     };
 
     workspacesDir = lib.mkOption {
       type = lib.types.str;
-      default = if coLocatedSite then config.services.chobits.workspacesDir else "${cfg.stateDir}/workspaces";
-      defaultText = lib.literalExpression ''"''${config.services.chobits.worker.stateDir}/workspaces"'';
+      default =
+        if coLocatedSite then config.services.chobits.workspacesDir else "/var/lib/chobits/workspaces";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.workspacesDir else "/var/lib/chobits/workspaces"'';
       description = "Workspace root passed to worker adapters (`CHOBITS_WORKSPACES_DIR`).";
     };
 
@@ -138,26 +156,28 @@ in
       ++ cfg.extraSystemPackages;
 
     users.groups.${cfg.group} = lib.mkIf (cfg.group == "chobits-worker") {
-      gid = lib.mkDefault 974;
+      gid = lib.mkDefault 977;
     };
+
+    users.groups.${cfg.workspaceGroup} = {
+      gid = lib.mkDefault 978;
+    };
+
     users.users.${cfg.user} = lib.mkIf (cfg.user == "chobits-worker") {
       isSystemUser = true;
-      uid = lib.mkDefault 974;
+      uid = lib.mkDefault 977;
       group = cfg.group;
+      extraGroups = [ cfg.workspaceGroup ];
       home = cfg.stateDir;
+      createHome = false;
     };
 
     systemd.tmpfiles.rules =
-      lib.optionals (!coLocatedSite) [
-        "d /etc/chobits 0755 root root -"
-        "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
-      ]
-      ++ lib.optional (
-        coLocatedSite && cfg.stateDir != config.services.chobits.stateDir
-      ) "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
-      ++ [
-        "d '${cfg.workspacesDir}' 0750 ${cfg.user} ${cfg.group} -"
-      ]
+      lib.optional (!coLocatedSite) "d /etc/chobits 0755 root root -"
+      ++ lib.optional (cfg.stateDir != "/var/lib/chobits-worker")
+        "d '${cfg.stateDir}' 0700 ${cfg.user} ${cfg.group} -"
+      ++ lib.optional (!coLocatedWorkspace)
+        "d '${cfg.workspacesDir}' 0710 root ${cfg.workspaceGroup} -"
       ++ lib.optional (
         cfg.environmentFile != null && builtins.dirOf cfg.environmentFile != "/etc/chobits"
       ) "d '${builtins.dirOf cfg.environmentFile}' 0755 root root -";
@@ -179,19 +199,24 @@ in
         cfg.workersPackage
         "/run/current-system/sw"
       ];
-      environment = {
-        CHOBITS_STATE_DIR = cfg.stateDir;
-        CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
-        DISABLE_AUTOUPDATER = "1";
-        NO_UPDATE_NOTIFIER = "1";
-      } // lib.optionalAttrs (config.services.chobits.settings != { }) {
-        CHOBITS_CONFIG_FILE = "/etc/chobits/config.json";
-      } // cfg.extraEnvironment;
+      environment =
+        {
+          CHOBITS_STATE_DIR = cfg.stateDir;
+          CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
+          DISABLE_AUTOUPDATER = "1";
+          NO_UPDATE_NOTIFIER = "1";
+        }
+        // lib.optionalAttrs (config.services.chobits.settings != { }) {
+          CHOBITS_CONFIG_FILE = "/etc/chobits/config.json";
+        }
+        // cfg.extraEnvironment;
       serviceConfig =
         {
           User = cfg.user;
           Group = cfg.group;
+          SupplementaryGroups = [ cfg.workspaceGroup ];
           WorkingDirectory = cfg.stateDir;
+          UMask = "0007";
           LoadCredential = [
             (
               if cfg.workerTokenFile != null then
@@ -204,6 +229,10 @@ in
           Restart = "on-failure";
           RestartPreventExitStatus = [ 78 ];
           RestartSec = 5;
+        }
+        // lib.optionalAttrs (cfg.stateDir == "/var/lib/chobits-worker") {
+          StateDirectory = "chobits-worker";
+          StateDirectoryMode = "0700";
         }
         // lib.optionalAttrs (cfg.environmentFile != null) {
           EnvironmentFile = [ "-${cfg.environmentFile}" ];

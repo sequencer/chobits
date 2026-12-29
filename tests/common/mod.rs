@@ -1,3 +1,4 @@
+pub mod services;
 use chobits::federation::FederationEngine;
 use chobits::federation::types::ClaimTurnRequest;
 use uuid::Uuid;

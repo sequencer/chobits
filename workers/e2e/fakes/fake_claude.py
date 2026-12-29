@@ -411,7 +411,7 @@ def _run_interactive_pty(args: list[str]) -> int:
                         },
                     },
                 )
-            reply = f"Fake claude reply on {sid}{slot_tag} with chobits-file://claude-report.txt"
+            reply = f"Fake claude reply on {sid}{slot_tag} with file:///claude-report.txt"
             _append_jsonl(
                 transcript_path,
                 {
@@ -587,7 +587,7 @@ def main() -> int:
         ),
         flush=True,
     )
-    reply = f"Fake claude reply on {sid}{slot_tag} with chobits-file://claude-report.txt"
+    reply = f"Fake claude reply on {sid}{slot_tag} with file:///claude-report.txt"
     print(
         json.dumps(
             {

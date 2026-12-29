@@ -53,9 +53,9 @@ async fn spawn_local_site(
         .worker_token(Some(WORKER_TOKEN.into()))
         .build();
     mutate(&mut cfg);
-    let engine = FederationEngine::open(cfg).await.unwrap();
+    let engine = common::services::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = chobits::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::fixtures::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -508,17 +508,53 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     let ws_id = th["workspaceId"].as_str().unwrap().to_owned();
     assert!(Uuid::parse_str(&ws_id).is_ok());
 
-    // Write valid workspace file and capture ETag.
-    let put1 = http
+    // JSON editor PUT is retired -> 415 Unsupported Media Type.
+    let json_put = http
         .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "content": "pub fn answer() -> u32 { 42 }\n" }))
         .send()
         .await
-        .unwrap()
-        .error_for_status()
         .unwrap();
+    assert_eq!(json_put.status().as_u16(), 415);
+
+    // Binary PUT without If-None-Match: * or with If-Match -> 400 Bad Request.
+    let missing_precond = http
+        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body("pub fn answer() -> u32 { 42 }\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_precond.status().as_u16(), 400);
+
+    let bad_if_match = http
+        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::IF_MATCH, "\"0000000000000000\"")
+        .body("overwrite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_if_match.status().as_u16(), 400);
+
+    // Create-only raw binary PUT -> 201 Created with strong ETag and size_bytes.
+    let put1 = http
+        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body("pub fn answer() -> u32 { 42 }\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put1.status().as_u16(), 201);
     let etag1 = put1
         .headers()
         .get(reqwest::header::ETAG)
@@ -527,7 +563,31 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .unwrap()
         .to_owned();
     let put1_file: Value = put1.json().await.unwrap();
+    assert_eq!(put1_file["path"], "src/lib.rs");
     assert_eq!(put1_file["etag"], etag1);
+    assert_eq!(put1_file["size_bytes"], 30);
+
+    // Upload a binary file and create a >512 KiB file on disk; both must be listed in metadata.
+    let bin_bytes: Vec<u8> = vec![0x00, 0x01, 0x89, 0x50, 0x4e, 0x47, 0xff];
+    let put_bin = http
+        .put(format!("{url}/fed/v1/threads/{thread_id}/files/bin%2Fdata.bin"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body(bin_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_bin.status().as_u16(), 201);
+    let bin_etag = put_bin.headers()[reqwest::header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let ws_root = engine.config.effective_workspaces_dir().join(&ws_id);
+    let big_bytes = vec![b'x'; 600 * 1024];
+    fs::write(ws_root.join("large.txt"), &big_bytes).unwrap();
 
     let listed: Value = http
         .get(format!("{url}/fed/v1/threads/{thread_id}/files"))
@@ -541,68 +601,55 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .json()
         .await
         .unwrap();
-    let listed_file = listed["files"]
-        .as_array()
-        .unwrap()
+    let files_arr = listed["files"].as_array().unwrap();
+    let listed_file = files_arr
         .iter()
         .find(|file| file["path"] == "src/lib.rs")
         .unwrap();
     assert_eq!(listed_file["etag"], etag1);
+    assert!(listed_file.get("content").is_none(), "listing must separate metadata from text");
+    assert_eq!(listed_file["sizeBytes"], 30);
+    assert_eq!(listed_file["isBinary"], false);
+    assert_eq!(listed_file["tooLarge"], false);
 
-    // Stale If-Match -> 409 Conflict.
-    let stale_put = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
-        .header("x-auth-issuer", "idp")
-        .header("x-auth-subject", "sub-owner")
-        .header(reqwest::header::IF_MATCH, "\"0000000000000000\"")
-        .json(&json!({ "content": "overwrite" }))
-        .send()
-        .await
+    let listed_bin = files_arr
+        .iter()
+        .find(|file| file["path"] == "bin/data.bin")
         .unwrap();
-    assert_eq!(stale_put.status().as_u16(), 409);
+    assert_eq!(listed_bin["etag"], bin_etag);
+    assert_eq!(listed_bin["isBinary"], true);
+    assert_eq!(listed_bin["sizeBytes"], bin_bytes.len() as u64);
 
-    // Matching If-Match -> 200 OK with updated ETag.
-    let ok_put = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+    let listed_big = files_arr
+        .iter()
+        .find(|file| file["path"] == "large.txt")
+        .unwrap();
+    assert_eq!(listed_big["tooLarge"], true);
+    assert_eq!(listed_big["sizeBytes"], big_bytes.len() as u64);
+
+    // Raw binary GET downloads binary and >512 KiB files with ETag.
+    let raw_bin_resp = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}/files/bin%2Fdata.bin"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
-        .header(reqwest::header::IF_MATCH, &etag1)
-        .json(&json!({ "content": "pub fn answer() -> u32 { 43 }\n" }))
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    let etag2 = ok_put
-        .headers()
-        .get(reqwest::header::ETAG)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    assert_ne!(etag1, etag2);
-    let ok_put_file: Value = ok_put.json().await.unwrap();
-    assert_eq!(ok_put_file["etag"], etag2);
+    assert_eq!(raw_bin_resp.headers()[reqwest::header::ETAG].to_str().unwrap(), bin_etag);
+    assert_eq!(raw_bin_resp.bytes().await.unwrap().as_ref(), bin_bytes.as_slice());
 
-    // An intervening local writer invalidates the editor's listed ETag.
-    let ws_root = engine.config.effective_workspaces_dir().join(&ws_id);
+    // Local worker edits `src/lib.rs` directly; create-only PUT onto occupied path -> 409 preserving bytes.
     fs::write(ws_root.join("src/lib.rs"), "local change\n").unwrap();
-    let stale_editor = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
-        .header("x-auth-issuer", "idp")
-        .header("x-auth-subject", "sub-owner")
-        .header(reqwest::header::IF_MATCH, &etag2)
-        .json(&json!({ "content": "draft" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stale_editor.status().as_u16(), 409);
     let duplicate_create = http
         .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .header(reqwest::header::IF_NONE_MATCH, "*")
-        .json(&json!({ "content": "duplicate" }))
+        .body("duplicate")
         .send()
         .await
         .unwrap();
@@ -611,7 +658,9 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         fs::read_to_string(ws_root.join("src/lib.rs")).unwrap(),
         "local change\n"
     );
-    http.post(format!("{url}/fed/v1/threads/{thread_id}/files-rename"))
+
+    let rename_resp: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/files-rename"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "from": "src/lib.rs", "to": "src/renamed.rs" }))
@@ -619,7 +668,11 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .await
         .unwrap()
         .error_for_status()
+        .unwrap()
+        .json()
+        .await
         .unwrap();
+    assert_eq!(rename_resp["ok"], true);
     assert!(!ws_root.join("src/lib.rs").exists());
 
     let read_file = http
@@ -639,6 +692,104 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     assert_eq!(read_file["etag"], read_etag);
     assert_eq!(read_file["content"], "local change\n");
 
+    // Retired `POST /files-import` route MUST be absent (Workspace never pushes into Share Server).
+    let retired_import = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/files-import"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .json(&json!({ "path": "bin/data.bin", "expected_version": bin_etag }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(retired_import.status().as_u16(), 404 | 405));
+
+    // Pre-thread device blob upload + atomic opening-post attachment remains downloadable
+    // even after workspace files change.
+    let intro_bytes = b"immutable opening attachment\x00\xff".to_vec();
+    let staged_intro: Value = http
+        .post(format!("{url}/fed/v1/blobs?name=intro.bin"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(intro_bytes.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let intro_sha = staged_intro["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(staged_intro["name"], "intro.bin");
+    assert_eq!(staged_intro["size_bytes"], intro_bytes.len() as u64);
+
+    let th_with_att: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .json(&json!({
+            "title": "Opening attachment thread",
+            "body": "See attached intro.bin",
+            "attachments": [{
+                "name": "intro.bin",
+                "media_type": "application/octet-stream",
+                "size_bytes": intro_bytes.len(),
+                "sha256": intro_sha,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let att_tid = th_with_att["id"].as_str().unwrap().to_owned();
+    let dl_intro = http
+        .get(format!("{url}/fed/v1/blobs/{intro_sha}?thread_id={att_tid}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(dl_intro.as_ref(), intro_bytes.as_slice());
+
+    // Updating thread summary persists and returns committed `summaryAuthor`.
+    http.put(format!("{url}/fed/v1/threads/{thread_id}/summary"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .json(&json!({ "summary": "Updated summary citing file:///src/renamed.rs" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let detail_after_summary: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        detail_after_summary["summaryAuthor"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("owner@")),
+        "expected summaryAuthor on thread detail, got {detail_after_summary:?}"
+    );
+
     // Reject path traversal & `.git` paths (400).
     assert_eq!(
         http.put(format!(
@@ -646,7 +797,9 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
-        .json(&json!({ "content": "bad" }))
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body("bad")
         .send()
         .await
         .unwrap()
@@ -660,7 +813,9 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
-        .json(&json!({ "content": "bad" }))
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body("bad")
         .send()
         .await
         .unwrap()
@@ -709,8 +864,17 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
             .unwrap();
         let sym_id = th_sym["id"].as_str().unwrap().to_owned();
         let sym_ws_id = th_sym["workspaceId"].as_str().unwrap().to_owned();
+        // Initialize the scratch workspace via the API first (per §7.4, a pre-existing uninitialized
+        // directory on disk is preserved as a conflict), then plant a symlinked `.git` inside it.
+        http.get(format!("{url}/fed/v1/threads/{sym_id}/files"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-owner")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
         let sym_ws = engine.config.effective_workspaces_dir().join(&sym_ws_id);
-        fs::create_dir_all(&sym_ws).unwrap();
         std::os::unix::fs::symlink(ws_root.join(".git"), sym_ws.join(".git")).unwrap();
         let git_sym: Value = http
             .get(format!("{url}/fed/v1/threads/{sym_id}/git/status"))
@@ -727,7 +891,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         assert_eq!(git_sym["isGitRepo"], false);
     }
 
-    // Upload blob staged for this thread and attach via `attachRefs`.
+    // Upload blob staged for this thread; manifest contains no custom `ref`/`uri`.
     let uploaded: Value = http
         .post(format!("{url}/fed/v1/blobs?name=renamed.rs&thread_id={thread_id}"))
         .header("x-auth-issuer", "idp")
@@ -742,16 +906,43 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .json()
         .await
         .unwrap();
-    let blob_ref = uploaded["ref"].as_str().unwrap().to_owned();
+    assert!(uploaded.get("ref").is_none());
+    assert!(uploaded.get("uri").is_none());
     let blob_sha = uploaded["sha256"].as_str().unwrap().to_owned();
-    assert!(blob_ref.starts_with("chobits-blob://sha256/"));
+
+    // Retired `attachRefs` and string `attachments` entries MUST be rejected with 400.
+    let retired_refs = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .json(&json!({
+            "body": "Should reject attachRefs",
+            "attachRefs": [format!("chobits-blob://sha256/{blob_sha}/renamed.rs")],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired_refs.status().as_u16(), 400);
+
+    let retired_str_att = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .json(&json!({
+            "body": "Should reject string attachment",
+            "attachments": [format!("chobits-blob://sha256/{blob_sha}/renamed.rs")],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired_str_att.status().as_u16(), 400);
 
     http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({
             "body": "Attached notes",
-            "attachRefs": [blob_ref],
+            "attachments": [uploaded],
         }))
         .send()
         .await
@@ -1282,7 +1473,7 @@ async fn e2e_studio_sse_replay_cursor_reboot_and_lag() {
         .ensure_human_user("idp", "sub-bob", "bob", "Bob")
         .await
         .unwrap();
-    let router = chobits::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::fixtures::routes(engine.clone());
     let get = |path: &str| {
         Request::builder()
             .uri(path)
@@ -3715,12 +3906,36 @@ async fn e2e_r01_workspace_init_worker_first_concurrent_failure_and_reconcile() 
     .await
     .unwrap();
     let ws_dir = engine.config.effective_workspaces_dir().join(&ws_id);
-    // Simulate a checkout interrupted between clone and DB commit (`initialized = 0`).
+    // Simulate a checkout interrupted between atomic directory publication and DB commit (`initialized = 0`),
+    // with the persisted `workspace_preparations` staged identity required by `server-spec.md` §7.4.
     let clone_out = Command::new("git")
         .args(["clone", "--branch", "main", repo_dir.to_str().unwrap(), ws_dir.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(clone_out.status.success(), "fixture clone failed: {}", String::from_utf8_lossy(&clone_out.stderr));
+    {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&ws_dir).unwrap();
+            (meta.dev() as i64, meta.ino() as i64)
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0i64, 0i64);
+        sqlx::query(
+            "INSERT INTO workspace_preparations (
+                 workspace_id, site_id, preparation_id, state,
+                 staged_dev, staged_ino, resolved_ref, verified_commit
+             ) VALUES ($1, 'r01-site', 'prep-r01-fixture', 'staged', $2, $3, 'main', $4)",
+        )
+        .bind(&ws_id)
+        .bind(dev)
+        .bind(ino)
+        .bind(&base_commit)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    }
     let agent = engine
         .spawn_direct_agent(
             &alice,
@@ -3907,7 +4122,11 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
         (&dir_sha, "application/zstd", &dir_bytes),
         (&bob_sha, "text/plain", &bob_bytes),
     ] {
-        engine.blobs.put_verified(sha, bytes).await.unwrap();
+        engine
+            .share
+            .put_verified_bytes(sha.to_owned(), bytes.clone())
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes) VALUES ('r02-site', $1, $2, $3)",
         )
@@ -3989,43 +4208,89 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
         .await
         .unwrap();
 
-    // Cross-actor private stage reference MUST be rejected.
-    let bad_req = CheckpointRequest::Completed {
-        checkpoint_seq: 1,
-        acked_steer_seq: 0,
-        harness_binding: claimed.harness_binding.clone(),
-        raw_frames: vec![],
-        status_events: vec![],
-        usage: None,
-        final_text: format!("steal chobits-blob://sha256/{bob_sha}/secret.txt"),
-        summary: "bad".into(),
-    };
-    let bad_res = engine.process_checkpoint(claimed.attempt_id, bad_req).await;
-    assert!(bad_res.is_err(), "agent must not publish another actor's private stage");
+    let http = reqwest::Client::new();
 
-    // Valid final with staged file + staged directory archive preserves full manifest metadata.
-    let final_req = CheckpointRequest::Completed {
-        checkpoint_seq: 1,
-        acked_steer_seq: 0,
-        harness_binding: claimed.harness_binding.clone(),
-        raw_frames: vec![],
-        status_events: vec![],
-        usage: None,
-        final_text: format!(
-            "Done: chobits-blob://sha256/{file_sha}/summary-report.txt and chobits-blob://sha256/{dir_sha}/build-artifacts.tar.zst"
-        ),
-        summary: "ok".into(),
-    };
-    let cp = engine
-        .process_checkpoint(claimed.attempt_id, final_req.clone())
+    // Explicit reply rejects retired string `attachRefs` with 400.
+    let retired_reply = http
+        .post(format!("{url}/fed/v1/agent/reply"))
+        .bearer_auth(&claimed.agent_token)
+        .header("idempotency-key", "r02-retired")
+        .json(&json!({
+            "inReplyTo": 1,
+            "text": "retired ref",
+            "attachRefs": [format!("chobits-blob://sha256/{file_sha}/summary-report.txt")],
+        }))
+        .send()
         .await
         .unwrap();
-    assert_eq!(cp.state, "completed");
+    assert_eq!(retired_reply.status().as_u16(), 400);
+
+    // Explicit reply with another actor's private stage manifest MUST be rejected with 403.
+    let bad_reply = http
+        .post(format!("{url}/fed/v1/agent/reply"))
+        .bearer_auth(&claimed.agent_token)
+        .header("idempotency-key", "r02-steal-bob")
+        .json(&json!({
+            "inReplyTo": 1,
+            "text": "steal bob's stage",
+            "attachments": [{
+                "name": "secret.txt",
+                "media_type": "text/plain",
+                "size_bytes": bob_bytes.len(),
+                "sha256": bob_sha,
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_reply.status().as_u16(),
+        403,
+        "agent must not publish another actor's private stage"
+    );
+
+    // Valid explicit reply with staged file + staged directory archive preserves full manifest metadata.
+    let valid_reply_body = json!({
+        "inReplyTo": 1,
+        "text": "Published report and build archive.",
+        "attachments": [
+            {
+                "name": "summary-report.txt",
+                "media_type": "text/plain",
+                "size_bytes": file_bytes.len(),
+                "sha256": file_sha,
+            },
+            {
+                "name": "build-artifacts.tar.zst",
+                "media_type": "application/zstd",
+                "size_bytes": dir_bytes.len(),
+                "sha256": dir_sha,
+                "format": "tar.zst",
+                "file_count": 3,
+                "base_commit": "deadbeef1234",
+            },
+        ],
+    });
+    let reply1: Value = http
+        .post(format!("{url}/fed/v1/agent/reply"))
+        .bearer_auth(&claimed.agent_token)
+        .header("idempotency-key", "r02-explicit-attach")
+        .json(&valid_reply_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply_seq = reply1["seq"].as_i64().unwrap();
 
     let atts_json: String = sqlx::query_scalar(
-        "SELECT attachments_json FROM thread_posts WHERE site_id = 'r02-site' AND home_site = 'r02-site' AND thread_id = $1 ORDER BY seq DESC LIMIT 1",
+        "SELECT attachments_json FROM thread_posts WHERE site_id = 'r02-site' AND home_site = 'r02-site' AND thread_id = $1 AND seq = $2",
     )
     .bind(&tid)
+    .bind(reply_seq)
     .fetch_one(engine.db.pool())
     .await
     .unwrap();
@@ -4039,12 +4304,59 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
     assert_eq!(d["file_count"], 3);
     assert_eq!(d["base_commit"], "deadbeef1234");
 
-    // Delete staging rows and confirm exact terminal replay succeeds idempotently.
+    // Delete staging rows and confirm exact explicit-reply replay succeeds idempotently.
     sqlx::query("DELETE FROM blob_stages WHERE site_id = 'r02-site' AND thread_id = $1")
         .bind(&tid)
         .execute(engine.db.pool())
         .await
         .unwrap();
+    let reply_replay: Value = http
+        .post(format!("{url}/fed/v1/agent/reply"))
+        .bearer_auth(&claimed.agent_token)
+        .header("idempotency-key", "r02-explicit-attach")
+        .json(&valid_reply_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply_replay["seq"].as_i64().unwrap(), reply_seq);
+
+    // Completed checkpoint stays strictly text-only: links, local images, digests, URLs and retired URIs produce 0 attachments.
+    let final_body = format!(
+        "Fixed in file:///src/client.rs, ![plot](plot.png), chobits-file://report.txt, chobits-blob://sha256/{bob_sha}/secret.txt, {file_sha}, https://studio.example.org/fed/v1/blobs/{file_sha}"
+    );
+    let final_req = CheckpointRequest::Completed {
+        checkpoint_seq: 1,
+        acked_steer_seq: 0,
+        harness_binding: claimed.harness_binding.clone(),
+        raw_frames: vec![],
+        status_events: vec![],
+        usage: None,
+        final_text: final_body.clone(),
+        summary: "ok".into(),
+    };
+    let cp = engine
+        .process_checkpoint(claimed.attempt_id, final_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(cp.state, "completed");
+
+    let (cp_body, cp_atts_json): (String, String) = sqlx::query_as(
+        "SELECT body, attachments_json FROM thread_posts WHERE site_id = 'r02-site' AND home_site = 'r02-site' AND thread_id = $1 ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(cp_body, final_body);
+    let cp_atts: Vec<Value> = serde_json::from_str(&cp_atts_json).unwrap();
+    assert!(cp_atts.is_empty(), "completed checkpoint must never auto-attach files or parse prose URIs");
+
+    // Exact terminal checkpoint replay succeeds idempotently.
     let cp_replay = engine
         .process_checkpoint(claimed.attempt_id, final_req)
         .await

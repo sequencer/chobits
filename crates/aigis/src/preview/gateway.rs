@@ -11,20 +11,61 @@ use tokio::net::UnixStream;
 
 const COOKIE: &str = "__Host-chobits_preview";
 
+/// Live core authorization callback interface used by the preview gateway.
+pub trait PreviewAccessChecker: Send + Sync {
+    fn check_access<'a>(
+        &'a self,
+        actor: &'a Actor,
+        thread: &'a ThreadRef,
+        plugin_id: Option<&'a str>,
+    ) -> BoxFuture<'a, FedResult<()>>;
+
+    fn consume_ticket<'a>(
+        &'a self,
+        instance_id: &'a str,
+        ticket: &'a str,
+        actor: &'a Actor,
+        thread: &'a ThreadRef,
+        plugin_id: &'a str,
+    ) -> BoxFuture<'a, FedResult<()>>;
+
+    fn is_shutting_down(&self) -> bool;
+}
+
+#[derive(Clone)]
+struct GatewayState {
+    manager: Arc<PreviewManager>,
+    checker: Arc<dyn PreviewAccessChecker>,
+}
+
 impl PreviewManager {
-    pub fn gateway(&self, engine: FederationEngine) -> Router {
-        let supervisor = engine.clone();
+    /// Runs a 5-second periodic access sweep that removes revoked instances and immediately
+    /// closes upgraded WebSockets via `instance.cancel` drop.
+    pub fn gateway_router_with_checker(
+        manager: Arc<Self>,
+        checker: Arc<dyn PreviewAccessChecker>,
+    ) -> Router {
+        let supervisor = checker.clone();
+        let supervisor_manager = manager.clone();
         tokio::spawn(async move {
-            let m = supervisor.previews.as_ref().unwrap();
             while !supervisor.is_shutting_down() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                for (id, actor, thread) in m.sweep() {
-                    if check_access(&supervisor, &actor, &thread).await.is_err() {
-                        m.runtime.lock().unwrap().instances.remove(&id);
+                for (id, actor, thread, plugin_id) in supervisor_manager.sweep() {
+                    if supervisor
+                        .check_access(&actor, &thread, Some(&plugin_id))
+                        .await
+                        .is_err()
+                    {
+                        supervisor_manager
+                            .runtime
+                            .lock()
+                            .unwrap()
+                            .instances
+                            .remove(&id);
                     }
                 }
             }
-            m.runtime.lock().unwrap().instances.clear();
+            supervisor_manager.runtime.lock().unwrap().instances.clear();
         });
         Router::new()
             .route(
@@ -32,16 +73,25 @@ impl PreviewManager {
                 post(redeem).layer(DefaultBodyLimit::max(256)),
             )
             .fallback(forward)
-            .with_state(engine)
+            .with_state(GatewayState { manager, checker })
+    }
+
+    /// Extract the 32-hex instance ID from a validated `Host` header (`<32-hex>.<domain>[:port]`).
+    pub(crate) fn extract_instance_id<'a>(&self, host_without_port: &'a str) -> Option<&'a str> {
+        let lower = host_without_port.trim();
+        lower
+            .strip_suffix(&self.domain)?
+            .strip_suffix('.')
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
     fn host_id<'a>(&self, headers: &'a HeaderMap) -> FedResult<&'a str> {
-        headers
+        let raw = headers
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
-            .and_then(|host| host.strip_suffix(&self.domain)?.strip_suffix('.'))
-            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(missing)
+            .ok_or_else(missing)?;
+        let host = raw.split(':').next().unwrap_or(raw);
+        self.extract_instance_id(host).ok_or_else(missing)
     }
 }
 
@@ -51,11 +101,11 @@ struct Ticket {
 }
 
 async fn redeem(
-    State(engine): State<FederationEngine>,
+    State(gw): State<GatewayState>,
     headers: HeaderMap,
     Form(body): Form<Ticket>,
 ) -> FedResult<Response> {
-    let m = manager(&engine)?;
+    let m = gw.manager.as_ref();
     let id = m.host_id(&headers)?;
     if !headers
         .get(header::ORIGIN)
@@ -63,26 +113,44 @@ async fn redeem(
     {
         return Err(missing());
     }
-    let mut state = m.runtime.lock().unwrap();
-    let i = state.instances.get_mut(id).ok_or_else(missing)?;
-    if !i
-        .tickets
-        .remove(&body.ticket)
-        .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+    let (actor, thread, plugin_id, fragment, cookie) = {
+        let mut state = m.runtime.lock().unwrap();
+        let i = state.instances.get_mut(id).ok_or_else(missing)?;
+        if !i
+            .tickets
+            .remove(&body.ticket)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            return Err(missing());
+        }
+        (
+            i.actor.clone(),
+            i.thread.clone(),
+            i.plugin.clone(),
+            i.fragment.clone(),
+            i.cookie.clone(),
+        )
+    };
+    // Live core check on ticket redemption (`docs/server-spec.md` §8.1).
+    if gw
+        .checker
+        .consume_ticket(id, &body.ticket, &actor, &thread, &plugin_id)
+        .await
+        .is_err()
     {
+        m.runtime.lock().unwrap().instances.remove(id);
         return Err(missing());
     }
-    let location = if i.fragment.is_empty() {
+    let location = if fragment.is_empty() {
         "/".to_owned()
     } else {
-        format!("/#{}", i.fragment)
+        format!("/#{fragment}")
     };
     let mut response = Redirect::to(&location).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
-            "{COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Strict",
-            i.cookie
+            "{COOKIE}={cookie}; Path=/; HttpOnly; Secure; SameSite=Strict"
         ))
         .unwrap(),
     );
@@ -131,8 +199,8 @@ fn sanitize(headers: &mut HeaderMap, upgrade: bool) {
     }
 }
 
-async fn forward(State(engine): State<FederationEngine>, mut req: Request) -> FedResult<Response> {
-    let m = manager(&engine)?;
+async fn forward(State(gw): State<GatewayState>, mut req: Request) -> FedResult<Response> {
+    let m = gw.manager.as_ref();
     let h = req.headers();
     let id = m.host_id(h)?;
     let upgrade = h
@@ -147,7 +215,7 @@ async fn forward(State(engine): State<FederationEngine>, mut req: Request) -> Fe
     {
         return Err(missing());
     }
-    let (actor, thread, socket, mut cancel) = {
+    let (actor, thread, plugin_id, socket, mut cancel) = {
         let mut state = m.runtime.lock().unwrap();
         let i = state.instances.get_mut(id).ok_or_else(missing)?;
         let expected = format!("{COOKIE}={}", i.cookie);
@@ -164,11 +232,23 @@ async fn forward(State(engine): State<FederationEngine>, mut req: Request) -> Fe
         (
             i.actor.clone(),
             i.thread.clone(),
+            i.plugin.clone(),
             i.process.socket.clone(),
             i.cancel.subscribe(),
         )
     };
-    check_access(&engine, &actor, &thread).await?;
+    // Live core RPC check on WebSocket upgrade; static HTTP sub-resources rely on immediate
+    // core revocation push + 5-second periodic access sweep (`docs/server-spec.md` §8.1).
+    if upgrade
+        && gw
+            .checker
+            .check_access(&actor, &thread, Some(&plugin_id))
+            .await
+            .is_err()
+    {
+        m.runtime.lock().unwrap().instances.remove(id);
+        return Err(missing());
+    }
     sanitize(req.headers_mut(), upgrade);
     let client = upgrade.then(|| hyper::upgrade::on(&mut req));
     let proxy = async {
@@ -193,12 +273,12 @@ async fn forward(State(engine): State<FederationEngine>, mut req: Request) -> Fe
         let upstream = hyper::upgrade::on(&mut res);
         tokio::spawn(async move {
             tokio::select! {
-                _=cancel.changed()=>{},
-                _=async {
-                    if let Ok((a,b))=tokio::try_join!(client,upstream) {
-                        let _=tokio::io::copy_bidirectional(&mut TokioIo::new(a),&mut TokioIo::new(b)).await;
+                _ = cancel.changed() => {},
+                _ = async {
+                    if let Ok((a, b)) = tokio::try_join!(client, upstream) {
+                        let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
                     }
-                }=>{}
+                } => {}
             }
         });
     }

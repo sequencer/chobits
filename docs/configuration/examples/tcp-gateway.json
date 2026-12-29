@@ -1,6 +1,6 @@
 {
   "site": {
-    "id": "chobits.wuh.xinpian.tech",
+    "id": "dev.example.org",
     "auth_gateway": {
       "listen_addr": "10.233.2.2:8789",
       "trusted_ips": ["10.233.2.1"]

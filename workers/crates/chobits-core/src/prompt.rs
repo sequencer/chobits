@@ -1,4 +1,4 @@
-//! Prompt construction, blob/secret URI scrubbing, wake-up context formatting, and side-query parsing.
+//! Prompt construction, secret URI scrubbing, wake-up context formatting, and side-query parsing.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -7,14 +7,6 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::types::{AttachmentManifest, ClaimedTurn, InputSnapshot, parse_address};
-
-const CHOBITS_BLOB_PREFIX: &str = "chobits-blob://sha256/";
-const MIN_BLOB_URI_WITH_PATH: usize = CHOBITS_BLOB_PREFIX.len() + 64 + 2;
-
-static CHOBITS_BLOB_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"chobits-blob://sha256/([0-9a-f]{64})/([^\s\)\]\}>"'`,;]+)"#)
-        .expect("CHOBITS_BLOB_URI_RE must compile")
-});
 
 static CHOBITS_SECRET_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -79,6 +71,20 @@ pub fn xml_escape_attr(s: &str) -> String {
 
 fn is_sha256_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_shell_safe_attachment_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('-') || name.starts_with('.') {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn address_site(addr: &str) -> Option<&str> {
+    let (_, rest) = addr.trim().split_once('@')?;
+    let site = rest.split('~').next().unwrap_or(rest).trim();
+    (!site.is_empty()).then_some(site)
 }
 
 fn meta_str<'a>(meta: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
@@ -225,8 +231,6 @@ impl ParticipantDirectory {
 
 fn format_thread_context_section(
     claimed: &ClaimedTurn,
-    allowed_hashes: &HashSet<String>,
-    names_by_sha: &HashMap<String, String>,
     participants: &ParticipantDirectory,
 ) -> String {
     let snap = &claimed.input_snapshot;
@@ -298,12 +302,15 @@ fn format_thread_context_section(
                 .join(",");
             format!(" supersedes=\"{joined}\"")
         };
-        let p_text = rewrite_turn_uris_for_cli(&p.body, allowed_hashes, names_by_sha);
+        let p_text = rewrite_secrets_for_cli(&p.body);
         let author = participants.short(&p.author);
+        let site_attr = address_site(&p.author)
+            .map(|site| format!(" site=\"{}\"", xml_escape_attr(site)))
+            .unwrap_or_default();
         let body_escaped = xml_escape(p_text.trim());
         if p.fused_source_seqs.is_empty() {
             tc_lines.push(format!(
-                "<post seq=\"{}\" author=\"{}\"{reply_attr}{created_attr}>\n{body_escaped}\n</post>",
+                "<post seq=\"{}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}>\n{body_escaped}\n</post>",
                 p.seq,
                 xml_escape_attr(author),
             ));
@@ -315,7 +322,7 @@ fn format_thread_context_section(
                 .collect::<Vec<_>>()
                 .join(", ");
             tc_lines.push(format!(
-                "<post seq=\"{}\" author=\"{}\"{reply_attr}{created_attr}{supersedes_attr}>\n[Agreement superseding posts: {joined}]\n{body_escaped}\n</post>",
+                "<post seq=\"{}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{supersedes_attr}>\n[Agreement superseding posts: {joined}]\n{body_escaped}\n</post>",
                 p.seq,
                 xml_escape_attr(author),
             ));
@@ -325,7 +332,7 @@ fn format_thread_context_section(
     tc_lines.join("\n")
 }
 
-fn format_attachments_section(all_attachments: &[AttachmentManifest]) -> String {
+fn format_attachments_section(all_attachments: &[AttachmentManifest], read_only: bool) -> String {
     let mut name_counts: HashMap<&str, usize> = HashMap::new();
     for att in all_attachments {
         *name_counts.entry(att.name.as_str()).or_insert(0) += 1;
@@ -333,8 +340,10 @@ fn format_attachments_section(all_attachments: &[AttachmentManifest]) -> String 
     let mut att_lines = Vec::with_capacity(all_attachments.len() + 2);
     att_lines.push("<attachments>".to_owned());
     for att in all_attachments {
-        let fetch_arg = if name_counts.get(att.name.as_str()).copied().unwrap_or(0) > 1 {
-            &att.sha256[..12]
+        let fetch_arg = if name_counts.get(att.name.as_str()).copied().unwrap_or(0) > 1
+            || !is_shell_safe_attachment_name(&att.name)
+        {
+            att.sha256.as_str()
         } else {
             att.name.as_str()
         };
@@ -357,20 +366,31 @@ fn format_attachments_section(all_attachments: &[AttachmentManifest]) -> String 
         } else {
             format!(", {}", extras.join(", "))
         };
-        let cmd_hint = if att.format.as_deref() == Some("tar.zst") {
-            format!("chobits-agent download {fetch_arg} --extract <dir>")
+        if read_only {
+            att_lines.push(format!(
+                "- {} (size={} bytes, type={}, sha256={}{extra_str}; inspect: `chobits-agent blob {}`)",
+                xml_escape(&att.name),
+                att.size_bytes,
+                xml_escape(&att.media_type),
+                att.sha256,
+                xml_escape(fetch_arg),
+            ));
         } else {
-            format!("chobits-agent download {fetch_arg}")
-        };
-        att_lines.push(format!(
-            "- {} (size={} bytes, type={}, sha256={}{extra_str}; download: `{}` or inspect: `chobits-agent blob {}`)",
-            xml_escape(&att.name),
-            att.size_bytes,
-            xml_escape(&att.media_type),
-            att.sha256,
-            xml_escape(&cmd_hint),
-            xml_escape(fetch_arg),
-        ));
+            let cmd_hint = if att.format.as_deref() == Some("tar.zst") {
+                format!("chobits-agent download {fetch_arg} --extract <dir>")
+            } else {
+                format!("chobits-agent download {fetch_arg}")
+            };
+            att_lines.push(format!(
+                "- {} (size={} bytes, type={}, sha256={}{extra_str}; download: `{}` or inspect: `chobits-agent blob {}`)",
+                xml_escape(&att.name),
+                att.size_bytes,
+                xml_escape(&att.media_type),
+                att.sha256,
+                xml_escape(&cmd_hint),
+                xml_escape(fetch_arg),
+            ));
+        }
     }
     att_lines.push("</attachments>".to_owned());
     att_lines.join("\n")
@@ -411,39 +431,6 @@ pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
     out
 }
 
-/// Rewrite strictly lowercase 64-hex `chobits-blob://sha256/<hash>/<path>` in `allowed_hashes`.
-pub fn rewrite_blobs_to_http(
-    text: &str,
-    server_url: &str,
-    allowed_hashes: &HashSet<String>,
-) -> String {
-    if text.is_empty() || allowed_hashes.is_empty() {
-        return text.to_owned();
-    }
-    let base = server_url.trim_end_matches('/');
-
-    CHOBITS_BLOB_URI_RE
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            let sha = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            if !allowed_hashes.contains(sha) {
-                return full.to_owned();
-            }
-            let mut end = full.len();
-            while end >= MIN_BLOB_URI_WITH_PATH {
-                let last = full.as_bytes()[end - 1];
-                if matches!(last, b'.' | b':' | b'?' | b'!') {
-                    end -= 1;
-                } else {
-                    break;
-                }
-            }
-            let suffix = &full[end..];
-            format!("{base}/fed/v1/blobs/{sha}{suffix}")
-        })
-        .into_owned()
-}
-
 /// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into
 /// `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)`.
 pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
@@ -466,53 +453,6 @@ pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
                 format!("{base}/fed/v1/secret-leases/{token}")
             };
             format!("${name} ({url})")
-        })
-        .into_owned()
-}
-
-/// Rewrite strictly lowercase 64-hex `chobits-blob://sha256/<hash>/<path>` in `allowed_hashes`
-/// to `<name> (sha256:<short12>)` for CLI-driven agent prompts.
-pub fn rewrite_blobs_for_cli(
-    text: &str,
-    allowed_hashes: &HashSet<String>,
-    names_by_sha: &HashMap<String, String>,
-) -> String {
-    if text.is_empty() || allowed_hashes.is_empty() {
-        return text.to_owned();
-    }
-    CHOBITS_BLOB_URI_RE
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            let sha = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let raw_path = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            if !allowed_hashes.contains(sha) {
-                return full.to_owned();
-            }
-            let mut end = full.len();
-            while end >= MIN_BLOB_URI_WITH_PATH {
-                let last = full.as_bytes()[end - 1];
-                if matches!(last, b'.' | b':' | b'?' | b'!') {
-                    end -= 1;
-                } else {
-                    break;
-                }
-            }
-            let suffix = &full[end..];
-            let path_trimmed = raw_path.strip_suffix(suffix).unwrap_or(raw_path);
-            let name = names_by_sha
-                .get(sha)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    path_trimmed
-                        .rsplit('/')
-                        .next()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("blob");
-            let short = &sha[..12];
-            format!("{name} (sha256:{short}){suffix}")
         })
         .into_owned()
 }
@@ -584,18 +524,16 @@ pub fn extract_secret_leases(text: &str, server_url: &str) -> Vec<(String, Strin
     out
 }
 
-pub fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
-    let with_blobs = rewrite_blobs_to_http(text, base, allowed_hashes);
-    rewrite_secrets_to_http(&with_blobs, base)
+pub fn rewrite_turn_uris(text: &str, base: &str, _allowed_hashes: &HashSet<String>) -> String {
+    rewrite_secrets_to_http(text, base)
 }
 
 pub fn rewrite_turn_uris_for_cli(
     text: &str,
-    allowed_hashes: &HashSet<String>,
-    names_by_sha: &HashMap<String, String>,
+    _allowed_hashes: &HashSet<String>,
+    _names_by_sha: &HashMap<String, String>,
 ) -> String {
-    let with_blobs = rewrite_blobs_for_cli(text, allowed_hashes, names_by_sha);
-    rewrite_secrets_for_cli(&with_blobs)
+    rewrite_secrets_for_cli(text)
 }
 
 fn collect_snapshot_secret_names(
@@ -673,7 +611,7 @@ fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
 
 fn cli_hint_line(read_only: bool) -> &'static str {
     if read_only {
-        "CLI: chobits-agent (thread, post, harnesses, spawn-status, download, blob, secret; run `chobits-agent --help`)"
+        "CLI: chobits-agent (thread, post, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
     } else {
         "CLI: chobits-agent (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `chobits-agent --help`)"
     }
@@ -743,9 +681,15 @@ fn format_thread_wake_context_with_dir(
     lines.push(
         "Collaboration: mention an existing participant handle in your reply to wake them, or run `chobits-agent harnesses` to discover and request a new agent.".to_owned(),
     );
-    lines.push(
-        "Workspace & artifacts: local paths belong only to this executing site. To share files or directories with other sites, run `chobits-agent upload <path>` and attach the returned reference; retrieve shared artifacts with `chobits-agent download <ref>` (add `--extract <dir>` for directory snapshots).".to_owned(),
-    );
+    if read_only {
+        lines.push(
+            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `chobits-agent blob REF`.".to_owned(),
+        );
+    } else {
+        lines.push(
+            "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`. Retrieve an attachment with `chobits-agent download REF`.".to_owned(),
+        );
+    }
     participants.append_xml_lines(&mut lines);
     lines.push("</context>".to_owned());
     lines.join("\n")
@@ -767,11 +711,6 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
     let read_only = is_snapshot_read_only(snap);
 
     let all_attachments = unique_attachments(snap);
-    let allowed_hashes: HashSet<String> = all_attachments.iter().map(|a| a.sha256.clone()).collect();
-    let names_by_sha: HashMap<String, String> = all_attachments
-        .iter()
-        .map(|a| (a.sha256.clone(), a.name.clone()))
-        .collect();
     let secrets = collect_snapshot_secret_names(snap, &claimed.secret_leases, &[], true);
 
     // 1. <context> header
@@ -786,20 +725,18 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
         || snap.omitted_thread_context_count > 0
         || !snap.unseen_agreement_seqs.is_empty()
     {
-        sections.push(format_thread_context_section(
-            claimed,
-            &allowed_hashes,
-            &names_by_sha,
-            &participants,
-        ));
+        sections.push(format_thread_context_section(claimed, &participants));
     }
 
     // 3. <message>
-    let body_text = rewrite_turn_uris_for_cli(&snap.payload.text, &allowed_hashes, &names_by_sha);
+    let body_text = rewrite_secrets_for_cli(&snap.payload.text);
     if !body_text.trim().is_empty() {
         let sender = (!snap.from.trim().is_empty())
             .then(|| participants.short(&snap.from))
             .unwrap_or("unknown");
+        let site_attr = address_site(&snap.from)
+            .map(|site| format!(" site=\"{}\"", xml_escape_attr(site)))
+            .unwrap_or_default();
         let seq_attr = meta_i64(meta, "post_seq")
             .map(|s| format!(" seq=\"{s}\""))
             .unwrap_or_default();
@@ -809,7 +746,7 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
             .map(|v| format!(" reply_to=\"{}\"", xml_escape_attr(&format_scalar_value(v))))
             .unwrap_or_default();
         sections.push(format!(
-            "<message{seq_attr} author=\"{}\"{reply_attr}>\n{}\n</message>",
+            "<message{seq_attr} author=\"{}\"{site_attr}{reply_attr}>\n{}\n</message>",
             xml_escape_attr(sender),
             xml_escape(body_text.trim())
         ));
@@ -822,7 +759,7 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
 
     // 5. <attachments>
     if !all_attachments.is_empty() {
-        sections.push(format_attachments_section(&all_attachments));
+        sections.push(format_attachments_section(&all_attachments, read_only));
     }
 
     sections
@@ -950,11 +887,6 @@ pub fn build_btw_prompt(
     let participants = ParticipantDirectory::from_claimed(claimed);
 
     let all_attachments = unique_attachments(snap);
-    let allowed_hashes: HashSet<String> = all_attachments.iter().map(|a| a.sha256.clone()).collect();
-    let names_by_sha: HashMap<String, String> = all_attachments
-        .iter()
-        .map(|a| (a.sha256.clone(), a.name.clone()))
-        .collect();
     let include_thread_history =
         req.purpose != "fuse_draft" || !req.question.contains("<fuse_source");
     let secrets = collect_snapshot_secret_names(
@@ -984,17 +916,12 @@ pub fn build_btw_prompt(
             || snap.omitted_thread_context_count > 0
             || !snap.unseen_agreement_seqs.is_empty())
     {
-        sections.push(format_thread_context_section(
-            claimed,
-            &allowed_hashes,
-            &names_by_sha,
-            &participants,
-        ));
+        sections.push(format_thread_context_section(claimed, &participants));
     }
 
     // 4. <quote>
     if !req.quote.is_empty() {
-        let quote_text = rewrite_turn_uris_for_cli(&req.quote, &allowed_hashes, &names_by_sha);
+        let quote_text = rewrite_secrets_for_cli(&req.quote);
         sections.push(format!("<quote>\n{}\n</quote>", xml_escape(quote_text.trim())));
     }
 
@@ -1003,7 +930,7 @@ pub fn build_btw_prompt(
         && let Some(meta) = snap.payload.metadata_map()
     {
         if let Some(draft_md) = meta_str(Some(meta), "draft_markdown").filter(|s| !s.trim().is_empty()) {
-            let rewritten = rewrite_turn_uris_for_cli(draft_md, &allowed_hashes, &names_by_sha);
+            let rewritten = rewrite_secrets_for_cli(draft_md);
             sections.push(format!(
                 "<current_draft>\n{}\n</current_draft>",
                 xml_escape(rewritten.trim())
@@ -1048,7 +975,7 @@ pub fn build_btw_prompt(
     }
 
     // 5. <question>
-    let question_text = rewrite_turn_uris_for_cli(&req.question, &allowed_hashes, &names_by_sha);
+    let question_text = rewrite_secrets_for_cli(&req.question);
     if !question_text.trim().is_empty() {
         sections.push(format!(
             "<question>\n{}\n</question>",
@@ -1063,7 +990,7 @@ pub fn build_btw_prompt(
 
     // 7. <attachments>
     if !all_attachments.is_empty() {
-        sections.push(format_attachments_section(&all_attachments));
+        sections.push(format_attachments_section(&all_attachments, true));
     }
 
     sections
@@ -1190,12 +1117,149 @@ mod tests {
         assert!(prompt.contains("<unseen_agreements seqs=\"1\">"));
         assert!(prompt.contains("chobits-agent post 1"));
         assert!(prompt.contains("3 older post(s) omitted; run: chobits-agent thread --before 4"));
-        // Duplicate names disambiguated by 12-hex prefix
-        assert!(prompt.contains(&format!("chobits-agent download {}", &sha1[..12])));
-        assert!(prompt.contains(&format!("chobits-agent download {}", &sha3[..12])));
+        // Historical chobits-blob:// prose stays intact and inert (no rewriting)
+        assert!(prompt.contains(&format!("chobits-blob://sha256/{sha1}/trace.log.")));
+        assert!(prompt.contains(&format!("chobits-blob://sha256/{sha3}/bench.txt")));
+        // Author site preserved on post and message tags
+        assert!(prompt.contains("author=\"bob\" site=\"workstation\""));
+        assert!(prompt.contains("author=\"alice\" site=\"workstation\""));
+        // Duplicate names disambiguated by full 64-hex digest (never 12-hex prefix)
+        assert!(prompt.contains(&format!("chobits-agent download {sha1}")));
+        assert!(prompt.contains(&format!("chobits-agent download {sha3}")));
+        assert!(prompt.contains(&format!("chobits-agent blob {sha1}")));
+        assert!(prompt.contains(&format!("chobits-agent blob {sha3}")));
         // Directory snapshot displays format, file count, base_commit, extract hint (XML-escaped)
         assert!(prompt.contains("format=tar.zst, files=12, base_commit=82de141"));
         assert!(prompt.contains("chobits-agent download workspace.tar.zst --extract &lt;dir&gt;"));
+    }
+
+    #[test]
+    fn prompt_edit_guidance_and_read_only_gating_for_new_and_resumed_turns() {
+        let sha_safe = "a".repeat(64);
+        let sha_space = "b".repeat(64);
+        let sha_dash = "c".repeat(64);
+        let sha_dot = "d".repeat(64);
+
+        let expected_writable_guidance = "Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`. Retrieve an attachment with `chobits-agent download REF`.";
+
+        // Test both new (empty session_id) and resumed writable turns
+        for sid in ["", "sess-resumed-42"] {
+            let mut claimed = sample_claimed_turn(
+                "Please check file:///src/client.rs",
+                json!({
+                    "thread_iid": 42,
+                    "thread_title": "Edit guidance",
+                    "post_seq": 5,
+                    "wake_mode": "thread_wake",
+                    "permission": "workspace-write"
+                }),
+                "tok",
+            );
+            claimed.harness_binding.session_id = sid.to_owned();
+            claimed.input_snapshot.attachments = vec![
+                AttachmentManifest {
+                    name: "clean-file_1.0+a.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 10,
+                    sha256: sha_safe.clone(),
+                    ..Default::default()
+                },
+                AttachmentManifest {
+                    name: "report with spaces.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 20,
+                    sha256: sha_space.clone(),
+                    ..Default::default()
+                },
+                AttachmentManifest {
+                    name: "-leading-dash.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 30,
+                    sha256: sha_dash.clone(),
+                    ..Default::default()
+                },
+                AttachmentManifest {
+                    name: ".hidden.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 40,
+                    sha256: sha_dot.clone(),
+                    ..Default::default()
+                },
+            ];
+
+            let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
+            assert!(prompt.contains(expected_writable_guidance), "sid={sid}: {prompt}");
+            assert!(prompt.contains("file:///src/client.rs"));
+            assert!(prompt.contains("chobits-agent download clean-file_1.0+a.txt"));
+            assert!(prompt.contains(&format!("chobits-agent download {sha_space}")));
+            assert!(prompt.contains(&format!("chobits-agent download {sha_dash}")));
+            assert!(prompt.contains(&format!("chobits-agent download {sha_dot}")));
+            assert!(prompt.contains(&format!("chobits-agent blob {sha_space}")));
+        }
+
+        // Read-only turn must omit upload, reply, and download from CLI hint, guidance, and <attachments>
+        let mut ro_claimed = sample_claimed_turn(
+            "Inspect file:///src/client.rs",
+            json!({
+                "thread_iid": 42,
+                "thread_title": "Read only",
+                "post_seq": 6,
+                "wake_mode": "thread_wake",
+                "permission": "read-only"
+            }),
+            "tok",
+        );
+        ro_claimed.input_snapshot.permission_auth = Some(PermissionAuthorization {
+            authorized_perm: "read-only".to_owned(),
+            ..Default::default()
+        });
+        ro_claimed.input_snapshot.attachments = vec![
+            AttachmentManifest {
+                name: "safe.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: 12,
+                sha256: sha_safe.clone(),
+                ..Default::default()
+            },
+            AttachmentManifest {
+                name: "bad;name.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: 15,
+                sha256: sha_space.clone(),
+                ..Default::default()
+            },
+        ];
+
+        let ro_prompt = build_turn_prompt("http://127.0.0.1:8787", &ro_claimed);
+        assert!(ro_prompt.contains(
+            "CLI: chobits-agent (thread, post, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
+        ));
+        assert!(!ro_prompt.contains("chobits-agent upload"));
+        assert!(!ro_prompt.contains("chobits-agent reply"));
+        assert!(!ro_prompt.contains("chobits-agent download"));
+        assert!(ro_prompt.contains(
+            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `chobits-agent blob REF`."
+        ));
+        assert!(ro_prompt.contains("inspect: `chobits-agent blob safe.txt`"));
+        assert!(ro_prompt.contains(&format!("inspect: `chobits-agent blob {sha_space}`")));
+
+        // Side-query (/btw) prompt must also omit download/upload/reply
+        let mut btw_claimed = sample_claimed_turn(
+            "Summarize",
+            json!({
+                "thread_iid": 42,
+                "thread_title": "Side query",
+                "wake_mode": "summary_refresh"
+            }),
+            "tok",
+        );
+        btw_claimed.input_snapshot.attachments = ro_claimed.input_snapshot.attachments.clone();
+        let btw_prompt = build_btw_prompt("http://127.0.0.1:8787", &btw_claimed, None);
+        assert!(!btw_prompt.contains("chobits-agent download"));
+        assert!(!btw_prompt.contains("chobits-agent upload"));
+        assert!(!btw_prompt.contains("chobits-agent reply"));
+        assert!(btw_prompt.contains("inspect: `chobits-agent blob safe.txt`"));
+        assert!(btw_prompt.contains(&format!("inspect: `chobits-agent blob {sha_space}`")));
     }
 
     #[test]

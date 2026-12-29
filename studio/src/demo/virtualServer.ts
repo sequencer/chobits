@@ -1,14 +1,18 @@
 import type {
-  PreviewInputs, PreviewPlugin, BorrowWorkerAccountResponse, HoldDecisionRequest, StartWorkerLoginSessionInput,
+  PreviewInputs, PreviewPlugin, BorrowWorkerAccountResponse, HoldDecisionRequest, SiteReadinessResponse,
+  StartWorkerLoginSessionInput, StudioGrantService,
   SubmitWorkerLoginInput, TurnFramesResponse, UpdateWorkerAccountSlotPatch,
 } from '../api/httpClient';
+import { sha256Hex } from '../api/sha256';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
+import { normalizeAttachmentFromWire } from '../api/wireAdapters';
 import { canManageProjectHelper, getThreadAccessHelper, projectPlanOwners } from '../api/studioPermissions';
 import { COMMON_MESSAGES } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
+import { validateWorkspaceUploadPath } from '../lib/workspaceLink';
 import {
-  isThreadPlan, normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Attachment, type Cronjob,
+  isThreadPlan, normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Cronjob,
   type CronjobPollCondition, type CronjobRun, type DecideSpawnRequestInput, type ExecutionGateHold, type FuseReviewComment, type Identity, type NewThreadDraft,
   type ThreadInvitation, type ThreadRole,
   type Project, type ProjectColorKey, type ProjectIconKey, type ProjectPermission, type ProjectWikiPage,
@@ -25,14 +29,45 @@ import {
 import { layoutFiles, loadPreviewPlugins, plate, selectedFiles, staticPreviewUrl } from './previewPlugins';
 import { DemoPredictRuntime } from './demoWordPredictor';
 
-export interface VirtualHttpResponse { status: number; body?: unknown; }
+export interface VirtualHttpResponse {
+  status: number;
+  body?: unknown;
+  rawBody?: Blob | Uint8Array | string;
+  headers?: Record<string, string>;
+}
 export interface VirtualSseMessage { id: string; event: string; data: string; }
 export type VirtualSseListener = (msg: VirtualSseMessage) => void;
 export type DemoStateListener = (snapshot: DemoInspectorSnapshot) => void;
 export interface DemoInspectorSnapshot {
   viewer: string; authMode: DemoAuthMode; identities: Identity[]; activeRunCount: number; pendingHoldCount: number;
 }
-export interface DemoVirtualServerOptions { storageKey?: string | null; stepDelayMs?: number; }
+export interface DemoServiceAvailability {
+  database: 'ok' | 'unavailable';
+  share: 'ok' | 'unavailable';
+  workspace: 'ok' | 'unavailable' | 'disabled';
+}
+
+export interface DemoVirtualServerOptions {
+  storageKey?: string | null;
+  stepDelayMs?: number;
+  workspaceOrigin?: string | null;
+  shareOrigin?: string | null;
+  availability?: Partial<DemoServiceAvailability>;
+}
+
+interface IssuedDemoGrant {
+  token: string;
+  service: StudioGrantService;
+  method: string;
+  path: string;
+  query: Record<string, string>;
+  threadId: string | null;
+  viewer: string;
+  intent?: Record<string, unknown>;
+  singleUse: boolean;
+  used: boolean;
+  expiresAtMs: number;
+}
 
 const DEFAULT_STORAGE_KEY = 'chobits.studio.demo.world.v1';
 const SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -73,16 +108,120 @@ function parseDemoFriendlyTtlMs(raw: string): number | null {
   return consumed === compact.length && total > 0 ? total : null;
 }
 
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const DEMO_MAX_TEXT_BYTES = 512 * 1024;
+const DEMO_GRANT_TTL_MS = 60_000;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  return sha256Hex(bytes);
+}
+
+async function rawBodyToBytes(rawBody: unknown): Promise<Uint8Array> {
+  if (rawBody instanceof Uint8Array) return rawBody;
+  if (rawBody instanceof ArrayBuffer) return new Uint8Array(rawBody);
+  if (ArrayBuffer.isView(rawBody)) return new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+  if (rawBody instanceof Blob) return new Uint8Array(await rawBody.arrayBuffer());
+  if (typeof rawBody === 'string') return utf8Encoder.encode(rawBody);
+  return new Uint8Array(0);
+}
+
+function guessDemoMediaType(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.md')) return 'text/markdown';
+  if (lower.endsWith('.diff') || lower.endsWith('.patch')) return 'text/x-diff';
+  if (/\.(txt|rs|ts|tsx|js|py|sv|v|toml|yaml|yml|log|csv)$/.test(lower)) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function isOctetStreamContentType(headers: Headers): boolean {
+  const ct = (headers.get('Content-Type') ?? '').split(';')[0]?.trim().toLowerCase();
+  return ct === 'application/octet-stream';
+}
+
+function wantsOctetStreamDownload(headers: Headers): boolean {
+  const accept = (headers.get('Accept') ?? '').toLowerCase();
+  return accept.includes('application/octet-stream') && !accept.includes('application/json');
+}
+
 export class DemoVirtualServer {
   private state: DemoWorldState;
   private readonly storageKey: string | null; private readonly stepDelayMs: number;
   private readonly sseListeners = new Set<VirtualSseListener>(); private readonly stateListeners = new Set<DemoStateListener>();
   private readonly runTimers = new Map<string, ReturnType<typeof setTimeout>[]>(); private readonly runSteers = new Map<string, string[]>();
   private readonly loginInitialAccess = new Map<string, { localPolicy: SlotLocalPolicy; teamIds: string[] }>();
+  private readonly blobStore = new Map<string, { bytes: Uint8Array; mediaType: string; name: string }>();
+  private readonly binaryWorkspaceFiles = new Map<string, Uint8Array>();
+  private readonly grants = new Map<string, IssuedDemoGrant>();
   private readonly predictRuntime = new DemoPredictRuntime();
+  private workspaceOrigin: string | null;
+  private shareOrigin: string | null;
+  private availability: DemoServiceAvailability;
   constructor(options?: DemoVirtualServerOptions) {
     this.storageKey = options?.storageKey === undefined ? DEFAULT_STORAGE_KEY : options.storageKey;
-    this.stepDelayMs = options?.stepDelayMs ?? 650; this.state = this.loadInitialState();
+    this.stepDelayMs = options?.stepDelayMs ?? 650;
+    this.availability = {
+      database: options?.availability?.database ?? 'ok',
+      share: options?.availability?.share ?? 'ok',
+      workspace: options?.availability?.workspace ?? (options?.workspaceOrigin === null ? 'disabled' : 'ok'),
+    };
+    this.workspaceOrigin =
+      this.availability.workspace === 'disabled'
+        ? null
+        : options?.workspaceOrigin !== undefined
+          ? options.workspaceOrigin
+          : '';
+    this.shareOrigin = options?.shareOrigin !== undefined ? options.shareOrigin : '';
+    this.state = this.loadInitialState();
+  }
+
+  private buildBootstrap() {
+    return buildBootstrapForWorld(this.state, {
+      workspaceOrigin: this.availability.workspace === 'disabled' ? null : this.workspaceOrigin,
+      shareOrigin: this.shareOrigin,
+    });
+  }
+
+  setServiceAvailability(patch: Partial<DemoServiceAvailability>): void {
+    this.availability = { ...this.availability, ...patch };
+    if (patch.workspace === 'disabled') {
+      this.workspaceOrigin = null;
+    } else if (patch.workspace && this.workspaceOrigin === null) {
+      this.workspaceOrigin = '';
+    }
+  }
+
+  getServiceReadiness(): SiteReadinessResponse {
+    if (this.availability.database === 'unavailable') {
+      return {
+        ready: false,
+        status: 'degraded',
+        database: 'unavailable',
+        share: this.availability.share,
+        workspace: this.availability.workspace,
+      };
+    }
+    const degraded =
+      this.availability.share === 'unavailable' ||
+      this.availability.workspace === 'unavailable';
+    return {
+      ready: true,
+      status: degraded ? 'degraded' : 'ready',
+      database: 'ok',
+      share: this.availability.share,
+      workspace: this.availability.workspace,
+    };
+  }
+
+  expireAllGrants(): void {
+    for (const grant of this.grants.values()) {
+      grant.expiresAtMs = Date.now() - 1;
+    }
   }
 
   private loadInitialState(): DemoWorldState {
@@ -145,16 +284,16 @@ export class DemoVirtualServer {
     if (!target) return;
     const wasUnmapped = this.state.authMode.kind !== 'ok';
     this.state.authMode = { kind: 'ok' }; this.state.viewer = target.address; this.persist();
-    if (!wasUnmapped) this.emitSse('bootstrap', buildBootstrapForWorld(this.state), null, true);
+    if (!wasUnmapped) this.emitSse('bootstrap', this.buildBootstrap(), null, true);
   }
   enterOnboardingMode(subject = 'eve.chen@chobits.mesh'): void {
     this.state.authMode = { kind: 'unmapped', issuer: 'https://idm.chobits.mesh/oauth2/openid/studio', subject }; this.persist();
   }
   resetWorld(): void {
-    this.clearAllRunTimers(); this.runSteers.clear(); this.loginInitialAccess.clear(); this.predictRuntime.reset();
+    this.clearAllRunTimers(); this.runSteers.clear(); this.loginInitialAccess.clear(); this.grants.clear(); this.predictRuntime.reset();
     this.state = createInitialDemoWorldState();
     if (this.storageKey && typeof sessionStorage !== 'undefined') { try { sessionStorage.removeItem(this.storageKey); } catch { /* ignore */ } }
-    this.emitSse('bootstrap', buildBootstrapForWorld(this.state), null, true);
+    this.emitSse('bootstrap', this.buildBootstrap(), null, true);
   }
   triggerLiveActivity(preferredThreadId?: string): string {
     const targetThread = this.findThread(preferredThreadId) ?? this.findThread('th-42') ?? this.state.threads[0];
@@ -283,22 +422,250 @@ export class DemoVirtualServer {
     };
   }
 
+  private serviceUnavailableResponse(service: StudioGrantService): VirtualHttpResponse | null {
+    if (service === 'workspace' && this.availability.workspace !== 'ok') {
+      const msg =
+        this.availability.workspace === 'disabled'
+          ? 'Workspace service is disabled on this site'
+          : 'Workspace service is unavailable';
+      return err(503, msg, { code: 'workspace_unavailable' });
+    }
+    if (service === 'share' && this.availability.share !== 'ok') {
+      return err(503, 'Share Server is unavailable', { code: 'share_unavailable' });
+    }
+    return null;
+  }
+
+  private normalizeGrantPath(rawPath: string): string {
+    const idx = rawPath.indexOf('/fed/v1/');
+    const subPath = idx >= 0 ? rawPath.slice(idx) : rawPath;
+    return subPath
+      .split('/')
+      .map((seg) => {
+        try { return decodeURIComponent(seg); } catch { return seg; }
+      })
+      .join('/');
+  }
+
+  private handleMintGrant(body: Record<string, unknown>): VirtualHttpResponse {
+    const service = body.service === 'workspace' || body.service === 'share' ? body.service : null;
+    if (!service) return err(400, 'Invalid grant service');
+    const unavailable = this.serviceUnavailableResponse(service);
+    if (unavailable) return unavailable;
+
+    const method = typeof body.method === 'string' ? body.method.toUpperCase() : '';
+    const path = typeof body.path === 'string' ? body.path : '';
+    const threadId = body.threadId === null ? null : typeof body.threadId === 'string' ? body.threadId : undefined;
+    const queryRaw = body.query;
+    const query: Record<string, string> = {};
+    if (queryRaw && typeof queryRaw === 'object' && !Array.isArray(queryRaw)) {
+      for (const [k, v] of Object.entries(queryRaw as Record<string, unknown>)) {
+        if (typeof v !== 'string') return err(400, 'Grant query values must be strings');
+        query[k] = v;
+      }
+    }
+    const intent =
+      body.intent && typeof body.intent === 'object' && !Array.isArray(body.intent)
+        ? (body.intent as Record<string, unknown>)
+        : undefined;
+
+    if (!method || !path.startsWith('/fed/v1/') || threadId === undefined) {
+      return err(400, 'Invalid grant request');
+    }
+
+    if (threadId !== null) {
+      const thread = this.findThread(threadId);
+      if (!thread) return err(404, 'Thread not found');
+      const project = this.state.projects.find((p) => p.id === thread.projectId) ?? null;
+      const access = getThreadAccessHelper(thread, project, this.state.viewer, isDemoViewerSiteAdmin(this.state.viewer));
+      if (method === 'GET' ? !access.canRead : !access.canTalk) {
+        return err(403, 'Insufficient thread permissions for requested grant');
+      }
+    } else if (!(service === 'share' && method === 'POST' && path === '/fed/v1/blobs')) {
+      return err(400, 'threadId may only be null for pre-thread Share Server blob uploads');
+    }
+
+    const decodedPath = this.normalizeGrantPath(path);
+    let singleUse = true;
+
+    if (service === 'workspace') {
+      if (!threadId) return err(400, 'Workspace grant requires threadId');
+      const threadPrefix = `/fed/v1/threads/${threadId}/`;
+      if (!decodedPath.startsWith(threadPrefix)) {
+        return err(400, 'Workspace grant path does not match threadId');
+      }
+      if (method === 'GET') {
+        if (intent !== undefined) return err(400, 'Workspace read grant must omit intent');
+        singleUse = false;
+      } else if (method === 'PUT') {
+        if (
+          !intent ||
+          typeof intent.size_bytes !== 'number' ||
+          typeof intent.sha256 !== 'string' ||
+          !SHA256_HEX_RE.test(intent.sha256) ||
+          intent.ifNoneMatch !== '*'
+        ) {
+          return err(400, 'Workspace PUT grant requires intent { size_bytes, sha256, ifNoneMatch: "*" }');
+        }
+      } else if (method === 'DELETE' && decodedPath.startsWith(`${threadPrefix}files/`)) {
+        if (intent !== undefined) return err(400, 'Single-path workspace DELETE grant must omit intent');
+      } else if (method === 'DELETE' && decodedPath === `${threadPrefix}files`) {
+        if (!intent || !Array.isArray(intent.paths)) return err(400, 'Batch DELETE grant requires intent.paths');
+      } else if (method === 'POST' && (decodedPath === `${threadPrefix}folders` || decodedPath === `${threadPrefix}files-rename`)) {
+        if (!intent) return err(400, 'Workspace write grant requires intent');
+      } else {
+        return err(400, 'Unsupported workspace grant route');
+      }
+    } else {
+      if (method === 'POST' && decodedPath === '/fed/v1/blobs') {
+        if (!query.name) return err(400, 'Share upload grant requires query.name');
+        singleUse = true;
+      } else if (method === 'GET' && /^\/fed\/v1\/blobs\/[0-9a-f]{64}$/.test(decodedPath)) {
+        if (!threadId) return err(400, 'Share download grant requires threadId');
+        singleUse = false;
+      } else {
+        return err(400, 'Unsupported Share Server grant route');
+      }
+    }
+
+    const token = `demo-grant-${randomHex(24)}`;
+    const expiresAtMs = Date.now() + DEMO_GRANT_TTL_MS;
+    this.grants.set(token, {
+      token,
+      service,
+      method,
+      path: decodedPath,
+      query,
+      threadId,
+      viewer: this.state.viewer,
+      intent,
+      singleUse,
+      used: false,
+      expiresAtMs,
+    });
+    const origin = service === 'workspace' ? this.workspaceOrigin : this.shareOrigin;
+    return ok({
+      grant: token,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      origin,
+    });
+  }
+
+  private verifyAndConsumeGrant(
+    service: StudioGrantService,
+    method: string,
+    pathname: string,
+    query: URLSearchParams,
+    threadId: string | null,
+    headers: Headers,
+  ): { grant?: IssuedDemoGrant; error?: VirtualHttpResponse } {
+    const unavailable = this.serviceUnavailableResponse(service);
+    if (unavailable) return { error: unavailable };
+
+    const auth = headers.get('Authorization')?.trim() ?? '';
+    const match = /^Bearer\s+(\S+)$/i.exec(auth);
+    const token = match?.[1];
+    if (!token) {
+      return { error: err(401, 'Missing Bearer grant') };
+    }
+    const grant = this.grants.get(token);
+    if (!grant) {
+      return { error: err(401, 'Unknown or invalid grant') };
+    }
+    if (Date.now() >= grant.expiresAtMs) {
+      this.grants.delete(token);
+      return { error: err(401, 'Grant expired') };
+    }
+    if (!sameDemoIdentity(grant.viewer, this.state.viewer)) {
+      return { error: err(403, 'Grant does not belong to current viewer') };
+    }
+    if (grant.service !== service || grant.method !== method) {
+      return { error: err(403, 'Grant scope mismatch') };
+    }
+    if (threadId !== null && grant.threadId !== threadId) {
+      return { error: err(403, 'Grant thread mismatch') };
+    }
+    if (threadId === null && grant.threadId !== null && service === 'share' && method === 'POST') {
+      return { error: err(403, 'Grant thread mismatch') };
+    }
+
+    const decodedPathname = this.normalizeGrantPath(pathname);
+    if (service === 'workspace' && method === 'GET' && grant.path === `/fed/v1/threads/${grant.threadId}/files*`) {
+      const filesPrefix = `/fed/v1/threads/${grant.threadId}/files`;
+      const gitPath = `/fed/v1/threads/${grant.threadId}/git/status`;
+      const allowed =
+        decodedPathname === filesPrefix ||
+        decodedPathname.startsWith(`${filesPrefix}/`) ||
+        decodedPathname === gitPath;
+      if (!allowed) return { error: err(403, 'Grant path mismatch') };
+    } else if (grant.path !== decodedPathname) {
+      return { error: err(403, 'Grant path mismatch') };
+    }
+
+    for (const [k, v] of Object.entries(grant.query)) {
+      if (query.get(k) !== v) {
+        return { error: err(403, 'Grant query mismatch') };
+      }
+    }
+
+    if (grant.singleUse) {
+      if (grant.used) {
+        return { error: err(401, 'Single-use grant already consumed') };
+      }
+      grant.used = true;
+    }
+    return { grant };
+  }
+
   async handleRequest(method: string, rawUrl: string, rawBody?: unknown, headers = new Headers()): Promise<VirtualHttpResponse> {
     const parsedUrl = new URL(rawUrl, 'http://demo.chobits.local'), idx = parsedUrl.pathname.indexOf('/fed/v1/');
     const segments = (idx >= 0 ? parsedUrl.pathname.slice(idx + 7) : parsedUrl.pathname).split('/').filter(Boolean).map((s) => decodeURIComponent(s));
     const upper = method.toUpperCase(), body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>, root = segments[0], sub = segments.slice(1);
+    if (root === 'ready' && upper === 'GET') {
+      const readiness = this.getServiceReadiness();
+      return ok(readiness, readiness.ready ? 200 : 503);
+    }
     if (root === 'studio') return this.handleStudioRoute(upper, sub, body);
     if (root === 'users' && segments[1] === 'map' && upper === 'POST') return this.handleMapUser(body);
     if (root === 'me') return this.handleMeRoute(upper, sub, body);
     if (root === 'inbox') return this.handleInboxRoute(upper, sub);
     if (root === 'projects') return this.handleProjectsRoute(upper, sub, body);
     if (root === 'turns' && upper === 'GET' && segments[1]) return this.handleTurnsRoute(segments[1], segments[2], parsedUrl);
-    if (root === 'threads') return this.handleThreadsRoute(upper, sub, body, parsedUrl.searchParams, headers);
-    if (root === 'blobs' && upper === 'POST') {
-      const name = parsedUrl.searchParams.get('name') || 'upload.bin';
-      const sha256 = randomHex(64);
-      const sizeBytes = rawBody instanceof Blob ? rawBody.size : typeof rawBody === 'string' ? rawBody.length : rawBody instanceof ArrayBuffer ? rawBody.byteLength : 128;
-      return ok({ name, media_type: headers.get('Content-Type') ?? 'application/octet-stream', size_bytes: sizeBytes, sha256 });
+    if (root === 'threads') return this.handleThreadsRoute(upper, sub, body, rawBody, parsedUrl.pathname, parsedUrl.searchParams, headers);
+    if (root === 'blobs') {
+      if (upper === 'POST') {
+        const threadId = parsedUrl.searchParams.get('thread_id');
+        const verified = this.verifyAndConsumeGrant('share', 'POST', parsedUrl.pathname, parsedUrl.searchParams, threadId, headers);
+        if (verified.error) return verified.error;
+        const name = parsedUrl.searchParams.get('name') || 'upload.bin';
+        const bytes = await rawBodyToBytes(rawBody);
+        const sha256 = await sha256HexBytes(bytes);
+        const intent = verified.grant?.intent;
+        if (intent && typeof intent.size_bytes === 'number' && intent.size_bytes !== bytes.byteLength) {
+          return err(409, 'Uploaded byte length does not match grant intent');
+        }
+        if (intent && typeof intent.sha256 === 'string' && intent.sha256.toLowerCase() !== sha256) {
+          return err(409, 'Uploaded SHA-256 digest does not match grant intent');
+        }
+        const mediaType = headers.get('Content-Type') || guessDemoMediaType(name);
+        this.blobStore.set(sha256, { bytes, mediaType, name });
+        return ok({ name, media_type: mediaType, size_bytes: bytes.byteLength, sha256 });
+      }
+      if (upper === 'GET' && sub[0]) {
+        const verified = this.verifyAndConsumeGrant('share', 'GET', parsedUrl.pathname, parsedUrl.searchParams, null, headers);
+        if (verified.error) return verified.error;
+        const sha = sub[0].toLowerCase();
+        const stored = this.blobStore.get(sha);
+        if (!stored) return err(404, 'Blob not found');
+        return {
+          status: 200,
+          rawBody: stored.bytes,
+          headers: {
+            'Content-Type': stored.mediaType,
+            'Content-Disposition': `attachment; filename="${stored.name}"`,
+          },
+        };
+      }
     }
     if (root === 'gate' || (root === 'resources' && segments[1] === 'shares')) return this.handleGateAndSharesRoute(upper, segments, body);
     if (root === 'cronjobs') return this.handleCronjobsRoute(upper, sub, body);
@@ -506,7 +873,7 @@ export class DemoVirtualServer {
     return err(404, 'Preview not found');
   }
 
-  private handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, query: URLSearchParams, headers: Headers): VirtualHttpResponse | Promise<VirtualHttpResponse> {
+  private async handleThreadsRoute(method: string, sub: string[], body: Record<string, unknown>, rawBody: unknown, pathname: string, query: URLSearchParams, headers: Headers): Promise<VirtualHttpResponse> {
     if (method === 'POST' && sub.length === 0) return this.handleCreateThread(body);
     const thread = this.findThread(sub[0]);
     if (!thread) return err(404, 'Thread not found');
@@ -716,33 +1083,168 @@ export class DemoVirtualServer {
       if (sub[3] === 'reconcile') { this.clearRunTimer(run.runId); run.status = (body.outcome as ThreadRunItem['status']) || 'completed'; run.deliveryStage = undefined; if (typeof body.summary === 'string' && body.summary.trim()) run.summary = body.summary.trim(); return this.persistOk(); }
     }
     if (sub[1] === 'files' && method === 'GET') {
+      const verified = this.verifyAndConsumeGrant('workspace', 'GET', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
       const files = this.state.filesByThread[thread.id] ?? [];
-      for (const file of files) file.etag ??= `"${randomHex(64)}"`;
-      if (sub.length === 2) return ok({ files, folders: this.state.foldersByThread[thread.id] ?? [] });
-      const file = files.find((f) => f.path === sub.slice(2).join('/'));
-      return file ? ok(file) : err(404, 'File not found');
+      for (const file of files) {
+        if (!file.etag) {
+          const bytes = this.binaryWorkspaceFiles.get(`${thread.id}\0${file.path}`) ?? utf8Encoder.encode(file.content);
+          file.etag = `"${await sha256HexBytes(bytes)}"`;
+        }
+        if (file.sizeBytes === undefined) {
+          const bytes = this.binaryWorkspaceFiles.get(`${thread.id}\0${file.path}`) ?? utf8Encoder.encode(file.content);
+          file.sizeBytes = bytes.byteLength;
+        }
+      }
+      if (sub.length === 2) {
+        return ok({
+          files: files.map((file) => ({
+            path: file.path,
+            sizeBytes: file.sizeBytes ?? utf8Encoder.encode(file.content).byteLength,
+            isBinary: Boolean(file.isBinary),
+            tooLarge: Boolean(file.tooLarge),
+            updatedAt: file.updatedAt,
+            etag: file.etag,
+          })),
+          folders: this.state.foldersByThread[thread.id] ?? [],
+        });
+      }
+      const filePath = sub.slice(2).join('/');
+      const file = files.find((f) => f.path === filePath);
+      if (!file) return err(404, 'File not found');
+      const rawBytes = this.binaryWorkspaceFiles.get(`${thread.id}\0${file.path}`) ?? utf8Encoder.encode(file.content);
+      if (wantsOctetStreamDownload(headers)) {
+        const name = file.path.split('/').pop() || 'file.bin';
+        return {
+          status: 200,
+          rawBody: rawBytes,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            ETag: file.etag ?? '',
+            'Content-Disposition': `attachment; filename="${name}"`,
+          },
+        };
+      }
+      if (file.isBinary) return err(400, 'File is binary; download with Accept: application/octet-stream');
+      if (file.tooLarge || rawBytes.byteLength > DEMO_MAX_TEXT_BYTES) {
+        return err(413, 'File exceeds text editor limit; download with Accept: application/octet-stream');
+      }
+      return {
+        status: 200,
+        headers: file.etag ? { ETag: file.etag } : undefined,
+        body: {
+          path: file.path,
+          content: file.content,
+          sizeBytes: rawBytes.byteLength,
+          isBinary: false,
+          tooLarge: false,
+          updatedAt: file.updatedAt,
+          etag: file.etag,
+        },
+      };
     }
     if (sub[1] === 'files' && sub[2] && method === 'PUT') {
-      const filePath = sub.slice(2).join('/'), content = String(body.content ?? ''), files = this.state.filesByThread[thread.id] ?? [], updatedFile: WorkspaceFile = { path: filePath, content, savedContent: content, updatedAt: nowShortClock(), etag: `"${randomHex(64)}"` };
-      const existing = files.find((file) => file.path === filePath);
-      const expected = headers.get('If-Match') ?? body.expected_version;
-      if ((expected && expected !== existing?.etag) || (headers.get('If-None-Match') === '*' && existing)) return err(409, 'File version conflict');
-      this.state.filesByThread[thread.id] = files.some((f) => f.path === filePath) ? files.map((f) => (f.path === filePath ? updatedFile : f)) : [...files, updatedFile]; return this.persistOk(updatedFile);
+      const verified = this.verifyAndConsumeGrant('workspace', 'PUT', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
+      if (!isOctetStreamContentType(headers)) {
+        return err(415, 'Unsupported Media Type: workspace PUT accepts application/octet-stream only');
+      }
+      const ifNoneMatch = headers.get('If-None-Match')?.trim();
+      const ifMatch = headers.get('If-Match')?.trim();
+      if (ifNoneMatch !== '*' || Boolean(ifMatch)) {
+        return err(400, 'Create-only workspace upload requires If-None-Match: * and must not send If-Match');
+      }
+      const filePath = validateWorkspaceUploadPath(sub.slice(2).join('/'));
+      if (!filePath) return err(400, 'Invalid workspace path');
+      const files = this.state.filesByThread[thread.id] ?? [];
+      if (files.some((file) => file.path === filePath)) {
+        return err(409, 'File already exists');
+      }
+      const bytes = await rawBodyToBytes(rawBody);
+      const sha256 = await sha256HexBytes(bytes);
+      const intent = verified.grant?.intent;
+      if (intent && typeof intent.size_bytes === 'number' && intent.size_bytes !== bytes.byteLength) {
+        return err(409, 'Uploaded byte length does not match grant intent');
+      }
+      if (intent && typeof intent.sha256 === 'string' && intent.sha256.toLowerCase() !== sha256) {
+        return err(409, 'Uploaded SHA-256 digest does not match grant intent');
+      }
+      const etag = `"${sha256}"`;
+      const tooLarge = bytes.byteLength > DEMO_MAX_TEXT_BYTES;
+      let isBinary = bytes.includes(0);
+      let textContent = '';
+      if (!isBinary && !tooLarge) {
+        try {
+          textContent = utf8Decoder.decode(bytes);
+        } catch {
+          isBinary = true;
+        }
+      }
+      const updatedAt = nowShortClock();
+      const createdFile: WorkspaceFile = {
+        path: filePath,
+        content: isBinary || tooLarge ? '' : textContent,
+        sizeBytes: bytes.byteLength,
+        isBinary,
+        tooLarge,
+        contentLoaded: !isBinary && !tooLarge,
+        updatedAt,
+        etag,
+      };
+      if (isBinary || tooLarge) {
+        this.binaryWorkspaceFiles.set(`${thread.id}\0${filePath}`, bytes);
+      }
+      this.state.filesByThread[thread.id] = [...files, createdFile];
+      this.persist();
+      return {
+        status: 201,
+        headers: { ETag: etag },
+        body: {
+          path: filePath,
+          size_bytes: bytes.byteLength,
+          etag,
+          is_binary: isBinary,
+          too_large: tooLarge,
+          updated_at: updatedAt,
+        },
+      };
     }
-    if (sub[1] === 'folders' && method === 'POST') { const folderPath = String(body.path ?? '').trim(), cur = this.state.foldersByThread[thread.id] ?? []; if (folderPath && !cur.includes(folderPath)) this.state.foldersByThread[thread.id] = [...cur, folderPath].sort(); return this.persistOk({ path: folderPath }); }
+    if (sub[1] === 'folders' && method === 'POST') {
+      const verified = this.verifyAndConsumeGrant('workspace', 'POST', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
+      const folderPath = String(body.path ?? '').trim(), cur = this.state.foldersByThread[thread.id] ?? [];
+      if (folderPath && !cur.includes(folderPath)) this.state.foldersByThread[thread.id] = [...cur, folderPath].sort();
+      return this.persistOk({ path: folderPath });
+    }
     if (sub[1] === 'files-rename' && method === 'POST') {
+      const verified = this.verifyAndConsumeGrant('workspace', 'POST', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
       const fromPath = String(body.from ?? ''), toPath = String(body.to ?? '');
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).map((f) => f.path === fromPath ? { ...f, path: toPath } : f.path.startsWith(`${fromPath}/`) ? { ...f, path: `${toPath}${f.path.slice(fromPath.length)}` } : f);
       this.state.foldersByThread[thread.id] = (this.state.foldersByThread[thread.id] ?? []).map((path) => path === fromPath ? toPath : path.startsWith(`${fromPath}/`) ? `${toPath}${path.slice(fromPath.length)}` : path);
       return this.persistOk();
     }
+    if (sub[1] === 'files' && sub.length >= 3 && method === 'DELETE') {
+      const verified = this.verifyAndConsumeGrant('workspace', 'DELETE', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
+      const targetPath = sub.slice(2).join('/');
+      this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => f.path !== targetPath && !f.path.startsWith(`${targetPath}/`));
+      this.state.foldersByThread[thread.id] = (this.state.foldersByThread[thread.id] ?? []).filter((path) => path !== targetPath && !path.startsWith(`${targetPath}/`));
+      return this.persistNoContent();
+    }
     if (sub[1] === 'files' && sub.length === 2 && method === 'DELETE') {
+      const verified = this.verifyAndConsumeGrant('workspace', 'DELETE', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
       const paths = Array.isArray(body.paths) ? body.paths.map(String) : [];
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => !paths.some((p) => f.path === p || f.path.startsWith(`${p}/`)));
       this.state.foldersByThread[thread.id] = (this.state.foldersByThread[thread.id] ?? []).filter((path) => !paths.some((p) => path === p || path.startsWith(`${p}/`)));
       return this.persistNoContent();
     }
-    if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') return ok(this.state.gitByThread[thread.id] ?? ({ isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] } satisfies WorkspaceGitRepo));
+    if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') {
+      const verified = this.verifyAndConsumeGrant('workspace', 'GET', pathname, query, thread.id, headers);
+      if (verified.error) return verified.error;
+      return ok(this.state.gitByThread[thread.id] ?? ({ isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] } satisfies WorkspaceGitRepo));
+    }
     return ok();
   }
 
@@ -804,7 +1306,11 @@ export class DemoVirtualServer {
     }
     if (method === 'GET' && sub.length === 1 && sub[0] === 'bootstrap') {
       if (this.state.authMode.kind === 'unmapped') return err(401, 'OIDC subject is not mapped to a local Chobits handle', { code: 'unmapped_user', issuer: this.state.authMode.issuer, subject: this.state.authMode.subject });
-      return ok(buildBootstrapForWorld(this.state));
+      return ok(this.buildBootstrap());
+    }
+    if (method === 'POST' && sub.length === 1 && sub[0] === 'grants') {
+      if (this.state.authMode.kind === 'unmapped') return err(401, 'OIDC subject is not mapped to a local Chobits handle', { code: 'unmapped_user', issuer: this.state.authMode.issuer, subject: this.state.authMode.subject });
+      return this.handleMintGrant(body);
     }
     if (sub[0] === 'spawn-requests' && sub[1] && sub[2] === 'decision' && method === 'POST') return this.handleSpawnRequestDecision(sub[1], { ...body, action: body.decision, note: body.decisionNote } as unknown as DecideSpawnRequestInput);
     if (sub[0] === 'workers' && method === 'GET') return ok(this.state.workerResources);
@@ -852,10 +1358,12 @@ export class DemoVirtualServer {
   }
 
   private handleCreateThread(body: Record<string, unknown>): VirtualHttpResponse {
+    if (Array.isArray(body.attachRefs) && body.attachRefs.length > 0) return err(400, 'attachRefs is retired; send structured attachments');
+    if (Array.isArray(body.attach_refs) && body.attach_refs.length > 0) return err(400, 'attach_refs is retired; send structured attachments');
     const prompt = String(body.prompt ?? '').trim(), rawTitle = String(body.title ?? '').trim(), title = rawTitle || prompt.slice(0, 64) || '新建演示话题';
     const spawnedAgent = body.spawnAgent && typeof body.spawnAgent === 'object' ? (this.handleSpawnAgent(body.spawnAgent as SpawnAgentInput).body as Identity | undefined) : undefined;
     const nextIid = this.state.threads.reduce((m, t) => Math.max(m, t.iid), 58) + 1, threadId = `th-${nextIid}`, createdAt = nowShortClock();
-    const mentions = extractMentions(prompt, this.state.identities);
+    const mentions = prompt ? extractMentions(prompt, this.state.identities) : [];
     if (spawnedAgent && !mentions.includes(spawnedAgent.address)) mentions.push(spawnedAgent.address);
     const participants: Thread['participants'] = [{ address: this.state.viewer, subscribed: true }];
     for (const m of mentions) {
@@ -863,14 +1371,17 @@ export class DemoVirtualServer {
       const id = this.findIdentity(m);
       if (id) participants.push({ address: id.address, subscribed: true, ...(id.kind === 'agent' ? { triggerPolicy: 'mention' as const } : {}) });
     }
-    const firstPost: ThreadPostItem = { type: 'post', id: `msg-${nextIid}-01`, seq: 1, author: this.state.viewer, createdAt, inReplyTo: null, body: prompt || title, mentions, attachments: [], triggeredRuns: [] };
+    const attachments = Array.isArray(body.attachments) ? body.attachments.map(normalizeAttachmentFromWire) : [];
+    const firstPost: ThreadPostItem | null = prompt
+      ? { type: 'post', id: `msg-${nextIid}-01`, seq: 1, author: this.state.viewer, createdAt, inReplyTo: null, body: prompt, mentions, attachments, triggeredRuns: [] }
+      : null;
     const thread: Thread = {
       id: threadId, iid: nextIid, projectId: (body.projectId as string | null) ?? null, hostSite: parseIdentityAddress(this.state.viewer).site || 'laptop',
       title, status: 'open', starter: this.state.viewer, createdAt, updatedAt: createdAt,
-      summaryAgent: (body.summaryAgent as string | null) ?? null, summary: '', summaryUpdatedAt: null, participants, items: [firstPost],
+      summaryAgent: (body.summaryAgent as string | null) ?? null, summary: '', summaryUpdatedAt: null, participants, items: firstPost ? [firstPost] : [],
     };
     const readme = `# ${title}\n\n由 @${this.state.viewer} 在 Chobits Studio 交互演示中创建。\n`;
-    const files: WorkspaceFile[] = [{ path: 'README.md', content: readme, savedContent: readme, updatedAt: createdAt }];
+    const files: WorkspaceFile[] = [{ path: 'README.md', content: readme, sizeBytes: utf8Encoder.encode(readme).byteLength, contentLoaded: true, updatedAt: createdAt }];
     const git: WorkspaceGitRepo = { isGitRepo: true, branch: 'main', commit: randomHex(7), headFiles: { 'README.md': `# ${title}\n` } };
     if (spawnedAgent) {
       spawnedAgent.originThreadId = threadId;
@@ -878,19 +1389,23 @@ export class DemoVirtualServer {
       spawnedAgent.originThreadTitle = title;
     }
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
-    for (const m of mentions) {
-      const id = this.findIdentity(m);
-      if (id?.kind === 'agent') { const run = this.createRunningItem(thread, id.address, 1); firstPost.triggeredRuns.push(run.runId); thread.items.push(run); this.scheduleSimulatedAgentRun(threadId, run.runId, id.address, 1, firstPost.body); }
+    if (firstPost) {
+      for (const m of mentions) {
+        const id = this.findIdentity(m);
+        if (id?.kind === 'agent') { const run = this.createRunningItem(thread, id.address, 1); firstPost.triggeredRuns.push(run.runId); thread.items.push(run); this.scheduleSimulatedAgentRun(threadId, run.runId, id.address, 1, firstPost.body); }
+      }
+      const pk = this.personaPredictKey(this.state.viewer);
+      this.predictRuntime.observeIfHydrated(pk, firstPost.body);
+      if (rawTitle && rawTitle !== firstPost.body) this.predictRuntime.observeIfHydrated(pk, rawTitle);
     }
-    const pk = this.personaPredictKey(this.state.viewer);
-    this.predictRuntime.observeIfHydrated(pk, firstPost.body);
-    if (rawTitle && rawTitle !== firstPost.body) this.predictRuntime.observeIfHydrated(pk, rawTitle);
     return this.persistOk({ thread, files, git });
   }
 
   private handleCreatePost(thread: Thread, body: Record<string, unknown>): VirtualHttpResponse {
     if (thread.status === 'closed') return err(409, 'Thread closed');
-    const postBody = String(body.body ?? '').trim(), attachments = Array.isArray(body.attachments) ? (body.attachments as Attachment[]) : [];
+    if (Array.isArray(body.attachRefs) && body.attachRefs.length > 0) return err(400, 'attachRefs is retired; send structured attachments');
+    if (Array.isArray(body.attach_refs) && body.attach_refs.length > 0) return err(400, 'attach_refs is retired; send structured attachments');
+    const postBody = String(body.body ?? '').trim(), attachments = Array.isArray(body.attachments) ? body.attachments.map(normalizeAttachmentFromWire) : [];
     const skippedMap: Record<string, boolean> = {};
     if (Array.isArray(body.skippedTargets)) for (const s of body.skippedTargets) skippedMap[String(s)] = true;
     const plan = computeWakePlan(thread, postBody, this.state.viewer, this.state.identities, skippedMap);

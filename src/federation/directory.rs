@@ -51,6 +51,29 @@ pub struct PeerSiteInfo {
 }
 
 impl FederationEngine {
+    /// Read a peer's advertised `features.share_origin` from `directory_sites`, if present.
+    pub async fn peer_share_origin(&self, peer_site_id: &str) -> FedResult<Option<String>> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT features FROM directory_sites WHERE site_id = $1 AND remote_site_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(peer_site_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(None);
+        };
+        Ok(val
+            .get("share_origin")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_owned()))
+    }
+
     pub fn local_site_entry(&self) -> SiteDirectoryEntry {
         let mut features = self.config.features.clone();
         features.protocol_version = Some(crate::federation::types::PROTOCOL_VERSION);
@@ -95,8 +118,18 @@ impl FederationEngine {
                 )));
             }
             // Pinned peer: NEVER overwrite endpoint, trust_domain, site_uuid, or public_key_b64.
-            // Only refresh descriptive fields (description, features, refreshed_at).
-            let features_str = to_json(&entry.features)?;
+            // Only authenticated pairing may set or clear a pinned transfer origin.
+            let mut features = entry.features.clone();
+            features.share_origin = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT json_extract(features, '$.share_origin') FROM directory_sites
+                 WHERE site_id = $1 AND remote_site_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(&entry.site_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            let features_str = to_json(&features)?;
             let refreshed_ms = dt_to_ms(entry.refreshed_at);
             let stored_ms: i64 = sqlx::query_scalar(
                 "INSERT INTO directory_sites
@@ -129,6 +162,7 @@ impl FederationEngine {
             if !pin.endpoint.is_empty() {
                 out.endpoint = pin.endpoint;
             }
+            out.features = features;
             out.public_key_b64 = pin.public_key_b64;
             out.site_uuid = pin.site_uuid;
             out.trust_domain = pin.trust_domain;

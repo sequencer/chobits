@@ -291,12 +291,24 @@ export function createInitialDemoWorldState(): DemoWorldState {
   });
 }
 
-export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapResponse {
+export function buildBootstrapForWorld(
+  state: DemoWorldState,
+  origins?: { workspaceOrigin?: string | null; shareOrigin?: string | null },
+): StudioBootstrapResponse {
   const { viewer } = state;
   const isSiteAdmin = isDemoViewerSiteAdmin(viewer);
   const teams = state.teams.map((tm) => computeTeamForViewer(tm, viewer, isSiteAdmin));
+  const workspaceOrigin = origins && 'workspaceOrigin' in origins ? origins.workspaceOrigin : '';
+  const shareOrigin = origins && 'shareOrigin' in origins ? origins.shareOrigin : '';
   return structuredClone({
-    previewsConfigured: true, bootId: state.bootId, currentSeq: state.currentSeq, peeringEnabled: state.peeringEnabled, viewer, isSiteAdmin,
+    previewsConfigured: workspaceOrigin !== null,
+    bootId: state.bootId,
+    currentSeq: state.currentSeq,
+    peeringEnabled: state.peeringEnabled,
+    workspaceOrigin,
+    shareOrigin,
+    viewer,
+    isSiteAdmin,
     sites: state.sites, identities: state.identities, workerResources: state.workerResources,
     workerAccounts: state.workerAccounts.map((s) => computeAccountSlotForViewer(s, viewer, teams, isSiteAdmin)),
     teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,

@@ -11,7 +11,7 @@ use crate::federation::studio_store::{
     UpsertWikiPageReq,
 };
 use crate::federation::types::{
-    Actor, Address, AttachmentManifest, FedError, FedResult, HarnessBinding, PROTOCOL_VERSION,
+    Actor, Address, FedError, FedResult, HarnessBinding, PROTOCOL_VERSION,
     RevisionEffect, ThreadOpPayload, ThreadRef, ThreadRole, new_uuid_v4, same_account_id,
 };
 use crate::federation::worker_api::{ReconcileTurnRequest, SteerTurnRequest};
@@ -934,7 +934,7 @@ impl FederationEngine {
         .fetch_one(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE threads SET summary = $4, summary_updated_at = $5,
+            "UPDATE threads SET summary = $4, summary_author = $8, summary_updated_at = $5,
                  summary_revision = $6, summary_post_seq = $7, updated_at = $5
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
@@ -945,6 +945,7 @@ impl FederationEngine {
         .bind(&now)
         .bind(next_rev)
         .bind(cur_seq)
+        .bind(actor.address.as_canonical())
         .execute(&mut *tx)
         .await?;
         // Emit complete thread/meta replacement so replicas never drop summary state (R11).
@@ -2921,21 +2922,6 @@ impl FederationEngine {
             "replies": direct_replies,
             "hasMoreReplies": has_more_replies,
         }))
-    }
-
-    /// Resolve staged `chobits-blob://sha256/<digest>/<name>` references into verified `AttachmentManifest`s.
-    pub async fn resolve_attach_refs(
-        &self,
-        actor: &Actor,
-        tref: &ThreadRef,
-        refs: &[String],
-    ) -> FedResult<Vec<AttachmentManifest>> {
-        let mut tx = self.db.pool().begin().await?;
-        let out = self
-            .validate_and_resolve_attachments_tx(&mut *tx, tref, &actor.address, refs, &[])
-            .await?;
-        tx.commit().await?;
-        Ok(out)
     }
 
     /// Run control on a thread run (authorizes caller, funnels through home — Findings 2, 16, 27).

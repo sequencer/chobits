@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useRef } from 'react';
 import * as monaco from 'monaco-editor/editor/editor.api';
 // Register only interactive code editing contributions (diffEditor is loaded lazily
 // by MonacoCompareSurface; LSP-only features remain omitted).
@@ -151,6 +151,7 @@ export function editorOptions(fontSize: number, theme: ThemeMode, wrap: boolean)
     fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     fontSize, wordWrap: wrap ? 'on' : 'off', fixedOverflowWidgets: true,
     scrollBeyondLastLine: true, renderWhitespace: 'selection', minimap: { enabled: false },
+    readOnly: true,
     theme: THEMES[theme === 'dark' ? 'dark' : 'light'],
   };
 }
@@ -165,41 +166,14 @@ export function followSize(el: HTMLElement, editor: monaco.editor.IStandaloneCod
   return observer;
 }
 
-export function bindSaveAndChange(
-  editor: monaco.editor.IStandaloneCodeEditor,
-  syncingRef: RefObject<boolean>,
-  cbRef: RefObject<{ onSave: () => void; onChange: (next: string) => void }>,
-): monaco.IDisposable {
-  // Use disposable onKeyDown instead of addCommand(), which permanently leaks
-  // closures capturing the editor instance in Monaco's global CommandsRegistry.
-  const keySub = editor.onKeyDown((e) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.keyCode === monaco.KeyCode.KeyS) {
-      e.preventDefault();
-      e.stopPropagation();
-      cbRef.current.onSave();
-    }
-  });
-  const changeSub = editor.onDidChangeModelContent(() => {
-    if (!syncingRef.current) { const m = editor.getModel(); if (m) cbRef.current.onChange(m.getValue()); }
-  });
-  return {
-    dispose() {
-      keySub.dispose();
-      changeSub.dispose();
-    },
-  };
-}
-
 export interface BaseMonacoProps {
   threadId: string; filePath: string; chosenLanguage: string | undefined; theme: ThemeMode;
-  readOnly: boolean; fontSize: number; wordWrap: boolean;
-  onChange: (next: string) => void; onSave: () => void;
+  readOnly: true; fontSize: number; wordWrap: boolean;
   onZoom: (step: -1 | 0 | 1) => void; onLanguageName: (name: string) => void;
 }
 
 export function useMonacoHost<P extends BaseMonacoProps>(props: P) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const syncingRef = useRef(false);
   const cbRef = useRef(props);
   useEffect(() => { cbRef.current = props; });
   useTextZoom(hostRef, props.onZoom);
@@ -207,5 +181,5 @@ export function useMonacoHost<P extends BaseMonacoProps>(props: P) {
     currentShade = props.theme === 'dark' ? 'dark' : 'light';
     void themesReady.then(() => monaco.editor.setTheme(THEMES[currentShade]));
   }, [props.theme]);
-  return { hostRef, syncingRef, cbRef };
+  return { hostRef, cbRef };
 }

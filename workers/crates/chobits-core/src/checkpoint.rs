@@ -176,7 +176,7 @@ fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-const FINAL_TEXT_LIMIT_SUMMARY: &str = "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and upload via `chobits-agent upload`";
+const FINAL_TEXT_LIMIT_SUMMARY: &str = "Turn final_text exceeded 4 MiB. Summarize the result and link local edits. Attach a file only when a copy is needed.";
 
 /// Fenced, dual-mutex `/checkpoint` state machine for a single `ClaimedTurn` attempt.
 ///
@@ -697,6 +697,9 @@ impl AttemptCheckpointer {
             st.phase = Phase::Terminated;
             self.state_cond.notify_all();
         }
+        if kind == PostKind::RetryExhausted {
+            self.invoke_abort();
+        }
         Ok(if kind == PostKind::Ok { resp } else { None })
     }
 
@@ -878,6 +881,9 @@ impl AttemptCheckpointer {
             st.sealed_inflight_bytes = None;
             st.phase = Phase::Terminated;
             self.state_cond.notify_all();
+        }
+        if kind == PostKind::RetryExhausted {
+            self.invoke_abort();
         }
         Ok(if kind == PostKind::Ok { resp } else { None })
     }
@@ -1732,15 +1738,54 @@ mod tests {
         let last = sent.last().unwrap();
         assert_eq!(last["state"], "failed");
         assert_eq!(last["final_text"], "");
-        assert!(
-            last["summary"]
-                .as_str()
-                .unwrap()
-                .contains("chobits-agent upload")
+        assert_eq!(
+            last["summary"].as_str().unwrap(),
+            "Turn final_text exceeded 4 MiB. Summarize the result and link local edits. Attach a file only when a copy is needed."
         );
         for (_, body) in api.recorded() {
             assert!(body.len() <= MAX_CHECKPOINT_BODY_BYTES);
         }
+    }
+
+    #[test]
+    fn commit_terminal_invokes_abort_on_retry_exhausted() {
+        let cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        let api = MockApi::new();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_cb = Arc::clone(&aborted);
+        let cp = AttemptCheckpointer::new(
+            cfg,
+            api.clone(),
+            make_claimed("att-term-exhaust", ""),
+            "workspace-write".into(),
+            false,
+            true,
+            None,
+            None,
+            fast_opts(),
+        );
+        cp.set_abort_handler(Some(Arc::new(move || {
+            aborted_cb.store(true, Ordering::SeqCst);
+        })));
+        assert!(cp.enter_running().unwrap());
+
+        // Force all subsequent checkpoint attempts to fail transiently until retry budget exhausts.
+        api.set_handler(|_attempt_id, _raw_body, _idx| {
+            Err(WorkerError::Transient("503 unavailable".into()))
+        });
+
+        let binding = cp.current_binding("");
+        let res = cp
+            .commit_terminal(
+                TurnState::Completed,
+                binding,
+                "done",
+                "ok",
+                Some(Duration::from_millis(60)),
+            )
+            .unwrap();
+        assert!(res.is_none());
+        assert!(aborted.load(Ordering::SeqCst));
     }
 
     #[test]

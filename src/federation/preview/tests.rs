@@ -5,36 +5,91 @@ use axum::{
 };
 use tower::ServiceExt;
 
-fn registry(state: &Path) -> PreviewManager {
+use crate::federation::internal_rpc::{
+    HttpWorkspaceClient, InternalCoreCallbackClient, InternalRpcBudgets, core_internal_routes,
+};
+use crate::federation::service_boundaries::UnavailableShareService;
+use crate::spiffe::{
+    internal_pki::generate_in_memory_internal_bundle, spawn_axum_with_internal_loopback_mtls,
+};
+use aigis::{
+    internal_rpc::{WorkspaceInternalState, workspace_internal_routes},
+    preview::{PreviewManager, RemotePreviewAccessChecker},
+    workspace_service::LocalWorkspaceService,
+};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
+use tokio::net::TcpListener;
+async fn site(state: &Path) -> (FederationEngine, Actor, Actor, String, Router) {
     let plugins = ["web", "lefdef", "offshape"].map(|name| {
         json!({
             "directory":Path::new(env!("CARGO_MANIFEST_DIR")).join("preview-plugins").join(name)
         })
     });
-    PreviewManager::new(
-        serde_json::from_value(json!({
+    let manager = PreviewManager::from_workspace_config(
+        &serde_json::from_value(json!({
             "domain":"preview.example.test","studio_origin":"https://studio.example.test",
-            "listen_addr":"127.0.0.1:8790","plugins":plugins,
+            "plugins":plugins,
         }))
         .unwrap(),
-        state,
+        Some(state),
+        state.join("workspaces"),
     )
     .unwrap()
-}
-
-async fn site(state: &Path) -> (FederationEngine, Actor, Actor, String) {
-    let mut engine = FederationEngine::open(
+    .unwrap();
+    let (core, _, ws) = generate_in_memory_internal_bundle("test", "chobits.local");
+    let domains = vec!["chobits.local".to_owned()];
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let core_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Arc::new(
+        HttpWorkspaceClient::new(
+            ws_listener.local_addr().unwrap(),
+            "test",
+            &core,
+            InternalRpcBudgets::default(),
+        )
+        .unwrap(),
+    );
+    let callback =
+        InternalCoreCallbackClient::new(core_listener.local_addr().unwrap(), "test", &ws).unwrap();
+    let workspace = LocalWorkspaceService::new_with_auto_create(state.join("workspaces"), true)
+        .unwrap()
+        .with_previews(Some(manager.clone()));
+    let router = workspace_internal_routes(
+        WorkspaceInternalState {
+            workspace: Arc::new(workspace),
+            site_id: "test".into(),
+            max_upload_bytes: 512,
+        },
+        domains.clone(),
+    );
+    spawn_axum_with_internal_loopback_mtls(ws_listener, router, ws.svid, domains.clone()).unwrap();
+    let mut engine = FederationEngine::open_with_services(
         super::super::SiteConfig::builder()
             .site_id("test")
             .endpoint("http://localhost")
             .database_url("sqlite::memory:")
             .worker_token(Some("test-worker".into()))
             .state_dir(Some(state.into()))
+            .workspaces_dir(Some(state.join("workspaces")))
             .build(),
+        client.clone(),
+        Arc::new(UnavailableShareService),
     )
     .await
     .unwrap();
-    engine.previews = Some(Arc::new(registry(state)));
+    engine.workspace_rpc = Some(client);
+    let router = core_internal_routes(engine.clone(), domains.clone());
+    spawn_axum_with_internal_loopback_mtls(core_listener, router, core.svid, domains).unwrap();
+    let gateway = PreviewManager::gateway_router_with_checker(
+        manager,
+        Arc::new(RemotePreviewAccessChecker::new(
+            callback,
+            Arc::new(AtomicBool::new(false)),
+        )),
+    );
     let owner = engine
         .ensure_human_user("idp", "owner", "owner", "Owner")
         .await
@@ -59,13 +114,14 @@ async fn site(state: &Path) -> (FederationEngine, Actor, Actor, String) {
         owner,
         outsider,
         thread["id"].as_str().unwrap().to_owned(),
+        gateway,
     )
 }
 
 #[tokio::test]
 async fn admin_allowlist_persists_and_launch_requires_workspace_access() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, owner, outsider, thread) = site(dir.path()).await;
+    let (engine, owner, outsider, thread, _) = site(dir.path()).await;
     let update = |actor| {
         configure(
             State(engine.clone()),
@@ -102,14 +158,7 @@ async fn admin_allowlist_persists_and_launch_requires_workspace_access() {
         Err(FedError::Forbidden(_))
     ));
     let _ = update(owner.clone()).await.unwrap();
-    assert!(
-        registry(dir.path())
-            .runtime
-            .lock()
-            .unwrap()
-            .enabled
-            .contains("web")
-    );
+    assert!(engine.is_preview_plugin_enabled("web").await.unwrap());
     assert!(matches!(
         launch(outsider).await,
         Err(FedError::Forbidden(_))
@@ -122,57 +171,14 @@ async fn admin_allowlist_persists_and_launch_requires_workspace_access() {
 }
 
 #[tokio::test]
-async fn file_inputs_include_large_files_but_exclude_links_and_escape_paths() {
-    use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().unwrap();
-    let m = registry(dir.path());
-    let key = Uuid::new_v4().to_string();
-    let ws = dir.path().join(&key);
-    std::fs::create_dir(&ws).unwrap();
-    std::fs::File::create(ws.join("top.def"))
-        .unwrap()
-        .set_len(2_000_000)
-        .unwrap();
-    symlink("/etc/passwd", ws.join("link.def")).unwrap();
-    assert_eq!(
-        super::super::workspace_fs::list_workspace_paths(dir.path(), &key)
-            .await
-            .unwrap(),
-        vec!["top.def"]
-    );
-    let files = |name: &str| {
-        m.plugins["lefdef"].inputs(&ws, BTreeMap::from([("files".into(), json!([name]))]))
-    };
-    assert!(files("top.def").is_ok());
-    for bad in [
-        "link.def",
-        "../top.def",
-        "/top.def",
-        "missing.def",
-        "top.py",
-    ] {
-        assert!(files(bad).is_err());
-    }
-    assert!(
-        m.plugins["web"]
-            .inputs(&ws, BTreeMap::from([("directory".into(), json!(".."))]))
-            .is_err()
-    );
-    assert!(
-        m.plugins["offshape"]
-            .inputs(&ws, BTreeMap::from([("command".into(), json!("custom"))]))
-            .is_err()
-    );
-}
-
-#[tokio::test]
 #[ignore = "requires Linux user namespaces, bubblewrap and python3"]
 async fn isolated_server_requires_one_time_ticket_and_stops_on_disable() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, owner, _, thread) = site(dir.path()).await;
-    let m = manager(&engine).unwrap();
-    m.set_enabled("web", true).unwrap();
-    let gateway = m.gateway(engine.clone());
+    let (engine, owner, _, thread, gateway) = site(dir.path()).await;
+    engine
+        .set_preview_plugin_enabled("web", true)
+        .await
+        .unwrap();
     let launch = Launch {
         name: "Server".into(),
         plugin: "web".into(),
@@ -228,10 +234,13 @@ async fn isolated_server_requires_one_time_ticket_and_stops_on_disable() {
         redeem("https://outsider.test").await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
-    let response = redeem(&m.studio_origin).await.unwrap();
+    let response = redeem("https://studio.example.test").await.unwrap();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        redeem(&m.studio_origin).await.unwrap().status(),
+        redeem("https://studio.example.test")
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NOT_FOUND
     );
     let cookie = response.headers()[header::SET_COOKIE]
@@ -248,24 +257,26 @@ async fn isolated_server_requires_one_time_ticket_and_stops_on_disable() {
             .unwrap(),
         "ready\n"
     );
-    m.set_enabled("web", false).unwrap();
+    engine
+        .set_preview_plugin_enabled("web", false)
+        .await
+        .unwrap();
     assert_eq!(get(cookie).await.unwrap().status(), StatusCode::NOT_FOUND);
     engine.mark_shutting_down();
 }
 
 #[test]
 fn browser_writes_must_come_from_studio() {
-    let dir = tempfile::tempdir().unwrap();
-    let m = registry(dir.path());
+    let origin = "https://studio.example.test";
     let mut headers = axum::http::HeaderMap::new();
-    headers.insert("origin", "https://studio.example.test".parse().unwrap());
-    assert!(m.permits_studio_mutation(&headers));
+    headers.insert("origin", origin.parse().unwrap());
+    assert!(permits_studio_mutation(origin, &headers));
     headers.insert(
         "origin",
         "https://app.preview.example.test".parse().unwrap(),
     );
-    assert!(!m.permits_studio_mutation(&headers));
+    assert!(!permits_studio_mutation(origin, &headers));
     headers.remove("origin");
     headers.insert("sec-fetch-site", "same-site".parse().unwrap());
-    assert!(!m.permits_studio_mutation(&headers));
+    assert!(!permits_studio_mutation(origin, &headers));
 }

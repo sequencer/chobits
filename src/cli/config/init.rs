@@ -691,20 +691,24 @@ pub(super) fn run_init(
         Some(None)
     );
     writeln!(writer, "Wrote configuration to {}", target_path.display())?;
+    let workspace_enabled = match doc.site.as_ref().and_then(|site| site.workspace.as_ref()) {
+        Some(None) => false,
+        Some(Some(workspace)) => workspace.enabled.unwrap_or(true),
+        None => true,
+    };
     writeln!(
         writer,
-        "Start with: chobits serve --config {}",
-        target_path.display()
+        "Start each service in a separate terminal. Add --check to validate first."
     )?;
+    for command in ["chobits serve", "babylon", "aigis"] {
+        if command != "aigis" || workspace_enabled {
+            writeln!(writer, "  {command} --config {}", target_path.display())?;
+        }
+    }
     writeln!(
         writer,
         "Listeners: worker=http://{listen_addr} auth_gateway={gateway} admin_socket={}",
         if admin_enabled { "enabled" } else { "disabled" },
-    )?;
-    writeln!(
-        writer,
-        "Check with `chobits serve --check --config {}` before starting.",
-        target_path.display()
     )?;
     Ok(())
 }

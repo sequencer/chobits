@@ -1,29 +1,49 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import type { NewThreadDraft, WorkspaceFile } from '../../types/models';
-import type { StudioBootstrapResponse } from '../httpClient';
+import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
 import { useOptionalI18n } from '../../i18n';
+import type { Locale } from '../../i18n/common';
 import { tStore } from '../../i18n/storeMessages';
 import { getThreadAccessHelper } from '../studioPermissions';
-import { errMessage, mergeThreadPreservingLiveRuns, normalizeThreadParticipants } from '../studioHelpers';
+import { formatServiceErrorMessage, mergeThreadPreservingLiveRuns, normalizeThreadParticipants } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioUpdates } from './state';
 
 export function mergeWorkspaceFiles(previous: WorkspaceFile[], serverFiles: WorkspaceFile[]): WorkspaceFile[] {
-  const drafts = new Map(previous.filter((file) => file.content !== file.savedContent).map((file) => [file.path, file]));
-  const merged = serverFiles.map((file) => {
-    const draft = drafts.get(file.path);
-    drafts.delete(file.path);
-    // The version the user actually edited must remain the precondition for their save.
-    return draft ?? file;
+  const prevByPath = new Map(previous.map((file) => [file.path, file]));
+  return serverFiles.map((serverFile) => {
+    const prev = prevByPath.get(serverFile.path);
+    if (
+      prev &&
+      prev.contentLoaded &&
+      prev.etag &&
+      prev.etag === serverFile.etag &&
+      !serverFile.contentLoaded
+    ) {
+      return {
+        ...serverFile,
+        content: prev.content,
+        contentLoaded: true,
+      };
+    }
+    return serverFile;
   });
-  return [...merged, ...drafts.values()];
 }
 
-function useWorkspaceLoader(connected: boolean, { setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad }: StudioUpdates) {
+function useWorkspaceLoader(
+  connected: boolean,
+  loc: () => Locale,
+  observeServiceError: (err: unknown) => void,
+  { setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad }: StudioUpdates,
+) {
   const loadedWorkspacesRef = useRef(new Set<string>());
   const requestByThread = useRef(new Map<string, number>());
   return useCallback(async (threadId: string, force = false) => {
     if (!connected || !threadId) return;
+    if (api.getStudioServiceOrigins().workspaceOrigin === null) {
+      setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false, error: tStore(loc(), 'workspaceDisabledError') } }));
+      return;
+    }
     if (!force && loadedWorkspacesRef.current.has(threadId)) return;
     const request = (requestByThread.current.get(threadId) ?? 0) + 1;
     requestByThread.current.set(threadId, request);
@@ -39,22 +59,24 @@ function useWorkspaceLoader(connected: boolean, { setFilesByThread, setFoldersBy
       if (filesRes.value.folders) setFoldersByThread((prev) => ({ ...prev, [threadId]: filesRes.value.folders! }));
     } else {
       loadedWorkspacesRef.current.delete(threadId);
-      const error = filesRes.status === 'rejected' ? errMessage(filesRes.reason) : '';
+      if (filesRes.status === 'rejected') observeServiceError(filesRes.reason);
+      const error = filesRes.status === 'rejected' ? formatServiceErrorMessage(filesRes.reason, loc()) : '';
       setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false, error } }));
       return;
     }
     const [gitRes] = await Promise.allSettled([api.apiGetWorkspaceGitStatus(threadId)]);
     if (requestByThread.current.get(threadId) !== request) return;
     if (gitRes.status === 'fulfilled' && gitRes.value) setGitByThread((prev) => ({ ...prev, [threadId]: gitRes.value }));
-  }, [connected, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad]);
+  }, [connected, loc, observeServiceError, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad]);
 }
+
+const READINESS_POLL_INTERVAL_MS = 30_000;
 
 export function useStudioBackend(
   connected: boolean,
   seedBootstrap: Partial<StudioBootstrapResponse>,
   updates: StudioUpdates,
 ) {
-  const loadThreadWorkspace = useWorkspaceLoader(connected, updates);
   const adminRef = useRef(Boolean(seedBootstrap.isSiteAdmin));
   const actionErrorSeqRef = useRef(0);
   const i18n = useOptionalI18n();
@@ -62,12 +84,69 @@ export function useStudioBackend(
   useLayoutEffect(() => {
     i18nRef.current = i18n;
   }, [i18n]);
-  const loc = useCallback(() => i18nRef.current?.locale ?? 'zh-CN', []);
+  const loc = useCallback((): Locale => i18nRef.current?.locale ?? 'zh-CN', []);
   const syncLocale = useCallback((locale: 'zh-CN' | 'en') => i18nRef.current?.syncLocale(locale), []);
   const initialLocale = seedBootstrap.preferences?.locale;
   useEffect(() => {
     if (initialLocale === 'zh-CN' || initialLocale === 'en') syncLocale(initialLocale);
   }, [initialLocale, syncLocale]);
+
+  useEffect(() => {
+    if ('workspaceOrigin' in seedBootstrap || 'shareOrigin' in seedBootstrap) {
+      api.setStudioServiceOrigins({
+        workspaceOrigin: seedBootstrap.workspaceOrigin,
+        shareOrigin: seedBootstrap.shareOrigin,
+      });
+    }
+  }, [seedBootstrap.workspaceOrigin, seedBootstrap.shareOrigin, seedBootstrap]);
+
+  const refreshServiceReadiness = useCallback(async (signal?: AbortSignal): Promise<SiteReadinessResponse | null> => {
+    const next = await api.fetchSiteReadiness(signal);
+    if (next && !signal?.aborted) {
+      updates.setServiceReadiness(next);
+    }
+    return next;
+  }, [updates]);
+
+  useEffect(() => {
+    if (!connected) return undefined;
+    const controller = new AbortController();
+    void refreshServiceReadiness(controller.signal);
+    const timer = setInterval(() => {
+      void refreshServiceReadiness(controller.signal);
+    }, READINESS_POLL_INTERVAL_MS);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [connected, refreshServiceReadiness]);
+
+  const observeServiceError = useCallback((err: unknown) => {
+    if (api.isWorkspaceUnavailableError(err)) {
+      const disabled =
+        api.getStudioServiceOrigins().workspaceOrigin === null ||
+        (err instanceof Error && err.message.toLowerCase().includes('disabled'));
+      updates.setServiceReadiness((prev) => ({
+        ready: prev?.ready ?? true,
+        status: disabled ? (prev?.share === 'unavailable' ? 'degraded' : 'ready') : 'degraded',
+        database: prev?.database ?? 'ok',
+        share: prev?.share ?? 'ok',
+        workspace: disabled ? 'disabled' : 'unavailable',
+      }));
+      if (connected) void refreshServiceReadiness();
+    } else if (api.isShareUnavailableError(err)) {
+      updates.setServiceReadiness((prev) => ({
+        ready: prev?.ready ?? true,
+        status: 'degraded',
+        database: prev?.database ?? 'ok',
+        share: 'unavailable',
+        workspace: prev?.workspace ?? (api.getStudioServiceOrigins().workspaceOrigin === null ? 'disabled' : 'ok'),
+      }));
+      if (connected) void refreshServiceReadiness();
+    }
+  }, [connected, refreshServiceReadiness, updates]);
+
+  const loadThreadWorkspace = useWorkspaceLoader(connected, loc, observeServiceError, updates);
 
   useEffect(() => {
     if (!connected || !i18n) return;
@@ -80,7 +159,8 @@ export function useStudioBackend(
 
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
     const {
-      setPeeringEnabled, setIsSiteAdmin, setResourceShares, setApprovalHistory, setWorkerResources,
+      setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin,
+      setResourceShares, setApprovalHistory, setWorkerResources,
       setWorkerAccounts, setTeams, setCronjobs, setSecrets, setThemeState, setViewerState, setSites,
       setIdentities, setProjects, setThreads, dispatchNavigation, setActiveThreadId, setFilesByThread,
       setFoldersByThread, setGitByThread, setEditorWordWrapState, setCompareSideBySideState, setWikiByProject,
@@ -88,6 +168,25 @@ export function useStudioBackend(
       setCompletionModel, setExecutionGatePolicy,
     } = updates;
     if (typeof data.peeringEnabled === 'boolean') setPeeringEnabled(data.peeringEnabled);
+    if ('workspaceOrigin' in data || 'shareOrigin' in data) {
+      api.setStudioServiceOrigins({
+        workspaceOrigin: data.workspaceOrigin,
+        shareOrigin: data.shareOrigin,
+      });
+    }
+    if ('workspaceOrigin' in data) setWorkspaceOrigin(data.workspaceOrigin);
+    if ('shareOrigin' in data) setShareOrigin(data.shareOrigin);
+    if (data.readiness) {
+      setServiceReadiness(data.readiness);
+    } else if (data.workspaceOrigin === null) {
+      setServiceReadiness((prev) => ({
+        ready: prev?.ready ?? true,
+        status: prev?.share === 'unavailable' ? 'degraded' : 'ready',
+        database: prev?.database ?? 'ok',
+        share: prev?.share ?? 'ok',
+        workspace: 'disabled',
+      }));
+    }
     const nextAdmin = typeof data.isSiteAdmin === 'boolean' ? data.isSiteAdmin : adminRef.current;
     if (typeof data.isSiteAdmin === 'boolean') {
       adminRef.current = data.isSiteAdmin;
@@ -172,11 +271,12 @@ export function useStudioBackend(
 
   const handleMutationFailure = useCallback((err: unknown, options?: { reconcile?: boolean }) => {
     if (api.parseAuthErrorFromApiError(err)) return;
-    reportError(errMessage(err, tStore(loc(), 'actionErrorFallback')));
+    observeServiceError(err);
+    reportError(formatServiceErrorMessage(err, loc(), tStore(loc(), 'actionErrorFallback')));
     if (options?.reconcile !== false) void refreshBootstrapFromBackend();
-  }, [loc, reportError, refreshBootstrapFromBackend]);
+  }, [loc, observeServiceError, reportError, refreshBootstrapFromBackend]);
 
   return useMemo(() => ({
-    connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, reportError, handleMutationFailure,
-  }), [connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, reportError, handleMutationFailure]);
+    connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, handleMutationFailure,
+  }), [connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, handleMutationFailure]);
 }

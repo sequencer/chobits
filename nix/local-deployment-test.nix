@@ -1,8 +1,9 @@
 # Single-host local NixOS deployment integration test for the reusable Chobits NixOS module.
 #
 # Verifies:
+#   - Three independently supervised site units (`chobits`, `babylon`, `aigis`)
 #   - Loopback-only binding with default `allowNonLoopback = false`
-#   - Custom Unix user (`alice`) + zero-setup embedded SQLite storage (`<stateDir>/site.db`)
+#   - Custom core Unix user (`alice`) + distinct `chobits-share` / `chobits-workspace` accounts
 #   - Runtime `environmentFile` (`CHOBITS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
 #   - Local shared `chobits-directory` registration, discovery, and SQLite durability across restart
 {
@@ -50,6 +51,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import hashlib
     import json
     import shlex
     import uuid
@@ -81,17 +83,45 @@ pkgs.testers.runNixOSTest {
     for unit in [
         "chobits-directory.service",
         "chobits.service",
+        "babylon.service",
+        "aigis.service",
     ]:
         workstation.wait_for_unit(unit)
-    workstation.wait_for_open_port(8700)
-    workstation.wait_for_open_port(8787)
+    for port in (8700, 8787, 8790, 8791):
+        workstation.wait_for_open_port(port)
 
-    # Confirm service runs as configured Unix user and binds only loopback.
-    proc_user = workstation.succeed("systemctl show -p MainPID --value chobits.service | xargs -I{} ps -o user= -p {}").strip()
-    assert proc_user == "alice", f"expected chobits to run as alice, got {proc_user!r}"
+    # Confirm distinct Unix accounts and loopback-only listeners.
+    for unit, expected_user in [
+        ("chobits.service", "alice"),
+        ("babylon.service", "chobits-share"),
+        ("aigis.service", "chobits-workspace"),
+    ]:
+        proc_user = workstation.succeed(
+            f"systemctl show -p MainPID --value {unit} | xargs -I{{}} ps -o user:32= -p {{}}"
+        ).strip()
+        assert proc_user == expected_user, f"expected {unit} to run as {expected_user}, got {proc_user!r}"
 
-    listeners = workstation.succeed("ss -H -ltn 'sport = :8787'")
-    assert [line.split()[3] for line in listeners.splitlines()] == ["127.0.0.1:8787"], listeners
+    for port in (8787, 8790, 8791, 18790, 18791, 18792):
+        listeners = workstation.succeed(f"ss -H -ltn 'sport = :{port}'")
+        assert [line.split()[3] for line in listeners.splitlines()] == [f"127.0.0.1:{port}"], (port, listeners)
+
+    workstation.wait_until_succeeds(
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        timeout=30,
+    )
+
+    # Stopping workspace degrades readiness without taking core or share offline.
+    workstation.succeed("systemctl stop aigis.service")
+    workstation.wait_until_succeeds(
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"unavailable\"'",
+        timeout=20,
+    )
+    workstation.succeed("systemctl start aigis.service")
+    workstation.wait_for_unit("aigis.service")
+    workstation.wait_until_succeeds(
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .workspace == \"ok\"'",
+        timeout=20,
+    )
 
     status, site = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
     assert status == 200 and site["site_id"] == "workstation" and site["protocol_version"] == 3, (status, site)
@@ -258,6 +288,9 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(
         "${chobitsPkg}/bin/chobits config set --config /tmp/solo.json "
         "site.id=solo site.worker_api.listen_addr=127.0.0.1:18787 "
+        "site.internal.core_listen_addr=127.0.0.1:28790 "
+        "site.share.listen_addr=127.0.0.1:28791 site.share.internal_listen_addr=127.0.0.1:28792 "
+        "site.workspace.listen_addr=127.0.0.1:28793 site.workspace.internal_listen_addr=127.0.0.1:28794 "
         "paths.state_dir=/tmp/solo-state paths.runtime_dir=/tmp/solo-run "
         "worker.sandbox.bubblewrap_binary=${pkgs.bubblewrap}/bin/bwrap "
         "worker.harnesses.codex.cli_binary=/opt/mock-codex"
@@ -275,6 +308,15 @@ pkgs.testers.runNixOSTest {
     workstation.wait_for_open_port(18787)
     workstation.wait_until_succeeds(f"test -S {SOLO_SOCK}", timeout=15)
 
+    # Start the other two processes only after core has created local development credentials.
+    for name in ("aigis", "babylon"):
+        workstation.succeed(
+            f"nohup ${chobitsPkg}/bin/{name} --config /tmp/solo.json "
+            f">/tmp/{name}.log 2>&1 </dev/null & echo $! >/tmp/{name}.pid"
+        )
+    workstation.wait_until_succeeds(
+        "curl -fsS http://127.0.0.1:18787/readyz | jq -e '.status == \"ready\"'", timeout=30
+    )
     solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_SOCK} http://localhost/")
     assert "Chobits Studio" in solo_html and "bundle not mounted" not in solo_html, solo_html[:200]
 
@@ -394,25 +436,45 @@ pkgs.testers.runNixOSTest {
     ), f"Expected UUIDv4 workspace_id, got {ws_id!r}"
     assert "conv-solo-" not in reply_text, reply_text
 
-    workstation.succeed(f"test $(stat -c %a /tmp/solo-state/workspaces/{ws_id}) = 700")
-    path = f"threads/{thread_id}/files/received.txt"
+    def workspace_grant(method, path, intent=None):
+        request = {"service": "workspace", "threadId": thread_id, "method": method, "path": path, "query": {}}
+        if intent is not None:
+            request["intent"] = intent
+        status, grant = owner_call("POST", "studio/grants", request, SOLO_SOCK)
+        assert status == 200, grant
+        assert grant["workspaceOrigin"] == "http://127.0.0.1:28793", grant
+        return grant["workspaceOrigin"] + path, {"Authorization": "Bearer " + grant["grant"]}
+
+    path = f"/fed/v1/threads/{thread_id}/files/received.txt"
     response_headers = {}
-    st, actual = http_call("GET", "http://localhost/fed/v1/" + path, headers=OWNER_HDRS,
-                           unix_socket=SOLO_SOCK, response_headers=response_headers)
+    url, headers = workspace_grant("GET", path)
+    st, actual = http_call("GET", url, headers=headers, response_headers=response_headers)
     assert st == 200 and challenge in actual["content"], actual
     version = response_headers["etag"]
     assert len(version) > 2 and version.startswith('"') and version.endswith('"'), version
-    st, changed = owner_call("PUT", path, {"content": "reviewed", "expectedVersion": version[1:-1]}, SOLO_SOCK)
-    assert st == 200, changed
-    st, stale = http_call("PUT", "http://localhost/fed/v1/" + path, {"content": "lost edit"},
-                          headers={**OWNER_HDRS, "If-Match": version}, unix_socket=SOLO_SOCK)
-    assert st == 409, stale
-    assert owner_call("GET", path, socket=SOLO_SOCK)[1]["content"] == "reviewed"
+    st_json_put, _ = http_call("PUT", url, {"content": "retired"}, headers=headers)
+    assert st_json_put == 415, st_json_put
+    new_path = f"/fed/v1/threads/{thread_id}/files/reviewed.txt"
+    intent = {"size_bytes": 8, "sha256": hashlib.sha256(b"reviewed").hexdigest(), "ifNoneMatch": "*"}
+    for expected_code in ("201", "409"):
+        url, headers = workspace_grant("PUT", new_path, intent)
+        cmd = [
+            "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-X", "PUT",
+            "-H", "Authorization: " + headers["Authorization"],
+            "-H", "Content-Type: application/octet-stream",
+            "-H", "If-None-Match: *", "--data-binary", "reviewed", url,
+        ]
+        py = f"import subprocess; print(subprocess.check_output({cmd!r}).decode())"
+        assert workstation.succeed(f"python3 -c {shlex.quote(py)}").strip() == expected_code
+    url, headers = workspace_grant("GET", new_path)
+    assert http_call("GET", url, headers=headers)[1]["content"] == "reviewed"
 
     # The site and worker have independent lifetimes.
     workstation.succeed(f"kill -TERM {solo_pid}")
     workstation.wait_until_fails(f"kill -0 {solo_pid}", timeout=15)
     workstation.succeed(f"kill -0 {worker_pid} && kill -TERM {worker_pid}")
     workstation.wait_until_fails(f"kill -0 {worker_pid}", timeout=15)
+    for name in ("aigis", "babylon"):
+        workstation.succeed(f"kill -TERM $(cat /tmp/{name}.pid)")
   '';
 }

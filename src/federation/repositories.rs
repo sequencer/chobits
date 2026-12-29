@@ -2,6 +2,7 @@
 use super::{
     FederationEngine,
     secrets::secret_aad,
+    service_boundaries::GitCredentials,
     types::{Actor, Address, FedError, FedResult},
     workspace_fs::{validate_git_ref, validate_git_repo_url},
 };
@@ -12,9 +13,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
-use std::io::Write;
-use tokio::process::Command;
-use zeroize::Zeroizing;
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -66,120 +64,6 @@ impl Repository {
     }
 }
 
-pub(super) enum Credential {
-    Anonymous,
-    Https(String, Zeroizing<Vec<u8>>),
-    Ssh(Zeroizing<Vec<u8>>),
-}
-
-// The guard owns the private directory for exactly one network operation.
-// Neither git's argument list nor the origin stored in .git/config contains secrets.
-pub(super) struct RemoteGit {
-    pub command: Command,
-    _private: tempfile::TempDir,
-}
-
-impl RemoteGit {
-    pub fn new(credential: Credential) -> FedResult<Self> {
-        let private = tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir()
-            .map_err(|e| FedError::Internal(e.into()))?;
-        let mut command = Command::new("git");
-        command
-            .kill_on_drop(true)
-            .env_clear()
-            .current_dir(private.path())
-            .env("HOME", private.path())
-            .env(
-                "GIT_CEILING_DIRECTORIES",
-                private.path().parent().unwrap_or(private.path()),
-            )
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "https:ssh")
-            .env("GIT_SSH_VARIANT", "ssh")
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "http.followRedirects=false",
-                "-c",
-                "credential.helper=",
-            ]);
-        for name in [
-            "PATH",
-            "SSL_CERT_FILE",
-            "NIX_SSL_CERT_FILE",
-            "GIT_SSL_CAINFO",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let ssh = "ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15";
-        command.env("GIT_SSH_COMMAND", format!("{ssh} -o IdentityFile=none"));
-        let write = |bytes: &[u8]| -> FedResult<()> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(private.path().join("credential"))
-                .map_err(|e| FedError::Internal(e.into()))?;
-            file.write_all(bytes)
-                .map_err(|e| FedError::Internal(e.into()))
-        };
-        match credential {
-            Credential::Anonymous => {}
-            Credential::Https(username, password) => {
-                if password.is_empty() || password.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                    return Err(FedError::BadRequest(
-                        "HTTPS credentials must be a single line".into(),
-                    ));
-                }
-                let mut data =
-                    Zeroizing::new(format!("username={username}\npassword=").into_bytes());
-                data.extend_from_slice(&password);
-                data.push(b'\n');
-                write(&data)?;
-                command.args(["-c",r#"credential.helper=!f() { if test "$1" = get; then cat "$HOME/credential"; fi; }; f"#]);
-            }
-            Credential::Ssh(mut key) => {
-                if !key.ends_with(b"\n") {
-                    key.push(b'\n');
-                }
-                write(&key)?;
-                command.env("GIT_SSH_COMMAND", format!(r#"{ssh} -i "$HOME/credential""#));
-            }
-        }
-        Ok(Self {
-            command,
-            _private: private,
-        })
-    }
-
-    pub async fn run(&mut self, seconds: u64) -> FedResult<Vec<u8>> {
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(seconds),
-            self.command.output(),
-        )
-        .await
-        .map_err(|_| FedError::Unavailable("Git operation timed out".into()))?
-        .map_err(|_| FedError::Unavailable("Could not start Git on this site".into()))?;
-        if !out.status.success() {
-            // Remote stderr is untrusted and may include authentication data.
-            return Err(FedError::BadRequest(
-                "Git connection failed. Check the URL, branch, credential and host trust.".into(),
-            ));
-        }
-        Ok(out.stdout)
-    }
-}
-
 impl FederationEngine {
     async fn repository_admin(&self, project: &str, actor: &Actor) -> FedResult<()> {
         if !self
@@ -194,9 +78,9 @@ impl FederationEngine {
         Ok(())
     }
 
-    async fn git_credential(&self, repo: &Repository, owner: &str) -> FedResult<Credential> {
+    async fn git_credential(&self, repo: &Repository, owner: &str) -> FedResult<GitCredentials> {
         let Some(id) = &repo.secret_id else {
-            return Ok(Credential::Anonymous);
+            return Ok(GitCredentials::Anonymous);
         };
         let row = sqlx::query(
             "SELECT value_ciphertext_b64, nonce_b64 FROM user_secrets
@@ -217,16 +101,19 @@ impl FederationEngine {
             )
             .map_err(|_| FedError::Unavailable("Update the saved Git credential".into()))?;
         Ok(match repo.auth {
-            Auth::SshKey => Credential::Ssh(bytes),
-            _ => Credential::Https(repo.username.clone(), bytes),
+            Auth::SshKey => GitCredentials::Ssh { private_key: bytes },
+            _ => GitCredentials::Https {
+                username: repo.username.clone(),
+                password: bytes,
+            },
         })
     }
 
-    pub(super) async fn checkout_access(
+    pub(super) async fn checkout_access_credentials(
         &self,
         workspace: &str,
         url: &str,
-    ) -> FedResult<(Credential, bool)> {
+    ) -> FedResult<(GitCredentials, bool)> {
         let Some(row) = sqlx::query(
             "SELECT w.project_id, w.shallow, r.auth, r.secret_id, r.username, r.owner_address
             FROM workspace_repositories w
@@ -240,7 +127,7 @@ impl FederationEngine {
         .fetch_optional(self.db.pool())
         .await?
         else {
-            return Ok((Credential::Anonymous, true));
+            return Ok((GitCredentials::Anonymous, true));
         };
         let owner: String = row
             .try_get::<Option<String>, _>("owner_address")?
@@ -266,45 +153,45 @@ impl FederationEngine {
         Ok((self.git_credential(&repo, &owner).await?, repo.shallow))
     }
 
+    /// Authorize the requesting project administrator, validate the repository specification,
+    /// and decrypt the operation-scoped Git credential in Core before dispatching the probe
+    /// to Workspace (`docs/server-spec.md` §7.1, §7.4).
+    pub(super) async fn resolve_repository_credential_for_probe(
+        &self,
+        actor: &Actor,
+        project: &str,
+        repo: &mut Repository,
+    ) -> FedResult<GitCredentials> {
+        self.repository_admin(project, actor).await?;
+        repo.validate()?;
+        self.git_credential(repo, &actor.address.as_canonical())
+            .await
+    }
+
     async fn probe(
         &self,
         actor: &Actor,
         project: &str,
         repo: &mut Repository,
     ) -> FedResult<Vec<String>> {
-        self.repository_admin(project, actor).await?;
-        repo.validate()?;
-        let mut git = RemoteGit::new(
-            self.git_credential(repo, &actor.address.as_canonical())
-                .await?,
-        )?;
-        git.command.args([
-            "ls-remote",
-            "--symref",
-            "--",
-            &repo.repo_url,
-            "HEAD",
-            "refs/heads/*",
-        ]);
-        let output = git.run(30).await?;
-        let mut branches = Vec::new();
-        for line in String::from_utf8_lossy(&output).lines() {
-            if let Some((left, right)) = line.split_once('\t') {
-                if right == "HEAD" && repo.base_ref.is_empty() {
-                    if let Some(name) = left.strip_prefix("ref: refs/heads/") {
-                        repo.base_ref = name.into();
-                    }
-                } else if let Some(name) = right.strip_prefix("refs/heads/") {
-                    if validate_git_ref(name).is_ok() {
-                        branches.push(name.to_owned());
-                    }
-                }
-            }
+        let cred = self
+            .resolve_repository_credential_for_probe(actor, project, repo)
+            .await?;
+        let resp = self
+            .workspace
+            .probe_repository(
+                crate::federation::service_boundaries::ProbeRepositoryReq {
+                    repo_url: repo.repo_url.clone(),
+                },
+                Some(cred),
+            )
+            .await?;
+        if repo.base_ref.is_empty()
+            && let Some(default_ref) = resp.default_ref
+        {
+            repo.base_ref = default_ref;
         }
-        if branches.is_empty() {
-            return Err(FedError::BadRequest("No Git branches found".into()));
-        }
-        Ok(branches)
+        Ok(resp.branches)
     }
 }
 
@@ -410,39 +297,6 @@ pub(super) async fn disconnect_repository(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn https_helper_exposes_credentials_only_to_git() {
-        use std::process::Stdio;
-        use tokio::io::AsyncWriteExt;
-        let mut git = RemoteGit::new(Credential::Https(
-            "dev".into(),
-            Zeroizing::new(b"test-$TOKEN".to_vec()),
-        ))
-        .unwrap();
-        let path = git._private.path().to_owned();
-        assert!(!format!("{:?}", git.command).contains("test-$TOKEN"));
-        let mut process = git
-            .command
-            .args(["credential", "fill"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        process
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"protocol=https\nhost=example.test\n\n")
-            .await
-            .unwrap();
-        let out = process.wait_with_output().await.unwrap();
-        assert!(out.status.success());
-        let response = String::from_utf8(out.stdout).unwrap();
-        assert!(response.contains("username=dev\npassword=test-$TOKEN\n"));
-        drop(git);
-        assert!(!path.exists());
-    }
 
     #[test]
     fn reject_mismatched_credential_and_remote() {

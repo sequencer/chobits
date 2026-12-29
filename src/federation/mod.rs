@@ -13,12 +13,16 @@ pub mod crypto;
 pub mod db;
 pub mod directory;
 pub mod gate;
+pub mod grants;
 pub mod http;
+pub mod internal_rpc;
 pub mod outbox;
 pub mod peering;
 pub mod preview;
 pub(crate) mod people;
 pub mod secrets;
+pub use chobits_protocol::{service_boundaries, types};
+pub mod gc;
 pub(crate) mod studio_replay;
 pub use studio_replay::EventAudience;
 pub mod studio_extras;
@@ -26,12 +30,10 @@ pub mod studio_store;
 mod project_dashboard;
 mod repositories;
 pub mod thread_sync;
-pub mod types;
 pub mod worker_api;
 pub mod workspace_fs;
 
 use crate::config::SiteSettings;
-use crate::federation::blobs::{BlobStorageConfig, BlobStore};
 use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
 use anyhow::{Context, Result};
@@ -74,15 +76,15 @@ pub struct SiteConfig {
     /// Site state directory (default `.chobits`).
     #[builder(default, setter(into))]
     pub state_dir: Option<PathBuf>,
-    /// Optional OpenDAL blob storage configuration (defaults to Fs under state/db dir, or Memory for `:memory:`).
-    #[builder(default, setter(into))]
-    pub storage: Option<BlobStorageConfig>,
     /// Root directory containing per-Thread and per-Conversation worker workspaces (`<workspaces_dir>/<slug>`).
     #[builder(default, setter(into))]
     pub workspaces_dir: Option<PathBuf>,
     /// Maximum single-blob size allowed on streaming uploads, imports, and remote fetches.
     #[builder(default = crate::federation::blobs::DEFAULT_MAX_BLOB_BYTES)]
     pub max_blob_bytes: u64,
+    /// Maximum single-file size allowed on streaming binary workspace uploads (default 512 MiB).
+    #[builder(default = 512 * 1024 * 1024)]
+    pub max_workspace_upload_bytes: u64,
     /// Optional shared directory / fleet manifest URL for dynamic resource discovery.
     #[builder(default, setter(into))]
     pub shared_directory_url: Option<String>,
@@ -134,6 +136,21 @@ pub struct SiteConfig {
     /// SPIFFE ID or site patterns automatically accepted for inbound peer pairing.
     #[builder(default)]
     pub auto_accept_peers: Vec<String>,
+    /// Public HTTP(S) origin advertised to Studio and workers for the Share Server (`shareOrigin`).
+    #[builder(default, setter(into))]
+    pub share_public_origin: Option<String>,
+    /// Optional HTTPS peer origin advertised in `features.share_origin`.
+    #[builder(default, setter(into))]
+    pub share_peer_origin: Option<String>,
+    /// Public HTTP(S) origin advertised to Studio for the Workspace Service (`workspaceOrigin`).
+    #[builder(default, setter(into))]
+    pub workspace_public_origin: Option<String>,
+    /// Studio origin authorized for writes when untrusted preview apps share its parent domain.
+    #[builder(default, setter(into))]
+    pub preview_studio_origin: Option<String>,
+    /// True when preview plugins are configured on a remote workspace service.
+    #[builder(default)]
+    pub previews_configured_hint: bool,
 }
 
 impl SiteConfig {
@@ -157,9 +174,9 @@ impl SiteConfig {
             )
             .database_url(&settings.database_url)
             .state_dir(Some(settings.state_dir.clone()))
-            .storage(Some(settings.storage.clone()))
             .workspaces_dir(Some(settings.workspaces_dir.clone()))
             .max_blob_bytes(settings.max_blob_bytes)
+            .max_workspace_upload_bytes(settings.workspace.max_upload_bytes)
             .key_path(settings.credentials_dir().join("site-ml-dsa-44.key"))
             .secrets_key_path(Some(
                 settings
@@ -176,7 +193,38 @@ impl SiteConfig {
             .max_agent_hop_depth(settings.max_agent_hop_depth)
             .default_worker_permission(settings.default_worker_permission.clone())
             .harness_permission_limits(settings.harness_permission_limits.clone())
-            .auto_accept_peers(settings.auto_accept_peers.clone());
+            .auto_accept_peers(settings.auto_accept_peers.clone())
+            .share_public_origin(Some(
+                settings
+                    .share
+                    .public_origin
+                    .clone()
+                    .unwrap_or_else(|| format!("http://{}", settings.share.listen_addr)),
+            ))
+            .share_peer_origin(settings.share.peer_origin.clone())
+            .workspace_public_origin(settings.workspace.enabled.then(|| {
+                settings
+                    .workspace
+                    .public_origin
+                    .clone()
+                    .unwrap_or_else(|| format!("http://{}", settings.workspace.listen_addr))
+            }))
+            .preview_studio_origin(
+                settings
+                    .workspace
+                    .preview
+                    .as_ref()
+                    .and_then(|cfg| cfg.studio_origin.clone()),
+            )
+            .previews_configured_hint(
+                settings.workspace.enabled
+                    && settings
+                        .workspace
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.domain.as_ref())
+                        .is_some(),
+            );
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
             _ => builder.build(),
@@ -233,19 +281,6 @@ fn state_dir_from_key_path(kp: &std::path::Path) -> Option<PathBuf> {
     Some(parent.to_path_buf())
 }
 
-fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
-    if let Some(cfg) = &config.storage {
-        return cfg.clone();
-    }
-    let trimmed = config.database_url.trim();
-    if trimmed == ":memory:" || trimmed == "sqlite::memory:" {
-        return BlobStorageConfig::Memory;
-    }
-    BlobStorageConfig::Fs {
-        root: config.effective_state_dir().join("blobs"),
-    }
-}
-
 /// Tracks live in-flight `/worker/claim` waiters per harness so ownership persists
 /// across waits longer than `lease_seconds` and drops promptly on disconnect/204 (R04).
 #[derive(Debug, Clone)]
@@ -274,16 +309,105 @@ impl Drop for HarnessWaiterGuard {
     }
 }
 
+/// Background readiness probe cache for Share Server and Workspace Service (`server-spec.md` §8.4).
+///
+/// Probes run every 5 seconds with a 2-second per-probe timeout and 7-second staleness expiry.
+/// Concurrent probe requests coalesce so `/readyz` and `/fed/v1/ready` never block on downstream I/O.
+pub struct ServiceReadinessCache {
+    state: Mutex<CachedServiceTimestamps>,
+    probe_in_flight: std::sync::atomic::AtomicBool,
+    probe_notify: Notify,
+}
+
+#[derive(Default)]
+struct CachedServiceTimestamps {
+    share_last_ok: Option<std::time::Instant>,
+    workspace_last_ok: Option<std::time::Instant>,
+}
+
+const READINESS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const READINESS_STALENESS_EXPIRY: Duration = Duration::from_secs(7);
+
+impl Default for ServiceReadinessCache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(CachedServiceTimestamps::default()),
+            probe_in_flight: std::sync::atomic::AtomicBool::new(false),
+            probe_notify: Notify::new(),
+        }
+    }
+}
+
+impl ServiceReadinessCache {
+    pub fn share_state(&self) -> service_boundaries::ServiceReadyState {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .share_last_ok
+            .is_some_and(|t| t.elapsed() < READINESS_STALENESS_EXPIRY)
+        {
+            service_boundaries::ServiceReadyState::Ok
+        } else {
+            service_boundaries::ServiceReadyState::Unavailable
+        }
+    }
+
+    pub fn workspace_state(&self, disabled: bool) -> service_boundaries::ServiceReadyState {
+        if disabled {
+            return service_boundaries::ServiceReadyState::Disabled;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .workspace_last_ok
+            .is_some_and(|t| t.elapsed() < READINESS_STALENESS_EXPIRY)
+        {
+            service_boundaries::ServiceReadyState::Ok
+        } else {
+            service_boundaries::ServiceReadyState::Unavailable
+        }
+    }
+
+    pub fn trigger_probe(&self) {
+        self.probe_notify.notify_one();
+    }
+
+    fn record_share(&self, ok: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.share_last_ok = if ok {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+    }
+
+    fn record_workspace(&self, ok: bool) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_unavailable = guard
+            .workspace_last_ok
+            .is_none_or(|t| t.elapsed() >= READINESS_STALENESS_EXPIRY);
+        guard.workspace_last_ok = if ok {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        was_unavailable && ok
+    }
+}
+
 /// Site-scoped federation engine: owns this site's SQLite access, ML-DSA-44 identity,
 /// durable outbox notifications, long-poll turn wakeups, deadline timer, and Studio SSE events.
 #[derive(Clone)]
 pub struct FederationEngine {
-    pub previews: Option<Arc<preview::PreviewManager>>,
+    pub workspace_rpc: Option<Arc<internal_rpc::HttpWorkspaceClient>>,
     pub config: Arc<SiteConfig>,
     pub identity: Arc<SiteIdentity>,
     pub(crate) secrets_key: Arc<secrets::SiteSecretsKey>,
     pub db: FedDb,
-    pub blobs: BlobStore,
+    pub workspace: Arc<dyn service_boundaries::WorkspaceService>,
+    pub share: Arc<dyn service_boundaries::ShareService>,
+    pub(crate) grants: Arc<grants::GrantStore>,
+    pub(crate) rpc_budgets: internal_rpc::InternalRpcBudgets,
+    pub(crate) readiness_cache: Arc<ServiceReadinessCache>,
     pub http_client: reqwest::Client,
     pub poll_http_client: reqwest::Client,
     pub boot_id: Uuid,
@@ -292,7 +416,7 @@ pub struct FederationEngine {
     outbox_notify: Arc<Notify>,
     wake_admit_notify: Arc<Notify>,
     sync_notify: Arc<Notify>,
-    workspace_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    spawn_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     harness_waiters: Arc<Mutex<HashMap<String, HarnessWaiterEntry>>>,
     seen_workers: Arc<Mutex<HashMap<String, std::time::Instant>>>,
@@ -310,20 +434,33 @@ pub struct FederationEngine {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Coarse, non-leaking operator readiness snapshot (`GET /fed/v1/ready`).
+/// Coarse, non-leaking operator readiness snapshot (`GET /fed/v1/ready`, `GET /readyz`, §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadinessReport {
     pub ready: bool,
     pub status: &'static str,
     pub database: &'static str,
-    pub storage: &'static str,
+    pub share: &'static str,
+    pub workspace: &'static str,
 }
 
 impl FederationEngine {
-    /// Open the site's v3 SQLite schema, validate configuration, initialize ML-DSA-44 identity,
-    /// record site metadata, and run v3 startup recovery (§8.2).
-    pub async fn open(mut config: SiteConfig) -> Result<Self> {
+    /// Open core with explicitly supplied `WorkspaceService` and `ShareService` implementations.
+    ///
+    /// Core startup requires ONLY its own valid configuration, credentials, and `site.db`:
+    /// never creates workspace roots, initializes a blob backend, cleans service files,
+    /// or waits on either service (`docs/server-spec.md` §8.2).
+    pub async fn open_with_services(
+        mut config: SiteConfig,
+        workspace: Arc<dyn service_boundaries::WorkspaceService>,
+        share: Arc<dyn service_boundaries::ShareService>,
+    ) -> Result<Self> {
         config.validate_worker_token()?;
+        config.features.share_origin = config
+            .share_peer_origin
+            .as_deref()
+            .map(|origin| peering::validate_peer_endpoint_url(origin, config.allow_loopback_peers))
+            .transpose()?;
         anyhow::ensure!(
             (1..=256).contains(&config.max_agent_hop_depth),
             "max_agent_hop_depth must be within 1..=256 (got {})",
@@ -354,21 +491,6 @@ impl FederationEngine {
         }
 
         let is_in_memory = matches!(config.database_url.trim(), ":memory:" | "sqlite::memory:");
-        if config.workspaces_dir.is_some() || !is_in_memory {
-            let ws_root = config.effective_workspaces_dir();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&ws_root)
-                    .with_context(|| format!("Creating workspaces root {}", ws_root.display()))?;
-            }
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(&ws_root)
-                .with_context(|| format!("Creating workspaces root {}", ws_root.display()))?;
-        }
 
         let identity = if let Some(seed) = &config.signing_seed_b64 {
             SiteIdentity::from_seed_b64(&config.site_id, seed)?
@@ -393,8 +515,6 @@ impl FederationEngine {
         };
 
         let db = FedDb::open(&config.database_url).await?;
-        let storage_cfg = resolve_default_storage_config(&config);
-        let blobs = BlobStore::from_config(&storage_cfg)?;
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
@@ -408,12 +528,16 @@ impl FederationEngine {
         let boot_id = Uuid::new_v4();
 
         let engine = Self {
-            previews: None,
+            workspace_rpc: None,
             config: Arc::new(config),
             identity: Arc::new(identity),
             secrets_key: Arc::new(secrets_key),
             db,
-            blobs,
+            workspace,
+            share,
+            grants: Arc::new(grants::GrantStore::new()),
+            rpc_budgets: internal_rpc::InternalRpcBudgets::default(),
+            readiness_cache: Arc::new(ServiceReadinessCache::default()),
             http_client,
             poll_http_client,
             boot_id,
@@ -422,7 +546,7 @@ impl FederationEngine {
             outbox_notify: Arc::new(Notify::new()),
             wake_admit_notify: Arc::new(Notify::new()),
             sync_notify: Arc::new(Notify::new()),
-            workspace_locks: Arc::new(Mutex::new(HashMap::new())),
+            spawn_locks: Arc::new(Mutex::new(HashMap::new())),
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             harness_waiters: Arc::new(Mutex::new(HashMap::new())),
             seen_workers: Arc::new(Mutex::new(HashMap::new())),
@@ -439,6 +563,8 @@ impl FederationEngine {
             user_predict: Arc::new(crate::predict::UserPredictRuntime::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
+
+        engine.init_preview_enablement_table().await?;
 
         let existing_other_site: Option<String> = sqlx::query_scalar(
             "SELECT site_id FROM site_config WHERE site_id != $1 LIMIT 1",
@@ -479,7 +605,179 @@ impl FederationEngine {
 
         // Run v3 startup recovery (§8.2).
         engine.recover_on_startup().await?;
+
+        // Launch non-blocking background readiness probe loop (§8.4: 5s interval, 2s timeout, 7s expiry).
+        let probe_engine = engine.clone();
+        tokio::spawn(async move {
+            probe_engine.run_coalesced_readiness_probe().await;
+            loop {
+                if probe_engine.is_shutting_down() {
+                    break;
+                }
+                let notified = probe_engine.readiness_cache.probe_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(READINESS_PROBE_INTERVAL) => {}
+                }
+                if probe_engine.is_shutting_down() {
+                    break;
+                }
+                probe_engine.run_coalesced_readiness_probe().await;
+            }
+        });
         Ok(engine)
+    }
+
+    /// Effective public `shareOrigin` advertised in Studio bootstrap and grant responses.
+    pub fn effective_share_origin(&self) -> String {
+        self.config
+            .share_public_origin
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Effective public `workspaceOrigin` advertised in Studio bootstrap and grant responses (`None` when disabled).
+    pub fn effective_workspace_origin(&self) -> Option<String> {
+        if self.workspace.is_disabled() {
+            None
+        } else {
+            Some(
+                self.config
+                    .workspace_public_origin
+                    .clone()
+                    .unwrap_or_default(),
+            )
+        }
+    }
+
+    /// Return the cached Share Server readiness state without performing live I/O.
+    pub fn cached_share_state(&self) -> service_boundaries::ServiceReadyState {
+        self.readiness_cache.share_state()
+    }
+
+    /// Return the cached Workspace Service readiness state without performing live I/O.
+    pub fn cached_workspace_state(&self) -> service_boundaries::ServiceReadyState {
+        self.readiness_cache
+            .workspace_state(self.workspace.is_disabled())
+    }
+
+    /// Trigger an immediate coalesced background readiness probe (e.g., on transport error).
+    pub fn trigger_readiness_probe(&self) {
+        self.readiness_cache.trigger_probe();
+    }
+
+    /// Run one coalesced readiness probe against `share` and enabled `workspace` with 2s timeouts.
+    pub async fn run_coalesced_readiness_probe(&self) {
+        if self
+            .readiness_cache
+            .probe_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(&self.readiness_cache.probe_in_flight);
+
+        let share_fut = tokio::time::timeout(READINESS_PROBE_TIMEOUT, self.share.check_ready());
+        let ws_disabled = self.workspace.is_disabled();
+        let ws_fut = async {
+            if ws_disabled {
+                Ok(service_boundaries::ServiceReadyState::Disabled)
+            } else {
+                tokio::time::timeout(READINESS_PROBE_TIMEOUT, self.workspace.check_ready()).await
+            }
+        };
+        let (share_res, ws_res) = tokio::join!(share_fut, ws_fut);
+        let share_ok = matches!(share_res, Ok(service_boundaries::ServiceReadyState::Ok));
+        self.readiness_cache.record_share(share_ok);
+        if !ws_disabled {
+            let ws_ok = matches!(ws_res, Ok(service_boundaries::ServiceReadyState::Ok));
+            let recovered = self.readiness_cache.record_workspace(ws_ok);
+            if recovered {
+                // Signal waiting worker claim pollers on workspace recovery (`server-spec.md` §8.4).
+                self.notify_turn_queued();
+            }
+        }
+    }
+
+    /// Evaluate core database readiness and cached service readiness without blocking on
+    /// downstream services or leaking paths/credentials (`docs/server-spec.md` §8.4).
+    pub async fn check_readiness(&self) -> ReadinessReport {
+        let ws_disabled = self.workspace.is_disabled();
+        if self.is_shutting_down() {
+            return ReadinessReport {
+                ready: false,
+                status: "shutting_down",
+                database: "unavailable",
+                share: "unavailable",
+                workspace: if ws_disabled { "disabled" } else { "unavailable" },
+            };
+        }
+
+        let db_ok = match tokio::time::timeout(
+            READINESS_PROBE_TIMEOUT,
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM site_config WHERE site_id = $1 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .fetch_optional(self.db.pool()),
+        )
+        .await
+        {
+            Ok(Ok(Some(1))) => true,
+            Ok(Ok(_)) => {
+                tracing::warn!(site = self.site_id(), "Readiness check: site_config row missing");
+                false
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(site = self.site_id(), error = %err, "Readiness check: SQLite query failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(site = self.site_id(), "Readiness check: SQLite query timed out");
+                false
+            }
+        };
+
+        let share_state = self.cached_share_state();
+        let ws_state = self.cached_workspace_state();
+
+        if !db_ok {
+            return ReadinessReport {
+                ready: false,
+                status: "degraded",
+                database: "unavailable",
+                share: share_state.as_str(),
+                workspace: ws_state.as_str(),
+            };
+        }
+
+        let all_enabled_ok = share_state == service_boundaries::ServiceReadyState::Ok
+            && matches!(
+                ws_state,
+                service_boundaries::ServiceReadyState::Ok
+                    | service_boundaries::ServiceReadyState::Disabled
+            );
+        ReadinessReport {
+            ready: true,
+            status: if all_enabled_ok { "ready" } else { "degraded" },
+            database: "ok",
+            share: share_state.as_str(),
+            workspace: ws_state.as_str(),
+        }
     }
 
     pub fn site_id(&self) -> &str {
@@ -616,54 +914,7 @@ impl FederationEngine {
 
     /// Evaluate database and blob storage readiness without
     /// exposing filesystem paths, DSNs, credentials, or internal backend error strings.
-    pub async fn check_readiness(&self) -> ReadinessReport {
-        if self.is_shutting_down() {
-            return ReadinessReport {
-                ready: false,
-                status: "shutting_down",
-                database: "unavailable",
-                storage: "unavailable",
-            };
-        }
-
-        let db_ok = match tokio::time::timeout(
-            Duration::from_secs(2),
-            sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM site_config WHERE site_id = $1 LIMIT 1",
-            )
-            .bind(self.site_id())
-            .fetch_optional(self.db.pool()),
-        )
-        .await
-        {
-            Ok(Ok(Some(1))) => true,
-            Ok(Ok(_)) => {
-                tracing::warn!(site = self.site_id(), "Readiness check: site_config row missing");
-                false
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(site = self.site_id(), error = %err, "Readiness check: SQLite query failed");
-                false
-            }
-            Err(_) => {
-                tracing::warn!(site = self.site_id(), "Readiness check: SQLite query timed out");
-                false
-            }
-        };
-
-        let storage_ok = self.blobs.check_ready().await;
-        if !storage_ok {
-            tracing::warn!(site = self.site_id(), "Readiness check: blob storage unavailable");
-        }
-
-        let ready = db_ok && storage_ok;
-        ReadinessReport {
-            ready,
-            status: if ready { "ready" } else { "degraded" },
-            database: if db_ok { "ok" } else { "unavailable" },
-            storage: if storage_ok { "ok" } else { "unavailable" },
-        }
-    }
+    /// (Superseded by cached background readiness probe implementation above.)
 
     pub fn current_studio_event_seq(&self) -> i64 {
         self.studio_replay.lock().unwrap().head
@@ -774,107 +1025,357 @@ impl FederationEngine {
         set.contains(&(tref.home_site.clone(), tref.thread_id.clone()))
     }
 
-    pub(crate) fn workspace_lock(&self, workspace_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.workspace_locks.lock().unwrap();
-        map.entry(workspace_id.to_owned())
+    /// Core-only lock for serializing concurrent spawn decisions on `(ThreadRef, request_id)`
+    /// independently of whether Workspace is enabled (`docs/server-spec.md` §7.3).
+    pub(crate) fn spawn_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.spawn_locks.lock().unwrap();
+        map.entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    /// Unified locked workspace initializer shared by HTTP file routes and worker claims (R01, S §7.1).
-    /// All filesystem/Git I/O executes strictly outside SQLite write transactions.
+    /// Run offline garbage collection across core references and the Share Server.
+    pub async fn run_offline_gc(&self) -> FedResult<gc::OfflineGcReport> {
+        let share = Arc::clone(&self.share);
+        gc::run_offline_gc_sweep(&self.db, self.site_id(), share.as_ref(), || {
+            share.active_writers()
+        })
+        .await
+    }
+
+    /// Unified workspace initializer shared by Files, previews, and worker claims (`server-spec.md` §7.4).
+    /// Splits core SQLite mapping/preparation records from Workspace filesystem/Git I/O.
     pub async fn ensure_workspace_initialized(
         &self,
         tref: &crate::federation::types::ThreadRef,
     ) -> FedResult<Uuid> {
-        let mut tx = self.db.begin_write().await?;
-        let ws_id = workspace_fs::ensure_thread_workspace_tx(&mut *tx, self.site_id(), tref).await?;
-        tx.commit().await?;
-        let ws_key = ws_id.hyphenated().to_string();
-        let ws_root = self.config.effective_workspaces_dir();
+        use service_boundaries::{
+            DirIdentity, PrepareCheckoutSpec, PrepareWorkspaceOutcome,
+        };
+        if self.workspace.is_disabled() {
+            return Err(types::FedError::workspace_unavailable(
+                "Workspace service is disabled on this site",
+            ));
+        }
 
-        let lock = self.workspace_lock(&ws_key);
-        let _guard = lock.lock().await;
-        let ws_row = sqlx::query(
-            "SELECT repo_url, base_ref, initialized FROM thread_workspaces
+        // Step 1: Ensure workspace UUID mapping and inspect existing state + preparation record.
+        let (ws_id, ws_key, initialized, repo_url, base_ref, base_commit, prep_row) = {
+            let mut tx = self.db.begin_write().await?;
+            let ws_id =
+                workspace_fs::ensure_thread_workspace_tx(&mut *tx, self.site_id(), tref).await?;
+            let ws_key = ws_id.hyphenated().to_string();
+            let wr = sqlx::query(
+                "SELECT repo_url, base_ref, base_commit, initialized FROM thread_workspaces
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let initialized: i64 = wr.try_get("initialized")?;
+            let repo_url: Option<String> = wr.try_get("repo_url")?;
+            let base_ref: Option<String> = wr.try_get("base_ref")?;
+            let base_commit: Option<String> = wr.try_get("base_commit")?;
+
+            let pr = sqlx::query(
+                "SELECT preparation_id, state, staged_dev, staged_ino, resolved_ref, verified_commit, conflict_reason
+                 FROM workspace_preparations WHERE workspace_id = $1",
+            )
+            .bind(&ws_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let prep_info = match pr {
+                Some(r) => Some((
+                    r.try_get::<String, _>("preparation_id")?,
+                    r.try_get::<String, _>("state")?,
+                    r.try_get::<Option<i64>, _>("staged_dev")?,
+                    r.try_get::<Option<i64>, _>("staged_ino")?,
+                    r.try_get::<Option<String>, _>("resolved_ref")?,
+                    r.try_get::<Option<String>, _>("verified_commit")?,
+                    r.try_get::<Option<String>, _>("conflict_reason")?,
+                )),
+                None => None,
+            };
+            tx.commit().await?;
+            (
+                ws_id,
+                ws_key,
+                initialized != 0,
+                repo_url,
+                base_ref,
+                base_commit,
+                prep_info,
+            )
+        };
+
+        // Fast path: already initialized with no recorded conflict -> verify tree still exists without recreating.
+        if initialized {
+            if let Some((_, ref state, _, _, _, _, ref reason)) = prep_row
+                && state == "conflict"
+            {
+                return Err(types::FedError::conflict(
+                    reason
+                        .clone()
+                        .unwrap_or_else(|| format!("Workspace '{ws_key}' is in conflict state")),
+                ));
+            }
+            match self.workspace.inspect_workspace_dir(ws_key.clone()).await? {
+                Some(_) => return Ok(ws_id),
+                None => {
+                    let msg = format!(
+                        "Initialized workspace '{ws_key}' is missing on disk; refusing to recreate empty tree"
+                    );
+                    let mut tx = self.db.begin_write().await?;
+                    let pid = prep_row
+                        .as_ref()
+                        .map(|(p, ..)| p.clone())
+                        .unwrap_or_else(|| types::new_uuid_v4_string());
+                    sqlx::query(
+                        "INSERT INTO workspace_preparations (workspace_id, site_id, preparation_id, state, conflict_reason, updated_at)
+                         VALUES ($1, $2, $3, 'conflict', $4, CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER))
+                         ON CONFLICT(workspace_id) DO UPDATE SET state = 'conflict', conflict_reason = excluded.conflict_reason, updated_at = excluded.updated_at",
+                    )
+                    .bind(&ws_key)
+                    .bind(self.site_id())
+                    .bind(&pid)
+                    .bind(&msg)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    return Err(types::FedError::conflict(msg));
+                }
+            }
+        }
+
+        // Uninitialized: reuse existing non-published preparation_id for reconciliation, or allocate a new one.
+        let (preparation_id, recorded_state, recorded_staged_identity, recorded_ref, recorded_commit) =
+            if let Some((pid, state, dev, ino, rref, rcommit, reason)) = prep_row {
+                if state == "conflict" {
+                    return Err(types::FedError::conflict(
+                        reason.unwrap_or_else(|| format!("Workspace '{ws_key}' preparation conflict")),
+                    ));
+                }
+                let id = match (dev, ino) {
+                    (Some(d), Some(i)) if d >= 0 && i >= 0 => Some(DirIdentity {
+                        dev: d as u64,
+                        ino: i as u64,
+                    }),
+                    _ => None,
+                };
+                (pid, Some(state), id, rref, rcommit)
+            } else {
+                let pid = types::new_uuid_v4_string();
+                let mut tx = self.db.begin_write().await?;
+                sqlx::query(
+                    "INSERT OR IGNORE INTO workspace_preparations (workspace_id, site_id, preparation_id, state, updated_at)
+                     VALUES ($1, $2, $3, 'preparing', CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER))",
+                )
+                .bind(&ws_key)
+                .bind(self.site_id())
+                .bind(&pid)
+                .execute(&mut *tx)
+                .await?;
+                let actual_pid: String = sqlx::query_scalar(
+                    "SELECT preparation_id FROM workspace_preparations WHERE workspace_id = $1",
+                )
+                .bind(&ws_key)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                (actual_pid, Some("preparing".into()), None, None, None)
+            };
+
+        let clean_repo_url = repo_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let (credentials, shallow) = if let Some(ref url) = clean_repo_url {
+            match self.checkout_access_credentials(&ws_key, url).await {
+                Ok((cred, sh)) => (Some(cred), sh),
+                Err(err) => {
+                    let failure = sqlx::query(
+                        "INSERT OR IGNORE INTO workspace_checkout_failures (workspace_id) VALUES ($1)",
+                    )
+                    .bind(&ws_key)
+                    .execute(self.db.pool())
+                    .await?;
+                    if failure.rows_affected() > 0 {
+                        self.publish_studio_event_with_audience(
+                            "thread_updated",
+                            Some(&tref.thread_id),
+                            None,
+                            &json!({"checkoutFailed": true}),
+                            EventAudience::Thread(tref.clone()),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            (None, true)
+        };
+
+        let spec = PrepareCheckoutSpec {
+            workspace_id: ws_key.clone(),
+            preparation_id: preparation_id.clone(),
+            repo_url: clean_repo_url,
+            requested_ref: base_ref.clone(),
+            shallow,
+            previously_initialized: false,
+            recorded_state,
+            recorded_staged_identity,
+            recorded_ref: recorded_ref.or(base_ref),
+            recorded_commit: recorded_commit.or(base_commit),
+        };
+
+        // Step 2: Stage or reconcile under workspace's per-UUID lock (strictly outside DB tx).
+        let outcome = self
+            .workspace
+            .stage_or_reconcile_preparation(spec, credentials)
+            .await?;
+
+        let (final_ref, final_commit) = match outcome {
+            PrepareWorkspaceOutcome::Published {
+                resolved_ref,
+                verified_commit,
+                ..
+            } => (resolved_ref, verified_commit),
+            PrepareWorkspaceOutcome::Staged(staged) => {
+                // Record staged `(dev, ino)`, resolved ref, and verified commit BEFORE atomic publication.
+                // Guard against regressing a concurrently published preparation back to `staged`.
+                {
+                    let mut tx = self.db.begin_write().await?;
+                    sqlx::query(
+                        "UPDATE workspace_preparations
+                         SET state = 'staged', staged_dev = $3, staged_ino = $4,
+                             resolved_ref = $5, verified_commit = $6, conflict_reason = NULL,
+                             updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                         WHERE workspace_id = $1 AND preparation_id = $2 AND state != 'published'",
+                    )
+                    .bind(&ws_key)
+                    .bind(&staged.preparation_id)
+                    .bind(staged.staged_identity.dev as i64)
+                    .bind(staged.staged_identity.ino as i64)
+                    .bind(staged.resolved_ref.as_deref())
+                    .bind(staged.verified_commit.as_deref())
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                }
+
+                // Atomically publish without replacing any existing destination and verify identity.
+                let _published_id = self
+                    .workspace
+                    .publish_staged_preparation(
+                        ws_key.clone(),
+                        staged.preparation_id.clone(),
+                        staged.staged_identity,
+                    )
+                    .await?;
+                (staged.resolved_ref, staged.verified_commit)
+            }
+            PrepareWorkspaceOutcome::CheckoutFailed { message } => {
+                let failure = sqlx::query(
+                    "INSERT OR IGNORE INTO workspace_checkout_failures (workspace_id) VALUES ($1)",
+                )
+                .bind(&ws_key)
+                .execute(self.db.pool())
+                .await?;
+                if failure.rows_affected() > 0 {
+                    self.publish_studio_event_with_audience(
+                        "thread_updated",
+                        Some(&tref.thread_id),
+                        None,
+                        &json!({"checkoutFailed": true}),
+                        EventAudience::Thread(tref.clone()),
+                    );
+                }
+                return Err(types::FedError::BadRequest(message));
+            }
+            PrepareWorkspaceOutcome::Conflict { message } => {
+                let mut tx = self.db.begin_write().await?;
+                let now_init: i64 = sqlx::query_scalar(
+                    "SELECT initialized FROM thread_workspaces
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+                )
+                .bind(self.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let cur_state: Option<String> = sqlx::query_scalar(
+                    "SELECT state FROM workspace_preparations WHERE workspace_id = $1",
+                )
+                .bind(&ws_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if now_init != 0 && cur_state.as_deref() == Some("published") {
+                    // A concurrent first-use caller published the exact workspace while we waited.
+                    tx.commit().await?;
+                    return Ok(ws_id);
+                }
+                sqlx::query(
+                    "UPDATE workspace_preparations
+                     SET state = 'conflict', conflict_reason = $3,
+                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                     WHERE workspace_id = $1 AND preparation_id = $2",
+                )
+                .bind(&ws_key)
+                .bind(&preparation_id)
+                .bind(&message)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Err(types::FedError::conflict(message));
+            }
+        };
+
+        // Step 3: Commit initialization in core and notify waiting workers on recovery.
+        let mut tx = self.db.begin_write().await?;
+        let recovered = sqlx::query("DELETE FROM workspace_checkout_failures WHERE workspace_id=$1")
+            .bind(&ws_key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE thread_workspaces
+             SET base_commit = COALESCE($4, base_commit),
+                 base_ref = COALESCE($5, base_ref),
+                 initialized = 1,
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
         .bind(self.site_id())
         .bind(&tref.home_site)
         .bind(&tref.thread_id)
-        .fetch_optional(self.db.pool())
+        .bind(final_commit.as_deref())
+        .bind(final_ref.as_deref())
+        .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE workspace_preparations
+             SET state = 'published', conflict_reason = NULL,
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+             WHERE workspace_id = $1 AND preparation_id = $2",
+        )
+        .bind(&ws_key)
+        .bind(&preparation_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
-        if let Some(wr) = ws_row {
-            let initialized: i64 = wr.try_get("initialized")?;
-            let repo_url: Option<String> = wr.try_get("repo_url")?;
-            let base_ref: Option<String> = wr.try_get("base_ref")?;
-            if initialized == 0 {
-                if let Some(url) = repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
-                    let checkout = async {
-                        let (credential, shallow) = self.checkout_access(&ws_key, url).await?;
-                        workspace_fs::init_thread_workspace_git(
-                            &ws_root, ws_id, url, base_ref.as_deref(), credential, shallow,
-                        ).await
-                    }.await;
-                    let (commit, resolved_ref) = match checkout {
-                        Ok(result) => result,
-                        Err(error) => {
-                            // Park queued turns until a local workspace request retries the checkout.
-                            let failure = sqlx::query("INSERT OR IGNORE INTO workspace_checkout_failures (workspace_id) VALUES ($1)")
-                                .bind(&ws_key).execute(self.db.pool()).await?;
-                            if failure.rows_affected() > 0 {
-                                self.publish_studio_event_with_audience(
-                                    "thread_updated", Some(&tref.thread_id), None, &json!({"checkoutFailed": true}),
-                                    EventAudience::Thread(tref.clone()),
-                                );
-                            }
-                            return Err(error);
-                        }
-                    };
-                    let mut tx = self.db.begin_write().await?;
-                    let recovered = sqlx::query("DELETE FROM workspace_checkout_failures WHERE workspace_id=$1")
-                        .bind(&ws_key).execute(&mut *tx).await?;
-                    sqlx::query(
-                        "UPDATE thread_workspaces SET base_commit = $4, base_ref = COALESCE($5, base_ref), initialized = 1,
-                             updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-                    )
-                    .bind(self.site_id())
-                    .bind(&tref.home_site)
-                    .bind(&tref.thread_id)
-                    .bind(&commit)
-                    .bind(resolved_ref.as_deref())
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    if recovered.rows_affected() > 0 {
-                        self.publish_studio_event_with_audience(
-                            "thread_updated", Some(&tref.thread_id), None, &json!({"checkoutFailed": false}),
-                            EventAudience::Thread(tref.clone()),
-                        );
-                        self.notify_turn_queued();
-                    }
-                } else {
-                    let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
-                    sqlx::query(
-                        "UPDATE thread_workspaces SET initialized = 1,
-                             updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-                    )
-                    .bind(self.site_id())
-                    .bind(&tref.home_site)
-                    .bind(&tref.thread_id)
-                    .execute(self.db.pool())
-                    .await?;
-                }
-            } else {
-                let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
-            }
-        } else {
-            let _ = workspace_fs::ensure_workspace_uuid_dir_on_disk(&ws_root, ws_id)?;
+        if recovered.rows_affected() > 0 {
+            self.publish_studio_event_with_audience(
+                "thread_updated",
+                Some(&tref.thread_id),
+                None,
+                &json!({"checkoutFailed": false}),
+                EventAudience::Thread(tref.clone()),
+            );
+            self.notify_turn_queued();
         }
-
         Ok(ws_id)
     }
 
@@ -1240,14 +1741,7 @@ impl FederationEngine {
     }
 
     async fn next_outbox_due_ms(&self) -> FedResult<Option<i64>> {
-        let min_dl: Option<i64> = sqlx::query_scalar(
-            "SELECT MIN(next_attempt_at) FROM peer_outbox
-             WHERE site_id = $1 AND status = 'pending'",
-        )
-        .bind(self.site_id())
-        .fetch_one(self.db.pool())
-        .await?;
-        Ok(min_dl)
+        self.next_outbox_stream_due_ms().await
     }
 
     async fn next_sync_due_ms(&self) -> FedResult<Option<i64>> {

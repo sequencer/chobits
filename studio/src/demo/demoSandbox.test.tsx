@@ -8,16 +8,29 @@ import {
   apiDecideExecutionHold,
   apiDeleteProject,
   apiDeleteThreadDraft,
+  apiDeleteWorkspaceFile,
+  apiDownloadBlob,
+  apiDownloadWorkspaceFile,
   apiGetTurnFrames,
+  apiGetWorkspaceFile,
+  apiGetWorkspaceGitStatus,
+  apiListWorkspaceFiles,
   apiRemoveProjectMember,
+  apiRenameWorkspaceEntry,
   apiUpdateProject,
   apiUpdateThread,
   apiUpdateThreadPlan,
+  apiUploadBlob,
+  apiUploadWorkspaceFile,
   completeWordPrediction,
+  fetchSiteReadiness,
   fetchStudioBootstrap,
+  isShareUnavailableError,
+  isWorkspaceUnavailableError,
   mapHumanUser,
   openStudioEventStream,
   previewApi,
+  resetStudioServiceClient,
   startWorkerLoginSession,
   submitWorkerLoginSession,
   type StudioStreamEvent,
@@ -35,6 +48,7 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
   afterEach(() => {
     transport?.restore();
     transport = null;
+    resetStudioServiceClient();
     vi.unstubAllGlobals();
     server?.dispose();
     server = null;
@@ -347,5 +361,90 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     });
     expect(wordPred.suffix).toBe('ut');
     expect(wordPred.confidence).toBeGreaterThanOrEqual(0.15);
+  });
+
+  it('enforces direct Bearer grants, single-use writes, dedicated origins, and simulated service outages in DemoVirtualServer', async () => {
+    server = new DemoVirtualServer({
+      storageKey: null,
+      stepDelayMs: 0,
+      workspaceOrigin: 'https://workspace.demo.local',
+      shareOrigin: 'https://share.demo.local',
+    });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    const bootstrap = await fetchStudioBootstrap();
+    expect(bootstrap.workspaceOrigin).toBe('https://workspace.demo.local');
+    expect(bootstrap.shareOrigin).toBe('https://share.demo.local');
+
+    // Direct call without Bearer grant is rejected with 401
+    const unauthWs = await server.handleRequest('GET', 'https://workspace.demo.local/fed/v1/threads/th-42/files');
+    expect(unauthWs.status).toBe(401);
+    const unauthBlob = await server.handleRequest('POST', 'https://share.demo.local/fed/v1/blobs?name=test.txt', 'abc');
+    expect(unauthBlob.status).toBe(401);
+
+    // Authenticated workspace reads via httpClient succeed and survive grant expiry via transparent refresh
+    const listed = await apiListWorkspaceFiles('th-42');
+    expect(listed.files.length).toBeGreaterThan(0);
+    const git = await apiGetWorkspaceGitStatus('th-42');
+    expect(git.isGitRepo).toBe(true);
+    server.expireAllGrants();
+    const firstFile = await apiGetWorkspaceFile('th-42', listed.files[0]!.path);
+    expect(firstFile.contentLoaded).toBe(true);
+
+    // Single-use workspace writes (upload, rename, delete) + Share Server upload & download
+    const up = await apiUploadWorkspaceFile('th-42', 'notes/new.txt', new File(['abc'], 'new.txt', { type: 'text/plain' }));
+    expect(up.sizeBytes).toBe(3);
+    const dlWs = await apiDownloadWorkspaceFile('th-42', 'notes/new.txt');
+    expect(dlWs.size).toBe(3);
+    await apiRenameWorkspaceEntry('th-42', 'notes/new.txt', 'notes/renamed.txt');
+    await apiDeleteWorkspaceFile('th-42', 'notes/renamed.txt');
+
+    // Replaying a consumed single-use write grant directly fails with 401
+    const minted = await server.handleRequest('POST', '/fed/v1/studio/grants', {
+      service: 'workspace',
+      method: 'POST',
+      path: '/fed/v1/threads/th-42/folders',
+      query: {},
+      threadId: 'th-42',
+      intent: { path: 'once-folder' },
+    });
+    expect(minted.status).toBe(200);
+    const token = (minted.body as { grant: string }).grant;
+    const hdrs = new Headers({ Authorization: `Bearer ${token}` });
+    const firstUse = await server.handleRequest('POST', 'https://workspace.demo.local/fed/v1/threads/th-42/folders', { path: 'once-folder' }, hdrs);
+    expect(firstUse.status).toBe(200);
+    const replayUse = await server.handleRequest('POST', 'https://workspace.demo.local/fed/v1/threads/th-42/folders', { path: 'once-folder' }, hdrs);
+    expect(replayUse.status).toBe(401);
+
+    // Share Server upload + download
+    const staged = await apiUploadBlob(new File(['artifact-bytes'], 'report.txt', { type: 'text/plain' }), 'th-42');
+    expect(staged.sha256).toMatch(/^[0-9a-f]{64}$/);
+    const downloadedBlob = await apiDownloadBlob(staged.sha256!, 'th-42');
+    expect(downloadedBlob.size).toBe(14);
+
+    // Simulated Share Server outage: readiness is degraded (HTTP 200, ready: true), blob fails 503 share_unavailable, text posts & workspace continue
+    server.setServiceAvailability({ share: 'unavailable' });
+    expect(await fetchSiteReadiness()).toEqual({
+      ready: true,
+      status: 'degraded',
+      database: 'ok',
+      share: 'unavailable',
+      workspace: 'ok',
+    });
+    await expect(apiUploadBlob(new File(['x'], 'x.txt'), 'th-42')).rejects.toSatisfy(isShareUnavailableError);
+    expect((await apiCreatePost('th-42', { body: 'Ordinary text post during Share outage', inReplyTo: null })).post?.body).toContain('Ordinary text post');
+    expect((await apiListWorkspaceFiles('th-42')).files.length).toBeGreaterThan(0);
+
+    // Simulated Workspace outage: workspace fails 503 workspace_unavailable while Share & text posts continue
+    server.setServiceAvailability({ share: 'ok', workspace: 'unavailable' });
+    expect(await fetchSiteReadiness()).toEqual({
+      ready: true,
+      status: 'degraded',
+      database: 'ok',
+      share: 'ok',
+      workspace: 'unavailable',
+    });
+    await expect(apiListWorkspaceFiles('th-42')).rejects.toSatisfy(isWorkspaceUnavailableError);
+    expect((await apiUploadBlob(new File(['still-works'], 'ok.txt'), 'th-42')).sizeBytes).toBe(11);
   });
 });

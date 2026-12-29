@@ -493,10 +493,10 @@ mod tests {
     #[tokio::test]
     async fn person_login_list_admin_archive_unarchive_delete_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
-        use crate::federation::{FederationEngine, SiteConfig, http::admin_console_routes};
+        use crate::federation::{SiteConfig, http::admin_console_routes};
         let path = dir.path().join("admin.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let engine = FederationEngine::open(
+        let engine = crate::test_services::open(
             SiteConfig::builder()
                 .site_id("team.example.org")
                 .endpoint("https://team.example.org")

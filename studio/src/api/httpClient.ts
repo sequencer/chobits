@@ -53,7 +53,10 @@ import {
   recordHttpSuccess,
   recordSseFrame,
 } from './devtoolsRecorder';
+import { registerSessionCleanup } from './sessionCleanup';
+import { blobToBytes, sha256Hex } from './sha256';
 import {
+  normalizeAttachmentFromWire,
   normalizeExecutionHold,
   normalizeCreatePostResponse,
   normalizeCreateProjectResponse,
@@ -64,10 +67,12 @@ import {
   normalizeListInvitationsResponse,
   normalizeListPostsResponse,
   normalizePostFromWire,
+  normalizeSiteReadiness,
   normalizeStudioBootstrap,
   normalizeSpawnRequest,
   normalizeSummaryMutationResult,
   normalizeThread,
+  normalizeWorkspaceFileFromWire,
   toWireAttachments,
   type FuseCommitResult,
   type NormalizedCreatePostResponse,
@@ -115,10 +120,71 @@ export function subscribeHttpAuthErrors(listener: (err: HttpAuthError) => void):
   };
 }
 
+export type StudioGrantService = 'workspace' | 'share';
+
+export interface StudioGrantRequest {
+  service: StudioGrantService;
+  method: string;
+  path: string;
+  query: Record<string, string>;
+  threadId: string | null;
+  intent?: Record<string, unknown>;
+}
+
+export interface StudioGrantResponse {
+  grant: string;
+  expiresAt: string;
+  origin?: string | null;
+}
+
+export type ServiceDependencyState = 'ok' | 'unavailable';
+export type WorkspaceDependencyState = 'ok' | 'unavailable' | 'disabled';
+
+export interface SiteReadinessResponse {
+  ready: boolean;
+  status: 'ready' | 'degraded' | 'shutting_down';
+  database: ServiceDependencyState;
+  share: ServiceDependencyState;
+  workspace: WorkspaceDependencyState;
+}
+
+export interface StudioServiceOrigins {
+  workspaceOrigin?: string | null;
+  shareOrigin?: string | null;
+}
+
+export function getApiErrorCode(err: unknown): string | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.details && typeof err.details === 'object' && 'code' in err.details) {
+    const code = (err.details as { code?: unknown }).code;
+    if (typeof code === 'string' && code) return code;
+  }
+  const msg = err.message.trim();
+  if (msg === 'workspace_unavailable' || msg === 'share_unavailable' || msg === 'stage_expired') {
+    return msg;
+  }
+  return null;
+}
+
+export function isWorkspaceUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 503 && getApiErrorCode(err) === 'workspace_unavailable';
+}
+
+export function isShareUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 503 && getApiErrorCode(err) === 'share_unavailable';
+}
+
+export function isStageExpiredError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && getApiErrorCode(err) === 'stage_expired';
+}
+
 export interface StudioBootstrapResponse {
   bootId?: string;
   currentSeq?: number;
   peeringEnabled?: boolean;
+  workspaceOrigin?: string | null;
+  shareOrigin?: string | null;
+  readiness?: SiteReadinessResponse;
   viewer: string;
   isSiteAdmin?: boolean;
   previewsConfigured?: boolean;
@@ -175,13 +241,16 @@ async function requestJson<T>(path: string, init?: RequestInit, transform?: (val
 
   // Provider configuration carries a write-only API key. Prediction requests
   // contain unsent drafts and must also stay out of the diagnostics recorder.
-  // Launch inputs and single-use tickets must stay out of Studio diagnostics.
-  const captureId = path.startsWith('/fed/v1/studio/predict/') || path.includes('/previews') ? -1 : recordHttpStart({
-    method: init?.method ?? 'GET',
-    url: path,
-    requestHeaders: headers,
-    requestBody: parsedReqBody,
-  });
+  // Launch inputs, single-use tickets, and service grants must stay out of Studio diagnostics.
+  const captureId =
+    path === '/fed/v1/studio/grants' || path.startsWith('/fed/v1/studio/predict/') || path.includes('/previews')
+      ? -1
+      : recordHttpStart({
+          method: init?.method ?? 'GET',
+          url: path,
+          requestHeaders: headers,
+          requestBody: parsedReqBody,
+        });
 
   let res: Response;
   try {
@@ -270,9 +339,32 @@ const SSE_EVENTS = [
   'cronjob_updated', 'cronjob_deleted', 'secret_updated', 'secret_deleted',
 ] as const;
 
-// Bootstrap, SSE & Preferences
-export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> =>
-  normalizeStudioBootstrap(await get<unknown>('/fed/v1/studio/bootstrap'));
+// Bootstrap, Readiness, SSE & Preferences
+export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> => {
+  const bootstrap = normalizeStudioBootstrap(await get<unknown>('/fed/v1/studio/bootstrap'));
+  setStudioServiceOrigins({
+    workspaceOrigin: bootstrap.workspaceOrigin,
+    shareOrigin: bootstrap.shareOrigin,
+  });
+  return bootstrap;
+};
+
+export async function fetchSiteReadiness(signal?: AbortSignal): Promise<SiteReadinessResponse | null> {
+  if (typeof fetch !== 'function') return null;
+  try {
+    const res = await fetch('/fed/v1/ready', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    const text = await res.text();
+    if (!text) return null;
+    return normalizeSiteReadiness(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
 
 export async function apiGetProjectActivity(projectId: string | null, signal: AbortSignal) {
   const query = projectId === null ? '' : `?projectId=${enc(projectId)}`;
@@ -405,7 +497,7 @@ export const apiCreateThread = async (input: {
   secretLeaseIds?: string[];
   idempotencyKey?: string;
 }) => {
-  const { attachRefs, attachments } = toWireAttachments(input.attachments);
+  const { attachments } = toWireAttachments(input.attachments);
   const body = {
     title: input.title,
     prompt: input.prompt,
@@ -414,7 +506,6 @@ export const apiCreateThread = async (input: {
     summaryAgent: input.summaryAgent,
     ...(input.spawnAgent ? { spawnAgent: input.spawnAgent } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
-    ...(attachRefs.length > 0 ? { attachRefs } : {}),
     ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
   };
   return normalizeCreateThreadResponse(
@@ -484,11 +575,10 @@ export const apiCreatePost = async (
     idempotencyKey?: string;
   },
 ): Promise<NormalizedCreatePostResponse> => {
-  const { attachRefs, attachments } = toWireAttachments(input.attachments);
+  const { attachments } = toWireAttachments(input.attachments);
   const payload = {
     body: input.body,
     inReplyTo: input.inReplyTo,
-    ...(attachRefs.length > 0 ? { attachRefs } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),
     ...(input.silent ? { silent: true } : {}),
@@ -757,49 +847,549 @@ export const apiSetResourceSharePolicy = (input: {
   policy: ResourceSharePolicy;
 }) => put<ResourceShare>('/fed/v1/resources/shares/policy', input);
 
-export const apiListWorkspaceFiles = (threadId: string) =>
-  get<{ files: WorkspaceFile[]; folders?: string[] }>(`/fed/v1/threads/${enc(threadId)}/files`);
-
-function withWorkspaceEtag(file: WorkspaceFile, headers: Headers): WorkspaceFile {
-  return { ...file, etag: headers.get('ETag') ?? file.etag };
+export interface WorkspaceUploadResult {
+  path: string;
+  sizeBytes: number;
+  etag: string;
+  updatedAt?: string;
+  isBinary?: boolean;
+  tooLarge?: boolean;
 }
 
-export const apiGetWorkspaceFile = (threadId: string, filePath: string) =>
-  requestJson<WorkspaceFile>(`/fed/v1/threads/${enc(threadId)}/files/${enc(filePath)}`, undefined, withWorkspaceEtag);
+interface CachedWorkspaceReadGrant {
+  grant: string;
+  expiresAtMs: number;
+  origin: string;
+}
 
-export const apiPutWorkspaceFile = (
-  threadId: string,
-  filePath: string,
-  content: string,
-  options?: { ifMatch?: string; expectedVersion?: string; createOnly?: boolean },
-) =>
-  requestJson<WorkspaceFile>(
-    `/fed/v1/threads/${enc(threadId)}/files/${enc(filePath)}`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ content, ...(options?.expectedVersion ? { expected_version: options.expectedVersion } : {}) }),
-      headers: {
-        ...(options?.ifMatch ? { 'If-Match': options.ifMatch } : {}),
-        ...(options?.createOnly ? { 'If-None-Match': '*' } : {}),
-      },
+const READ_GRANT_FALLBACK_TTL_MS = 55_000;
+const READ_GRANT_EXPIRY_SKEW_MS = 2_000;
+
+let studioServiceOrigins: StudioServiceOrigins = {
+  workspaceOrigin: undefined,
+  shareOrigin: undefined,
+};
+const workspaceReadGrantCache = new Map<string, CachedWorkspaceReadGrant>();
+const inFlightWorkspaceReadGrants = new Map<string, Promise<CachedWorkspaceReadGrant>>();
+
+function normalizeConfiguredOrigin(value: string | null | undefined): string | null | undefined {
+  if (value === undefined || value === null) return value;
+  return value.trim().replace(/\/+$/, '');
+}
+
+export function setStudioServiceOrigins(origins: StudioServiceOrigins): void {
+  const nextWorkspace = 'workspaceOrigin' in origins
+    ? normalizeConfiguredOrigin(origins.workspaceOrigin)
+    : studioServiceOrigins.workspaceOrigin;
+  const nextShare = 'shareOrigin' in origins
+    ? normalizeConfiguredOrigin(origins.shareOrigin)
+    : studioServiceOrigins.shareOrigin;
+  if (nextWorkspace !== studioServiceOrigins.workspaceOrigin) {
+    workspaceReadGrantCache.clear();
+    inFlightWorkspaceReadGrants.clear();
+  }
+  studioServiceOrigins = {
+    workspaceOrigin: nextWorkspace,
+    shareOrigin: nextShare,
+  };
+}
+
+export function getStudioServiceOrigins(): Readonly<StudioServiceOrigins> {
+  return studioServiceOrigins;
+}
+
+export function clearStudioGrantCache(threadId?: string): void {
+  if (threadId !== undefined) {
+    workspaceReadGrantCache.delete(threadId);
+    inFlightWorkspaceReadGrants.delete(threadId);
+    return;
+  }
+  workspaceReadGrantCache.clear();
+  inFlightWorkspaceReadGrants.clear();
+}
+
+export function resetStudioServiceClient(): void {
+  clearStudioGrantCache();
+  studioServiceOrigins = {
+    workspaceOrigin: undefined,
+    shareOrigin: undefined,
+  };
+}
+
+registerSessionCleanup(resetStudioServiceClient);
+
+function encodePathSegments(relPath: string): string {
+  return relPath
+    .split('/')
+    .map((segment) => enc(segment))
+    .join('/');
+}
+
+function isCrossOriginUrl(origin: string): boolean {
+  if (!origin) return false;
+  try {
+    const parsedOrigin = new URL(origin).origin;
+    if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+      return parsedOrigin !== window.location.origin;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveDirectOrigin(service: StudioGrantService, grantOrigin?: string | null): string {
+  if (service === 'workspace') {
+    if (studioServiceOrigins.workspaceOrigin === null) {
+      throw new ApiError(503, 'Workspace service is disabled on this site', {
+        code: 'workspace_unavailable',
+      });
+    }
+    const candidate =
+      typeof grantOrigin === 'string' && grantOrigin.trim()
+        ? grantOrigin
+        : typeof studioServiceOrigins.workspaceOrigin === 'string'
+          ? studioServiceOrigins.workspaceOrigin
+          : '';
+    return candidate.trim().replace(/\/+$/, '');
+  }
+  const candidate =
+    typeof grantOrigin === 'string' && grantOrigin.trim()
+      ? grantOrigin
+      : typeof studioServiceOrigins.shareOrigin === 'string'
+        ? studioServiceOrigins.shareOrigin
+        : '';
+  return candidate.trim().replace(/\/+$/, '');
+}
+
+function directCredentials(origin: string): RequestCredentials {
+  return isCrossOriginUrl(origin) ? 'omit' : 'same-origin';
+}
+
+function notifyAuthErrorIf401(err: ApiError): void {
+  if (err.status !== 401) return;
+  const authErr = parseAuthErrorFromApiError(err);
+  if (!authErr) return;
+  for (const listener of authErrorListeners) {
+    try { listener(authErr); } catch { /* ignore auth listener errors */ }
+  }
+}
+
+async function parseApiErrorResponse(
+  res: Response,
+  fallbackMessage?: string,
+  options?: { notifyAuthOn401?: boolean },
+): Promise<ApiError> {
+  let msg = fallbackMessage ?? `HTTP ${res.status}`;
+  let details: unknown;
+  try {
+    const text = await res.text();
+    if (text) {
+      const parsed = JSON.parse(text) as { error?: string | { message?: string }; message?: string; details?: unknown };
+      if (typeof parsed.error === 'string') msg = parsed.error;
+      else if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') msg = parsed.error.message;
+      else if (typeof parsed.message === 'string') msg = parsed.message;
+      else msg = text;
+      details = parsed.details;
+    }
+  } catch { /* keep status message */ }
+  const apiErr = new ApiError(res.status, msg, details);
+  if (options?.notifyAuthOn401 !== false) {
+    notifyAuthErrorIf401(apiErr);
+  }
+  return apiErr;
+}
+
+/**
+ * Request a short-lived direct service grant from core (`POST /fed/v1/studio/grants`).
+ * Grant tokens are kept strictly in memory and excluded from URLs, storage, logs, and DevTools.
+ */
+export async function requestStudioGrant(req: StudioGrantRequest): Promise<StudioGrantResponse> {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  if (req.service === 'workspace' && studioServiceOrigins.workspaceOrigin === null) {
+    throw new ApiError(503, 'Workspace service is disabled on this site', {
+      code: 'workspace_unavailable',
+    });
+  }
+  const payload = {
+    service: req.service,
+    method: req.method.toUpperCase(),
+    path: req.path,
+    query: req.query,
+    threadId: req.threadId,
+    ...(req.intent !== undefined ? { intent: req.intent } : {}),
+  };
+  const res = await fetch('/fed/v1/studio/grants', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
     },
-    withWorkspaceEtag,
-  );
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseApiErrorResponse(res, `Grant request failed (HTTP ${res.status})`);
+  }
+  const text = await res.text();
+  const parsed = (text ? JSON.parse(text) : {}) as {
+    grant?: unknown;
+    expiresAt?: unknown;
+    origin?: unknown;
+  };
+  if (typeof parsed.grant !== 'string' || !parsed.grant) {
+    throw new Error('Invalid Studio grant response: missing grant token');
+  }
+  const expiresAt = typeof parsed.expiresAt === 'string' ? parsed.expiresAt : '';
+  const origin =
+    parsed.origin === null
+      ? null
+      : typeof parsed.origin === 'string'
+        ? parsed.origin.trim().replace(/\/+$/, '')
+        : undefined;
+  return {
+    grant: parsed.grant,
+    expiresAt,
+    ...(origin !== undefined ? { origin } : {}),
+  };
+}
+
+function parseGrantExpiryMs(expiresAt: string): number {
+  const parsed = Date.parse(expiresAt);
+  if (Number.isFinite(parsed) && parsed > Date.now()) {
+    return parsed;
+  }
+  return Date.now() + READ_GRANT_FALLBACK_TTL_MS;
+}
+
+async function getWorkspaceReadGrant(threadId: string, forceRefresh = false): Promise<CachedWorkspaceReadGrant> {
+  if (studioServiceOrigins.workspaceOrigin === null) {
+    throw new ApiError(503, 'Workspace service is disabled on this site', {
+      code: 'workspace_unavailable',
+    });
+  }
+  if (!forceRefresh) {
+    const cached = workspaceReadGrantCache.get(threadId);
+    if (cached && Date.now() + READ_GRANT_EXPIRY_SKEW_MS < cached.expiresAtMs) {
+      return cached;
+    }
+    const inflight = inFlightWorkspaceReadGrants.get(threadId);
+    if (inflight) return inflight;
+  } else {
+    workspaceReadGrantCache.delete(threadId);
+  }
+
+  const mintPromise = (async () => {
+    const granted = await requestStudioGrant({
+      service: 'workspace',
+      method: 'GET',
+      path: `/fed/v1/threads/${enc(threadId)}/files*`,
+      query: {},
+      threadId,
+    });
+    const origin = resolveDirectOrigin('workspace', granted.origin);
+    const entry: CachedWorkspaceReadGrant = {
+      grant: granted.grant,
+      expiresAtMs: parseGrantExpiryMs(granted.expiresAt),
+      origin,
+    };
+    workspaceReadGrantCache.set(threadId, entry);
+    return entry;
+  })();
+
+  inFlightWorkspaceReadGrants.set(threadId, mintPromise);
+  try {
+    return await mintPromise;
+  } finally {
+    if (inFlightWorkspaceReadGrants.get(threadId) === mintPromise) {
+      inFlightWorkspaceReadGrants.delete(threadId);
+    }
+  }
+}
+
+async function fetchWorkspaceReadDirect(
+  threadId: string,
+  path: string,
+  accept: string,
+): Promise<{ res: Response; captureId: number }> {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+
+  const attempt = async (forceRefresh: boolean): Promise<{ res: Response; captureId: number }> => {
+    const { grant, origin } = await getWorkspaceReadGrant(threadId, forceRefresh);
+    const url = `${origin}${path}`;
+    const headers: Record<string, string> = {
+      Accept: accept,
+      Authorization: `Bearer ${grant}`,
+    };
+    const captureId = recordHttpStart({ method: 'GET', url, requestHeaders: headers });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        credentials: directCredentials(origin),
+        headers,
+      });
+    } catch (err) {
+      recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+    return { res, captureId };
+  };
+
+  let result = await attempt(false);
+  if (result.res.status === 401 || result.res.status === 403) {
+    recordHttpFailure(result.captureId, result.res.status, `HTTP ${result.res.status}`);
+    clearStudioGrantCache(threadId);
+    result = await attempt(true);
+  }
+  return result;
+}
+
+async function requestWorkspaceWriteJson<T>(
+  method: 'POST' | 'DELETE',
+  threadId: string,
+  path: string,
+  intent?: Record<string, unknown>,
+  body?: unknown,
+): Promise<T> {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  const granted = await requestStudioGrant({
+    service: 'workspace',
+    method,
+    path,
+    query: {},
+    threadId,
+    ...(intent !== undefined ? { intent } : {}),
+  });
+  const origin = resolveDirectOrigin('workspace', granted.origin);
+  const url = `${origin}${path}`;
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    Authorization: `Bearer ${granted.grant}`,
+  };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const captureId = recordHttpStart({
+    method,
+    url,
+    requestHeaders: headers,
+    requestBody: body,
+  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method,
+      credentials: directCredentials(origin),
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  } catch (err) {
+    recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  if (res.status === 204) {
+    recordHttpSuccess(captureId, res.status, null);
+    return undefined as T;
+  }
+  const text = await res.text();
+  if (!text) {
+    recordHttpSuccess(captureId, res.status, null);
+    return undefined as T;
+  }
+  const parsed = JSON.parse(text) as T;
+  recordHttpSuccess(captureId, res.status, parsed);
+  return parsed;
+}
+
+export const apiListWorkspaceFiles = async (
+  threadId: string,
+): Promise<{ files: WorkspaceFile[]; folders?: string[] }> => {
+  const path = `/fed/v1/threads/${enc(threadId)}/files`;
+  const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/json');
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const text = await res.text();
+  const parsed = (text ? JSON.parse(text) : {}) as { files?: unknown[]; folders?: string[] };
+  recordHttpSuccess(captureId, res.status, parsed);
+  return {
+    files: Array.isArray(parsed?.files) ? parsed.files.map((f) => normalizeWorkspaceFileFromWire(f)) : [],
+    ...(Array.isArray(parsed?.folders) ? { folders: parsed.folders } : {}),
+  };
+};
+
+export const apiGetWorkspaceFile = async (threadId: string, filePath: string): Promise<WorkspaceFile> => {
+  const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(filePath)}`;
+  const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/json');
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const text = await res.text();
+  const parsed = text ? (JSON.parse(text) as unknown) : {};
+  recordHttpSuccess(captureId, res.status, parsed);
+  return normalizeWorkspaceFileFromWire(parsed, {
+    contentLoaded: true,
+    headerEtag: res.headers.get('ETag'),
+  });
+};
+
+/**
+ * Create-only raw workspace file upload (`PUT /fed/v1/threads/{id}/files/{*path}` with
+ * `application/octet-stream`, `If-None-Match: *`, and a single-use core grant).
+ * Never sends `If-Match` or `Idempotency-Key`, and never caches or reuses write grants.
+ */
+export async function apiUploadWorkspaceFile(
+  threadId: string,
+  relPath: string,
+  file: Blob | File,
+): Promise<WorkspaceUploadResult> {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  const bytes = await blobToBytes(file);
+  const sha256 = await sha256Hex(bytes);
+  const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
+  const granted = await requestStudioGrant({
+    service: 'workspace',
+    method: 'PUT',
+    path,
+    query: {},
+    threadId,
+    intent: {
+      size_bytes: bytes.byteLength,
+      sha256,
+      ifNoneMatch: '*',
+    },
+  });
+  const origin = resolveDirectOrigin('workspace', granted.origin);
+  const url = `${origin}${path}`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'If-None-Match': '*',
+    Authorization: `Bearer ${granted.grant}`,
+  };
+  const captureId = recordHttpStart({ method: 'PUT', url, requestHeaders: headers });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'PUT',
+      credentials: directCredentials(origin),
+      headers,
+      body: bytes,
+    });
+  } catch (err) {
+    recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, `Upload failed (HTTP ${res.status})`, {
+      notifyAuthOn401: false,
+    });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const text = await res.text();
+  const parsed = (text ? JSON.parse(text) : {}) as {
+    path?: string;
+    size_bytes?: number;
+    sizeBytes?: number;
+    etag?: string;
+    updated_at?: string;
+    updatedAt?: string;
+    is_binary?: boolean;
+    isBinary?: boolean;
+    too_large?: boolean;
+    tooLarge?: boolean;
+  };
+  const result: WorkspaceUploadResult = {
+    path: parsed.path ?? relPath,
+    sizeBytes: parsed.size_bytes ?? parsed.sizeBytes ?? bytes.byteLength,
+    etag: res.headers.get('ETag') ?? parsed.etag ?? '',
+    ...(parsed.updatedAt ?? parsed.updated_at ? { updatedAt: parsed.updatedAt ?? parsed.updated_at } : {}),
+    ...(parsed.isBinary !== undefined || parsed.is_binary !== undefined
+      ? { isBinary: Boolean(parsed.isBinary ?? parsed.is_binary) }
+      : {}),
+    ...(parsed.tooLarge !== undefined || parsed.too_large !== undefined
+      ? { tooLarge: Boolean(parsed.tooLarge ?? parsed.too_large) }
+      : {}),
+  };
+  recordHttpSuccess(captureId, res.status, result);
+  return result;
+}
+
+/**
+ * Raw workspace file download (`GET /fed/v1/threads/{id}/files/{*path}` with `Accept: application/octet-stream`).
+ */
+export async function apiDownloadWorkspaceFile(threadId: string, relPath: string): Promise<Blob> {
+  const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
+  const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/octet-stream');
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, `Download failed (HTTP ${res.status})`, {
+      notifyAuthOn401: false,
+    });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const blob = await res.blob();
+  recordHttpSuccess(captureId, res.status, { size: blob.size, type: blob.type });
+  return blob;
+}
 
 export const apiCreateWorkspaceFolder = (threadId: string, folderPath: string) =>
-  post<{ path: string }>(`/fed/v1/threads/${enc(threadId)}/folders`, { path: folderPath });
+  requestWorkspaceWriteJson<{ path: string }>(
+    'POST',
+    threadId,
+    `/fed/v1/threads/${enc(threadId)}/folders`,
+    { path: folderPath },
+    { path: folderPath },
+  );
 
 export const apiRenameWorkspaceEntry = (threadId: string, fromPath: string, toPath: string) =>
-  post<{ ok: boolean }>(`/fed/v1/threads/${enc(threadId)}/files-rename`, {
-    from: fromPath,
-    to: toPath,
-  });
+  requestWorkspaceWriteJson<{ ok: boolean }>(
+    'POST',
+    threadId,
+    `/fed/v1/threads/${enc(threadId)}/files-rename`,
+    { from: fromPath, to: toPath },
+    { from: fromPath, to: toPath },
+  );
+
+export const apiDeleteWorkspaceFile = (threadId: string, relPath: string) =>
+  requestWorkspaceWriteJson<void>(
+    'DELETE',
+    threadId,
+    `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`,
+  );
 
 export const apiDeleteWorkspaceEntries = (threadId: string, paths: string[]) =>
-  del<void>(`/fed/v1/threads/${enc(threadId)}/files`, { paths });
+  requestWorkspaceWriteJson<void>(
+    'DELETE',
+    threadId,
+    `/fed/v1/threads/${enc(threadId)}/files`,
+    { paths },
+    { paths },
+  );
 
-export const apiGetWorkspaceGitStatus = (threadId: string) =>
-  get<WorkspaceGitRepo>(`/fed/v1/threads/${enc(threadId)}/git/status`);
+export const apiGetWorkspaceGitStatus = async (threadId: string): Promise<WorkspaceGitRepo> => {
+  const path = `/fed/v1/threads/${enc(threadId)}/git/status`;
+  const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/json');
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const text = await res.text();
+  const parsed = (text ? JSON.parse(text) : {}) as WorkspaceGitRepo;
+  recordHttpSuccess(captureId, res.status, parsed);
+  return parsed;
+};
 
 export const mapHumanUser = (req: { local_name: string; display_name: string }) =>
   post<{ user_id: string; address: string }>('/fed/v1/users/map', {
@@ -951,80 +1541,96 @@ export const apiRevokeSecretLease = (leaseId: string) =>
 export const apiUpdateGatePolicy = (p: { gateCrossHarness?: boolean; defaultUnmatchedAction?: 'allow' | 'hold' | 'deny' }) =>
   patch<ExecutionGatePolicy>('/fed/v1/gate/policy', p);
 
-interface BlobUploadManifest {
-  ref?: string;
-  name: string;
-  media_type: string;
-  size_bytes: number;
-  sha256: string;
-  format?: string;
-  file_count?: number;
-  base_commit?: string | null;
-}
-
-function formatUploadedSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function classifyUploadedBlob(name: string, mediaType: string): { kind: Attachment['kind']; isText: boolean } {
-  const lower = name.toLowerCase();
-  const mt = mediaType.toLowerCase();
-  if (mt.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/.test(lower)) return { kind: 'image', isText: false };
-  if (/\.(diff|patch)$/.test(lower)) return { kind: 'diff', isText: true };
-  if (/\.(ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|c|cc|cpp|h|hpp|sv|svh|v|sh|nix|sql|css|scss|html|json|toml|ya?ml|xml)$/.test(lower)) return { kind: 'code', isText: true };
-  if (mt.startsWith('text/') || mt === 'application/json' || mt === 'application/xml' || /\.(txt|md|mdx|log|csv|ini|conf)$/.test(lower)) return { kind: 'text', isText: true };
-  return { kind: 'binary', isText: false };
-}
-
 export async function apiUploadBlob(file: File, threadId?: string): Promise<Attachment> {
-  const params = new URLSearchParams({ name: file.name || 'upload.bin' });
-  if (threadId) params.set('thread_id', threadId);
-  const url = `/fed/v1/blobs?${params.toString()}`;
-  const res = await fetch(url, {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  const bytes = await blobToBytes(file);
+  const sha256 = await sha256Hex(bytes);
+  const name = file.name || 'upload.bin';
+  const mediaType = file.type || 'application/octet-stream';
+  const query: Record<string, string> = threadId ? { name, thread_id: threadId } : { name };
+  const granted = await requestStudioGrant({
+    service: 'share',
     method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': file.type || 'application/octet-stream',
-      'Idempotency-Key': createIdempotencyKey(),
+    path: '/fed/v1/blobs',
+    query,
+    threadId: threadId ?? null,
+    intent: {
+      media_type: mediaType,
+      size_bytes: bytes.byteLength,
+      sha256,
     },
-    body: file,
   });
-  const text = await res.text();
-  if (!res.ok) {
-    let message = `Upload failed (HTTP ${res.status})`;
-    try {
-      const parsed = text ? (JSON.parse(text) as { error?: string | { message?: string } }) : null;
-      if (typeof parsed?.error === 'string') message = parsed.error;
-      else if (typeof parsed?.error?.message === 'string') message = parsed.error.message;
-    } catch { /* non-JSON */ }
-    throw new ApiError(res.status, message);
-  }
-  const manifest = JSON.parse(text) as BlobUploadManifest;
-  const { kind, isText } = classifyUploadedBlob(manifest.name, manifest.media_type);
-  return {
-    name: manifest.name,
-    uri: manifest.ref ?? `chobits-blob://sha256/${manifest.sha256}/${manifest.name}`,
-    path: manifest.name,
-    size: formatUploadedSize(manifest.size_bytes),
-    kind,
-    isText,
-    sha256: manifest.sha256,
-    mediaType: manifest.media_type,
-    sizeBytes: manifest.size_bytes,
-    ...(manifest.format ? { format: manifest.format } : {}),
-    ...(typeof manifest.file_count === 'number' ? { fileCount: manifest.file_count } : {}),
-    ...(manifest.base_commit !== undefined ? { baseCommit: manifest.base_commit } : {}),
+  const origin = resolveDirectOrigin('share', granted.origin);
+  const params = new URLSearchParams(query);
+  const url = `${origin}/fed/v1/blobs?${params.toString()}`;
+  const headers: Record<string, string> = {
+    'Content-Type': mediaType,
+    Authorization: `Bearer ${granted.grant}`,
   };
+  const captureId = recordHttpStart({ method: 'POST', url, requestHeaders: headers });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      credentials: directCredentials(origin),
+      headers,
+      body: bytes,
+    });
+  } catch (err) {
+    recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, `Upload failed (HTTP ${res.status})`, {
+      notifyAuthOn401: false,
+    });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const text = await res.text();
+  const manifest = JSON.parse(text) as Record<string, unknown>;
+  recordHttpSuccess(captureId, res.status, manifest);
+  return normalizeAttachmentFromWire({ ...manifest, uri: undefined });
 }
 
-/** Snapshot the persisted workspace file and stage its exact UTF-8 bytes for publication. */
-export async function apiUploadWorkspaceFile(threadId: string, filePath: string): Promise<Attachment> {
-  const file = await apiGetWorkspaceFile(threadId, filePath);
-  const name = file.path.split('/').pop() || file.path;
-  const uploaded = await apiUploadBlob(new File([file.content], name, { type: 'text/plain' }), threadId);
-  return { ...uploaded, path: file.path };
+export async function apiDownloadBlob(sha256: string, threadId: string): Promise<Blob> {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  const sha = sha256.trim().toLowerCase();
+  const path = `/fed/v1/blobs/${enc(sha)}`;
+  const granted = await requestStudioGrant({
+    service: 'share',
+    method: 'GET',
+    path,
+    query: {},
+    threadId,
+  });
+  const origin = resolveDirectOrigin('share', granted.origin);
+  const url = `${origin}${path}`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${granted.grant}`,
+  };
+  const captureId = recordHttpStart({ method: 'GET', url, requestHeaders: headers });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'GET',
+      credentials: directCredentials(origin),
+      headers,
+    });
+  } catch (err) {
+    recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
+  if (!res.ok) {
+    const apiErr = await parseApiErrorResponse(res, `Download failed (HTTP ${res.status})`, {
+      notifyAuthOn401: false,
+    });
+    recordHttpFailure(captureId, res.status, apiErr.message);
+    throw apiErr;
+  }
+  const blob = await res.blob();
+  recordHttpSuccess(captureId, res.status, { size: blob.size, type: blob.type });
+  return blob;
 }
 
 export interface RepositoryConfig {

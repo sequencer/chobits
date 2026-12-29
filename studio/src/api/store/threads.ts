@@ -75,12 +75,12 @@ export function createThreadActions({
         notifiedHumans.push(h.address);
         if (!participants.some((p) => p.address === h.address)) participants.push({ address: h.address, subscribed: true, role: 'talk' });
       }
-      const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body, mentions, attachments: [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
+      const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body, mentions, attachments: input.attachments ?? [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
       setThreads((p) => [{ ...baseThread, participants, items: [post1] }, ...p]);
       showThread(id); setNewThreadModalOpen(false);
       const idemKey = api.createIdempotencyKey();
       void api.apiCreateThread({
-        ...buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent }, cur.identities),
+        ...buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent, attachments: input.attachments }, cur.identities),
         baseRef: input.baseRef, emptyWorkspace: input.emptyWorkspace,
         idempotencyKey: idemKey,
       }).then(async (res) => {
@@ -99,7 +99,29 @@ export function createThreadActions({
           }).catch((err) => handleMutationFailure(err));
         }
         if (input.spawnAgent) void refreshBootstrapFromBackend();
-      }).catch((err) => handleMutationFailure(err));
+      }).catch((err) => {
+        if (api.isStageExpiredError(err) || api.isShareUnavailableError(err) || api.isWorkspaceUnavailableError(err)) {
+          setThreads((p) => p.filter((t) => t.id !== id));
+          const preservedDraft: NewThreadDraft = {
+            id: input.draftId || `draft-${shortHex(6)}`,
+            title: input.title,
+            prompt: body,
+            projectId: input.projectId,
+            summaryAgent: input.summaryAgent,
+            baseRef: input.baseRef,
+            emptyWorkspace: input.emptyWorkspace,
+            spawnAgent: input.spawnAgent,
+            updatedAt: nowTime(),
+          };
+          setUserThreadDraftsByViewer((p) => ({
+            ...p,
+            [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], preservedDraft),
+          }));
+          handleMutationFailure(err, { reconcile: false });
+          return;
+        }
+        handleMutationFailure(err);
+      });
       return id;
     },
     toggleThreadPinned(threadId) {

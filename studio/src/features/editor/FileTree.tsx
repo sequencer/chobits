@@ -326,8 +326,10 @@ export const FileTree = memo(function FileTree(p: FileTreeProps) {
     },
     dragEnd: () => { liveRef.current.p.onDragPaths(undefined); liveRef.current.p.onDropTarget(undefined); },
     dragOver(e, row) {
-      if (!e.dataTransfer.types.includes(DRAGGED_PATHS)) return;
-      e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move';
+      const hasInternal = e.dataTransfer.types.includes(DRAGGED_PATHS);
+      const hasExternalFiles = !hasInternal && e.dataTransfer.types.includes('Files');
+      if (!hasInternal && !hasExternalFiles) return;
+      e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = hasExternalFiles ? 'copy' : 'move';
       const { p: cur } = liveRef.current;
       const target = row ? (row.folder ? row.path : row.parent) : cur.root;
       if (target !== cur.dropTarget) cur.onDropTarget(target);

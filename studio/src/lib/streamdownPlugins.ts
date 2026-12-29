@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react';
 import { createCjkPlugin } from '@streamdown/cjk';
 import { defaultRehypePlugins, defaultRemarkPlugins, type MathPlugin, type PluginConfig, type StreamdownProps } from 'streamdown/core';
-import { resolveBlobHttpUrl, resolveMarkdownImageSrc } from './blobUri';
+import { resolveMarkdownImageSrc } from './blobUri';
 import { stripAddressUuids } from './identityPrettifier';
 import { studioCodePlugin } from './streamdownShiki';
 import { parseStructuredQuoteHeader } from './threadStream';
+import { parseWorkspaceLink } from './workspaceLink';
 
 const SAFE_EXTERNAL_LINK_RE = /^(?:https?:\/\/|mailto:|chobits-thread:\/\/|#)/i;
 const MATH_ESCAPED_TILDE_RE = /\\~(?=[0-9a-fA-F]{6,})/g;
@@ -50,7 +51,6 @@ function requestMathPlugin(): void {
     import('@streamdown/math'),
     import('katex/dist/katex.min.css'),
   ])
-
     .then(([{ createMathPlugin }]) => {
       loadedMathPlugin = createMathPlugin({ singleDollarTextMath: true });
       fullStreamdownPlugins = { ...baseStreamdownPlugins, math: loadedMathPlugin };
@@ -81,7 +81,6 @@ export function useStudioStreamdownPlugins(text: string): PluginConfig {
 
 export const studioStreamdownPlugins: PluginConfig = fullStreamdownPlugins ?? baseStreamdownPlugins;
 
-export const VERIFIED_BLOB_HTTP_RE = /^\/fed\/v1\/blobs\/([0-9a-f]{64})$/;
 export const STUDIO_CONTROLS = {
   code: { copy: true, download: true },
   table: { copy: true, download: true, fullscreen: true },
@@ -90,18 +89,12 @@ export const STUDIO_DISABLED_AUTOLINKS = ['mailto'];
 
 export const isSafeExternalLinkUrl = (url: string): boolean => SAFE_EXTERNAL_LINK_RE.test(url.trim());
 
-export function isAllowedRenderedImageSrc(
-  src: string,
-  allowedBlobShas?: ReadonlySet<string>,
-): { allowed: boolean; isExternal: boolean } {
-  const m = VERIFIED_BLOB_HTTP_RE.exec(src);
-  if (m?.[1]) return { allowed: allowedBlobShas === undefined || allowedBlobShas.has(m[1]), isExternal: false };
+export function isAllowedRenderedImageSrc(src: string): { allowed: boolean; isExternal: boolean } {
   return src.startsWith('https://') ? { allowed: true, isExternal: true } : { allowed: false, isExternal: false };
 }
 
-export function isAllowedRenderedLinkHref(href: string, allowedBlobShas?: ReadonlySet<string>): boolean {
-  const m = VERIFIED_BLOB_HTTP_RE.exec(href);
-  return m?.[1] ? allowedBlobShas === undefined || allowedBlobShas.has(m[1]) : isSafeExternalLinkUrl(href);
+export function isAllowedRenderedLinkHref(href: string): boolean {
+  return isSafeExternalLinkUrl(href);
 }
 
 interface MdastNode {
@@ -113,12 +106,20 @@ interface MdastNode {
   identifier?: string;
   label?: string;
   children?: MdastNode[];
-  data?: { hProperties?: Record<string, string>; hChildren?: MdastNode[] };
+  data?: { hName?: string; hProperties?: Record<string, string>; hChildren?: MdastNode[] };
 }
 type RefDef = { url: string; title: string | null };
 
 const flattenMdastText = (n: MdastNode): string =>
   typeof n.value === 'string' ? n.value : Array.isArray(n.children) ? n.children.map(flattenMdastText).join('') : '';
+
+function makeInertSpanNode(text: string): MdastNode {
+  return {
+    type: 'inertMarkdown',
+    data: { hName: 'span', hProperties: { dataInert: 'true' } },
+    children: [{ type: 'text', value: text }],
+  };
+}
 
 function collectDefinitions(nodes: MdastNode[], defs: Map<string, RefDef>): void {
   for (const node of nodes) {
@@ -165,7 +166,6 @@ function stripUuidsInSubtree(nodes: MdastNode[]): void {
 function transformMdastChildren(
   nodes: MdastNode[],
   defs: Map<string, RefDef>,
-  allowedBlobShas?: ReadonlySet<string>,
   enableStructuredQuotes?: boolean,
 ): void {
   for (let i = 0; i < nodes.length; i++) {
@@ -194,45 +194,60 @@ function transformMdastChildren(
       const title = isRef ? (def?.title ?? null) : (node.title ?? null);
 
       if (isImg) {
-        const resolved = url ? resolveMarkdownImageSrc(url, allowedBlobShas) : null;
+        const resolved = url ? resolveMarkdownImageSrc(url) : null;
         nodes[i] = resolved
           ? { type: 'image', url: resolved.src, alt: typeof node.alt === 'string' ? stripAddressUuids(node.alt) : '', title: typeof title === 'string' ? stripAddressUuids(title) : null }
-          : { type: 'text', value: stripAddressUuids(isRef && !def ? `![${node.alt ?? ''}][${node.label ?? node.identifier ?? ''}]` : `![${node.alt ?? ''}](${url}${title ? ` "${title}"` : ''})`) };
+          : makeInertSpanNode(stripAddressUuids(isRef && !def ? `![${node.alt ?? ''}][${node.label ?? node.identifier ?? ''}]` : `![${node.alt ?? ''}](${url}${title ? ` "${title}"` : ''})`));
       } else {
         const trimmed = url.trim();
-        const validated = !trimmed ? null : trimmed.startsWith('chobits-blob://') ? resolveBlobHttpUrl(trimmed, allowedBlobShas) : isSafeExternalLinkUrl(trimmed) ? trimmed : null;
+        if (trimmed.toLowerCase().startsWith('file:')) {
+          const parsedWs = parseWorkspaceLink(trimmed, { trimTrailingSentencePeriod: false });
+          if (parsedWs) {
+            nodes[i] = {
+              type: 'workspaceLink',
+              data: { hName: 'span', hProperties: { dataWorkspacePath: parsedWs.relPath } },
+              children: [{ type: 'text', value: parsedWs.relPath }],
+            };
+          } else {
+            const label = flattenMdastText(node);
+            nodes[i] = makeInertSpanNode(stripAddressUuids(label && label !== url ? `[${label}](${url})` : url));
+          }
+          continue;
+        }
+
+        const validated = trimmed && isSafeExternalLinkUrl(trimmed) ? trimmed : null;
         if (validated) {
           const linkChildren = Array.isArray(node.children) ? node.children : [];
-          transformMdastChildren(linkChildren, defs, allowedBlobShas, enableStructuredQuotes);
+          transformMdastChildren(linkChildren, defs, enableStructuredQuotes);
           stripUuidsInSubtree(linkChildren);
           nodes[i] = { type: 'link', url: validated, title: typeof title === 'string' ? stripAddressUuids(title) : null, children: linkChildren };
         } else {
           const label = flattenMdastText(node);
-          nodes[i] = { type: 'text', value: stripAddressUuids(url.startsWith('chobits-blob://') ? `[${label}](${url})` : label || url) };
+          const isRetiredUri = trimmed.startsWith('chobits-blob://') || trimmed.startsWith('chobits-file://');
+          nodes[i] = makeInertSpanNode(stripAddressUuids(isRetiredUri ? `[${label}](${url})` : label || url));
         }
       }
       continue;
     }
 
-    if (Array.isArray(node.children)) transformMdastChildren(node.children, defs, allowedBlobShas, enableStructuredQuotes);
+    if (Array.isArray(node.children)) transformMdastChildren(node.children, defs, enableStructuredQuotes);
   }
 }
 
-function remarkChobitsSecurity(options?: { allowedBlobShas?: ReadonlySet<string>; enableStructuredQuotes?: boolean }) {
+function remarkChobitsSecurity(options?: { enableStructuredQuotes?: boolean }) {
   return (tree: MdastNode) => {
     if (!Array.isArray(tree.children)) return;
     const defs = new Map<string, RefDef>();
     collectDefinitions(tree.children, defs);
-    transformMdastChildren(tree.children, defs, options?.allowedBlobShas, Boolean(options?.enableStructuredQuotes));
+    transformMdastChildren(tree.children, defs, Boolean(options?.enableStructuredQuotes));
   };
 }
 
 const DEFAULT_REMARK_PLUGINS = Object.values(defaultRemarkPlugins);
 export function buildChobitsRemarkPlugins(
-  allowedBlobShas?: ReadonlySet<string>,
   options?: { enableStructuredQuotes?: boolean },
 ): NonNullable<StreamdownProps['remarkPlugins']> {
-  return [...DEFAULT_REMARK_PLUGINS, [remarkChobitsSecurity, { allowedBlobShas, enableStructuredQuotes: Boolean(options?.enableStructuredQuotes) }]];
+  return [...DEFAULT_REMARK_PLUGINS, [remarkChobitsSecurity, { enableStructuredQuotes: Boolean(options?.enableStructuredQuotes) }]];
 }
 
 const defaultSanitize = defaultRehypePlugins.sanitize;
@@ -243,7 +258,11 @@ const [sanitizeFn, baseSchema] = Array.isArray(defaultSanitize)
 export const STUDIO_REHYPE_PLUGINS: NonNullable<StreamdownProps['rehypePlugins']> = [
   [sanitizeFn as never, {
     ...baseSchema,
-    attributes: { ...baseSchema?.attributes, blockquote: [...(baseSchema?.attributes?.blockquote ?? []), 'dataQuoteAuthor', 'dataQuoteSeq'] },
+    attributes: {
+      ...baseSchema?.attributes,
+      blockquote: [...(baseSchema?.attributes?.blockquote ?? []), 'dataQuoteAuthor', 'dataQuoteSeq'],
+      span: [...(baseSchema?.attributes?.span ?? []), 'dataWorkspacePath', 'dataInert'],
+    },
   }],
   ...(defaultRehypePlugins.undoubleClobberPrefix ? [defaultRehypePlugins.undoubleClobberPrefix] : []),
   ...(defaultRehypePlugins.harden ? [defaultRehypePlugins.harden] : []),

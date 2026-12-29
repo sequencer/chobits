@@ -6,7 +6,7 @@ import type {
   ThemeMode, Thread, ThreadInvitation, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
   WorkspaceFile, WorkspaceGitRepo,
 } from '../../types/models';
-import type { StudioBootstrapResponse } from '../httpClient';
+import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
 import { parseStudioLocation } from '../../lib/studioRouter';
 import {
   EMPTY_EXECUTION_GATE_POLICY, defaultRightPanelOpen, normalizeThreadParticipants, reconcileInitialRouteState,
@@ -35,6 +35,15 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
 
   const [streamReconnecting, setStreamReconnecting] = useState(false);
   const [peeringEnabled, setPeeringEnabled] = useState(() => Boolean(seedBootstrap.peeringEnabled));
+  const [workspaceOrigin, setWorkspaceOrigin] = useState<string | null | undefined>(() => seedBootstrap.workspaceOrigin);
+  const [shareOrigin, setShareOrigin] = useState<string | null | undefined>(() => seedBootstrap.shareOrigin);
+  const [serviceReadiness, setServiceReadiness] = useState<SiteReadinessResponse | null>(() => {
+    if (seedBootstrap.readiness) return seedBootstrap.readiness;
+    if (seedBootstrap.workspaceOrigin === null) {
+      return { ready: true, status: 'ready', database: 'ok', share: 'ok', workspace: 'disabled' };
+    }
+    return null;
+  });
   const [isSiteAdmin, setIsSiteAdmin] = useState(() => Boolean(seedBootstrap.isSiteAdmin));
   const [actionError, setActionError] = useState<{ id: number; message: string } | null>(null);
   const [resourceShares, setResourceShares] = useState<ResourceShare[]>(() => seedBootstrap.resourceShares ?? []);
@@ -133,7 +142,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
 
   // React keeps setters and reducer dispatchers stable for the lifetime of this provider.
   const updates = useMemo(() => ({
-    setStreamReconnecting, setPeeringEnabled, setIsSiteAdmin, setActionError, setResourceShares,
+    setStreamReconnecting, setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin, setActionError, setResourceShares,
     setApprovalHistory, setWorkerResources, setWorkerAccounts, setTeams, setCronjobs, setCronjobModalState,
     setSecrets, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
     dispatchNavigation, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
@@ -154,7 +163,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     updates,
     state: {
       previewsConfigured: seedBootstrap.previewsConfigured,
-      isLiveSession, streamReconnecting, peeringEnabled, isSiteAdmin, actionError, resourceShares, approvalHistory,
+      isLiveSession, streamReconnecting, peeringEnabled, workspaceOrigin, shareOrigin, serviceReadiness, isSiteAdmin, actionError, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,

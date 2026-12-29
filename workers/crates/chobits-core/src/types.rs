@@ -275,7 +275,7 @@ impl std::fmt::Display for ThreadRef {
 }
 
 // ---------------------------------------------------------------------------
-// Wire protocol structs (mirrors `src/federation/types.rs` & `worker-spec.md`)
+// Wire protocol structs (mirrors `crates/chobits-protocol/src/types.rs` & `worker-spec.md`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

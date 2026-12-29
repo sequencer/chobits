@@ -13,10 +13,11 @@ nix build .#chobits-site-package .#chobits-worker-package
 
 | Role | Package | `niks3` release pin | Contents |
 | --- | --- | --- | --- |
-| Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `chobits-directory`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
+| Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `aigis`, `babylon`, `chobits-directory`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
 | Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, and `chobits-agent` (`chobits-workers`), `zstd` (for `.tar.zst` directory snapshots), and default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
 
-Both `nixosModules.chobits` and `nixosModules.worker` assign matching UID/GID `974` by default (`chobits` on site hosts, `chobits` when co-located, or `chobits-worker` on standalone worker hosts) so `/var/lib/chobits` and `/var/lib/chobits/workspaces` share consistent ownership.
+See [service accounts and permissions](#share-server-and-workspace-rollout)
+before switching an existing installation to separate units.
 
 ### Overriding bundled harnesses on a host
 
@@ -132,9 +133,109 @@ Explicit token file paths must be readable by the service user. A missing or emp
 
 Chobits v3 ships with a clean-cut v3-only SQLite baseline (`sql/001_chobits_v3.sql`). There are no v1/v2 state readers, importers, or upgrade migrations; incompatible v1/v2 databases or retired legacy tables are rejected clearly at startup without modifying existing files.
 
-Persist `/var/lib/chobits` (`site.db`, `blobs/`, `credentials/`, `workspaces/`, `accounts/`) across v3 upgrades. Stop the workers and site before copying the database, blobs, site identity key, and workspaces. `/run/chobits` is ephemeral.
+Persist `/var/lib/chobits` (`site.db`, `blobs/`, `credentials/`, `workspaces/`,
+`accounts/`) and any custom storage paths across upgrades. Stop the workers
+and all three site services before copying the database, objects, site
+identity key and workspaces. `/run/chobits` is ephemeral.
 
 Check the running site with `chobits status --json`. The worker listener (default `http://127.0.0.1:8787`) provides `/healthz` for liveness, `/readyz` for readiness, and `/version` for the build version and Git revision.
+
+### Share Server and workspace rollout
+
+Run each [site binary](architecture.md#44-site-services) in its own
+systemd unit. Replace the previous workspace and storage units with
+`aigis.service` and `babylon.service` in the same deployment. Update
+SPIRE systemd selectors, monitoring and unit overrides. Keep `site.workspace`,
+`site.share`, the corresponding SPIFFE paths, account IDs and data paths.
+Stop old processes before starting replacements on the same listeners.
+Use `chobits serve --check`, `aigis --check` and `babylon --check` with
+the same configuration and role credentials as the units.
+
+Provision separate core (`chobits`), Share Server (`chobits-share`),
+workspace (`chobits-workspace`) and worker (`chobits-worker`) accounts, plus a
+shared `chobits-worktree` group containing only `chobits-workspace` and
+`chobits-worker`. Keep service keys private to their unit. Set `<workspaces_dir>`
+to `0710` (`chobits-workspace:chobits-worktree`) so workers can traverse known
+`<workspace_id>` UUID directories without listing, creating, renaming or
+replacing top-level UUID entries. Publish each `<workspaces_dir>/<workspace_id>`
+with `2770` (`chobits-workspace:chobits-worktree`) and default POSIX ACLs
+(`d:u::rwx,d:g::rwx,d:o::---`) so worker edits and create-only Studio **Files**
+uploads are readable and writable in both directions, including under
+`--fs-isolate` and across service restarts. Keep private checkout and upload
+staging (`0700`, `chobits-workspace:chobits-workspace`) outside worker
+traversal. On Linux hosts that prefer `0700` trees, an optional persistent
+idmapped mount in the worker namespace may be used instead.
+
+**Multi-account limitation.** Aigis currently publishes scratch directories
+with their private staging permissions. Worker preflight also opens the
+root for reading, which a traversal-only group cannot do. Before deploying
+workers under a different account, verify that the worker can open a newly
+published tree and exchange files with Aigis while the root stays unlistable.
+The single-user development setup does not exercise this boundary.
+
+Configure OpenDAL only in `babylon.service`.
+The `site.blobs` settings select `fs` or `s3` (for example, Cloudflare R2 or
+Garage). Reserve `memory` for disposable tests. Before changing backends, pause
+writers and copy retained objects, including pending transfers. Verify
+each digest and size before switching reads. Test a historical attachment
+and a fresh upload before retiring the old backend.
+
+#### Manual blob collection
+
+**Check compatibility first.** The current offline collector ignores
+request bodies and can delete objects even if sent a dry-run flag. Use
+the following example only with a matched CLI and core implementing the
+[manual GC contract](server-spec.md#manual-garbage-collection). Never
+send a trial request to an older server.
+
+```sh
+chobits blobs gc --older-than 30d --dry-run
+chobits blobs gc --older-than 30d
+```
+
+Choose the duration for this site. Review the candidate count before
+running the second command. Each invocation computes a fresh cutoff.
+Check the report for unresolved deletions before retrying. An external
+timer may invoke the same command. Do not configure an age-based backend
+lifecycle rule for complete objects. It cannot see the site's references.
+
+#### Coordinated cutover and rollback
+
+1. Schedule the change with affected peer operators and workers. Prepare
+   matched local units (`chobits.service`, `babylon.service`, optional
+   `aigis.service`), Studio and adapters. Configure each site's
+   `site.share.peer_origin` so peers advertise `features.share_origin` during
+   pairing/refresh, alongside separate [transfer identities](server-spec.md#direct-artifact-transfers)
+   on both sides. Verify worker reachability and peer authentication in
+   both directions. Do not switch a pair with an incompatible endpoint.
+2. Pause new claims and submissions, drain active turns, stop previews
+   and finish outstanding old-format deliveries before cutover. Defer
+   cutover if an incompatible signed operation remains pending. Preserve
+   compatible pending records and bytes. Stop writers. Before migration
+   take a verified, restorable backup of site state, credentials, working
+   trees, artifacts, configuration, account IDs and mount permissions.
+   Give pre-upgrade private stages a full [stage lifetime](server-spec.md#75-object-storage-and-garbage-collection)
+   from migration so existing drafts can still be sent.
+3. Switch services and ingress together. Preserve UUIDs, repository choices
+   and edits. Route the workspace host and preview wildcard to the new
+   [workspace listener](workspace-previews.md#install-on-a-site). Retire
+   the separate preview port. Check loopback-only internal APIs. Switch
+   dashboards from `storage` to `share` and route core traffic by
+   [readiness](server-spec.md#84-service-availability).
+4. Before reopening access, check an existing edited tree, a new checkout,
+   a preview and a worker edit visible on refresh in read-only Monaco.
+   With the Share Server down, send a workspace link. Restore service and
+   publish a patch in each direction. Verify one post per submission,
+   exact downloads and historical attachments. If a peer transfer endpoint
+   becomes unavailable, keep durable submissions [pending](server-spec.md#submissions-waiting-for-bytes).
+   Never send bytes over a control route.
+5. Roll back on lost edits, duplicate publication, unauthorized access or
+   disruption to collaboration. Pause writers on affected sites and preserve
+   current state. Check data and pending operation compatibility before
+   restoring the prior units, clients, ownership, mounts and ingress,
+   including the prior preview listener. Reconcile intervening changes
+   before restoring any older data. Never overwrite newer history or edits.
+   Test the restored release with its matching peers before resuming.
 
 ## CI publication
 

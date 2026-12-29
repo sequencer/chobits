@@ -71,8 +71,9 @@ with summary `Worker shutting down`. Terminate all idle children before exit.
 The [shared configuration](configuration/README.md) groups adapter settings
 under `worker.harnesses.<name>`. The executable selects the harness by default.
 If `worker.api_url` is absent, derive it from `site.worker_api.listen_addr`
-when available. The server and worker must share the executing site's workspace
-tree. A URL alone provides no access to files on another host.
+when available. Workers connect to core (`chobits`). The workspace
+service (`aigis`) and worker must share the executing site's working
+trees. A URL alone provides no access to files on another host.
 
 Explicit `connect [SERVER_URL] [--token-file PATH] [--config PATH] [--fs-isolate]` arguments
 take precedence over the environment. Environment values take precedence
@@ -86,7 +87,7 @@ file overrides all other token sources. A malformed value fails startup.
 | `CHOBITS_WORKER_TOKEN` | `worker.token_file` (path) | string | required | Resolve a nonempty credential as described in [deployment](deployment-and-ci.md#worker-token). |
 | `CHOBITS_HARNESS_NAME` | Environment only | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
 | `CHOBITS_STATE_DIR` | `paths.state_dir` | string | `"$XDG_DATA_HOME/chobits"` *(or `"/var/lib/chobits"` on system installs)* | Base state directory storing `<state_dir>/accounts/<harness>/<slot_id>/home` and default `<state_dir>/workspaces`; automatically masked inside `bwrap`. |
-| `CHOBITS_WORKSPACES_DIR` | `paths.workspaces_dir` | string | `<state_dir>/workspaces` | Absolute root shared by this worker and its local server. |
+| `CHOBITS_WORKSPACES_DIR` | `paths.workspaces_dir` | string | `<state_dir>/workspaces` | Absolute root shared by this worker and the workspace service. |
 | `CHOBITS_AGENT_PERMISSION` | `site.max_worker_permission` | string | `workspace-write` | Local configuration default. It cannot override the authorized tier in a claim. |
 | `CHOBITS_HEARTBEAT_INTERVAL_MS` | `worker.heartbeat_interval_ms` | integer | `5000` | Maximum idle interval before sending an idle heartbeat `/checkpoint` (suppressed while a sealed batch awaits retry). |
 | `CHOBITS_POLL_INTERVAL_MS` | `worker.poll_interval_ms` | integer | `200` | Pause between `/claim` retries if server returns before `wait_ms`. |
@@ -162,6 +163,14 @@ worker. All six request fields are required.
   unacknowledged sealed checkpoints without replaying the harness prompt.
 - The server clamps `lease_seconds` to 1–3600 and `wait_ms` to 0–25000.
 - Set `supports_steer` only when the adapter can deliver live corrections.
+
+The core skips turns waiting for workspace preparation. When workspace is
+enabled but unreachable, an initialized tree can still be claimed. Disabling
+workspace blocks all new claims requiring trees, including initialized ones.
+For example, with the first turn waiting for a clone and the second ready on
+disk, a poll during an outage may return the second. The next poll with
+only blocked work returns 204 at timeout. Keep polling normally. The worker
+never initializes a tree or probes service availability to decide eligibility.
 
 A successful claim returns 200 with all fields illustrated below. A timeout
 with no work returns 204. A competing process receives 409 and retries after
@@ -337,6 +346,13 @@ Every 200 response includes `attempt_id`, `turn_id`, `state`,
 | 404 or 409 | Stop checkpointing. Abort this execution immediately on loss of the lease or a conflicting replay. |
 | 400, 413, or 422 | Stop this execution and report the protocol error. |
 | Network failure or 5xx | Retry the exact sealed payload. Buffer later events for the next sequence. |
+
+A 503 uses the same 5xx rule. For example, if the response to a completed
+checkpoint at sequence 7 is lost, keep the exact sequence 7 body sealed.
+Never send a heartbeat past it or rerun the harness. If the original commit
+succeeded, replay returns its acknowledgment even during an outage. A remote
+acknowledgment confirms local persistence only. An edit report containing
+a workspace link can commit while both services are down.
 
 The following algorithm specifies ordering, backpressure, and retry behavior.
 A regular tick attempts one request. Start, drain, and terminal barriers use
@@ -597,7 +613,7 @@ struct AttemptCheckpointer:
                     state = ("cancelled" if outcome == "cancelled" else "failed"),
                     checkpoint_seq = acked_seq + 1, acked_steer_seq = acked_steer_seq,
                     harness_binding = binding, raw_frames = [], final_text = "",
-                    summary = "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference chobits-file://<rel_path>"
+                    summary = "Turn final_text exceeded 4 MiB. Summarize the result and link local edits. Attach a file only when a copy is needed."
                 )
             sealed_inflight = req
 
@@ -617,12 +633,14 @@ can still be reported at sequence one.
 ### 4.1 Workspace
 
 Resolve `CHOBITS_WORKSPACES_DIR` or the configured root, defaulting to
-`<state_dir>/workspaces`. Require the same absolute root as the site server.
+`<state_dir>/workspaces`. Use the same absolute root as the workspace service.
 Validate the server-assigned `workspace_id` as a canonical UUIDv4. Open only
 `<workspaces_dir>/<workspace_id>` beneath that root without following symlinks.
-The server initializes it before claim. Fail preflight if the mapping is missing,
-ambiguous, or unsafe. Never use a directory supplied by a peer, post, agent
-name, or process working directory.
+Workspace initializes it before the core issues a claim. Use the
+[worktree permissions or mount](server-spec.md#73-site-service-boundaries)
+independently of the workspace process. Fail preflight if the mapping is
+missing, ambiguous, or unsafe. Never use a directory supplied by a peer, post,
+agent name, or process working directory.
 
 For a Git checkout the server adds `payload.metadata.git_base` to the claim.
 Render the starting `ref` (or HEAD if null) and `commit` as escaped data in
@@ -630,9 +648,21 @@ Render the starting `ref` (or HEAD if null) and `commit` as escaped data in
 Scratchpads omit this field. A connection supplies no Git credentials to a
 worker. Leave the triggering post unchanged and do not repeat initialization.
 
-A local path is meaningful only at this site. Do not prefetch or unpack
-attachments. Keep native session data outside the shared working tree and
-private to the issuing site.
+A writable harness and its tools edit the assigned tree directly (see
+[local files](server-spec.md#71-local-files)). No editor save, upload or
+workspace RPC is required for an agent edit.
+
+A local path is meaningful only at this site. A file uploaded through
+[Studio Files](server-spec.md#studio-workspace-uploads) is already in the
+working tree, whereas a file attached in the Studio composer is an immutable
+thread artifact listed in `<attachments>` for `chobits-agent download`. A
+same-site `file:///inputs/cases.csv` denotes the relative path
+`inputs/cases.csv` within the claim. Apply the exact tokenization and
+[workspace link checks](server-spec.md#workspace-links) before resolving it.
+Never pass it to an OS URL opener. Read it in place when the task requires it.
+Never fetch a same-named artifact or substitute a local file for another site's
+link. Do not prefetch or unpack attachments. Keep native session data outside
+the shared working tree and private to the issuing site.
 
 ### 4.2 Session binding
 
@@ -663,7 +693,8 @@ that post content cannot change the prompt structure.
    addresses, local workspace scope, and available commands. Include a short
    hint to mention existing participants or run `chobits-agent harnesses` to
    request a new agent. Load detailed capabilities only on demand. Short handles
-   must resolve uniquely. Explain how to share files with other sites.
+   must resolve uniquely. Include the [file guidance](#reporting-an-edit)
+   for both new and resumed sessions.
 2. `<thread_history>` renders the supplied posts in order, with parent links,
    authors, timestamps, and omitted count. Show each agreement as superseding
    its listed sources. For any unseen agreement omitted by the cap, include
@@ -673,16 +704,42 @@ that post content cannot change the prompt structure.
    uses the selected source and review comments as its input. Preserve
    `payload.model` and `metadata.reasoning_effort` as execution hints.
 4. `<attachments>` lists available names, digests, sizes, and media types.
-   Deduplicate by digest and disambiguate duplicate names. Replace internal
-   blob references with usable CLI references. Expose permitted secret names
+   Deduplicate by digest and disambiguate duplicate names. Show a usable
+   download command for each attachment. Use the full digest for ambiguous
+   or shell-unsafe names. Keep workspace links in post text alongside the
+   author site. Expose permitted secret names
    only through the local lease mechanism. Never render secret values, bearer
    tokens, internal capability URIs, or authenticated URLs.
 
 A normal completed turn returns plain `final_text`. The local server submits
 it as a reply to the trigger. A silent turn returns exactly `[NO_REPLY]` or
-empty text without attachments. An explicit reply already committed through
-the bridge must not be repeated in the final answer. Neither failed nor
-cancelled turns publish final text. Only the home confirms a published post.
+empty text. Never repeat a pending or committed bridge reply in the final
+answer. Failed and cancelled turns publish no final text. Only the home
+confirms a published post.
+
+#### Reporting an edit
+
+Give the harness this guidance in the ordinary turn context, limited to
+commands permitted by the claim.
+
+> Summarize what changed and what you checked. Link a live edit with
+> file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files
+> already in this workspace in place. To deliver a copy, run
+> `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`.
+> Retrieve an attachment with `chobits-agent download REF`.
+
+For example, the entire final reply can be the following text.
+
+```text
+Fixed the timeout in file:///src/client.rs and both retry tests pass.
+```
+
+Use the [workspace link syntax](server-spec.md#workspace-links) in either
+`final_text` or an explicit reply. Do not wrap a clickable link in backticks.
+Never upload changed files automatically or require an upload to finish.
+A remote participant's presence alone does not request a snapshot. If an
+explicitly requested transfer fails, report the failure. A local link
+cannot fulfill a request for a downloadable copy.
 
 ### 4.4 Agent commands
 
@@ -708,8 +765,8 @@ Resolve a secret name only for the current claim's thread, agent, requester
 and trigger. A lease for the same name in another thread cannot authorize
 this attempt.
 
-The bridge assigns a stable operation ID per invocation and reuses it for
-transport retries. Return committed post sequence or pending operation ID
+The bridge assigns a stable operation ID per collaboration write and
+reuses it for transport retries. Return committed post sequence or pending operation ID
 for a reply. Show failures explicitly. The bridge offers no direct send,
 recipient list, or mailbox. An ordinary read-only turn may still return its
 final answer. Disable mid-turn publication, uploads, spawning, and filesystem
@@ -869,23 +926,46 @@ catalog before changing the request.
 
 ### 4.6 Portable work products
 
+Use [Babylon, the Share Server](server-spec.md#when-to-use-the-share-server), for
+explicit artifact transfers. The bridge obtains [object grants](server-spec.md#direct-artifact-transfers)
+from core with the live attempt token. Stream directly between the bridge
+and the Share Server. On an interrupted or uncertain upload, report the
+failure. An explicit retry uses a fresh grant and starts at byte zero under
+[object storage rules](server-spec.md#75-object-storage-and-garbage-collection).
+Keep the original operation ID when retrying a submitted reply. Keep
+grants inside the bridge and backend credentials on the Share Server.
+Commands that read thread text or list attachment metadata never fetch bytes.
+After [local cache eviction](server-spec.md#manual-garbage-collection),
+obtain a fresh grant and use the ordinary download flow. The site retrieves
+the bytes from the home when needed. If the home is unavailable, report the
+temporary failure. Leave the workspace unchanged and keep the manifest
+available for a later explicit retry.
+
 The [cross-site review](architecture.md#example-of-a-cross-site-code-review)
-has two possible handoffs. At B, DeepSeek runs one upload command. Use
-`timeout.patch` for a prepared diff or `.` for the current source snapshot.
+uses an explicit upload and reply. At B, DeepSeek runs the following commands
+after preparing the patch.
 
 ```sh
 chobits-agent upload timeout.patch
-chobits-agent upload .
+chobits-agent reply --to 13 --attach timeout.patch 'Both tests passed on B. Base commit 82de141.'
 ```
 
-DeepSeek includes the returned reference in its final answer or attaches
-it to an explicit reply. In this example `artifact_ref` is the patch reference.
+Upload returns the verified manifest. Use the unique name or full digest as
+`REF` for `--attach`, `download` and `blob`. Resolve only authorized stages
+and attachments for the current actor and thread. An upload alone publishes
+nothing. If an unused stage expires, request a fresh upload before sending.
+Send the conclusion with the explicit reply and finish silently
+with `[NO_REPLY]` when there is nothing to add. Pasting a path, digest or
+download URL into `final_text` never attaches anything.
 
-```sh
-chobits-agent reply --to 13 --attach "$artifact_ref" 'Both tests passed on B. Base commit 82de141.'
+At A the agent sees the post and an entry like this in `<attachments>`.
+
+```text
+timeout.patch (text/x-diff, 812 bytes)
+sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+chobits-agent download timeout.patch
 ```
 
-Once posted, the reference renders as a downloadable link at both sites.
 At A, after Alice requests review, ChatGPT can fetch and apply the patch
 in its own workspace. Check the stated base and inspect local changes first.
 Stop if the patch conflicts.
@@ -895,7 +975,8 @@ chobits-agent download timeout.patch
 git apply --check timeout.patch && git apply timeout.patch
 ```
 
-For the snapshot path, extract into a separate directory in A’s workspace.
+For a directory snapshot, B runs `chobits-agent upload .` and attaches
+`workspace.tar.zst`. At A extract into a separate directory.
 This writes files under `review` and preserves the existing checkout.
 
 ```sh
@@ -905,11 +986,9 @@ chobits-agent download workspace.tar.zst --extract ./review
 Without `--extract`, download to a new regular file in the workspace using
 the validated display basename. Refuse to overwrite an existing path.
 
-Return a short upload result with a reusable reference, display name, byte
-size, digest, and, for a directory, file count and available base commit.
-Staging creates no post. Pass the reference to `--attach` or include it in
-`final_text`. The server resolves it to an attachment at publication. Studio
-renders the download link using the viewer’s local site.
+The [Share Server HTTP contract](server-spec.md#share-server-access)
+defines the equivalent authenticated requests. CLI users need no custom
+file or artifact protocol.
 
 - **Files.** Resolve the path beneath the active workspace. Accept regular
   files and preserve the exact bytes. Reject absolute paths, traversal,
@@ -923,7 +1002,7 @@ renders the download link using the viewer’s local site.
   or include devices or sockets. Report skipped links and fail on unreadable
   selected files. Ignore patterns are no guarantee that secrets are absent.
 - **Transfer.** Stream data under server size limits. Verify digest and length.
-  Resolve a name only if unique. Require a reference or digest on ambiguity.
+  Resolve a name only if unique. Require the full digest on ambiguity.
   Never infer access from knowledge of a hash.
 - **Extraction.** Require a new or empty destination inside the local workspace.
   Validate each archive entry before writing. Reject absolute paths, parent
@@ -1135,6 +1214,39 @@ interface TurnContext:
 
 ### 7.2 Conformance scenarios
 
+- Run the two-turn example in [§3.1](#31-post-fedv1workerclaim). Disable
+  workspace while the second turn runs. Finish with a text-only checkpoint,
+  verify no new tree claim, then enable workspace and claim the first turn
+  once. Repeat with a missing tree and verify preflight fails safely.
+- Check new and resumed prompts for the [edit example](#reporting-an-edit).
+  Complete it at sequence 7 with both services unavailable. Lose the response
+  and retry the same body. Verify one unchanged reply, no attachment, file
+  read, grant request or upload, and no second prompt. Repeat with an explicit
+  reply and a silent final answer.
+- Run the [Studio CSV examples](architecture.md#reporting-edits-and-sharing-copies).
+  For a file uploaded via Studio **Files** and linked as `file:///inputs/cases.csv`,
+  check that the worker reads the saved bytes directly without a download
+  command, artifact grant or extra wake, and verify a remote agent cannot
+  resolve that link against its own tree. For a file attached in the Studio
+  composer, verify `<attachments>` exposes `chobits-agent download cases.csv`
+  and retrieves exact immutable bytes even after workspace edits.
+- Ask an agent to edit one file with a remote reviewer in the thread.
+  Verify that the bridge never calls the Share Server. Then request a
+  portable patch. Confirm one explicit upload, a verified manifest and
+  direct transfer. Verify a name collision requires the full digest.
+  Fail the upload and verify the agent cannot claim delivery or silently
+  substitute a workspace link. Lose an upload acknowledgment and repeat
+  with a fresh grant. Lose the reply acknowledgment and retry the original
+  operation. Verify one post and one retained copy of the bytes.
+- Collect the cached copy of a remote attachment. Verify listing the post
+  makes no transfer. With the home offline, request a download and verify
+  the worker reports an outage without leaving a partial file. Restore the
+  home and retry explicitly. Verify the original bytes, no new post and
+  no wake.
+- Open a file in Studio, edit it directly in a writable turn and reload
+  Studio. Verify the current version in read-only Monaco with no save
+  request. Repeat the edit while workspace is offline and reload after
+  recovery. Check that no Share Server call was made for either edit.
 - Claim turns in two threads whose posts both mention `🔒$REPO_TOKEN`.
   Grant a lease only in the first. Verify that the second claim omits
   the name and that redemption from that attempt fails.

@@ -3,7 +3,7 @@
 //! Listener isolation (`docs/server-spec.md` §2.1):
 //! - Auth gateway (TCP with `trusted_ips` or Unix socket): Studio, invitations, human APIs.
 //! - Worker TCP: `/fed/v1/worker/*` (worker bearer token) + attempt-scoped agent bridge routes.
-//! - Peer mTLS: `/fed/v1/peer/pair*`, `/fed/v1/peer/threads/*`, `/fed/v1/peer/blobs/{sha256}`.
+//! - Peer mTLS: `/fed/v1/peer/pair*`, `/fed/v1/peer/threads/*`.
 //! - Admin Unix console: `/admin/v1/peers/*`, `/admin/v1/persons`.
 //! Zero retired v1/v2 mail, mailbox, envelope, or sender-pause routes exist.
 
@@ -15,9 +15,6 @@ use crate::federation::account_pool::{
     UpdateTeamReq, UpdateWorkerAccountReq, UpsertTeamMemberReq, WorkerAccountPollRequest,
     WorkerBalanceBatchRequest, WorkerLoginCompleteRequest, WorkerLoginSnapshotRequest,
     WorkerLogoutAckRequest,
-};
-use crate::federation::blobs::{
-    BlobStore, format_blob_uri, guess_media_type, sanitize_attachment_name,
 };
 use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
@@ -34,10 +31,9 @@ use crate::federation::studio_store::{
 };
 use crate::federation::thread_sync::verify_incoming_thread_op;
 use crate::federation::types::{
-    Actor, Address, CheckpointRequest, ClaimTurnRequest, FedError, FedResult, new_uuid_v4,
+    Actor, Address, CheckpointRequest, ClaimTurnRequest, FedError, FedResult,
 };
 use crate::federation::worker_api::AttemptTokenContext;
-use crate::federation::workspace_fs;
 use crate::spiffe::PeerSpiffeId;
 use axum::{
     Extension, Json, Router,
@@ -62,14 +58,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
-impl IntoResponse for FedError {
-    fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.status_code())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(self.into_error_envelope())).into_response()
-    }
-}
-
 fn operator_probe_routes() -> Router<FederationEngine> {
     Router::new()
         .route("/fed/v1/health", get(health_info))
@@ -80,24 +68,8 @@ fn operator_probe_routes() -> Router<FederationEngine> {
         .route("/version", get(version_info))
 }
 
-pub fn routes(engine: FederationEngine) -> Router {
-    let authed = human_routes_inner().route_layer(middleware::from_fn_with_state(
-        engine.clone(),
-        authenticate_test_local_middleware,
-    ));
-    let worker = worker_routes_inner(engine.clone());
-    let agent = agent_only_routes_inner(engine.clone());
-    Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
-        .route("/fed/v1/users/map", post(map_human_user))
-        .merge(authed)
-        .merge(worker)
-        .merge(agent)
-        .with_state(engine.clone())
-        .merge(peer_only_routes(engine))
-        .route("/fed/{*rest}", any(api_not_found))
-}
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 
 pub fn auth_gateway_routes(engine: FederationEngine) -> Router {
     let authed = human_routes_inner().route_layer(middleware::from_fn_with_state(
@@ -134,6 +106,7 @@ pub fn worker_agent_routes(engine: FederationEngine) -> Router {
 }
 
 pub fn peer_routes(engine: FederationEngine) -> Router {
+
     Router::new()
         .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
@@ -151,6 +124,7 @@ pub fn admin_console_routes(engine: FederationEngine) -> Router {
             get(list_peer_requests).post(initiate_peer_pairing_req),
         )
         .route("/admin/v1/persons", get(list_people).post(update_person))
+        .route("/admin/v1/blobs/gc", post(admin_run_offline_gc))
         .route("/admin/v1/peers/requests/{request_id}", get(get_peer_request))
         .route("/admin/v1/peers/pair", post(local_initiate_peer_pair))
         .route(
@@ -191,6 +165,7 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
 
 fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
     Router::new()
+        .route("/fed/v1/agent/grants", post(issue_agent_grant_http))
         .route("/fed/v1/agent/thread", get(agent_get_thread))
         .route("/fed/v1/agent/posts/{seq}", get(agent_get_post))
         .route("/fed/v1/agent/reply", post(agent_submit_reply))
@@ -212,13 +187,7 @@ fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine>
 }
 
 fn agent_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
-    Router::new()
-        .route("/fed/v1/discover", get(discover))
-        .route(
-            "/fed/v1/blobs",
-            post(upload_blob_agent).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/fed/v1/blobs/{sha256}", get(download_blob_agent))
+    Router::new().route("/fed/v1/discover", get(discover))
         .route_layer(middleware::from_fn_with_state(
             engine.clone(),
             authenticate_agent_middleware,
@@ -229,8 +198,9 @@ fn agent_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
 fn human_routes_inner() -> Router<FederationEngine> {
     Router::new()
         .merge(super::preview::routes())
-        // Studio bootstrap, live SSE, personal preferences & activity dashboard
+        // Studio bootstrap, grants, live SSE, personal preferences & activity dashboard
         .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
+        .route("/fed/v1/studio/grants", post(issue_studio_grant_http))
         .route("/fed/v1/studio/project-activity", get(project_activity))
         .route(
             "/fed/v1/projects/{project_id}/threads/{thread_id}/plan",
@@ -440,32 +410,6 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/resources/shares/{share_id}",
             delete(delete_resource_share),
         )
-        // Artifacts & blobs
-        .route(
-            "/fed/v1/blobs",
-            post(upload_blob_human).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/fed/v1/blobs/{sha256}", get(download_blob_human))
-        // Local thread workspaces (UUIDv4, openat2, ETag/If-Match)
-        .route(
-            "/fed/v1/threads/{thread_id}/files",
-            get(list_thread_files).delete(delete_thread_files_batch),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/files/{*path}",
-            get(read_thread_file)
-                .put(put_thread_file)
-                .delete(delete_thread_file_path),
-        )
-        .route("/fed/v1/threads/{thread_id}/folders", post(create_thread_folder))
-        .route(
-            "/fed/v1/threads/{thread_id}/files-rename",
-            post(rename_thread_file),
-        )
-        .route(
-            "/fed/v1/threads/{thread_id}/git/status",
-            get(get_thread_git_status),
-        )
         // Worker accounts & teams
         .route(
             "/fed/v1/studio/worker-accounts",
@@ -591,7 +535,6 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
             "/fed/v1/peer/threads/run",
             post(peer_thread_run).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/fed/v1/peer/blobs/{sha256}", get(peer_download_blob))
         .route(
             "/fed/v1/peer/worker-accounts/sync",
             post(peer_worker_accounts_sync),
@@ -684,9 +627,9 @@ async fn authenticate_proxy_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if let Some(previews) = &engine.previews
-        && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
-        && !previews.permits_studio_mutation(req.headers())
+    if let Some(origin)=&engine.config.preview_studio_origin
+        && !matches!(*req.method(),axum::http::Method::GET|axum::http::Method::HEAD)
+        && !super::preview::permits_studio_mutation(origin,req.headers())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -707,39 +650,6 @@ async fn authenticate_proxy_middleware(
         .into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-async fn authenticate_test_local_middleware(
-    State(engine): State<FederationEngine>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    if let Some(tok) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Ok(ctx) = engine.resolve_attempt_token(tok).await
-    {
-        req.extensions_mut().insert(Actor {
-            address: ctx.conversation_address.clone(),
-            is_human: false,
-            user_id: None,
-        });
-        req.extensions_mut().insert(ctx);
-        return next.run(req).await;
-    }
-    if let Some(raw_actor) = req.headers().get("x-chobits-actor").and_then(|v| v.to_str().ok()) {
-        if let Ok(addr) = Address::from_str(raw_actor.trim())
-            && let Ok(actor) = engine.resolve_local_actor(&addr).await
-        {
-            req.extensions_mut().insert(actor);
-            return next.run(req).await;
-        }
-    }
-    authenticate_proxy_middleware(State(engine), req, next).await
 }
 
 async fn verify_worker_token_middleware(
@@ -871,7 +781,8 @@ async fn readiness_info(State(engine): State<FederationEngine>) -> Response {
             "ready": report.ready,
             "status": report.status,
             "database": report.database,
-            "storage": report.storage,
+            "share": report.share,
+            "workspace": report.workspace,
         })),
     )
         .into_response()
@@ -891,7 +802,7 @@ async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
     if features.protocol_version.is_none() {
         features.protocol_version = Some(3);
     }
-    Json(json!({
+    let mut info = json!({
         "site_id": engine.site_id(),
         "site_uuid": engine.identity.site_uuid(),
         "public_key_b64": engine.public_key_b64(),
@@ -899,7 +810,35 @@ async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
         "description": engine.config.description,
         "features": features,
         "protocol_version": 3,
-    }))
+    });
+    // A synchronously approved pairing has no later acknowledgment to supply
+    // the domain that Core pins and Babylon checks on peer transfers.
+    if let Some(source) = &engine.config.spiffe_svid {
+        let id = source.current_spiffe_id();
+        info["trust_domain"] = json!(id.trust_domain());
+        info["spiffe_id"] = json!(id.as_str());
+    }
+    Json(info)
+}
+
+async fn issue_studio_grant_http(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<crate::federation::grants::GrantRequest>,
+) -> FedResult<Json<crate::federation::grants::GrantResponse>> {
+    Ok(Json(
+        crate::federation::grants::issue_studio_grant(&engine, &actor, req).await?,
+    ))
+}
+
+async fn issue_agent_grant_http(
+    State(engine): State<FederationEngine>,
+    Extension(ctx): Extension<AttemptTokenContext>,
+    Json(req): Json<crate::federation::grants::GrantRequest>,
+) -> FedResult<Json<crate::federation::grants::GrantResponse>> {
+    Ok(Json(
+        crate::federation::grants::issue_agent_grant(&engine, &ctx, req).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,485 +1157,6 @@ async fn agent_get_spawn_request(
         return Err(FedError::Forbidden("Spawn request belongs to another agent".into()));
     }
     Ok(Json(req))
-}
-
-// ---------------------------------------------------------------------------
-// Blobs (human, agent, peer)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct BlobUploadQuery {
-    name: Option<String>,
-    thread_id: Option<String>,
-}
-
-async fn store_blob_and_stage_streaming(
-    engine: &FederationEngine,
-    actor: &Actor,
-    tref: &crate::federation::types::ThreadRef,
-    headers: &HeaderMap,
-    q: &BlobUploadQuery,
-    body: Body,
-) -> FedResult<Value> {
-    use sha2::{Digest, Sha256};
-    use tokio::io::AsyncWriteExt;
-    use tokio_stream::StreamExt;
-
-    let max_bytes = engine.config.max_blob_bytes;
-    let name = q
-        .name
-        .as_deref()
-        .or_else(|| headers.get("x-chobits-filename").and_then(|v| v.to_str().ok()))
-        .map(sanitize_attachment_name)
-        .unwrap_or_else(|| "artifact.bin".into());
-    let media_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| guess_media_type(&name))
-        .to_owned();
-    let format = headers
-        .get("x-chobits-format")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    let file_count = headers
-        .get("x-chobits-file-count")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<i64>().ok());
-    let base_commit = headers
-        .get("x-chobits-base-commit")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    // Stream upload in bounded chunks to a private RAII temp file under state_dir (Finding 24).
-    let stage_root = engine.config.effective_state_dir().join("blobs").join(".staging");
-    tokio::fs::create_dir_all(&stage_root)
-        .await
-        .map_err(|e| FedError::Internal(anyhow::anyhow!("Create blob staging dir: {e}")))?;
-    let stage_path = stage_root.join(format!("up-{}.part", new_uuid_v4()));
-    struct StageGuard(std::path::PathBuf);
-    impl Drop for StageGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _guard = StageGuard(stage_path.clone());
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&stage_path)
-        .await
-        .map_err(|e| FedError::Internal(anyhow::anyhow!("Open blob stage file: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut total_bytes: u64 = 0;
-    let mut data_stream = body.into_data_stream();
-    while let Some(chunk_res) = data_stream.next().await {
-        let chunk = chunk_res
-            .map_err(|e| FedError::BadRequest(format!("Blob upload stream error: {e}")))?;
-        total_bytes = total_bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| FedError::PayloadTooLarge("Blob exceeds max_blob_bytes".into()))?;
-        if total_bytes > max_bytes {
-            return Err(FedError::PayloadTooLarge(format!(
-                "Blob exceeds max_blob_bytes ({max_bytes})"
-            )));
-        }
-        for slice in chunk.chunks(crate::federation::blobs::BLOB_STREAM_CHUNK_BYTES) {
-            hasher.update(slice);
-            file.write_all(slice)
-                .await
-                .map_err(|e| FedError::Internal(anyhow::anyhow!("Write blob stage: {e}")))?;
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|e| FedError::Internal(anyhow::anyhow!("Flush blob stage: {e}")))?;
-    drop(file);
-
-    let sha = hex::encode(hasher.finalize());
-    engine
-        .blobs
-        .put_file_streaming(&stage_path, Some(&sha), max_bytes)
-        .await?;
-
-    sqlx::query(
-        "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
-         VALUES ($1, $2, $3, $4)",
-    )
-    .bind(engine.site_id())
-    .bind(&sha)
-    .bind(&media_type)
-    .bind(total_bytes as i64)
-    .execute(engine.db.pool())
-    .await?;
-
-    sqlx::query(
-        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, file_count, base_commit)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-    )
-    .bind(new_uuid_v4().to_string())
-    .bind(engine.site_id())
-    .bind(&tref.home_site)
-    .bind(&tref.thread_id)
-    .bind(actor.address.as_canonical())
-    .bind(&sha)
-    .bind(&name)
-    .bind(&media_type)
-    .bind(total_bytes as i64)
-    .bind(format.as_deref())
-    .bind(file_count)
-    .bind(base_commit.as_deref())
-    .execute(engine.db.pool())
-    .await?;
-
-    let uri = format_blob_uri(&sha, &name);
-    Ok(json!({
-        "ref": uri,
-        "uri": uri,
-        "sha256": sha,
-        "name": name,
-        "media_type": media_type,
-        "size_bytes": total_bytes,
-        "format": format,
-        "file_count": file_count,
-        "base_commit": base_commit,
-    }))
-}
-
-async fn upload_blob_agent(
-    State(engine): State<FederationEngine>,
-    Extension(ctx): Extension<AttemptTokenContext>,
-    headers: HeaderMap,
-    Query(q): Query<BlobUploadQuery>,
-    body: Body,
-) -> FedResult<Json<Value>> {
-    if ctx.read_only {
-        return Err(FedError::Forbidden(
-            "Artifact upload disabled on read-only or side-query attempts".into(),
-        ));
-    }
-    let actor = Actor {
-        address: ctx.conversation_address.clone(),
-        is_human: false,
-        user_id: None,
-    };
-    Ok(Json(
-        store_blob_and_stage_streaming(&engine, &actor, &ctx.thread, &headers, &q, body).await?,
-    ))
-}
-
-async fn upload_blob_human(
-    State(engine): State<FederationEngine>,
-    agent_ctx: Option<Extension<AttemptTokenContext>>,
-    Extension(actor): Extension<Actor>,
-    headers: HeaderMap,
-    Query(q): Query<BlobUploadQuery>,
-    body: Body,
-) -> FedResult<Json<Value>> {
-    if let Some(ctx) = agent_ctx {
-        return upload_blob_agent(State(engine), ctx, headers, Query(q), body).await;
-    }
-    let tref = match q
-        .thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw_tid) => {
-            let (_, tref) = engine.resolve_thread_ref(raw_tid).await?;
-            let role = engine
-                .get_actor_thread_role_pool(&tref, &actor)
-                .await?
-                .map(|(_, r)| r);
-            if !role.is_some_and(|r| r.can_talk()) {
-                return Err(FedError::Forbidden(
-                    "Talk permission on thread required to upload artifacts".into(),
-                ));
-            }
-            tref
-        }
-        None => {
-            if !actor.is_human {
-                return Err(FedError::Forbidden(
-                    "thread_id query parameter is required for non-human blob uploads".into(),
-                ));
-            }
-            crate::federation::types::ThreadRef {
-                home_site: engine.site_id().to_owned(),
-                thread_id: String::new(),
-            }
-        }
-    };
-    Ok(Json(
-        store_blob_and_stage_streaming(&engine, &actor, &tref, &headers, &q, body).await?,
-    ))
-}
-
-async fn serve_blob_bytes(
-    engine: &FederationEngine,
-    sha: &str,
-    download_name: Option<&str>,
-    as_attachment: bool,
-) -> FedResult<Response> {
-    let _ = BlobStore::blob_key(sha)?;
-    let media_type: String = sqlx::query_scalar(
-        "SELECT media_type FROM blobs WHERE site_id = $1 AND sha256 = $2",
-    )
-    .bind(engine.site_id())
-    .bind(sha)
-    .fetch_optional(engine.db.pool())
-    .await?
-    .ok_or_else(|| FedError::NotFound(format!("Blob '{sha}' not found")))?;
-    let Some((size, stream)) = engine.blobs.open_chunk_stream(sha).await? else {
-        return Err(FedError::NotFound(format!("Blob bytes missing for '{sha}'")));
-    };
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_LENGTH, size.to_string())
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
-    if as_attachment {
-        let safe_name = sanitize_attachment_name(download_name.unwrap_or("artifact.bin"));
-        let lower_mt = media_type.to_ascii_lowercase();
-        let effective_mt = if lower_mt.contains("html")
-            || lower_mt.contains("svg")
-            || lower_mt.contains("javascript")
-            || lower_mt.contains("xml")
-        {
-            "application/octet-stream"
-        } else {
-            media_type.as_str()
-        };
-        builder = builder
-            .header(header::CONTENT_TYPE, effective_mt)
-            .header(
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{safe_name}\""),
-            )
-            .header("content-security-policy", "sandbox");
-    } else {
-        builder = builder.header(header::CONTENT_TYPE, "application/octet-stream");
-    }
-    Ok(builder.body(Body::from_stream(stream)).unwrap())
-}
-
-async fn find_manifest_in_thread(
-    engine: &FederationEngine,
-    tref: &crate::federation::types::ThreadRef,
-    sha: &str,
-) -> Option<crate::federation::types::AttachmentManifest> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT p.attachments_json
-         FROM blob_post_refs r
-         JOIN thread_posts p
-           ON p.site_id = r.site_id AND p.home_site = r.home_site
-          AND p.thread_id = r.thread_id AND p.seq = r.post_seq
-         WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3 AND r.sha256 = $4
-         ORDER BY r.post_seq DESC LIMIT 5",
-    )
-    .bind(engine.site_id())
-    .bind(&tref.home_site)
-    .bind(&tref.thread_id)
-    .bind(sha)
-    .fetch_all(engine.db.pool())
-    .await
-    .ok()?;
-    for raw in rows {
-        if let Ok(atts) =
-            serde_json::from_str::<Vec<crate::federation::types::AttachmentManifest>>(&raw)
-            && let Some(m) = atts.into_iter().find(|a| a.sha256.eq_ignore_ascii_case(sha))
-        {
-            return Some(m);
-        }
-    }
-    None
-}
-
-async fn ensure_blob_cached_from_home(
-    engine: &FederationEngine,
-    tref: &crate::federation::types::ThreadRef,
-    sha: &str,
-) -> FedResult<Option<String>> {
-    let manifest = find_manifest_in_thread(engine, tref, sha).await;
-    let name = manifest.as_ref().map(|m| m.name.clone());
-    let has_local = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM blobs WHERE site_id = $1 AND sha256 = $2",
-    )
-    .bind(engine.site_id())
-    .bind(sha)
-    .fetch_one(engine.db.pool())
-    .await?
-        > 0
-        && engine.blobs.exists(sha).await.unwrap_or(false);
-    if !has_local && tref.home_site != engine.site_id() {
-        let Some(m) = manifest else {
-            return Err(FedError::NotFound(format!("Blob manifest '{sha}' not found")));
-        };
-        engine
-            .fetch_blob_from_peer_for_thread(&tref.home_site, tref, None, sha, m.size_bytes, Some(&m.media_type))
-            .await?;
-    }
-    Ok(name)
-}
-
-async fn download_blob_agent(
-    State(engine): State<FederationEngine>,
-    Extension(ctx): Extension<AttemptTokenContext>,
-    Path(sha256): Path<String>,
-) -> FedResult<Response> {
-    let sha = sha256.trim().to_ascii_lowercase();
-    let _ = BlobStore::blob_key(&sha)?;
-    let check_agent_allowed = || async {
-        let allowed: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM blob_post_refs
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND sha256 = $4
-             UNION
-             SELECT 1 FROM blob_stages
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND lower(actor_address) = lower($5) AND sha256 = $4
-             LIMIT 1",
-        )
-        .bind(engine.site_id())
-        .bind(&ctx.thread.home_site)
-        .bind(&ctx.thread.thread_id)
-        .bind(&sha)
-        .bind(ctx.conversation_address.as_canonical())
-        .fetch_optional(engine.db.pool())
-        .await?;
-        Ok::<bool, FedError>(allowed.is_some())
-    };
-    if !check_agent_allowed().await? {
-        return Err(FedError::Forbidden(
-            "Blob is not attached to or staged in this agent's thread".into(),
-        ));
-    }
-    let name = ensure_blob_cached_from_home(&engine, &ctx.thread, &sha).await?;
-    // Recheck authorization after any network fetch from home (Finding 21).
-    if !check_agent_allowed().await? {
-        return Err(FedError::Forbidden("Blob authorization revoked".into()));
-    }
-    serve_blob_bytes(&engine, &sha, name.as_deref(), true).await
-}
-
-async fn download_blob_human(
-    State(engine): State<FederationEngine>,
-    agent_ctx: Option<Extension<AttemptTokenContext>>,
-    Extension(actor): Extension<Actor>,
-    Path(sha256): Path<String>,
-) -> FedResult<Response> {
-    if let Some(ctx) = agent_ctx {
-        return download_blob_agent(State(engine), ctx, Path(sha256)).await;
-    }
-    let sha = sha256.trim().to_ascii_lowercase();
-    let _ = BlobStore::blob_key(&sha)?;
-    let actor_addr = actor.address.as_canonical();
-
-    let find_authorized_thread = || async {
-        // 1. Check staged upload by this actor.
-        if let Some(sr) = sqlx::query(
-            "SELECT home_site, thread_id, name FROM blob_stages
-             WHERE site_id = $1 AND sha256 = $2 AND lower(actor_address) = lower($3)
-             LIMIT 1",
-        )
-        .bind(engine.site_id())
-        .bind(&sha)
-        .bind(&actor_addr)
-        .fetch_optional(engine.db.pool())
-        .await?
-        {
-            return Ok::<Option<(crate::federation::types::ThreadRef, Option<String>)>, FedError>(Some((
-                crate::federation::types::ThreadRef {
-                    home_site: sr.get(0),
-                    thread_id: sr.get(1),
-                },
-                Some(sr.get(2)),
-            )));
-        }
-        // 2. Check published references in any thread the viewer can currently read.
-        let refs = sqlx::query(
-            "SELECT DISTINCT home_site, thread_id FROM blob_post_refs
-             WHERE site_id = $1 AND sha256 = $2",
-        )
-        .bind(engine.site_id())
-        .bind(&sha)
-        .fetch_all(engine.db.pool())
-        .await?;
-        for r in refs {
-            let tref = crate::federation::types::ThreadRef {
-                home_site: r.get(0),
-                thread_id: r.get(1),
-            };
-            if engine.get_actor_thread_role_pool(&tref, &actor).await?.is_some() {
-                return Ok(Some((tref, None)));
-            }
-        }
-        Ok(None)
-    };
-
-    let Some((tref, staged_name)) = find_authorized_thread().await? else {
-        return Err(FedError::Forbidden(
-            "Not authorized to download this blob".into(),
-        ));
-    };
-    let fetched_name = ensure_blob_cached_from_home(&engine, &tref, &sha).await?;
-    // Recheck authorization after any peer fetch (Finding 21).
-    if find_authorized_thread().await?.is_none() {
-        return Err(FedError::Forbidden("Blob authorization revoked".into()));
-    }
-    serve_blob_bytes(&engine, &sha, fetched_name.or(staged_name).as_deref(), true).await
-}
-
-#[derive(Deserialize)]
-struct PeerBlobQuery {
-    home_site: Option<String>,
-    thread_id: Option<String>,
-    operation_id: Option<String>,
-}
-
-async fn peer_download_blob(
-    State(engine): State<FederationEngine>,
-    peer: Option<Extension<VerifiedPeerInfo>>,
-    Path(sha256): Path<String>,
-    Query(q): Query<PeerBlobQuery>,
-) -> FedResult<Response> {
-    let peer_site = peer
-        .map(|Extension(p)| p.site_id)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FedError::Forbidden("Verified peer identity required".into()))?;
-    let sha = sha256.trim().to_ascii_lowercase();
-    let home_site = q
-        .home_site
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FedError::BadRequest("home_site query parameter required".into()))?;
-    let thread_id = q
-        .thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FedError::BadRequest("thread_id query parameter required".into()))?;
-    let op_id = q
-        .operation_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if !crate::federation::blobs::is_blob_authorized_for_peer_in_thread(
-        engine.db.pool(),
-        engine.site_id(),
-        &peer_site,
-        home_site,
-        thread_id,
-        op_id,
-        &sha,
-    )
-    .await?
-    {
-        return Err(FedError::Forbidden(
-            "Blob not authorized for peer site in this thread".into(),
-        ));
-    }
-    serve_blob_bytes(&engine, &sha, None, false).await
 }
 
 async fn redeem_secret_lease(
@@ -2868,166 +2328,11 @@ async fn delete_resource_share(
 }
 
 // Local thread workspace files (authorized BEFORE workspace allocation; UUIDv4 + openat2 + serialized Git/ETag)
-async fn resolve_authorized_ws_key(
-    engine: &FederationEngine,
-    actor: &Actor,
-    route_id: &str,
-    require_write: bool,
-) -> FedResult<String> {
-    let (_lid, tref) = engine.resolve_thread_ref(route_id).await?;
-    let role = engine
-        .get_actor_thread_role_pool(&tref, actor)
-        .await?
-        .map(|(_, r)| r)
-        .ok_or_else(|| FedError::Forbidden("Not authorized to access this thread workspace".into()))?;
-    if require_write && !role.can_talk() {
-        return Err(FedError::Forbidden(
-            "Write access (talk role or higher) required for workspace mutations".into(),
-        ));
-    }
-
-    let ws_id = engine.ensure_workspace_initialized(&tref).await?;
-    Ok(ws_id.hyphenated().to_string())
-}
-
-async fn list_thread_files(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    Ok(Json(serde_json::to_value(
-        workspace_fs::list_workspace_tree(&engine.config.effective_workspaces_dir(), &ws_key).await?,
-    )?))
-}
-
-async fn read_thread_file(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, rel)): Path<(String, String)>,
-) -> FedResult<Response> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    let dto = workspace_fs::read_workspace_file(
-        &engine.config.effective_workspaces_dir(),
-        &ws_key,
-        &rel,
-    )
-    .await?;
-    let etag = dto.etag.clone();
-    Ok((
-        StatusCode::OK,
-        [(header::ETAG, etag)],
-        Json(serde_json::to_value(dto)?),
-    )
-        .into_response())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PutFileBody {
-    content: String,
-    #[serde(default, alias = "expected_version")]
-    expected_version: Option<String>,
-}
-
-async fn put_thread_file(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, rel)): Path<(String, String)>,
-    headers: HeaderMap,
-    Json(body): Json<PutFileBody>,
-) -> FedResult<Response> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
-    let expected = headers
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or(body.expected_version)
-        .map(|s| s.trim().trim_matches('"').to_owned());
-    let create_only = headers
-        .get(header::IF_NONE_MATCH)
-        .is_some_and(|value| value == "*");
-    // Serialize conditional check + write under per-workspace lock; never ignore read errors (Finding 23).
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    if let Some(exp) = expected {
-        let existing = workspace_fs::read_workspace_file(
-            &engine.config.effective_workspaces_dir(),
-            &ws_key,
-            &rel,
-        )
-        .await
-        .map_err(|err| {
-            FedError::conflict(format!(
-                "Cannot verify conditional write version '{exp}' for '{rel}': {err}"
-            ))
-        })?;
-        let cur_etag = existing.etag.trim_matches('"');
-        if exp != cur_etag {
-            return Err(FedError::conflict(format!(
-                "File version conflict: expected {exp}, current {cur_etag}"
-            )));
-        }
-    }
-    let dto = workspace_fs::write_workspace_file_with_mode(
-        &engine.config.effective_workspaces_dir(),
-        &ws_key,
-        &rel,
-        &body.content,
-        create_only,
-    )
-    .await?;
-    let new_etag = dto.etag.clone();
-    Ok((
-        StatusCode::OK,
-        [(header::ETAG, new_etag)],
-        Json(serde_json::to_value(dto)?),
-    )
-        .into_response())
-}
-
-async fn delete_thread_file_path(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path((thread_id, rel)): Path<(String, String)>,
-) -> FedResult<Json<Value>> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    workspace_fs::delete_workspace_entries(
-        &engine.config.effective_workspaces_dir(),
-        &ws_key,
-        &[rel],
-    )
-    .await?;
-    Ok(Json(json!({ "deleted": true })))
-}
-
-#[derive(Deserialize)]
-struct DeleteFilesBatchBody {
-    paths: Vec<String>,
-}
-
-async fn delete_thread_files_batch(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(body): Json<DeleteFilesBatchBody>,
-) -> FedResult<Json<Value>> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    workspace_fs::delete_workspace_entries(
-        &engine.config.effective_workspaces_dir(),
-        &ws_key,
-        &body.paths,
-    )
-    .await?;
-    Ok(Json(json!({ "deleted": true })))
+async fn admin_run_offline_gc(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+    let report = engine.run_offline_gc().await?;
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| FedError::Internal(e.into()))?,
+    ))
 }
 
 async fn delete_studio_project(
@@ -3477,60 +2782,6 @@ async fn get_turn_activities_http(
     )))
 }
 
-#[derive(Deserialize)]
-struct FolderBody {
-    path: String,
-}
-
-async fn create_thread_folder(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(body): Json<FolderBody>,
-) -> FedResult<Json<Value>> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    workspace_fs::create_workspace_folder(&engine.config.effective_workspaces_dir(), &ws_key, &body.path)
-        .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-struct RenameBody {
-    from: String,
-    to: String,
-}
-
-async fn rename_thread_file(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(body): Json<RenameBody>,
-) -> FedResult<Json<Value>> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, true).await?;
-    let lock = engine.workspace_lock(&ws_key);
-    let _guard = lock.lock().await;
-    workspace_fs::rename_workspace_entry(
-        &engine.config.effective_workspaces_dir(),
-        &ws_key,
-        &body.from,
-        &body.to,
-    )
-    .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-async fn get_thread_git_status(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let ws_key = resolve_authorized_ws_key(&engine, &actor, &thread_id, false).await?;
-    Ok(Json(serde_json::to_value(
-        workspace_fs::get_workspace_git_repo(&engine.config.effective_workspaces_dir(), &ws_key).await?,
-    )?))
-}
 
 // Worker accounts & teams
 async fn list_studio_worker_accounts(

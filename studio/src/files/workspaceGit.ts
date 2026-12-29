@@ -104,7 +104,7 @@ function deriveSingleRepoStatus(
     if (from && !scopedFiles.has(from)) { pushChange(relPath, 'renamed', from); continue; }
     const headText = entry.headFiles[relPath];
     if (headText !== undefined) {
-      if (file.content !== headText) pushChange(relPath, 'modified');
+      if (file.contentLoaded === true && file.content !== headText) pushChange(relPath, 'modified');
     } else if (!entry.statusByPath) {
       pushChange(relPath, stagedSet.has(relPath) ? 'added' : 'untracked');
     }
@@ -251,7 +251,7 @@ export function buildWorkspaceListings(
     const fileName = segments.pop();
     if (!fileName) continue;
     ensureDir(registerChain(segments)).set(fileName, {
-      name: fileName, kind: 'file', size: utf8ByteLength(file.content), hidden: fileName.startsWith('.'), modified: null,
+      name: fileName, kind: 'file', size: file.sizeBytes ?? utf8ByteLength(file.content), hidden: fileName.startsWith('.'), modified: null,
     });
   }
 

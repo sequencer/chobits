@@ -21,7 +21,7 @@ export const MENTION_PARTS = [
 ];
 
 export const INLINE_MENTION_RE = new RegExp(['`(?<inlineCode>[^`]+)`', ...MENTION_PARTS].join('|'), 'g');
-export const FAST_SKIP_RE = /[@#~`$]|chobits-/;
+export const FAST_SKIP_RE = /[@#~`$]|chobits-(?:thread|secret):\/\/|file:\/\/\//;
 export const EMPTY_IDENTITIES: readonly Identity[] = [];
 
 const bareMentionCache = new WeakMap<readonly Identity[], Map<string, Identity | null>>();

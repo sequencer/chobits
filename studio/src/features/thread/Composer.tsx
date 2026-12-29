@@ -1,6 +1,6 @@
 import {
   memo, useCallback, useEffect, useMemo, useRef, useState,
-  type KeyboardEvent, type ReactNode,
+  type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode,
 } from 'react';
 import {
   Button, DismissibleTag, InlineNotification, Layer,
@@ -8,29 +8,32 @@ import {
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastOperationalTag as OperationalTag, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Add, At, Attachment as AttachmentIcon, Checkmark, Close, Flash,
-  Locked, NotificationOff, Quotes, Return, SendAlt, Upload, View,
+  Add, At, Attachment as AttachmentIcon, Close, Flash, FolderOpen,
+  Locked, NotificationOff, Quotes, Return, SendAlt, View,
 } from '@carbon/icons-react';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
-import { apiUploadBlob, apiUploadWorkspaceFile } from '../../api/httpClient';
+import { apiUploadBlob } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
-import { computeWakePlan } from '../../api/wakePlan';
+import { computeWakePlan, extractMentions, isAgentReadyToMention } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { focusNoScroll, useIsomorphicLayoutEffect } from '../../components/completionPopup';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
 import { SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
-import { useSliceT } from '../../i18n/index';
+import { formatSize } from '../../files/paths';
+import { useI18n, useSliceT } from '../../i18n/index';
+import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
   formatMentionHandle, formatVisibleAddress, formatVisibleName,
   prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
-import { isAgentReadyToMention, extractMentions } from '../../api/wakePlan';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { getThreadMaxPostSeq } from '../../lib/threadSummaryController';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
+import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
 import '../../styles/carbon-tooltip.scss';
 import './thread.scss';
@@ -65,7 +68,9 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     };
   }, shallowEqual);
   const actions = useStudioActions();
+  const { locale } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
+  const tStore = useSliceT(STORE_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
   const checkoutPending = useStudioSelector((s) => s.workspaceLoad?.[thread.id]?.pending);
 
@@ -75,10 +80,12 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const ghostRef = useRef<GhostWordCompletionBinding | null>(null);
   const sizeStateRef = useRef({ height: -1, val: '' });
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [attachOpen, setAttachOpen] = useState(false);
+  const [wsLinkOpen, setWsLinkOpen] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const attachDeviceInputRef = useRef<HTMLInputElement | null>(null);
   const [silentMode, setSilentMode] = useState(false);
 
   const isChainMode = threadFocusSeq !== null;
@@ -88,7 +95,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const slashWizardRef = useRef<{ closeReset: () => void } | null>(null);
   const onCaretRestored = useCallback(() => { ghostRef.current?.handleSelect(); }, []);
   const beforeOpenWizard = (other: { closeReset: () => void } | null) => {
-    other?.closeReset(); ghostRef.current?.clearGhost(); setAttachOpen(false); setPreviewOpen(false);
+    other?.closeReset(); ghostRef.current?.clearGhost(); setWsLinkOpen(false); setPreviewOpen(false);
   };
   const sharedWizardOpts = { text: draft, onChangeText: setDraft, textareaRef, anchorContainerRef: capsuleRef, placement: 'above-container' as const, active: canTalk && !isChainMode, onCaretRestored };
 
@@ -97,7 +104,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
   const ghostCompletion = useGhostWordCompletion({
     text: draft, viewerScope: viewer, completionModel, textareaRef,
-    disabled: mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || attachOpen || previewOpen || isChainMode,
+    disabled: mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || wsLinkOpen || previewOpen || isChainMode,
     onApplyText: setDraft,
     interceptChange: (value, cursor) => mentionWizard.interceptTextareaChange(value, cursor) || slashWizard.interceptTextareaChange(value, cursor),
   });
@@ -117,7 +124,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const slashOpen = slashWizard.isOpen;
   const closeSlash = slashWizard.closeReset;
 
-  // Resize without rewriting the value or moving the native selection.
   useIsomorphicLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -144,18 +150,16 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   }, [hasReplyTarget, replySeq, replyQuoteText, pendingQuotes.length, canTalk]);
 
   useEffect(() => {
-    if (!attachOpen && !mentionOpen && !slashOpen) return undefined;
+    if (!wsLinkOpen && !mentionOpen && !slashOpen) return undefined;
     const onDocMouseDown = (e: MouseEvent) => {
       if (capsuleRef.current && !capsuleRef.current.contains(e.target as Node)) {
-        setAttachOpen(false); closeMention(); closeSlash();
+        setWsLinkOpen(false); closeMention(); closeSlash();
       }
     };
     document.addEventListener('mousedown', onDocMouseDown);
     return () => document.removeEventListener('mousedown', onDocMouseDown);
-  }, [attachOpen, mentionOpen, closeMention, slashOpen, closeSlash]);
+  }, [wsLinkOpen, mentionOpen, closeMention, slashOpen, closeSlash]);
 
-  // Keep .gl-scroll bottom clearance synced with real docked composer height so
-  // growing multiline drafts, whisper bars, or reply headers never cover bottom posts.
   useEffect(() => {
     const inner = composerInnerRef.current;
     const center = centerContainerRef.current ?? inner?.closest<HTMLElement>('.gl-center') ?? null;
@@ -188,7 +192,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
   useEffect(() => {
     if (!isChainMode) return undefined;
-    closeMention(); closeSlash(); setAttachOpen(false);
+    closeMention(); closeSlash(); setWsLinkOpen(false);
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (!event.defaultPrevented && event.key === 'Escape') { event.preventDefault(); actions.setThreadFocusSeq(null); }
     };
@@ -201,7 +205,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     if (replySeq == null) return null;
     const direct = thread.items[replySeq - 1];
     if (direct?.type === 'post' && direct.seq === replySeq) return direct;
-    // Paged and mixed activity histories need not have dense sequence numbers.
     for (let i = thread.items.length - 1; i >= 0; i--) {
       const item = thread.items[i]!;
       if (item.type === 'post' && item.seq === replySeq) return item;
@@ -209,7 +212,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     return null;
   }, [thread.items, replySeq]);
 
-  const attachedPathSet = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const replyPingEnabled = Boolean(replyTarget && replyTarget.author !== viewer && (replyTarget.pingAuthor ?? true) && !silentMode);
 
   const { whisperAgents, whisperHumans } = useMemo(() => {
@@ -294,39 +296,75 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const replySnippet = extractPlainSnippet(replySnippetSource, 78);
   const formatQuoteItemBlock = (q: ComposerQuoteItem) => formatStructuredQuoteBlock(q, ({ author, seq }) => t('quoteBlockHeader', { author, seq }));
 
-  const handleAttachWorkspaceFile = async (wf: WorkspaceFile) => {
-    if (uploadingFiles) return;
-    setAttachOpen(false);
-    const existing = attachments.find((a) => a.path === wf.path);
-    if (existing) {
-      actions.removeComposerAttachment(thread.id, existing.uri);
-      return;
-    }
+  /** Insert a live `file:///<relative-path>` workspace link into the draft (zero copy / zero Share Server call). */
+  const handleInsertWorkspaceLink = (wf: WorkspaceFile) => {
+    setWsLinkOpen(false);
+    actions.insertTextIntoComposer(thread.id, `${formatWorkspaceLink(wf.path)} `);
+  };
+
+  /** Stage device files as immutable thread attachments on the Share Server (`POST /fed/v1/blobs`). */
+  const handleAttachDeviceFiles = async (files: readonly File[] | FileList | null) => {
+    const list = files ? Array.from(files) : [];
+    if (uploadingFiles || list.length === 0) return;
+    setWsLinkOpen(false);
     setUploadError(null);
+    setFailedAttachFiles([]);
     setUploadingFiles(true);
+    const failed: File[] = [];
+    let firstErr: unknown = null;
     try {
-      actions.addComposerAttachment(thread.id, await apiUploadWorkspaceFile(thread.id, wf.path));
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : String(err));
+      for (const file of list) {
+        try {
+          const uploaded = await apiUploadBlob(file, thread.id);
+          actions.addComposerAttachment(thread.id, uploaded);
+        } catch (err) {
+          if (!firstErr) firstErr = err;
+          failed.push(file);
+        }
+      }
+      if (failed.length > 0 && firstErr) {
+        setFailedAttachFiles(failed);
+        setUploadError(formatServiceErrorMessage(firstErr, locale));
+      }
     } finally {
       setUploadingFiles(false);
+      if (attachDeviceInputRef.current) attachDeviceInputRef.current.value = '';
     }
   };
 
-  const handleUploadLocalFiles = async (fileList: FileList | null) => {
-    if (uploadingFiles || !fileList || fileList.length === 0) return;
-    setUploadError(null);
-    setUploadingFiles(true);
-    try {
-      for (const file of Array.from(fileList)) {
-        const uploaded = await apiUploadBlob(file, thread.id);
-        actions.addComposerAttachment(thread.id, uploaded);
+  const handleCapsuleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!dragActive) setDragActive(true);
+  };
+
+  const handleCapsuleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false);
+  };
+
+  const handleCapsuleDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDragActive(false);
+    if (!e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+    e.preventDefault();
+    void handleAttachDeviceFiles(e.dataTransfer.files);
+  };
+
+  const handleTextareaPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles: File[] = [];
+    if (e.clipboardData?.files?.length) {
+      pastedFiles.push(...Array.from(e.clipboardData.files));
+    } else if (e.clipboardData?.items?.length) {
+      for (const item of Array.from(e.clipboardData.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
       }
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setUploadingFiles(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void handleAttachDeviceFiles(pastedFiles);
     }
   };
 
@@ -336,7 +374,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     if (!canSubmit || uploadingFiles || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     if (!actions.submitPost(thread.id, { silent: forceSilent || silentMode })) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
-    setPreviewOpen(false); setAttachOpen(false);
+    setPreviewOpen(false); setWsLinkOpen(false);
     if (typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
         const scroller = scrollContainerRef.current;
@@ -352,7 +390,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     if (e.altKey && e.key === 'Enter') { e.preventDefault(); if (canSubmit) handleSubmit(true); else setSilentMode((v) => !v); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(false); return; }
     if (e.key === 'Escape') {
-      if (attachOpen) { e.preventDefault(); setAttachOpen(false); }
+      if (wsLinkOpen) { e.preventDefault(); setWsLinkOpen(false); }
       else if (replyTarget) { e.preventDefault(); actions.setReplyTarget(thread.id, null); }
       else if (pendingQuotes.length > 0) { e.preventDefault(); actions.clearComposerQuotes(thread.id); }
       else if (silentMode) { e.preventDefault(); setSilentMode(false); }
@@ -361,7 +399,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   };
 
   const toggleToolbarWizard = (which: 'mention' | 'slash') => {
-    setAttachOpen(false);
+    setWsLinkOpen(false);
     const [target, other] = which === 'mention' ? [mentionWizard, slashWizard] : [slashWizard, mentionWizard];
     other.closeReset();
     target.toggleAtCursor();
@@ -399,6 +437,8 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       : pendingQuotes.length > 1 ? t('composerPlaceholderQuotesMany', { count: pendingQuotes.length })
         : replyTarget ? t('composerPlaceholderReply', { name: formatVisibleName(replyTarget.author), seq: replyTarget.seq })
           : t('composerPlaceholderDirect', { iid: thread.iid });
+  const viewerSite = extractSiteFromAddress(viewer);
+
   return (
     <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}`}>
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
@@ -472,7 +512,13 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
           <div className="dl-row">
             <div className="dl-avatar-col"><Avatar address={viewer} size="sm" disablePopover /></div>
             <div className="dl-main-col">
-              <div ref={capsuleRef} className="sc-capsule">
+              <div
+                ref={capsuleRef}
+                className={`sc-capsule${dragActive ? ' is-drag-over' : ''}`}
+                onDragOver={handleCapsuleDragOver}
+                onDragLeave={handleCapsuleDragLeave}
+                onDrop={handleCapsuleDrop}
+              >
                 <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="reply-completion" />
                 <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="reply-slash" />
 
@@ -491,7 +537,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
                 {previewOpen && (
                   <div className="cb-composer-preview" role="region" aria-label={t('tabPreview')} tabIndex={0}>
-                    <MarkdownBody text={draft} attachments={attachments} mode="static" />
+                    <MarkdownBody text={draft} attachments={attachments} authorSite={viewerSite} localSite={viewerSite} mode="static" />
                   </div>
                 )}
                 <div className={`cb-composer-input-row${draft.includes('\n') ? ' is-multiline' : ''}`}>
@@ -503,7 +549,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                     <textarea
                       ref={attachTextareaRef} data-composer-input="true" rows={1} className="cb-composer-textarea"
                       aria-label={placeholderText} placeholder={`${placeholderText} ${t('composerShortcutHint')}`} value={draft}
-                      onChange={ghostCompletion.handleChange} onKeyDown={handleKeyDown}
+                      onChange={ghostCompletion.handleChange} onKeyDown={handleKeyDown} onPaste={handleTextareaPaste}
                       onFocus={() => { setPreviewOpen(false); ghostCompletion.handleFocus(); }}
                       onBlur={ghostCompletion.handleBlur} onSelect={ghostCompletion.handleSelect} onScroll={ghostCompletion.handleScroll}
                       onCompositionStart={ghostCompletion.handleCompositionStart} onCompositionEnd={ghostCompletion.handleCompositionEnd}
@@ -513,50 +559,49 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
                   <div className="cb-composer-tools">
                     <input
-                      ref={fileInputRef}
+                      ref={attachDeviceInputRef}
                       type="file"
                       multiple
                       hidden
                       aria-hidden="true"
-                      onChange={(e) => void handleUploadLocalFiles(e.target.files)}
+                      data-testid="composer-attach-copy-input"
+                      onChange={(e) => void handleAttachDeviceFiles(e.target.files)}
                     />
                     <IconButton kind={mentionWizard.isOpen ? 'tertiary' : 'ghost'} size="sm" label={t('btnMention')} onClick={() => toggleToolbarWizard('mention')}><At size={16} /></IconButton>
                     <IconButton kind={slashWizard.isOpen ? 'tertiary' : 'ghost'} size="sm" label={t('btnInsertSecret')} onClick={() => toggleToolbarWizard('slash')}><Locked size={16} /></IconButton>
                     <IconButton
-                      kind="ghost"
+                      kind={attachments.length > 0 ? 'tertiary' : 'ghost'}
                       size="sm"
                       disabled={uploadingFiles}
-                      label={uploadingFiles ? t('uploadingFile') : t('btnUploadFile')}
-                      onClick={() => fileInputRef.current?.click()}
+                      label={uploadingFiles ? t('uploadingFile') : t('btnAttachFile')}
+                      onClick={() => attachDeviceInputRef.current?.click()}
                     >
-                      <Upload size={16} />
+                      <AttachmentIcon size={16} />
                     </IconButton>
-                    {attachOpen ? (
-                      <Popover open align="top-end" onRequestClose={() => setAttachOpen(false)}>
-                        <IconButton kind="tertiary" size="sm" label={t('btnAttachWorkspaceFile')} onClick={() => { mentionWizard.closeReset(); setAttachOpen(false); }}>
-                          <AttachmentIcon size={16} />
+                    {wsLinkOpen ? (
+                      <Popover open align="top-end" onRequestClose={() => setWsLinkOpen(false)}>
+                        <IconButton kind="tertiary" size="sm" label={t('btnInsertWorkspaceLink')} onClick={() => { mentionWizard.closeReset(); setWsLinkOpen(false); }}>
+                          <FolderOpen size={16} />
                         </IconButton>
                         <PopoverContent>
                           <div className="cb-attach-popover-content">
+                            <div className="cb-attach-section-head">{t('insertWorkspaceLinkHeading')}</div>
                             {workspaceFiles.length === 0 ? (
                               <div className="cb-empty-hint">{t('noWorkspaceFiles')}</div>
                             ) : (
-                              workspaceFiles.map((wf) => {
-                                const attached = attachedPathSet.has(wf.path);
-                                return (
-                                  <button key={wf.path} type="button" className={`cb-attach-option${attached ? ' is-active' : ''}`} onClick={() => handleAttachWorkspaceFile(wf)}>
-                                    <code className="cb-attach-path mono">chobits-file://{wf.path}</code>
-                                    {attached && <Checkmark size={14} aria-hidden="true" />}
-                                  </button>
-                                );
-                              })
+                              workspaceFiles.map((wf) => (
+                                <button key={wf.path} type="button" className="cb-attach-option" onClick={() => handleInsertWorkspaceLink(wf)}>
+                                  <code className="cb-attach-path mono">{wf.path}</code>
+                                  {wf.sizeBytes !== undefined && <span className="cb-attach-size mono">{formatSize(wf.sizeBytes)}</span>}
+                                </button>
+                              ))
                             )}
                           </div>
                         </PopoverContent>
                       </Popover>
                     ) : (
-                      <IconButton kind={attachments.length > 0 ? 'tertiary' : 'ghost'} size="sm" label={t('btnAttachWorkspaceFile')} disabled={uploadingFiles} onClick={() => { mentionWizard.closeReset(); void actions.loadThreadWorkspace(thread.id, true); setAttachOpen(true); }}>
-                        <AttachmentIcon size={16} />
+                      <IconButton kind="ghost" size="sm" label={t('btnInsertWorkspaceLink')} disabled={uploadingFiles} onClick={() => { mentionWizard.closeReset(); void actions.loadThreadWorkspace(thread.id, true); setWsLinkOpen(true); }}>
+                        <FolderOpen size={16} />
                       </IconButton>
                     )}
                     <IconButton kind={previewOpen ? 'tertiary' : 'ghost'} size="sm" label={t('togglePreviewTitle')}
@@ -585,12 +630,24 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                   />
                 )}
                 {uploadError && (
-                  <InlineNotification
-                    kind="error"
-                    lowContrast
-                    title={t('uploadFileError', { error: uploadError })}
-                    onCloseButtonClick={() => setUploadError(null)}
-                  />
+                  <div className="cb-composer-upload-error" data-testid="composer-upload-error">
+                    <InlineNotification
+                      kind="error"
+                      lowContrast
+                      title={t('uploadFileError', { error: uploadError })}
+                      onCloseButtonClick={() => { setUploadError(null); setFailedAttachFiles([]); }}
+                    />
+                    {failedAttachFiles.length > 0 && (
+                      <Button
+                        kind="tertiary"
+                        size="sm"
+                        disabled={uploadingFiles}
+                        onClick={() => void handleAttachDeviceFiles(failedAttachFiles)}
+                      >
+                        {tStore('retryUploadBtn')}
+                      </Button>
+                    )}
+                  </div>
                 )}
               </div>
 

@@ -2,21 +2,14 @@
 
 pub mod admin_tui;
 pub mod cli;
-pub mod config;
 pub mod federation;
 pub mod predict;
-pub mod spiffe;
 pub mod worker;
 
-use anyhow::{Context, Result};
+pub use chobits_protocol::{config, init_logging, spiffe};
 
-pub fn init_logging(directives: &str) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_new(directives)
-        .context("Invalid log_filter or RUST_LOG directive")?;
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .try_init()
-        .map_err(|e| anyhow::anyhow!("Initializing tracing subscriber: {e}"))
-}
+#[cfg(test)]
+extern crate self as chobits;
+#[cfg(test)]
+#[path = "../tests/common/services.rs"]
+mod test_services;

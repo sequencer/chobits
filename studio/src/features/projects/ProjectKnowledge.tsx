@@ -5,7 +5,7 @@ import { useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useSliceT } from '../../i18n';
 import { PROJECT_KNOWLEDGE_MESSAGES } from '../../i18n/projectKnowledgeMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { resolveBlobHttpUrl } from '../../lib/blobUri';
+import { getBlobDownloadUrl } from '../../lib/blobUri';
 import { formatVisibleAddress } from '../../lib/identityPrettifier';
 import { formatLocalDate } from '../../lib/localTime';
 import { isRemoteThread } from '../../lib/studioRouter';
@@ -122,7 +122,7 @@ function ArtifactList({ artifacts }: { artifacts: ReturnType<typeof recentArtifa
   return (
     <ul className="cb-knowledge-artifacts">
       {artifacts.map(({ thread, post, file, index, agreement }) => {
-        const blobUrl = resolveBlobHttpUrl(file.uri);
+        const blobUrl = getBlobDownloadUrl(file.sha256);
         return (
           <li key={thread.id + ':' + post.seq + ':' + index}>
             <Attachment size={16} aria-hidden="true" />

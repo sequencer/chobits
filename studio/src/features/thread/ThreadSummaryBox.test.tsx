@@ -128,4 +128,41 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
       computeSummaryRefreshAnchor(settledUncovered, INITIAL_IDENTITIES, [pendingHold]),
     ).toBeNull();
   });
+
+  it('resolves workspace links in summary strictly from committed summaryAuthor and keeps remote/unknown authors inert', () => {
+    const base = INITIAL_THREADS[0]!;
+    const renderSummary = (summaryAuthor: string | null) =>
+      renderToStaticMarkup(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
+            <ThreadSummaryBox
+              thread={{
+                ...base,
+                summaryAgent: 'codex@laptop',
+                summaryAuthor,
+                summary: 'Inspect file:///src/lib.rs next.',
+              }}
+            />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+
+    // Same-site committed author -> actionable button (never a navigable file: href).
+    const sameSiteHtml = renderSummary('alice@laptop');
+    expect(sameSiteHtml).toContain('src/lib.rs');
+    expect(sameSiteHtml).toContain('<button');
+    expect(sameSiteHtml).not.toContain('href="file:');
+
+    // Remote committed author -> inert text even though summaryAgent is local.
+    const remoteHtml = renderSummary('bob@idc');
+    expect(remoteHtml).toContain('src/lib.rs');
+    expect(remoteHtml).not.toContain('cb-workspace-link-btn');
+    expect(remoteHtml).not.toContain('href="file:');
+
+    // Unknown/null committed author -> fail closed as inert text (never guesses summaryAgent).
+    const unknownHtml = renderSummary(null);
+    expect(unknownHtml).toContain('src/lib.rs');
+    expect(unknownHtml).not.toContain('cb-workspace-link-btn');
+    expect(unknownHtml).not.toContain('href="file:');
+  });
 });

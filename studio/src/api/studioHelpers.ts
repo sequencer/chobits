@@ -5,7 +5,12 @@ import type {
   Thread, ThreadEventItem, ThreadInvitation, ThreadRunItem, ThreadTimelineItem,
 } from '../types/models';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
-import type { RelatedHoldWarningDetails } from './httpClient';
+import {
+  isShareUnavailableError,
+  isStageExpiredError,
+  isWorkspaceUnavailableError,
+  type RelatedHoldWarningDetails,
+} from './httpClient';
 import { isStaleRunUpdate } from './runStream';
 import { canonicalizeMentionsForWire } from '../lib/identityPrettifier';
 import { collectSecretLeaseIdsForText } from '../lib/secretLeaseTokens';
@@ -37,6 +42,20 @@ export const EXPIRY_DAYS: Partial<Record<ResourceSharePolicy, number>> = {
 
 export const nowTime = () => new Date().toISOString();
 export const errMessage = (err: unknown, fallback?: string) => (err instanceof Error ? err.message : fallback ?? String(err));
+
+export function formatServiceErrorMessage(err: unknown, locale: Locale, fallback?: string): string {
+  if (isWorkspaceUnavailableError(err)) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    return tStore(locale, msg.includes('disabled') ? 'workspaceDisabledError' : 'workspaceUnavailableError');
+  }
+  if (isShareUnavailableError(err)) {
+    return tStore(locale, 'shareUnavailableError');
+  }
+  if (isStageExpiredError(err)) {
+    return tStore(locale, 'stageExpiredError');
+  }
+  return errMessage(err, fallback);
+}
 export const defaultRightPanelOpen = () => !(typeof window !== 'undefined' && isMobileViewport(window.innerWidth));
 
 export function upsertById<T extends { id: string }>(list: readonly T[], item: T, prepend = false): T[] {

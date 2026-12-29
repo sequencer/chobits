@@ -8,7 +8,7 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleAddress, formatVisibleName, prettifyComposerChange, prettifyComposerText } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import { MarkdownBody } from '../../lib/markdownRenderer';
+import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
 import {
   AUTO_SUMMARY_SETTLE_MS, computeSummaryRefreshAnchor, hasActiveThreadTurn,
   isThreadSummaryRefreshing, resolveEffectiveSummaryAgent,
@@ -23,13 +23,15 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const actions = useStudioActions();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
-  const { identities, executionHolds, canTalk, canAdmin, getIdentity } = useStudioSelector((s) => {
+  const { viewer, identities, executionHolds, canTalk, canAdmin, getIdentity } = useStudioSelector((s) => {
     const access = s.getThreadAccess(thread);
     return {
+      viewer: s.viewer,
       identities: s.identities, executionHolds: s.executionHolds, getIdentity: s.getIdentity,
       canTalk: access.canTalk, canAdmin: access.canAdmin,
     };
   }, shallowEqual);
+  const localSite = getIdentity(viewer)?.site ?? extractSiteFromAddress(viewer);
 
   // Store selectors also run for unrelated interactions such as choosing a reply.
   const { mode: summaryMode, address: summaryAddr } = useMemo(
@@ -140,7 +142,13 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
         ) : !isCollapsed && (
           <div className="cb-summary-body">
             {thread.summary.trim() ? (
-              <MarkdownBody text={thread.summary} onOpenFile={(path) => actions.openAttachmentInEditor(thread.id, path)} onJumpSeq={(seq) => actions.openThread(thread.id, seq)} />
+              <MarkdownBody
+                text={thread.summary}
+                authorSite={thread.summaryAuthor ? (getIdentity(thread.summaryAuthor)?.site ?? extractSiteFromAddress(thread.summaryAuthor)) : null}
+                localSite={localSite}
+                onOpenFile={(path) => actions.openAttachmentInEditor(thread.id, path)}
+                onJumpSeq={(seq) => actions.openThread(thread.id, seq)}
+              />
             ) : (
               <span className="cb-summary-empty">{isTurnActive || isRefreshing ? t('summaryWaitingForTurn') : t('summaryAutoEmptyHint')}</span>
             )}

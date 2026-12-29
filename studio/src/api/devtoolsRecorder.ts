@@ -113,11 +113,22 @@ export function clearDevtoolsCapture(): void {
 }
 registerSessionCleanup(clearDevtoolsCapture);
 
+function sanitizeHeadersForDiagnostics(headers?: Record<string, string>): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'authorization') continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 export function recordHttpStart(input: RecordHttpStartInput): number {
+  const safeHeaders = sanitizeHeadersForDiagnostics(input.requestHeaders);
   const id = appendEntry((seqId, startedAtIso, timeShort) => ({
     id: seqId, kind: 'fetch', methodOrEvent: input.method.toUpperCase(), urlOrChannel: input.url,
     status: null, statusLabel: 'pending', ok: true, durationMs: null, sizeBytes: estimateBytes(input.requestBody),
-    startedAtIso, timeShort, requestHeaders: input.requestHeaders, requestBody: input.requestBody,
+    startedAtIso, timeShort, requestHeaders: safeHeaders, requestBody: input.requestBody,
   }));
   if (id >= 0) pendingHttpTimers.set(id, nowPerf());
   return id;

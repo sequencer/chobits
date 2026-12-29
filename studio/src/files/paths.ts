@@ -1,4 +1,4 @@
-/** Paths across POSIX (`/`), Windows (`C:\` / `\\server\share\`), and `chobits-file://` URIs. */
+/** Paths across POSIX (`/`), Windows (`C:\` / `\\server\share\`), and workspace-relative paths. */
 export const isWindows = (p: string): boolean => /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]/.test(p);
 export const isAbsolute = (p: string): boolean => p.startsWith('/') || isWindows(p);
 export const separator = (p: string): string => (isWindows(p) ? '\\' : '/');

@@ -10,14 +10,14 @@
 
 use crate::artifacts::{
     CHUNK_SIZE, DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_ENTRIES, Sha256Hasher,
-    extract_tar_zst_safe, format_blob_ref, package_directory_tar_zst, validate_rel_components,
-    validate_single_file, write_file_noreplace_in_workspace,
+    extract_tar_zst_safe, hash_file_streaming, package_directory_tar_zst, validate_rel_components,
+    validate_single_file_for_upload, write_file_noreplace_in_workspace,
 };
 use crate::checkpoint::SteerSecretSink;
 use crate::config::realpath_best_effort;
 use crate::prompt::{
-    ParticipantDirectory, extract_secret_lease_tokens, rewrite_blobs_for_cli,
-    rewrite_secrets_for_cli, unique_attachments, xml_escape, xml_escape_attr,
+    ParticipantDirectory, extract_secret_lease_tokens, rewrite_secrets_for_cli,
+    unique_attachments, xml_escape, xml_escape_attr,
 };
 use crate::runtime::TurnContext;
 use crate::types::{AttachmentManifest, ThreadRef};
@@ -51,11 +51,6 @@ const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_IDEMPOTENT_RETRIES: usize = 3;
 
-static HTTP_BLOB_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:https?://[^\s<>"'`]+)?/fed/v1/blobs/([0-9a-f]{64})"#)
-        .expect("HTTP_BLOB_URL_RE must compile")
-});
-
 static HTTP_SECRET_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"\$([A-Za-z_][A-Za-z0-9_]*)\s*\((?:https?://[^\s\)]+)?/fed/v1/secret-leases/([A-Za-z0-9_-]{16,128})\)"#,
@@ -69,10 +64,6 @@ fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn is_sha256_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn is_hex_prefix(s: &str) -> bool {
-    s.len() >= 6 && s.len() <= 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn format_bytes_human(size: u64) -> String {
@@ -186,21 +177,6 @@ impl ActiveAgentTurn {
                     .insert(clean_name.to_owned(), clean_tok.to_owned());
             }
         }
-    }
-
-    fn allowed_hashes_and_names(&self) -> (HashSet<String>, HashMap<String, String>) {
-        let mut allowed = HashSet::with_capacity(self.attachments.len());
-        let mut names = HashMap::with_capacity(self.attachments.len());
-        for a in &self.attachments {
-            let sha = a.sha256.trim().to_ascii_lowercase();
-            if is_sha256_lower(&sha) {
-                allowed.insert(sha.clone());
-                if !a.name.trim().is_empty() {
-                    names.insert(sha, a.name.clone());
-                }
-            }
-        }
-        (allowed, names)
     }
 }
 
@@ -618,6 +594,10 @@ fn status_reason(code: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
+        301 => "Moved Permanently",
+        302 => "Found",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -627,6 +607,8 @@ fn status_reason(code: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }
@@ -945,20 +927,24 @@ fn upstream_error_response(status: u16, body: &[u8], as_json: bool) -> BridgeRes
             .or_else(|| val.get("message").and_then(Value::as_str))
             .unwrap_or("Request failed")
             .to_owned();
+        let explicit_code = val
+            .pointer("/details/code")
+            .or_else(|| val.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if as_json {
             let mut out = Map::new();
-            let code = val
-                .pointer("/details/code")
-                .and_then(Value::as_str)
-                .unwrap_or(match status {
-                    400 => "bad_request",
-                    401 => "unauthorized",
-                    403 => "forbidden",
-                    404 => "not_found",
-                    409 => "conflict",
-                    413 => "payload_too_large",
-                    _ => "upstream_error",
-                });
+            let code = explicit_code.unwrap_or(match status {
+                400 => "bad_request",
+                401 => "unauthorized",
+                403 => "forbidden",
+                404 => "not_found",
+                409 => "conflict",
+                413 => "payload_too_large",
+                503 => "service_unavailable",
+                _ => "upstream_error",
+            });
             out.insert("code".into(), Value::String(code.to_owned()));
             out.insert("message".into(), Value::String(message));
             if let Some(details) = val.get("details").and_then(Value::as_object) {
@@ -970,7 +956,11 @@ fn upstream_error_response(status: u16, body: &[u8], as_json: bool) -> BridgeRes
             }
             return BridgeResponse::json(status, &Value::Object(out));
         }
-        return BridgeResponse::err(status, message);
+        let formatted = match explicit_code {
+            Some(code) if !message.contains(code) => format!("{code}: {message}"),
+            _ => message,
+        };
+        return BridgeResponse::err(status, formatted);
     }
     let text = String::from_utf8_lossy(body).trim().to_owned();
     let msg = if text.is_empty() {
@@ -978,7 +968,15 @@ fn upstream_error_response(status: u16, body: &[u8], as_json: bool) -> BridgeRes
     } else {
         text
     };
-    BridgeResponse::err_json_or_text(status, "upstream_error", msg, as_json)
+    let default_code = match status {
+        401 => "unauthorized",
+        403 => "forbidden",
+        409 => "conflict",
+        413 => "payload_too_large",
+        503 => "service_unavailable",
+        _ => "upstream_error",
+    };
+    BridgeResponse::err_json_or_text(status, default_code, msg, as_json)
 }
 
 fn fetch_json_upstream(
@@ -1074,26 +1072,8 @@ fn post_idempotent_upstream(
     ))
 }
 
-fn extract_sha_from_blob_uri(uri: &str) -> Option<String> {
-    if let Some(rest) = uri.strip_prefix("chobits-blob://sha256/") {
-        let sha = rest.split('/').next()?.trim().to_ascii_lowercase();
-        if is_sha256_lower(&sha) {
-            return Some(sha);
-        }
-    }
-    if let Some(caps) = HTTP_BLOB_URL_RE.captures(uri)
-        && let Some(sha) = caps.get(1).map(|m| m.as_str().to_ascii_lowercase())
-        && is_sha256_lower(&sha)
-    {
-        return Some(sha);
-    }
-    None
-}
-
 fn scrub_text_and_collect_secrets(
     raw: &str,
-    allowed_hashes: &HashSet<String>,
-    names_by_sha: &HashMap<String, String>,
     discovered_secrets: &mut Vec<(String, String)>,
     seen_secrets: &mut HashSet<(String, String)>,
 ) -> String {
@@ -1104,7 +1084,7 @@ fn scrub_text_and_collect_secrets(
     }
     let step1 = rewrite_secrets_for_cli(raw);
 
-    let step2 = HTTP_SECRET_URL_RE
+    HTTP_SECRET_URL_RE
         .replace_all(&step1, |caps: &regex::Captures<'_>| {
             let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -1115,24 +1095,6 @@ fn scrub_text_and_collect_secrets(
                 discovered_secrets.push((name.to_owned(), tok.to_owned()));
             }
             format!("${name}")
-        })
-        .into_owned();
-
-    let step3 = rewrite_blobs_for_cli(&step2, allowed_hashes, names_by_sha);
-
-    HTTP_BLOB_URL_RE
-        .replace_all(&step3, |caps: &regex::Captures<'_>| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            let sha = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            if !allowed_hashes.contains(sha) {
-                return full.to_owned();
-            }
-            let name = names_by_sha
-                .get(sha)
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("blob");
-            format!("{name} (sha256:{})", &sha[..12])
         })
         .into_owned()
 }
@@ -1170,32 +1132,6 @@ fn record_attachments_from_json(active: &mut ActiveAgentTurn, val: &Value) {
                 && is_sha256_lower(&m.sha256.trim().to_ascii_lowercase())
             {
                 active.merge_attachment(m);
-                continue;
-            }
-            if let Some(uri) = att.get("uri").and_then(Value::as_str)
-                && let Some(sha) = extract_sha_from_blob_uri(uri)
-            {
-                active.merge_attachment(AttachmentManifest {
-                    name: att
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("attachment.bin")
-                        .to_owned(),
-                    media_type: att
-                        .get("media_type")
-                        .or_else(|| att.get("kind"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("application/octet-stream")
-                        .to_owned(),
-                    size_bytes: att.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
-                    sha256: sha,
-                    format: att.get("format").and_then(Value::as_str).map(ToOwned::to_owned),
-                    file_count: att.get("file_count").and_then(Value::as_u64),
-                    base_commit: att
-                        .get("base_commit")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                });
             }
         }
     }
@@ -1203,19 +1139,11 @@ fn record_attachments_from_json(active: &mut ActiveAgentTurn, val: &Value) {
 
 fn scrub_post_body_in_place(
     post: &mut Value,
-    allowed_hashes: &HashSet<String>,
-    names_by_sha: &HashMap<String, String>,
     discovered_secrets: &mut Vec<(String, String)>,
     seen_secrets: &mut HashSet<(String, String)>,
 ) {
     if let Some(body) = post.get("body").and_then(Value::as_str).map(ToOwned::to_owned) {
-        let clean = scrub_text_and_collect_secrets(
-            &body,
-            allowed_hashes,
-            names_by_sha,
-            discovered_secrets,
-            seen_secrets,
-        );
+        let clean = scrub_text_and_collect_secrets(&body, discovered_secrets, seen_secrets);
         if let Some(obj) = post.as_object_mut() {
             obj.insert("body".into(), Value::String(clean));
         }
@@ -1253,15 +1181,12 @@ fn scrub_posts_and_roster(
     }
 
     let participants = ParticipantDirectory::from_addresses(addrs.iter().map(String::as_str));
-    let (allowed_hashes, names_by_sha) = active.allowed_hashes_and_names();
     let mut discovered_secrets = Vec::new();
     let mut seen_secrets = HashSet::new();
 
     if let Some(summary) = raw_json.get("summary").and_then(Value::as_str).map(ToOwned::to_owned) {
         let clean = scrub_text_and_collect_secrets(
             &summary,
-            &allowed_hashes,
-            &names_by_sha,
             &mut discovered_secrets,
             &mut seen_secrets,
         );
@@ -1275,34 +1200,16 @@ fn scrub_posts_and_roster(
         if let Some(arr) = raw_json.get_mut(key).and_then(Value::as_array_mut) {
             scrubbed_any_nested = true;
             for p in arr {
-                scrub_post_body_in_place(
-                    p,
-                    &allowed_hashes,
-                    &names_by_sha,
-                    &mut discovered_secrets,
-                    &mut seen_secrets,
-                );
+                scrub_post_body_in_place(p, &mut discovered_secrets, &mut seen_secrets);
             }
         }
     }
     if let Some(post) = raw_json.get_mut("post").filter(|v| v.is_object()) {
         scrubbed_any_nested = true;
-        scrub_post_body_in_place(
-            post,
-            &allowed_hashes,
-            &names_by_sha,
-            &mut discovered_secrets,
-            &mut seen_secrets,
-        );
+        scrub_post_body_in_place(post, &mut discovered_secrets, &mut seen_secrets);
     }
     if !scrubbed_any_nested {
-        scrub_post_body_in_place(
-            raw_json,
-            &allowed_hashes,
-            &names_by_sha,
-            &mut discovered_secrets,
-            &mut seen_secrets,
-        );
+        scrub_post_body_in_place(raw_json, &mut discovered_secrets, &mut seen_secrets);
     }
 
     if (!discovered_secrets.is_empty() || !active.attachments.is_empty())
@@ -1526,8 +1433,15 @@ fn format_post_xml(p: &Value, fallback_seq: u64, participants: &ParticipantDirec
             inner.push_str(&att_lines.join("\n"));
         }
     }
+    let site_attr = author
+        .trim()
+        .split_once('@')
+        .map(|(_, rest)| rest.split('~').next().unwrap_or(rest).trim())
+        .filter(|s| !s.is_empty())
+        .map(|site| format!(" site=\"{}\"", xml_escape_attr(site)))
+        .unwrap_or_default();
     format!(
-        "<post seq=\"{pseq}\" author=\"{}\"{reply_attr}{created_attr}{agreement_attr}{reviewer_attr}{fused_into_attr}{fused_sources_attr}>\n{inner}\n</post>",
+        "<post seq=\"{pseq}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{agreement_attr}{reviewer_attr}{fused_into_attr}{fused_sources_attr}>\n{inner}\n</post>",
         xml_escape_attr(participants.short(author)),
     )
 }
@@ -1648,6 +1562,29 @@ fn handle_post_reply(
         );
     }
 
+    let mut resolved_manifests: Vec<AttachmentManifest> = Vec::with_capacity(req.attach.len());
+    let mut seen_shas: HashSet<String> = HashSet::new();
+    for raw_ref in &req.attach {
+        let manifest = match resolve_attachment_ref(&active.attachments, raw_ref) {
+            Ok(m) => m,
+            Err(resp) => {
+                let msg = match resp.body {
+                    BridgeBody::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                    BridgeBody::File { .. } => String::new(),
+                };
+                return BridgeResponse::err_json_or_text(
+                    resp.status,
+                    "resolve_failed",
+                    msg,
+                    as_json,
+                );
+            }
+        };
+        if seen_shas.insert(manifest.sha256.clone()) {
+            resolved_manifests.push(manifest);
+        }
+    }
+
     let idem_key = req
         .idempotency_key
         .as_deref()
@@ -1659,8 +1596,8 @@ fn handle_post_reply(
     let mut payload = Map::new();
     payload.insert("inReplyTo".into(), json!(req.to));
     payload.insert("text".into(), Value::String(req.text));
-    if !req.attach.is_empty() {
-        payload.insert("attachRefs".into(), json!(req.attach));
+    if !resolved_manifests.is_empty() {
+        payload.insert("attachments".into(), json!(resolved_manifests));
     }
     let payload_bytes = match serde_json::to_vec(&Value::Object(payload)) {
         Ok(b) => b,
@@ -1995,7 +1932,151 @@ fn handle_get_spawns(
 }
 
 // ---------------------------------------------------------------------------
-// 7. `POST /upload` -> streaming `POST /fed/v1/blobs`
+// Direct Share Server grant helper (`server-spec.md` §7.3, `worker-spec.md` §4.6)
+// ---------------------------------------------------------------------------
+
+struct ShareTransferGrant {
+    grant: String,
+    share_origin: String,
+}
+
+fn validate_share_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Request a short-lived Share Server transfer grant from core (`POST /fed/v1/agent/grants`)
+/// authenticated with the live attempt `agent_token`. Core derives the thread from the attempt
+/// (so `threadId` is intentionally omitted) and returns `{ grant, shareOrigin }`.
+fn request_share_grant(
+    inner: &ServerInner,
+    agent_token: &str,
+    method: &str,
+    path: &str,
+    query: Map<String, Value>,
+    intent: Option<Map<String, Value>>,
+    as_json_err: bool,
+) -> Result<ShareTransferGrant, BridgeResponse> {
+    let grant_url = format!("{}/fed/v1/agent/grants", inner.server_url);
+    let mut payload = Map::new();
+    payload.insert("service".into(), Value::String("share".to_owned()));
+    payload.insert("method".into(), Value::String(method.to_owned()));
+    payload.insert("path".into(), Value::String(path.to_owned()));
+    payload.insert("query".into(), Value::Object(query));
+    if let Some(intent_map) = intent {
+        payload.insert("intent".into(), Value::Object(intent_map));
+    }
+    let payload_bytes = serde_json::to_vec(&Value::Object(payload)).map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            500,
+            "encode_error",
+            format!("Failed encoding Share grant request: {e}"),
+            as_json_err,
+        )
+    })?;
+
+    let mut builder = inner
+        .http
+        .post(&grant_url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(payload_bytes);
+    if !agent_token.trim().is_empty() {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
+    }
+    let resp = builder.send().map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "upstream_unavailable",
+            format!("Core grant request failed: {e}"),
+            as_json_err,
+        )
+    })?;
+    let status = resp.status().as_u16();
+    let body = resp.bytes().map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "upstream_error",
+            format!("Failed reading core grant response: {e}"),
+            as_json_err,
+        )
+    })?;
+    if (300..400).contains(&status) {
+        return Err(BridgeResponse::err_json_or_text(
+            502,
+            "redirect_rejected",
+            format!("Core grant endpoint returned disallowed redirect HTTP {status}"),
+            as_json_err,
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(upstream_error_response(status, &body, as_json_err));
+    }
+    let val: Value = serde_json::from_slice(&body).map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "invalid_response",
+            format!("Invalid JSON from core grant endpoint: {e}"),
+            as_json_err,
+        )
+    })?;
+    let grant = val
+        .get("grant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BridgeResponse::err_json_or_text(
+                502,
+                "invalid_response",
+                "Core grant response missing non-empty 'grant'",
+                as_json_err,
+            )
+        })?
+        .to_owned();
+    let raw_origin = val
+        .get("shareOrigin")
+        .or_else(|| val.get("share_origin"))
+        .or_else(|| val.get("origin"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BridgeResponse::err_json_or_text(
+                502,
+                "invalid_response",
+                "Core grant response missing non-empty 'shareOrigin'",
+                as_json_err,
+            )
+        })?;
+    let share_origin = validate_share_origin(raw_origin).ok_or_else(|| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "invalid_response",
+            format!("Core grant response returned invalid shareOrigin: '{raw_origin}'"),
+            as_json_err,
+        )
+    })?;
+    Ok(ShareTransferGrant {
+        grant,
+        share_origin,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 7. `POST /upload` -> grant from core + direct streaming `POST {shareOrigin}/fed/v1/blobs`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -2012,12 +2093,25 @@ fn stream_blob_upload_upstream(
     name: &str,
     media_type: &str,
     size_bytes: u64,
+    sha256: &str,
     archive_format: Option<&str>,
     file_count: Option<u64>,
     base_commit: Option<&str>,
     file: File,
     as_json_err: bool,
 ) -> Result<AttachmentManifest, BridgeResponse> {
+    if size_bytes > inner.max_blob_bytes {
+        return Err(BridgeResponse::err_json_or_text(
+            413,
+            "blob_too_large",
+            format!(
+                "Upload exceeds maximum allowed size ({size_bytes} > {})",
+                inner.max_blob_bytes
+            ),
+            as_json_err,
+        ));
+    }
+
     let clean_name = Path::new(name)
         .file_name()
         .and_then(|s| s.to_str())
@@ -2025,16 +2119,43 @@ fn stream_blob_upload_upstream(
         .filter(|s| !s.is_empty())
         .unwrap_or("blob.bin");
     let encoded_name: String = form_urlencoded::byte_serialize(clean_name.as_bytes()).collect();
-    let url = format!("{}/fed/v1/blobs?name={encoded_name}", inner.server_url);
 
+    let mut grant_query = Map::new();
+    grant_query.insert("name".into(), Value::String(clean_name.to_owned()));
+
+    let mut intent = Map::new();
+    intent.insert("media_type".into(), Value::String(media_type.to_owned()));
+    intent.insert("size_bytes".into(), json!(size_bytes));
+    intent.insert("sha256".into(), Value::String(sha256.to_owned()));
+    if let Some(fmt) = archive_format {
+        intent.insert("format".into(), Value::String(fmt.to_owned()));
+    }
+    if let Some(fc) = file_count {
+        intent.insert("file_count".into(), json!(fc));
+    }
+    if let Some(bc) = base_commit {
+        intent.insert("base_commit".into(), Value::String(bc.to_owned()));
+    }
+
+    // Step 1: Request write grant from core using the attempt agent_token (never sent to Share Server).
+    let transfer = request_share_grant(
+        inner,
+        agent_token,
+        "POST",
+        "/fed/v1/blobs",
+        grant_query,
+        Some(intent),
+        as_json_err,
+    )?;
+
+    // Step 2: Stream bytes directly to {shareOrigin}/fed/v1/blobs?... authenticated ONLY with Bearer <grant>.
+    let url = format!("{}/fed/v1/blobs?name={encoded_name}", transfer.share_origin);
     let mut builder = inner
         .http
         .post(&url)
+        .header(AUTHORIZATION, format!("Bearer {}", transfer.grant))
         .header(CONTENT_TYPE, media_type)
         .body(Body::sized(file, size_bytes));
-    if !agent_token.trim().is_empty() {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
-    }
     if let Some(fmt) = archive_format {
         builder = builder.header("X-Chobits-Format", fmt);
     }
@@ -2047,32 +2168,54 @@ fn stream_blob_upload_upstream(
 
     let resp = builder.send().map_err(|e| {
         BridgeResponse::err_json_or_text(
-            502,
-            "upload_failed",
-            format!("Upstream blob upload failed: {e}"),
+            503,
+            "share_unavailable",
+            format!("Share Server blob upload failed: {e}"),
             as_json_err,
         )
     })?;
     let status = resp.status().as_u16();
     let body = resp.bytes().map_err(|e| {
         BridgeResponse::err_json_or_text(
-            502,
-            "upload_failed",
-            format!("Failed reading blob upload response: {e}"),
+            503,
+            "share_unavailable",
+            format!("Failed reading Share Server upload response: {e}"),
             as_json_err,
         )
     })?;
+    if (300..400).contains(&status) {
+        return Err(BridgeResponse::err_json_or_text(
+            502,
+            "redirect_rejected",
+            format!("Share Server returned disallowed redirect HTTP {status}"),
+            as_json_err,
+        ));
+    }
     if !(200..300).contains(&status) {
         return Err(upstream_error_response(status, &body, as_json_err));
     }
-    serde_json::from_slice::<AttachmentManifest>(&body).map_err(|e| {
+    let manifest = serde_json::from_slice::<AttachmentManifest>(&body).map_err(|e| {
         BridgeResponse::err_json_or_text(
             502,
             "invalid_response",
             format!("Invalid blob manifest JSON: {e}"),
             as_json_err,
         )
-    })
+    })?;
+    if !manifest.sha256.trim().is_empty()
+        && !manifest.sha256.trim().eq_ignore_ascii_case(sha256)
+    {
+        return Err(BridgeResponse::err_json_or_text(
+            502,
+            "digest_mismatch",
+            format!(
+                "Share Server returned mismatched SHA-256 digest (expected {sha256}, got {})",
+                manifest.sha256
+            ),
+            as_json_err,
+        ));
+    }
+    Ok(manifest)
 }
 
 fn handle_post_upload(
@@ -2148,7 +2291,7 @@ fn handle_post_upload(
                 );
             }
         };
-        let file = match File::open(&pkg.temp_path) {
+        let mut file = match File::open(&pkg.temp_path) {
             Ok(f) => f,
             Err(e) => {
                 return BridgeResponse::err_json_or_text(
@@ -2159,12 +2302,26 @@ fn handle_post_upload(
                 );
             }
         };
+        // Precompute exact archive size_bytes and SHA-256 in bounded 64 KiB chunks from the temp file
+        // and rewind to offset 0 before requesting the Share Server upload grant.
+        let (archive_size, archive_sha256) = match hash_file_streaming(&mut file) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return BridgeResponse::err_json_or_text(
+                    500,
+                    "io_error",
+                    format!("Failed hashing staged archive: {e}"),
+                    as_json,
+                );
+            }
+        };
         let mut m = match stream_blob_upload_upstream(
             inner,
             &active.agent_token,
             &pkg.name,
             "application/zstd",
-            pkg.size_bytes,
+            archive_size,
+            &archive_sha256,
             Some("tar.zst"),
             Some(pkg.file_count),
             pkg.base_commit.as_deref(),
@@ -2175,7 +2332,7 @@ fn handle_post_upload(
             Err(resp) => return resp,
         };
         if m.sha256.trim().is_empty() {
-            m.sha256 = pkg.sha256.clone();
+            m.sha256 = archive_sha256;
         }
         m.format.get_or_insert_with(|| "tar.zst".to_owned());
         m.file_count.get_or_insert(pkg.file_count);
@@ -2184,28 +2341,28 @@ fn handle_post_upload(
         }
         (m, pkg.skipped_symlinks.clone())
     } else {
-        let (file, name, size_bytes, media_type) =
-            match validate_single_file(&active.working_dir, &req.path) {
-                Ok(t) => t,
-                Err(e) => {
-                    return BridgeResponse::err_json_or_text(
-                        400,
-                        "invalid_file",
-                        format!("Invalid upload file '{}': {e}", req.path),
-                        as_json,
-                    );
-                }
-            };
+        let validated = match validate_single_file_for_upload(&active.working_dir, &req.path) {
+            Ok(v) => v,
+            Err(e) => {
+                return BridgeResponse::err_json_or_text(
+                    400,
+                    "invalid_file",
+                    format!("Invalid upload file '{}': {e}", req.path),
+                    as_json,
+                );
+            }
+        };
         let m = match stream_blob_upload_upstream(
             inner,
             &active.agent_token,
-            &name,
-            media_type,
-            size_bytes,
+            &validated.name,
+            validated.media_type,
+            validated.size_bytes,
+            &validated.sha256,
             None,
             None,
             None,
-            file,
+            validated.file,
             as_json,
         ) {
             Ok(m) => m,
@@ -2217,28 +2374,30 @@ fn handle_post_upload(
     if let Some(guard_active) = lock_unpoisoned(&state.active_turn).as_mut() {
         guard_active.merge_attachment(manifest.clone());
     }
-    let blob_ref = format_blob_ref(&manifest.sha256, &manifest.name);
 
     if as_json {
-        return BridgeResponse::json(
-            201,
-            &json!({
-                "ref": blob_ref,
-                "name": manifest.name,
-                "media_type": manifest.media_type,
-                "size_bytes": manifest.size_bytes,
-                "sha256": manifest.sha256,
-                "format": manifest.format,
-                "file_count": manifest.file_count,
-                "base_commit": manifest.base_commit,
-                "skipped_symlinks": skipped_symlinks,
-            }),
-        );
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(manifest.name));
+        obj.insert("media_type".into(), json!(manifest.media_type));
+        obj.insert("size_bytes".into(), json!(manifest.size_bytes));
+        obj.insert("sha256".into(), json!(manifest.sha256));
+        if let Some(ref fmt) = manifest.format {
+            obj.insert("format".into(), json!(fmt));
+        }
+        if let Some(fc) = manifest.file_count {
+            obj.insert("file_count".into(), json!(fc));
+        }
+        if let Some(ref bc) = manifest.base_commit {
+            obj.insert("base_commit".into(), json!(bc));
+        }
+        if !skipped_symlinks.is_empty() {
+            obj.insert("skipped_symlinks".into(), json!(skipped_symlinks));
+        }
+        return BridgeResponse::json(201, &Value::Object(obj));
     }
 
     let mut attrs = format!(
-        "ref=\"{}\" name=\"{}\" size_bytes=\"{}\" sha256=\"{}\" media_type=\"{}\"",
-        xml_escape_attr(&blob_ref),
+        "name=\"{}\" size_bytes=\"{}\" sha256=\"{}\" media_type=\"{}\"",
         xml_escape_attr(&manifest.name),
         manifest.size_bytes,
         xml_escape_attr(&manifest.sha256),
@@ -2266,79 +2425,31 @@ fn handle_post_upload(
 // 8 & 9. `GET /download` and `GET /blob`
 // ---------------------------------------------------------------------------
 
-/// Resolve an attachment identifier. Returns `(manifest, expected_size)`.
-/// `expected_size` is `Some(size)` (including `Some(0)`) when matched against a known
-/// turn attachment manifest, and `None` when synthesized from a bare hash/URI.
+/// Resolve an attachment identifier strictly against `attachments` in the active turn.
+/// Accepts only a unique filename or an exact 64-hex lowercase `sha256` digest present in
+/// `attachments`; never synthesizes a manifest for unknown hashes or retired `chobits-blob://` URIs.
 fn resolve_attachment_ref(
     attachments: &[AttachmentManifest],
     query_str: &str,
-) -> Result<(AttachmentManifest, Option<u64>), BridgeResponse> {
+) -> Result<AttachmentManifest, BridgeResponse> {
     let trimmed = query_str.trim();
     if trimmed.is_empty() {
         return Err(BridgeResponse::err(400, "Attachment identifier cannot be empty"));
     }
-    // Accept full chobits-blob://sha256/<digest>/<name> reference directly
-    if let Some(rest) = trimmed.strip_prefix("chobits-blob://sha256/") {
-        let sha = rest.split('/').next().unwrap_or("").trim().to_ascii_lowercase();
-        if is_sha256_lower(&sha) {
-            if let Some(found) = attachments.iter().find(|a| a.sha256 == sha) {
-                return Ok((found.clone(), Some(found.size_bytes)));
-            }
-            let enc_name = rest.split('/').nth(1).unwrap_or("blob.bin");
-            let dec_name = percent_decode_path_segment(enc_name);
-            let safe_name = Path::new(&dec_name)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                .unwrap_or("blob.bin")
-                .to_owned();
-            return Ok((
-                AttachmentManifest {
-                    name: safe_name,
-                    media_type: "application/octet-stream".to_owned(),
-                    size_bytes: 0,
-                    sha256: sha,
-                    ..Default::default()
-                },
-                None,
-            ));
-        }
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if is_sha256_lower(&lower) {
-        if let Some(found) = attachments.iter().find(|a| a.sha256 == lower) {
-            return Ok((found.clone(), Some(found.size_bytes)));
-        }
-        return Ok((
-            AttachmentManifest {
-                name: format!("{}.bin", &lower[..12]),
-                media_type: "application/octet-stream".to_owned(),
-                size_bytes: 0,
-                sha256: lower,
-                ..Default::default()
-            },
-            None,
+    if trimmed.starts_with("chobits-blob://") {
+        return Err(BridgeResponse::err(
+            400,
+            "chobits-blob:// URIs are retired; specify a unique attachment filename or full 64-hex sha256 digest",
         ));
     }
-    if is_hex_prefix(&lower) {
-        let matches: Vec<&AttachmentManifest> = attachments
-            .iter()
-            .filter(|a| a.sha256.starts_with(&lower))
-            .collect();
-        if matches.len() == 1 {
-            return Ok((matches[0].clone(), Some(matches[0].size_bytes)));
+    if is_sha256_lower(trimmed) {
+        if let Some(found) = attachments.iter().find(|a| a.sha256 == trimmed) {
+            return Ok(found.clone());
         }
-        if matches.len() > 1 {
-            let candidates = matches
-                .iter()
-                .map(|m| format!("{} ({})", &m.sha256[..12], m.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(BridgeResponse::err(
-                409,
-                format!("Ambiguous sha256 prefix '{trimmed}'; matches: {candidates}"),
-            ));
-        }
+        return Err(BridgeResponse::err(
+            404,
+            format!("Attachment sha256 '{trimmed}' not found in current turn"),
+        ));
     }
     let name_matches: Vec<&AttachmentManifest> = attachments
         .iter()
@@ -2349,17 +2460,17 @@ fn resolve_attachment_ref(
             404,
             format!("Attachment '{trimmed}' not found in current turn"),
         )),
-        1 => Ok((name_matches[0].clone(), Some(name_matches[0].size_bytes))),
+        1 => Ok(name_matches[0].clone()),
         _ => {
             let candidates = name_matches
                 .iter()
-                .map(|m| &m.sha256[..12])
+                .map(|m| m.sha256.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(BridgeResponse::err(
                 409,
                 format!(
-                    "Multiple attachments named '{trimmed}'; specify sha256 prefix or chobits-blob:// ref instead: {candidates}"
+                    "Multiple attachments named '{trimmed}'; specify the full 64-hex sha256 digest instead: {candidates}"
                 ),
             ))
         }
@@ -2396,23 +2507,45 @@ fn stream_blob_to_temp_file(
         ));
     }
 
-    let url = format!("{}/fed/v1/blobs/{}", inner.server_url, manifest.sha256);
-    let mut builder = inner.http.get(&url);
-    if !active.agent_token.trim().is_empty() {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {}", active.agent_token.trim()));
-    }
-    let mut resp = match builder.send() {
+    // Step 1: Request read grant from core using the attempt agent_token (omit threadId and intent).
+    let blob_path = format!("/fed/v1/blobs/{}", manifest.sha256);
+    let transfer = request_share_grant(
+        inner,
+        &active.agent_token,
+        "GET",
+        &blob_path,
+        Map::new(),
+        None,
+        as_json_err,
+    )?;
+
+    // Step 2: Stream bytes directly from {shareOrigin}/fed/v1/blobs/<sha256> with ONLY Bearer <grant>.
+    let url = format!("{}{blob_path}", transfer.share_origin);
+    let mut resp = match inner
+        .http
+        .get(&url)
+        .header(AUTHORIZATION, format!("Bearer {}", transfer.grant))
+        .send()
+    {
         Ok(r) => r,
         Err(e) => {
             return Err(BridgeResponse::err_json_or_text(
-                502,
-                "download_failed",
-                format!("Upstream blob fetch failed: {e}"),
+                503,
+                "share_unavailable",
+                format!("Share Server blob fetch failed: {e}"),
                 as_json_err,
             ));
         }
     };
     let status = resp.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(BridgeResponse::err_json_or_text(
+            502,
+            "redirect_rejected",
+            format!("Share Server returned disallowed redirect HTTP {status}"),
+            as_json_err,
+        ));
+    }
     if !(200..300).contains(&status) {
         let mut bytes = Vec::new();
         let _ = resp.take(MAX_JSON_BODY_BYTES as u64).read_to_end(&mut bytes);
@@ -2557,8 +2690,8 @@ fn handle_get_download(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
-    let (manifest, expected_size) = match resolve_attachment_ref(&active.attachments, target) {
-        Ok(pair) => pair,
+    let manifest = match resolve_attachment_ref(&active.attachments, target) {
+        Ok(m) => m,
         Err(resp) => {
             let msg = match resp.body {
                 BridgeBody::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -2567,6 +2700,7 @@ fn handle_get_download(
             return BridgeResponse::err_json_or_text(resp.status, "resolve_failed", msg, as_json);
         }
     };
+    let expected_size = Some(manifest.size_bytes);
 
     let (tmp_path, tmp_guard, actual_sha, total_bytes, media_type) =
         match stream_blob_to_temp_file(inner, active, &manifest, expected_size, as_json) {
@@ -2698,10 +2832,11 @@ fn handle_get_blob(
     active: &ActiveAgentTurn,
     name_or_sha: &str,
 ) -> BridgeResponse {
-    let (manifest, expected_size) = match resolve_attachment_ref(&active.attachments, name_or_sha) {
-        Ok(pair) => pair,
+    let manifest = match resolve_attachment_ref(&active.attachments, name_or_sha) {
+        Ok(m) => m,
         Err(resp) => return resp,
     };
+    let expected_size = Some(manifest.size_bytes);
     let (tmp_path, tmp_guard, _actual_sha, total_bytes, content_type) =
         match stream_blob_to_temp_file(inner, active, &manifest, expected_size, false) {
             Ok(tuple) => tuple,
@@ -2795,6 +2930,7 @@ mod tests {
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
         requests: Arc<Mutex<Vec<(String, String, HashMap<String, String>)>>>,
+        bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     impl MockUpstream {
@@ -2805,13 +2941,33 @@ mod tests {
                 + Sync
                 + 'static,
         {
+            Self::start_full(move |m, t, h, _b| {
+                let (s, ct, body) = handler(m, t, h);
+                (s, ct, Vec::new(), body)
+            })
+        }
+
+        fn start_full<F>(handler: F) -> Self
+        where
+            F: Fn(
+                    &str,
+                    &str,
+                    &HashMap<String, String>,
+                    &[u8],
+                ) -> (u16, &'static str, Vec<(String, String)>, Vec<u8>)
+                + Send
+                + Sync
+                + 'static,
+        {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let addr = format!("http://127.0.0.1:{port}");
             let stop = Arc::new(AtomicBool::new(false));
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let bodies = Arc::new(Mutex::new(Vec::new()));
             let stop_bg = Arc::clone(&stop);
             let req_bg = Arc::clone(&requests);
+            let bodies_bg = Arc::clone(&bodies);
             let handler = Arc::new(handler);
 
             let handle = thread::spawn(move || {
@@ -2831,15 +2987,16 @@ mod tests {
                             req.target.clone(),
                             req.headers.clone(),
                         ));
-                        let (status, ct, body) =
-                            handler(&req.method, &req.target, &req.headers);
+                        bodies_bg.lock().unwrap().push(req.body.clone());
+                        let (status, ct, extra_headers, body) =
+                            handler(&req.method, &req.target, &req.headers, &req.body);
                         write_http_response(
                             &mut stream,
                             &BridgeResponse {
                                 status,
                                 reason: status_reason(status),
                                 content_type: ct.to_owned(),
-                                extra_headers: Vec::new(),
+                                extra_headers,
                                 body: BridgeBody::Bytes(body),
                             },
                         );
@@ -2852,6 +3009,7 @@ mod tests {
                 stop,
                 handle: Some(handle),
                 requests,
+                bodies,
             }
         }
     }
@@ -3080,7 +3238,12 @@ mod tests {
         let sha_big_resp = sha_big.clone();
         let sha_empty_resp = sha_empty.clone();
 
-        let up = MockUpstream::start(move |method, target, _headers| {
+        let share = MockUpstream::start(move |method, target, headers| {
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some("Bearer share-grant-dl"),
+                "Share Server must receive ONLY the transfer grant"
+            );
             if method == "GET" && target == format!("/fed/v1/blobs/{sha_big_resp}") {
                 (200, "text/plain", b"hello world".to_vec())
             } else if method == "GET" && target == format!("/fed/v1/blobs/{sha_empty_resp}") {
@@ -3089,8 +3252,31 @@ mod tests {
                 (404, "text/plain", b"not found".to_vec())
             }
         });
+        let share_origin = share.addr.clone();
 
-        let bridge = AgentBridgeServer::bind_with_max_blob_bytes(&up.addr, 5).unwrap();
+        let core = MockUpstream::start_full(move |method, target, headers, _body| {
+            if method == "POST" && target == "/fed/v1/agent/grants" {
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer tok")
+                );
+                (
+                    200,
+                    "application/json",
+                    Vec::new(),
+                    serde_json::to_vec(&json!({
+                        "grant": "share-grant-dl",
+                        "shareOrigin": share_origin,
+                        "expiresAt": "2026-12-29T12:00:00Z"
+                    }))
+                    .unwrap(),
+                )
+            } else {
+                (404, "text/plain", Vec::new(), b"not found".to_vec())
+            }
+        });
+
+        let bridge = AgentBridgeServer::bind_with_max_blob_bytes(&core.addr, 5).unwrap();
         let session = bridge.register_session();
         let dir = tempfile::tempdir().unwrap();
         let guard = session.activate_turn(ActiveAgentTurn {
@@ -3123,9 +3309,18 @@ mod tests {
         let resp_big = client.get(format!("{}/blob/{sha_big}", guard.url())).send().unwrap();
         assert_eq!(resp_big.status().as_u16(), 413);
 
-        // Zero-byte attachment receiving non-empty payload must fail mismatch check
+        // Zero-byte attachment receiving non-empty payload from Share Server must fail mismatch check
         let resp_empty = client.get(format!("{}/blob/{sha_empty}", guard.url())).send().unwrap();
         assert_eq!(resp_empty.status().as_u16(), 502);
+
+        // Core must never receive /fed/v1/blobs traffic
+        assert!(
+            core.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, path, _)| !path.starts_with("/fed/v1/blobs"))
+        );
     }
 
     #[test]
@@ -3166,5 +3361,626 @@ mod tests {
         assert!(xml.contains("format=\"tar.zst\""), "{xml}");
         assert!(xml.contains("file_count=\"4\""), "{xml}");
         assert!(xml.contains("base_commit=\"deadbeef\""), "{xml}");
+    }
+
+    #[test]
+    fn bridge_attachment_resolution_reply_manifests_upload_and_blob_uri_retirement() {
+        let sha_a = "a".repeat(64);
+        let sha_dup1 = "b".repeat(64);
+        let sha_dup2 = "c".repeat(64);
+        let sha_unknown = "d".repeat(64);
+        let file_bytes = b"diff --git a/x b/x\n";
+        let mut h = Sha256Hasher::new();
+        h.update(file_bytes);
+        let uploaded_sha = h.finalize_hex();
+        let uploaded_sha_resp = uploaded_sha.clone();
+        let share = MockUpstream::start(move |method, target, headers| match (method, target) {
+            ("POST", t) if t.starts_with("/fed/v1/blobs?") => {
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer share-grant-upload"),
+                    "Share Server must receive ONLY Bearer <grant>, never agent_token"
+                );
+                (
+                    201,
+                    "application/json",
+                    serde_json::to_vec(&json!({
+                        "name": "change.patch",
+                        "media_type": "text/x-diff",
+                        "size_bytes": file_bytes.len(),
+                        "sha256": uploaded_sha_resp,
+                    }))
+                    .unwrap(),
+                )
+            }
+            _ => (404, "text/plain", b"not found".to_vec()),
+        });
+        let share_origin = share.addr.clone();
+
+        let up = MockUpstream::start_full(move |method, target, headers, _body| {
+            match (method, target) {
+                ("POST", "/fed/v1/agent/grants") => {
+                    assert_eq!(
+                        headers.get("authorization").map(String::as_str),
+                        Some("Bearer tok"),
+                        "Core /fed/v1/agent/grants must receive Bearer <agent_token>"
+                    );
+                    (
+                        200,
+                        "application/json",
+                        Vec::new(),
+                        serde_json::to_vec(&json!({
+                            "grant": "share-grant-upload",
+                            "shareOrigin": share_origin,
+                            "expiresAt": "2026-12-29T12:00:00Z"
+                        }))
+                        .unwrap(),
+                    )
+                }
+                ("POST", "/fed/v1/agent/reply") => (
+                    200,
+                    "application/json",
+                    Vec::new(),
+                    br#"{"post_seq":21,"operation_id":"op-attach"}"#.to_vec(),
+                ),
+                ("GET", "/fed/v1/agent/posts/3") => (
+                    200,
+                    "application/json",
+                    Vec::new(),
+                    serde_json::to_vec(&json!({
+                        "post": {
+                            "seq": 3,
+                            "author": "alice@site-a~11111111-2222-4333-8444-555555555555",
+                            "body": format!(
+                                "Old ref chobits-blob://sha256/{}/old.txt and http://host/fed/v1/blobs/{} with chobits-secret://AbCdEfGhIjKlMnOpQrSt/API_TOKEN",
+                                "a".repeat(64),
+                                "a".repeat(64),
+                            ),
+                            "attachments": []
+                        }
+                    }))
+                    .unwrap(),
+                ),
+                _ => (404, "text/plain", Vec::new(), b"not found".to_vec()),
+            }
+        });
+
+        let bridge = AgentBridgeServer::bind(&up.addr).unwrap();
+        let session = bridge.register_session();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("change.patch"), file_bytes).unwrap();
+
+        let guard = session.activate_turn(ActiveAgentTurn {
+            agent_token: "tok".to_owned(),
+            conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("site-a", "th-1"),
+            working_dir: dir.path().to_path_buf(),
+            read_only: false,
+            participants: vec![],
+            attachments: vec![
+                AttachmentManifest {
+                    name: "unique.txt".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 10,
+                    sha256: sha_a.clone(),
+                    ..Default::default()
+                },
+                AttachmentManifest {
+                    name: "dup.log".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 20,
+                    sha256: sha_dup1.clone(),
+                    ..Default::default()
+                },
+                AttachmentManifest {
+                    name: "dup.log".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    size_bytes: 30,
+                    sha256: sha_dup2.clone(),
+                    ..Default::default()
+                },
+            ],
+            secret_leases: HashMap::new(),
+        });
+
+        let client = Client::new();
+
+        // 1. Upload returns verified manifest fields without `ref` in JSON and XML
+        let up_json_resp = client
+            .post(format!("{}/upload", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"path": "change.patch", "format": "json"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(up_json_resp.status().as_u16(), 201);
+        let up_val: Value = serde_json::from_slice(&up_json_resp.bytes().unwrap()).unwrap();
+        assert!(up_val.get("ref").is_none(), "upload JSON must not contain ref: {up_val}");
+        assert_eq!(up_val["name"], "change.patch");
+        assert_eq!(up_val["media_type"], "text/x-diff");
+        assert_eq!(up_val["size_bytes"], file_bytes.len());
+        assert_eq!(up_val["sha256"], uploaded_sha);
+
+        let up_xml_resp = client
+            .post(format!("{}/upload", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"path": "change.patch"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(up_xml_resp.status().as_u16(), 201);
+        let up_xml = up_xml_resp.text().unwrap();
+        assert!(!up_xml.contains("ref="), "upload XML must not contain ref=: {up_xml}");
+        assert!(!up_xml.contains("chobits-blob://"), "{up_xml}");
+        assert!(up_xml.contains(&format!("sha256=\"{uploaded_sha}\"")), "{up_xml}");
+
+        // 2. Reply resolves --attach refs (by name & exact 64-hex), deduplicates by sha256, sends structured `attachments` (no `attachRefs`)
+        let reply_resp = client
+            .post(format!("{}/reply", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "to": 5,
+                    "text": "Attached patch and log",
+                    "attach": ["change.patch", uploaded_sha, sha_dup1],
+                    "format": "json"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .unwrap();
+        assert_eq!(reply_resp.status().as_u16(), 200);
+        let sent_body: Value =
+            serde_json::from_slice(up.bodies.lock().unwrap().last().unwrap()).unwrap();
+        assert!(sent_body.get("attachRefs").is_none(), "{sent_body}");
+        let sent_atts = sent_body["attachments"].as_array().unwrap();
+        assert_eq!(sent_atts.len(), 2, "{sent_body}");
+        assert_eq!(sent_atts[0]["name"], "change.patch");
+        assert_eq!(sent_atts[0]["sha256"], uploaded_sha);
+        assert_eq!(sent_atts[1]["name"], "dup.log");
+        assert_eq!(sent_atts[1]["sha256"], sha_dup1);
+
+        // 3. Reject chobits-blob:// URI, short hex prefix, and unauthorized 64-hex digest
+        for (bad_ref, expected_status) in [
+            (format!("chobits-blob://sha256/{sha_a}/unique.txt"), 400u16),
+            (sha_a[..12].to_owned(), 404u16),
+            (sha_unknown.clone(), 404u16),
+        ] {
+            let r = client
+                .post(format!("{}/reply", guard.url()))
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&json!({"to": 5, "text": "x", "attach": [bad_ref]})).unwrap())
+                .send()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), expected_status, "bad_ref={bad_ref}");
+
+            let b = client
+                .get(format!("{}/blob?ref={}", guard.url(), bad_ref))
+                .send()
+                .unwrap();
+            assert_eq!(b.status().as_u16(), expected_status, "blob bad_ref={bad_ref}");
+        }
+
+        // 4. Duplicate filename returns 409 Conflict listing full 64-hex digests
+        let dup_resp = client
+            .post(format!("{}/reply", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"to": 5, "text": "x", "attach": ["dup.log"]})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(dup_resp.status().as_u16(), 409);
+        let dup_body = dup_resp.text().unwrap();
+        assert!(dup_body.contains(&sha_dup1), "{dup_body}");
+        assert!(dup_body.contains(&sha_dup2), "{dup_body}");
+
+        // 5. Historical chobits-blob:// and /fed/v1/blobs/<sha> prose stays intact & inert, while chobits-secret:// is scrubbed
+        let post_xml = client
+            .get(format!("{}/post/3", guard.url()))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert!(post_xml.contains(&format!("chobits-blob://sha256/{sha_a}/old.txt")), "{post_xml}");
+        assert!(post_xml.contains(&format!("http://host/fed/v1/blobs/{sha_a}")), "{post_xml}");
+        assert!(post_xml.contains("$API_TOKEN"), "{post_xml}");
+        assert!(!post_xml.contains("AbCdEfGhIjKlMnOpQrSt"), "{post_xml}");
+        assert!(
+            up.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, path, _)| !path.starts_with("/fed/v1/blobs")),
+            "Core must never receive /fed/v1/blobs bytes"
+        );
+        assert_eq!(share.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bridge_direct_share_server_grant_flow_and_error_handling() {
+        let agent_tok = "attempt-secret-tok-999";
+        let upload_grant = "grant-upload-xyz";
+        let download_grant = "grant-download-uvw";
+
+        let file_bytes = b"diff --git a/src/lib.rs b/src/lib.rs\n+fixed\n";
+        let mut h = Sha256Hasher::new();
+        h.update(file_bytes);
+        let file_sha = h.finalize_hex();
+
+        let dl_bytes = b"downloaded immutable artifact payload\n";
+        let mut dh = Sha256Hasher::new();
+        dh.update(dl_bytes);
+        let dl_sha = dh.finalize_hex();
+
+        let stored_blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        stored_blobs
+            .lock()
+            .unwrap()
+            .insert(dl_sha.clone(), dl_bytes.to_vec());
+
+        // Share Server mock: accepts ONLY Bearer <grant>, rejects agent_token, verifies exact streamed bytes
+        let stored_for_share = Arc::clone(&stored_blobs);
+        let share = MockUpstream::start_full(move |method, target, headers, body| {
+            let auth = headers.get("authorization").map(String::as_str).unwrap_or("");
+            assert!(
+                !auth.contains(agent_tok),
+                "agent_token must NEVER be sent to Share Server!"
+            );
+            match (method, target) {
+                ("POST", t) if t.starts_with("/fed/v1/blobs?name=") => {
+                    assert_eq!(auth, format!("Bearer {upload_grant}"));
+                    let parsed = Url::parse(&format!("http://127.0.0.1{t}")).unwrap();
+                    let name = parsed
+                        .query_pairs()
+                        .find(|(k, _)| k == "name")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_else(|| "blob.bin".to_owned());
+                    let mut hasher = Sha256Hasher::new();
+                    hasher.update(body);
+                    let actual_sha = hasher.finalize_hex();
+                    stored_for_share
+                        .lock()
+                        .unwrap()
+                        .insert(actual_sha.clone(), body.to_vec());
+                    let media_type = headers
+                        .get("content-type")
+                        .cloned()
+                        .unwrap_or_else(|| "application/octet-stream".to_owned());
+                    let mut manifest = json!({
+                        "name": name,
+                        "media_type": media_type,
+                        "size_bytes": body.len(),
+                        "sha256": actual_sha,
+                    });
+                    if let Some(fmt) = headers.get("x-chobits-format") {
+                        manifest["format"] = json!(fmt);
+                    }
+                    if let Some(fc) = headers
+                        .get("x-chobits-file-count")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        manifest["file_count"] = json!(fc);
+                    }
+                    (
+                        201,
+                        "application/json",
+                        Vec::new(),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    )
+                }
+                ("GET", t) if t.starts_with("/fed/v1/blobs/") => {
+                    assert_eq!(auth, format!("Bearer {download_grant}"));
+                    let sha = t.trim_start_matches("/fed/v1/blobs/");
+                    if let Some(bytes) = stored_for_share.lock().unwrap().get(sha).cloned() {
+                        (200, "text/plain", Vec::new(), bytes)
+                    } else {
+                        (404, "application/json", Vec::new(), br#"{"error":"not found"}"#.to_vec())
+                    }
+                }
+                _ => (404, "text/plain", Vec::new(), b"not found".to_vec()),
+            }
+        });
+
+        let share_origin = share.addr.clone();
+        let use_origin_fallback = Arc::new(AtomicBool::new(false));
+        let use_origin_fallback_core = Arc::clone(&use_origin_fallback);
+
+        // Core mock: accepts ONLY Bearer <agent_token> on /fed/v1/agent/grants; never accepts /fed/v1/blobs
+        let core = MockUpstream::start_full(move |method, target, headers, body| {
+            assert!(
+                !target.starts_with("/fed/v1/blobs"),
+                "Core must NEVER receive /fed/v1/blobs traffic (got {method} {target})"
+            );
+            let auth = headers.get("authorization").map(String::as_str).unwrap_or("");
+            assert_eq!(auth, format!("Bearer {agent_tok}"));
+            if method == "POST" && target == "/fed/v1/agent/grants" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(req["service"], "share");
+                assert!(
+                    req.get("threadId").is_none(),
+                    "Agent grant request must omit threadId: {req}"
+                );
+                let grant_val = match req["method"].as_str() {
+                    Some("POST") => {
+                        assert_eq!(req["path"], "/fed/v1/blobs");
+                        assert!(req["query"]["name"].is_string());
+                        assert!(req["intent"]["size_bytes"].is_u64());
+                        assert!(is_sha256_lower(req["intent"]["sha256"].as_str().unwrap()));
+                        assert!(req["intent"]["media_type"].is_string());
+                        upload_grant
+                    }
+                    Some("GET") => {
+                        assert!(req["path"].as_str().unwrap().starts_with("/fed/v1/blobs/"));
+                        assert_eq!(req["query"], json!({}));
+                        assert!(
+                            req.get("intent").is_none(),
+                            "GET grant request must omit intent: {req}"
+                        );
+                        download_grant
+                    }
+                    other => panic!("unexpected grant method: {other:?}"),
+                };
+                let resp_json = if use_origin_fallback_core.load(Ordering::Acquire) {
+                    json!({
+                        "grant": grant_val,
+                        "origin": share_origin,
+                        "expiresAt": "2026-12-29T12:00:00Z"
+                    })
+                } else {
+                    json!({
+                        "grant": grant_val,
+                        "shareOrigin": share_origin,
+                        "expiresAt": "2026-12-29T12:00:00Z"
+                    })
+                };
+                (
+                    200,
+                    "application/json",
+                    Vec::new(),
+                    serde_json::to_vec(&resp_json).unwrap(),
+                )
+            } else {
+                (404, "text/plain", Vec::new(), b"not found".to_vec())
+            }
+        });
+
+        let bridge = AgentBridgeServer::bind(&core.addr).unwrap();
+        let session = bridge.register_session();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("fix.patch"), file_bytes).unwrap();
+        fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        fs::write(dir.path().join("pkg/hello.txt"), b"inside dir\n").unwrap();
+
+        let guard = session.activate_turn(ActiveAgentTurn {
+            agent_token: agent_tok.to_owned(),
+            conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("site-a", "th-1"),
+            working_dir: dir.path().to_path_buf(),
+            read_only: false,
+            participants: vec![],
+            attachments: vec![AttachmentManifest {
+                name: "input.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: dl_bytes.len() as u64,
+                sha256: dl_sha.clone(),
+                ..Default::default()
+            }],
+            secret_leases: HashMap::new(),
+        });
+
+        let client = Client::new();
+
+        // 1. Single-file upload binds precomputed sha256 + size_bytes in grant intent and streams to Share Server
+        let up_resp = client
+            .post(format!("{}/upload", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"path": "fix.patch", "format": "json"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(up_resp.status().as_u16(), 201);
+        let up_val: Value = serde_json::from_slice(&up_resp.bytes().unwrap()).unwrap();
+        assert_eq!(up_val["sha256"], file_sha);
+        assert_eq!(up_val["size_bytes"], file_bytes.len());
+        let first_grant_body: Value =
+            serde_json::from_slice(&core.bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(first_grant_body["intent"]["sha256"], file_sha);
+        assert_eq!(first_grant_body["intent"]["size_bytes"], file_bytes.len());
+        assert_eq!(first_grant_body["query"]["name"], "fix.patch");
+
+        // 2. Directory archive upload precomputes tar.zst sha256 + size_bytes from temp file before grant
+        let dir_up_resp = client
+            .post(format!("{}/upload", guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"path": "pkg", "format": "json"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(dir_up_resp.status().as_u16(), 201);
+        let dir_up_val: Value = serde_json::from_slice(&dir_up_resp.bytes().unwrap()).unwrap();
+        assert_eq!(dir_up_val["name"], "pkg.tar.zst");
+        assert_eq!(dir_up_val["format"], "tar.zst");
+        assert_eq!(dir_up_val["file_count"], 1);
+        let second_grant_body: Value =
+            serde_json::from_slice(&core.bodies.lock().unwrap()[1]).unwrap();
+        assert_eq!(second_grant_body["query"]["name"], "pkg.tar.zst");
+        assert_eq!(second_grant_body["intent"]["sha256"], dir_up_val["sha256"]);
+        assert_eq!(
+            second_grant_body["intent"]["size_bytes"],
+            dir_up_val["size_bytes"]
+        );
+        assert_eq!(second_grant_body["intent"]["format"], "tar.zst");
+        assert_eq!(second_grant_body["intent"]["file_count"], 1);
+
+        // 3. Download & blob stream directly from Share Server using GET grant (also testing `origin` fallback)
+        let dl_resp = client
+            .get(format!("{}/download?ref=input.txt&format=json", guard.url()))
+            .send()
+            .unwrap();
+        assert_eq!(dl_resp.status().as_u16(), 200);
+        assert_eq!(fs::read(dir.path().join("input.txt")).unwrap(), dl_bytes);
+
+        use_origin_fallback.store(true, Ordering::Release);
+        let blob_resp = client
+            .get(format!("{}/blob/input.txt", guard.url()))
+            .send()
+            .unwrap();
+        assert_eq!(blob_resp.status().as_u16(), 200);
+        assert_eq!(blob_resp.bytes().unwrap().as_ref(), dl_bytes);
+
+        // 4. Redirect from Share Server is rejected (never followed)
+        let redirect_share = MockUpstream::start_full(|_m, _t, _h, _b| {
+            (
+                302,
+                "text/plain",
+                vec![("Location".to_owned(), "http://127.0.0.1:1/steal".to_owned())],
+                b"redirect".to_vec(),
+            )
+        });
+        let redir_origin = redirect_share.addr.clone();
+        let redir_core = MockUpstream::start_full(move |_m, _t, _h, _b| {
+            (
+                200,
+                "application/json",
+                Vec::new(),
+                serde_json::to_vec(&json!({
+                    "grant": "grant-redir",
+                    "shareOrigin": redir_origin,
+                }))
+                .unwrap(),
+            )
+        });
+        let redir_bridge = AgentBridgeServer::bind(&redir_core.addr).unwrap();
+        let redir_session = redir_bridge.register_session();
+        let redir_guard = redir_session.activate_turn(ActiveAgentTurn {
+            agent_token: agent_tok.to_owned(),
+            conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("site-a", "th-1"),
+            working_dir: dir.path().to_path_buf(),
+            read_only: false,
+            participants: vec![],
+            attachments: vec![AttachmentManifest {
+                name: "input.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: dl_bytes.len() as u64,
+                sha256: dl_sha.clone(),
+                ..Default::default()
+            }],
+            secret_leases: HashMap::new(),
+        });
+        let redir_res = client
+            .get(format!("{}/download?ref=input.txt&format=json", redir_guard.url()))
+            .send()
+            .unwrap();
+        assert_eq!(redir_res.status().as_u16(), 502);
+        let redir_err: Value = serde_json::from_slice(&redir_res.bytes().unwrap()).unwrap();
+        assert_eq!(redir_err["code"], "redirect_rejected");
+
+        // 5. Core error codes (`503 share_unavailable`, `403 attempt_fenced`, `409 stage_expired`) surface cleanly
+        let err_core = MockUpstream::start_full(|method, target, _h, body| {
+            if method == "POST" && target == "/fed/v1/agent/grants" {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                if req["method"] == "POST" {
+                    (
+                        503,
+                        "application/json",
+                        Vec::new(),
+                        serde_json::to_vec(&json!({
+                            "error": "Share Server is offline",
+                            "status": 503,
+                            "details": { "code": "share_unavailable" }
+                        }))
+                        .unwrap(),
+                    )
+                } else {
+                    (
+                        403,
+                        "application/json",
+                        Vec::new(),
+                        serde_json::to_vec(&json!({
+                            "error": "Attempt was fenced",
+                            "status": 403,
+                            "details": { "code": "attempt_fenced" }
+                        }))
+                        .unwrap(),
+                    )
+                }
+            } else if method == "POST" && target == "/fed/v1/agent/reply" {
+                (
+                    409,
+                    "application/json",
+                    Vec::new(),
+                    serde_json::to_vec(&json!({
+                        "error": "Staged blob expired; re-upload before replying",
+                        "status": 409,
+                        "details": { "code": "stage_expired" }
+                    }))
+                    .unwrap(),
+                )
+            } else {
+                (404, "text/plain", Vec::new(), b"not found".to_vec())
+            }
+        });
+        let err_bridge = AgentBridgeServer::bind(&err_core.addr).unwrap();
+        let err_session = err_bridge.register_session();
+        let err_guard = err_session.activate_turn(ActiveAgentTurn {
+            agent_token: agent_tok.to_owned(),
+            conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
+            thread: ThreadRef::new("site-a", "th-1"),
+            working_dir: dir.path().to_path_buf(),
+            read_only: false,
+            participants: vec![],
+            attachments: vec![AttachmentManifest {
+                name: "input.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: dl_bytes.len() as u64,
+                sha256: dl_sha.clone(),
+                ..Default::default()
+            }],
+            secret_leases: HashMap::new(),
+        });
+
+        // 503 share_unavailable on upload (JSON + text)
+        let r503_json = client
+            .post(format!("{}/upload", err_guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"path": "fix.patch", "format": "json"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(r503_json.status().as_u16(), 503);
+        let v503: Value = serde_json::from_slice(&r503_json.bytes().unwrap()).unwrap();
+        assert_eq!(v503["code"], "share_unavailable");
+
+        let r503_text = client
+            .post(format!("{}/upload", err_guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"path": "fix.patch"})).unwrap())
+            .send()
+            .unwrap();
+        assert_eq!(r503_text.status().as_u16(), 503);
+        assert!(r503_text.text().unwrap().contains("share_unavailable"));
+
+        // 403 attempt_fenced on download grant rejection
+        let r403 = client
+            .get(format!("{}/download?ref=input.txt&format=json", err_guard.url()))
+            .send()
+            .unwrap();
+        assert_eq!(r403.status().as_u16(), 403);
+        let v403: Value = serde_json::from_slice(&r403.bytes().unwrap()).unwrap();
+        assert_eq!(v403["code"], "attempt_fenced");
+
+        // 409 stage_expired on reply
+        let r409 = client
+            .post(format!("{}/reply", err_guard.url()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "to": 5,
+                    "text": "attaching",
+                    "attach": ["input.txt"],
+                    "format": "json"
+                }))
+                .unwrap(),
+            )
+            .send()
+            .unwrap();
+        assert_eq!(r409.status().as_u16(), 409);
+        let v409: Value = serde_json::from_slice(&r409.bytes().unwrap()).unwrap();
+        assert_eq!(v409["code"], "stage_expired");
     }
 }

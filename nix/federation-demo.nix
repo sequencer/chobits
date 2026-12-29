@@ -36,6 +36,17 @@ extendedKeyUsage=serverAuth,clientAuth
 EOF
       openssl x509 -req -in request -days 3650 -CA "$out/ca.pem" -CAkey ca.key \
         -CAcreateserial -out "$out/$site.pem" -extfile ext
+
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj "/CN=$site-share" -keyout "$out/$site-share.key" -out request
+      cat > ext <<EOF
+basicConstraints=critical,CA:FALSE
+subjectAltName=URI:spiffe://demo.test/site/$site/share
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth,clientAuth
+EOF
+      openssl x509 -req -in request -days 3650 -CA "$out/ca.pem" -CAkey ca.key \
+        -CAcreateserial -out "$out/$site-share.pem" -extfile ext
     done
   '';
 
@@ -347,6 +358,18 @@ EOF
       siteEndpoint = "https://${hostName}:8788";
       peerListenAddress = "0.0.0.0";
       openPeerFirewall = true;
+      share = {
+        peerListenAddress = "0.0.0.0";
+        peerPort = 8793;
+        openPeerFirewall = true;
+        peerOrigin = "https://${hostName}:8793";
+        extraEnvironment = {
+          CHOBITS_TLS_CERT = "${testCerts}/${siteId}-share.pem";
+          CHOBITS_TLS_KEY = "${testCerts}/${siteId}-share.key";
+          CHOBITS_TLS_BUNDLE = "${testCerts}/ca.pem";
+          CHOBITS_SPIFFE_TRUST_DOMAINS = "demo.test";
+        };
+      };
       extraEnvironment = {
         CHOBITS_TLS_CERT = "${testCerts}/${siteId}.pem";
         CHOBITS_TLS_KEY = "${testCerts}/${siteId}.key";
@@ -429,16 +452,16 @@ EOF
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["chobits.service", "chobits-dev-auth-proxy.service"]),
-        (siteB, ["chobits.service", "chobits-dev-auth-proxy.service"]),
-        (siteC, ["chobits.service", "chobits-dev-auth-proxy.service"]),
+        (siteA, ["chobits.service", "babylon.service", "aigis.service", "chobits-dev-auth-proxy.service"]),
+        (siteB, ["chobits.service", "babylon.service", "aigis.service", "chobits-dev-auth-proxy.service"]),
+        (siteC, ["chobits.service", "babylon.service", "aigis.service", "chobits-dev-auth-proxy.service"]),
     ]:
         for unit in units:
             node.wait_for_unit(unit)
-        node.wait_for_open_port(8787)
+        for port in (8787, 8790, 8791, 8793, 8080):
+            node.wait_for_open_port(port)
         node.wait_for_file("/run/chobits/proxy/http.sock")
         node.wait_for_file("/run/chobits/admin.sock")
-        node.wait_for_open_port(8080)
 
     api(siteA, "POST", "/fed/v1/users/map", {"name": "alice", "displayName": "Alice (Site A)"})
     api(siteB, "POST", "/fed/v1/users/map", {"name": "admin", "displayName": "Bob Admin (Site B)"})
@@ -667,15 +690,25 @@ pkgs.testers.runNixOSTest {
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["chobits.service", "chobits-worker@codex-work.service",
+        (siteA, ["chobits.service", "babylon.service", "aigis.service",
+                 "chobits-worker@codex-work.service",
                  "chobits-worker@codex-personal.service", "chobits-worker@omp.service"]),
-        (siteB, ["chobits.service", "chobits-worker@codex.service"]),
+        (siteB, ["chobits.service", "babylon.service", "aigis.service",
+                 "chobits-worker@codex.service"]),
     ]:
         for u in units:
             node.wait_for_unit(u)
-        node.wait_for_open_port(8787)
+        for port in (8787, 8790, 8791, 8793):
+            node.wait_for_open_port(port)
         node.wait_for_file("/run/chobits/proxy/http.sock")
         node.wait_for_file("/run/chobits/admin.sock")
+        node.wait_until_succeeds(
+            "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+            timeout=30,
+        )
+        # Verify co-located workers run under dedicated chobits-worker without site DB or blob access.
+        node.fail("runuser -u chobits-worker -- test -r /var/lib/chobits/site.db")
+        node.fail("runuser -u chobits-worker -- ls /var/lib/chobits/blobs")
 
     def account(node, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"name": name, "displayName": name})
@@ -755,16 +788,19 @@ pkgs.testers.runNixOSTest {
         return wait_for(f"reply from {author} in {thread_id}", found, timeout=timeout)
 
     def upload_blob(node, name, data_bytes, thread_id=None, media_type="text/plain"):
-        qs = f"?thread_id={thread_id}" if thread_id else ""
+        from urllib.parse import urlencode
+        path = "/fed/v1/blobs"
+        query = {"name": name}
+        _, grant = api(node, "POST", "/fed/v1/studio/grants", {
+            "service": "share", "method": "POST", "path": path, "query": query,
+            "threadId": thread_id, "intent": {"media_type": media_type,
+                "size_bytes": len(data_bytes), "sha256": hashlib.sha256(data_bytes).hexdigest()},
+        })
         cmd = [
-            "curl", "-fsS", "--unix-socket", "/run/chobits/proxy/http.sock",
-            "-X", "POST",
-            "-H", "x-auth-issuer: https://keycloak.demo/realms/team",
-            "-H", "x-auth-subject: alice-sub",
-            "-H", f"Content-Type: {media_type}",
-            "-H", f"x-chobits-filename: {name}",
-            "--data-binary", "@-",
-            f"http://localhost/fed/v1/blobs{qs}",
+            "curl", "-fsS", "-X", "POST",
+            "-H", "Authorization: Bearer " + grant["grant"],
+            "-H", f"Content-Type: {media_type}", "--data-binary", "@-",
+            grant["shareOrigin"] + path + "?" + urlencode(query),
         ]
         py = (
             f"import base64, subprocess, sys; "
@@ -843,7 +879,7 @@ pkgs.testers.runNixOSTest {
     request = f"@{review} Please review PR #42 {uuid.uuid4().hex}"
     retry_headers = {"Idempotency-Key": uuid.uuid4().hex}
     for _ in range(2):
-        post(siteA, t1_id, request, attachments=[blob["ref"]], headers=retry_headers)
+        post(siteA, t1_id, request, attachments=[blob], headers=retry_headers)
     p1 = committed(siteB, t1["id"], alice, request)
     assert [att["sha256"] for att in p1["attachments"]] == [digest], p1
     reply_post = wait_for_reply(siteA, t1_id, review, in_reply_to=p1["seq"])
@@ -852,13 +888,18 @@ pkgs.testers.runNixOSTest {
     home_posts = thread_posts(siteB, t1["id"])
     assert [shared_post(p, observer) for p in observed] == [shared_post(p, admin_b) for p in home_posts]
 
-    # The uploader is offline. The home must serve the actual bytes including binary data.
-    siteA.succeed("systemctl stop chobits.service")
-    siteB.succeed("curl -fsS --unix-socket /run/chobits/proxy/http.sock "
-                  "-H 'x-auth-issuer: https://keycloak.demo/realms/team' -H 'x-auth-subject: admin-b-sub' "
-                  f"http://localhost/fed/v1/blobs/{digest} -o /tmp/download")
+    # The uploader site (core and Share Server) is offline. The home must serve the actual bytes including binary data.
+    siteA.succeed("systemctl stop chobits.service babylon.service")
+    path = f"/fed/v1/blobs/{digest}"
+    _, download = api(siteB, "POST", "/fed/v1/studio/grants", {
+        "service": "share", "method": "GET", "path": path, "query": {}, "threadId": t1["id"],
+    })
+    siteB.succeed(shlex.join(["curl", "-fsS", "-H", "Authorization: Bearer " + download["grant"],
+                             download["shareOrigin"] + path, "-o", "/tmp/download"]))
     assert siteB.succeed("sha256sum /tmp/download").split()[0] == digest
-    siteA.succeed("systemctl start chobits.service")
+    siteA.succeed("systemctl start chobits.service babylon.service")
+    siteA.wait_for_unit("chobits.service")
+    siteA.wait_for_unit("babylon.service")
     siteA.wait_for_file("/run/chobits/proxy/http.sock")
 
     print("=== Scene 3: Human Execution Gate hold while ordinary thread work keeps flowing ===")
@@ -1037,11 +1078,16 @@ pkgs.testers.runNixOSTest {
 
     print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()
-    siteC.wait_for_unit("chobits.service")
-    siteC.wait_for_unit("chobits-worker@omp.service")
-    siteC.wait_for_open_port(8787)
+    for u in ("chobits.service", "babylon.service", "aigis.service", "chobits-worker@omp.service"):
+        siteC.wait_for_unit(u)
+    for port in (8787, 8790, 8791, 8793):
+        siteC.wait_for_open_port(port)
     siteC.wait_for_file("/run/chobits/proxy/http.sock")
     siteC.wait_for_file("/run/chobits/admin.sock")
+    siteC.wait_until_succeeds(
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        timeout=30,
+    )
     account(siteC, "carol")
     # C initiates, so A's auto-accept rule for site-a cannot satisfy this case.
     # Exercise both console decisions and verify the other side sees the same outcome.

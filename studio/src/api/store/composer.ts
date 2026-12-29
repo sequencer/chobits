@@ -97,7 +97,7 @@ export function createComposerActions({
       const pendingQuotes = isDirect ? [] : (cur.composerQuotesByThread[threadId] ?? []);
       const quoteMode = cur.composerQuoteModeByThread[threadId] ?? 'stacked';
       const draftInput = isDirect ? override.body!.trim() : (readDraft(threadId) ?? '').trim();
-      const attachments = isDirect ? [] : (cur.composerAttachmentsByThread[threadId] ?? []);
+      const attachments = isDirect ? (override.attachments ?? []) : (cur.composerAttachmentsByThread[threadId] ?? []);
       if (!draftInput && pendingQuotes.length === 0 && attachments.length === 0) return false;
 
       const currentLoc = loc();
@@ -127,11 +127,62 @@ export function createComposerActions({
         ...Object.entries(effectiveSkipped).filter(([, s]) => s).map(([a]) => a),
       ]));
 
-      const payload = buildCreatePostWirePayloadHelper(
+      const basePayload = buildCreatePostWirePayloadHelper(
         isDirect ? undefined : threadId,
         { body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll, ...(forceSilent ? { silent: true } : {}) },
         cur.identities,
       );
+      const payload = override?.secretLeaseIds?.length
+        ? { ...basePayload, secretLeaseIds: override.secretLeaseIds }
+        : basePayload;
+
+      // Capture unsent composer state so recoverable failures (409 stage_expired,
+      // 503 share_unavailable / workspace_unavailable) never silently drop drafts.
+      const savedDraft = isDirect ? '' : (readDraft(threadId) ?? '');
+      const savedAttachments = isDirect ? [] : [...attachments];
+      const savedReplyTarget = isDirect ? null : replyTarget;
+      const savedQuotes = isDirect ? [] : [...pendingQuotes];
+      const savedSkipped = isDirect ? {} : { ...(cur.skippedWakeByThread[threadId] ?? {}) };
+      const shouldPreserveDraftOnError = (err: unknown): boolean =>
+        api.isStageExpiredError(err) ||
+        api.isShareUnavailableError(err) ||
+        api.isWorkspaceUnavailableError(err);
+      const restoreComposerDraft = () => {
+        if (isDirect) return;
+        updateDrafts((p) => (p[threadId]?.trim() ? p : { ...p, [threadId]: savedDraft }));
+        if (savedAttachments.length > 0) {
+          setComposerAttachmentsByThread((p) => {
+            const current = p[threadId] ?? [];
+            const seen = new Set(current.map((a) => a.uri));
+            const restored = [...current, ...savedAttachments.filter((a) => !seen.has(a.uri))];
+            return { ...p, [threadId]: restored };
+          });
+        }
+        if (savedReplyTarget) {
+          setReplyTargetByThread((p) => (p[threadId] ? p : { ...p, [threadId]: savedReplyTarget }));
+        }
+        if (savedQuotes.length > 0) {
+          setComposerQuotesByThread((p) => ((p[threadId]?.length ?? 0) > 0 ? p : { ...p, [threadId]: savedQuotes }));
+        }
+        if (Object.keys(savedSkipped).length > 0) {
+          setSkippedWakeByThread((p) => (Object.keys(p[threadId] ?? {}).length > 0 ? p : { ...p, [threadId]: savedSkipped }));
+        }
+      };
+
+      const upsertPendingSubmission = (
+        existing: readonly PendingThreadSubmission[] | undefined,
+        tempId: string | null,
+        entry: PendingThreadSubmission,
+      ): PendingThreadSubmission[] => {
+        const list = existing ?? [];
+        const withoutTemp = tempId ? list.filter((s) => s.id !== tempId) : list;
+        if (entry.operationId && withoutTemp.some((s) => s.operationId === entry.operationId)) {
+          return withoutTemp.map((s) =>
+            s.operationId === entry.operationId ? { ...s, ...entry, id: s.id } : s,
+          );
+        }
+        return [...withoutTemp, entry];
+      };
 
       // Remote threads: NEVER assign a provisional canonical seq; track pending submission cleanly.
       if (remote) {
@@ -165,18 +216,21 @@ export function createComposerActions({
           } else if (res?.status === 'rejected') {
             mapThread(threadId, (t) => ({
               ...t,
-              pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
-                s.id === pendingOp.id
-                  ? { ...s, operationId: durableOpId, status: 'rejected', error: res.error ?? 'Rejected by home site' }
-                  : s,
-              ),
+              pendingSubmissions: upsertPendingSubmission(t.pendingSubmissions, pendingOp.id, {
+                ...pendingOp,
+                operationId: durableOpId,
+                status: 'rejected',
+                error: res.error ?? 'Rejected by home site',
+              }),
             }));
           } else if (res?.status === 'pending' || res?.pending) {
             mapThread(threadId, (t) => ({
               ...t,
-              pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
-                s.id === pendingOp.id ? { ...s, operationId: durableOpId, status: 'pending' } : s,
-              ),
+              pendingSubmissions: upsertPendingSubmission(t.pendingSubmissions, pendingOp.id, {
+                ...pendingOp,
+                operationId: durableOpId,
+                status: 'pending',
+              }),
             }));
           } else {
             mapThread(threadId, (t) => ({
@@ -193,6 +247,15 @@ export function createComposerActions({
           }
           if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
         }).catch((err) => {
+          if (shouldPreserveDraftOnError(err)) {
+            mapThread(threadId, (t) => ({
+              ...t,
+              pendingSubmissions: (t.pendingSubmissions ?? []).filter((s) => s.id !== pendingOp.id),
+            }));
+            restoreComposerDraft();
+            handleMutationFailure(err, { reconcile: false });
+            return;
+          }
           mapThread(threadId, (t) => ({
             ...t,
             pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
@@ -229,6 +292,7 @@ export function createComposerActions({
         extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evSkippedWake', { seq: nextSeq, targets: skippedAll.map(formatMentionHandle).join(', ') })));
       }
       const newPost: ThreadPostItem = { type: 'post', seq: nextSeq, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: resolvedInReplyTo, body: rawDraft, mentions, attachments, triggeredRuns: [], unreadFor, unhandledMentionFor };
+      const extraEventIds = new Set(extraEvents.map((ev) => ev.id));
       mapThread(threadId, (t) => ({
         ...t, updatedAt: createdAt, participants: nextParticipants,
         items: updateThreadActivity(t.items, cur.viewer, {
@@ -241,9 +305,38 @@ export function createComposerActions({
         setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
       }
       void api.apiCreatePost(threadId, payload).then((res) => {
-        if (res?.thread?.id) setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+        if (res?.thread?.id) {
+          setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+        } else if (res?.status === 'pending' || res?.pending) {
+          const opId = res.operationId ?? `op-${shortHex(12)}`;
+          mapThread(threadId, (t) => ({
+            ...t,
+            items: t.items.filter((item) => item.id !== newPost.id && !extraEventIds.has(item.id)),
+            pendingSubmissions: upsertPendingSubmission(t.pendingSubmissions, null, {
+              id: `pend-${opId}`,
+              operationId: opId,
+              kind: 'post',
+              author: cur.viewer,
+              inReplyTo: resolvedInReplyTo,
+              body: rawDraft,
+              createdAt,
+              status: 'pending',
+            }),
+          }));
+        }
         if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
-      }).catch((err) => handleMutationFailure(err));
+      }).catch((err) => {
+        if (shouldPreserveDraftOnError(err)) {
+          mapThread(threadId, (t) => ({
+            ...t,
+            items: t.items.filter((item) => item.id !== newPost.id && !extraEventIds.has(item.id)),
+          }));
+          restoreComposerDraft();
+          handleMutationFailure(err, { reconcile: false });
+          return;
+        }
+        handleMutationFailure(err);
+      });
       return true;
     },
   } satisfies Partial<StudioApi>;

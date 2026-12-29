@@ -10,9 +10,9 @@ use tokio::{
 pub(super) struct Installation {
     pub directory: PathBuf,
     #[serde(default)]
-    assets: Option<PathBuf>,
+    pub(super) assets: Option<PathBuf>,
     #[serde(default)]
-    bin: Option<PathBuf>,
+    pub(super) bin: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]

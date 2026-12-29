@@ -107,6 +107,15 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum BlobsCommand {
+    /// Run offline Share Server garbage collection over the admin Unix socket.
+    Gc {
+        #[command(flatten)]
+        console: ConsoleArgs,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Serve(ServeArgs),
@@ -114,6 +123,7 @@ pub enum CliCommand {
     Config(ConfigArgs),
     Person(PersonCommand),
     Peer(PeerCommand),
+    Blobs(BlobsCommand),
 }
 
 #[derive(Debug, Parser)]
@@ -148,6 +158,11 @@ enum CliSubcommand {
         #[command(subcommand)]
         command: PeerCommand,
     },
+    /// Manage Share Server blob storage maintenance over admin.sock.
+    Blobs {
+        #[command(subcommand)]
+        command: BlobsCommand,
+    },
 }
 
 impl Cli {
@@ -159,6 +174,7 @@ impl Cli {
             Some(CliSubcommand::Config(args)) => CliCommand::Config(args),
             Some(CliSubcommand::Person { command }) => CliCommand::Person(command),
             Some(CliSubcommand::Peer { command }) => CliCommand::Peer(command),
+            Some(CliSubcommand::Blobs { command }) => CliCommand::Blobs(command),
         }
     }
 }
@@ -241,7 +257,7 @@ fn resolve_admin_socket_path(
     }
     let settings = Settings::load_from_path(config_path)?;
     anyhow::ensure!(
-        settings.site.http.enable_admin_socket != Some(false),
+        settings.admin_socket_enabled(),
         "The admin socket is disabled in this configuration"
     );
     Ok(settings.admin_socket_path())
@@ -368,6 +384,16 @@ impl Console {
     }
 }
 
+pub async fn run_blobs_command(cmd: BlobsCommand) -> Result<()> {
+    match cmd {
+        BlobsCommand::Gc { console } => {
+            let result: Value = console.connect()?.request("blobs/gc", Some(json!({}))).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
+    }
+}
+
 pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
     let result = match cmd {
         PeerCommand::Pair { endpoint, console } => return console.connect()?.pair(endpoint).await,
@@ -411,7 +437,7 @@ fn parse_dotenv_str(raw: &str) -> std::collections::HashMap<String, String> {
     out
 }
 
-async fn probe_tcp_http_status(addr: SocketAddr, path: &str) -> Result<u16, String> {
+async fn probe_tcp_http_response(addr: SocketAddr, path: &str) -> Result<(u16, String), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let timeout = std::time::Duration::from_secs(2);
     let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
@@ -427,18 +453,33 @@ async fn probe_tcp_http_status(addr: SocketAddr, path: &str) -> Result<u16, Stri
         .await
         .map_err(|_| format!("tcp://{addr}{path}: write timed out"))?
         .map_err(|e| format!("tcp://{addr}{path}: {e}"))?;
-    let mut buf = [0u8; 256];
-    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
-        .await
-        .map_err(|_| format!("tcp://{addr}{path}: read timed out"))?
-        .map_err(|e| format!("tcp://{addr}{path}: {e}"))?;
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let status_line = head.lines().next().unwrap_or("");
-    status_line
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let _ = tokio::time::timeout(timeout, async {
+        while buf.len() < 16_384 {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    })
+    .await;
+    let raw = String::from_utf8_lossy(&buf);
+    let status_line = raw.lines().next().unwrap_or("");
+    let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("tcp://{addr}{path}: invalid HTTP response '{status_line}'"))
+        .ok_or_else(|| format!("tcp://{addr}{path}: invalid HTTP response '{status_line}'"))?;
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.trim().to_owned())
+        .unwrap_or_default();
+    Ok((code, body))
+}
+
+async fn probe_tcp_http_status(addr: SocketAddr, path: &str) -> Result<u16, String> {
+    probe_tcp_http_response(addr, path).await.map(|(c, _)| c)
 }
 
 #[cfg(unix)]
@@ -499,15 +540,22 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
     let mut healthy = true;
 
     let worker_target = chobits_config::connect_target_for_bind_addr(site.listen_addr);
-    match probe_tcp_http_status(worker_target, "/readyz").await {
-        Ok(code) if (200..300).contains(&code) => {
+    let mut readiness_detail: Option<Value> = None;
+    match probe_tcp_http_response(worker_target, "/readyz").await {
+        Ok((code, body)) if (200..300).contains(&code) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                readiness_detail = Some(parsed);
+            }
             checks.push(json!({
                 "name": "worker_listener",
                 "ok": true,
                 "detail": format!("http://{worker_target}/readyz -> {code}")
             }));
         }
-        Ok(code) => {
+        Ok((code, body)) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                readiness_detail = Some(parsed);
+            }
             healthy = false;
             checks.push(json!({
                 "name": "worker_listener",
@@ -564,8 +612,37 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         }
     };
 
+    let db_state = readiness_detail
+        .as_ref()
+        .and_then(|v| v.get("database"))
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let share_state = readiness_detail
+        .as_ref()
+        .and_then(|v| v.get("share"))
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let workspace_state = readiness_detail
+        .as_ref()
+        .and_then(|v| v.get("workspace"))
+        .and_then(Value::as_str)
+        .unwrap_or(if site.workspace.enabled {
+            "unavailable"
+        } else {
+            "disabled"
+        });
+    let readiness_status = readiness_detail
+        .as_ref()
+        .and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or(if healthy { "ready" } else { "degraded" });
+
     let payload = json!({
         "healthy": healthy,
+        "status": readiness_status,
+        "database": db_state,
+        "share": share_state,
+        "workspace": workspace_state,
         "site_id": site.site_id,
         "config_path": active_cfg_path.as_ref().map(|p| p.display().to_string()),
         "listen_addr": site.listen_addr.to_string(),
@@ -577,9 +654,13 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "site={} healthy={} config={}",
+            "site={} healthy={} status={} database={} share={} workspace={} config={}",
             site.site_id,
             healthy,
+            readiness_status,
+            db_state,
+            share_state,
+            workspace_state,
             active_cfg_path
                 .as_ref()
                 .map(|p| p.display().to_string())

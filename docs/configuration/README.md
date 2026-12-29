@@ -16,7 +16,9 @@ chobits config describe site.auth_gateway
 
 | Process | Required in a new file | Required at startup |
 |---|---|---|
-| Site | `site.id` | Site ID and a nonempty worker token |
+| Site (`chobits serve`) | `site.id` | Site ID and a nonempty worker token |
+| Babylon (`babylon`) | `site.id` | Site ID, Share Server listeners/origins, internal mTLS credentials and `site.blobs` backend |
+| Aigis (`aigis`) | `site.id` | Site ID, workspace listeners/origins, internal mTLS credentials and writable `paths.workspaces_dir` |
 | Worker | `worker` when using a worker-only file | The same token as the site, a reachable worker API and the selected harness executable |
 | Directory | `directory` when using a directory-only file | A writable database location |
 
@@ -73,7 +75,8 @@ chobits serve --check
 `chobits serve --check` checks the site's startup settings and credentials
 without starting listeners. Workers have their own startup checks.
 
-The site and workers use the first configured credential source.
+Core and workers use the first configured worker credential source.
+Aigis and Babylon never need the worker token.
 
 1. `--token-file PATH` on a worker's `connect` command
 2. `CHOBITS_WORKER_TOKEN`
@@ -94,6 +97,10 @@ of the Nix store and restrict access to the account running the process.
 | Studio and human APIs behind an auth gateway | `site.auth_gateway` | Unix socket at `<runtime_dir>/proxy/http.sock` |
 | Local administrative commands | `site.admin_socket_path` | `<runtime_dir>/admin.sock` |
 | Site peering | `site.federation` | Off |
+| Share Server artifact ingress | `site.share.listen_addr` | `127.0.0.1:8791` |
+| Share Server peer blob mTLS | `site.share.peer_listen_addr` | Off. NixOS uses port `8793` when `peer_origin` is set. |
+| Workspace + preview unified ingress | `site.workspace.listen_addr` | `127.0.0.1:8793` (NixOS uses `8790`) |
+| Internal loopback mTLS (core / share / workspace) | `site.internal.core_listen_addr`, `site.share.internal_listen_addr`, `site.workspace.internal_listen_addr` | Loopback ports `8790` / `8792` / `8794` (NixOS uses `18790` / `18791` / `18792`) |
 | Directory process | `directory.listen_addr` | `127.0.0.1:8700` |
 
 ### Auth gateway
@@ -118,20 +125,8 @@ assert a user's identity. Forwarded client addresses and browser origins
 have no effect on that decision. Repeat `--trusted-auth-gateway` or separate
 entries with commas. Use a protected network link for a remote gateway.
 
-In the [WUH example](examples/wuh.json), the site listens on `10.233.2.2`
-and the OIDC gateway connects from `10.233.2.1`.
-
-```json
-{
-  "site": {
-    "id": "chobits.wuh.xinpian.tech",
-    "auth_gateway": {
-      "listen_addr": "10.233.2.2:8789",
-      "trusted_ips": ["10.233.2.1"]
-    }
-  }
-}
-```
+In the [TCP gateway example](examples/tcp-gateway.json), the site listens
+on `10.233.2.2:8789` and the OIDC gateway connects from `10.233.2.1`.
 
 Use `CHOBITS_AUTH_GATEWAY_SOCKET`, or `CHOBITS_AUTH_GATEWAY_LISTEN` with
 `CHOBITS_TRUSTED_AUTH_GATEWAYS` (comma-separated), or `CHOBITS_NO_AUTH_GATEWAY=true`.
@@ -169,7 +164,10 @@ omp-chan connect
 Use a [shared configuration](examples/shared.json) on a single host or a
 [worker configuration](examples/worker.json) on a separate host. An explicit
 server URL overrides `CHOBITS_SERVER_URL` and the configured API URL. The
-worker and site must agree on the token and have access to the workspace.
+worker and site must agree on the token. Workspace and workers mount the
+same working trees at the same absolute root. Keep them inaccessible to
+core and the Share Server. See
+[deployment](../deployment-and-ci.md#share-server-and-workspace-rollout).
 
 ```sh
 codex-chan connect --config /etc/chobits/config.json --check
@@ -250,6 +248,40 @@ directory. Blob storage defaults to `fs` under `<state_dir>/blobs`. Use
 `site.blobs.backend = "s3"` with a required `bucket` and runtime credentials,
 or `memory` for disposable tests. The request limit is 16 MiB and the blob
 limit is 512 MiB. The default log filter is `info`.
+The operator supplies the age threshold when running
+[manual blob collection](../deployment-and-ci.md#manual-blob-collection).
+There is no retention setting in `site.blobs`.
+
+In the multi-service layout ([architecture](../architecture.md#44-site-services)), the shared
+configuration defines three service-boundary sections while keeping `site.blobs` and
+`paths.workspaces_dir` unchanged:
+
+- `site.share`: `internal_listen_addr` (loopback-only), `listen_addr`,
+  `peer_listen_addr`, `public_origin` (`shareOrigin`), and `peer_origin`
+  (advertised to peers as `features.share_origin`).
+- `site.workspace`: set to `null` (or `services.chobits.workspace.enable = false`
+  in NixOS) to disable workspace and report `"workspace": "disabled"`. When
+  enabled, configures `internal_listen_addr` (loopback-only),
+  `listen_addr` (unified host ingress for workspace APIs and previews),
+  `public_origin` (`workspaceOrigin`), `max_upload_bytes` (default 512 MiB),
+  and `preview` (`domain`, `studio_origin`, `plugins`, replacing the retired
+  `CHOBITS_PREVIEW_CONFIG` `listen_addr` and NixOS `services.chobits.preview.port`).
+- `site.internal`: `core_listen_addr` (loopback-only internal callback mTLS
+  listener) plus optional `ca_cert_file`, `core_cert`, `core_key`, `share_cert`,
+  `share_key`, `workspace_cert`, and `workspace_key` when not using SPIFFE.
+
+On NixOS, `nixosModules.chobits` packages `chobits.service` (`chobits`),
+`babylon.service` (`babylon`), and optional
+`aigis.service` (`aigis`) as independently supervised
+units without `Requires=`/`BindsTo=` coupling core to companion services.
+`nixosModules.worker` always runs `chobits-worker@.service` under the dedicated
+`chobits-worker` account (even when co-located), sharing only `paths.workspaces_dir`
+via the `chobits-worktree` group (`services.chobits.workspaceGroup`). Each
+service binary (`chobits serve`, `babylon`, `aigis`) supports `--check`.
+Run each check under its own account. Set `ca_cert_file` and a distinct
+certificate and key pair per enabled role when providing explicit internal
+TLS files. Keep private keys separate. The single-user development setup
+can generate local credentials in `<state_dir>/internal-pki` at startup.
 
 ### Manage accounts and peers
 
@@ -335,7 +367,7 @@ starting new requests because the signature now covers `issued_at`.
 Existing pins are retained.
 
 Use one layout per file. For NixOS edit the module settings that generate
-the file. Check a shared file with both processes before deployment.
+the file. Check a shared file under every enabled service account before deployment.
 
 ```sh
 chobits serve --check --config /path/to/copy.json

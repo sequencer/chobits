@@ -158,6 +158,159 @@ pub struct SiteConfig {
     /// Artifact blob storage settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<BlobsConfig>,
+    /// Standalone Share Server ingress, peer transfer, and internal mTLS settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareServiceConfig>,
+    /// Optional Workspace + Preview service settings. Omit for defaults, set to `null` or `enabled: false` to disable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable"
+    )]
+    pub workspace: Option<Option<WorkspaceServiceConfig>>,
+    /// Loopback internal mTLS listener and PKI bundle settings for Core, Share Server, and Workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<InternalMtlsConfig>,
+}
+
+/// Standalone Share Server settings (`site.share`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShareServiceConfig {
+    /// IP:port bind address for Share Server client ingress (default: `127.0.0.1:8791`).
+    #[serde(default, alias = "ingress_listen_addr", skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    /// Allow binding `listen_addr` to a non-loopback address (default: `false`).
+    #[serde(
+        default,
+        alias = "allow_non_loopback_ingress",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_non_loopback: Option<bool>,
+    /// Public HTTP(S) origin advertised to Studio and workers (`shareOrigin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_origin: Option<String>,
+    /// Optional IP:port bind address for Share Server peer mTLS blob transfers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_listen_addr: Option<String>,
+    /// Optional HTTPS origin advertised to paired peers in `features.share_origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_origin: Option<String>,
+    /// Loopback IP:port for internal Core <-> Share Server mTLS RPC (default: `127.0.0.1:8792`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_listen_addr: Option<String>,
+    /// Optional exact Studio origin allowed for cross-origin CORS requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_origin: Option<String>,
+}
+
+/// Installed preview plugin declaration under `site.workspace.preview.plugins`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspacePreviewPluginConfig {
+    /// Absolute path to the operator-owned preview plugin directory.
+    pub directory: String,
+    /// Optional absolute path to extra tool binaries mounted inside the preview sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    /// Optional absolute path to static viewer assets mounted at `/assets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<String>,
+}
+
+/// Preview runtime and wildcard domain settings hosted on the unified workspace ingress listener.
+/// Legacy `listen_addr` and `port` fields are retired and rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspacePreviewConfig {
+    /// Wildcard DNS suffix for preview instances (e.g. `preview.example.org`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Exact HTTPS Studio origin permitted to launch and frame previews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_origin: Option<String>,
+    /// Installed operator-owned preview plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<WorkspacePreviewPluginConfig>>,
+}
+
+/// Standalone Workspace + Preview service settings (`site.workspace`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceServiceConfig {
+    /// Enable or disable the workspace service (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// IP:port bind address for unified Workspace + Preview client ingress (default: `127.0.0.1:8793`).
+    #[serde(default, alias = "ingress_listen_addr", skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    /// Allow binding `listen_addr` to a non-loopback address (default: `false`).
+    #[serde(
+        default,
+        alias = "allow_non_loopback_ingress",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_non_loopback: Option<bool>,
+    /// Public HTTP(S) origin advertised to Studio (`workspaceOrigin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_origin: Option<String>,
+    /// Loopback IP:port for internal Core <-> Workspace mTLS RPC (default: `127.0.0.1:8794`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_listen_addr: Option<String>,
+    /// Absolute workspaces root directory override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Alias for absolute workspaces root directory override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces_dir: Option<String>,
+    /// Maximum raw workspace upload size in bytes (default: `536870912`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_bytes: Option<u64>,
+    /// Optional exact Studio origin allowed for cross-origin CORS requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_origin: Option<String>,
+    /// Optional preview gateway configuration sharing the workspace ingress listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<WorkspacePreviewConfig>,
+}
+
+/// Loopback internal mTLS listener and credential paths (`site.internal`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InternalMtlsConfig {
+    /// Loopback IP:port for Core's internal callback mTLS listener (default: `127.0.0.1:8790`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_listen_addr: Option<String>,
+    /// Absolute path to the internal mTLS CA certificate PEM bundle.
+    #[serde(default, alias = "ca_bundle", skip_serializing_if = "Option::is_none")]
+    pub ca_cert_file: Option<String>,
+    /// Absolute path to this service's internal mTLS leaf certificate PEM file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<String>,
+    /// Absolute path to this service's internal mTLS private key PEM file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+    /// Per-service internal mTLS leaf certificate PEM path for Core (shared config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_cert: Option<String>,
+    /// Per-service internal mTLS private key PEM path for Core (shared config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_key: Option<String>,
+    /// Per-service internal mTLS leaf certificate PEM path for Share Server (shared config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_cert: Option<String>,
+    /// Per-service internal mTLS private key PEM path for Share Server (shared config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_key: Option<String>,
+    /// Per-service internal mTLS leaf certificate PEM path for Workspace (shared config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_cert: Option<String>,
+    /// Per-service internal mTLS private key PEM path for Workspace (shared config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key: Option<String>,
+    /// Optional SPIFFE trust domain for local internal mTLS certificates (default: `chobits.local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_domain: Option<String>,
 }
 
 /// Worker and per-turn agent HTTP API listener settings.
@@ -737,6 +890,179 @@ impl ConfigDocument {
                     "site.blobs.root_dir requires fs"
                 );
             }
+            if let Some(share) = &site.share {
+                if let Some(addr) = &share.listen_addr {
+                    let bind = check_addr("site.share.listen_addr", addr)?;
+                    ensure!(
+                        bind.ip().is_loopback() || share.allow_non_loopback == Some(true),
+                        "site.share.listen_addr needs a loopback address or explicit allow_non_loopback"
+                    );
+                }
+                if let Some(origin) = &share.public_origin {
+                    check_http_url("site.share.public_origin", origin)?;
+                }
+                if let Some(addr) = &share.peer_listen_addr {
+                    check_addr("site.share.peer_listen_addr", addr)?;
+                }
+                if let Some(origin) = &share.peer_origin {
+                    ensure!(
+                        https_origin(origin),
+                        "site.share.peer_origin must be a valid https:// origin without path, query, fragment, or credentials"
+                    );
+                }
+                if let Some(addr) = &share.internal_listen_addr {
+                    let bind = check_addr("site.share.internal_listen_addr", addr)?;
+                    ensure!(
+                        bind.ip().is_loopback(),
+                        "site.share.internal_listen_addr must be a loopback address"
+                    );
+                }
+                if let Some(origin) = &share.studio_origin {
+                    check_http_url("site.share.studio_origin", origin)?;
+                }
+            }
+            if let Some(Some(ws)) = &site.workspace {
+                if let Some(addr) = &ws.listen_addr {
+                    let bind = check_addr("site.workspace.listen_addr", addr)?;
+                    ensure!(
+                        bind.ip().is_loopback() || ws.allow_non_loopback == Some(true),
+                        "site.workspace.listen_addr needs a loopback address or explicit allow_non_loopback"
+                    );
+                }
+                if let Some(origin) = &ws.public_origin {
+                    check_http_url("site.workspace.public_origin", origin)?;
+                }
+                if let Some(addr) = &ws.internal_listen_addr {
+                    let bind = check_addr("site.workspace.internal_listen_addr", addr)?;
+                    ensure!(
+                        bind.ip().is_loopback(),
+                        "site.workspace.internal_listen_addr must be a loopback address"
+                    );
+                }
+                if let Some(dir) = &ws.dir {
+                    check_abs_path("site.workspace.dir", dir)?;
+                }
+                if let Some(dir) = &ws.workspaces_dir {
+                    check_abs_path("site.workspace.workspaces_dir", dir)?;
+                }
+                if let (Some(a), Some(b)) = (&ws.dir, &ws.workspaces_dir) {
+                    ensure!(
+                        a == b,
+                        "site.workspace.dir and site.workspace.workspaces_dir must not conflict"
+                    );
+                }
+                if let Some(bytes) = ws.max_upload_bytes {
+                    ensure!(bytes > 0, "invalid value for site.workspace.max_upload_bytes");
+                }
+                if let Some(origin) = &ws.studio_origin {
+                    check_http_url("site.workspace.studio_origin", origin)?;
+                }
+                if let Some(prev) = &ws.preview {
+                    if let Some(domain) = &prev.domain {
+                        ensure!(
+                            !domain.is_empty()
+                                && domain.split('.').all(|s| {
+                                    !s.is_empty()
+                                        && s.bytes().all(|b| {
+                                            b.is_ascii_lowercase()
+                                                || b.is_ascii_digit()
+                                                || b == b'-'
+                                        })
+                                }),
+                            "invalid value for site.workspace.preview.domain"
+                        );
+                    }
+                    if let Some(origin) = &prev.studio_origin {
+                        ensure!(
+                            https_origin(origin),
+                            "site.workspace.preview.studio_origin must be an HTTPS origin"
+                        );
+                        if let Some(domain) = &prev.domain
+                            && let Ok(parsed) = Url::parse(origin)
+                        {
+                            let host = parsed.host_str().unwrap_or_default();
+                            ensure!(
+                                host != domain && !host.ends_with(&format!(".{domain}")),
+                                "site.workspace.preview.studio_origin must be outside the preview domain suffix"
+                            );
+                        }
+                    }
+                    if let Some(plugins) = &prev.plugins {
+                        for p in plugins {
+                            check_abs_path("site.workspace.preview.plugins[].directory", &p.directory)?;
+                            if let Some(bin) = &p.bin {
+                                check_abs_path("site.workspace.preview.plugins[].bin", bin)?;
+                            }
+                            if let Some(assets) = &p.assets {
+                                check_abs_path("site.workspace.preview.plugins[].assets", assets)?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(internal) = &site.internal {
+                if let Some(addr) = &internal.core_listen_addr {
+                    let bind = check_addr("site.internal.core_listen_addr", addr)?;
+                    ensure!(
+                        bind.ip().is_loopback(),
+                        "site.internal.core_listen_addr must be a loopback address"
+                    );
+                }
+                let mut has_leaf = false;
+                for (cert_name, key_name, cert, key) in [
+                    (
+                        "cert_file",
+                        "key_file",
+                        &internal.cert_file,
+                        &internal.key_file,
+                    ),
+                    (
+                        "core_cert",
+                        "core_key",
+                        &internal.core_cert,
+                        &internal.core_key,
+                    ),
+                    (
+                        "share_cert",
+                        "share_key",
+                        &internal.share_cert,
+                        &internal.share_key,
+                    ),
+                    (
+                        "workspace_cert",
+                        "workspace_key",
+                        &internal.workspace_cert,
+                        &internal.workspace_key,
+                    ),
+                ] {
+                    match (cert, key) {
+                        (None, None) => continue,
+                        (Some(cert), Some(key)) => {
+                            check_abs_path(&format!("site.internal.{cert_name}"), cert)?;
+                            check_abs_path(&format!("site.internal.{key_name}"), key)?;
+                            has_leaf = true;
+                        }
+                        _ => bail!("site.internal requires {cert_name} and {key_name} together"),
+                    }
+                }
+                ensure!(
+                    internal.ca_cert_file.is_some() == has_leaf,
+                    "site.internal requires ca_cert_file and at least one certificate/key pair together"
+                );
+                if let Some(p) = &internal.ca_cert_file {
+                    check_abs_path("site.internal.ca_cert_file", p)?;
+                }
+                if let Some(td) = &internal.trust_domain {
+                    ensure!(
+                        !td.is_empty()
+                            && td.len() <= 255
+                            && td.bytes().all(|b| {
+                                matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_')
+                            }),
+                        "invalid value for site.internal.trust_domain"
+                    );
+                }
+            }
         }
 
         // The server also uses worker.token_file unless it has its own credential.
@@ -925,6 +1251,9 @@ const FIELDS: &[(&str, &str)] = &[
     ("site.blobs.prefix", "site.storage.prefix"),
     ("site.blobs.region", "site.storage.region"),
     ("site.blobs.endpoint_url", "site.storage.endpoint"),
+    ("site.share", "site.share"),
+    ("site.workspace", "site.workspace"),
+    ("site.internal", "site.internal"),
     ("paths.state_dir", "site.state_dir"),
     ("paths.runtime_dir", "site.runtime_dir"),
     ("paths.workspaces_dir", "site.workspaces_dir"),
@@ -1165,7 +1494,7 @@ fn structural_document(value: &Value) -> Result<ConfigDocument> {
     // Option. Neither should be silently rewritten when editing JSON.
     ensure!(
         serde_json::to_value(&doc)? == *value,
-        "Expected JSON objects for settings and null only for site.auth_gateway or site.admin_socket_path"
+        "Expected JSON objects for settings and null only for site.auth_gateway, site.admin_socket_path, or site.workspace"
     );
     if let Some(limits) = doc
         .site
@@ -1520,7 +1849,10 @@ fn get_at_path<'a>(root: &'a Value, segments: &[&str]) -> Option<&'a Value> {
 
 /// Only these options distinguish an explicit null from an omitted value.
 fn nullable_key(key: &str) -> bool {
-    matches!(key, "site.auth_gateway" | "site.admin_socket_path")
+    matches!(
+        key,
+        "site.auth_gateway" | "site.admin_socket_path" | "site.workspace"
+    )
 }
 
 fn key_schema<'a>(schema: &'a Value, segments: &[&str], key: &str) -> Result<&'a Value> {
@@ -1766,6 +2098,41 @@ pub fn describe_keys(prefix: Option<&str>) -> Vec<KeyDoc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_accepts_separate_internal_tls_identities() {
+        let mut doc = serde_json::json!({
+            "site": {
+                "id": "example",
+                "workspace": { "listen_addr": "127.0.0.1:8790" },
+                "share": { "listen_addr": "127.0.0.1:8791" },
+                "internal": {
+                    "ca_cert_file": "/ca.pem",
+                    "core_cert": "/core.crt", "core_key": "/core.key",
+                    "workspace_cert": "/workspace.crt", "workspace_key": "/workspace.key",
+                    "share_cert": "/share.crt", "share_key": "/share.key"
+                }
+            }
+        });
+        parse_for_server(&doc.to_string()).unwrap();
+        for field in ["ca_cert_file", "core_cert", "workspace_key", "share_cert"] {
+            let mut incomplete = doc.clone();
+            incomplete["site"]["internal"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                parse_for_server(&incomplete.to_string()).is_err(),
+                "{field}"
+            );
+        }
+        doc["site"]["internal"]["share_key"] = serde_json::json!("relative");
+        assert!(parse_for_server(&doc.to_string()).is_err());
+        doc["site"]["internal"] = serde_json::json!({
+            "ca_cert_file": "/ca.pem", "cert_file": "/leaf.crt", "key_file": "/leaf.key"
+        });
+        parse_for_server(&doc.to_string()).unwrap();
+    }
 
     #[test]
     fn shared_files_check_shape_globally_and_readiness_per_process() {

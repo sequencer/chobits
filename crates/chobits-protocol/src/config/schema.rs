@@ -1,7 +1,10 @@
 //! Internal settings (`deny_unknown_fields`) and environment bindings.
-use crate::federation::types::SiteFeatures;
+use crate::types::SiteFeatures;
 use anyhow::{Context, Result};
-use chobits_config::{AuthGatewayConfig, McpServerConfig, deserialize_nullable};
+use chobits_config::{
+    AuthGatewayConfig, InternalMtlsConfig, McpServerConfig, ShareServiceConfig,
+    WorkspaceServiceConfig, deserialize_nullable,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -83,6 +86,15 @@ pub(crate) struct SiteOptions {
     pub(crate) require_spiffe_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) directory_spiffe_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) share: Option<ShareServiceConfig>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable"
+    )]
+    pub(crate) workspace: Option<Option<WorkspaceServiceConfig>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) internal: Option<InternalMtlsConfig>,
 }
 
 impl SiteOptions {
@@ -106,6 +118,9 @@ impl SiteOptions {
             && self.storage.is_empty()
             && self.require_spiffe_peers.is_none()
             && self.directory_spiffe_path.is_none()
+            && self.share.is_none()
+            && self.workspace.is_none()
+            && self.internal.is_none()
     }
 }
 
@@ -613,6 +628,118 @@ impl Settings {
         env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
         env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
+        // Share, Workspace, and Internal mTLS environment overrides.
+        if let Some(v) = env.text("CHOBITS_SHARE_LISTEN_ADDR") {
+            self.site
+                .share
+                .get_or_insert_with(Default::default)
+                .listen_addr = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_SHARE_PUBLIC_ORIGIN") {
+            self.site
+                .share
+                .get_or_insert_with(Default::default)
+                .public_origin = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_SHARE_PEER_LISTEN_ADDR") {
+            self.site
+                .share
+                .get_or_insert_with(Default::default)
+                .peer_listen_addr = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_SHARE_PEER_ORIGIN") {
+            self.site
+                .share
+                .get_or_insert_with(Default::default)
+                .peer_origin = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_SHARE_INTERNAL_LISTEN_ADDR") {
+            self.site
+                .share
+                .get_or_insert_with(Default::default)
+                .internal_listen_addr = Some(v);
+        }
+        let mut ws_enabled_override = None;
+        env.flag("CHOBITS_WORKSPACE_ENABLED", &mut ws_enabled_override)?;
+        if let Some(enabled) = ws_enabled_override {
+            if !enabled {
+                self.site.workspace = Some(None);
+            } else {
+                let ws = self
+                    .site
+                    .workspace
+                    .get_or_insert_with(|| Some(Default::default()))
+                    .get_or_insert_with(Default::default);
+                ws.enabled = Some(true);
+            }
+        }
+        if let Some(v) = env.text("CHOBITS_WORKSPACE_LISTEN_ADDR") {
+            let ws = self
+                .site
+                .workspace
+                .get_or_insert_with(|| Some(Default::default()))
+                .get_or_insert_with(Default::default);
+            ws.listen_addr = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_WORKSPACE_PUBLIC_ORIGIN") {
+            let ws = self
+                .site
+                .workspace
+                .get_or_insert_with(|| Some(Default::default()))
+                .get_or_insert_with(Default::default);
+            ws.public_origin = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_WORKSPACE_INTERNAL_LISTEN_ADDR") {
+            let ws = self
+                .site
+                .workspace
+                .get_or_insert_with(|| Some(Default::default()))
+                .get_or_insert_with(Default::default);
+            ws.internal_listen_addr = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_STUDIO_ORIGIN") {
+            self.site
+                .share
+                .get_or_insert_with(Default::default)
+                .studio_origin = Some(v.clone());
+            if let Some(ws) = self
+                .site
+                .workspace
+                .get_or_insert_with(|| Some(Default::default()))
+            {
+                ws.studio_origin = Some(v);
+            }
+        }
+        if let Some(v) = env.text("CHOBITS_INTERNAL_CORE_LISTEN_ADDR") {
+            self.site
+                .internal
+                .get_or_insert_with(Default::default)
+                .core_listen_addr = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_INTERNAL_CA_CERT_FILE") {
+            self.site
+                .internal
+                .get_or_insert_with(Default::default)
+                .ca_cert_file = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_INTERNAL_CERT_FILE") {
+            self.site
+                .internal
+                .get_or_insert_with(Default::default)
+                .cert_file = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_INTERNAL_KEY_FILE") {
+            self.site
+                .internal
+                .get_or_insert_with(Default::default)
+                .key_file = Some(v);
+        }
+        if let Some(v) = env.text("CHOBITS_INTERNAL_TRUST_DOMAIN") {
+            self.site
+                .internal
+                .get_or_insert_with(Default::default)
+                .trust_domain = Some(v);
+        }
         if let Some(filter) = env.text("RUST_LOG").filter(|s| !s.trim().is_empty()) {
             self.logging.filter = Some(filter);
         }

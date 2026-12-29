@@ -22,7 +22,7 @@ const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
 };
 
 export function normalizeWorkspacePath(raw: string): string {
-  const next = raw.trim().replace(/\\/g, '/').replace(/^chobits-file:\/\//i, '').replace(/^(?:\.\/|\/)+/, '').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  const next = raw.trim().replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
   return next === '.' ? '' : next;
 }
 
@@ -73,7 +73,11 @@ export function buildWorkspaceTree(files: WorkspaceFile[]): WorkspaceTreeNode[] 
 }
 
 export function downloadTextFile(filename: string, content: string): void {
-  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+  downloadBlobFile(filename, new Blob([content], { type: 'text/plain;charset=utf-8' }));
+}
+
+export function downloadBlobFile(filename: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;

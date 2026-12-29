@@ -316,6 +316,84 @@ impl FedDb {
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::raw_sql(include_str!("../../sql/005_service_boundaries.sql"))
+            .execute(&mut *tx)
+            .await?;
+
+        // `threads.summary_author`: record committed summary authorship for workspace link resolution.
+        let threads_has_summary_author: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'summary_author')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !threads_has_summary_author {
+            sqlx::query("ALTER TABLE threads ADD COLUMN summary_author TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // `blob_stages.staged_at`: give pre-upgrade private stages a full 24h stage lifetime
+        // from migration so existing drafts remain sendable (`docs/deployment-and-ci.md`).
+        let stage_has_staged_at: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('blob_stages') WHERE name = 'staged_at')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !stage_has_staged_at {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            sqlx::query("ALTER TABLE blob_stages ADD COLUMN staged_at INTEGER")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE blob_stages SET staged_at = $1 WHERE staged_at IS NULL")
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // `peer_operations.pending_op_json`: retain recoverable signed input alongside signed pending receipt.
+        let peer_op_has_pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_operations') WHERE name = 'pending_op_json')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !peer_op_has_pending {
+            sqlx::query("ALTER TABLE peer_operations ADD COLUMN pending_op_json TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // `peer_outbox.enqueue_seq`: durable per-stream enqueue order, immune to millisecond ties.
+        let outbox_has_seq: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_outbox') WHERE name = 'enqueue_seq')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !outbox_has_seq {
+            sqlx::query("ALTER TABLE peer_outbox ADD COLUMN enqueue_seq INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE peer_outbox SET enqueue_seq = rowid WHERE enqueue_seq = 0")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_peer_outbox_stream_order
+             ON peer_outbox(site_id, status, destination_site, home_site, thread_id, enqueue_seq)",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        // `directory_sites.share_endpoint`: configured HTTPS origin for each paired peer's Share Server.
+        let peer_has_share_ep: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('directory_sites') WHERE name = 'share_endpoint')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !peer_has_share_ep {
+            sqlx::query("ALTER TABLE directory_sites ADD COLUMN share_endpoint TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -457,5 +535,97 @@ mod tests {
         };
         let msg = format!("{err:#}");
         assert!(msg.contains("schema_version '2'"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn existing_pre_005_v3_db_backfills_stage_timestamps_and_outbox_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pre005.db");
+        let url = db_path.to_str().unwrap();
+        let before_ms = chrono::Utc::now().timestamp_millis();
+        {
+            let pool = open_sqlite_pool(url).await.unwrap();
+            sqlx::raw_sql(include_str!("../../sql/001_chobits_v3.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../../sql/002_project_plans.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../../sql/003_studio_completion.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../../sql/004_project_repositories.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO blob_stages
+                 (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, created_at)
+                 VALUES ('st-1', 'home', 'home', 'th-1', 'alice@home', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                         'draft.txt', 'text/plain', 5, NULL, 1700000000000)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO peer_outbox
+                 (id, site_id, operation_id, destination_site, path, home_site, thread_id, signed_op_json, status, next_attempt_at, created_at, updated_at)
+                 VALUES
+                 ('ob-1', 'home', 'op-1', 'peer', '/fed/v1/peer/threads/submit', 'home', 'th-1', '{}', 'pending', 1000, 1000, 1000),
+                 ('ob-2', 'home', 'op-2', 'peer', '/fed/v1/peer/threads/submit', 'home', 'th-1', '{}', 'pending', 1000, 1000, 1000)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        let db = FedDb::open(url).await.unwrap();
+        let after_ms = chrono::Utc::now().timestamp_millis();
+        let schema_ver: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(schema_ver, "3");
+
+        let staged_at: i64 = sqlx::query_scalar(
+            "SELECT staged_at FROM blob_stages WHERE site_id = 'home' AND thread_id = 'th-1'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            staged_at >= before_ms && staged_at <= after_ms,
+            "pre-upgrade blob stage must receive migration timestamp for full 24h lifetime: {staged_at}"
+        );
+
+        let seqs: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, enqueue_seq FROM peer_outbox WHERE site_id = 'home' ORDER BY enqueue_seq ASC",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(seqs.len(), 2);
+        assert_eq!(seqs[0].0, "ob-1");
+        assert_eq!(seqs[1].0, "ob-2");
+        assert!(seqs[0].1 < seqs[1].1);
+
+        // Verify additive 005 tables exist and reopening is idempotent.
+        for table in ["workspace_preparations", "blob_pending_holds", "site_maintenance"] {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $1)",
+            )
+            .bind(table)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(exists, "expected table {table}");
+        }
+        db.pool().close().await;
+        let _reopened = FedDb::open(url).await.unwrap();
     }
 }

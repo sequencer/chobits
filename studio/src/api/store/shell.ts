@@ -3,13 +3,14 @@ import type { StudioApi } from '../studioContext';
 import type { ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'handleMutationFailure' | 'setSearch' | 'setActionError' | 'setThemeState'
+  | 'connected' | 'handleMutationFailure' | 'refreshServiceReadiness' | 'reportError'
+  | 'setSearch' | 'setActionError' | 'setThemeState'
   | 'setTimelineFilterState' | 'setIdentityPopoverState' | 'setDirectoryOpenState' | 'setNewThreadModalOpen'
   | 'setNewThreadDefaultProjectId' | 'setNewProjectModalOpenState'
 >;
 
 export function createShellActions({
-  connected, handleMutationFailure, setSearch, setActionError, setThemeState, setTimelineFilterState,
+  connected, handleMutationFailure, refreshServiceReadiness, reportError, setSearch, setActionError, setThemeState, setTimelineFilterState,
   setIdentityPopoverState, setDirectoryOpenState, setNewThreadModalOpen, setNewThreadDefaultProjectId,
   setNewProjectModalOpenState,
 }: Dependencies) {
@@ -27,6 +28,8 @@ export function createShellActions({
     openNewThreadModal(defaultProjectId) { setNewThreadDefaultProjectId(defaultProjectId ?? null); setNewThreadModalOpen(true); },
     closeNewThreadModal() { setNewThreadModalOpen(false); },
     setNewProjectModalOpen: setNewProjectModalOpenState,
+    refreshServiceReadiness,
+    reportActionError: reportError,
     dismissActionError() {
       setActionError(null);
     },

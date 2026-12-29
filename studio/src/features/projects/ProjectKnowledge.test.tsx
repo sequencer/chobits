@@ -13,7 +13,8 @@ import { briefing, hasNewerPosts, recentArtifacts } from './projectKnowledgeData
 
 const projectId = 'proj-axi';
 const file: Attachment = {
-  name: 'review.patch', uri: 'chobits-blob://sha256/' + 'a'.repeat(64) + '/review.patch',
+  name: 'review.patch', uri: '/fed/v1/blobs/' + 'a'.repeat(64),
+  sha256: 'a'.repeat(64),
   path: 'review.patch', size: '42 B', kind: 'diff', isText: true,
 };
 const post: ThreadPostItem = {
@@ -77,7 +78,7 @@ it('hides an empty briefing and keeps both kinds of evidence in the compact prev
 it('retains distinct files from folded posts, links to the agreement, and searches the list', async () => {
   const source: ThreadPostItem = {
     ...post, seq: 2, id: 'p2', fusedIntoSeq: 4, fusedSourceSeqs: [], createdAt: '11:00:00',
-    attachments: [file, { ...file, name: 'changes.txt', uri: 'https://example.com/' }],
+    attachments: [file, { ...file, name: 'changes.txt', sha256: undefined, uri: 'https://example.com/' }],
   };
   const threads = [{ ...thread, items: [source, post] }];
   expect(recentArtifacts({ threads, projectId }).map(({ file }) => file.name)).toEqual(['review.patch', 'changes.txt']);

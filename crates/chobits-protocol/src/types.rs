@@ -10,7 +10,7 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 /// For PATCH fields, distinguish an absent key from an explicit JSON null.
-pub(super) fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -803,9 +803,16 @@ fn default_unmatched_hold() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum AgentAccessDecision {
-    Allow { sponsor: Option<Address> },
-    Hold { reason: String, approvers: Vec<String> },
-    Reject { reason: String },
+    Allow {
+        sponsor: Option<Address>,
+    },
+    Hold {
+        reason: String,
+        approvers: Vec<String>,
+    },
+    Reject {
+        reason: String,
+    },
 }
 
 impl AgentAccessDecision {
@@ -896,7 +903,11 @@ pub struct WorkerStatusEvent {
     pub detail: String,
     #[serde(default)]
     pub time: String,
-    #[serde(default, alias = "duration_ms", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "duration_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub duration_ms: Option<u64>,
 }
 
@@ -1038,11 +1049,21 @@ impl CheckpointRequest {
 
     pub fn acked_steer_seq(&self) -> u64 {
         match self {
-            Self::Running { acked_steer_seq, .. }
-            | Self::Completed { acked_steer_seq, .. }
-            | Self::Failed { acked_steer_seq, .. }
-            | Self::Cancelled { acked_steer_seq, .. }
-            | Self::SessionLost { acked_steer_seq, .. } => *acked_steer_seq,
+            Self::Running {
+                acked_steer_seq, ..
+            }
+            | Self::Completed {
+                acked_steer_seq, ..
+            }
+            | Self::Failed {
+                acked_steer_seq, ..
+            }
+            | Self::Cancelled {
+                acked_steer_seq, ..
+            }
+            | Self::SessionLost {
+                acked_steer_seq, ..
+            } => *acked_steer_seq,
         }
     }
 }
@@ -1083,6 +1104,8 @@ pub struct SiteFeatures {
     pub harnesses: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_origin: Option<String>,
 }
 
 impl SiteFeatures {
@@ -1099,6 +1122,7 @@ impl SiteFeatures {
                 overrides.harnesses.clone()
             },
             protocol_version: overrides.protocol_version.or(self.protocol_version),
+            share_origin: self.share_origin.clone(),
         }
     }
 }
@@ -1367,6 +1391,10 @@ pub enum FedError {
     },
     PayloadTooLarge(String),
     Unavailable(String),
+    UnavailableWithDetails {
+        message: String,
+        details: Value,
+    },
     Internal(anyhow::Error),
 }
 
@@ -1406,7 +1434,47 @@ impl FedError {
         }
     }
 
-    pub fn with_code(status: u16, code: &str, message: impl Into<String>, extra: Option<Map<String, Value>>) -> Self {
+    pub fn unavailable_with_details(message: impl Into<String>, details: Value) -> Self {
+        Self::UnavailableWithDetails {
+            message: message.into(),
+            details,
+        }
+    }
+
+    pub fn share_unavailable(message: impl Into<String>) -> Self {
+        Self::with_code(503, "share_unavailable", message, None)
+    }
+
+    pub fn workspace_unavailable(message: impl Into<String>) -> Self {
+        Self::with_code(503, "workspace_unavailable", message, None)
+    }
+
+    pub fn error_code(&self) -> Option<&str> {
+        let details = match self {
+            Self::BadRequestWithDetails { details, .. }
+            | Self::UnauthorizedWithDetails { details, .. }
+            | Self::ForbiddenWithDetails { details, .. }
+            | Self::UnavailableWithDetails { details, .. } => Some(details),
+            Self::Conflict { details, .. } => details.as_ref(),
+            _ => None,
+        };
+        details.and_then(|d| d.get("code")).and_then(Value::as_str)
+    }
+
+    pub fn is_share_unavailable(&self) -> bool {
+        self.error_code() == Some("share_unavailable")
+    }
+
+    pub fn is_workspace_unavailable(&self) -> bool {
+        self.error_code() == Some("workspace_unavailable")
+    }
+
+    pub fn with_code(
+        status: u16,
+        code: &str,
+        message: impl Into<String>,
+        extra: Option<Map<String, Value>>,
+    ) -> Self {
         let mut details = extra.unwrap_or_default();
         details.insert("code".into(), Value::String(code.to_owned()));
         let details = Value::Object(details);
@@ -1415,6 +1483,7 @@ impl FedError {
             401 => Self::unauthorized_with_details(message, details),
             403 => Self::forbidden_with_details(message, details),
             409 => Self::conflict_with_details(message, details),
+            503 => Self::unavailable_with_details(message, details),
             _ => Self::BadRequestWithDetails {
                 message: message.into(),
                 details,
@@ -1431,7 +1500,7 @@ impl FedError {
             Self::Gone(_) => 410,
             Self::Conflict { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
-            Self::Unavailable(_) => 503,
+            Self::Unavailable(_) | Self::UnavailableWithDetails { .. } => 503,
             Self::Internal(_) => 500,
         }
     }
@@ -1448,7 +1517,8 @@ impl FedError {
             Self::Conflict { message, details } => (message.clone(), details.clone()),
             Self::BadRequestWithDetails { message, details }
             | Self::UnauthorizedWithDetails { message, details }
-            | Self::ForbiddenWithDetails { message, details } => {
+            | Self::ForbiddenWithDetails { message, details }
+            | Self::UnavailableWithDetails { message, details } => {
                 (message.clone(), Some(details.clone()))
             }
             Self::Internal(e) => (format!("{e:#}"), None),
@@ -1477,7 +1547,9 @@ impl fmt::Display for FedError {
             Self::Gone(m) => write!(f, "gone: {m}"),
             Self::Conflict { message, .. } => write!(f, "conflict: {message}"),
             Self::PayloadTooLarge(m) => write!(f, "payload too large: {m}"),
-            Self::Unavailable(m) => write!(f, "unavailable: {m}"),
+            Self::Unavailable(m) | Self::UnavailableWithDetails { message: m, .. } => {
+                write!(f, "unavailable: {m}")
+            }
             Self::Internal(e) => write!(f, "internal error: {e:#}"),
         }
     }
@@ -1491,8 +1563,9 @@ impl From<anyhow::Error> for FedError {
     }
 }
 
-impl From<sqlx::Error> for FedError {
-    fn from(value: sqlx::Error) -> Self {
+#[cfg(feature = "sqlx-errors")]
+impl From<sqlx_core::error::Error> for FedError {
+    fn from(value: sqlx_core::error::Error) -> Self {
         Self::Internal(value.into())
     }
 }
@@ -1525,7 +1598,11 @@ mod tests {
         assert!(worker.is_worker_resource());
         assert!(!worker.is_account());
         assert!("bob@Site-A".parse::<Address>().is_err());
-        assert!("bob@site-a~7C9E6679-7425-40DE-944B-E07FC1F90AE7".parse::<Address>().is_err());
+        assert!(
+            "bob@site-a~7C9E6679-7425-40DE-944B-E07FC1F90AE7"
+                .parse::<Address>()
+                .is_err()
+        );
     }
 
     #[test]
@@ -1549,7 +1626,9 @@ mod tests {
         assert!(worker.matches_acl_pattern("codex@us-site-03"));
         assert!(!alice.matches_acl_pattern("alice@us-site-03"));
         assert!(alice.matches_acl_pattern("alice@us-site-03~*"));
-        assert!(renamed.matches_acl_pattern("alice@us-site-03~11111111-2222-4333-8444-555555555555"));
+        assert!(
+            renamed.matches_acl_pattern("alice@us-site-03~11111111-2222-4333-8444-555555555555")
+        );
     }
 
     #[test]
@@ -1578,5 +1657,18 @@ mod tests {
             body: serde_json::json!({"in_reply_to": 17, "text": "The test passed.", "attachments": []}),
         };
         op.validate().unwrap();
+    }
+}
+
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+impl IntoResponse for FedError {
+    fn into_response(self) -> Response {
+        let status =
+            StatusCode::from_u16(self.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, Json(self.into_error_envelope())).into_response()
     }
 }

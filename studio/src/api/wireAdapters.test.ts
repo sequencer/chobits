@@ -6,6 +6,7 @@ import {
   normalizeListPostsResponse,
   normalizeStudioBootstrap,
   normalizeThread,
+  normalizeWorkspaceFileFromWire,
   toWireAttachments,
 } from './wireAdapters';
 import { normalizeThreadParticipants } from './studioHelpers';
@@ -133,14 +134,17 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
     if (post.type === 'post') {
       expect(post.attachments[0]?.sha256).toBe(sha);
       expect(post.attachments[0]?.sizeBytes).toBe(120);
+      expect(post.attachments[0]?.uri).toBe(`/fed/v1/blobs/${sha}`);
       const wire = toWireAttachments(post.attachments);
-      expect(wire.attachments[0]).toEqual({
-        name: 'fix.patch',
-        media_type: 'text/x-diff',
-        size_bytes: 120,
-        sha256: sha,
+      expect(wire).toEqual({
+        attachments: [{
+          name: 'fix.patch',
+          media_type: 'text/x-diff',
+          size_bytes: 120,
+          sha256: sha,
+        }],
       });
-      expect(wire.attachRefs[0]).toContain(`chobits-blob://sha256/${sha}/`);
+      expect('attachRefs' in wire).toBe(false);
     }
     const pending = th.thread.pendingSubmissions?.[0];
     expect(pending).toMatchObject({
@@ -162,5 +166,24 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
 
     const thNormalized = normalizeThread(th.thread);
     expect(thNormalized.id).toBe('th-1');
+
+    const metaOnly = normalizeWorkspaceFileFromWire({
+      path: 'assets/logo.png',
+      size_bytes: 4096,
+      is_binary: true,
+      too_large: false,
+      updated_at: '2026-12-28T00:00:00Z',
+      etag: '"abc"',
+    });
+    expect(metaOnly).toEqual({
+      path: 'assets/logo.png',
+      content: '',
+      updatedAt: '2026-12-28T00:00:00Z',
+      etag: '"abc"',
+      sizeBytes: 4096,
+      isBinary: true,
+      tooLarge: false,
+      contentLoaded: false,
+    });
   });
 });

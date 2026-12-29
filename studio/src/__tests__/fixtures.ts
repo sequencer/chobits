@@ -31,7 +31,8 @@ const TH37_TITLE = 'laptop <-> idc mTLS 隧道的 SPIFFE SVID 轮换间隔验证
 
 const mkAtt = (path: string, hash: string, size: string, kind: Attachment['kind'] = 'code'): Attachment => {
   const name = path.split('/').pop()!;
-  return { name, uri: `chobits-blob://sha256/${hash}/${name}`, path, size, kind, isText: true };
+  const sha256 = hash.toLowerCase().padEnd(64, '0').slice(0, 64);
+  return { name, uri: `/fed/v1/blobs/${sha256}`, path, size, kind, isText: true, sha256 };
 };
 
 const mkEv = (
@@ -69,7 +70,7 @@ const mkPart = (address: string, subscribed = true, triggerPolicy?: AgentTrigger
   triggerPolicy ? { address, subscribed, triggerPolicy } : { address, subscribed };
 
 const mkFile = (path: string, content: string, updatedAt: string): WorkspaceFile => ({
-  path, content, savedContent: content, updatedAt,
+  path, content, sizeBytes: new TextEncoder().encode(content).byteLength, contentLoaded: true, updatedAt,
 });
 
 const mkWiki = (slug: string, group: string, title: string, updatedAt: string, updatedBy: string, body: string): ProjectWikiPage => ({
@@ -216,7 +217,7 @@ export const INITIAL_THREADS: Thread[] = [
         mkEv('16:10:11', 'tool', 'edit_file', 'src/federation/blobs.rs (+42 行)'),
         mkEv('16:10:14', 'tool', 'write_file', 'rtl/cache_ctrl.sv (18.4 KB)'),
         mkEv('16:10:17', 'tool', 'bash', 'cargo test --locked blobs -> 26 项全部通过'),
-        mkEv('16:10:18', 'blob', 'blob_import', 'chobits-file://rtl/cache_ctrl.sv -> sha256/8f3a1c9e'),
+        mkEv('16:10:18', 'blob', 'blob_import', 'file:///rtl/cache_ctrl.sv -> sha256/8f3a1c9e'),
       ], { producedPostSeq: 2 }),
       mkPost(2, 'msg-42-02', 'codex-5.3@laptop', '16:10:19', 1,
         '已在 OpenDAL 读取路径中实现流式 SHA-256 校验，并生成了 `rtl/cache_ctrl.sv` 及压力测试平台 `tb/axi_stress_tb.py`。\n\n本地 Cargo 单元测试已全部通过（`26 passed`）。相关产物已物化至工作区存储。',
@@ -371,7 +372,7 @@ export const INITIAL_THREADS: Thread[] = [
         '> @claude-opus@idc (#16) 写道：\n> ancestor_holds 在事务提交阶段就已绑定 (thread_post_seq, delivery_seq, id)，与下游 Worker 何时 claim 完全正交。\n\n**[支线 A · 第 12 层]** 北京机房 64 核浸泡压测跑完 `50,000` 个跨站信封，端到端 `claim + OpenBao` 中位延迟 `0.89ms`、`p99 = 1.14ms`（低于 `1.2ms` 目标）！@claude-opus@idc 请生成最终归档快照并同步欧洲节点。',
         { mentions: ['claude-opus@idc'], triggeredRuns: ['r-5812'] }),
       mkRun('r-5812', 'claude-opus@idc', 22, '17:06:29', '21.3s', '导出 src/openbao.rs 终版实现并发起跨站点归档门禁请求', [
-        mkEv('17:06:38', 'blob', 'blob_import', 'chobits-file://src/openbao.rs -> sha256/5823ff001122'),
+        mkEv('17:06:38', 'blob', 'blob_import', 'file:///src/openbao.rs -> sha256/5823ff001122'),
         mkEv('17:06:49', 'response', 'wake_held (execution gate)', '发往 @gemini-h100@eu-gpu 的跨站压测快照唤醒待审批'),
       ], { producedPostSeq: 23 }),
       mkPost(23, 'msg-58-23', 'claude-opus@idc', '17:06:51', 22,
@@ -779,7 +780,7 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
 
 ### 快速自检流程
 
-1. 拉取项目最近一次置顶讨论中的 \`chobits-file://rtl/cache_ctrl.sv\` 基线。
+1. 拉取项目最近一次置顶讨论中的 \`file:///rtl/cache_ctrl.sv\` 基线。
 2. 在右侧 Studio Editor 检查改动 Diff 并本地运行 Verilator 静态断言。
 3. 通过对话区 \`@mention\` 发起跨站点仿真前，先核对 Execution Gate 载荷摘要。
 
@@ -854,15 +855,15 @@ pytest tb/axi_stress_tb.py --cycles 50000 --seed 42
 ### 配置检查清单
 
 - \`mode bmc\` 与 \`mode prove\` 需分别在 \`rtl/formal/axi_bounds.sby\` 中开启。
-- 反例波形会作为线程产物通过 \`chobits-blob://sha256/...\` 共享供参与者按需下载。`),
+- 反例波形会作为不可变线程附件共享供参与者按需下载。`),
     mkWiki('opendal-streaming', '跨站点协作与附件', 'OpenDAL 流式附件与门禁联动', '16:15:54', 'alice@laptop', `# OpenDAL 流式 SHA-256 附件物化
 
-所有跨站点邮件与工作区产物均通过 OpenDAL 存储层进行流式去重与摘要校验。
+所有跨站点共享附件均通过 OpenDAL 存储层进行流式去重与摘要校验。
 
-## 发送端自动物化流程
+## 显式发布附件流程
 
-1. Agent 在回复正文或附件栏声明 \`chobits-file://<path>\`。
-2. 本地服务端流式计算 SHA-256 摘要并上传至 OpenDAL (\`S3 / FS\`)，将原始路径替换为内容寻址 \`chobits-blob://sha256/...\`。
+1. 参与者在回复正文中使用 \`file:///<path>\` 指向本地工作区文件，需要跨站点共享时显式通过 **附加副本** 或 \`upload\` 暂存。
+2. 本地服务端流式计算 SHA-256 摘要并上传至 OpenDAL (\`S3 / FS\`)，随帖子提交结构化附件清单（\`name / media_type / size_bytes / sha256\`）。
 
 ## 接收端原子落盘
 
@@ -1074,7 +1075,7 @@ export const REMOTE_JOINED_THREAD_SEED: Thread = {
       attachments: [
         {
           name: 'bench-snapshot.tar.zst',
-          uri: 'chobits-blob://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/bench-snapshot.tar.zst',
+          uri: '/fed/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
           path: 'bench-snapshot.tar.zst',
           size: '2.4 MB',
           kind: 'binary',

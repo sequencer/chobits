@@ -373,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_configuration_is_encrypted_and_removable() {
-        let engine = FederationEngine::open(
+        let engine = crate::test_services::open(
             SiteConfig::builder()
                 .site_id("local")
                 .endpoint("https://127.0.0.1:8788")
@@ -429,7 +429,7 @@ mod tests {
         use axum::body::{Body, to_bytes};
         use axum::http::Request;
         use tower::ServiceExt;
-        let router = crate::federation::http::routes(engine.clone());
+        let router = crate::federation::http::fixtures::routes(engine.clone());
         let enable = |subject| {
             Request::patch("/fed/v1/studio/predict/provider")
                 .header("content-type", "application/json")
@@ -598,7 +598,7 @@ mod tests {
                 .worker_token(Some("test-worker-token".into()))
                 .build()
         };
-        let engine = FederationEngine::open(cfg()).await.unwrap();
+        let engine = crate::test_services::open(cfg()).await.unwrap();
         let admin = engine
             .ensure_human_user("idp", "one", "alice", "Alice")
             .await
@@ -627,7 +627,7 @@ mod tests {
         tx.commit().await.unwrap();
         engine.db.pool().close().await;
         drop(engine);
-        let engine = FederationEngine::open(cfg()).await.unwrap();
+        let engine = crate::test_services::open(cfg()).await.unwrap();
         let read = || settings(State(engine.clone()), Extension(admin.clone()));
         assert_eq!(
             read().await.unwrap().0,

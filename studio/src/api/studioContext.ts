@@ -2,7 +2,8 @@ import { createContext, useCallback, useContext, useRef, useSyncExternalStore } 
 import type { ProjectRoleInfo } from './studioPermissions';
 import type {
   BorrowWorkerAccountResponse, HoldHashBinding, ProviderChange, RelatedHoldWarningDetails,
-  StartWorkerLoginSessionInput, SubmitWorkerLoginInput, UpdateWorkerAccountSlotPatch,
+  SiteReadinessResponse, StartWorkerLoginSessionInput, SubmitWorkerLoginInput,
+  UpdateWorkerAccountSlotPatch, WorkspaceUploadResult,
 } from './httpClient';
 import type {
   AgentSpawnRequest, AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
@@ -72,7 +73,7 @@ export interface StudioApi {
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): string | null;
   deleteProjectWikiPage(projectId: string, slug: string): void; moveThreadToProject(threadId: string, projectId: string | null): Promise<{ error?: string }>;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
-  createThread(input: { baseRef?: string; emptyWorkspace?: boolean; draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
+  createThread(input: { baseRef?: string; emptyWorkspace?: boolean; draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput; attachments?: Attachment[] }): string | null;
   setThreadStatus(threadId: string, status: Thread['status']): void;
   setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
   refreshThreadSummary(threadId: string): void; updateThreadSummaryManual(threadId: string, summary: string): void;
@@ -99,7 +100,7 @@ export interface StudioApi {
   removeComposerQuote(threadId: string, quoteId: string): void; clearComposerQuotes(threadId: string): void;
   setComposerQuoteMode(threadId: string, mode: MultiQuoteMode, formatBlock?: (item: ComposerQuoteItem) => string): void;
   toggleSkipWakeTarget(threadId: string, address: string): void; restoreAllWakeTargets(threadId: string): void;
-  submitPost(threadId: string, override?: { body?: string; inReplyTo?: number | null; silent?: boolean }): boolean;
+  submitPost(threadId: string, override?: { body?: string; inReplyTo?: number | null; silent?: boolean; attachments?: Attachment[]; secretLeaseIds?: string[] }): boolean;
   steerAgentRun(threadId: string, runId: string, instruction: string, options?: { postSeq?: number }): void; cancelAgentRun(threadId: string, runId: string): void;
   reconcileAgentRun(threadId: string, runId: string, outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain', summary?: string): void;
   hydrateRunFrames(threadId: string, runId: string): void;
@@ -114,11 +115,10 @@ export interface StudioApi {
   toggleRightPanelMode(mode: RightPanelMode, threadId?: string): void; openAttachmentInEditor(threadId: string, filePath: string): void;
   toggleFileBrowser(): void; setFileBrowserOpen(open: boolean): void;
   openWorkspaceFile(threadId: string, filePath: string, options?: { preview?: boolean; compare?: boolean; line?: number }): void;
+  refreshWorkspaceFile(threadId: string, filePath: string): Promise<void>;
+  uploadWorkspaceFile(threadId: string, relPath: string, file: Blob | File): Promise<WorkspaceUploadResult>;
   pinEditorTab(threadId: string, filePath: string): void; reorderEditorTabs(threadId: string, key: string, toIndex: number): void;
   closeEditorTab(threadId: string, filePath: string): void; closeEditorTabs(threadId: string, filePaths: string[]): void;
-  updateWorkspaceFileContent(threadId: string, filePath: string, content: string): void;
-  saveWorkspaceFile(threadId: string, filePath: string): void;
-  createWorkspaceFile(threadId: string, filePath: string, initialContent?: string): boolean;
   createWorkspaceFolder(threadId: string, folderPath: string): boolean;
   renameWorkspaceEntry(threadId: string, fromPath: string, toPath: string): boolean;
   deleteWorkspaceEntries(threadId: string, paths: string[]): boolean;
@@ -144,11 +144,16 @@ export interface StudioApi {
   deleteTeam(teamId: string): Promise<{ deleted?: boolean; error?: string }>;
   addTeamMember(teamId: string, address: string, role?: 'member' | 'admin'): Promise<{ team?: StudioTeam; error?: string }>;
   removeTeamMember(teamId: string, address: string): Promise<{ team?: StudioTeam; error?: string }>;
+  refreshServiceReadiness(): Promise<SiteReadinessResponse | null>;
+  reportActionError(message: string): void;
   dismissActionError(): void;
 }
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
+  workspaceOrigin?: string | null;
+  shareOrigin?: string | null;
+  serviceReadiness: SiteReadinessResponse | null;
   previewsConfigured?: boolean;
   completionModel?: string | null;
   isSiteAdmin: boolean; actionError: { id: number; message: string } | null;

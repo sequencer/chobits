@@ -19,7 +19,7 @@ import type {
   WorkspaceGitRepo,
 } from '../types/models';
 import { isThreadPlan, normalizeTriggerPolicy } from '../types/models';
-import type { StudioBootstrapResponse } from './httpClient';
+import type { SiteReadinessResponse, StudioBootstrapResponse } from './httpClient';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -51,6 +51,41 @@ export interface WireAttachmentManifest {
   base_commit?: string | null;
 }
 
+export function normalizeWorkspaceFileFromWire(
+  raw: unknown,
+  options?: { contentLoaded?: boolean; headerEtag?: string | null },
+): WorkspaceFile {
+  const obj = isRecord(raw) ? raw : {};
+  const hasContent = typeof obj.content === 'string';
+  const content = hasContent ? (obj.content as string) : '';
+  const contentLoaded = options?.contentLoaded ?? hasContent;
+  const sizeBytes =
+    typeof obj.sizeBytes === 'number'
+      ? obj.sizeBytes
+      : typeof obj.size_bytes === 'number'
+        ? obj.size_bytes
+        : undefined;
+  const isBinary = Boolean(obj.isBinary ?? obj.is_binary);
+  const tooLarge = Boolean(obj.tooLarge ?? obj.too_large);
+  const updatedAt =
+    typeof obj.updatedAt === 'string'
+      ? obj.updatedAt
+      : typeof obj.updated_at === 'string'
+        ? obj.updated_at
+        : '';
+  const etag = options?.headerEtag ?? (typeof obj.etag === 'string' ? obj.etag : undefined);
+  return {
+    path: typeof obj.path === 'string' ? obj.path : '',
+    content,
+    updatedAt,
+    ...(etag ? { etag } : {}),
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    isBinary,
+    tooLarge,
+    contentLoaded,
+  };
+}
+
 export function normalizeAttachmentFromWire(raw: unknown): Attachment {
   const obj = isRecord(raw) ? raw : {};
   const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name : 'attachment.bin';
@@ -71,7 +106,7 @@ export function normalizeAttachmentFromWire(raw: unknown): Attachment {
     typeof obj.uri === 'string' && obj.uri.trim()
       ? obj.uri
       : sha256
-        ? `chobits-blob://sha256/${sha256}/${encodeURIComponent(name)}`
+        ? `/fed/v1/blobs/${sha256.toLowerCase()}`
         : name;
   const classified = classifyBlobKind(name, mediaType);
   const kind =
@@ -111,16 +146,11 @@ export function normalizeAttachmentFromWire(raw: unknown): Attachment {
 }
 
 export function toWireAttachments(attachments: readonly Attachment[] | undefined): {
-  attachRefs: string[];
   attachments: WireAttachmentManifest[];
 } {
-  if (!attachments?.length) return { attachRefs: [], attachments: [] };
-  const attachRefs: string[] = [];
+  if (!attachments?.length) return { attachments: [] };
   const manifests: WireAttachmentManifest[] = [];
   for (const att of attachments) {
-    if (att.uri?.startsWith('chobits-blob://')) {
-      attachRefs.push(att.uri);
-    }
     if (att.sha256 && /^[0-9a-f]{64}$/i.test(att.sha256)) {
       manifests.push({
         name: att.name,
@@ -133,7 +163,7 @@ export function toWireAttachments(attachments: readonly Attachment[] | undefined
       });
     }
   }
-  return { attachRefs, attachments: manifests };
+  return { attachments: manifests };
 }
 
 export function normalizePostFromWire(raw: unknown): ThreadPostItem {
@@ -417,6 +447,7 @@ export function normalizeThread(raw: unknown): Thread {
     createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
     summaryAgent: typeof obj.summaryAgent === 'string' ? obj.summaryAgent : null,
+    summaryAuthor: typeof obj.summaryAuthor === 'string' ? obj.summaryAuthor : null,
     summary: typeof obj.summary === 'string' ? obj.summary : '',
     summaryUpdatedAt: typeof obj.summaryUpdatedAt === 'string' ? obj.summaryUpdatedAt : null,
     ...(typeof obj.summaryPostSeq === 'number' ? { summaryPostSeq: obj.summaryPostSeq } : {}),
@@ -651,6 +682,26 @@ export function normalizeInvitation(raw: unknown): ThreadInvitation {
   };
 }
 
+export function normalizeSiteReadiness(raw: unknown): SiteReadinessResponse | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.ready !== 'boolean') return null;
+  const status = raw.status;
+  if (status !== 'ready' && status !== 'degraded' && status !== 'shutting_down') return null;
+  const database = raw.database;
+  if (database !== 'ok' && database !== 'unavailable') return null;
+  const share = raw.share;
+  if (share !== 'ok' && share !== 'unavailable') return null;
+  const workspace = raw.workspace;
+  if (workspace !== 'ok' && workspace !== 'unavailable' && workspace !== 'disabled') return null;
+  return {
+    ready: raw.ready,
+    status,
+    database,
+    share,
+    workspace,
+  };
+}
+
 export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse {
   const obj = isRecord(raw) ? raw : {};
   const me = isRecord(obj.me) ? obj.me : undefined;
@@ -673,12 +724,36 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     : Array.isArray(obj.workers)
       ? obj.workers
       : [];
+  const hasWorkspaceOrigin = Object.prototype.hasOwnProperty.call(obj, 'workspaceOrigin');
+  const workspaceOrigin = hasWorkspaceOrigin
+    ? obj.workspaceOrigin === null
+      ? null
+      : typeof obj.workspaceOrigin === 'string'
+        ? obj.workspaceOrigin.trim().replace(/\/+$/, '')
+        : undefined
+    : undefined;
+  const hasShareOrigin = Object.prototype.hasOwnProperty.call(obj, 'shareOrigin');
+  const shareOrigin = hasShareOrigin
+    ? obj.shareOrigin === null
+      ? null
+      : typeof obj.shareOrigin === 'string'
+        ? obj.shareOrigin.trim().replace(/\/+$/, '')
+        : undefined
+    : undefined;
+  const readiness = normalizeSiteReadiness(obj.readiness);
 
   return {
     ...(typeof obj.bootId === 'string' ? { bootId: obj.bootId } : {}),
     currentSeq,
     ...(obj.previewsConfigured === true ? { previewsConfigured: true } : {}),
     ...(typeof obj.peeringEnabled === 'boolean' ? { peeringEnabled: obj.peeringEnabled } : {}),
+    ...(hasWorkspaceOrigin && (workspaceOrigin === null || typeof workspaceOrigin === 'string')
+      ? { workspaceOrigin }
+      : {}),
+    ...(hasShareOrigin && (shareOrigin === null || typeof shareOrigin === 'string')
+      ? { shareOrigin }
+      : {}),
+    ...(readiness ? { readiness } : {}),
     viewer,
     isSiteAdmin,
     ...(obj.completionModel === null || typeof obj.completionModel === 'string' ? { completionModel: obj.completionModel } : {}),

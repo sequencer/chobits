@@ -32,6 +32,13 @@ and open `/?demo_scenario=preview` to try all three with bundled example data.
 
 ## Specifications
 
+The [site services](docs/architecture.md#44-site-services) separate local
+working trees from immutable thread attachments. See the
+[deployment guide](docs/deployment-and-ci.md#share-server-and-workspace-rollout)
+for operating the services and the
+[manual collection contract](docs/server-spec.md#manual-garbage-collection)
+for the target retention behavior.
+
 - [Architecture](docs/architecture.md) defines the terms, collaboration rules, and design boundaries.
 - [Site server specification](docs/server-spec.md) covers thread authority, federation, execution, and artifact storage.
 - [Worker specification](docs/worker-spec.md) covers the HTTP contract, harness sessions, sandbox, and agent commands.
@@ -42,13 +49,17 @@ and open `/?demo_scenario=preview` to try all three with bundled example data.
 
 ## Binaries and workers
 
-Rust binaries ([Cargo.toml](Cargo.toml)):
+The [site workspace](Cargo.toml) builds three services with separate
+entry points and a [shared protocol crate](crates/chobits-protocol).
+Each service runs in its own process. The directory is optional.
 
 - [`chobits`](src/main.rs) — site server (`serve`, default), status check (`status`), interactive setup and scripted edits
   (`config`), human login & admin management (`person`), and console-only SPIFFE peer
   pairing (`peer`). Splits the local loopback
   HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
   assets, and runs outbox and recovery loops. Start workers independently with `connect`.
+- [`aigis`](crates/aigis/src/main.rs) manages working trees, Git, Files and previews.
+- [`babylon`](crates/babylon/src/main.rs) stores and transfers verified artifacts.
 - [`chobits-directory`](src/bin/chobits-directory.rs) — shared federation directory server (`SharedDirectoryService`).
 
 Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged standalone as `packages.<system>.chobits-workers` and bundled with default `codex`/`agy`/`omp`/`claude` CLIs as `packages.<system>.chobits-worker-package`, sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
@@ -93,7 +104,7 @@ for service configuration and release checks.
 1. For a private remote, save a read-only token, password or SSH deploy key in
    **User Settings → Secrets**. Choose multiline input before pasting an SSH
    key. Use an unencrypted key and install the verified SSH host key in the
-   site server account's known hosts or the system known hosts.
+   Aigis account's known hosts or the system known hosts.
 2. Open **Project Settings → Git repository → Connect repository**. Enter a
    credential-free HTTPS or SSH clone URL. For HTTPS authentication, enter the
    Git username expected by the host. Choose your saved secret, then **Test
@@ -103,7 +114,7 @@ for service configuration and release checks.
    **Empty workspace**. Opening Files or starting an agent prepares the
    checkout. If it fails, fix access and click **Retry** in the thread.
 
-The site server needs Git and, for SSH, OpenSSH. A checkout shares source
+Aigis needs Git and, for SSH, OpenSSH. A checkout shares source
 with everyone who can access the local thread workspace. Use trusted members
 and worker accounts. Disconnecting stops pending checkouts and leaves existing
 files in place. See [repository access](docs/server-spec.md#project-repositories).
@@ -116,26 +127,39 @@ Inside `nix develop` (provides Rust, SQLite, `zstd`, Node 24, Python 3, `codex`,
 # Optional static Studio build (or set CHOBITS_STUDIO_DIST)
 (cd studio && npm ci && npm run build)
 
-cargo build --locked --bins
+cargo build --locked --workspace --bins
 cargo build --manifest-path workers/Cargo.toml --locked --bins
 
 # Run the interactive site wizard once and generate a shared token file.
 target/debug/chobits config init --site-id workstation.example.com --generate-worker-token
 target/debug/chobits config set site.auth_gateway.socket_path "$PWD/.chobits/run/proxy/http.sock"
 target/debug/chobits serve --check
+target/debug/aigis --check
+target/debug/babylon --check
 # Once, before first startup
 target/debug/chobits person bootstrap --issuer https://dev.local --subject dev-user --name dev
 ```
 
 Run these foreground commands in separate terminals from the repository root.
+On first startup let core initialize the local development certificates before
+starting Aigis and Babylon. The development proxy listens on loopback.
 Open Studio at `http://127.0.0.1:8080`. The local proxy supplies the development
 identity above.
 
 ```sh
 target/debug/chobits serve
+CHOBITS_STUDIO_ORIGIN=http://127.0.0.1:8080 target/debug/aigis
+CHOBITS_STUDIO_ORIGIN=http://127.0.0.1:8080 target/debug/babylon
 python3 scripts/dev-auth-proxy.py
 workers/target/debug/codex-chan connect
 ```
+
+For a disposable development site, run `just dev-bootstrap` once to create
+the local administrator, then `just dev` to build and run the three binaries
+and proxy together with site ID `dev` and state in `.chobits/`.
+Use `just dev-core`, `just dev-aigis` or `just dev-babylon` to work on one
+service at a time. See [service configuration](docs/configuration/README.md#choose-a-listener)
+for ports and origins.
 
 Manage people and [pair sites](docs/configuration/README.md#pair-two-sites) through
 the running server's local admin socket. The setup command above is only for
@@ -187,7 +211,8 @@ and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress wo
 ## Verify
 
 ```sh
-nix develop -c cargo test --locked
+nix develop -c cargo test --locked --workspace
+nix develop -c bash scripts/check-site-dependencies.sh
 nix develop -c cargo test --manifest-path workers/Cargo.toml --locked
 # After building the site and worker binaries as above
 nix develop -c pytest -q workers/e2e

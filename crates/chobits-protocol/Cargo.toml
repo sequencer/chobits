@@ -1,0 +1,40 @@
+[package]
+name = "chobits-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+sqlx-errors = ["dep:sqlx-core"]
+
+[dependencies]
+sqlx-core = { version = "0.8", default-features = false, optional = true }
+chobits-config.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+spiffe.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

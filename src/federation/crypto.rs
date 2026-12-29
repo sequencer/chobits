@@ -432,12 +432,7 @@ pub fn verify_signed_peer_slot_sync_verbatim(
     Ok(payload)
 }
 
-/// Compute lowercase 64-char hex SHA-256 digest of arbitrary bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+pub use chobits_protocol::blobs::sha256_hex;
 
 // ---------------------------------------------------------------------------
 // Strict RFC 8785 (JCS) JSON parser & canonicalizer

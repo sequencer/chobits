@@ -87,7 +87,7 @@ enum Command {
         /// Parent post sequence number in the current thread.
         #[arg(long, value_name = "seq", value_parser = parse_post_seq)]
         to: u64,
-        /// Attach a staged or published artifact reference (repeatable).
+        /// Attach a staged or published artifact by unique filename or full 64-hex sha256 digest (repeatable).
         #[arg(long, value_name = "ref")]
         attach: Vec<String>,
         /// Optional caller retry idempotency key.
@@ -169,7 +169,7 @@ enum Command {
     },
     /// Retrieve an authorized artifact into the workspace (explicit --extract for archives).
     Download {
-        /// Artifact reference, unique filename, or digest.
+        /// Unique attachment filename or full 64-hex sha256 digest.
         #[arg(value_name = "REF")]
         target: String,
         /// Safely extract a .tar.zst snapshot into a new or empty directory.
@@ -181,7 +181,7 @@ enum Command {
     },
     /// Stream a referenced blob to stdout without modifying the workspace.
     Blob {
-        /// Blob reference, unique filename, or digest.
+        /// Unique attachment filename or full 64-hex sha256 digest.
         #[arg(value_name = "REF")]
         target: String,
     },
@@ -706,13 +706,16 @@ mod tests {
                 json: false,
             }
         );
+        let digest = "a".repeat(64);
         assert_eq!(
             parse_args(&sv(&[
                 "reply",
                 "--to",
                 "12",
                 "--attach",
-                "chobits-blob://sha256/abc/diff.patch",
+                "diff.patch",
+                "--attach",
+                &digest,
                 "--idempotency-key",
                 "k1",
                 "@deepseek",
@@ -721,7 +724,7 @@ mod tests {
             .unwrap(),
             Command::Reply {
                 to: 12,
-                attach: sv(&["chobits-blob://sha256/abc/diff.patch"]),
+                attach: sv(&["diff.patch", &digest]),
                 idempotency_key: Some("k1".to_owned()),
                 body_file: None,
                 text_parts: sv(&["@deepseek", "go"]),

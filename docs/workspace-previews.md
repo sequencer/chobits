@@ -52,6 +52,12 @@ python3 examples/preview/models/export.py "$work/.offshape/scene/rev_0001"
 
 ## Install on a site
 
+The preview wildcard and exact workspace host share the
+[workspace ingress](server-spec.md#direct-studio-requests). Keep Studio
+outside the wildcard and preserve the original authority and Origin on
+both routes. Aigis runs the installed plugins and reports manifests
+to core.
+
 The feature is off by default. Use a Linux site with unprivileged user and
 network namespaces, Bubblewrap, Python 3 and a POSIX shell. Run Studio over
 HTTPS. Choose a wildcard preview suffix under the same registrable domain as
@@ -70,11 +76,12 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   plugins = "${inputs.chobits}/preview-plugins";
 in {
+  services.chobits.workspace.ingressPort = 8790;
+  services.chobits.workspace.publicOrigin = "https://studio.example.org";
   services.chobits.preview = {
     enable = true;
     studioOrigin = "https://studio.example.org";
     domain = "preview.example.org";
-    port = 8790;
     plugins = [
       { directory = "${plugins}/web"; bin = "${pkgs.nodejs_24}/bin"; }
       {
@@ -90,22 +97,27 @@ in {
 }
 ```
 
-For other installations, set `CHOBITS_PREVIEW_CONFIG` on the site process to
-the path of a JSON file like this one. The NixOS module generates this file.
-Run `chobits serve --check` with that environment to validate the configuration
-and manifests. Starting a preview also requires working namespace support and
-the tools referenced by its plugin.
+For other installations, merge this example into `site.workspace` in the
+shared JSON configuration. Set `site.internal.core_listen_addr` to
+`127.0.0.1:18790` to free port 8790 for workspace, as in the
+[NixOS layout](configuration/README.md#choose-a-listener).
+Run `aigis --check` to validate
+the configuration and manifests. Starting a preview also requires working
+namespace support and the tools referenced by its plugin.
 
 ```json
 {
   "listen_addr": "127.0.0.1:8790",
-  "studio_origin": "https://studio.example.org",
-  "domain": "preview.example.org",
-  "plugins": [
-    { "directory": "/opt/chobits/preview-plugins/web" },
-    { "directory": "/opt/chobits/preview-plugins/offshape", "bin": "/opt/offshape/bin" },
-    { "directory": "/opt/chobits/preview-plugins/lefdef", "assets": "/opt/lefdef/dist" }
-  ]
+  "public_origin": "https://studio.example.org",
+  "preview": {
+    "studio_origin": "https://studio.example.org",
+    "domain": "preview.example.org",
+    "plugins": [
+      { "directory": "/opt/chobits/preview-plugins/web" },
+      { "directory": "/opt/chobits/preview-plugins/offshape", "bin": "/opt/offshape/bin" },
+      { "directory": "/opt/chobits/preview-plugins/lefdef", "assets": "/opt/lefdef/dist" }
+    ]
+  }
 }
 ```
 
@@ -118,7 +130,9 @@ appear at `/assets`.
 
 Keep the current Studio virtual host and OAuth2 Proxy upstream. Keep the OAuth
 cookie host-only on Studio and preserve the original browser Origin header.
-Configure a separate wildcard virtual host pointing to the preview listener.
+Route [workspace API paths](server-spec.md#direct-studio-requests) on the
+Studio host directly to workspace. Point the separate preview wildcard
+virtual host at that same listener, outside OAuth.
 The following example assumes Nginx runs on the site host. Terminate TLS with
 the appropriate certificate on that host. Keep the preview gateway on loopback.
 
@@ -153,9 +167,10 @@ sets a Content Security Policy. Avoid injecting OAuth identity headers or an
 credentials or application URLs with query strings. Only the fixed gateway
 upstream is needed. Starting another preview requires no ingress change.
 
-Restart the site after changing installations. In Studio, a site administrator
+Restart workspace after changing installations. In Studio, a site administrator
 opens **Settings → General → Preview plugins** and enables each desired plugin.
-Enablement is stored by plugin ID in `<state_dir>/preview-enabled.json`.
+Core stores enablement by plugin ID in `site.db` and migrates existing
+`<state_dir>/preview-enabled.json` settings on upgrade.
 Disabling a plugin stops its running instances. A restart clears running
 instances and sessions. Treat a replacement at an enabled ID as a trusted code
 deployment.
@@ -206,6 +221,8 @@ runs on its preview origin. Studio generates the form from manifest data.
 Only a local authenticated human with write access to an open thread can
 launch or use a preview. Instances belong to the launching human and workspace.
 An instance can execute arbitrary project code and modify the entire workspace.
+Coordinate changes with agents and other users of the same tree. Studio's
+editor settings have no effect on a running preview.
 Use trusted projects and operators. The sandbox provides a private network,
 process tree and temporary home, with read-only system tools and a writable
 workspace. It has no outbound network, other workspaces or site credentials

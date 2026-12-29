@@ -1,25 +1,20 @@
+build-services:
+    nix develop -c cargo build --locked --workspace --bins
+
 dev:
-    @bash -euo pipefail -c '\
-      state_dir="${CHOBITS_STATE_DIR:-$PWD/.chobits}"; \
-      runtime_dir="${CHOBITS_RUNTIME_DIR:-$state_dir/run}"; \
-      sock="${CHOBITS_AUTH_GATEWAY_SOCKET:-$runtime_dir/proxy/http.sock}"; \
-      listen="${CHOBITS_DEV_LISTEN:-$(python3 -c "import socket; s = socket.socket(); res = s.connect_ex((\"127.0.0.1\", 8787)); s.close(); print(\"127.0.0.1:8787\" if res != 0 else \"127.0.0.1:18787\")")}"; \
-      export CHOBITS_AUTH_GATEWAY_SOCKET="$sock"; \
-      export CHOBITS_WORKER_TOKEN="${CHOBITS_WORKER_TOKEN:-dev-local-worker-token}"; \
-      export CHOBITS_SYSTEM_CONFIG_DIR="${CHOBITS_SYSTEM_CONFIG_DIR:-/var/empty}"; \
-      if [ ! -f studio/dist/index.html ]; then \
-        nix develop -c sh -c "cd studio && npm run build"; \
-      fi; \
-      python3 scripts/dev-auth-proxy.py & \
-      proxy_pid=$!; \
-      trap "kill $proxy_pid 2>/dev/null || true" EXIT INT TERM; \
-      nix develop -c cargo run --locked --bin chobits -- serve \
-        --site-id dev \
-        --listen "$listen" \
-        --state-dir "$state_dir" \
-        --runtime-dir "$runtime_dir" \
-        --auth-gateway-socket "$sock" \
-    '
+    nix develop -c bash scripts/dev-site.sh
+
+dev-bootstrap:
+    nix develop -c bash scripts/dev-site.sh bootstrap
+
+dev-core:
+    nix develop -c bash scripts/dev-site.sh chobits
+
+dev-aigis:
+    nix develop -c bash scripts/dev-site.sh aigis
+
+dev-babylon:
+    nix develop -c bash scripts/dev-site.sh babylon
 
 dev-ui:
     nix develop -c sh -c 'cd studio && npm run dev'

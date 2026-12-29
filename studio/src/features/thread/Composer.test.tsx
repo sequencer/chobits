@@ -226,3 +226,59 @@ it('respects the per-browser opt-out even when the site has a provider', async (
   await act(async () => { await vi.advanceTimersByTimeAsync(500); });
   expect(remote).not.toHaveBeenCalled();
 });
+
+it('stages device uploads as immutable Share Server attachments and inserts file:/// workspace links without uploading', async () => {
+  const uploadWs = vi.spyOn(api, 'apiUploadWorkspaceFile');
+  const uploadBlob = vi.spyOn(api, 'apiUploadBlob').mockResolvedValue({
+    name: 'copy.bin',
+    uri: `/fed/v1/blobs/${'c'.repeat(64)}`,
+    path: 'copy.bin',
+    size: '3 B',
+    kind: 'binary',
+    isText: false,
+    sha256: 'c'.repeat(64),
+    mediaType: 'application/octet-stream',
+    sizeBytes: 3,
+  });
+
+  vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
+  root = createRoot(container);
+  await act(async () => root.render(
+    <I18nProvider>
+      <StudioProvider initialBootstrap={{
+        viewer: 'alice@laptop',
+        identities: INITIAL_IDENTITIES,
+        projects: INITIAL_PROJECTS,
+        threads: [thread],
+        filesByThread: {
+          [thread.id]: [
+            { path: 'bin/dump file.bin', content: '', sizeBytes: 16, isBinary: true, tooLarge: false, contentLoaded: false, updatedAt: '10:00', etag: '"bin-v1"' },
+          ],
+        },
+      }}>
+        <Composer thread={thread} />
+        <Draft />
+      </StudioProvider>
+    </I18nProvider>,
+  ));
+
+  // Selecting a device file in Composer stages an immutable blob attachment (never workspace PUT).
+  const copyInput = container.querySelector<HTMLInputElement>('[data-testid="composer-attach-copy-input"]')!;
+  const copyFile = new File(['abc'], 'copy.bin', { type: 'application/octet-stream' });
+  Object.defineProperty(copyInput, 'files', { value: [copyFile], configurable: true });
+  await act(async () => { copyInput.dispatchEvent(new Event('change', { bubbles: true })); });
+  expect(uploadBlob).toHaveBeenCalledWith(copyFile, thread.id);
+  expect(uploadWs).not.toHaveBeenCalled();
+  expect(container.querySelector('.cb-composer-atts')?.textContent).toContain('copy.bin');
+
+  // Insert workspace link popover inserts encoded `file:///` link with zero Share Server or workspace uploads.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[aria-label="插入工作区链接"]')!.click();
+  });
+  const wsOption = container.querySelector<HTMLButtonElement>('.cb-attach-option')!;
+  expect(wsOption.textContent).toContain('bin/dump file.bin');
+  await act(async () => { wsOption.click(); });
+  expect(container.querySelector('output')!.textContent).toContain('file:///bin/dump%20file.bin');
+  expect(uploadBlob).toHaveBeenCalledTimes(1);
+  expect(uploadWs).not.toHaveBeenCalled();
+});

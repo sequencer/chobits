@@ -202,7 +202,7 @@ let
       };
 
       systemd.tmpfiles.rules = [
-        "d /var/tmp/mock-codex 0700 chobits chobits -"
+        "d /var/tmp/mock-codex 0700 chobits-worker chobits-worker -"
       ];
 
       systemd.services.spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
@@ -219,6 +219,13 @@ let
         siteEndpoint = "https://${hostName}:8788";
         directoryUrl = "https://control:8700";
         workerTokenFile = "/etc/chobits/worker-token";
+
+        share = {
+          peerListenAddress = "0.0.0.0";
+          peerPort = 8793;
+          openPeerFirewall = true;
+          peerOrigin = "https://${hostName}:8793";
+        };
 
         spiffe = {
           enable = true;
@@ -475,8 +482,12 @@ pkgs.testers.runNixOSTest {
 
       register_entry(control_agent_id, ["systemd:id:chobits-directory.service"], "spiffe://${trustDomain}/directory", ["directory.control", "control", "localhost"])
       register_entry(sitea_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
+      register_entry(sitea_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-a/share", ["site-a.internal", "siteA", "localhost"])
+      register_entry(sitea_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-a/workspace", ["site-a.internal", "siteA", "localhost"])
       register_entry(sitea_agent_id, ["unix:user:roguesite"], "spiffe://${trustDomain}/site/site-a", ["roguesite.site-a"])
       register_entry(siteb_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
+      register_entry(siteb_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-b/share", ["site-b.internal", "siteB", "localhost"])
+      register_entry(siteb_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-b/workspace", ["site-b.internal", "siteB", "localhost"])
 
       control.succeed("systemctl reset-failed chobits-directory.service || true")
       control.succeed("systemctl restart chobits-directory.service")
@@ -484,17 +495,21 @@ pkgs.testers.runNixOSTest {
       control.wait_for_open_port(8700)
 
       for vm, units in [
-          (siteA, ["chobits.service", "chobits-worker@codex.service"]),
-          (siteB, ["chobits.service", "chobits-worker@codex.service"]),
+          (siteA, ["chobits.service", "babylon.service", "aigis.service", "chobits-worker@codex.service"]),
+          (siteB, ["chobits.service", "babylon.service", "aigis.service", "chobits-worker@codex.service"]),
       ]:
           vm.succeed(f"systemctl reset-failed {' '.join(units)} || true")
           vm.succeed(f"systemctl restart {' '.join(units)}")
           for u in units:
               vm.wait_for_unit(u)
-          vm.wait_for_open_port(8787)
-          vm.wait_for_open_port(8788)
+          for port in (8787, 8788, 8790, 8791, 8793):
+              vm.wait_for_open_port(port)
           vm.wait_for_file("/run/chobits/proxy/http.sock")
           vm.wait_for_file("/run/chobits/admin.sock")
+          vm.wait_until_succeeds(
+              "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+              timeout=30,
+          )
       print("  [ok] All SPIFFE-authenticated services came up")
 
       print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer thread ops, & exposed worker/local routes ===")
@@ -568,7 +583,12 @@ pkgs.testers.runNixOSTest {
       # Positive controls in the same VM as the harness. A missing executable or an
       # unrelated exception must never count as evidence of a masked socket.
       siteB.succeed("test -S ${agentSocket} && test ${agentSocket} = /run/spire/agent/public/api.sock")
-      siteB.succeed("mkdir -p /run/openbao && touch /run/openbao/probe && runuser -u chobits -- test -r /run/openbao/probe")
+      siteB.succeed("mkdir -p /run/openbao && touch /run/openbao/probe && runuser -u chobits-worker -- test -r /run/openbao/probe")
+      # Verify dedicated chobits-worker account has zero access to core DB, blobs, or keys even outside bwrap.
+      assert siteB.succeed("systemctl show -p User --value chobits-worker@codex.service").strip() == "chobits-worker"
+      siteB.fail("runuser -u chobits-worker -- test -r /var/lib/chobits/site.db")
+      siteB.fail("runuser -u chobits-worker -- ls /var/lib/chobits/blobs")
+      siteB.fail("runuser -u chobits-worker -- test -r /var/lib/chobits/credentials/site-ml-dsa-44.key")
       siteB.succeed("pid=$(systemctl show -p MainPID --value chobits-worker@codex) && "
                     "grep -zqx BAO_TOKEN=test-only-canary /proc/$pid/environ")
 

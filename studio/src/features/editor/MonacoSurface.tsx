@@ -3,7 +3,6 @@ import { basename } from '../../files/paths';
 import { grammars } from './highlighter';
 import type { LanguageOptionInfo } from './LanguagePicker';
 import {
-  bindSaveAndChange,
   editorOptions,
   followSize,
   getOrCreateCachedModel,
@@ -25,13 +24,13 @@ export interface MonacoSurfaceProps extends BaseMonacoProps {
   onIndentation: (label: string) => void; onEol: (eol: 'LF' | 'CRLF') => void;
 }
 
-/** Full Monaco editor surface with IBM Plex Mono, Shiki highlighting, model caching, and zoom. */
+/** Read-only Monaco editor surface with IBM Plex Mono, Shiki highlighting, model caching, and zoom. */
 export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfaceProps) {
-  const { threadId, filePath, value, chosenLanguage, theme, readOnly, fontSize, wordWrap } = props;
-  const { hostRef, syncingRef, cbRef } = useMonacoHost(props);
+  const { threadId, filePath, value, chosenLanguage, theme, fontSize, wordWrap } = props;
+  const { hostRef, cbRef } = useMonacoHost(props);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | undefined>(undefined);
   const shownKeyRef = useRef<string | undefined>(undefined);
-  const initRef = useRef({ fontSize, theme, wordWrap, readOnly });
+  const initRef = useRef({ fontSize, theme, wordWrap });
   const valueRef = useRef(value);
   useLayoutEffect(() => {
     valueRef.current = value;
@@ -40,7 +39,10 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
   useLayoutEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const made = monaco.editor.create(el, { ...editorOptions(initRef.current.fontSize, initRef.current.theme, initRef.current.wordWrap), readOnly: initRef.current.readOnly });
+    const made = monaco.editor.create(el, {
+      ...editorOptions(initRef.current.fontSize, initRef.current.theme, initRef.current.wordWrap),
+      readOnly: true,
+    });
     editorRef.current = made;
     const sized = followSize(el, made);
 
@@ -66,7 +68,6 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
         keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.KeyZ],
         run: () => cbRef.current.onWrapToggle(),
       }),
-      bindSaveAndChange(made, syncingRef, cbRef),
     ];
     void document.fonts?.ready.then(() => {
       if (editorRef.current === made) monaco.editor.remeasureFonts();
@@ -79,21 +80,19 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
       sized.disconnect(); shownKeyRef.current = undefined;
       made.setModel(null); made.dispose(); editorRef.current = undefined;
     };
-  }, [cbRef, hostRef, syncingRef]);
+  }, [cbRef, hostRef]);
 
   useLayoutEffect(() => {
     const made = editorRef.current;
     if (!made) return;
     const key = `${threadId}::${filePath}`;
     if (shownKeyRef.current && shownKeyRef.current !== key) { const prev = modelCache.get(shownKeyRef.current); if (prev) prev.viewState = made.saveViewState(); }
-    syncingRef.current = true;
     const model = getOrCreateCachedModel(key, valueRef.current);
     if (made.getModel() !== model) {
       made.setModel(model);
       const cached = modelCache.get(key);
       if (cached?.viewState) { try { made.restoreViewState(cached.viewState); } catch { /* stale */ } }
     }
-    syncingRef.current = false;
     shownKeyRef.current = key;
 
     const pos = made.getPosition();
@@ -108,22 +107,22 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
     const langSub = model.onDidChangeLanguage(tellLang);
     const optsSub = model.onDidChangeOptions(tellIndent);
     return () => { langSub.dispose(); optsSub.dispose(); };
-  }, [cbRef, threadId, filePath, syncingRef]);
+  }, [cbRef, threadId, filePath]);
 
   useLayoutEffect(() => {
     const entry = modelCache.get(`${threadId}::${filePath}`);
     if (!entry || entry.model.isDisposed() || entry.model.getValue() === value) return;
-    syncingRef.current = true;
     entry.model.pushEditOperations([], [{ range: entry.model.getFullModelRange(), text: value }], () => null);
-    syncingRef.current = false;
-  }, [threadId, filePath, value, syncingRef]);
+  }, [threadId, filePath, value]);
 
   useEffect(() => {
     const entry = modelCache.get(`${threadId}::${filePath}`);
     if (entry && !entry.model.isDisposed()) highlightAs([entry.model], basename(filePath), chosenLanguage, (n) => cbRef.current.onLanguageName(n));
   }, [cbRef, threadId, filePath, chosenLanguage]);
 
-  useEffect(() => { editorRef.current?.updateOptions({ readOnly, fontSize, wordWrap: wordWrap ? 'on' : 'off' }); }, [readOnly, fontSize, wordWrap]);
+  useEffect(() => {
+    editorRef.current?.updateOptions({ readOnly: true, fontSize, wordWrap: wordWrap ? 'on' : 'off' });
+  }, [fontSize, wordWrap]);
 
   return <div ref={hostRef} className="cb-editor-surface" data-surface="monaco" />;
 });

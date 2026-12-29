@@ -1,22 +1,16 @@
-[package]
-name = "chobits"
+[workspace]
+resolver = "3"
+members = [".", "crates/chobits-protocol", "crates/aigis", "crates/babylon"]
+default-members = [".", "crates/chobits-protocol", "crates/aigis", "crates/babylon"]
+exclude = ["workers"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
-[lib]
-name = "chobits"
-path = "src/lib.rs"
-
-[[bin]]
-name = "chobits"
-path = "src/main.rs"
-
-[[bin]]
-name = "chobits-directory"
-path = "src/bin/chobits-directory.rs"
-
-[dependencies]
+[workspace.dependencies]
+chobits-protocol = { path = "crates/chobits-protocol" }
 chobits-config = { path = "workers/crates/chobits-config" }
 aes-gcm = "0.11"
 anyhow = "1"
@@ -24,28 +18,16 @@ axum = "0.8"
 base64 = "0.22.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
 hex = "0.4"
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 ipnet = "2.12.2"
 jiff = "1.1"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
-opendal = { version = "0.60", default-features = false, features = [
-    "auto-register-services",
-    "auto-simulate",
-    "executors-tokio",
-    "http-transport-reqwest-rustls-no-provider",
-    "layers-retry",
-    "layers-timeout",
-    "reqsign-rustcrypto",
-    "services-fs",
-    "services-memory",
-    "services-s3",
-] }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "1", features = ["std"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -64,5 +46,59 @@ typed-builder = "0.23"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
 
+[package]
+name = "chobits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "chobits"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chobits"
+path = "src/main.rs"
+
+[[bin]]
+name = "chobits-directory"
+path = "src/bin/chobits-directory.rs"
+
+[dependencies]
+chobits-protocol = { workspace = true, features = ["sqlx-errors"] }
+chobits-config.workspace = true
+aes-gcm.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+ml-dsa.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+typed-builder.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[features]
+test-fixtures = []
+
 [dev-dependencies]
-ed25519-dalek = "2"
+chobits = { path = ".", features = ["test-fixtures"] }
+aigis = { path = "crates/aigis" }
+babylon = { path = "crates/babylon" }
+ed25519-dalek.workspace = true
+tower.workspace = true

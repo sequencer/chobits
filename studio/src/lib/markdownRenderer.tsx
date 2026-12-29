@@ -18,7 +18,6 @@ import { Streamdown, defaultComponents, type Components } from 'streamdown/core'
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
 import { Avatar } from '../components/Avatar';
 import type { Attachment, Identity } from '../types/models';
-import { parseChobitsBlobUri, resolveBlobHttpUrl } from './blobUri';
 import { parseChobitsThreadUri, resolveThreadFromRef } from './studioRouter';
 import { stripAddressUuids } from './identityPrettifier';
 import {
@@ -29,8 +28,6 @@ import {
   renderMentionNode,
   resolveBareCached,
 } from './inlineMention';
-
-export { InlineMentionText, renderMentionNode };
 import {
   STUDIO_CONTROLS,
   STUDIO_DISABLED_AUTOLINKS,
@@ -41,10 +38,15 @@ import {
   useStudioStreamdownPlugins,
 } from './streamdownPlugins';
 import { toHeadingSlug } from './wikiToc';
+import { extractSiteFromAddress, parseWorkspaceLink } from './workspaceLink';
+
+export { InlineMentionText, renderMentionNode, extractSiteFromAddress };
 
 export interface MarkdownBodyProps {
   text: string;
   attachments?: readonly Attachment[];
+  authorSite?: string | null;
+  localSite?: string | null;
   mode?: 'static' | 'streaming';
   isStreaming?: boolean;
   onOpenFile?: (path: string) => void;
@@ -62,8 +64,7 @@ const FULL_ENRICH_RE = new RegExp(
   [
     ...SECRET_PARTS,
     'chobits-thread:\\/\\/(?<threadHome>[a-z0-9._-]+)\\/(?<threadId>[^/#?\\s)]+)(?:#post-(?<threadSeq>\\d+))?',
-    'chobits-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
-    'chobits-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
+    '(?<![A-Za-z0-9._~:/-])(?<fileUri>file:\\/\\/[^\\s<>"\'`]+)',
     ...MENTION_PARTS,
     '(?<seqPrefix>^|[\\s(（])#(?<seqNum>\\d+)\\b',
   ].join('|'),
@@ -71,7 +72,7 @@ const FULL_ENRICH_RE = new RegExp(
 );
 
 const GFM_ENRICH_RE = new RegExp([...SECRET_PARTS, ...MENTION_PARTS].join('|'), 'g');
-const EMPTY_SHA_SET: ReadonlySet<string> = new Set();
+const MARKDOWN_REMARK_PLUGINS = buildChobitsRemarkPlugins({ enableStructuredQuotes: true });
 
 interface MarkdownCallbacks {
   onOpenFile?: (path: string) => void;
@@ -83,7 +84,8 @@ interface MarkdownCallbacks {
 export interface MarkdownRenderContextValue {
   identities: readonly Identity[];
   hasStudio: boolean;
-  allowedBlobShas?: ReadonlySet<string>;
+  authorSite?: string | null;
+  localSite?: string | null;
   openChainLabel?: string;
   hasOpenChain: boolean;
   callbacksRef: MutableRefObject<MarkdownCallbacks>;
@@ -103,6 +105,39 @@ export const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
   wrapImagesInLinks: true,
   fullEnrich: true,
 });
+
+function renderWorkspaceLinkChip(
+  relPath: string,
+  ctx: MarkdownRenderContextValue,
+  key?: string,
+): ReactNode {
+  const isLocalAuthor = Boolean(ctx.authorSite && ctx.localSite && ctx.authorSite === ctx.localSite);
+  if (isLocalAuthor) {
+    return (
+      <button
+        key={key}
+        type="button"
+        className="gl-att-chip is-clickable"
+        title="Open in editor"
+        data-workspace-path={relPath}
+        onClick={() => ctx.callbacksRef.current.onOpenFile?.(relPath)}
+      >
+        {relPath}
+      </button>
+    );
+  }
+  return (
+    <span
+      key={key}
+      className="gl-att-chip is-remote"
+      data-workspace-path={relPath}
+      data-author-site={ctx.authorSite ?? undefined}
+    >
+      <span>{relPath}</span>
+      {ctx.authorSite && <span className="gl-att-chip-site">@{ctx.authorSite}</span>}
+    </span>
+  );
+}
 
 function enrichTextSegment(
   text: string,
@@ -166,47 +201,14 @@ function enrichTextSegment(
         ),
       );
       if (trailing) nodes.push(trailing);
-    } else if (g.blobBareSha !== undefined && g.blobBareName !== undefined) {
-      const blobName = g.blobBareName.replace(/[.,:;。，]+$/, '');
-      const trailing = g.blobBareName.slice(blobName.length);
-      const rawUri = `chobits-blob://sha256/${g.blobBareSha}/${blobName}`;
-      const blobUrl = blobName ? resolveBlobHttpUrl(rawUri, ctx.allowedBlobShas) : null;
-      nodes.push(
-        blobUrl ? (
-          <a
-            key={tokenKey}
-            href={blobUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="gl-att-chip is-clickable"
-            title={blobName}
-          >
-            <code className="mono">{rawUri}</code>
-          </a>
-        ) : (
-          rawUri
-        ),
-      );
-      if (trailing) nodes.push(trailing);
-    } else if (g.fileRaw !== undefined) {
-      const filePath = g.fileRaw.replace(/[.,:;。，]+$/, '');
-      const trailing = g.fileRaw.slice(filePath.length);
-      nodes.push(
-        filePath ? (
-          <button
-            key={tokenKey}
-            type="button"
-            className="gl-att-chip is-clickable"
-            onClick={() => ctx.callbacksRef.current.onOpenFile?.(filePath)}
-            title={`Open ${filePath} in Studio Editor`}
-          >
-            <code className="mono">chobits-file://{filePath}</code>
-          </button>
-        ) : (
-          `chobits-file://${g.fileRaw}`
-        ),
-      );
-      if (trailing) nodes.push(trailing);
+    } else if (g.fileUri !== undefined) {
+      const parsed = parseWorkspaceLink(g.fileUri, { trimTrailingSentencePeriod: true });
+      if (parsed) {
+        nodes.push(renderWorkspaceLinkChip(parsed.relPath, ctx, tokenKey));
+        if (parsed.trailing) nodes.push(parsed.trailing);
+      } else {
+        nodes.push(g.fileUri);
+      }
     } else if (g.mention !== undefined) {
       nodes.push(renderMentionNode(g.mention, tokenKey, ctx.hasStudio));
     } else if (g.uuidMention !== undefined) {
@@ -244,10 +246,12 @@ function enrichTextSegment(
 function enrichChildren(children: ReactNode, ctx: MarkdownRenderContextValue): ReactNode {
   return Children.map(children, (child, idx) => {
     if (typeof child === 'string') return enrichTextSegment(child, `en-${idx}`, ctx);
-    if (isValidElement<{ children?: ReactNode; className?: string }>(child)) {
+    if (isValidElement<{ children?: ReactNode; className?: string; 'data-inert'?: string; 'data-workspace-path'?: string }>(child)) {
       const cls = child.props.className ?? '';
       if (
         child.type === 'span' &&
+        child.props['data-inert'] !== 'true' &&
+        !child.props['data-workspace-path'] &&
         !cls.includes('katex') &&
         !cls.includes('gl-id') &&
         !cls.includes('gl-att-chip') &&
@@ -357,10 +361,25 @@ const MarkdownStrong: Components['strong'] = function MarkdownStrong({ node: _no
   );
 };
 
+const MarkdownSpan: Components['span'] = function MarkdownSpan({ node: _node, children, ...props }) {
+  const ctx = useContext(MarkdownRenderContext);
+  const sp = props as Record<string, unknown>;
+  const wsPath = sp['data-workspace-path'];
+  if (typeof wsPath === 'string' && wsPath) {
+    return ctx.fullEnrich
+      ? renderWorkspaceLinkChip(wsPath, ctx)
+      : <span className="gl-att-chip is-remote" data-workspace-path={wsPath}>{wsPath}</span>;
+  }
+  if (sp['data-inert'] === 'true') {
+    return <span data-inert="true">{children}</span>;
+  }
+  return <span {...props}>{children}</span>;
+};
+
 const MarkdownLink: Components['a'] = function MarkdownLink({ node: _node, href, title, children, ...props }) {
   const ctx = useContext(MarkdownRenderContext);
   const cleaned = stripUuidsInReactChildren(children);
-  if (!href || !isAllowedRenderedLinkHref(href, ctx.allowedBlobShas)) return <>{cleaned}</>;
+  if (!href || !isAllowedRenderedLinkHref(href)) return <>{cleaned}</>;
   const threadRef = href.startsWith('chobits-thread://') ? parseChobitsThreadUri(href) : null;
   if (threadRef) {
     return (
@@ -400,7 +419,7 @@ const MarkdownLink: Components['a'] = function MarkdownLink({ node: _node, href,
 const MarkdownImage: Components['img'] = function MarkdownImage({ src, alt, title }) {
   const ctx = useContext(MarkdownRenderContext);
   if (!src) return null;
-  const verdict = isAllowedRenderedImageSrc(src, ctx.allowedBlobShas);
+  const verdict = isAllowedRenderedImageSrc(src);
   if (!verdict.allowed) return null;
   const cleanAlt = alt ? stripAddressUuids(alt) : '';
   const cleanTitle = title ? stripAddressUuids(title) : undefined;
@@ -477,6 +496,7 @@ export const SHARED_MARKDOWN_COMPONENTS: Components = {
   strong: MarkdownStrong,
   em: MarkdownEm,
   del: MarkdownDel,
+  span: MarkdownSpan,
   inlineCode: ({ node: _node, children, className, ...props }) => (
     <code
       data-streamdown="inline-code"
@@ -493,7 +513,8 @@ export const SHARED_MARKDOWN_COMPONENTS: Components = {
 
 export const MarkdownBody = memo(function MarkdownBody({
   text,
-  attachments,
+  authorSite,
+  localSite,
   mode,
   isStreaming = false,
   onOpenFile,
@@ -518,39 +539,23 @@ export const MarkdownBody = memo(function MarkdownBody({
     callbacksRef.current = { onOpenFile, onJumpSeq, onOpenChain, onOpenThreadUri };
   });
 
-  const blobShaKey =
-    attachments === undefined
-      ? '__unrestricted__'
-      : attachments
-          .map((att) => parseChobitsBlobUri(att.uri)?.sha256)
-          .filter((sha): sha is string => Boolean(sha))
-          .sort()
-          .join(',');
-
-  const allowedBlobShas = useMemo<ReadonlySet<string> | undefined>(() => {
-    if (blobShaKey === '__unrestricted__') return undefined;
-    if (blobShaKey === '') return EMPTY_SHA_SET;
-    return new Set(blobShaKey.split(','));
-  }, [blobShaKey]);
-
-  const remarkPlugins = useMemo(
-    () => buildChobitsRemarkPlugins(allowedBlobShas, { enableStructuredQuotes: true }),
-    [allowedBlobShas],
-  );
+  const normalizedAuthorSite = authorSite?.trim().toLowerCase() || null;
+  const normalizedLocalSite = localSite?.trim().toLowerCase() || null;
 
   const hasOpenChain = Boolean(onOpenChain);
   const renderCtxValue = useMemo<MarkdownRenderContextValue>(
     () => ({
       identities,
       hasStudio,
-      allowedBlobShas,
+      authorSite: normalizedAuthorSite,
+      localSite: normalizedLocalSite,
       openChainLabel,
       hasOpenChain,
       callbacksRef,
       wrapImagesInLinks: true,
       fullEnrich: true,
     }),
-    [identities, hasStudio, allowedBlobShas, openChainLabel, hasOpenChain],
+    [identities, hasStudio, normalizedAuthorSite, normalizedLocalSite, openChainLabel, hasOpenChain],
   );
 
   const normalized = (text || '').replace(/\r\n/g, '\n');
@@ -576,8 +581,7 @@ export const MarkdownBody = memo(function MarkdownBody({
           animated={animatedConfig}
           caret={isStreaming ? 'block' : undefined}
           plugins={plugins}
-
-          remarkPlugins={remarkPlugins}
+          remarkPlugins={MARKDOWN_REMARK_PLUGINS}
           rehypePlugins={STUDIO_REHYPE_PLUGINS}
           disableAutolinkProtocols={STUDIO_DISABLED_AUTOLINKS}
           components={SHARED_MARKDOWN_COMPONENTS}

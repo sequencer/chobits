@@ -502,6 +502,22 @@ EOF
                 reverse_proxy 127.0.0.1:4180
               }
 
+              @workspace path_regexp ^/fed/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
+              handle @workspace {
+                reverse_proxy 127.0.0.1:${toString config.services.chobits.workspace.ingressPort} {
+                  header_up -Cookie
+                  flush_interval -1
+                }
+              }
+
+              @blobs path /fed/v1/blobs /fed/v1/blobs/*
+              handle @blobs {
+                reverse_proxy 127.0.0.1:${toString config.services.chobits.share.ingressPort} {
+                  header_up -Cookie
+                  flush_interval -1
+                }
+              }
+
               handle {
                 forward_auth 127.0.0.1:4180 {
                   uri /oauth2/auth
@@ -522,11 +538,13 @@ EOF
           };
         };
 
-        # 4. Decoupled Chobits application server (uses wrapped CHOBITS_STUDIO_DIST by default)
+        # 4. Decoupled Chobits application services (core + Share Server + Workspace)
         services.chobits = {
           enable = true;
           siteId = "test-site";
           workerTokenFile = "/etc/chobits/credentials/worker-token";
+          share.publicOrigin = "https://${domain}";
+          workspace.publicOrigin = "https://${domain}";
         };
 
         systemd.services = {
@@ -552,7 +570,11 @@ EOF
     site.wait_for_unit("kanidm.service")
     site.wait_for_open_port(8443, timeout=30)
     site.wait_for_unit("chobits.service")
+    site.wait_for_unit("babylon.service")
+    site.wait_for_unit("aigis.service")
     site.wait_for_open_port(8787, timeout=30)
+    site.wait_for_open_port(8790, timeout=30)
+    site.wait_for_open_port(8791, timeout=30)
 
     # 1. Issue DNS-01 certificates via lego against Pebble for both domain and idpDomain.
     for host in ("${domain}", "${idpDomain}"):
@@ -601,8 +623,12 @@ EOF
     site.wait_for_open_port(4180, timeout=30)
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:4180/ping").strip() == "200"
 
-    # 3. Verify `chobits status --json` and listener isolation (TCP vs. Unix proxy socket).
+    # 3. Verify `chobits status --json`, 3-service readiness, and listener isolation (TCP vs. Unix proxy socket).
     site.succeed("chobits status --json | jq -e '.healthy'")
+    site.wait_until_succeeds(
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        timeout=30,
+    )
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/health").strip() == "200"
     tcp_studio = site.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap").strip()
     assert tcp_studio == "404", f"Expected 404 on worker TCP listener, got {tcp_studio}"

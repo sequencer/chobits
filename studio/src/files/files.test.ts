@@ -53,11 +53,11 @@ describe('paths helpers', () => {
 describe('git marks and workspace git status', () => {
   it('computes M/A/U/D/ignored and propagates folder holding markers', () => {
     const files: WorkspaceFile[] = [
-      { path: 'rtl/cache_ctrl.sv', content: 'new', savedContent: 'new', updatedAt: '10:00' },
-      { path: 'patches/fix.diff', content: '+++', savedContent: '+++', updatedAt: '10:00' },
-      { path: 'scratch.txt', content: 'wip', savedContent: 'wip', updatedAt: '10:00' },
-      { path: 'sim/run.log', content: 'ok', savedContent: 'ok', updatedAt: '10:00' },
-      { path: 'README.md', content: 'same', savedContent: 'same', updatedAt: '10:00' },
+      { path: 'rtl/cache_ctrl.sv', content: 'new', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'patches/fix.diff', content: '+++', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'scratch.txt', content: 'wip', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'sim/run.log', content: 'ok', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'README.md', content: 'same', contentLoaded: true, updatedAt: '10:00' },
     ];
     const repo: WorkspaceGitRepo = {
       isGitRepo: true,
@@ -105,10 +105,29 @@ describe('git marks and workspace git status', () => {
     expect(estimateLineCounts('a\nb\nc', 'a\nx\ny\nc')).toEqual({ added: 2, removed: 1 });
   });
 
+  it('does not mark metadata-only files as modified against headFiles and uses sizeBytes in listings', () => {
+    const metadataOnly: WorkspaceFile[] = [
+      { path: 'README.md', content: '', sizeBytes: 1024, contentLoaded: false, updatedAt: '10:00', etag: '"e1"' },
+    ];
+    const repo: WorkspaceGitRepo = {
+      isGitRepo: true,
+      branch: 'main',
+      commit: 'abc1234',
+      headFiles: { 'README.md': '# Real heading' },
+      statusByPath: {},
+    };
+    const status = deriveWorkspaceGitStatus('/workspaces/th-42', metadataOnly, repo);
+    expect(status.changes).toEqual([]);
+
+    const listings = buildWorkspaceListings('/workspaces/th-42', metadataOnly, []);
+    const rootListing = listings.get('/workspaces/th-42');
+    expect(Boolean(rootListing && 'entries' in rootListing && rootListing.entries[0]?.size === 1024)).toBe(true);
+  });
+
   it('shows no git status on non-git workspaces and isolates nested git repos', () => {
     const plainFiles: WorkspaceFile[] = [
-      { path: 'notes.txt', content: 'hello', savedContent: 'hello', updatedAt: '10:00' },
-      { path: 'scratch/tmp.txt', content: 'temp', savedContent: 'temp', updatedAt: '10:00' },
+      { path: 'notes.txt', content: 'hello', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'scratch/tmp.txt', content: 'temp', contentLoaded: true, updatedAt: '10:00' },
     ];
     const nonGit = deriveWorkspaceGitRepos('/workspaces/plain', plainFiles, {
       isGitRepo: false,
@@ -124,8 +143,8 @@ describe('git marks and workspace git status', () => {
 
     const multiFiles: WorkspaceFile[] = [
       ...plainFiles,
-      { path: 'repo-a/a.txt', content: 'a2', savedContent: 'a2', updatedAt: '10:00' },
-      { path: 'repo-b/b.txt', content: 'b1', savedContent: 'b1', updatedAt: '10:00' },
+      { path: 'repo-a/a.txt', content: 'a2', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'repo-b/b.txt', content: 'b1', contentLoaded: true, updatedAt: '10:00' },
     ];
     const multi = deriveWorkspaceGitRepos('/workspaces/ws', multiFiles, {
       isGitRepo: false,
@@ -165,9 +184,9 @@ describe('git marks and workspace git status', () => {
 describe('tree-model & workspace listings', () => {
   it('builds folder-first sorted treeRows, supports rangeOf & findByName', () => {
     const files: WorkspaceFile[] = [
-      { path: 'README.md', content: '# Hi', savedContent: '# Hi', updatedAt: '10:00' },
-      { path: 'rtl/cache.sv', content: 'module c; endmodule', savedContent: '', updatedAt: '10:00' },
-      { path: '.gitignore', content: '*.log', savedContent: '*.log', updatedAt: '10:00' },
+      { path: 'README.md', content: '# Hi', contentLoaded: true, updatedAt: '10:00' },
+      { path: 'rtl/cache.sv', content: 'module c; endmodule', contentLoaded: true, updatedAt: '10:00' },
+      { path: '.gitignore', content: '*.log', contentLoaded: true, updatedAt: '10:00' },
     ];
     const listings = buildWorkspaceListings('/workspaces/th-42', files, ['empty_dir']);
     const open = new Set<string>(['/workspaces/th-42/rtl']);

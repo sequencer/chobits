@@ -12,7 +12,10 @@ import {
   Branch, Checkmark, ChevronDown, ChevronRight, Close, Code, Download,
   Image as ImageIcon, Launch, Layers, Quotes, Reply, StopFilled,
 } from '@carbon/icons-react';
+import { apiDownloadBlob } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { downloadBlobFile } from '../editor/editorUtils';
 import { useStudioDom } from '../../api/studioDomContext';
 import { timelineThread } from '../../lib/threadHistory';
 import { useSafeTimeout } from '../../lib/useTimers';
@@ -21,13 +24,13 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { extractEmbeddedBlobShas, parseChobitsBlobUri, resolveBlobHttpUrl } from '../../lib/blobUri';
+import { getBlobDownloadUrl } from '../../lib/blobUri';
 import {
   formatVisibleAddress, formatVisibleName, prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
-import { MarkdownBody } from '../../lib/markdownRenderer';
+import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
 import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
   LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder, type PostLookup,
@@ -299,56 +302,72 @@ const RunActivityItem = memo(function RunActivityItem({
   );
 });
 
-const PostAttachments = memo(function PostAttachments({ post, displayBody, threadId }: { post: ThreadPostItem; displayBody: string; threadId: string }) {
+const PostAttachments = memo(function PostAttachments({ post, threadId }: { post: ThreadPostItem; threadId: string }) {
   const actions = useStudioActions();
+  const backendConnected = useStudioSelector((s) => s.backendConnected);
+  const { locale } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   if (post.attachments.length === 0) return null;
 
-  const embeddedShas = extractEmbeddedBlobShas(displayBody);
-  const unembeddedImages = post.attachments
-    .map((att) => {
+  const handleDownloadBlobClick = (
+    e: ReactMouseEvent<HTMLAnchorElement>,
+    sha256: string | undefined,
+    name: string,
+  ) => {
+    if (!backendConnected || !sha256) return;
+    e.preventDefault();
+    void apiDownloadBlob(sha256, threadId)
+      .then((blob) => downloadBlobFile(name || 'attachment.bin', blob))
+      .catch((err) => {
+        actions.reportActionError(formatServiceErrorMessage(err, locale));
+      });
+  };
+
+  const imageAttachments = post.attachments
+    .map((att, idx) => {
       if (att.kind !== 'image') return null;
-      const parsed = parseChobitsBlobUri(att.uri);
-      const blobUrl = resolveBlobHttpUrl(att.uri);
-      return parsed && blobUrl && !embeddedShas.has(parsed.sha256) ? { att, blobUrl } : null;
+      const blobUrl = getBlobDownloadUrl(att.sha256);
+      return blobUrl ? { att, blobUrl, key: `img-${att.sha256 ?? att.name}-${idx}` } : null;
     })
-    .filter((x): x is { att: (typeof post.attachments)[number]; blobUrl: string } => x !== null);
+    .filter((x): x is { att: (typeof post.attachments)[number]; blobUrl: string; key: string } => x !== null);
 
   return (
     <div className="dl-atts">
-      {unembeddedImages.length > 0 && (
+      {imageAttachments.length > 0 && (
         <div className="cb-image-gallery">
-          {unembeddedImages.map(({ att, blobUrl }) => (
-            <a key={`img-${att.uri}`} href={blobUrl} target="_blank" rel="noreferrer" className="cb-image-card" title={att.name}>
+          {imageAttachments.map(({ att, blobUrl, key }) => (
+            <a
+              key={key}
+              href={blobUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="cb-image-card"
+              title={att.name}
+              onClick={(e) => handleDownloadBlobClick(e, att.sha256, att.name || 'image.bin')}
+            >
               <img src={blobUrl} alt={att.name} className="cb-image-thumb" loading="lazy" />
             </a>
           ))}
         </div>
       )}
       <div className="cb-att-list">
-        {post.attachments.map((att) => {
-          const blobUrl = resolveBlobHttpUrl(att.uri) ?? (att.sha256 ? `/fed/v1/blobs/${att.sha256}` : null);
+        {post.attachments.map((att, idx) => {
+          const blobUrl = getBlobDownloadUrl(att.sha256);
           const isSnapshot = Boolean(att.format || att.fileCount !== undefined || att.baseCommit);
+          const key = `att-${att.sha256 ?? att.uri ?? att.name}-${idx}`;
           const label = (
             <>
-              <span className="cb-att-name">{att.path}</span>
+              <span className="cb-att-name">{att.name || att.path}</span>
               <span className="cb-att-size">{att.size}</span>
               {att.format && <Tag size="sm" type="cool-gray">{att.format}</Tag>}
               {typeof att.fileCount === 'number' && <Tag size="sm" type="gray">{t('snapshotFileCountLabel', { count: att.fileCount })}</Tag>}
               {att.baseCommit && <Tag size="sm" type="teal">{t('snapshotBaseCommitLabel', { commit: att.baseCommit.slice(0, 7) })}</Tag>}
             </>
           );
-          if (att.isText && !blobUrl) {
-            return (
-              <button key={att.uri} type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
-                <Code size={14} aria-hidden="true" />{label}
-              </button>
-            );
-          }
           if (blobUrl) {
             return (
               <a
-                key={att.uri}
+                key={key}
                 href={blobUrl}
                 target="_blank"
                 rel="noreferrer"
@@ -356,12 +375,20 @@ const PostAttachments = memo(function PostAttachments({ post, displayBody, threa
                 className="gl-att-chip"
                 title={isSnapshot ? `${att.name} (${att.format ?? 'archive'})` : att.name}
                 data-blob-download={att.sha256 ?? blobUrl}
+                onClick={(e) => handleDownloadBlobClick(e, att.sha256, att.name || att.path || 'attachment.bin')}
               >
                 {att.kind === 'image' ? <ImageIcon size={14} aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}{label}
               </a>
             );
           }
-          return <span key={att.uri} className="gl-att-chip">{label}</span>;
+          if (att.isText) {
+            return (
+              <button key={key} type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
+                <Code size={14} aria-hidden="true" />{label}
+              </button>
+            );
+          }
+          return <span key={key} className="gl-att-chip">{label}</span>;
         })}
       </div>
     </div>
@@ -381,6 +408,7 @@ function turnContent(entry: StreamPostEntry, showDownstream: boolean) {
 interface TimelineTurnProps {
   mode: 'main' | 'chain';
   threadId: string;
+  localSite: string | null;
   entry: ReturnType<typeof turnContent>;
   referenceRows: readonly PostReferenceRow[];
   timelineFilter: TimelineFilter;
@@ -396,7 +424,7 @@ interface TimelineTurnProps {
 
 const TimelineTurn = memo(
   function TimelineTurn({
-    mode, threadId, entry, referenceRows, timelineFilter, canTalk, turnClass,
+    mode, threadId, localSite, entry, referenceRows, timelineFilter, canTalk, turnClass,
     isSameSpeaker, isAdjacentReply, showDownstreamRefs, chainCount, omittedCount, handlers,
   }: TimelineTurnProps) {
     const actions = useStudioActions();
@@ -489,6 +517,8 @@ const TimelineTurn = memo(
               <MarkdownBody
                 text={extracted.displayBody}
                 attachments={post.attachments}
+                authorSite={extractSiteFromAddress(post.author)}
+                localSite={localSite}
                 onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
                 onJumpSeq={isChain ? handlers.focusSeq : handlers.openChain}
                 onOpenChain={isChain ? handlers.focusSeq : handlers.openChain}
@@ -534,6 +564,8 @@ const TimelineTurn = memo(
                           <MarkdownBody
                             text={fp.body}
                             attachments={fp.attachments}
+                            authorSite={extractSiteFromAddress(fp.author)}
+                            localSite={localSite}
                             onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
                           />
                         </div>
@@ -544,7 +576,7 @@ const TimelineTurn = memo(
               </div>
             )}
 
-            <PostAttachments post={post} displayBody={extracted.displayBody} threadId={threadId} />
+            <PostAttachments post={post} threadId={threadId} />
 
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
@@ -587,7 +619,7 @@ const TimelineTurn = memo(
     );
   },
   (prev, next) =>
-    prev.mode === next.mode && prev.threadId === next.threadId && prev.entry.post === next.entry.post &&
+    prev.mode === next.mode && prev.threadId === next.threadId && prev.localSite === next.localSite && prev.entry.post === next.entry.post &&
     prev.entry.extracted.displayBody === next.entry.extracted.displayBody && prev.timelineFilter === next.timelineFilter &&
     prev.canTalk === next.canTalk && prev.turnClass === next.turnClass && prev.isSameSpeaker === next.isSameSpeaker &&
     prev.isAdjacentReply === next.isAdjacentReply && prev.showDownstreamRefs === next.showDownstreamRefs &&
@@ -606,10 +638,12 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 function ThreadStream({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
-  const { viewer, backendConnected, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
+  const { viewer, viewerSite, backendConnected, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
-        viewer: s.viewer, backendConnected: s.backendConnected, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds, spawnRequests: s.spawnRequests,
+        viewer: s.viewer,
+        viewerSite: s.getIdentity(s.viewer)?.site ?? null,
+        backendConnected: s.backendConnected, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds, spawnRequests: s.spawnRequests,
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
         scrollTargetSeq: s.scrollTargetSeq, threadFocusSeq: s.threadFocusSeq,
@@ -617,6 +651,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       }),
       shallowEqual,
     );
+  const localSite = viewerSite ?? extractSiteFromAddress(viewer);
 
   const timelineWrapRef = useRef<HTMLDivElement | null>(null);
   const turnRefs = useRef<Map<number, HTMLElement>>(new Map());
@@ -1299,7 +1334,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             const turnClass = ['dl-turn', post.seq === threadFocusSeq ? 'is-focus' : '', isPopupAdjReply ? 'is-adj-reply' : '', hasPopupAdjBelow ? 'has-adj-reply-below' : '', isContinuousSame ? 'is-same-speaker' : ''].filter(Boolean).join(' ');
             return (
               <TimelineTurn
-                key={`chain-${post.id}`} mode="chain" threadId={thread.id} entry={turnContent(entry, false)} referenceRows={popupQuoteRows}
+                key={`chain-${post.id}`} mode="chain" threadId={thread.id} localSite={localSite} entry={turnContent(entry, false)} referenceRows={popupQuoteRows}
                 timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isContinuousSame}
                 isAdjacentReply={isPopupAdjReply} showDownstreamRefs={false} chainCount={0} omittedCount={omittedCount} handlers={sharedTurnHandlers.chain}
               />
@@ -1386,7 +1421,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
 
               const turnNode = (
                 <TimelineTurn
-                  key={unit.key} mode="main" threadId={thread.id} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
+                  key={unit.key} mode="main" threadId={thread.id} localSite={localSite} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
                   timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
                   isAdjacentReply={isAdjacentReply} showDownstreamRefs={hasDownstream}
                   chainCount={chainCount} omittedCount={0} handlers={sharedTurnHandlers.main}

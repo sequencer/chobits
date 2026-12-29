@@ -90,8 +90,9 @@ export const THREAD_MESSAGES = definePairs({
   readonlyProjectMiddle: ["中的权限为只读（管理员：", "(managed by"], readonlyProjectAfter: ["），无法在此话题发言。", ")."],
   readonlyNoProject: ["无法在此话题中发言。", "cannot post in this thread."], openProjectPermissions: ["打开项目与权限", "Open project & permissions"],
   tabWrite: ["编写", "Write"], tabPreview: ["预览", "Preview"], btnMention: ["@ 提及", "@ Mention"], btnInsertSecret: ["/ 插入密钥租约", "/ Insert secret lease"],
-  btnAttachWorkspaceFile: ["+ 附加工作区文件", "+ Attach chobits-file://"], noWorkspaceFiles: ["暂无可用的工作区文件。", "No workspace files available."],
-  btnUploadFile: ["上传文件", "Upload file"], uploadingFile: ["上传中…", "Uploading…"], uploadFileError: ["文件上传失败：{error}", "File upload failed: {error}"],
+  btnAttachFile: ["附加文件", "Attach file"], btnInsertWorkspaceLink: ["插入工作区链接", "Insert workspace link"], noWorkspaceFiles: ["暂无可用的工作区文件。", "No workspace files available."],
+  uploadingFile: ["上传中…", "Uploading…"], uploadFileError: ["文件上传失败：{error}", "File upload failed: {error}"],
+  insertWorkspaceLinkHeading: ["插入工作区实时文件链接 (file:///)", "Insert live workspace file link (file:///)"],
   replyingToLabel: ["正在回复", "Replying to"], addReplyMention: ["+ @提及 @{name}", "+ Mention @{name}"],
   clearReplyTarget: ["取消回复对象", "Clear reply target"],
   composerPlaceholder: ["发布帖子... 使用 @ 提及跨站点的已加入成员或智能体，或直接发布以唤醒自动触发 (auto) 模式的智能体。", "Publish a post... Use @ to mention participants across sites, or post directly to wake agents in auto trigger mode."],
@@ -245,6 +246,4 @@ export const THREAD_MESSAGES = definePairs({
   spawnTargetSiteLabel: ["目标站点", "Target site"],
   spawnModelsLoadingHint: ["模型目录正在加载中，暂不可批准。", "Model catalog is still loading; approval is disabled."],
   spawnWorkerOfflineHint: ["目标 Worker 当前离线，暂不可批准。", "Target worker is offline; approval is disabled."],
-  fileConflictTitle: ["文件保存冲突 (409)", "File save conflict (409)"],
-  fileConflictBody: ["磁盘上的文件已被其他人更新。请保留你的修改或重新加载最新版本。", "This file was updated on disk by someone else. Please reload the latest version before saving."],
 });

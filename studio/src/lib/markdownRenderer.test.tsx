@@ -5,23 +5,28 @@ import { StudioProvider } from '../api/studioStore';
 import { GfmMarkdown } from '../components/GfmMarkdown';
 import { I18nProvider } from '../i18n';
 import type { Attachment } from '../types/models';
-import { extractEmbeddedBlobShas } from './blobUri';
 import { MarkdownBody } from './markdownRenderer';
 
 function renderBody(
   text: string,
-  attachments?: readonly Attachment[],
-  mode?: 'static' | 'streaming',
-  isStreaming?: boolean,
+  options?: {
+    attachments?: readonly Attachment[];
+    authorSite?: string | null;
+    localSite?: string | null;
+    mode?: 'static' | 'streaming';
+    isStreaming?: boolean;
+  },
 ): string {
   return renderToStaticMarkup(
     <I18nProvider>
       <StudioProvider initialBootstrap={{ identities: INITIAL_IDENTITIES }}>
         <MarkdownBody
           text={text}
-          attachments={attachments}
-          mode={mode}
-          isStreaming={isStreaming}
+          attachments={options?.attachments}
+          authorSite={options?.authorSite}
+          localSite={options?.localSite}
+          mode={options?.mode}
+          isStreaming={options?.isStreaming}
           onOpenFile={vi.fn()}
           onJumpSeq={vi.fn()}
           onOpenChain={vi.fn()}
@@ -72,21 +77,35 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(html).toMatch(/<strong[^>]*>Ready<\/strong>/);
   });
 
-  it('renders fenced code blocks, italic, strikethrough, and chobits-file chips', () => {
+  it('renders file:/// workspace links using committed authorship and never emits navigable file: hrefs', () => {
     const md = [
-      'Inspect chobits-file://rtl/cache_ctrl.sv for ~~old~~ *new* logic:',
+      'Inspect file:///src/a%20b.rs. Also see [labeled](file:///rtl/cache_ctrl.sv) for ~~old~~ *new* logic:',
+      '',
+      'Inline code `file:///src/ignored.rs` and image ![local](file:///img.png) stay inert.',
+      'Invalid: file://host/a, file:////server/a, file:///../escape.rs, file:///C:/win.txt.',
       '',
       '```systemverilog',
+      '// file:///rtl/fenced.sv',
       'module top; endmodule',
       '```',
     ].join('\n');
 
-    const html = renderBody(md);
-    expect(html).toContain('chobits-file://rtl/cache_ctrl.sv');
-    expect(html).toContain('<del>old</del>');
-    expect(html).toContain('<em>new</em>');
-    expect(html).toContain('data-streamdown="code-block"');
-    expect(html).toContain('data-language="systemverilog"');
+    const localHtml = renderBody(md, { authorSite: 'laptop', localSite: 'laptop' });
+    expect(localHtml).toContain('<button type="button" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="src/a b.rs">src/a b.rs</button>');
+    expect(localHtml).toContain('<button type="button" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="rtl/cache_ctrl.sv">rtl/cache_ctrl.sv</button>');
+    expect(localHtml).not.toContain('href="file:');
+    expect(localHtml).not.toContain('src="file:');
+    expect(localHtml).not.toContain('data-workspace-path="src/ignored.rs"');
+    expect(localHtml).not.toContain('data-workspace-path="rtl/fenced.sv"');
+    expect(localHtml).not.toContain('data-workspace-path="host/a"');
+    expect(localHtml).not.toContain('data-workspace-path="../escape.rs"');
+    expect(localHtml).toContain('<del>old</del>');
+    expect(localHtml).toContain('<em>new</em>');
+
+    const remoteHtml = renderBody(md, { authorSite: 'idc', localSite: 'laptop' });
+    expect(remoteHtml).toContain('class="gl-att-chip is-remote" data-workspace-path="src/a b.rs" data-author-site="idc"');
+    expect(remoteHtml).toContain('@idc');
+    expect(remoteHtml).not.toContain('is-clickable');
   });
 
   it('prettifies v2 @name@site~uuid, deleted sentinels, @name@site, and unique bare @name mentions without exposing UUIDs', () => {
@@ -113,47 +132,31 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(html).not.toContain('mailto:test@example.com');
   });
 
-  it('renders chobits-blob:// and https:// images while blocking unsafe schemes and unattached blobs', () => {
-    const allowedSha = 'a'.repeat(64);
-    const spoofedSha = 'b'.repeat(64);
-    const attachments: Attachment[] = [
-      {
-        name: 'chart.png',
-        uri: `chobits-blob://sha256/${allowedSha}/chart.png`,
-        path: 'chart.png',
-        size: '12 KB',
-        kind: 'image',
-        isText: false,
-      },
-    ];
-
+  it('allows explicit https:// images while keeping retired chobits-blob://, chobits-file://, and unsafe schemes inert', () => {
+    const sha = 'a'.repeat(64);
     const md = [
-      `BlobImg: ![Chart](chobits-blob://sha256/${allowedSha}/chart.png "Quarterly")`,
-      `Spoofed: ![Spoof](chobits-blob://sha256/${spoofedSha}/evil.png)`,
+      `RetiredBlobImg: ![Chart](chobits-blob://sha256/${sha}/chart.png "Quarterly")`,
       'ExternalHttps: ![Ext](https://cdn.example.com/pic.png)',
       'BlockedHttp: ![Http](http://cdn.example.com/pic.png)',
       'BlockedFile: ![Local](file:///tmp/secret.png)',
       'BlockedAbs: ![Abs](/home/user/secret.png)',
       'BlockedJs: ![Js](javascript:alert(1))',
-      `BlobLink: [Download chart](chobits-blob://sha256/${allowedSha}/chart.png)`,
-      `BareBlob: chobits-blob://sha256/${allowedSha}/chart.png.`,
-      `CodeImg: \`![NotRendered](chobits-blob://sha256/${allowedSha}/chart.png)\``,
+      `RetiredBlobLink: [Download chart](chobits-blob://sha256/${sha}/chart.png)`,
+      'RetiredFileLink: [Old file](chobits-file://rtl/cache_ctrl.sv)',
+      `CodeImg: \`![NotRendered](chobits-blob://sha256/${sha}/chart.png)\``,
     ].join('\n');
 
-    const html = renderBody(md, attachments);
-    expect(html).toContain(`src="/fed/v1/blobs/${allowedSha}"`);
-    expect(html).toContain('alt="Chart"');
-    expect(html).toContain('title="Quarterly"');
+    const html = renderBody(md);
     expect(html).toContain('src="https://cdn.example.com/pic.png"');
     expect(html).toContain('referrerPolicy="no-referrer"');
-    expect(html).not.toContain(`/fed/v1/blobs/${spoofedSha}`);
+    expect(html).not.toContain(`/fed/v1/blobs/${sha}`);
     expect(html).not.toContain('http://cdn.example.com/pic.png"');
     expect(html).not.toContain('src="file://');
     expect(html).not.toContain('src="/home/user');
     expect(html).not.toContain('src="javascript:');
-    expect(html).toContain(`href="/fed/v1/blobs/${allowedSha}"`);
-    expect(html).toContain('Download chart');
-    expect(html).toContain(`![NotRendered](chobits-blob://sha256/${allowedSha}/chart.png)</code>`);
+    expect(html).not.toContain('href="chobits-blob://');
+    expect(html).not.toContain('href="chobits-file://');
+    expect(html).toContain(`![NotRendered](chobits-blob://sha256/${sha}/chart.png)</code>`);
   });
 
   it('renders KaTeX math, strips raw HTML, and auto-closes incomplete streaming markdown', () => {
@@ -161,56 +164,40 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(mathHtml).toContain('katex');
     expect(mathHtml).not.toContain('<script>');
 
-    const partialBoldHtml = renderBody('Streaming **unclosed bold', undefined, 'streaming');
+    const partialBoldHtml = renderBody('Streaming **unclosed bold', { mode: 'streaming' });
     expect(partialBoldHtml).toMatch(/<strong[^>]*>unclosed bold<\/strong>/);
 
-    const partialFenceHtml = renderBody('```rust\nfn main() {}', undefined, 'streaming');
+    const partialFenceHtml = renderBody('```rust\nfn main() {}', { mode: 'streaming' });
     expect(partialFenceHtml).toContain('data-streamdown="code-block"');
     expect(partialFenceHtml).toContain('data-language="rust"');
   });
 
-  it('blocks direct /fed/v1/blobs/ bypasses, path traversal, and reference-style unsafe images/links while resolving valid reference blobs', () => {
-    const allowedSha = 'a'.repeat(64);
-    const spoofedSha = 'b'.repeat(64);
-    const attachments: Attachment[] = [
-      {
-        name: 'ok.png',
-        uri: `chobits-blob://sha256/${allowedSha}/ok.png`,
-        path: 'ok.png',
-        size: '4 KB',
-        kind: 'image',
-        isText: false,
-      },
-    ];
-
+  it('blocks direct /fed/v1/blobs/ bypasses, path traversal, and unsafe reference-style images/links', () => {
+    const sha = 'b'.repeat(64);
     const md = [
-      `DirectSpoofLink: [steal](/fed/v1/blobs/${spoofedSha})`,
+      `DirectSpoofLink: [steal](/fed/v1/blobs/${sha})`,
       'TraversalLink: [api](/fed/v1/blobs/../../api/secret)',
       'RefSpoofImg: ![SpoofImg][spoofImg]',
       'RefTraversalImg: ![TravImg][travImg]',
       'RefProtoRelLink: [Phish][protoRel]',
       'RefTelLink: [Call][telRef]',
-      'ValidRefImg: ![GoodImg][validBlob]',
-      'ValidRefLink: [GoodLink][validBlob]',
+      'RefRetiredBlob: [Old][oldBlob]',
       '',
-      `[spoofImg]: /fed/v1/blobs/${spoofedSha}`,
+      `[spoofImg]: /fed/v1/blobs/${sha}`,
       '[travImg]: /fed/v1/blobs/../../api/secret',
       '[protoRel]: //evil.example/phish',
       '[telRef]: tel:+123456789',
-      `[validBlob]: chobits-blob://sha256/${allowedSha}/ok.png "Verified"`,
+      `[oldBlob]: chobits-blob://sha256/${sha}/ok.png`,
     ].join('\n');
 
-    const html = renderBody(md, attachments);
-    expect(html).not.toContain(`src="/fed/v1/blobs/${spoofedSha}`);
-    expect(html).not.toContain(`href="/fed/v1/blobs/${spoofedSha}`);
+    const html = renderBody(md);
+    expect(html).not.toContain(`src="/fed/v1/blobs/${sha}`);
+    expect(html).not.toContain(`href="/fed/v1/blobs/${sha}`);
     expect(html).not.toContain('src="/fed/v1/blobs/../../api/secret');
     expect(html).not.toContain('href="/fed/v1/blobs/../../api/secret');
     expect(html).not.toContain('href="//evil.example/phish');
     expect(html).not.toContain('href="tel:+123456789');
-    expect(html).toContain(`src="/fed/v1/blobs/${allowedSha}"`);
-    expect(html).toContain('title="Verified"');
-    expect(html).toContain(`href="/fed/v1/blobs/${allowedSha}"`);
-    expect(html).toContain('GoodLink');
+    expect(html).not.toContain('href="chobits-blob://');
   });
 
   it('preserves rich Markdown, links, inline code, and math inside structured quotes', () => {
@@ -218,17 +205,17 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
       '> @alice@laptop (#3) 写道：',
       '> Check **bold**, [spec](https://example.com/spec), `$x^2$` / $y + 1$, and `@bob` inline code.',
       '>',
-      '> Second quoted paragraph with chobits-file://rtl/cache_ctrl.sv.',
+      '> Second quoted paragraph with file:///rtl/cache_ctrl.sv.',
     ].join('\n');
 
-    const html = renderBody(md);
+    const html = renderBody(md, { authorSite: 'laptop', localSite: 'laptop' });
     expect(html).toContain('class="dl-inline-quote"');
     expect(html).toContain('data-quoted-seq="3"');
     expect(html).toMatch(/<strong[^>]*>bold<\/strong>/);
     expect(html).toContain('href="https://example.com/spec"');
     expect(html).toContain('katex');
     expect(html).toMatch(/<code[^>]*>@bob<\/code>/);
-    expect(html).toContain('chobits-file://rtl/cache_ctrl.sv');
+    expect(html).toContain('data-workspace-path="rtl/cache_ctrl.sv"');
   });
 
   it('strips ~<uuid> from links, link titles, streaming links, and math in MarkdownBody and GfmMarkdown', () => {
@@ -239,7 +226,7 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(staticHtml).not.toContain(uuid);
     expect(staticHtml).toContain('title="owner alice@laptop"');
 
-    const streamingHtml = renderBody(md, undefined, 'streaming', true);
+    const streamingHtml = renderBody(md, { mode: 'streaming', isStreaming: true });
     expect(streamingHtml).not.toContain(uuid);
 
     const gfmHtml = renderGfm(md);
@@ -268,22 +255,5 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
       expect(html).toMatch(/<h3[^>]*id="latency-budget"[^>]*>Latency Budget<\/h3>/);
       expect(html).toContain('md-task-item');
     }
-  });
-
-  it('extractEmbeddedBlobShas skips code blocks and inline code', () => {
-    const shaA = 'a'.repeat(64);
-    const shaB = 'b'.repeat(64);
-    const shaC = 'c'.repeat(64);
-    const md = [
-      `![ok](chobits-blob://sha256/${shaA}/a.png)`,
-      `\`![inline](chobits-blob://sha256/${shaB}/b.png)\``,
-      '```md',
-      `![fenced](chobits-blob://sha256/${shaC}/c.png)`,
-      '```',
-    ].join('\n');
-    const embedded = extractEmbeddedBlobShas(md);
-    expect(embedded.has(shaA)).toBe(true);
-    expect(embedded.has(shaB)).toBe(false);
-    expect(embedded.has(shaC)).toBe(false);
   });
 });

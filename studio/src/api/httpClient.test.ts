@@ -270,14 +270,23 @@ describe('httpClient v2 wire contracts', () => {
   });
 
   it('calls v2 run, turn frames, read watermarks, files-rename, agent patch, and snake_case hold decision routes', async () => {
-    const fetchMock = vi.fn().mockImplementation(() =>
-      Promise.resolve(
+    const fetchMock = vi.fn().mockImplementation((input) => {
+      const url = String(input);
+      if (url === '/fed/v1/studio/grants') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ grant: 'grant-rename-1', expiresAt: '2099-01-01T00:00:00Z', origin: '' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(
         new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         }),
-      ),
-    );
+      );
+    });
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     await apiGetTurnFrames('turn-uuid-1', { attemptId: 'att-1', afterSeq: 12 });
@@ -339,31 +348,44 @@ describe('httpClient v2 wire contracts', () => {
       body: { outcome: 'uncertain', summary: 'worker lost' },
     });
     expect(calls[4]).toEqual({
+      url: '/fed/v1/studio/grants',
+      method: 'POST',
+      body: {
+        service: 'workspace',
+        method: 'POST',
+        path: '/fed/v1/threads/th-1/files-rename',
+        query: {},
+        threadId: 'th-1',
+        intent: { from: 'src/a.ts', to: 'src/b.ts' },
+      },
+    });
+    expect(calls[5]).toEqual({
       url: '/fed/v1/threads/th-1/files-rename',
       method: 'POST',
       body: { from: 'src/a.ts', to: 'src/b.ts' },
     });
-    expect(calls[5]).toEqual({
+    expect(new Headers((fetchMock.mock.calls[5]![1] as RequestInit).headers).get('Authorization')).toBe('Bearer grant-rename-1');
+    expect(calls[6]).toEqual({
       url: '/fed/v1/threads/th-1/read',
       method: 'POST',
       body: { up_to_seq: 9 },
     });
-    expect(calls[6]).toEqual({
+    expect(calls[7]).toEqual({
       url: '/fed/v1/inbox/read-all',
       method: 'POST',
       body: { watermarks: { 'th-1': 9, 'th-2': 4 } },
     });
-    expect(calls[7]).toEqual({
+    expect(calls[8]).toEqual({
       url: '/fed/v1/inbox/mentions/handle-all',
       method: 'POST',
       body: { watermarks: { 'th-1': 9 } },
     });
-    expect(calls[8]).toEqual({
+    expect(calls[9]).toEqual({
       url: '/fed/v1/studio/agents/agent%40site~uuid',
       method: 'PATCH',
       body: { name: 'renamed', displayName: 'Renamed' },
     });
-    expect(calls[9]).toEqual({
+    expect(calls[10]).toEqual({
       url: '/fed/v1/gate/holds/hold-1/decision',
       method: 'POST',
       body: {

@@ -4,7 +4,7 @@
 
 mod common;
 use common::poll_idle_worker;
-use chobits::federation::http::routes;
+use chobits::federation::http::fixtures::routes;
 use chobits::federation::studio_store::{CreateThreadReq, SubmitPostReq};
 use chobits::federation::types::{
     Address, ClaimTurnRequest, ClaimedTurn, ResourceKind,
@@ -38,7 +38,7 @@ async fn spawn_test_site(
         .worker_token(Some(WORKER_TOKEN.into()))
         .allow_loopback_peers(true)
         .build();
-    let engine = FederationEngine::open(cfg).await.unwrap();
+    let engine = common::services::open(cfg).await.unwrap();
     for harness in harnesses {
         poll_idle_worker(&engine, harness).await;
     }

@@ -3,6 +3,8 @@
 //! endpoints, HTTP upgrade handling, CLI `serve`/admin-socket behavior, and clean-cut v3 refusal of
 //! legacy SQLite databases.
 
+#[path="common/services.rs"]
+mod services;
 use axum::{Router, routing::get};
 use chobits::config::parse_gateway_net;
 use chobits::federation::{FederationEngine, SiteConfig};
@@ -54,7 +56,7 @@ async fn spawn_split_site(
         .worker_token(Some(WORKER_TOKEN.to_owned()))
         .require_spiffe_peers(false)
         .build();
-    let engine = FederationEngine::open(cfg).await.unwrap();
+    let engine = services::open(cfg).await.unwrap();
 
     let mut proxy_app = chobits::federation::http::auth_gateway_routes(engine.clone());
     if let Some(dist) = studio_dist {
@@ -726,25 +728,29 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
             assert_eq!(ready_json["ready"], true);
             assert_eq!(ready_json["status"], "ready");
             assert_eq!(ready_json["database"], "ok");
-            assert_eq!(ready_json["storage"], "ok");
+            assert_eq!(ready_json["share"], "ok");
+            assert_eq!(ready_json["workspace"], "ok");
         }
     }
 
-    // Break blob storage directory -> /fed/v1/ready must return 503 degraded without leaking paths.
+    // Break blob storage directory -> /fed/v1/ready must stay HTTP 200 ready:true, status:"degraded"
+    // with database:"ok", share:"unavailable" without taking core down or leaking paths (`server-spec.md` §8.4).
     std::fs::remove_dir_all(state_dir.join("blobs")).unwrap();
+    site.engine.run_coalesced_readiness_probe().await;
     let degraded_resp = client
         .get(format!("http://{}/fed/v1/ready", site.proxy_addr))
         .send()
         .await
         .unwrap();
-    assert_eq!(degraded_resp.status().as_u16(), 503);
+    assert_eq!(degraded_resp.status().as_u16(), 200);
     let degraded_text = degraded_resp.text().await.unwrap();
     assert!(!degraded_text.contains("secret-internal-state-path"), "{degraded_text}");
     let degraded_json: Value = serde_json::from_str(&degraded_text).unwrap();
-    assert_eq!(degraded_json["ready"], false);
+    assert_eq!(degraded_json["ready"], true);
     assert_eq!(degraded_json["status"], "degraded");
     assert_eq!(degraded_json["database"], "ok");
-    assert_eq!(degraded_json["storage"], "unavailable");
+    assert_eq!(degraded_json["share"], "unavailable");
+    assert_eq!(degraded_json["workspace"], "ok");
 
     // Mark shutting down -> /fed/v1/ready returns 503 shutting_down.
     site.engine.mark_shutting_down();
@@ -788,7 +794,7 @@ async fn refuses_legacy_sqlite_state_and_handles_http_upgrade_on_v3_state() {
         .key_path(Some(legacy_dir.join("credentials").join("site-ml-dsa-44.key")))
         .worker_token(Some(WORKER_TOKEN.to_owned()))
         .build();
-    let refuse_err = match FederationEngine::open(legacy_cfg).await {
+    let refuse_err = match services::open(legacy_cfg).await {
         Ok(_) => panic!("v3 server must refuse legacy SQLite database"),
         Err(e) => format!("{e:#}"),
     };
@@ -820,7 +826,7 @@ async fn refuses_legacy_sqlite_state_and_handles_http_upgrade_on_v3_state() {
             .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
             .worker_token(Some(WORKER_TOKEN.to_owned()))
             .build();
-        let eng = FederationEngine::open(cfg).await.unwrap();
+        let eng = services::open(cfg).await.unwrap();
         let pubkey_before = eng.public_key_b64();
         let unix_like_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unix_like_addr = unix_like_listener.local_addr().unwrap();
@@ -1016,6 +1022,7 @@ async fn cli_serve_selects_one_auth_gateway_and_supports_credential_rotation() {
             "--state-dir",
             &state1.to_string_lossy(),
         ])
+        .env("CHOBITS_INTERNAL_CORE_LISTEN_ADDR", "127.0.0.1:0")
         .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1063,6 +1070,7 @@ async fn cli_serve_selects_one_auth_gateway_and_supports_credential_rotation() {
             &state2.to_string_lossy(),
         ])
         .env("CHOBITS_AUTH_GATEWAY_SOCKET", &sock2)
+        .env("CHOBITS_INTERNAL_CORE_LISTEN_ADDR", "127.0.0.1:0")
         .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1136,6 +1144,7 @@ async fn cli_serve_selects_one_auth_gateway_and_supports_credential_rotation() {
         std::fs::write(&rot_tok_file, format!("{expected_tok}\n")).unwrap();
         let mut child3 = tokio::process::Command::new(bin)
             .args(["serve", "--config", &stale_cfg.to_string_lossy()])
+            .env("CHOBITS_INTERNAL_CORE_LISTEN_ADDR", "127.0.0.1:0")
             .env("CHOBITS_WORKER_TOKEN_FILE", &rot_tok_file)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1205,7 +1214,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
             .key_path(Some(db_guard_dir.join("credentials").join("site-ml-dsa-44.key")))
             .worker_token(Some(WORKER_TOKEN.to_owned()))
             .build();
-        let _eng_a = FederationEngine::open(cfg_a).await.unwrap();
+        let _eng_a = services::open(cfg_a).await.unwrap();
     }
     let cfg_b = SiteConfig::builder()
         .site_id("beta.example.com")
@@ -1215,7 +1224,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
         .key_path(Some(db_guard_dir.join("credentials").join("site-ml-dsa-44.key")))
         .worker_token(Some(WORKER_TOKEN.to_owned()))
         .build();
-    let mismatch_err = match FederationEngine::open(cfg_b).await {
+    let mismatch_err = match services::open(cfg_b).await {
         Ok(_) => panic!("expected domain mismatch error when reopening alpha DB as beta"),
         Err(e) => format!("{e:#}"),
     };
@@ -1255,6 +1264,7 @@ async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmo
             "--state-dir",
             &state_dir.to_string_lossy(),
         ])
+        .env("CHOBITS_INTERNAL_CORE_LISTEN_ADDR", "127.0.0.1:0")
         .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1454,6 +1464,7 @@ async fn headless_site_keeps_worker_and_admin_interfaces_without_studio() {
         .arg(&config)
         .env_clear()
         .env("CHOBITS_WORKER_TOKEN", WORKER_TOKEN)
+        .env("CHOBITS_INTERNAL_CORE_LISTEN_ADDR", "127.0.0.1:0")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -1466,8 +1477,13 @@ async fn headless_site_keeps_worker_and_admin_interfaces_without_studio() {
     }
     assert!(tokio::net::UnixStream::connect(&admin).await.is_ok());
     assert!(!gateway.exists());
-    let (status, _, _) = raw_http_from_ip("127.0.0.1", worker, "GET", "/readyz", &[], "").await;
+    let (status, _, body) = raw_http_from_ip("127.0.0.1", worker, "GET", "/readyz", &[], "").await;
     assert_eq!(status, 200);
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ready["share"], "unavailable");
+    assert_eq!(ready["workspace"], "unavailable");
+    assert!(!dir.path().join("blobs").exists());
+    assert!(!dir.path().join("workspaces").exists());
     let (status, _, _) = raw_http_from_ip(
         "127.0.0.1",
         worker,

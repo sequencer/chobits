@@ -123,15 +123,20 @@ recovery in section 6 may transfer live work to a replacement.
 | Listener | Authentication | Permitted operations |
 |---|---|---|
 | Auth gateway TCP or Unix socket | Trusted gateway with exactly one nonempty `X-Auth-Issuer` and `X-Auth-Subject` | Studio, account mapping, human APIs |
+| Workspace ingress | Scoped Studio grant checked with core | Workspace Files actions, reads and Git status |
+| Share Server ingress | Scoped Studio or agent grant checked with core | Local blob uploads and downloads |
+| Share Server peer mTLS | Pinned transfer identity and source core authorization | [Peer blob GET](#direct-artifact-transfers) only |
+| Preview host on workspace ingress | One-use ticket or instance cookie and current core decision | [Preview sessions](#81-local-http-surface) |
 | Worker TCP | Configured worker bearer token | Claim and checkpoint |
 | Agent on worker TCP | Server-issued attempt bearer token held by the worker bridge | Operations scoped to the active thread and attempt |
 | Admin Unix socket | Local OS access, socket mode 0600 | Human identity management and peer pairing decisions |
-| Peer mTLS | SPIFFE identity and pinned site key after pairing | Pairing, thread operations, authorized blob transfer |
+| Peer mTLS | SPIFFE identity and pinned site key after pairing | Pairing and thread operations |
 
 The auth gateway authenticates humans through the site's OIDC frontend.
 Resolve `site.auth_gateway` to one mode after environment and CLI overrides.
 Omission selects the local Unix socket. An explicit socket path is exclusive
-with TCP settings. A null value disables Studio and human HTTP routes.
+with TCP settings. A null value disables Studio and human HTTP routes,
+including browser grants and preview access.
 On TCP require a bind address and a nonempty `site.auth_gateway.trusted_ips`
 list. Deny requests without a known and trusted immediate socket peer.
 Ignore forwarded client addresses for this decision. The proxy strips incoming
@@ -155,7 +160,7 @@ Reject unknown configuration fields and duplicate harness entries at startup.
 
 ### 2.2 Peer identity and canonical representation
 
-Before parsing a peer request, verify the single SPIFFE URI SAN
+Before parsing a peer control request, verify the single SPIFFE URI SAN
 `spiffe://<trust_domain>/site/<site_id>` against the configured trust domains.
 Reject any conflicting peer header. Verify the pinned target site and trust
 domain on outbound connections.
@@ -203,7 +208,9 @@ cannot reset the deadline and completed decisions keep their status.
    the initiating site's response handling and signed acknowledgments.
 3. Pin the trust domain, UUID, and key to the site ID. Reject mismatches
    with 409. An authenticated repeat with the identical tuple may refresh
-   the endpoint and features.
+   the endpoint and features. Sites that accept peer artifact fetches advertise
+   an optional `features.share_origin` HTTPS origin validated under the same
+   endpoint restrictions and persisted in `directory_sites.features`.
 
 On the admin socket, `POST /admin/v1/peers/pair` starts a request.
 `GET /admin/v1/peers/requests` filters by effective status, including
@@ -444,8 +451,8 @@ authors from any site within their committed records.
 | `/threads/provision` | Home to resource site | Approved spawn request ID, requester, ThreadRef, worker resource, requested configuration. Return the bound identity or refusal |
 | `/threads/control` | Home to executing site | Wake ID and cancellation, reconciliation, or steer referencing a committed post |
 | `/threads/wake` | Home to executing site | Wake ID, target membership, triggering seq, minimum revision, mode, hop depth, expiry |
-| `/threads/run` | Executing site to home | Wake ID, ordered status update, optional terminal reply or failure, replacement request when needed |
-| `/blobs/{sha256}` | GET by authorized peer | Verified bytes for a specific thread and published artifact or pending transfer |
+| `/threads/run` | Executing site to home | Wake ID, ordered status update, optional text-only terminal reply or failure, replacement request when needed |
+| `/blobs/{sha256}` | GET on the [source Share Server](#direct-artifact-transfers) | Verified bytes for a specific thread and published artifact or pending transfer |
 
 A provision request may precede the site's first membership. It conveys the
 approved resource request only. Send no prompt or history until enrollment.
@@ -494,8 +501,11 @@ every change from `after_revision + 1` through `revision`. An empty page
 has `revision == after_revision`. Snapshot collections use the same record
 keys as effects. Replicate thread metadata, memberships, posts, artifact
 manifests, agreements, summaries, spawn decisions, and shared run status.
-Exclude session IDs, native frames, approval credentials, local paths, and
-viewers' personal state. A final revocation for a site's last member contains
+Exclude session IDs, native frames, approval credentials, host filesystem
+mappings and viewers' personal state. Preserve authored relative
+[workspace links](#workspace-links) verbatim as post text.
+
+A final revocation for a site's last member contains
 only the affected membership ID and revision. Apply it even across a gap,
 invalidate the cache, and require a fresh snapshot on any future readmission.
 
@@ -505,10 +515,20 @@ Persist an operation ID before the first send. Enforce uniqueness on
 `(origin_site, operation_id)` and preserve the result of a completed mutation.
 An identical retry returns that outcome. Reusing the ID with different signed
 content returns 409. Read authorization must still hold before returning data.
-Local write retries use an `Idempotency-Key` of 1–128 printable ASCII characters
-scoped to actor, route, and ThreadRef. Reuse the resulting peer operation ID.
+Local collaboration write retries use an `Idempotency-Key` of 1–128
+printable ASCII characters scoped to actor, route and ThreadRef. Reuse
+the resulting peer operation ID. Keep the binding while pending, even
+if the usual local retry window elapses.
 Retry transport failures and 5xx responses with bounded exponential backoff.
-Surface definitive rejection to the submitting participant.
+Surface definitive rejection to the submitting participant. Workspace actions
+follow [§7.1](#71-local-files) and byte transfers follow [§7.5](#75-object-storage-and-garbage-collection).
+
+For ordered outbox delivery, use durable enqueue order within each
+(destination site, ThreadRef). Select the oldest unresolved operation in
+each stream **before** filtering by retry time or applying a batch limit.
+Only that operation may be in flight, including immediate sends and retries.
+A pending receipt or backoff blocks later entries until a terminal decision.
+Continue other streams. Preserve the [final revocation exception](#43-synchronization-records).
 
 A new site installs a snapshot at revision R atomically, then requests
 revisions after R. While installing,
@@ -525,6 +545,44 @@ revision. On reconnect, refresh membership and cancellation state before
 starting queued work. If the home is unavailable, label cached views stale and
 keep submissions pending. Do not assign provisional canonical sequence numbers,
 elect a second home, or start new remote work on unconfirmed authority.
+
+#### Submissions waiting for bytes
+
+Before returning pending, durably bind the original intent, actor and
+membership, request hash, operation ID, manifests and recoverable source.
+A retained verified stage or a pending peer transfer backed by a durable
+source qualifies. Preserve the source for the lifetime of the pending
+operation. Follow the [operation matrix](#operation-matrix) for missing
+client input. Pending assigns no sequence, revision or wake.
+
+- The submitting core tracks Studio submissions and returns HTTP 200 with
+  `{"status":"pending","operationId":"42140c51-9d1a-4bb7-b834-71240f670259"}`.
+  For a remote home, its existing outbox resends the identical signed
+  request to learn the outcome under the ordering rule above.
+- The home owns publication. For peers, persist the signed pending receipt
+  and recoverable request together. On restart or dependency recovery,
+  resume the pending operation under the same ID. An identical duplicate
+  returns the latest receipt. Serialize completion against duplicate
+  deliveries. Only a terminal decision is final.
+- Before retrying a pending transfer, the source core checks current
+  authority and the original operation, peer, membership, ThreadRef and
+  digest. Renew an expired transfer grant for that same binding while the
+  operation remains authorized, including on an authenticated fetch after
+  restart. Expiry alone cannot revoke a durable submission. On revocation
+  deny the read and stop renewal. Never change the signed request.
+- Recheck permissions, membership, thread state, cancellation and all bytes
+  before commit. Atomically replace the pending outcome with committed or
+  definitively rejected, including the signed receipt for a peer. Settle
+  the originating submission and its idempotency result from that outcome.
+  Show pending and rejection to the author. Release pending holds only
+  once the decision is durable and the bytes have no remaining dependency.
+
+For example, B submits a patch to A while A's Share Server is down. A records a
+pending receipt. Both sites restart and B's transfer grant expires. A
+resumes the fetch under the same operation ID. B checks authority and renews
+the grant. A verifies the bytes and commits once. B's next retry receives
+the committed receipt. If the author lost membership before publication,
+A rejects the submission instead.
 
 ## 5. Thread operations
 
@@ -744,10 +802,14 @@ the CLI error code. Include only alternatives visible to this requester.
    latest agreement. Keep unselected replies visible. A separate follow-up
    post can request action on an agreement.
 
-A thread summary records its author, body, and covered revision. A human may
-edit it or request a refresh by a designated active participant agent.
-A late refresh cannot overwrite a newer edit. Summary, Fuse draft, and other
-ephemeral operations never advance ordinary context cursors or post replies.
+A thread summary records its committed author (`summary_author`, exposed as
+`summaryAuthor` in Studio JSON and replicated in thread metadata), body, and
+covered revision. A human may edit it or request a refresh by a designated
+active participant agent. A late refresh cannot overwrite a newer edit.
+Workspace links inside a summary derive authorship from `summary_author` and
+remain inert when `summary_author` is null or unknown. Summary, Fuse draft, and
+other ephemeral operations never advance ordinary context cursors or post
+replies.
 
 ## 6. Execution
 
@@ -838,8 +900,9 @@ Use database time or one consistent server timestamp for the transaction.
   A concurrent poller from the same process may claim another eligible agent.
   Reject competing processes with 409 while the incumbent owns a live lease
   or long poll. Drop disconnected waiters. Match the immutable binding's
-  harness, take the oldest eligible turn, and create a fresh attempt, expiry,
-  and attempt token. Never shorten the harness lease when extending a turn.
+  harness, apply [workspace eligibility](#operation-matrix), take the oldest
+  eligible turn, and create a fresh attempt, expiry and attempt token.
+  Never shorten the harness lease when extending a turn.
 - **Start.** Require a live current attempt and matching process owner. A
   running checkpoint at sequence zero with no frames and the claimed session ID
   moves `claimed` to `running`. The worker waits for acknowledgment before
@@ -883,7 +946,7 @@ progress after a terminal state.
 
 | Outcome | Effect |
 |---|---|
-| Completed ordinary turn | Publish one reply to the trigger. Empty or exact trimmed `[NO_REPLY]` with no attachments finishes silently. |
+| Completed ordinary turn | Publish one reply to the trigger. Empty or exact trimmed `[NO_REPLY]` finishes silently. Explicit attachments belong to the separate reply operation. |
 | Completed side query | Return the requested draft, summary, or UI result only. |
 | Failed, rejected, cancelled, expired, or uncertain | Record status without publishing a final reply or waking others. |
 | Explicit reply during execution | Commit independently using its own operation ID. A later failure cannot retract a committed post. |
@@ -906,11 +969,18 @@ recovery repeats. An ordinary delete never triggers inheritance.
 ### 7.1 Local files
 
 Persist a unique random UUIDv4 as `workspace_id` for each locally materialized
-ThreadRef. All workers on that site use `<workspaces_dir>/<workspace_id>`
-(mode 0700). Only the local server allocates the ID. The same remote thread ID
+ThreadRef. All workers on that site use `<workspaces_dir>/<workspace_id>`.
+In multi-account deployments, `<workspaces_dir>` is `0710` owned by the
+workspace account and shared worktree group (`chobits-workspace:chobits-worktree`),
+each published `<workspace_id>` directory is `2770` with default POSIX ACLs
+(`d:u::rwx,d:g::rwx,d:o::---`) for that group, and private staging stays `0700`
+outside worker traversal (single-account development setups may use `0700`;
+Linux hosts may alternatively use `0700` trees with an idmapped worker mount).
+Only the local server allocates the ID. The same remote thread ID
 at another home cannot collide. Inviting someone creates no filesystem mount.
 Initialize on first authorized local use from an empty scratchpad or a clean
-checkout of the chosen repository and resolved base commit.
+checkout of the chosen repository and resolved base commit. Follow the
+[preparation and recovery protocol](#74-workspace-preparation-and-recovery).
 
 Allow HTTPS and SSH repository sources, including normalized SCP-style Git
 addresses. Reject local paths, option injection, embedded credentials, and
@@ -919,10 +989,19 @@ configuration, local transports, or filesystem monitors, with a timeout outside
 write transactions. Dissociate cached mirrors. Record base commit and ref.
 Never import host paths from prompt text.
 
-File reads require local read rights. Editing, deleting, or renaming requires
-local write rights. Return a content ETag with every listed file and single-file
-read or write response. Honor `If-Match` or `expected_version` on writes with
-409 on stale versions and `If-None-Match: *` with 409 if the path exists.
+File reads require local read rights. Monaco shows the current contents
+and diffs read-only for all roles. Refresh on open or reload. Studio
+offers no editor save operation. Workers, previews and local tools can
+change the tree directly. Participants coordinate edits themselves.
+
+The Files actions that require local write rights are [create-only uploads](#studio-workspace-uploads),
+folder creation, rename or move without replacement, and explicit deletion.
+If the result is unknown, refresh the listing. Do not replay the action.
+
+Return a strong content ETag (quoted lowercase SHA-256 of the bytes) on
+single-file reads and successful uploads. Include `etag` in file listing
+metadata for cache validation and read-only display.
+
 Never follow symlinks, enter Git internals through file APIs, or accept absolute paths, drive
 prefixes, backslashes, NUL, empty segments, or dot segments. Open relative to
 the directory descriptor with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
@@ -932,7 +1011,7 @@ Verify a real local `.git` directory before a non-executing Git status query.
 
 #### Project repositories
 
-The executing server handles Git. The project connection belongs to the
+The executing site runs Git in workspace. The project connection belongs to the
 home site. All routes below are relative to `/fed/v1/projects/{id}`.
 
 | Method and path | Access and effect |
@@ -956,8 +1035,7 @@ credentials, SSH agent access, HTTP redirects, hooks and interactive prompts.
 Use private temporary files outside the workspace, remove them after the
 operation and suppress remote error output. Keep secrets out of URLs, claims,
 agent leases, workspace configuration, posts and federation. Use a dedicated
-read-only credential. Workers running under the server OS account share its
-access unless separately isolated.
+read-only credential.
 
 Thread drafts retain the optional branch override or empty workspace choice.
 At thread creation, snapshot the project ID, URL, requested branch and depth
@@ -976,52 +1054,569 @@ Retry on the next authorized workspace request. Clear the failure after
 successful initialization and signal waiting workers. This recovery creates
 no post or wake. A remote site initializes its own workspace independently.
 
+#### Studio workspace uploads
+
+**Upload to workspace** lives in Studio **Files** for placing device files
+directly into this site's mutable working tree. Show the target folder and note
+that local workspace readers and agents see the saved file immediately. Dropping,
+pasting or selecting a device file in the **Studio Composer** (including opening
+posts before thread creation) instead stages an immutable
+[thread attachment](#72-sharing-artifacts) on the Share Server so uploaded post
+inputs stay preserved and downloadable across edits, time and sites without
+dirtying the Git working tree on unsent drafts.
+
+1. Require workspace write access. Validate the selected basename and
+   destination inside the selected folder in **Files**. Resolve the thread and
+   prepare its workspace through the [Studio grant](#direct-studio-requests).
+   Create missing parent folders using the same contained folder operation as
+   Files.
+2. Stream directly to the workspace origin using
+   `PUT /fed/v1/threads/{id}/files/{path}` with `application/octet-stream`
+   and `If-None-Match: *`. Reject JSON editor bodies with 415 and missing
+   or conflicting preconditions with 400. Never replace an existing entry.
+3. Stream to a private temporary file on the same filesystem. Return 413
+   on workspace size overflow and 409 on digest or length mismatch. Recheck
+   access and containment before atomically installing a regular,
+   non-executable file with no replacement. Remove partial files on failure.
+   If the destination exists, return 409 and offer a different name.
+4. On success return 201 with `path`, `size_bytes`, `etag` and the matching
+   ETag header. Refresh Files. Report failures per file. Uploading to the
+   working copy creates no artifact, post, revision or wake.
+
+List binary and large files with metadata even when the text editor cannot
+open them. Offer a direct workspace download using the authorized file GET with
+`Accept: application/octet-stream` (or the streaming form-`POST` download grant
+in [§7.2](#share-server-access)). Serve it as a download.
+Use a separate workspace upload limit (`site.workspace.max_upload_bytes`,
+default 512 MiB) for raw writes. The text limit applies only to the JSON
+viewing response. The artifact limit applies only to
+[thread attachments](#72-sharing-artifacts).
+
+If workspace is disabled, unreachable or denied, **Files** uploads fail clearly
+and preserve the selection for retry without contacting the Share Server.
+Composer attachments continue to work independently against the Share Server.
+
+#### Workspace links
+
+In thread prose, `file:///src/client.rs` means `src/client.rs` under the
+author's workspace root for this ThreadRef. The three slashes indicate
+an empty authority and the start of the workspace path. This interpretation
+is local to Chobits. Never pass a file link to a browser, OS handler,
+shell or filesystem as an absolute path. Do not register a protocol handler.
+
+1. **Preserve the post.** Human posts, agent replies, checkpoint text and
+   synchronized copies retain the exact authored text. No path, link or
+   Markdown image in prose triggers staging, attachment resolution or a
+   local file read. Rendering a link performs no I/O.
+2. **Recognize the link.** Studio and workers recognize bare
+   `file:///<relative-path>` in prose and ordinary Markdown link destinations
+   using the same form. Keep file links in inline code, fenced code and images
+   inert. Delimit a bare prose token at whitespace and `<`, `>`, `"`, `'`, `` ` ``
+   (and require it not to be immediately preceded by `[A-Za-z0-9._~:/-]`).
+   Strip trailing sentence punctuation `[.,;:。，；：）]` and unmatched closing
+   `)` from bare tokens before parsing, and parse the raw token before any URL
+   normalization. Require exactly three slashes, no authority, query or
+   fragment, and nonempty slash-separated segments. Use ASCII letters, digits,
+   `-`, `_`, `.`, `~` and UTF-8 percent escapes. Encode a final filename period
+   as `%2E` and spaces as `%20`. Decode each segment exactly once. Reject
+   malformed escapes, encoded separators, drive prefixes, dot segments and any
+   violation of [§7.1](#71-local-files). Leave the whole invalid token inert.
+   Never salvage a valid prefix.
+3. **Render a Studio action.** Derive the site from committed authorship
+   (human's issuing site or agent's executing site). On that site show
+   the decoded relative path as an **Open in editor** button, even for
+   a labeled link. Never emit a navigable `file:` href. Elsewhere or with
+   unknown authorship, show the path as text and identify its source site
+   when known. Never open a same-named local file at another site.
+4. **On click**, use the ordinary authorized workspace read for this thread.
+   Open or refresh the file in read-only Monaco. Offer the
+   [workspace download](#studio-workspace-uploads) for binary or oversized
+   files. Report missing files, denied reads and workspace outages. Never
+   create a replacement, contact a peer or fall back to a shared copy.
+
+**Insert workspace link** inserts the bare form for an existing file.
+A post may include both a live link and an explicitly attached copy.
+
 ### 7.2 Sharing artifacts
 
-A manifest contains `name` (display basename), `media_type`, `size_bytes`,
-and `sha256` (64 lowercase hex characters). A directory snapshot also records
-`format = "tar.zst"`, `file_count`, and `base_commit` (nullable). Clients can
-attach a staged blob with the reference returned by the local bridge,
-`chobits-blob://sha256/<digest>/<encoded-name>`. Only references staged for
-this actor and thread or already published here are valid. A digest alone grants
-no access. Each site renders an attachment as a local, authenticated
-download link. The reference carries no credential. A post makes the artifact
-available to all members. It never installs the file into a receiving workspace.
-The [worker commands](worker-spec.md#46-portable-work-products) define file
-selection, download, and extraction.
+The **Share Server** delivers immutable artifacts to thread participants.
+Storage refers to its private filesystem or object backend. The core
+authorizes sharing and retains the manifests. Resource grants under
+`/resources/shares` remain a separate core operation.
 
-1. Stage a local upload privately for the thread and authenticated actor.
-   Stream in 64 KiB chunks, enforce `max_blob_bytes` (default 512 MiB),
-   and verify byte length and digest. A dedicated streaming upload uses the
-   blob limit independently of JSON request limits. Uploading never posts
-   or wakes anyone. Studio's workspace picker reads the persisted text file
-   through the local file endpoint and uploads its bytes through this same
-   staging route before adding it to a composer draft.
-2. Resolve local `chobits-file://` references at the author's site only,
-   outside code spans and blocks, through the same containment checks.
-   Convert them to verified manifests before federation. Reject unresolved
-   explicit attachments. Report an invalid generated reference as a warning
-   without importing any host file.
+#### When to use the Share Server
+
+| Trigger | Permitted work |
+|---|---|
+| A human attaches/drops/pastes a device file in the Studio composer, or an agent explicitly runs `upload` for a deliverable | Stage only the selected bytes privately for that actor and destination. |
+| A post explicitly references an authorized artifact | Reuse a verified, retained copy using core records alone. Transfer and verify missing bytes before publication. |
+| An authorized reader requests an attachment, including a published inline image | Serve the retained bytes. Fetch a missing local copy from the home only when needed. |
+| A pending submission needs bytes, maintenance runs or a service probe runs | Retry a pending peer fetch, collect garbage or check backend health. |
+
+All other operations make zero Share Server requests. This includes
+ordinary checkpoints, workspace uploads, edits and links, Git, previews, search,
+listing history and syncing manifests. Rendering an attached image is a
+separate authorized read. Keep drafts, logs, frames, temporary files and
+caches with their owners. Never stage a file because its name or
+an image path appears in text. Never offer arbitrary path or URL hosting.
+
+#### Artifact publication
+
+A manifest contains `name` (display basename), `media_type`, `size_bytes`
+and `sha256` (64 lowercase hex characters). A directory snapshot also
+records `format = "tar.zst"`, `file_count` and `base_commit` (nullable).
+Use structured `attachments` on the post. Only the manifest travels with
+the post. A digest or URL conveys no access. A published artifact is
+available to all thread members and never installs itself in a workspace.
+The [worker commands](worker-spec.md#46-portable-work-products) define
+selection, download and extraction.
+
+1. [Stage an explicit copy](#75-object-storage-and-garbage-collection).
+   Studio streams a device file directly to the Share Server (`POST /fed/v1/blobs`);
+   agents use `chobits-agent upload`. Both return a verified manifest for the
+   draft. Pre-thread human uploads store a private `blob_stages` row with
+   `home_site = ''` and `thread_id = ''` scoped to `actor_address`, consumed
+   atomically in the thread-creation transaction.
+2. Resolve only the explicit attachment list from Studio, the HTTP client
+   or the agent's `reply --attach`. The submitting core validates every
+   manifest against a live stage for this actor and thread or an existing
+   publication here. Match the exact manifest. Preserve distinct names
+   even when the bytes are identical. A replica can reuse a publication
+   from this thread after local eviction without downloading it again.
+   For an opening post only, allow a private stage
+   belonging to that human and consume it in the thread creation
+   transaction. Reject unresolved attachments.
+   Never scan prose, URLs, digests or `final_text` to add attachments.
+   Reject string entries and nonempty `attachRefs` or `attach_refs` with
+   400. Leave historical custom file and blob URIs inert in authored text.
+   Render old attachments from their committed manifests. Reject nonempty
+   attachments on new terminal run updates with 400. Agents publish copies only
+   through an explicit post, independently of finishing their turn.
 3. Before accepting a post, the home must possess a verified copy of each
    attachment. Transfer missing bytes from the submitting site under an
    operation-scoped grant. Fetch outside the write lock, then recheck
    authority. Bind the manifests, post, and durable blob references in the
    home commit. A failed transfer leaves the submission unpublished.
-4. Store by `sha256/<first-two>/<next-two>/<digest>` on filesystem, object
-   store, or test memory backend. Retain bytes while any post, including a
-   folded source, references them. Clean up abandoned staging without
-   deleting committed or pending transfer data.
-5. Serve local and peer reads only for active members or a specific pending
-   transfer. Bind each peer read to its authenticated site, thread, and
-   referenced digest. Verify downloaded bytes before exposing them. A
-   participant can retrieve an artifact after the originating site goes offline.
+4. Serve published copies only to active members and private stages only
+   to their uploader in that thread or a specific pending transfer. Bind each
+   peer read to its authenticated site, thread and referenced digest.
+   Verify downloaded bytes before exposing them. A participant can retrieve
+   an artifact after the originating site goes offline.
+
+#### Share Server access
+
+- **Studio.** Display the verified name, size and **Download** action from
+  the manifest. Dropping, pasting or attaching a device file in the composer
+  stages an immutable copy on the Share Server and keeps it in the draft until
+  sent. For a link a person can paste, use the authenticated Studio post
+  permalink, for example `https://studio.example.org/threads/th-42#post-14`. A
+  viewer needs access at that site. Each replica builds its own local actions.
+- **Agents.** Show the [attachment metadata and CLI commands](worker-spec.md#46-portable-work-products).
+  Keep service credentials and endpoint selection in the worker bridge.
+- **HTTP clients and streaming browser downloads.** After obtaining a
+  [grant](#direct-studio-requests), send `POST {shareOrigin}/fed/v1/blobs` with
+  raw bytes to stage a copy or `GET {shareOrigin}/fed/v1/blobs/{sha256}` to
+  download one. Include the display basename as the `name` query parameter on
+  the upload and in its grant request. Download grants may carry optional
+  `intent.name` and `intent.media_type` from the committed manifest so
+  deduplicated blobs serve accurate `Content-Disposition` and `Content-Type`
+  headers. POST returns a verified manifest for the post's `attachments` array.
+  GET returns the authorized bytes using `Authorization: Bearer <grant>`. For
+  large browser downloads (up to 512 MiB) without buffering the full response
+  in JavaScript memory or placing credentials in URLs, Studio may submit a
+  single-use, 30-second grant in a form `POST` body to
+  `POST {shareOrigin}/fed/v1/blobs/{sha256}/download` (or
+  `POST {workspaceOrigin}/fed/v1/threads/{id}/files/{path}/download` for raw
+  workspace files), returning a streamed attachment download. Use HTTPS for
+  public origins. Plain HTTP is limited to explicit loopback development
+  deployments. Never embed a credential in a URL.
+
+Studio performs the authenticated request on click. A pasted HTTP(S) URL
+is an ordinary link. Never forward a grant to an origin selected by post
+text, fetch an arbitrary URL on behalf of the author or treat a pasted URL
+as proof of attachment.
+
+### 7.3 Site service boundaries
+
+The core alone opens and migrates `site.db` during operation. It owns
+workspace mappings, project bindings, preview enablement, grants, retention,
+collaboration outcomes and retries. Serialize spawn decisions in the core even
+when workspace is absent. Neither service keeps a second database or retry
+queue. Never wait for filesystem, Git or network I/O in a SQLite write
+transaction. Recheck authority and current operation identity at commit.
+
+| Service | Exclusive responsibilities | Inputs from the core |
+|---|---|---|
+| Workspace | Tree initialization, file APIs, Git, workspace locks, preview supervision and gateway | Workspace UUID, validated relative paths, permitted operation and any operation-specific Git credential |
+| Share Server | Private staging, digest and length verification, immutable objects, deduplication and backend credentials | Authorized upload or read, expected content when known, limits and retention decisions |
+
+Limit the Share Server to the [artifact operations](#when-to-use-the-share-server).
+It cannot proxy other services, parse posts, resolve workspace paths or
+decide membership. Workspace and the Share Server never communicate with each
+other directly. Give each caller only the operations it needs.
+
+Workspace and workers access the trees directly. Core and the Share Server
+cannot. Only the Share Server opens its backend or staging area. Never share
+descriptors, staging paths or backend URLs. Use distinct OS identities for
+core (`chobits`), the Share Server (`chobits-share`), workspace
+(`chobits-workspace`) and workers (`chobits-worker`), with a shared worktree
+group (`chobits-worktree`) containing only `chobits-workspace` and
+`chobits-worker` (or an optional Linux idmapped mount). Give workers a
+persistent view of the same trees at the same absolute root across service
+restarts. Only workspace can create, remove or replace UUID directories. Keep
+private checkout and upload staging (`0700`, `chobits-workspace` only) outside
+worker traversal. Deny harness access to the database, backend, service keys
+and temporary Git credentials even without `--fs-isolate`. See
+[deployment](deployment-and-ci.md#share-server-and-workspace-rollout).
+
+#### Transport and routing
+
+Run matched [site binaries](architecture.md#44-site-services) on one host.
+Start core with `chobits serve`, storage with `babylon` and workspace with
+`aigis` when enabled. Omitting listener settings selects the documented
+defaults. Core always uses service clients. It never falls back to local
+storage or workspace execution. Use HTTP over mutually authenticated TLS
+on separate loopback TCP listeners for internal calls. With SPIFFE enabled,
+verify exact service identities `spiffe://<trust_domain>/site/<site_id>`
+(core), `spiffe://<trust_domain>/site/<site_id>/share` (Share Server), and
+`spiffe://<trust_domain>/site/<site_id>/workspace` (workspace). On local or
+non-SPIRE deployments, provision a local internal CA and per-service leaf
+certificates (`core`, `share`, `workspace`) under
+`<state_dir>/credentials/internal-mtls/` readable only by each service's OS
+account (mode `0600` or systemd `LoadCredential`). Allow only the caller and
+operations below. Reject incompatible versions, untrusted service identities
+and redirects. Never expose internal routes through ingress. Bound deadlines,
+body sizes and concurrency separately for each dependency. Reserve separate
+capacity for probes, callbacks and collaboration. Core commits or releases
+database work before dispatch. A core callback answers from core state alone
+and never waits on another service, the dispatching request or a lock it holds.
+On a callback timeout fail closed and release the slot.
+
+| Internal caller → callee | Permitted operations |
+|---|---|
+| Core → workspace | Prepare or inspect a checkout, probe a repository, read installed preview plugin manifests, list preview files, manage previews, push revocation, and register tickets |
+| Core → either service | `GET /internal/v1/ready` |
+| Core → Share Server | Request an authorized peer fetch, delete a specific local copy during [manual collection](#manual-garbage-collection) or inventory objects for separate reconciliation |
+| Either service → core | Validate a scoped grant and report results for its own operations |
+| Workspace → core | Request a preview access decision or record a prepared checkout |
+| Share Server → core | Request a peer read decision or report a verified object for an authorized transfer |
+
+Use typed requests. Correlate replies to requests and carry the existing
+operation ID for checkouts and submissions. Only core selects service
+endpoints. Forbid arbitrary host paths, generic shell commands and arbitrary
+URL fetches. The web plugin may run its authorized command only in its sandbox.
+
+Keep the [listener authentication rules](#21-listeners-and-authentication)
+and the paths in [§8.1](#81-local-http-surface). The following table fixes
+where authentication ends and which process carries each body.
+
+| Traffic | Request path |
+|---|---|
+| Studio control and preview lifecycle | The authenticated Studio gateway calls core. Core authorizes and coordinates workspace preparation and preview operations. |
+| Studio Files actions, reads and Git status | Studio calls `workspaceOrigin` directly with a core grant. Workspace checks the grant before opening the tree. |
+| Studio composer attachments and artifact downloads | Studio streams directly to or from `shareOrigin` with a core grant. |
+| Agent artifacts | The worker bridge obtains a grant from core and streams directly to or from the Share Server. |
+| Peer blob GET | The receiving Share Server pulls bytes directly from the source Share Server. The two cores authorize their own sides of the transfer. |
+
+#### Direct artifact transfers
+
+Core handles decisions and transfer metadata only. No upload or download
+body traverses core. Use bounded streams with backpressure. Reject redirects
+and keep external credentials out of internal requests.
+
+- **Worker.** The bridge calls `POST /fed/v1/agent/grants` on worker TCP with
+  its attempt token. Use the [Studio grant schema](#direct-studio-requests)
+  restricted to `share` and derive the thread from the attempt. Omit
+  `threadId`. Bind the grant to the live attempt and return the configured
+  `shareOrigin` with the grant. The bridge uses only the grant on the
+  Share Server blob route. Reject expired, cancelled or fenced attempts on use.
+- **Peer.** Advertise each site's optional HTTPS Share Server origin via
+  `site.share.peer_origin` (`features.share_origin` in signed pairing and
+  authenticated refreshes, validated under the [peer endpoint restrictions](#23-pairing-and-discovery)).
+  On the Share Server peer listener require mutual TLS with the pinned trust
+  domain and one transfer identity
+  `spiffe://<trust_domain>/site/<site_id>/share` per side. Check the site
+  against the current pairing. The transfer identity cannot authenticate
+  peer control routes. Keep site signing keys in core.
+- **Fetch.** For missing bytes the receiving core authorizes the source site,
+  ThreadRef, digest, expected length and pending operation ID if applicable.
+  Its Share Server uses only the configured peer origin and `GET /fed/v1/peer/blobs/{sha256}`
+  with `home_site`, `thread_id` and, for pending transfers, `operation_id`.
+  The source Share Server sends the authenticated identity and request
+  scope to its core. Require a published reference and active membership
+  at the requesting site or a [valid pending transfer](#submissions-waiting-for-bytes).
+  Stream directly into the receiver's [object store](#75-object-storage-and-garbage-collection).
+  Serve the local copy only after verification. An unavailable backend
+  never establishes a cache miss. No arbitrary URL, alternate proxy through
+  core or fallback to a working tree is permitted.
+
+#### Direct Studio requests
+
+Configure each ingress independently of its [public origin](#share-server-access).
+Bind TCP to loopback by default. Explicit non-loopback ingress must leave
+internal listeners on loopback. Keep OAuth cookies host-only on Studio.
+Bootstrap returns `workspaceOrigin` (null when disabled) and `shareOrigin`.
+Operators may either route `workspaceOrigin` and `shareOrigin` on the same
+origin as Studio by path at the reverse proxy (forwarding `/fed/v1/blobs*` to
+the Share Server and `/fed/v1/threads/*/files*`, `/fed/v1/threads/*/folders`,
+`/fed/v1/threads/*/files-rename`, `/fed/v1/threads/*/git/status` directly to
+workspace, bypassing core and eliminating CORS preflights) or expose dedicated
+origins. Direct transfers always bypass the Studio listener on core.
+
+Before a direct request, Studio sends the intended operation to the core
+with an authenticated `POST /fed/v1/studio/grants`. For example, to create
+`uploads/sample.txt` containing the three bytes `abc`, send the following body.
+
+```json
+{
+  "service": "workspace",
+  "method": "PUT",
+  "path": "/fed/v1/threads/th-42/files/uploads/sample.txt",
+  "query": {},
+  "threadId": "th-42",
+  "intent": {
+    "size_bytes": 3,
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "ifNoneMatch": "*"
+  }
+}
+```
+
+Send the bytes to `workspaceOrigin` only. The digest checks the write and
+confers no artifact rights. A separate request to download an already
+published artifact uses the following form.
+
+```json
+{
+  "service": "share",
+  "method": "GET",
+  "path": "/fed/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "query": {},
+  "threadId": "th-42"
+}
+```
+
+- Require `service` (`workspace` or `share`), HTTP method, route path,
+  query object of string values and local thread ID. Permit null `threadId`
+  only for a human's private upload before thread creation. Reject conflicting
+  thread IDs and paths outside the selected service's route allowlist.
+- Send the URL path in the grant request, with each variable segment
+  percent-encoded as UTF-8. Compare the grant and request segment by
+  segment after decoding each once. Reject malformed escapes and encoded
+  separators before applying the [file rules](#71-local-files).
+- Omit `intent` for single-path DELETE and workspace reads. For Studio
+  workspace browsing (`GET /fed/v1/threads/{id}/files*`,
+  `GET /fed/v1/threads/{id}/git/status`), `POST /fed/v1/studio/grants` may
+  issue a short-TTL (60-second) thread-scoped read grant (`path: "/fed/v1/threads/{id}/files*"`)
+  so browsing multiple files in read-only Monaco does not mint a grant per
+  click; write and mutate grants remain single-use and bound to exact method,
+  path, query and intent. For JSON Files actions use the exact body from
+  [§8.1](#81-local-http-surface) as `intent`. For workspace PUT require
+  exactly the three intent fields illustrated above.
+- For Share Server POST require `query: {"name":"<basename>"}` and
+  `intent.media_type` matching Content-Type. Include `sha256` and `size_bytes`
+  together when known. Both may be absent for a streaming source. For a
+  directory add `format`, `file_count` and `base_commit` as defined in
+  [§7.2](#artifact-publication). Derive manifest metadata from the grant.
+  For Share Server downloads, optional `intent.name` and `intent.media_type`
+  carry the committed manifest filename and MIME type for response headers.
+  Reject unexpected fields, invalid paths and mismatched bindings.
+- Check rights, resolve the resource and prepare the tree when required.
+  Return 200 with `grant` (short-lived opaque bearer) and `expiresAt`
+  (RFC 3339 UTC). Bind the actor, destination, thread or private stage,
+  method, route, query, intent and limits. Check with core before use.
+  Consume a write grant (and any form-POST streaming download grant) once at
+  admission. Require a fresh grant on retry. Expiry after admission does not
+  interrupt a bounded transfer. Recheck current rights and any attempt fences
+  before installing a workspace file or recording a stage. Fail closed on a
+  failed check.
+- Use `Authorization: Bearer <grant>` (or the single-use form-`POST` download
+  body in [§7.2](#share-server-access)) only at the selected origin. Keep
+  grant secrets out of URLs, logs, persistent state and child environments.
+  When `workspaceOrigin` or `shareOrigin` differs from Studio's origin, allow
+  CORS and preflight only for the exact Studio origin, supported methods and
+  required headers (`Authorization`, `Content-Type`, `If-None-Match`,
+  `Accept`), and expose `ETag`, `Content-Disposition`, and `Content-Length`.
+  Preflight grants no access. Reject browser requests from preview origins.
+
+Workspace dispatches by authority before path matching on one ingress
+listener. Reject malformed, missing or conflicting authorities with 400
+and unknown hosts with 404. Ignore forwarded host headers. Keep the exact
+workspace host outside the preview suffix. It serves only workspace routes.
+A single 32-hex-digit instance label under the preview suffix selects the
+[preview gateway](#81-local-http-surface). Reject unknown instances with
+404. Never fall back between routers, forward Studio identity to a sandbox
+or use a preview cookie for workspace access. The Share Server accepts only
+the configured authority and blob routes for each listener.
+
+### 7.4 Workspace preparation and recovery
+
+Use one initializer for Files, previews and claims. Serialize preparation
+and directory publication by workspace UUID. After a timeout, resolve or
+stop the previous preparation under the lock before admitting conflicting
+service work. Reject stale preparation IDs at both ends. A failure in one tree cannot block another.
+
+1. Core records a preparation ID against the mapping and selected source.
+   Workspace creates a private scratch directory or stages the checkout
+   under [§7.1](#71-local-files). For checkout, core supplies a credential only after
+   checking the live binding and owner. For a repository probe, check the
+   requesting administrator and submitted credential under §7.1. Remove
+   temporary credentials on success, failure and restart.
+2. Before atomic publication, record the preparation ID, UUID, staged
+   directory identity (`staged_dev`, `staged_ino`), resolved ref and verified
+   commit in core. Scratch has null ref and commit. Wait for acknowledgment.
+   Publish the directory without replacing a destination, then confirm the
+   published directory still resides on the current `<workspaces_dir>` device
+   (`actual.dev == root.dev`) with the matching inode (`actual.ino == recorded.ino`).
+   Core commits initialization before allowing use.
+3. If a reply is lost or the host reboots, inspect the root, staged and final
+   directories under the lock. Match a recorded preparation when the inspected
+   directory is on the current `<workspaces_dir>` filesystem (`actual.dev == root.dev`)
+   and its inode equals `recorded.ino` (never rejecting solely because kernel
+   `st_dev` renumbered across reboot). A matching final directory completes
+   that preparation even if the branch or tree has since changed. A matching
+   staged directory with no final directory can finish after reauthorization.
+   Without a prepared record or final directory, discard only that operation's
+   private partial clone and retry preparation for a never-initialized
+   workspace. On inode mismatch, cross-device mount, ambiguous evidence or a
+   missing initialized tree, preserve files, block affected claims and report
+   the UUID and conflict. Never infer a new base from the current HEAD or
+   recreate an initialized tree.
+4. Only a definitive checkout failure sets `checkoutFailed`. A transport
+   failure leaves preparation unresolved. Notify waiting workers after a
+   successful commit. Reconcile affected UUIDs independently on recovery.
+
+### 7.5 Object storage and garbage collection
+
+The Share Server exposes authenticated transfers over a private object
+backend. Core owns references. A byte transfer needs no durable upload ID,
+recovery queue or transaction spanning storage and SQLite.
+
+**Store.** Use one streaming path for device and agent uploads and peer
+fetches. Verify authority before receiving bytes. Stream in bounded 64 KiB
+chunks, computing SHA-256 and length. Enforce the smaller of the grant limit
+and `max_blob_bytes` (default 512 MiB) independently of JSON limits and
+Content-Length. Reject overflow with 413 and conflicts with supplied digest or
+length with 409. Discard incomplete input. Make only complete verified objects
+visible under `sha256/<first-two>/<next-two>/<digest>`. Concurrent identical
+writes converge on the same bytes. Deduplication grants no rights.
+
+**Stage.** The Share Server reports the verified digest and size to core
+only after storage succeeds. Core rechecks authorization and records local
+presence and a private stage for the actor, destination and exact manifest
+before returning success. Keep names and media types on
+manifests independently of byte identity. A repeated upload of the same
+manifest in that scope refreshes the stage. Peer fetches instead satisfy
+an existing publication or pending transfer. Never infer local presence
+from a synchronized manifest alone.
+
+**Retry.** If the upload or its acknowledgment fails, keep the draft.
+The client can request a new grant and send the selected bytes again
+from the start. Never resume a partial stream or silently reread a changed
+source. Without an expected digest, each request stages the bytes it
+actually received. A lost reply may leave an unused stage or an unreferenced
+object. Neither creates a post. Retry a submitted post under its original
+[operation identity](#44-retries-catch-up-and-partitions).
+
+**Retain.** An unused private stage expires 24 hours after the last
+successful staging, by core time. Reject a submission relying on an expired
+stage with 409. Keep the draft and prompt the author to stage the copy
+again. Check for an already accepted submission before checking expiry.
+When accepting a submission, atomically replace its stage with a pending
+hold or committed reference. Retain pending bytes until the operation
+settles, independent of grant or stage expiry. Preserve all other live
+references, including folded posts. A pending operation that commits
+replaces its hold with the post reference in the same transaction.
+
+#### Manual garbage collection
+
+The operator selects the age threshold on each invocation. Chobits has no
+collection schedule or default retention period. The CLI accepts
+`chobits blobs gc --older-than <duration> [--dry-run]`. Require a positive
+integer followed by `s`, `m`, `h` or `d` (24 hours per day). Subtract it
+once from the CLI's UTC clock. Reject missing, invalid or overflowing
+durations before sending a request.
+
+Send only the resulting absolute cutoff and the explicit dry-run flag
+over the local admin socket. For example,
+at 2026-12-29 12:00 UTC, `--older-than 30d --dry-run` sends
+`POST /admin/v1/blobs/collect` with this JSON body.
+
+```json
+{"cutoff":"2026-11-29T12:00:00Z","dry_run":true}
+```
+
+Require exactly these two fields. The cutoff must be an RFC 3339 timestamp
+in UTC with a `Z` suffix, no later than core time. Require a JSON boolean
+for `dry_run`. Reject invalid requests with 400 before any changes. The CLI
+sends `false` when the flag is absent. Core uses the supplied instant
+unchanged throughout the run. Retire `POST /admin/v1/blobs/gc`. Never
+fall back to it. Older servers ignore its body and start a real sweep.
+
+**Last access.** Core records `blobs.last_accessed_at` per local digest
+using core time when it records a verified upload, reupload or peer fetch,
+and when it authorizes a download at admission (including peer reads).
+Use the existing authorization check. Never move the timestamp backwards.
+Listing history, issuing an unused grant, probes and collection do not
+refresh it. Reading a private stage does not extend its 24-hour lifetime.
+Initialize existing verified copies at upgrade time if access history is
+unknown.
+
+**Selection.** Select verified local copies from core records with
+`last_accessed_at < cutoff`. Exclude a digest if **any** of the following
+applies anywhere on this site.
+
+- A post in a thread homed here references it, including folded posts and
+  closed threads.
+- An unexpired private stage, including an opening-post stage, needs it.
+- An unresolved submission or transfer holds it, regardless of age.
+- The copy is in use, a write or deletion is unresolved, or the evidence
+  needed to decide is incomplete.
+
+Use the existing post references, stages and pending holds. Record holds
+transactionally for all pending inputs, including those outstanding at
+upgrade. Ordinary GC needs neither backend inventory nor parsing queued
+payloads. A remote post reference alone permits eviction of the local cache.
+Preserve all manifests, post references and replay results. After eviction,
+the next authorized read follows the [peer fetch flow](#direct-artifact-transfers).
+If the home is unreachable, return 503 and keep the manifest.
+
+**Execution.** A dry run only reports candidates. It never touches access
+times, expires stages, reserves objects or calls the Share Server. Each
+real run selects afresh. For each candidate, atomically recheck eligibility
+and mark that local digest for deletion in core. Serialize this decision
+with transfer admission, object installation and reference creation for
+that digest. An earlier user of the copy wins. While deletion is unresolved,
+prevent reuse or replacement of that copy and apply [§8.4](#operation-matrix)
+as for unavailable bytes. Other digests and collaboration continue.
+
+After committing the mark, ask the Share Server to delete the local object.
+On confirmed deletion or confirmed absence, clear local presence and the
+mark together. On an uncertain outcome, retain the mark across restarts and
+resolve the same deletion before allowing reuse. A late delete must never
+remove a replacement. Recovery may finish previous decisions only. Never
+start a new sweep on startup. Reconcile unrecorded objects separately.
+Discard private partial files or incomplete multipart uploads only after
+their writers stop.
+
+Return 200 with `cutoff`, `dry_run` and counts of distinct local digests.
+`candidates` counts initial matches. On a real run each contributes once
+to `deleted` (confirmed absent), `skipped` (no longer eligible) or
+`unresolved` (deletion unconfirmed). Dry runs leave all three at zero.
+The CLI prints the report and exits nonzero on request failure or any
+unresolved deletion.
+
+```json
+{"cutoff":"2026-11-29T12:00:00Z","dry_run":true,"candidates":2,"deleted":0,"skipped":0,"unresolved":0}
+```
 
 ## 8. Operations and integration
 
 ### 8.1 Local HTTP surface
 
 The admin socket alone offers `GET, POST /admin/v1/persons` for listing
-and managing local human accounts and the [pairing routes](#23-pairing-and-discovery).
+and managing local human accounts, the [pairing routes](#23-pairing-and-discovery),
+and [manual blob collection](#manual-garbage-collection).
 The running server selects the site and database. An explicit offline
 `person bootstrap` can provision a first administrator when none exists.
 
@@ -1034,6 +1629,8 @@ Do not expose peer credentials to browsers or harnesses.
 | `GET /studio/bootstrap`, `GET /studio/events`, `/me/*`, `/inbox/*` | Authorized views, activity, personal preferences and receipts |
 | `POST /studio/predict/complete`, `POST /studio/predict/continue`, `GET, PATCH /studio/predict/provider` | Local word completion, optional phrase completion and site-admin configuration |
 | `/users/map`, `/peers/{site_id}/health`, `/directory/*`, `GET /discover` | Identity, peer health, publication, discovery |
+| `POST /studio/grants` | [Authorize a direct Studio request](#direct-studio-requests) |
+| `POST /agent/grants` | [Authorize a worker bridge transfer](#direct-artifact-transfers) |
 | `GET /studio/previews`, `PUT /studio/previews/{plugin}` | Installed preview catalog and site-admin enablement |
 | `GET/POST /threads/{id}/previews`, `GET …/files`, `POST …/{instance}/ticket`, `DELETE …/{instance}` | Owner-scoped preview lifecycle and workspace path picker |
 | `GET /studio/project-activity`, `PUT /projects/{id}/threads/{localId}/plan`, `/threads/{id}/pin` | Project previews, planning and shared pins |
@@ -1046,20 +1643,34 @@ Do not expose peer credentials to browsers or harnesses.
 | `/threads/{id}/runs/{run_id}/{steer,cancel,reconcile}` | Authorized run control |
 | `/studio/workers`, `/studio/agents`, `/agent/spawn-requests`, `/studio/spawn-requests` | Resource discovery, thread-bound provisioning, review |
 | `/gate/holds`, `/gate/holds/{id}/decision`, `/resources/shares` | Execution approvals and time-limited grants |
-| `/threads/{id}/files`, `/folders`, `/files-rename`, `/git/status` under the thread | Local workspace operations |
-| `POST /blobs`, `GET /blobs/{sha256}` | Stage and retrieve authorized artifacts |
+| `GET /threads/{id}/files`, `GET /threads/{id}/git/status` | List local entries or inspect Git status |
+| `GET /threads/{id}/files/{path}` | Read text as JSON or download raw bytes with `Accept: application/octet-stream` |
+| `PUT /threads/{id}/files/{path}` | [Create by raw upload only](#studio-workspace-uploads) |
+| `POST /threads/{id}/folders`, `POST /threads/{id}/files-rename` | JSON `{path}` or `{from,to}` respectively. Return 200 `{"ok":true}` or 409 on a rename collision |
+| `DELETE /threads/{id}/files/{path}`, `DELETE /threads/{id}/files` | Single path or JSON `{paths:[...]}` respectively. Return 200 `{"deleted":true}` on success. Refresh the listing after a partial batch failure |
+| `POST /blobs`, `GET /blobs/{sha256}`, `POST /blobs/{sha256}/download` | Stage raw bytes and return 200 with the verified manifest, retrieve authorized bytes with Bearer grant, or stream a browser download via single-use form-POST grant on the Share Server |
 | `POST /worker/claim`, `POST /worker/attempts/{attempt_id}/checkpoint` | Worker protocol only |
 
-The optional [preview gateway](workspace-previews.md) accepts only local
-reverse-proxy connections on its own loopback listener. Studio bootstrap
-advertises `previewsConfigured`. The authenticated human APIs authorize a local
-workspace writer on an open thread and scope instances to the launcher's user ID.
+The optional preview gateway shares [workspace ingress](#direct-studio-requests).
+Studio bootstrap advertises `previewsConfigured`. The human APIs authorize
+a local workspace writer on an open thread and scope instances to the
+launcher's user ID. Workspace loads installed plugin manifests and reports them
+to core; core caches the catalog and stores site-admin plugin enablement in
+`site.db` (migrating `<state_dir>/preview-enabled.json` at cutover).
 The browser submits a single-use, 30-second ticket to the exact preview host
 at `POST /__chobits/session` from the configured Studio origin. The gateway
-sets a Secure, HttpOnly, host-only cookie, checks access on each HTTP request
-and WebSocket upgrade, and forwards only to the registered instance socket.
-Disabling the plugin stops its previews. No federation or worker operation
-is involved.
+consumes the ticket and sets a Secure, HttpOnly, host-only cookie. Core
+binds the instance to the owner, thread and workspace and registers each
+ticket with workspace before returning it to Studio. Workspace checks current
+core access on launch, ticket redemption and WebSocket upgrade, and rechecks
+active instances every five seconds alongside immediate revocation push from
+core on access loss, thread closure or plugin disablement (without a
+synchronous core RPC per static sub-resource HTTP fetch). Preserve preview
+origin checks, strip identity and session headers and forward only to the
+registered instance socket. On access loss, thread closure, plugin disablement
+or failed access check, invalidate affected sessions and tickets, close
+connections and stop affected instances. Never restore sessions after restart.
+Stop an orphan after an uncertain launch and require a new launch.
 
 Local word completion works without a provider. In **Studio → Settings →
 General**, a site administrator can select the DeepSeek preset or a custom
@@ -1147,22 +1758,30 @@ and the last stored frame sequence. Each `run_frames` batch includes the
 inclusive `firstFrameSeq` and `lastFrameSeq` within its attempt. A
 `run_updated` activity delta carries `firstActivitySeq` and `activityDelta`.
 For frame recovery, `attempt_id` must belong to the authorized turn and
-`after_seq` is exclusive. The reported last sequence comes from storage,
+`after_seq` is exclusive. The reported last sequence comes from the site database,
 including when the requested page is empty.
 
 ### 8.2 Startup and recovery
 
 Serialize writes locally. Persist memberships, changes, cursor positions,
-outbox, operation outcomes, holds, grants, bindings, and attempts across
-restart. Before serving, remove abandoned staging, reconcile policy versions,
-process due leases and holds, reconcile
-orphaned runs, and resume deliveries. Preserve legitimate waiting or held
-runs with no turn yet. Reconcile remote memberships before starting pending
-work. Arm the next deadline from persisted expirations. An idle server with
-no deadlines needs no polling queries.
+outbox, operation outcomes, holds, durable access grants, bindings and
+attempts across restart. Keep short-lived service bearer secrets out of
+persistent state. Before serving, reconcile policy versions, process due leases
+and holds, reconcile orphaned runs and schedule outstanding deliveries.
+Core startup requires only its own valid configuration, credentials and
+working site database. Never create workspace roots, initialize a blob
+backend, clean up service files or wait for either service in core startup.
+After restart, resolve interrupted [deletions](#manual-garbage-collection)
+per digest. Only the owning service cleans abandoned private data. Workspace reconciles
+[interrupted preparation](#74-workspace-preparation-and-recovery).
+Core resumes [pending submissions](#submissions-waiting-for-bytes).
 
-Read the [shared configuration](configuration/README.md). Require `site.id`
-and a worker credential. The site can start and remain ready with zero
+Keep legitimate waiting and held runs with no turn yet. Reconcile remote
+memberships before starting pending work. Arm the next deadline from
+persisted expirations. Service probes run independently of this timer.
+
+Read the [shared configuration](configuration/README.md). Core requires
+`site.id` and a worker credential. The site can start and remain ready with zero
 connected workers. Operators start, stop, and restart the adapters through
 their own process manager. The server never launches worker executables or
 reads their logs for readiness.
@@ -1173,15 +1792,17 @@ An idle worker becomes visible again on its next authenticated poll or report.
 Reconcile stored worker policy versions against current site and harness
 ceilings, including limits removed while the server was stopped.
 
-`chobits serve --check` resolves site settings, credentials and SPIFFE
-configuration and exits before binding listeners or opening site storage.
+Run `--check` with `chobits serve`, `babylon` or `aigis`.
+Each process validates its own settings, credentials and SPIFFE/mTLS
+configuration before exiting without binding listeners or opening storage.
+Only core and workers read the worker token.
 
 | Role | CLI / Env / Config | User Default (XDG) | NixOS Default | Contents & Permissions |
 |---|---|---|---|---|
 | **Config** | `--config` / `CHOBITS_CONFIG_FILE` | `$XDG_CONFIG_HOME/chobits/config.json` | `/etc/chobits/config.json` | Non-secret site/worker JSON configuration (`deny_unknown_fields`). |
-| **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `paths.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with `blobs/.staging/` reconciled on startup when `site.blobs.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
+| **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `paths.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with private `blobs/.staging/` when `site.blobs.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
 | **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/chobits/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`). |
-| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `paths.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `0700`). |
+| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `paths.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `2770` + default POSIX ACLs for `chobits-worktree`, or `0700` single-user). |
 | **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_AUTH_GATEWAY_SOCKET` / `site.auth_gateway.socket_path`). |
 
 - **System vs. user path rule:** Dot-prefixed XDG paths (`.config`, `.local`) are strictly for regular non-system user homes (or explicit `XDG_*` overrides) and MUST never be placed under system paths (such as `/var/lib`, `/var`, `/run`, `/etc`, `/root`, `/`) or used when running as a system account.
@@ -1189,7 +1810,8 @@ configuration and exits before binding listeners or opening site storage.
   agent setting or site permission turns it on or off. A worker launched
   with `--fs-isolate` applies the [worker mount policy](worker-spec.md#52-filesystem-masking-and-child-cleanup)
   to every tier. By default the harness inherits the worker account's
-  access, including to site state if both services share a Unix account.
+  access. Enforce [service account separation](#73-site-service-boundaries)
+  independently of the worker option.
 - **Worker permissions** use the lower of `site.max_worker_permission`
   (default `workspace-write`) and `site.harness_permission_limits.<name>`.
   Apply this ceiling to catalog choices, policy versioning and authorization.
@@ -1203,15 +1825,231 @@ handlers, aliases, or compatibility fallbacks. If startup encounters existing
 SQLite state from an incompatible schema version or containing retired legacy
 tables, refuse to open or modify it and return a clear diagnostic.
 
+Use a [coordinated cutover](deployment-and-ci.md#coordinated-cutover-and-rollback)
+for the change to direct transfers and text-only final runs. A v3 peer
+control connection alone does not establish transfer compatibility.
+Require a configured, compatible transfer endpoint for cross-site bytes.
+Reject incompatible identities or protocols and report the configuration
+error. Retry temporary outages under [§4.4](#submissions-waiting-for-bytes).
+
 Check peer support for v3 thread operations before inviting, provisioning, or
 submitting; return a visible incompatibility error if a peer does not support
 them. Never fall back to sending a task as a private message. Workers must
 implement the v3 claim schema and reject any claim without a `ThreadRef`.
 
+### 8.4 Service availability
+
+Core liveness (`/healthz`, `/fed/v1/health`) returns 200 while live and 503
+during shutdown. Apply the first matching row to both `/readyz` and
+`/fed/v1/ready`. Route collaboration by `ready`. Never restart core for
+dependency degradation.
+
+| Condition | HTTP | `ready` | `status` |
+|---|---|---|---|
+| Shutting down | 503 | false | `shutting_down` |
+| Core startup incomplete or database probe failed or timed out | 503 | false | `degraded` |
+| An enabled service is unavailable | 200 | true | `degraded` |
+| Otherwise | 200 | true | `ready` |
+
+Always include `database`, `share` and `workspace`. Use `ok` or `unavailable`.
+Only an explicitly disabled workspace reports `disabled` and skips probes. Show
+dependency states in Studio and `chobits status --json` without paths or
+credentials. For example, an unreachable object store yields HTTP 200
+with a healthy core and workspace.
+
+```json
+{"ready":true,"status":"degraded","database":"ok","share":"unavailable","workspace":"ok"}
+```
+
+Allow two seconds for the database probe. Probe each enabled service in
+the background at startup, every five seconds and on transport error,
+coalescing concurrent probes. Give each probe two seconds. Require a
+compatible API, bound ingress and successful backend check. The Share
+Server checks its storage backend. Workspace checks its root directory.
+A disabled or failed preview plugin does not affect workspace readiness.
+Use cached service results without waiting. Mark unavailable until first success, on failure or seven seconds
+after the last success. Ignore stale probe replies and idle connection closes.
+
+#### Operation matrix
+
+Check authorization and committed replay first. Determine dependencies from
+the work still needed. An authorized, verified object retained at the home
+requires no new verification. Missing bytes still require transfer.
+Assume a healthy core and enabled services in this table.
+
+| Operation | Share Server down | Workspace down | Both down |
+|---|---|---|---|
+| Sign in, history, attachment metadata, membership, text posts, reuse of a publication in the same thread, home posts using an already-staged blob, peer operations and sync needing no bytes | Continue | Continue | Continue |
+| Attach a device copy in Composer, download an artifact or transfer a peer blob | 503 | Continue | 503 |
+| Upload a working-copy file in Files or download a workspace file | Continue | 503 | 503 |
+| Open a workspace link, browse files, manage entries, run Git, launch or use previews | Continue | 503 | 503 |
+| Submit a cross-site post whose home site still needs a peer blob transfer | Defer | Continue | Defer |
+| Claim a turn needing preparation | Continue | Queue | Queue |
+| Claim an initialized tree with no unresolved preparation or known conflict | Continue | Continue | Continue |
+| Renew, cancel, report progress or finish with text including workspace links | Continue | Continue | Continue |
+
+**Continue** applies the ordinary contract. Treat disabled workspace as
+unavailable in addition to any Share Server outage. Queue every new tree-dependent
+claim, including initialized trees, until re-enabled and available. Existing
+attempts keep their leases and worker mounts under [§6.3](#63-worker-ownership-and-checkpoints).
+
+**Queue** skips the blocked turn and scans for other eligible work. Issue
+no attempt, charge no retry and create no wake. Return 204 at the normal
+claim timeout if none qualify. After recovery signal waiting pollers to
+retry preparation and wake them again on success. Keep worker preflight.
+
+**503** fails immediately for a known outage. Use the [error envelope](#21-listeners-and-authentication)
+with `share_unavailable` or `workspace_unavailable`, preferring workspace
+when both are required and unavailable. Configure ingress to map unreachable
+upstreams accordingly. Abort an already started stream and discard partial
+staging. Preserve authorization errors. Never turn outages into missing
+files, invalid references or partial posts. A lost reply may follow a
+commit. Check collaboration replay records before repeating side effects.
+
+For a checkpoint, acknowledge only a committed request. On failure before
+commit leave the sequence unchanged. Apply the
+[worker's bounded retries](worker-spec.md#32-post-fedv1workerattemptsattempt_idcheckpoint)
+and ordinary expiry and fencing. Publication after local commitment follows
+[§6.4](#64-publication-and-recovery).
+
+**Defer** follows the [durable submission rules](#submissions-waiting-for-bytes).
+For an explicitly requested artifact without a durable source, return
+503 during an outage. Keep the draft. Retry bytes under [§7.5](#75-object-storage-and-garbage-collection)
+and submissions under [§4.4](#44-retries-catch-up-and-partitions).
+A [workspace link](#workspace-links) alone always uses the text-post row.
+
+On recovery resume each durable pending operation independently. Use the existing
+owner's bounded backoff for transient failures. Suspend calls requiring a
+known unavailable service and retry promptly on recovery. Never extend a
+lease, replay a partially sent body or rerun a harness because a connection
+closed. A blocked revision stops that thread's cursor, subject to the
+[final revocation exception](#43-synchronization-records).
+
 ## 9. Conformance scenarios
 
 Use at least two independently stored sites. Run the ordinary collaboration
 cases both locally and across a peer link.
+
+- Build each site package independently. Check that the production
+  dependency graph contains no edges between the three implementations.
+  Start core alone with default service settings. Require degraded readiness,
+  no working tree or object backend initialization and no child servers.
+  Start Aigis and Babylon in either order and verify recovery without a
+  core restart.
+- Run each service's `--check` on the generated site configuration under
+  its own account. Deny access to other roles' secrets. Remove its own
+  configured private key and require failure before binding a listener.
+- Configure two trusted SPIFFE domains. Pair a site in one domain and
+  reject a transfer using the same site ID in the other domain in both
+  directions. Refresh the paired site's Share Server origin and verify
+  subsequent transfers use only the new origin.
+- Exercise every [matrix row](#operation-matrix) with both services healthy,
+  each unavailable and both unavailable at startup and during operation.
+  Check both readiness and liveness routes, CLI and Studio. Disable workspace
+  separately. Fail the database and shut down to check readiness precedence.
+- Hang each dependency, block each internal endpoint and stop only the
+  object store. Check detection within seven seconds of the last good probe.
+  Read history, post text, retry a spawn decision and sync another thread
+  without failure. Restore services in both orders without restarting core.
+- Run the [pending patch example](#submissions-waiting-for-bytes) through
+  grant expiry, restart, revocation and simultaneous retry. Verify one
+  terminal receipt, no early revision and at most one post and wake.
+  Contrast an interrupted client upload with no durable source. Require a
+  retained draft and no automatic retry or pending receipt.
+- Restart workspace after recording the staged directory and before
+  publication. Finish the same preparation with its original inode and
+  commit, even if the upstream branch has moved.
+- Race Files, preview launch and claim on a fresh scratchpad and a repository.
+  Crash after checkout publication, edit a file, simulate a reboot changing
+  `st_dev` while preserving `st_ino` on the current workspace root, and advance
+  the upstream branch. Verify one UUID, one checkout, the original base and
+  surviving edit. Remove an initialized tree or mismatch `st_ino` and verify
+  no empty replacement appears.
+- Open a file and a diff as a workspace writer. Verify Monaco is read-only,
+  reload a worker edit and check that Studio sends no save. Reject JSON
+  saves. Stop workspace and exercise the [worker outage cases](worker-spec.md#72-conformance-scenarios).
+- Grant and upload `src/a%20b.rs`. Verify the file is named `a b.rs`
+  under `src`. Reject an encoded slash. Revoke access during another
+  upload and verify the destination stays absent.
+- Lose a rename reply and verify refresh never repeats the action.
+- With the Share Server offline, upload text and binary files in Studio **Files**.
+  Check exact bytes, current ETags, immediate local worker access, and zero
+  artifact records or wakes. Upload to an occupied path and verify 409 preserves
+  the existing file. Test lost replies, symlinks, overflow and interruption
+  without partial destination files. Verify dropping a device file in Composer
+  reports `share_unavailable` (503) without falling back to the workspace.
+- Reverse the outage. With workspace offline or disabled, **Files** uploads fail
+  without contacting the Share Server, while dropping/attaching a device file in
+  Studio Composer (including in an opening post before thread creation) still
+  stages and publishes an immutable attachment on the Share Server. Verify an
+  unsent discarded Composer draft writes nothing into the working tree.
+- With a healthy Share Server, record all calls caused by each operation.
+  Exercise the local-only cases in [§7.2](#when-to-use-the-share-server)
+  with a remote participant present. Require zero Share Server grants,
+  uploads, reads or existence checks, and zero `Workspace ↔ Share Server`
+  calls. Separate probes from the trace. Then explicitly share one patch and
+  verify only that patch transfers.
+- Publish the [edit example](worker-spec.md#reporting-an-edit) as a human,
+  explicit agent reply and final answer with both services down. Include
+  inline code and local Markdown images. Verify no file access, stage,
+  attachment or transfer on publication, replay, sync or rendering.
+  Restore only workspace, edit the file and open the link at its authoring
+  site. Verify the new contents. Test deletion, traversal, symlinks, denial,
+  unknown `summary_author` in a thread summary, and a second site with the
+  same path. Verify no fallback or remote read.
+- Render `file:///src/a%20b.rs` in prose (including trailing `.,;:。，；：）`
+  and parenthesized `(file:///src/a%20b.rs)`) and as a Markdown link. Click
+  to open the current `src/a b.rs` in read-only Monaco. Check
+  that code, images, `file://host/a`, `file:////server/a`, encoded traversal,
+  drive paths and malformed escapes cause no navigation or file request.
+- Paste a digest and an HTTPS download URL into a checkpoint. Verify zero
+  attachments and no access grant. Exercise explicit HTTP upload, attach
+  and download (including form-POST streaming download and deduplicated
+  manifests with distinct display names). Check that a copied link alone grants
+  no access.
+- Attach a file in Composer alongside a `file:///` link to a working-copy file.
+  Edit and then delete the working-copy file. Verify that the attachment
+  retains its exact original bytes at both sites while the workspace link
+  reflects live working-tree deletion.
+- Test empty files, overflow, truncation, conflicting digests and grant expiry
+  during a transfer. Lose the reply after storage and again after staging.
+  Repeat with fresh grants. Verify identical uploads converge and no post appears.
+- Freeze the CLI clock and check the [manual GC example](#manual-garbage-collection).
+  Reject a missing age, an empty request and a future cutoff. Pair a new
+  CLI with an old core and vice versa. Both fail without a sweep. Seed a cache
+  entry just before the cutoff, one exactly at it, a recent download and
+  an old unreferenced copy. Only the first and last qualify. Dry-run twice
+  with Share offline and verify identical counts, no writes and no transfer.
+- Exercise an old folded home post in a closed thread, a live opening-post
+  stage and an older pending transfer. Share a digest with an expired stage
+  and a remote post. Each remaining protection independently prevents deletion.
+  Reject a new submission relying on an expired stage, replay an accepted
+  one and finish a pending one without another upload.
+- Race download, restaging and publication against collection. Skip newly
+  protected copies. Lose a delete response and restart both services.
+  Check that unrelated uploads and text posts continue and that no stale
+  delete removes a replacement. Publish two names for the same bytes.
+  Evict the replica's copy, reuse both manifests in the same thread with
+  Share offline, then retrieve the bytes from the home on demand.
+- Enqueue A1 and A2 in order for one peer thread and B1 for another.
+  Delay A1 by returning pending. Advance the clock until A2 and B1 are
+  due while A1 is backing off. Deliver only B1. Restart and attempt an
+  immediate send on A. Release A2 only after A1 commits or is rejected.
+- Saturate outbound requests and stall a callback. Check bounded failure,
+  independent collaboration and probe capacity. Verify callbacks cannot
+  recursively dispatch service work.
+- Replay historical posts with custom URIs and committed attachments.
+  Verify inert text and working manifest downloads. Reject string
+  attachments, retired reference arrays and attachment-bearing final runs.
+- Trace Studio, agent and peer transfers in both directions
+  where supported. Verify no artifact body crosses core and no traffic crosses
+  directly between workspace and the Share Server. Reject a worker token at the
+  Share Server, a fenced agent grant, an unpaired transfer identity and a Share
+  Server identity on a peer control route.
+- Reject forged service identities, cross-origin access from previews and
+  wrong-resource grants. Attempt ticket replay and cross-router dispatch.
+  Verify access loss closes upgraded connections, a Share Server outage
+  preserves previews and plugin failure leaves file and Git operations available.
 
 - Test a connection as a project admin. Reject a non-admin update and a
   credential owned by someone else. Create a branch override and a scratchpad.

@@ -98,7 +98,7 @@ def main() -> int:
                         "durationMs": 25,
                     }
                 )
-                reply = f"OMP reply on {active_sid} with chobits-file://omp-report.txt"
+                reply = f"OMP reply on {active_sid} with file:///omp-report.txt"
             assistant_msg = {"role": "assistant", "content": [{"type": "text", "text": reply}]}
             _send({"type": "message_end", "message": assistant_msg})
             _send({"type": "agent_end", "messages": [assistant_msg]})

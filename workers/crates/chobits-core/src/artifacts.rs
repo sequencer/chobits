@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -525,6 +525,56 @@ pub fn guess_media_type(name: &str) -> &'static str {
         }
         _ => "application/octet-stream",
     }
+}
+
+/// Streamingly compute the exact byte length and lowercase 64-hex SHA-256 digest of `file`
+/// in bounded 64 KiB (`CHUNK_SIZE`) chunks without loading the file into memory, then rewind
+/// `file` back to offset 0 so the same open descriptor can be streamed directly to the Share Server.
+pub fn hash_file_streaming(file: &mut File) -> io::Result<(u64, String)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.checked_add(n as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "File size overflow while hashing")
+        })?;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((total, hasher.finalize_hex()))
+}
+
+/// Validated regular workspace file with precomputed streaming SHA-256 and exact byte length.
+#[derive(Debug)]
+pub struct ValidatedUploadFile {
+    pub file: File,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub media_type: &'static str,
+}
+
+/// Open and validate a single regular file strictly beneath `workspace_root` without following
+/// symlinks, and precompute its exact `size_bytes` and lowercase 64-hex `sha256` digest in
+/// bounded 64 KiB chunks with the returned descriptor rewound to byte 0.
+pub fn validate_single_file_for_upload(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> io::Result<ValidatedUploadFile> {
+    let (mut file, name, _stat_size, media_type) = validate_single_file(workspace_root, rel_path)?;
+    let (size_bytes, sha256) = hash_file_streaming(&mut file)?;
+    Ok(ValidatedUploadFile {
+        file,
+        name,
+        size_bytes,
+        sha256,
+        media_type,
+    })
 }
 
 /// Open and validate a single regular file strictly beneath `workspace_root` without following symlinks.
@@ -1737,16 +1787,6 @@ pub fn extract_tar_zst_safe<R: Read + Send + 'static>(
     Ok((files_written, total_bytes))
 }
 
-/// Format a `chobits-blob://sha256/<digest>/<encoded-name>` reference.
-pub fn format_blob_ref(sha256: &str, name: &str) -> String {
-    let clean_name = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("blob.bin");
-    let enc: String = url::form_urlencoded::byte_serialize(clean_name.as_bytes()).collect();
-    format!("chobits-blob://sha256/{}/{}", sha256.to_ascii_lowercase(), enc)
-}
-
 #[allow(dead_code)]
 fn _check_component(p: &Path) -> bool {
     p.components().all(|c| !matches!(c, Component::ParentDir))
@@ -1796,6 +1836,45 @@ mod tests {
         assert!(validate_single_file(&ws, ".git/config").is_err());
         assert!(validate_single_file(&ws, ".chobits/state").is_err());
         assert!(validate_single_file(&ws, ".").is_err());
+    }
+
+    #[test]
+    fn streaming_sha256_precomputation_handles_empty_and_multichunk_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Empty file
+        fs::write(ws.join("empty.txt"), b"").unwrap();
+        let mut validated_empty = validate_single_file_for_upload(&ws, "empty.txt").unwrap();
+        assert_eq!(validated_empty.name, "empty.txt");
+        assert_eq!(validated_empty.size_bytes, 0);
+        assert_eq!(
+            validated_empty.sha256,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut empty_read = Vec::new();
+        validated_empty.file.read_to_end(&mut empty_read).unwrap();
+        assert!(empty_read.is_empty());
+
+        // Multi-chunk file (> 3 * 64 KiB) verifies bounded chunking and rewind to byte 0
+        let big_len = CHUNK_SIZE * 3 + 12345;
+        let big_bytes: Vec<u8> = (0..big_len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut expected_hasher = Sha256Hasher::new();
+        expected_hasher.update(&big_bytes);
+        let expected_sha = expected_hasher.finalize_hex();
+        fs::write(ws.join("large.bin"), &big_bytes).unwrap();
+
+        let mut validated_big = validate_single_file_for_upload(&ws, "large.bin").unwrap();
+        assert_eq!(validated_big.name, "large.bin");
+        assert_eq!(validated_big.media_type, "application/octet-stream");
+        assert_eq!(validated_big.size_bytes, big_bytes.len() as u64);
+        assert_eq!(validated_big.sha256, expected_sha);
+
+        // File descriptor must be rewound to offset 0 for streaming upload
+        let mut reread = Vec::new();
+        validated_big.file.read_to_end(&mut reread).unwrap();
+        assert_eq!(reread, big_bytes);
     }
 
     #[test]

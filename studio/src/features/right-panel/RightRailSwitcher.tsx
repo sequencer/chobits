@@ -18,14 +18,12 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
 }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const actions = useStudioActions();
-  const { rightPanelOpen, rightPanelMode, openCount, hasDirty } = useStudioSelector((s) => {
-    const files = s.filesByThread[thread.id];
+  const { rightPanelOpen, rightPanelMode, openCount } = useStudioSelector((s) => {
     const tabs = s.openTabsByThread[thread.id];
     return {
       rightPanelOpen: s.rightPanelOpen,
       rightPanelMode: s.rightPanelMode,
       openCount: tabs ? tabs.length : 0,
-      hasDirty: files ? files.some((f) => f.content !== f.savedContent) : false,
     };
   }, shallowEqual);
 
@@ -71,7 +69,6 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
       <button type="button" className="session-rail-btn" aria-pressed={editorActive} aria-label={openCount > 0 ? `${t('tabStudioEditor')} (${openCount})` : t('tabStudioEditor')} title={t('railEditorTitle')} onClick={() => selectMode('editor')}>
         <Code size={18} aria-hidden="true" />
         {openCount > 0 && <span className="session-rail-count" aria-hidden="true">{openCount > 99 ? '99+' : openCount}</span>}
-        {hasDirty && !editorActive && <span className="session-rail-dot" aria-hidden="true" />}
       </button>
 
       {previewAvailable && (

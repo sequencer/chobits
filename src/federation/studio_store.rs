@@ -129,8 +129,8 @@ pub struct UpdateThreadReq {
     pub pinned: Option<bool>,
 }
 
-/// Attachment element accepted on `SubmitPostReq`: either a safe `chobits-blob://` URI reference
-/// or a manifest object (both validated against private staging or prior thread publication).
+/// Attachment element on `SubmitPostReq`: structured `AttachmentManifest` is required;
+/// retired string `Ref` inputs are deserialized only so they can be rejected with a clear `400 BadRequest`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AttachmentInput {
@@ -707,8 +707,9 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Validate and resolve every attachment reference and manifest against private actor+thread staging
-    /// or prior publication in the exact same ThreadRef (Finding 10).
+    /// Validate and resolve structured attachment manifests against private actor+thread staging
+    /// or prior publication in the exact same ThreadRef (`server-spec.md` §7.2).
+    /// Retired string `attach_refs` (e.g. `chobits-blob://`) are rejected with `400 BadRequest`.
     pub(crate) async fn validate_and_resolve_attachments_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -717,7 +718,12 @@ impl FederationEngine {
         attach_refs: &[String],
         raw_manifests: &[AttachmentManifest],
     ) -> FedResult<Vec<AttachmentManifest>> {
-        use crate::federation::blobs::{CHOBITS_BLOB_PREFIX, sanitize_attachment_name};
+        use crate::federation::blobs::sanitize_attachment_name;
+        if !attach_refs.is_empty() {
+            return Err(FedError::BadRequest(
+                "String attachment references (attach_refs / chobits-blob://) are retired; pass structured attachment manifests in `attachments`".into(),
+            ));
+        }
         let mut out: Vec<AttachmentManifest> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
 
@@ -763,13 +769,15 @@ impl FederationEngine {
                 )));
             }
 
-            // 1. Check private staging for this actor + thread.
+            // 1. Check private staging for this actor + thread (enforcing 24h TTL per server-spec §7.5).
+            let mut expired_stage_found = false;
             if let Some(sr) = sqlx::query(
-                "SELECT name, media_type, size_bytes, format, file_count, base_commit
+                "SELECT name, media_type, size_bytes, format, file_count, base_commit,
+                        COALESCE(staged_at, created_at) AS effective_staged_at
                  FROM blob_stages
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
                    AND lower(actor_address) = lower($4) AND sha256 = $5
-                 ORDER BY created_at DESC LIMIT 1",
+                 ORDER BY COALESCE(staged_at, created_at) DESC, created_at DESC LIMIT 1",
             )
             .bind(site_id)
             .bind(&thread.home_site)
@@ -779,27 +787,33 @@ impl FederationEngine {
             .fetch_optional(&mut *tx)
             .await?
             {
-                let staged_size = sr.try_get::<i64, _>("size_bytes")?.max(0) as u64;
-                if staged_size != stored_size {
-                    return Err(FedError::BadRequest(format!(
-                        "Staged attachment '{sha}' size mismatch"
-                    )));
-                }
-                let name_raw: String = sr.try_get("name")?;
-                let effective_name = if !name_raw.trim().is_empty() {
-                    name_raw.as_str()
+                let staged_at: i64 = sr.try_get("effective_staged_at")?;
+                let now_ms = crate::federation::db::dt_to_ms(chrono::Utc::now());
+                if now_ms >= staged_at.saturating_add(crate::federation::blobs::BLOB_STAGE_TTL_MS) {
+                    expired_stage_found = true;
                 } else {
-                    fallback_name.unwrap_or("attachment.bin")
-                };
-                return Ok(AttachmentManifest {
-                    name: sanitize_attachment_name(effective_name),
-                    media_type: sr.try_get("media_type")?,
-                    size_bytes: stored_size,
-                    sha256: sha.to_owned(),
-                    format: sr.try_get("format")?,
-                    file_count: sr.try_get::<Option<i64>, _>("file_count")?.map(|v| v as u64),
-                    base_commit: sr.try_get("base_commit")?,
-                });
+                    let staged_size = sr.try_get::<i64, _>("size_bytes")?.max(0) as u64;
+                    if staged_size != stored_size {
+                        return Err(FedError::BadRequest(format!(
+                            "Staged attachment '{sha}' size mismatch"
+                        )));
+                    }
+                    let name_raw: String = sr.try_get("name")?;
+                    let effective_name = if !name_raw.trim().is_empty() {
+                        name_raw.as_str()
+                    } else {
+                        fallback_name.unwrap_or("attachment.bin")
+                    };
+                    return Ok(AttachmentManifest {
+                        name: sanitize_attachment_name(effective_name),
+                        media_type: sr.try_get("media_type")?,
+                        size_bytes: stored_size,
+                        sha256: sha.to_owned(),
+                        format: sr.try_get("format")?,
+                        file_count: sr.try_get::<Option<i64>, _>("file_count")?.map(|v| v as u64),
+                        base_commit: sr.try_get("base_commit")?,
+                    });
+                }
             }
 
             // 2. Check prior publication in this exact thread.
@@ -856,44 +870,22 @@ impl FederationEngine {
                 });
             }
 
+            if expired_stage_found {
+                return Err(FedError::with_code(
+                    409,
+                    "stage_expired",
+                    format!(
+                        "Staged attachment '{sha}' expired after 24 hours; stage the copy again before sending"
+                    ),
+                    None,
+                ));
+            }
             Err(FedError::Forbidden(format!(
                 "Attachment '{sha}' is not staged for this actor and thread or published in this thread"
             )))
         }
 
         let actor_canon = actor.as_canonical();
-        for raw_ref in attach_refs {
-            let trimmed = raw_ref.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some(rest) = trimmed.strip_prefix(CHOBITS_BLOB_PREFIX) else {
-                return Err(FedError::BadRequest(format!(
-                    "Invalid attachment reference '{trimmed}'; expected {CHOBITS_BLOB_PREFIX}<sha256>/<name>"
-                )));
-            };
-            let (sha_raw, name_opt) = match rest.split_once('/') {
-                Some((s, n)) => (s, Some(n)),
-                None => (rest, None),
-            };
-            let sha = validate_sha(sha_raw)?;
-            if seen.contains(&sha) {
-                continue;
-            }
-            let manifest = lookup_backed(
-                tx,
-                self.site_id(),
-                thread,
-                &actor_canon,
-                &sha,
-                name_opt,
-                None,
-            )
-            .await?;
-            seen.insert(sha);
-            out.push(manifest);
-        }
-
         for m in raw_manifests {
             let sha = validate_sha(&m.sha256)?;
             if seen.contains(&sha) {
@@ -2656,7 +2648,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT t.local_id, t.home_site, t.thread_id, t.iid, t.project_id, t.title, t.status,
                     t.creator, t.labels_json, t.current_seq, t.current_revision, t.sync_state,
-                    t.last_synced_at, t.summary_agent, t.summary, t.summary_updated_at,
+                    t.last_synced_at, t.summary_agent, t.summary_author, t.summary, t.summary_updated_at,
                     t.summary_revision, t.summary_post_seq, t.created_at, t.updated_at,
                     tm.role AS explicit_role, COALESCE(sub.subscribed, 0) AS viewer_subscribed,
                     EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
@@ -2755,6 +2747,7 @@ impl FederationEngine {
                 "syncState": r.try_get::<String, _>("sync_state")?,
                 "lastSyncedAt": r.try_get::<Option<String>, _>("last_synced_at")?,
                 "summaryAgent": r.try_get::<Option<String>, _>("summary_agent")?,
+                "summaryAuthor": r.try_get::<Option<String>, _>("summary_author")?,
                 "summary": r.try_get::<String, _>("summary")?,
                 "summaryUpdatedAt": r.try_get::<Option<String>, _>("summary_updated_at")?,
                 "summaryRevision": r.try_get::<i64, _>("summary_revision")?,
@@ -2986,6 +2979,7 @@ impl FederationEngine {
             "workspaceId": workspace.as_ref().map(|(id, _)| id),
             "checkoutFailed": workspace.is_some_and(|(_, failed)| failed),
             "summaryAgent": trow.try_get::<Option<String>, _>("summary_agent")?,
+            "summaryAuthor": trow.try_get::<Option<String>, _>("summary_author")?,
             "summary": trow.try_get::<String, _>("summary")?,
             "summaryUpdatedAt": trow.try_get::<Option<String>, _>("summary_updated_at")?,
             "summaryRevision": trow.try_get::<i64, _>("summary_revision")?,
@@ -3483,6 +3477,7 @@ impl FederationEngine {
             .map_err(|_| FedError::Forbidden("Invalid remote membership_id".into()))?;
         let now_ms = dt_to_ms(Utc::now());
         for att in &validated_atts {
+            let sha_lower = att.sha256.to_ascii_lowercase();
             sqlx::query(
                 "INSERT INTO blob_transfer_grants (id, site_id, peer_site_id, home_site, thread_id, operation_id, sha256, expires_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -3493,8 +3488,23 @@ impl FederationEngine {
             .bind(&tref.home_site)
             .bind(&tref.thread_id)
             .bind(op_id.hyphenated().to_string())
-            .bind(att.sha256.to_ascii_lowercase())
+            .bind(&sha_lower)
             .bind(now_ms + 300_000)
+            .execute(&mut *tx)
+            .await?;
+
+            // Atomically promote stage to durable pending hold so offline GC & stage expiry
+            // retain pending bytes until settlement (`server-spec.md` §7.5).
+            sqlx::query(
+                "INSERT OR IGNORE INTO blob_pending_holds (site_id, operation_id, home_site, thread_id, sha256, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(self.site_id())
+            .bind(op_id.hyphenated().to_string())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(&sha_lower)
+            .bind(now_ms)
             .execute(&mut *tx)
             .await?;
         }
@@ -3523,7 +3533,7 @@ impl FederationEngine {
                 "skipped_targets": req.skipped_targets,
             }),
         };
-        let signed = self.enqueue_peer_op_tx(&mut *tx, "/threads/submit", op).await?;
+        let _signed = self.enqueue_peer_op_tx(&mut *tx, "/threads/submit", op).await?;
         let pending_result = json!({
             "threadId": local_id,
             "homeSite": tref.home_site,
@@ -3566,9 +3576,13 @@ impl FederationEngine {
         }
         tx.commit().await?;
 
-        // Attempt immediate forward; settle outbox + pending + idempotency atomically (R12, Finding 27).
-        match self.send_signed_peer_op("/threads/submit", &signed).await {
-            Ok(receipt) if receipt.payload.status == "committed" => {
+        // Route immediate dispatch through the single per-stream outbox FIFO head dispatcher
+        // so later entries never bypass an earlier unresolved operation (`server-spec.md` §4.4).
+        match self
+            .dispatch_outbox_stream_head(&tref.home_site, &tref.home_site, &tref.thread_id, Some(op_id))
+            .await
+        {
+            Ok(Some(receipt)) if receipt.payload.status == "committed" => {
                 let committed_seq = receipt.payload.result.get("seq").and_then(Value::as_i64);
                 let result = json!({
                     "threadId": local_id,
@@ -3578,75 +3592,26 @@ impl FederationEngine {
                     "revision": receipt.payload.revision,
                     "status": "committed",
                 });
-                let mut stx = self.db.begin_write().await?;
-                sqlx::query(
-                    "UPDATE peer_outbox SET status = 'delivered', receipt_json = $3, updated_at = $4
-                     WHERE site_id = $1 AND operation_id = $2",
-                )
-                .bind(self.site_id())
-                .bind(op_id.hyphenated().to_string())
-                .bind(to_json(&receipt)?)
-                .bind(dt_to_ms(Utc::now()))
-                .execute(&mut *stx)
-                .await?;
-                sqlx::query(
-                    "UPDATE thread_pending_submissions SET status = 'committed', committed_seq = $2, committed_revision = $3, updated_at = $4
-                     WHERE operation_id = $1",
-                )
-                .bind(op_id.hyphenated().to_string())
-                .bind(committed_seq)
-                .bind(receipt.payload.revision.map(|r| r as i64))
-                .bind(now_iso())
-                .execute(&mut *stx)
-                .await?;
-                self.settle_idempotency_key_tx(&mut *stx, op_id, 200, &result)
-                    .await?;
-                stx.commit().await?;
+                if idempotency_key.is_some() {
+                    let mut tx = self.db.begin_write().await?;
+                    self.settle_idempotency_key_tx(&mut *tx, op_id, 200, &result)
+                        .await?;
+                    tx.commit().await?;
+                }
                 let _ = self.sync_remote_thread(&tref).await;
                 Ok(result)
             }
-            Ok(receipt) if receipt.payload.status == "pending" => {
+            Ok(Some(receipt)) if receipt.payload.status == "pending" => {
                 self.notify_outbox();
                 Ok(pending_result)
             }
-            Ok(receipt) => {
+            Ok(Some(receipt)) => {
                 let err_msg = receipt.payload.result.to_string();
-                let rej_resp = json!({
-                    "threadId": local_id,
-                    "homeSite": tref.home_site,
-                    "operationId": op_id,
-                    "status": "rejected",
-                    "error": err_msg,
-                });
-                let mut stx = self.db.begin_write().await?;
-                sqlx::query(
-                    "UPDATE peer_outbox SET status = 'failed_permanent', receipt_json = $3, last_error = $4, updated_at = $5
-                     WHERE site_id = $1 AND operation_id = $2",
-                )
-                .bind(self.site_id())
-                .bind(op_id.hyphenated().to_string())
-                .bind(to_json(&receipt)?)
-                .bind(&err_msg)
-                .bind(dt_to_ms(Utc::now()))
-                .execute(&mut *stx)
-                .await?;
-                sqlx::query(
-                    "UPDATE thread_pending_submissions SET status = 'rejected', error_message = $2, updated_at = $3
-                     WHERE operation_id = $1",
-                )
-                .bind(op_id.hyphenated().to_string())
-                .bind(&err_msg)
-                .bind(now_iso())
-                .execute(&mut *stx)
-                .await?;
-                self.settle_idempotency_key_tx(&mut *stx, op_id, 409, &rej_resp)
-                    .await?;
-                stx.commit().await?;
                 Err(FedError::conflict(format!(
                     "Home rejected submission: {err_msg}"
                 )))
             }
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 self.notify_outbox();
                 Ok(pending_result)
             }
@@ -5298,7 +5263,7 @@ impl FederationEngine {
         };
 
         // Serialize concurrent decisions/retries for the same request outside the DB write lock (R13).
-        let spawn_lock = self.workspace_lock(&format!("spawn:{tref}:{request_id}"));
+        let spawn_lock = self.spawn_lock(&format!("spawn:{tref}:{request_id}"));
         let _spawn_guard = spawn_lock.lock().await;
 
         let mut tx = self.db.begin_write().await?;
@@ -6186,7 +6151,9 @@ impl FederationEngine {
             "viewer": actor.address.as_canonical(),
             "isSiteAdmin": is_admin,
             "peeringEnabled": self.config.spiffe_svid.is_some(),
-            "previewsConfigured": self.previews.is_some(),
+            "previewsConfigured": self.config.previews_configured_hint,
+            "workspaceOrigin": self.effective_workspace_origin(),
+            "shareOrigin": self.effective_share_origin(),
             "me": {
                 "address": actor.address.as_canonical(),
                 "name": actor.address.short_name(),

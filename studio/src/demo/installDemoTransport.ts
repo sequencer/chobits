@@ -67,19 +67,38 @@ export function installDemoTransport(
     if (init?.signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
     const method = init?.method ?? (typeof input === 'object' && !(input instanceof URL) && 'method' in input ? input.method : 'GET');
     let parsedBody: unknown;
-    if (typeof init?.body === 'string' && init.body.trim()) {
-      try { parsedBody = JSON.parse(init.body); } catch { parsedBody = init.body; }
-    } else if (init?.body instanceof Blob) parsedBody = init.body;
+    const reqHeaders = new Headers(
+      init?.headers ?? (typeof input === 'object' && !(input instanceof URL) && 'headers' in input ? input.headers : undefined),
+    );
+    const reqContentType = (reqHeaders.get('Content-Type') ?? '').toLowerCase();
+    if (init?.body instanceof Blob || init?.body instanceof ArrayBuffer || ArrayBuffer.isView(init?.body)) {
+      parsedBody = init.body;
+    } else if (typeof init?.body === 'string') {
+      if (reqContentType.includes('application/octet-stream')) {
+        parsedBody = init.body;
+      } else if (init.body.trim()) {
+        try { parsedBody = JSON.parse(init.body); } catch { parsedBody = init.body; }
+      }
+    }
     if (latencyMs > 0) {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(resolve, latencyMs);
         init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('The operation was aborted.', 'AbortError')); }, { once: true });
       });
     }
-    const { status, body } = await server.handleRequest(method, rawUrl, parsedBody, new Headers(init?.headers));
-    return status === 204 || body === undefined
-      ? new Response(null, { status })
-      : new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    const res = await server.handleRequest(method, rawUrl, parsedBody, reqHeaders);
+    const responseHeaders = new Headers(res.headers);
+    if (res.rawBody !== undefined) {
+      const responseBody = res.rawBody instanceof Uint8Array
+        ? new Uint8Array(res.rawBody)
+        : res.rawBody;
+      return new Response(responseBody, { status: res.status, headers: responseHeaders });
+    }
+    if (res.status === 204 || res.body === undefined) {
+      return new Response(null, { status: res.status, headers: responseHeaders });
+    }
+    if (!responseHeaders.has('Content-Type')) responseHeaders.set('Content-Type', 'application/json');
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: responseHeaders });
   }) as typeof fetch;
 
   class PatchedEventSource {

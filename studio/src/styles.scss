@@ -737,7 +737,13 @@ $proj-colors: (
     color $duration-fast-01 motion(standard, productive);
   > svg { flex-shrink: 0; }
   &:hover { background: var(--cds-layer-hover-01); border-color: var(--cds-border-strong-01); color: var(--cds-link-primary); }
+  &.is-remote {
+    cursor: default;
+    color: var(--cds-text-secondary);
+    &:hover { background: var(--cds-layer-01); border-color: var(--cds-border-subtle-01); color: var(--cds-text-secondary); }
+  }
 }
+.gl-att-chip-site { color: var(--cds-text-helper); font-size: 0.7rem; }
 
 // 7. Streamdown GFM Markdown Typography (IBM Plex + Carbon Tokens)
 .chobits-streamdown-root {

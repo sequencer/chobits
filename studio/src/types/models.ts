@@ -217,7 +217,7 @@ export interface Thread {
   runningAgents?: string[];
   postCount?: number;
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;
-  summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
+  summaryAgent: string | null; summaryAuthor?: string | null; summary: string; summaryUpdatedAt: string | null;
   summaryPostSeq?: number; summaryRevision?: number;
   participants: ParticipantSubscription[]; items: ThreadTimelineItem[];
   fuseDrafts?: ThreadFuseDraft[];
@@ -322,9 +322,13 @@ export interface ExecutionGatePolicy {
 export interface WorkspaceFile {
   path: string;
   content: string;
-  savedContent: string;
+  savedContent?: string;
   updatedAt: string;
   etag?: string;
+  sizeBytes?: number;
+  isBinary?: boolean;
+  tooLarge?: boolean;
+  contentLoaded?: boolean;
 }
 
 export interface WorkspaceGitLineStats {

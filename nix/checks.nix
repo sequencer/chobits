@@ -68,6 +68,8 @@
           pkgs.runCommand "chobits-site-package-minimal-check" { } ''
             set -euo pipefail
             test -x "${sitePkg}/bin/chobits"
+            test -x "${sitePkg}/bin/aigis"
+            test -x "${sitePkg}/bin/babylon"
             test -x "${sitePkg}/bin/chobits-directory"
             test -f "${sitePkg}/share/chobits/studio/index.html"
 

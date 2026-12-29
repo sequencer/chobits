@@ -234,13 +234,18 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         reasoning_effort="medium",
     )
 
-    # Upload a blob scoped to the thread and attach it to the triggering post.
+    # Upload a blob via separated Share Server (Studio grant -> shareOrigin) and verify core rejects /fed/v1/blobs.
     blob_bytes = b"v3 attachment payload\n"
     blob_sha = hashlib.sha256(blob_bytes).hexdigest()
+    st_core_human_post, _ = site.raw_api("POST", "/fed/v1/blobs?name=note.txt", {"raw": "rejected"})
+    assert st_core_human_post == 404, (
+        f"Expected core human listener to reject /fed/v1/blobs with 404, got {st_core_human_post}"
+    )
     uploaded = site.upload_blob("note.txt", blob_bytes, thread_id=thread_id, media_type="text/plain")
     assert uploaded["sha256"] == blob_sha
     assert uploaded["name"] == "note.txt"
-    assert uploaded["ref"].startswith(f"chobits-blob://sha256/{blob_sha}/")
+    assert uploaded["media_type"] == "text/plain"
+    assert uploaded["size_bytes"] == len(blob_bytes)
 
     posted = site.create_post(
         thread_id,
@@ -330,11 +335,53 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     agent_workers = site.worker_api("GET", "/fed/v1/agent/workers", token=agent_token)
     assert isinstance(agent_workers, list)
 
-    staged = site.upload_blob_agent(agent_token, "reply-note.txt", b"agent artifact", media_type="text/plain")
-    assert staged["ref"].startswith("chobits-blob://sha256/")
+    # Verify zero artifact bytes are accepted by core's /fed/v1/blobs routes on worker or human listeners.
+    st_core_worker_post, _ = site.worker_raw_api(
+        "POST",
+        "/fed/v1/blobs?name=direct-core.txt",
+        {"raw": "rejected"},
+        token=agent_token,
+    )
+    assert st_core_worker_post == 404, (
+        f"Expected core worker listener to reject POST /fed/v1/blobs with 404, got {st_core_worker_post}"
+    )
+    st_core_worker_get, _ = site.worker_raw_api("GET", f"/fed/v1/blobs/{blob_sha}", token=agent_token)
+    assert st_core_worker_get == 404, (
+        f"Expected core worker listener to reject GET /fed/v1/blobs/{{sha}} with 404, got {st_core_worker_get}"
+    )
+    st_core_human_get, _ = site.raw_api("GET", f"/fed/v1/blobs/{blob_sha}")
+    assert st_core_human_get == 404, (
+        f"Expected core human listener to reject GET /fed/v1/blobs/{{sha}} with 404, got {st_core_human_get}"
+    )
 
-    st_dl, dl_body = site.worker_raw_api("GET", f"/fed/v1/blobs/{blob_sha}", token=agent_token)
-    assert st_dl == 200 and dl_body == "v3 attachment payload\n"
+    # Verify Share Server rejects raw attempt agent_token (requires a core-issued transfer grant).
+    st_share_bad_tok, _ = site.share_raw_api("GET", f"/fed/v1/blobs/{blob_sha}", token=agent_token)
+    assert st_share_bad_tok in (401, 403), (
+        f"Expected Share Server to reject raw agent_token with 401/403, got {st_share_bad_tok}"
+    )
+
+    # Verify agent upload & download succeed via the separated Share Server using core-issued grants.
+    grant_check = site.request_agent_grant(
+        agent_token,
+        "share",
+        "GET",
+        f"/fed/v1/blobs/{blob_sha}",
+        query={},
+    )
+    grant_origin = str(grant_check.get("shareOrigin") or grant_check.get("origin") or "")
+    assert grant_origin.rstrip("/") == site.share_origin.rstrip("/")
+    assert grant_origin.rstrip("/") != site.worker_url.rstrip("/")
+
+    staged_bytes = b"agent artifact"
+    staged_sha = hashlib.sha256(staged_bytes).hexdigest()
+    staged = site.upload_blob_agent(agent_token, "reply-note.txt", staged_bytes, media_type="text/plain")
+    assert staged["sha256"] == staged_sha
+    assert staged["name"] == "reply-note.txt"
+    assert staged["media_type"] == "text/plain"
+    assert staged["size_bytes"] == len(staged_bytes)
+
+    st_dl, dl_bytes = site.download_blob_agent(agent_token, blob_sha)
+    assert st_dl == 200 and dl_bytes == b"v3 attachment payload\n"
 
     explicit_reply = site.worker_api(
         "POST",
@@ -342,7 +389,14 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         {
             "inReplyTo": trigger_seq,
             "body": "Explicit mid-turn reply",
-            "attachRefs": [staged["ref"]],
+            "attachments": [
+                {
+                    "name": staged["name"],
+                    "media_type": staged["media_type"],
+                    "size_bytes": staged["size_bytes"],
+                    "sha256": staged["sha256"],
+                }
+            ],
         },
         token=agent_token,
     )
@@ -424,16 +478,17 @@ def test_worker_agy_against_live_server(
         reasoning_effort="medium",
     )
 
-    # 1. Post mentioning @antigrav -> claims turn, promotes report.txt, and posts reply.
+    # 1. Post mentioning @antigrav -> claims turn, writes report.txt in workspace, and links it without implicit upload.
     site.create_post(thread_id, f"@{agent_addr} please run fake agy")
 
     th_after_1 = _wait_thread(
         site,
         thread_id,
-        "initial fake-agy reply with promoted report.txt attachment",
+        "initial fake-agy reply preserving file:///report.txt with zero implicit uploads",
         lambda th: any(
             "Fake agy reply on agy-sid-001" in p.get("body", "")
-            and len(p.get("attachments") or []) > 0
+            and "file:///report.txt" in p.get("body", "")
+            and len(p.get("attachments") or []) == 0
             for p in th["posts"]
         ),
     )
@@ -661,16 +716,17 @@ def test_worker_omp_against_live_server(
         {"summaryAgent": agent_addr},
     )
 
-    # 1. Initial turn creates omp-report.txt and attaches it to the reply.
+    # 1. Initial turn creates omp-report.txt in workspace and links it without implicit upload.
     site.create_post(thread_id, f"@{agent_addr} run turn 1")
 
     th_after_1 = _wait_thread(
         site,
         thread_id,
-        "omp turn 1 reply with promoted attachment",
+        "omp turn 1 reply preserving file:///omp-report.txt with zero implicit uploads",
         lambda th: any(
             "OMP reply on omp-sess-001" in p.get("body", "")
-            and len(p.get("attachments") or []) > 0
+            and "file:///omp-report.txt" in p.get("body", "")
+            and len(p.get("attachments") or []) == 0
             for p in th["posts"]
         ),
     )
@@ -1040,10 +1096,11 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     _wait_thread(
         site,
         thread_id,
-        "initial fake-claude reply with slot tag and promoted claude-report.txt",
+        "initial fake-claude reply with slot tag preserving file:///claude-report.txt with zero implicit uploads",
         lambda th: any(
             f"Fake claude reply on claude-sid-001 slot={slot_id}" in p.get("body", "")
-            and len(p.get("attachments") or []) > 0
+            and "file:///claude-report.txt" in p.get("body", "")
+            and len(p.get("attachments") or []) == 0
             for p in th["posts"]
         ),
     )

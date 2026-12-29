@@ -91,9 +91,9 @@ async fn spawn_local_site(
         .worker_token(Some("worker-secret-token".into()))
         .build();
     mutate(&mut cfg);
-    let engine = FederationEngine::open(cfg).await.unwrap();
+    let engine = common::services::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = chobits::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::fixtures::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -265,6 +265,7 @@ async fn spawn_federation_site_split(
     let mut cfg = SiteConfig::builder()
         .site_id(site_id)
         .endpoint(peer_url.clone())
+        .share_peer_origin(Some(peer_url.clone()))
         .database_url(dir.db_path(site_id))
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
@@ -279,10 +280,10 @@ async fn spawn_federation_site_split(
         .build();
     mutate(&mut cfg);
 
-    let engine = FederationEngine::open(cfg).await.unwrap();
+    let engine = common::services::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let local_app = chobits::federation::http::routes(engine.clone());
-    let peer_app = chobits::federation::http::peer_routes(engine.clone());
+    let local_app = chobits::federation::http::fixtures::routes(engine.clone());
+    let peer_app = chobits::federation::http::fixtures::peer_routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(local_listener, local_app).await;
     }));
@@ -395,6 +396,37 @@ async fn pair_spiffe_sites(
                 .any(|p| p.site_id == a.site_id())
     })
     .await;
+    assert_eq!(
+        a.peer_share_origin(b.site_id()).await.unwrap(),
+        b.config.share_peer_origin
+    );
+    assert_eq!(
+        b.peer_share_origin(a.site_id()).await.unwrap(),
+        a.config.share_peer_origin
+    );
+}
+
+#[tokio::test]
+async fn only_authenticated_pairing_updates_the_pinned_share_origin() {
+    let dir = EphemeralDir::start();
+    let (a, _, _, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
+    let (b, _, url, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&a, &b, &url).await;
+
+    let mut unsigned = b.local_site_entry();
+    unsigned.features.share_origin = Some("https://other.example".into());
+    a.upsert_directory_site(&unsigned).await.unwrap();
+    assert_eq!(a.peer_share_origin(b.site_id()).await.unwrap(), Some(url.clone()));
+
+    abort_all(hb);
+    b.db.pool().close().await;
+    drop(b);
+    let (b, _, new_url, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
+    let refreshed = a.initiate_peer_pairing(&new_url).await.unwrap();
+    assert_eq!(refreshed.status, "approved");
+    assert_eq!(a.peer_share_origin(b.site_id()).await.unwrap(), Some(new_url));
+    abort_all(ha);
+    abort_all(hb);
 }
 
 async fn spiffe_client_for(engine: &FederationEngine, target_site: &str) -> reqwest::Client {
@@ -434,7 +466,11 @@ async fn get_membership_id(engine: &FederationEngine, tref: &ThreadRef, actor: &
 
 async fn seed_host_blob(engine: &FederationEngine, name: &str, media_type: &str, bytes: &[u8]) -> AttachmentManifest {
     let sha = sha256_hex(bytes);
-    engine.blobs.put_verified(&sha, bytes).await.unwrap();
+    engine
+        .share
+        .put_verified_bytes(sha.clone(), bytes.to_vec())
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes)
          VALUES ($1, $2, $3, $4)",
@@ -539,7 +575,7 @@ async fn e2e_legacy_db_refused_without_mutation() {
         .unwrap();
         pool.close().await;
     }
-    let err = match FederationEngine::open(
+    let err = match common::services::open(
         SiteConfig::builder()
             .site_id("refuse-legacy")
             .endpoint("http://127.0.0.1:8787")
@@ -2567,12 +2603,16 @@ async fn e2e_interrupted_artifact_transfer_retry_and_offline_uploader() {
         .await
         .unwrap();
     assert_eq!(ok_res["seq"].as_i64(), Some(2));
-    assert!(home.blobs.exists(&sha).await.unwrap());
+    assert!(home.share.exists(sha.clone()).await.unwrap());
 
     // 10c. Take uploader offline completely and retrieve committed bytes from home.
     abort_all(hu);
     drop(uploader);
-    let fetched = home.blobs.get_verified(&sha).await.unwrap().unwrap();
+    let mut stream = home.share.open_stream(sha.clone(), None).await.unwrap();
+    let mut fetched = Vec::new();
+    while let Some(chunk) = stream.rx.recv().await {
+        fetched.extend_from_slice(&chunk.unwrap());
+    }
     assert_eq!(fetched.as_slice(), bytes);
 
     // Verify home post #2 retains the manifest referencing `sha`.
@@ -2605,7 +2645,7 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
             .build()
     };
 
-    let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    let eng = common::services::open(mk_cfg()).await.unwrap();
     poll_idle_worker(&eng, "codex").await;
     let alice = eng.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
     let bob = eng.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
@@ -2669,7 +2709,7 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
         .unwrap();
     // A server restart cannot revoke a live independent worker's unstarted claim.
     drop(eng);
-    let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    let eng = common::services::open(mk_cfg()).await.unwrap();
     let catalog = eng.build_local_worker_catalog(None).await.unwrap();
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].harness, "codex");
@@ -2699,7 +2739,7 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
         .unwrap();
     // A running attempt must also keep the same owner and checkpoint sequence.
     drop(eng);
-    let eng = FederationEngine::open(mk_cfg()).await.unwrap();
+    let eng = common::services::open(mk_cfg()).await.unwrap();
     assert_eq!(eng.claim_turn(competitor).await.unwrap_err().status_code(), 409);
     let cp_done = CheckpointRequest::Completed {
         checkpoint_seq: 1,
@@ -2897,7 +2937,7 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
     let hold_hash = holds_before[0].authorized_input_hash.clone();
     drop(eng);
 
-    let eng2 = FederationEngine::open(mk_cfg()).await.unwrap();
+    let eng2 = common::services::open(mk_cfg()).await.unwrap();
     let holds_after = eng2.list_execution_holds(&alice, Some("pending")).await.unwrap();
     assert_eq!(holds_after.len(), 1);
     assert_eq!(holds_after[0].id, hold_id);
@@ -3120,7 +3160,7 @@ async fn e2e_non_wal_legacy_db_bytes_unchanged() {
         .state_dir(Some(dir.path().join("legacy-state")))
         .worker_token(Some("tok".into()))
         .build();
-    let err = FederationEngine::open(cfg).await.err().expect("must refuse legacy DB");
+    let err = common::services::open(cfg).await.err().expect("must refuse legacy DB");
     let msg = err.to_string();
     assert!(msg.contains("legacy") || msg.contains("incompatible") || msg.contains("v3"), "{msg}");
 
@@ -4088,5 +4128,655 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
     }
 
     abort_all(hh);
+    abort_all(hr);
+}
+
+// ============================================================================
+// Peer recovery and ordering (`docs/server-spec.md` §4.4):
+// - Pending peer submission across Share Server outage, restart, expired
+//   blob_transfer_grants renewal, and membership revocation.
+// - Per-stream (destination_site, ThreadRef) outbox FIFO with independent
+//   streams continuing while a pending head blocks later ops on its stream.
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
+    use chobits::federation::service_boundaries::UnavailableShareService;
+
+    let dir = EphemeralDir::start();
+    let (home, _home_local, home_peer, hh) =
+        spawn_federation_site_split("home", &dir, 61, None, |_| {}).await;
+    let (remote, _remote_local, remote_peer, hr) =
+        spawn_federation_site_split("remote", &dir, 62, None, |_| {}).await;
+    pair_spiffe_sites(&home, &remote, &remote_peer).await;
+    let _ = &home_peer;
+
+    let alice = home
+        .ensure_human_user("iss", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = remote
+        .ensure_human_user("iss", "bob", "bob", "Bob")
+        .await
+        .unwrap();
+
+    let th = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Pending blob recovery".into(),
+                body: Some("Initial".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+    let (_inv_id, remote_id) =
+        invite_and_accept_remote(&home, &alice, &tid, &remote, &bob, "talk").await;
+
+    // Seed blob on remote ONLY (not on home yet), and stage it for bob.
+    let payload_bytes = b"pending-peer-transfer-bytes-across-outage".to_vec();
+    let sha = sha256_hex(&payload_bytes);
+    remote
+        .share
+        .put_verified_bytes(sha.clone(), payload_bytes.clone())
+        .await
+        .unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes) VALUES ('remote', $1, 'text/plain', $2)",
+    )
+    .bind(&sha)
+    .bind(payload_bytes.len() as i64)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, created_at, staged_at)
+         VALUES ('st-pending-1', 'remote', 'home', $1, $2, $3, 'patch.txt', 'text/plain', $4, NULL, $5, $5)",
+    )
+    .bind(&tid)
+    .bind(bob.address.as_canonical())
+    .bind(&sha)
+    .bind(payload_bytes.len() as i64)
+    .bind(now_ms)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+
+    // Bring home down and reopen home with an UnavailableShareService so home defers the peer submission as `pending`!
+    for h in hh {
+        h.abort();
+        let _ = h.await;
+    }
+    let mut home_cfg = (*home.config).clone();
+    let home_ws = home.workspace.clone();
+    home.db.pool().close().await;
+    drop(home);
+
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_home_peer = format!("https://{}", peer_listener.local_addr().unwrap());
+    home_cfg.endpoint = new_home_peer.clone();
+    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+        .bind(&new_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE peer_requests SET peer_endpoint = $1 WHERE site_id = 'remote' AND peer_site_id = 'home'")
+        .bind(&new_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+
+    let home_degraded = FederationEngine::open_with_services(
+        home_cfg.clone(),
+        home_ws.clone(),
+        Arc::new(UnavailableShareService),
+    )
+    .await
+    .unwrap();
+    let home_svid = home_cfg.spiffe_svid.clone().unwrap();
+    let degraded_handle = tokio::spawn({
+        let app = chobits::federation::http::fixtures::peer_routes(home_degraded.clone());
+        async move {
+            let _ = chobits::spiffe::serve_axum_with_spiffe_mtls(
+                peer_listener,
+                app,
+                home_svid,
+                vec!["chobits.test".into()],
+                false,
+            )
+            .await;
+        }
+    });
+
+    // Submit post from remote with attachment while home's Share Server is unavailable -> returns `pending`!
+    let att = AttachmentManifest {
+        name: "patch.txt".into(),
+        media_type: "text/plain".into(),
+        size_bytes: payload_bytes.len() as u64,
+        sha256: sha.clone(),
+        format: None,
+        file_count: None,
+        base_commit: None,
+    };
+    let submit_res = remote
+        .submit_studio_post(
+            &bob,
+            &remote_id,
+            SubmitPostReq {
+                text: Some("Pending attachment post".into()),
+                attachments: vec![chobits::federation::studio_store::AttachmentInput::Manifest(att)],
+                ..Default::default()
+            },
+            Some("pending-att-idem"),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(submit_res["status"].as_str(), Some("pending"));
+    let op_id = submit_res["operationId"].as_str().unwrap().to_owned();
+
+    // Home persisted `pending` peer receipt + `pending_op_json` + `blob_pending_holds`, and did NOT commit post #2 yet.
+    wait_until(Duration::from_secs(3), || async {
+        let st: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM peer_operations WHERE site_id = 'home' AND origin_site = 'remote' AND operation_id = $1",
+        )
+        .bind(&op_id)
+        .fetch_optional(home_degraded.db.pool())
+        .await
+        .unwrap();
+        st.as_deref() == Some("pending")
+    })
+    .await;
+    let hold_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM blob_pending_holds WHERE site_id = 'home' AND operation_id = $1 AND sha256 = $2)",
+    )
+    .bind(&op_id)
+    .bind(&sha)
+    .fetch_one(home_degraded.db.pool())
+    .await
+    .unwrap();
+    assert!(hold_exists, "home must retain blob_pending_holds while peer op is pending");
+
+    // Force-expire the `blob_transfer_grants` row on remote to verify renewal during active pending transfer!
+    sqlx::query("UPDATE blob_transfer_grants SET expires_at = 1 WHERE site_id = 'remote' AND sha256 = $1")
+        .bind(&sha)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+
+    // Restart home with a healthy Share Server on a fresh listener -> background resume fetches bytes (renewing expired grant) and commits!
+    degraded_handle.abort();
+    let _ = degraded_handle.await;
+    home_degraded.db.pool().close().await;
+    drop(home_degraded);
+
+    let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rec_home_peer = format!("https://{}", rec_listener.local_addr().unwrap());
+    home_cfg.endpoint = rec_home_peer.clone();
+    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+        .bind(&rec_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE peer_requests SET peer_endpoint = $1 WHERE site_id = 'remote' AND peer_site_id = 'home'")
+        .bind(&rec_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+
+    let home_recovered = common::services::open(home_cfg.clone()).await.unwrap();
+    let rec_svid = home_cfg.spiffe_svid.clone().unwrap();
+    let mut rec_handles = home_recovered.spawn_background_tasks();
+    rec_handles.push(tokio::spawn({
+        let app = chobits::federation::http::fixtures::peer_routes(home_recovered.clone());
+        async move {
+            let _ = chobits::spiffe::serve_axum_with_spiffe_mtls(
+                rec_listener,
+                app,
+                rec_svid,
+                vec!["chobits.test".into()],
+                false,
+            )
+            .await;
+        }
+    }));
+
+    // Trigger pending resume & outbox settle.
+    home_recovered.resume_pending_peer_submissions().await.unwrap();
+    wait_until(Duration::from_secs(5), || async {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_posts WHERE site_id = 'home' AND home_site = 'home' AND thread_id = $1",
+        )
+        .bind(&tid)
+        .fetch_one(home_recovered.db.pool())
+        .await
+        .unwrap();
+        count == 2
+    })
+    .await;
+
+    assert!(home_recovered.share.exists(sha.clone()).await.unwrap());
+    let hold_after: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM blob_pending_holds WHERE site_id = 'home' AND operation_id = $1)",
+    )
+    .bind(&op_id)
+    .fetch_one(home_recovered.db.pool())
+    .await
+    .unwrap();
+    assert!(!hold_after, "pending hold must be released upon commit");
+
+    // Also verify membership revocation rejects an unresolved pending submission without committing a post!
+    let rev_bytes = b"revoked-member-pending-bytes".to_vec();
+    let rev_sha = sha256_hex(&rev_bytes);
+    remote
+        .share
+        .put_verified_bytes(rev_sha.clone(), rev_bytes.clone())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes) VALUES ('remote', $1, 'text/plain', $2)",
+    )
+    .bind(&rev_sha)
+    .bind(rev_bytes.len() as i64)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, created_at, staged_at)
+         VALUES ('st-pending-rev', 'remote', 'home', $1, $2, $3, 'rev.txt', 'text/plain', $4, NULL, $5, $5)",
+    )
+    .bind(&tid)
+    .bind(bob.address.as_canonical())
+    .bind(&rev_sha)
+    .bind(rev_bytes.len() as i64)
+    .bind(now_ms)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+
+    // Pause home with UnavailableShareService again, submit a pending op, then revoke bob's membership before resuming!
+    for h in rec_handles {
+        h.abort();
+        let _ = h.await;
+    }
+    let home_ws2 = home_recovered.workspace.clone();
+    home_recovered.db.pool().close().await;
+    drop(home_recovered);
+    let rev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rev_home_peer = format!("https://{}", rev_listener.local_addr().unwrap());
+    home_cfg.endpoint = rev_home_peer.clone();
+    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+        .bind(&rev_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE peer_requests SET peer_endpoint = $1 WHERE site_id = 'remote' AND peer_site_id = 'home'")
+        .bind(&rev_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    let home_rev_deg = FederationEngine::open_with_services(
+        home_cfg.clone(),
+        home_ws2,
+        Arc::new(UnavailableShareService),
+    )
+    .await
+    .unwrap();
+    let rev_svid = home_cfg.spiffe_svid.clone().unwrap();
+    let rev_deg_handle = tokio::spawn({
+        let app = chobits::federation::http::fixtures::peer_routes(home_rev_deg.clone());
+        async move {
+            let _ = chobits::spiffe::serve_axum_with_spiffe_mtls(
+                rev_listener,
+                app,
+                rev_svid,
+                vec!["chobits.test".into()],
+                false,
+            )
+            .await;
+        }
+    });
+
+    let rev_submit = remote
+        .submit_studio_post(
+            &bob,
+            &remote_id,
+            SubmitPostReq {
+                text: Some("Should fail after revocation".into()),
+                attachments: vec![chobits::federation::studio_store::AttachmentInput::Manifest(
+                    AttachmentManifest {
+                        name: "rev.txt".into(),
+                        media_type: "text/plain".into(),
+                        size_bytes: rev_bytes.len() as u64,
+                        sha256: rev_sha.clone(),
+                        format: None,
+                        file_count: None,
+                        base_commit: None,
+                    },
+                )],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_submit["status"].as_str(), Some("pending"));
+    let rev_op_id = rev_submit["operationId"].as_str().unwrap().to_owned();
+    wait_until(Duration::from_secs(3), || async {
+        let st: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM peer_operations WHERE site_id = 'home' AND origin_site = 'remote' AND operation_id = $1",
+        )
+        .bind(&rev_op_id)
+        .fetch_optional(home_rev_deg.db.pool())
+        .await
+        .unwrap();
+        st.as_deref() == Some("pending")
+    })
+    .await;
+
+    // Revoke bob's membership on home while `rev_op_id` is still pending, then recover Share Server & resume.
+    sqlx::query(
+        "UPDATE thread_memberships SET active = 0 WHERE site_id = 'home' AND home_site = 'home' AND thread_id = $1 AND LOWER(member_address) = LOWER($2)",
+    )
+    .bind(&tid)
+    .bind(bob.address.as_canonical())
+    .execute(home_rev_deg.db.pool())
+    .await
+    .unwrap();
+    rev_deg_handle.abort();
+    let _ = rev_deg_handle.await;
+    home_rev_deg.db.pool().close().await;
+    drop(home_rev_deg);
+
+    let home_final = common::services::open(home_cfg).await.unwrap();
+    home_final.resume_pending_peer_submissions().await.unwrap();
+    let rev_status: String = sqlx::query_scalar(
+        "SELECT status FROM peer_operations WHERE site_id = 'home' AND origin_site = 'remote' AND operation_id = $1",
+    )
+    .bind(&rev_op_id)
+    .fetch_one(home_final.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(rev_status, "rejected", "revoked member pending op must reject cleanly");
+    let post_count_final: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_posts WHERE site_id = 'home' AND home_site = 'home' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(home_final.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(post_count_final, 2, "revoked member pending op must not commit a post");
+
+    abort_all(hr);
+}
+
+#[tokio::test]
+async fn e2e_per_stream_outbox_fifo_head_of_line_blocking_and_stream_independence() {
+    use chobits::federation::service_boundaries::UnavailableShareService;
+
+    let dir = EphemeralDir::start();
+    let (home, _home_local, home_peer, hh) =
+        spawn_federation_site_split("home", &dir, 63, None, |_| {}).await;
+    let (remote, _remote_local, remote_peer, hr) =
+        spawn_federation_site_split("remote", &dir, 64, None, |_| {}).await;
+    pair_spiffe_sites(&home, &remote, &remote_peer).await;
+
+    let alice = home
+        .ensure_human_user("iss", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = remote
+        .ensure_human_user("iss", "bob", "bob", "Bob")
+        .await
+        .unwrap();
+
+    // Create two threads: stream A and stream B.
+    let th_a = home
+        .create_studio_thread(&alice, CreateThreadReq { title: "Stream A".into(), body: Some("A0".into()), ..Default::default() })
+        .await
+        .unwrap();
+    let tid_a = th_a["id"].as_str().unwrap().to_owned();
+    let (_, remote_a) =
+        invite_and_accept_remote(&home, &alice, &tid_a, &remote, &bob, "talk").await;
+
+    let th_b = home
+        .create_studio_thread(&alice, CreateThreadReq { title: "Stream B".into(), body: Some("B0".into()), ..Default::default() })
+        .await
+        .unwrap();
+    let tid_b = th_b["id"].as_str().unwrap().to_owned();
+    let (_, remote_b) =
+        invite_and_accept_remote(&home, &alice, &tid_b, &remote, &bob, "talk").await;
+
+    // Stage an attachment on remote for stream A's first post (`A1`).
+    let a1_bytes = b"fifo-head-attachment".to_vec();
+    let a1_sha = sha256_hex(&a1_bytes);
+    remote
+        .share
+        .put_verified_bytes(a1_sha.clone(), a1_bytes.clone())
+        .await
+        .unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT OR IGNORE INTO blobs (site_id, sha256, media_type, size_bytes) VALUES ('remote', $1, 'text/plain', $2)",
+    )
+    .bind(&a1_sha)
+    .bind(a1_bytes.len() as i64)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes, format, created_at, staged_at)
+         VALUES ('st-fifo-a1', 'remote', 'home', $1, $2, $3, 'a1.txt', 'text/plain', $4, NULL, $5, $5)",
+    )
+    .bind(&tid_a)
+    .bind(bob.address.as_canonical())
+    .bind(&a1_sha)
+    .bind(a1_bytes.len() as i64)
+    .bind(now_ms)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+
+    // Restart home with UnavailableShareService so `A1` (with attachment) stays `pending`, while text posts work!
+    for h in hh {
+        h.abort();
+        let _ = h.await;
+    }
+    let _ = &home_peer;
+    let mut home_cfg = (*home.config).clone();
+    let home_ws = home.workspace.clone();
+    home.db.pool().close().await;
+    drop(home);
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let deg_home_peer = format!("https://{}", peer_listener.local_addr().unwrap());
+    home_cfg.endpoint = deg_home_peer.clone();
+    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+        .bind(&deg_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE peer_requests SET peer_endpoint = $1 WHERE site_id = 'remote' AND peer_site_id = 'home'")
+        .bind(&deg_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    let home_degraded = FederationEngine::open_with_services(
+        home_cfg.clone(),
+        home_ws.clone(),
+        Arc::new(UnavailableShareService),
+    )
+    .await
+    .unwrap();
+    let home_svid = home_cfg.spiffe_svid.clone().unwrap();
+    let degraded_handle = tokio::spawn({
+        let app = chobits::federation::http::fixtures::peer_routes(home_degraded.clone());
+        async move {
+            let _ = chobits::spiffe::serve_axum_with_spiffe_mtls(
+                peer_listener,
+                app,
+                home_svid,
+                vec!["chobits.test".into()],
+                false,
+            )
+            .await;
+        }
+    });
+
+    // Submit A1 (pending due to Share outage), then A2 (text-only on SAME stream A), then B1 (text-only on stream B).
+    let a1_res = remote
+        .submit_studio_post(
+            &bob,
+            &remote_a,
+            SubmitPostReq {
+                text: Some("A1-with-blob".into()),
+                attachments: vec![chobits::federation::studio_store::AttachmentInput::Manifest(
+                    AttachmentManifest {
+                        name: "a1.txt".into(),
+                        media_type: "text/plain".into(),
+                        size_bytes: a1_bytes.len() as u64,
+                        sha256: a1_sha.clone(),
+                        format: None,
+                        file_count: None,
+                        base_commit: None,
+                    },
+                )],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(a1_res["status"].as_str(), Some("pending"));
+
+    // Push A1's retry time far into the future to verify A2 STILL cannot overtake A1 in outbox polling!
+    sqlx::query(
+        "UPDATE peer_outbox SET next_attempt_at = $1 WHERE site_id = 'remote' AND thread_id = $2",
+    )
+    .bind(now_ms + 300_000)
+    .bind(&tid_a)
+    .execute(remote.db.pool())
+    .await
+    .unwrap();
+
+    // Submit A2 (text-only on stream A): MUST stay pending behind A1 (must NOT commit before A1!).
+    let a2_res = remote
+        .submit_studio_post(
+            &bob,
+            &remote_a,
+            SubmitPostReq {
+                text: Some("A2-text-must-wait".into()),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(a2_res["status"].as_str(), Some("pending"), "A2 must not bypass pending A1");
+
+    // Submit B1 (text-only on independent stream B): MUST commit immediately without being blocked by stream A!
+    let b1_res = remote
+        .submit_studio_post(
+            &bob,
+            &remote_b,
+            SubmitPostReq {
+                text: Some("B1-independent".into()),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(b1_res["status"].as_str(), Some("committed"));
+    assert_eq!(b1_res["seq"].as_i64(), Some(2));
+
+    // Pump outbox on remote and confirm stream A still has only root post A0 (A2 did NOT overtake A1).
+    let _ = remote.flush_outbox_once().await;
+    let a_posts: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM thread_posts WHERE site_id = 'home' AND thread_id = $1 ORDER BY seq ASC",
+    )
+    .bind(&tid_a)
+    .fetch_all(home_degraded.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(a_posts, vec!["A0".to_owned()]);
+
+    // Restore home's Share Server on a fresh listener and reset A1's retry timer -> A1 commits FIRST, then A2 commits SECOND in exact FIFO order!
+    degraded_handle.abort();
+    let _ = degraded_handle.await;
+    home_degraded.db.pool().close().await;
+    drop(home_degraded);
+    let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rec_home_peer = format!("https://{}", rec_listener.local_addr().unwrap());
+    home_cfg.endpoint = rec_home_peer.clone();
+    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+        .bind(&rec_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE peer_requests SET peer_endpoint = $1 WHERE site_id = 'remote' AND peer_site_id = 'home'")
+        .bind(&rec_home_peer)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    let home_ok = common::services::open(home_cfg.clone()).await.unwrap();
+    let rec_svid = home_cfg.spiffe_svid.clone().unwrap();
+    let mut rec_handles = home_ok.spawn_background_tasks();
+    rec_handles.push(tokio::spawn({
+        let app = chobits::federation::http::fixtures::peer_routes(home_ok.clone());
+        async move {
+            let _ = chobits::spiffe::serve_axum_with_spiffe_mtls(
+                rec_listener,
+                app,
+                rec_svid,
+                vec!["chobits.test".into()],
+                false,
+            )
+            .await;
+        }
+    }));
+
+    sqlx::query("UPDATE peer_outbox SET next_attempt_at = 0 WHERE site_id = 'remote' AND thread_id = $1")
+        .bind(&tid_a)
+        .execute(remote.db.pool())
+        .await
+        .unwrap();
+    remote.notify_outbox();
+
+    wait_until(Duration::from_secs(5), || async {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_posts WHERE site_id = 'home' AND thread_id = $1",
+        )
+        .bind(&tid_a)
+        .fetch_one(home_ok.db.pool())
+        .await
+        .unwrap();
+        count == 3
+    })
+    .await;
+
+    let final_a_posts: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM thread_posts WHERE site_id = 'home' AND thread_id = $1 ORDER BY seq ASC",
+    )
+    .bind(&tid_a)
+    .fetch_all(home_ok.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        final_a_posts,
+        vec![
+            "A0".to_owned(),
+            "A1-with-blob".to_owned(),
+            "A2-text-must-wait".to_owned(),
+        ]
+    );
+
+    abort_all(rec_handles);
     abort_all(hr);
 }
