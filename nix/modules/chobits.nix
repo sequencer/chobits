@@ -998,6 +998,7 @@ in
               {
                 internal_listen_addr = lib.mkDefault "${formatHost cfg.share.internalListenAddress}:${toString cfg.share.internalPort}";
                 listen_addr = lib.mkDefault "${formatHost cfg.share.ingressListenAddress}:${toString cfg.share.ingressPort}";
+                allow_non_loopback = lib.mkDefault cfg.share.allowNonLoopbackIngress;
               }
               // lib.optionalAttrs (cfg.share.publicOrigin != null) {
                 public_origin = lib.mkDefault cfg.share.publicOrigin;
@@ -1013,6 +1014,7 @@ in
                 {
                   internal_listen_addr = "${formatHost cfg.workspace.internalListenAddress}:${toString cfg.workspace.internalPort}";
                   listen_addr = "${formatHost cfg.workspace.ingressListenAddress}:${toString cfg.workspace.ingressPort}";
+                  allow_non_loopback = cfg.workspace.allowNonLoopbackIngress;
                 }
                 // lib.optionalAttrs (cfg.workspace.publicOrigin != null) {
                   public_origin = cfg.workspace.publicOrigin;
