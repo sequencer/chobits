@@ -16,9 +16,9 @@ export function projectThreadUrl(thread: Thread, seq?: number) {
   });
 }
 
-export function projectWikiUrl(projectId: string) {
+export function projectWikiUrl(projectId: string, wikiSlug: string | null = null) {
   return buildStudioUrl({
-    centerView: 'project-wiki', projectId, wikiSlug: null, threadId: null,
+    centerView: 'project-wiki', projectId, wikiSlug, threadId: null,
     rightPanelOpen: true, rightPanelMode: 'info', fileBrowserOpen: false,
   });
 }

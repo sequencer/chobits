@@ -1,0 +1,83 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+.cb-project-knowledge {
+  container-type: inline-size;
+  min-inline-size: 0;
+  padding: $spacing-05;
+  background: var(--cds-layer-01);
+  color: var(--cds-text-primary);
+  overflow-wrap: anywhere;
+
+  h2 { @include type.type-style('heading-compact-02'); }
+  h3, strong { @include type.type-style('heading-compact-01'); color: var(--cds-text-primary); }
+  p { @include type.type-style('body-01'); margin: 0; }
+  > * + * { margin-block-start: $spacing-04; }
+  .cds--link { max-inline-size: 100%; white-space: normal; }
+  .cb-knowledge-muted { color: var(--cds-text-secondary); }
+
+  .cb-knowledge-heading, .cb-knowledge-meta {
+    @include type.type-style('label-01');
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $spacing-02 $spacing-03;
+    color: var(--cds-text-secondary);
+  }
+
+  .cb-knowledge-heading {
+    justify-content: space-between;
+    h2 { color: var(--cds-text-primary); }
+  }
+
+  .cb-knowledge-excerpts, .cb-knowledge-resources {
+    display: grid;
+    gap: $spacing-05 $spacing-06;
+    grid-template-columns: minmax(0, 1fr);
+
+    @container (min-width: 40rem) {
+      &:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    article {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: $spacing-03;
+      p {
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .cds--link { margin-block-start: auto; }
+    }
+  }
+
+  ul {
+    margin: $spacing-02 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .cb-knowledge-page, .cb-knowledge-artifacts li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: $spacing-03;
+    padding-block: $spacing-03;
+    > svg { color: var(--cds-icon-secondary); }
+    + li { border-block-start: 1px solid var(--cds-border-subtle-01); }
+  }
+
+  .cb-knowledge-page {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    padding-block: $spacing-02;
+  }
+
+  .cb-knowledge-artifacts {
+    li > svg { margin-block-start: $spacing-01; }
+    li:last-child { padding-block-end: 0; }
+    .cb-knowledge-meta { margin-block-end: $spacing-02; }
+  }
+}
