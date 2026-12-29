@@ -1,6 +1,8 @@
-//! Chobits v3 agent CLI (`chobits-agent`) for reading threads, replying, requesting agents,
-//! uploading/downloading portable artifacts, inspecting blobs, and reading leased secrets
-//! via the worker-managed `CHOBITS_AGENT_URL` loopback bridge.
+//! Chobits v3 agent CLI (`erza`) — named after Erza Scarlet from *Fairy Tail*, whose Requip
+//! magic lets her swap armors and outfits at any time — equipping agents with commands for
+//! reading threads, replying, requesting agents, uploading/downloading portable artifacts,
+//! inspecting blobs, and reading leased secrets via the worker-managed `CHOBITS_AGENT_URL`
+//! loopback bridge.
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, Parser};
@@ -35,7 +37,7 @@ fn parse_non_empty_harness(raw: &str) -> std::result::Result<String, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
-    name = "chobits-agent",
+    name = "erza",
     version,
     about = "CLI for Chobits v3 threads, replies, agents, artifacts, and leased secrets"
 )]
@@ -220,7 +222,7 @@ fn usage_err(msg: impl Into<String>) -> anyhow::Error {
 }
 
 fn parse_args(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Command, clap::Error> {
-    let argv = std::iter::once(std::ffi::OsStr::new("chobits-agent"))
+    let argv = std::iter::once(std::ffi::OsStr::new("erza"))
         .chain(args.iter().map(AsRef::as_ref));
     Command::try_parse_from(argv)
 }
@@ -279,7 +281,7 @@ fn check_response_bytes(
             return Err(anyhow!(JsonBridgeError(err_json)));
         }
         if msg.is_empty() {
-            bail!("chobits-agent request failed with HTTP {}", status.as_u16());
+            bail!("erza request failed with HTTP {}", status.as_u16());
         }
         bail!("HTTP {}: {msg}", status.as_u16());
     }

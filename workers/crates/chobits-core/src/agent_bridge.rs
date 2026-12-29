@@ -1,4 +1,4 @@
-//! Per-child loopback HTTP bridge backing the `chobits-agent` v3 CLI.
+//! Per-child loopback HTTP bridge backing the `erza` v3 CLI.
 //!
 //! Each harness receives `CHOBITS_AGENT_URL_FILE` pointing at `<dir>/url` in a
 //! private `0700` directory. With `--fs-isolate` the directory is mounted read-only.
@@ -242,7 +242,7 @@ impl AgentBridgeServer {
             let rx_c = Arc::clone(&shared_rx);
             let inner_w = Arc::clone(&inner);
             let _ = thread::Builder::new()
-                .name(format!("chobits-agent-w{worker_idx}"))
+                .name(format!("erza-bridge-w{worker_idx}"))
                 .spawn(move || loop {
                     let stream = {
                         let guard = match rx_c.lock() {
@@ -262,7 +262,7 @@ impl AgentBridgeServer {
         }
         let inner_bg = Arc::clone(&inner);
         let handle = thread::Builder::new()
-            .name("chobits-agent-bridge".to_owned())
+            .name("erza-bridge".to_owned())
             .spawn(move || {
                 for incoming in listener.incoming() {
                     if inner_bg.stop.load(Ordering::Acquire) {
@@ -491,7 +491,7 @@ impl Drop for ActiveTurnGuard {
 }
 
 fn resolve_agent_cli_dir() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("CHOBITS_AGENT_BIN") {
+    if let Some(explicit) = std::env::var_os("ERZA_BIN") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
             return p.parent().map(Path::to_path_buf);
@@ -500,12 +500,12 @@ fn resolve_agent_cli_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        if parent.join("chobits-agent").is_file() {
+        if parent.join("erza").is_file() {
             return Some(parent.to_path_buf());
         }
         if parent.file_name().and_then(|s| s.to_str()) == Some("deps")
             && let Some(target_dir) = parent.parent()
-            && target_dir.join("chobits-agent").is_file()
+            && target_dir.join("erza").is_file()
         {
             return Some(target_dir.to_path_buf());
         }
@@ -2766,7 +2766,7 @@ fn handle_get_download(
         return BridgeResponse::err_json_or_text(
             403,
             "read_only_turn",
-            "Writing downloaded files to workspace is disabled for read-only turns (use `chobits-agent blob` to inspect)",
+            "Writing downloaded files to workspace is disabled for read-only turns (use `erza blob` to inspect)",
             as_json,
         );
     }

@@ -200,7 +200,7 @@ with `name`, `url` and optional `tool_timeout_secs`.
 The default Chobits permission ceiling is `workspace-write`. A harness limit
 can only lower `site.max_worker_permission`. The values `read-only`,
 `workspace-write` and `full-access` apply to claim authorization and agent
-commands. For example, a read-only agent cannot use `chobits-agent spawn`.
+commands. For example, a read-only agent cannot use `erza spawn`.
 These settings do not restrict the files a harness can change.
 
 **By default, harnesses run unattended with the worker account's access.**

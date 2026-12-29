@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/chobits-config",
     "crates/chobits-core",
-    "crates/chobits-agent",
+    "crates/erza",
     "crates/codex-chan",
     "crates/agy-chan",
     "crates/omp-chan",

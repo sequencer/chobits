@@ -27,6 +27,6 @@ buildEnv {
     inherit harnessPackages;
   };
   meta = chobits-workers.meta // {
-    description = "Chobits Rust worker adapters, chobits-agent, zstd, and default harness CLIs";
+    description = "Chobits Rust worker adapters, erza, zstd, and default harness CLIs";
   };
 }

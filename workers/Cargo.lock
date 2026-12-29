@@ -197,20 +197,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chobits-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chobits-core",
- "clap",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "url",
-]
-
-[[package]]
 name = "chobits-config"
 version = "0.1.0"
 dependencies = [
@@ -392,6 +378,20 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "erza"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chobits-core",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

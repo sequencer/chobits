@@ -95,7 +95,7 @@ EOF
     def agent_command(*args):
         # stdin belongs to the app-server protocol. An omitted spawn prompt
         # must see EOF instead of reading the harness's next RPC.
-        result = subprocess.run(["chobits-agent", *args], stdin=subprocess.DEVNULL,
+        result = subprocess.run(["erza", *args], stdin=subprocess.DEVNULL,
                                 text=True, capture_output=True, timeout=15)
         if result.returncode:
             raise RuntimeError(result.stderr or result.stdout)

@@ -4253,7 +4253,7 @@ impl FederationEngine {
         Ok(out)
     }
 
-    /// Resolve a live attempt bearer token for the `chobits-agent` bridge (Finding 8).
+    /// Resolve a live attempt bearer token for the `erza` bridge (Finding 8).
     pub async fn resolve_attempt_token(&self, bearer: &str) -> FedResult<AttemptTokenContext> {
         let token_hash = sha256_hex(bearer.trim().as_bytes());
         let now_ms = dt_to_ms(Utc::now());

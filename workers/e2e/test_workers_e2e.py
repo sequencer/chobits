@@ -16,7 +16,7 @@ import pytest
 
 from conftest import LiveSite, WORKERS_DIR, make_fake_cli, resolve_worker_command
 
-CHOBITS_AGENT_V3_COMMANDS = (
+ERZA_V3_COMMANDS = (
     "thread",
     "post",
     "reply",
@@ -30,10 +30,10 @@ CHOBITS_AGENT_V3_COMMANDS = (
 )
 
 
-def _resolve_chobits_agent_bin() -> Path | None:
+def _resolve_erza_bin() -> Path | None:
     bin_dir = os.environ.get("CHOBITS_WORKERS_BIN_DIR")
     if bin_dir:
-        candidate = Path(bin_dir) / "chobits-agent"
+        candidate = Path(bin_dir) / "erza"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     target_roots: list[Path] = []
@@ -43,10 +43,10 @@ def _resolve_chobits_agent_bin() -> Path | None:
     target_roots.append(WORKERS_DIR / "target")
     for root in target_roots:
         for profile in ("debug", "release"):
-            candidate = root / profile / "chobits-agent"
+            candidate = root / profile / "erza"
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
-    found = shutil.which("chobits-agent")
+    found = shutil.which("erza")
     return Path(found) if found else None
 
 
@@ -192,8 +192,8 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         st_worker, _ = site.worker_raw_api("GET", retired_path)
         assert st_worker == 404, f"Expected 404 for retired worker route {retired_path}, got {st_worker}"
 
-    # Verify chobits-agent exposes all 10 v3 CLI commands when built.
-    agent_bin = _resolve_chobits_agent_bin()
+    # Verify erza exposes all 10 v3 CLI commands when built.
+    agent_bin = _resolve_erza_bin()
     if agent_bin is not None:
         help_out = subprocess.run(
             [str(agent_bin), "--help"],
@@ -201,8 +201,8 @@ def test_v3_worker_claim_and_agent_bridge_contract(
             capture_output=True,
             text=True,
         ).stdout
-        for cmd in CHOBITS_AGENT_V3_COMMANDS:
-            assert cmd in help_out, f"Missing v3 command '{cmd}' in chobits-agent --help:\n{help_out}"
+        for cmd in ERZA_V3_COMMANDS:
+            assert cmd in help_out, f"Missing v3 command '{cmd}' in erza --help:\n{help_out}"
 
     created = site.create_thread("v3 claim contract", "Initial context post.")
     thread_id = created["id"]
@@ -319,7 +319,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert cp0["cancel_requested"] is False
     assert isinstance(cp0["steers"], list)
 
-    # Exercise attempt-scoped agent bridge routes backing chobits-agent CLI commands.
+    # Exercise attempt-scoped agent bridge routes backing erza CLI commands.
     agent_thread = site.worker_api("GET", "/fed/v1/agent/thread", token=agent_token)
     assert agent_thread["homeSite"] == site.site_id
     assert agent_thread["threadId"] == thread_id

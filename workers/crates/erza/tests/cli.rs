@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn agent(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_chobits-agent"))
+    Command::new(env!("CARGO_BIN_EXE_erza"))
         .args(args)
         .env_clear()
         .output()
@@ -40,7 +40,7 @@ fn help_and_version_print_once_without_a_bridge() {
         assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         let marker = if args == ["--version"] {
-            "chobits-agent"
+            "erza"
         } else {
             "Usage:"
         };

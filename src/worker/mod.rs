@@ -1487,9 +1487,9 @@ fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
 
 fn cli_hint_line(_thread_mode: bool, read_only: bool) -> &'static str {
     if read_only {
-        "CLI: chobits-agent (thread, post, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
+        "CLI: erza (thread, post, harnesses, spawn-status, blob, secret; run `erza --help`)"
     } else {
-        "CLI: chobits-agent (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `chobits-agent --help`)"
+        "CLI: erza (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `erza --help`)"
     }
 }
 
@@ -1631,11 +1631,11 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         if snap.omitted_thread_context_count > 0 {
             let hint = match snap.thread_context.first() {
                 Some(first) => format!(
-                    "<!-- {} older posts omitted; run: chobits-agent thread --before {} -->",
+                    "<!-- {} older posts omitted; run: erza thread --before {} -->",
                     snap.omitted_thread_context_count, first.seq
                 ),
                 None => format!(
-                    "<!-- {} older posts omitted; run: chobits-agent thread -->",
+                    "<!-- {} older posts omitted; run: erza thread -->",
                     snap.omitted_thread_context_count
                 ),
             };
@@ -1708,7 +1708,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         let mut s_lines = Vec::with_capacity(secret_names.len() + 2);
         s_lines.push("<secrets>".to_owned());
         for name in &secret_names {
-            s_lines.push(format!("- ${name} (run: `chobits-agent secret {name}`)"));
+            s_lines.push(format!("- ${name} (run: `erza secret {name}`)"));
         }
         s_lines.push("</secrets>".to_owned());
         sections.push(s_lines.join("\n"));
@@ -1750,7 +1750,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
             };
             if read_only {
                 att_lines.push(format!(
-                    "- {} (size={} bytes, type={}, sha256={}{extra_str}; inspect: `chobits-agent blob {}`)",
+                    "- {} (size={} bytes, type={}, sha256={}{extra_str}; inspect: `erza blob {}`)",
                     xml_escape(&att.name),
                     att.size_bytes,
                     xml_escape(&att.media_type),
@@ -1759,12 +1759,12 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
                 ));
             } else {
                 let cmd_hint = if att.format.as_deref() == Some("tar.zst") {
-                    format!("chobits-agent download {fetch_arg} --extract <dir>")
+                    format!("erza download {fetch_arg} --extract <dir>")
                 } else {
-                    format!("chobits-agent download {fetch_arg}")
+                    format!("erza download {fetch_arg}")
                 };
                 att_lines.push(format!(
-                    "- {} (size={} bytes, type={}, sha256={}{extra_str}; download: `{}` or inspect: `chobits-agent blob {}`)",
+                    "- {} (size={} bytes, type={}, sha256={}{extra_str}; download: `{}` or inspect: `erza blob {}`)",
                     xml_escape(&att.name),
                     att.size_bytes,
                     xml_escape(&att.media_type),
@@ -1863,11 +1863,11 @@ fn format_thread_wake_context(
     lines.push(cli_hint_line(true, read_only).to_owned());
     if read_only {
         lines.push(
-            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `chobits-agent blob REF`.".to_owned(),
+            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob REF`.".to_owned(),
         );
     } else {
         lines.push(
-            "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`. Retrieve an attachment with `chobits-agent download REF`.".to_owned(),
+            "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza upload <path>`, then `erza reply --to N --attach REF TEXT`. Retrieve an attachment with `erza download REF`.".to_owned(),
         );
     }
     participants.append_xml_lines(&mut lines);
@@ -2277,19 +2277,19 @@ mod tests {
         assert!(prompt.contains(&format!("chobits-blob://sha256/{disallowed_sha}/evil.txt")));
         assert!(prompt.contains("<context>"));
         assert!(prompt.contains("chobits-thread://site-a/01950000-0000-4000-8000-000000000001"));
-        assert!(prompt.contains("CLI: chobits-agent (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `chobits-agent --help`)"));
-        assert!(prompt.contains("Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`. Retrieve an attachment with `chobits-agent download REF`."));
+        assert!(prompt.contains("CLI: erza (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `erza --help`)"));
+        assert!(prompt.contains("Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza upload <path>`, then `erza reply --to N --attach REF TEXT`. Retrieve an attachment with `erza download REF`."));
         assert!(!prompt.contains("agent-secret-tok"));
         assert!(!prompt.contains("Authorization: Bearer"));
         assert!(prompt.contains("- alice: alice@site-a~11111111-2222-4333-8444-555555555555"));
         assert!(prompt.contains("<unseen_agreements>"));
         assert!(prompt.contains("<thread_history omitted=\"3\">"));
-        assert!(prompt.contains("<!-- 3 older posts omitted; run: chobits-agent thread --before 2 -->"));
+        assert!(prompt.contains("<!-- 3 older posts omitted; run: erza thread --before 2 -->"));
         assert!(prompt.contains("<post seq=\"2\" author=\"alice\" site=\"site-a\" reply_to=\"1\" fused_sources=\"1\">\nprior context\n</post>"));
         assert!(prompt.contains("<message seq=\"3\" author=\"alice\" site=\"site-a\" reply_to=\"1\">"));
         assert!(prompt.contains("<attachments>"));
         assert!(prompt.contains("report.txt (size=42 bytes, type=text/plain"));
-        assert!(prompt.contains("download: `chobits-agent download report.txt` or inspect: `chobits-agent blob report.txt`"));
+        assert!(prompt.contains("download: `erza download report.txt` or inspect: `erza blob report.txt`"));
     }
 
     #[test]
@@ -2301,8 +2301,8 @@ mod tests {
         let sha_dot = "5".repeat(64);
         let sha_safe = "6".repeat(64);
 
-        let expected_writable = "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`. Retrieve an attachment with `chobits-agent download REF`.";
-        let expected_readonly = "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `chobits-agent blob REF`.";
+        let expected_writable = "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza upload <path>`, then `erza reply --to N --attach REF TEXT`. Retrieve an attachment with `erza download REF`.";
+        let expected_readonly = "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob REF`.";
 
         for sid in ["", "sess-resumed"] {
             let mut claimed = sample_claimed_turn(sid);
@@ -2365,13 +2365,13 @@ mod tests {
 
             let prompt = build_turn_prompt("http://127.0.0.1:8080/", &claimed);
             assert!(prompt.contains(expected_writable), "sid={sid}: {prompt}");
-            assert!(prompt.contains(&format!("chobits-agent download {sha_dup1}")));
-            assert!(prompt.contains(&format!("chobits-agent download {sha_dup2}")));
-            assert!(prompt.contains(&format!("chobits-agent download {sha_space}")));
-            assert!(prompt.contains(&format!("chobits-agent download {sha_dash}")));
-            assert!(prompt.contains(&format!("chobits-agent download {sha_dot}")));
+            assert!(prompt.contains(&format!("erza download {sha_dup1}")));
+            assert!(prompt.contains(&format!("erza download {sha_dup2}")));
+            assert!(prompt.contains(&format!("erza download {sha_space}")));
+            assert!(prompt.contains(&format!("erza download {sha_dash}")));
+            assert!(prompt.contains(&format!("erza download {sha_dot}")));
             assert!(prompt.contains("format=tar.zst, files=7, base_commit=82de141"));
-            assert!(prompt.contains("chobits-agent download workspace.tar.zst --extract &lt;dir&gt;"));
+            assert!(prompt.contains("erza download workspace.tar.zst --extract &lt;dir&gt;"));
         }
 
         // Read-only turn must omit download, upload, reply from CLI hint, guidance, and <attachments>
@@ -2406,14 +2406,14 @@ mod tests {
 
         let ro_prompt = build_turn_prompt("http://127.0.0.1:8080/", &ro);
         assert!(ro_prompt.contains(
-            "CLI: chobits-agent (thread, post, harnesses, spawn-status, blob, secret; run `chobits-agent --help`)"
+            "CLI: erza (thread, post, harnesses, spawn-status, blob, secret; run `erza --help`)"
         ));
         assert!(ro_prompt.contains(expected_readonly));
-        assert!(!ro_prompt.contains("chobits-agent download"));
-        assert!(!ro_prompt.contains("chobits-agent upload"));
-        assert!(!ro_prompt.contains("chobits-agent reply"));
-        assert!(ro_prompt.contains("inspect: `chobits-agent blob safe.txt`"));
-        assert!(ro_prompt.contains(&format!("inspect: `chobits-agent blob {sha_space}`")));
+        assert!(!ro_prompt.contains("erza download"));
+        assert!(!ro_prompt.contains("erza upload"));
+        assert!(!ro_prompt.contains("erza reply"));
+        assert!(ro_prompt.contains("inspect: `erza blob safe.txt`"));
+        assert!(ro_prompt.contains(&format!("inspect: `erza blob {sha_space}`")));
     }
 
     #[test]
@@ -2457,7 +2457,7 @@ mod tests {
         assert!(prompt.contains("chobits-secret://short/BAD"));
         assert!(prompt.contains(&format!("chobits-secret://{tok}/BAD/extra")));
         assert!(prompt.contains("<secrets>"));
-        assert!(prompt.contains("- $GITEA_TOKEN (run: `chobits-agent secret GITEA_TOKEN`)"));
+        assert!(prompt.contains("- $GITEA_TOKEN (run: `erza secret GITEA_TOKEN`)"));
         assert!(!prompt.contains(&format!("chobits-secret://{tok}/GITEA_TOKEN")));
         assert!(!prompt.contains("/fed/v1/secret-leases/"));
         assert!(!prompt.contains("agent-secret-tok"));

@@ -1199,7 +1199,7 @@ selection, download and extraction.
 
 1. [Stage an explicit copy](#75-object-storage-and-garbage-collection).
    Studio streams a device file directly to the Share Server (`POST /fed/v1/blobs`);
-   agents use `chobits-agent upload`. Both return a verified manifest for the
+   agents use `erza upload`. Both return a verified manifest for the
    draft. Pre-thread human uploads store a private `blob_stages` row with
    `home_site = ''` and `thread_id = ''` scoped to `actor_address`, consumed
    atomically in the thread-creation transaction.

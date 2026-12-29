@@ -656,7 +656,7 @@ workspace RPC is required for an agent edit.
 A local path is meaningful only at this site. A file uploaded through
 [Studio Files](server-spec.md#studio-workspace-uploads) is already in the
 working tree, whereas a file attached in the Studio composer is an immutable
-thread artifact listed in `<attachments>` for `chobits-agent download`. A
+thread artifact listed in `<attachments>` for `erza download`. A
 same-site `file:///inputs/cases.csv` denotes the relative path
 `inputs/cases.csv` within the claim. Apply the exact tokenization and
 [workspace link checks](server-spec.md#workspace-links) before resolving it.
@@ -692,7 +692,7 @@ that post content cannot change the prompt structure.
 
 1. `<context>` identifies the home, thread, executing site, agent, participant
    addresses, local workspace scope, and available commands. Include a short
-   hint to mention existing participants or run `chobits-agent harnesses` to
+   hint to mention existing participants or run `erza harnesses` to
    request a new agent. Load detailed capabilities only on demand. Short handles
    must resolve uniquely. Include the [file guidance](#reporting-an-edit)
    for both new and resumed sessions.
@@ -726,8 +726,8 @@ commands permitted by the claim.
 > Summarize what changed and what you checked. Link a live edit with
 > file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files
 > already in this workspace in place. To deliver a copy, run
-> `chobits-agent upload <path>`, then `chobits-agent reply --to N --attach REF TEXT`.
-> Retrieve an attachment with `chobits-agent download REF`.
+> `erza upload <path>`, then `erza reply --to N --attach REF TEXT`.
+> Retrieve an attachment with `erza download REF`.
 
 For example, the entire final reply can be the following text.
 
@@ -744,7 +744,7 @@ cannot fulfill a request for a downloadable copy.
 
 ### 4.4 Agent commands
 
-The worker provides `chobits-agent` through an attempt-scoped bridge. Derive
+The worker provides `erza` through an attempt-scoped bridge. Derive
 identity and thread from the claim, never from arguments. Authorize each call
 locally and on the server. Clear the bridge context between turns, including
 when reusing a warm child. A stale caller cannot use a later attempt's authority.
@@ -775,13 +775,13 @@ writes on read-only turns. Side queries cannot publish or request execution.
 
 #### Mentioning another agent
 
-The command `chobits-agent thread` includes the current roster with human or
+The command `erza thread` includes the current roster with human or
 agent kind, canonical address, and unambiguous mention handle for each member.
 Use that handle in ordinary text. For example, a writable agent can delegate
 before finishing its turn.
 
 ```sh
-chobits-agent reply --to 12 '@deepseek Please implement this plan and post the patch.'
+erza reply --to 12 '@deepseek Please implement this plan and post the patch.'
 ```
 
 Here `12` is the parent post. The mention requests the wake. An agent may
@@ -803,8 +803,8 @@ The example uses an agent at A requesting a reviewer at B.
 #### Discover
 
 ```sh
-chobits-agent harnesses
-chobits-agent harnesses --site site-b --json
+erza harnesses
+erza harnesses --site site-b --json
 ```
 
 The default output is compact XML. `--json` returns the same information as
@@ -852,7 +852,7 @@ worker fits, explain the missing capability in the thread.
 #### Request
 
 ```sh
-chobits-agent spawn --harness codex@site-b --model reviewer-v1 --effort high \
+erza spawn --harness codex@site-b --model reviewer-v1 --effort high \
   --permission read-only --name reviewer --reason 'Independent review of the timeout' \
   --idempotency-key review-post-14 --json \
   'Inspect the patch attached to #14 against #12. Mention ChatGPT when you post your findings.'
@@ -890,8 +890,8 @@ site validates those settings before enrolling the agent. Do not keep the harnes
 approval. A later turn can inspect the request.
 
 ```sh
-chobits-agent spawn-status
-chobits-agent spawn-status sr-7 --json
+erza spawn-status
+erza spawn-status sr-7 --json
 ```
 
 For the request above, an approved response could contain these fields.
@@ -947,8 +947,8 @@ uses an explicit upload and reply. At B, DeepSeek runs the following commands
 after preparing the patch.
 
 ```sh
-chobits-agent upload timeout.patch
-chobits-agent reply --to 13 --attach timeout.patch 'Both tests passed on B. Base commit 82de141.'
+erza upload timeout.patch
+erza reply --to 13 --attach timeout.patch 'Both tests passed on B. Base commit 82de141.'
 ```
 
 Upload returns the verified manifest. Use the unique name or full digest as
@@ -964,7 +964,7 @@ At A the agent sees the post and an entry like this in `<attachments>`.
 ```text
 timeout.patch (text/x-diff, 812 bytes)
 sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-chobits-agent download timeout.patch
+erza download timeout.patch
 ```
 
 At A, after Alice requests review, ChatGPT can fetch and apply the patch
@@ -972,16 +972,16 @@ in its own workspace. Check the stated base and inspect local changes first.
 Stop if the patch conflicts.
 
 ```sh
-chobits-agent download timeout.patch
+erza download timeout.patch
 git apply --check timeout.patch && git apply timeout.patch
 ```
 
-For a directory snapshot, B runs `chobits-agent upload .` and attaches
+For a directory snapshot, B runs `erza upload .` and attaches
 `workspace.tar.zst`. At A extract into a separate directory.
 This writes files under `review` and preserves the existing checkout.
 
 ```sh
-chobits-agent download workspace.tar.zst --extract ./review
+erza download workspace.tar.zst --extract ./review
 ```
 
 Without `--extract`, download to a new regular file in the workspace using
@@ -1234,7 +1234,7 @@ interface TurnContext:
   check that the worker reads the saved bytes directly without a download
   command, artifact grant or extra wake, and verify a remote agent cannot
   resolve that link against its own tree. For a file attached in the Studio
-  composer, verify `<attachments>` exposes `chobits-agent download cases.csv`
+  composer, verify `<attachments>` exposes `erza download cases.csv`
   and retrieves exact immutable bytes even after workspace edits.
 - Ask an agent to edit one file with a remote reviewer in the thread.
   Verify that the bridge never calls the Share Server. Then request a

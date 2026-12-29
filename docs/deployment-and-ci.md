@@ -14,7 +14,7 @@ nix build .#chobits-site-package .#chobits-worker-package
 | Role | Package | `niks3` release pin | Contents |
 | --- | --- | --- | --- |
 | Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `aigis`, `babylon`, `chobits-directory`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
-| Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, and `chobits-agent` (`chobits-workers`), `zstd` (for `.tar.zst` directory snapshots), and default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
+| Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, and `erza` (`chobits-workers`), `zstd` (for `.tar.zst` directory snapshots), and default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
 
 See [service accounts and permissions](#share-server-and-workspace-rollout)
 before switching an existing installation to separate units.
@@ -65,7 +65,7 @@ codex-chan connect https://worker-api.example.org --token-file /run/secrets/chob
 Add `--check` for a local preflight without polling the site. To verify
 connectivity, run the adapter normally and check Studio's worker catalog.
 
-`zstd` is required at runtime on worker hosts for `chobits-agent` `.tar.zst` directory snapshot upload and extraction; both `chobits-worker-package` and `nixosModules.worker`'s default `extraSystemPackages` include `zstd`.
+`zstd` is required at runtime on worker hosts for `erza` `.tar.zst` directory snapshot upload and extraction; both `chobits-worker-package` and `nixosModules.worker`'s default `extraSystemPackages` include `zstd`.
 
 `/etc/chobits/worker.env` is optional (`EnvironmentFile=-/etc/chobits/worker.env`), and `chobits-worker@.service` loads the `worker-token` systemd credential (`services.chobits.worker.workerTokenFile`, or `chobits-worker-token` from the system credstore).
 
