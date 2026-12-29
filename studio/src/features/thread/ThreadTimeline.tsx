@@ -1,6 +1,6 @@
 import {
-  memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type MouseEvent as ReactMouseEvent, type ReactNode,
+  memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import {
   Button, InlineLoading, InlineNotification, Layer, Tag, Tile,
@@ -45,6 +45,7 @@ import type {
 } from '../../types/models';
 import { FuseReviewModal } from './FuseReviewModal';
 import { FuseSelectBar } from './FuseSelectBar';
+import { ScrollAnchorBoundary } from './ScrollAnchorBoundary';
 import { useFuseSelection } from './useFuseSelection';
 import { ExecutionGateHoldCard } from './ExecutionGateHoldCard';
 import '../../styles/carbon-inline-loading.scss';
@@ -128,114 +129,6 @@ function computeFusibleChainLengthMap(
 
 const EMPTY_QUOTES: ComposerQuoteItem[] = [];
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
-const INITIAL_EAGER_TAIL = 6;
-const VIRTUALIZE_TURN_THRESHOLD = 14;
-const HYDRATE_BATCH_PER_FRAME = 4;
-const VIEWPORT_LOAD_MARGIN = '420px 0px 420px 0px';
-const VIEWPORT_EVICT_MARGIN = '900px 0px 900px 0px';
-const CAN_OBSERVE_VIEWPORT = typeof window !== 'undefined' && typeof IntersectionObserver !== 'undefined';
-
-function estimateTurnHeight(
-  entry: StreamPostEntry,
-  hasRefRows: boolean,
-  isSameSpeaker: boolean,
-  charsPerLine = 72,
-  hasStaticActionRow = false,
-): number {
-  const body = entry.extracted.displayBody;
-  let lineBreaks = 0;
-  let visualUnits = 0;
-  for (let i = 0; i < body.length; i += 1) {
-    const code = body.charCodeAt(i);
-    if (code === 10) lineBreaks += 1;
-    else visualUnits += code >= 0x2e80 ? 1.85 : 1;
-  }
-  const safeCpl = Math.max(18, charsPerLine);
-  const approxLines = Math.max(1, Math.min(48, Math.ceil(visualUnits / safeCpl) + Math.floor(lineBreaks * 0.75)));
-  const fenceCount = body.includes('```') ? (body.match(/```/g)?.length ?? 0) >>> 1 : 0;
-  // On mobile/touch viewports (<= 41.99rem), .dl-actions moves from absolute overlay into flex flow (~36px).
-  const base = (isSameSpeaker ? 44 : 84) + (hasRefRows ? 32 : 0) + (hasStaticActionRow ? 36 : 0);
-  const holdHeight = entry.holds.reduce((sum, h) => sum + (h.status === 'pending' ? 240 : 54), 0);
-  const sub = entry.post.attachments.length * 38 + holdHeight + entry.runs.length * 52;
-  return Math.max(64, Math.min(1280, Math.round(base + approxLines * 26.5 + fenceCount * 68 + sub)));
-}
-
-interface ViewportTurnSlotProps {
-  postKey: string;
-  seq: number;
-  turnClass: string;
-  isSameSpeaker: boolean;
-  hydrated: boolean;
-  loading: boolean;
-  estimatedHeight: number;
-  registerSlot: (postKey: string, el: HTMLElement | null) => void;
-  children: ReactNode;
-}
-
-const ViewportTurnSlot = memo(function ViewportTurnSlot({
-  postKey, seq, turnClass, isSameSpeaker, hydrated, loading, estimatedHeight,
-  registerSlot, children,
-}: ViewportTurnSlotProps) {
-  const [wasEverLazy, setWasEverLazy] = useState(!hydrated);
-  if (!hydrated && !wasEverLazy) setWasEverLazy(true);
-
-  const setRef = useCallback(
-    (el: HTMLDivElement | null) => {
-      registerSlot(postKey, el);
-    },
-    [postKey, registerSlot],
-  );
-
-  if (hydrated) {
-    return (
-      <div
-        ref={setRef}
-        className={`dl-turn-slot is-hydrated${wasEverLazy ? ' was-lazy' : ''}`}
-        data-lazy-turn-key={postKey}
-        data-lazy-state="hydrated"
-      >
-        {children}
-      </div>
-    );
-  }
-
-
-  const lineCount = estimatedHeight > 220 ? 3 : estimatedHeight > 120 ? 2 : 1;
-  return (
-    <div ref={setRef} className="dl-turn-slot is-lazy" data-lazy-turn-key={postKey} data-lazy-state={loading ? 'loading' : 'pending'}>
-      <article
-        className={`${turnClass} dl-turn-lazy-placeholder${loading ? ' is-loading' : ''}`}
-        data-post-seq={seq}
-        data-devtools-post-seq={seq}
-        aria-busy={loading || undefined}
-        style={{ minHeight: `${estimatedHeight}px` }}
-      >
-        <div className="dl-row">
-          <div className="dl-avatar-col">
-            {isSameSpeaker ? (
-              <span className="dl-gutter-seq">#{seq}</span>
-            ) : (
-              <span className="cb-turn-skel-avatar" aria-hidden="true" />
-            )}
-          </div>
-          <div className="dl-main-col">
-            {!isSameSpeaker && (
-              <div className="cb-turn-skel-head" aria-hidden="true">
-                <span className="cb-turn-skel-bar is-author" />
-                <span className="cb-turn-skel-seq mono">#{seq}</span>
-              </div>
-            )}
-            <div className="cb-turn-skel-body" aria-hidden="true">
-              <span className="cb-turn-skel-bar is-line-long" />
-              {lineCount >= 2 && <span className="cb-turn-skel-bar is-line-med" />}
-              {lineCount >= 3 && <span className="cb-turn-skel-bar is-line-short" />}
-            </div>
-          </div>
-        </div>
-      </article>
-    </div>
-  );
-});
 
 function arrayShallowEqual<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a === b) return true;
@@ -258,6 +151,11 @@ function getOffsetTopWithinScroller(el: HTMLElement, scroller: HTMLElement): num
   let top = 0;
   for (let cur: HTMLElement | null = el; cur && cur !== scroller; cur = cur.offsetParent as HTMLElement | null) top += cur.offsetTop;
   return top;
+}
+
+function clampScrollTop(scroller: HTMLElement): number {
+  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  return Math.max(0, Math.min(maxScrollTop, scroller.scrollTop));
 }
 
 const EventRow = memo(function EventRow({ item }: { item: ThreadEventItem }) {
@@ -780,9 +678,14 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const popupTurnRefs = useRef<Map<number, HTMLElement>>(new Map());
   const savedMainScrollRef = useRef<number | null>(null);
   const prevChainOpenRef = useRef(false);
+  const lastScrolledChainFocusRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const handledScrollNonceRef = useRef<number | null>(null);
   const { scrollContainerRef, registerChatRoot } = useStudioDom();
+  const getScroller = useCallback(
+    () => scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null,
+    [scrollContainerRef],
+  );
   const selectionTimers = useSafeTimeout();
 
   useEffect(
@@ -792,29 +695,19 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     [],
   );
 
-  // Viewport slice-window state for lazy reply hydration and bounded DOM usage
-  const slotElementsRef = useRef<Map<string, HTMLElement>>(new Map());
-  const [measuredHeights, setMeasuredHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
-  const loadObserverRef = useRef<IntersectionObserver | null>(null);
-  const evictObserverRef = useRef<IntersectionObserver | null>(null);
-  const hydrationQueueRef = useRef<Set<string>>(new Set());
-  const hydrationRafRef = useRef<number | null>(null);
   const earlierRef = useRef<HTMLDivElement | null>(null);
   const newerRef = useRef<HTMLDivElement | null>(null);
   const lastScrollTopRef = useRef(0);
   const jumpLatestRef = useRef(false);
-  const scrollAnchorRef = useRef<{ key: string; topOffset: number } | null>(null);
   const wasNearBottomRef = useRef(false);
   const prevLatestSeqRef = useRef<number | undefined>(undefined);
-  const [streamWidthBucket, setStreamWidthBucket] = useState(640);
 
   const [replyWindow, setReplyWindow] = useState<ReplyWindow>(LATEST_REPLIES);
+  const [windowAnchorNonce, setWindowAnchorNonce] = useState(0);
   const [flashingSeq, setFlashingSeq] = useState<number | null>(null);
   const [pendingScrollSeq, setPendingScrollSeq] = useState<number | null>(null);
   const [selectionQuote, setSelectionQuote] = useState<PendingSelectionQuote | null>(null);
   const [returningFromChain, setReturningFromChain] = useState(false);
-  const [hydratedKeys, setHydratedKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [mainContextMenu, setMainContextMenu] = useState<PostContextMenuState | null>(null);
   const [includeFolded, setIncludeFolded] = useState(thread.postHistory?.includeFolded ?? false);
   const [pageError, setPageError] = useState(false);
@@ -837,6 +730,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   // request resolves. Move the fold only once the new posts are indexed.
   if (pageMove && thread.postHistory !== pageMove.previous) {
     setPageMove(null);
+    setWindowAnchorNonce((n) => n + 1);
     setReplyWindow(moveReplyWindow(streamData, { ...replyWindow, endSeq: pageMove.endSeq }, pageMove.direction));
   }
   const range = replyRange(streamData, replyWindow);
@@ -861,7 +755,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   useIsomorphicLayoutEffect(() => {
     const prev = prevLatestSeqRef.current;
     prevLatestSeqRef.current = latestSeq;
-    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll');
+    const scroller = getScroller();
     if (!scroller || isInChain) return;
     const following = !paging && wasNearBottomRef.current && range.newer === 0 && prev !== undefined;
     if (detached) wasNearBottomRef.current = false;
@@ -872,63 +766,23 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     } else if (!detached && (jumpLatestRef.current || (following && latestSeq !== undefined && latestSeq > prev))) {
       jumpLatestRef.current = false;
       scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
+      lastScrollTopRef.current = clampScrollTop(scroller);
       wasNearBottomRef.current = true;
     } else if (prev === undefined) {
       wasNearBottomRef.current = !detached && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120;
     }
-  }, [actions, detached, paging, isInChain, latestSeq, range.newer, replyWindow, scrollContainerRef, thread.id]);
+  }, [actions, detached, getScroller, paging, isInChain, latestSeq, range.newer, replyWindow, thread.id]);
 
-  useEffect(() => {
-    const el = timelineWrapRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return undefined;
-    const updateWidth = (w: number) => {
-      if (w <= 0) return;
-      const bucket = Math.max(192, Math.round(w / 48) * 48);
-      setStreamWidthBucket((prev) => (prev === bucket ? prev : bucket));
-    };
-    updateWidth(el.clientWidth);
-    const obs = new ResizeObserver((entries) => {
-      const nextW = entries[0]?.contentRect.width ?? el.clientWidth;
-      updateWidth(nextW);
-    });
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, [thread.id]);
-
-  const estimatedCharsPerLine = Math.max(20, Math.min(72, Math.floor(Math.max(160, streamWidthBucket - 64) / 8.5)));
-  const hasStaticActionRow = streamWidthBucket <= 672;
-
-  const captureScrollAnchor = useCallback((movingWindow = false) => {
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    if (!scroller || (!movingWindow && scroller.scrollTop <= 0)) {
-      scrollAnchorRef.current = null;
-      return;
-    }
-    const scrollerTop = scroller.getBoundingClientRect().top;
-    let bestKey: string | null = null;
-    let bestTopOffset = Number.POSITIVE_INFINITY;
-    for (const [key, el] of slotElementsRef.current) {
-      if (movingWindow && key === streamDataRef.current.posts[0]?.id) continue;
-      if (!movingWindow && el.dataset.lazyState !== 'hydrated') continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.bottom < scrollerTop) continue;
-      const topOffset = rect.top - scrollerTop;
-      if (topOffset < bestTopOffset) {
-        bestTopOffset = topOffset;
-        bestKey = key;
-      }
-    }
-    scrollAnchorRef.current = bestKey !== null ? { key: bestKey, topOffset: bestTopOffset } : null;
-  }, []);
-
-  useEffect(() => () => {
-    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-    if (hydrationRafRef.current !== null) window.cancelAnimationFrame(hydrationRafRef.current);
-  }, []);
+  const getTurnElements = useCallback(() => turnRefs.current, []);
+  const handleScrollAdjusted = useCallback(
+    (nextTop: number) => {
+      const scroller = getScroller();
+      lastScrollTopRef.current = scroller ? clampScrollTop(scroller) : Math.max(0, nextTop);
+    },
+    [getScroller],
+  );
 
   const visibleTurnUnits = useMemo(() => units.filter((u) => u.kind === 'post'), [units]);
-  const visibleTurnCount = visibleTurnUnits.length;
-  const shouldVirtualize = CAN_OBSERVE_VIEWPORT && visibleTurnCount > INITIAL_EAGER_TAIL;
 
   const activeFuseDrafts = useMemo(
     () => (thread.fuseDrafts ?? []).filter((d) => d.status === 'drafting' || d.status === 'reviewing'),
@@ -961,205 +815,10 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   });
   const selectedMainSeqSet = useMemo(() => new Set(mainFuse.selectedSeqs), [mainFuse.selectedSeqs]);
 
-  const alwaysHydratedKeys = useMemo(() => {
-    const keep = new Set<string>();
-    if (!shouldVirtualize) {
-      for (const u of visibleTurnUnits) keep.add(u.entry.post.id);
-      return keep;
-    }
-    const tailStart = Math.max(0, visibleTurnUnits.length - INITIAL_EAGER_TAIL);
-    for (let i = tailStart; i < visibleTurnUnits.length; i += 1) {
-      keep.add(visibleTurnUnits[i]!.entry.post.id);
-    }
-    if (visibleTurnUnits.length > 0 && visibleTurnUnits.length <= VIRTUALIZE_TURN_THRESHOLD) {
-      keep.add(visibleTurnUnits[0]!.entry.post.id);
-    }
-    for (const u of visibleTurnUnits) {
-      const { post, runs, holds } = u.entry;
-      if (
-        post.seq === pendingScrollSeq ||
-        post.seq === flashingSeq ||
-        post.seq === activeReplySeq ||
-        selectedMainSeqSet.has(post.seq) ||
-        holds.some((h) => h.status === 'pending') ||
-        runs.some((r) => r.status === 'running')
-      ) {
-        keep.add(post.id);
-      }
-    }
-    return keep;
-  }, [activeReplySeq, flashingSeq, pendingScrollSeq, selectedMainSeqSet, shouldVirtualize, visibleTurnUnits]);
-
-  const alwaysHydratedKeysRef = useRef(alwaysHydratedKeys);
-  const visibleTurnCountRef = useRef(visibleTurnCount);
-
   useIsomorphicLayoutEffect(() => {
     streamDataRef.current = streamData;
     threadFocusSeqRef.current = threadFocusSeq;
-    alwaysHydratedKeysRef.current = alwaysHydratedKeys;
-    visibleTurnCountRef.current = visibleTurnCount;
   });
-
-  const scheduleHydrationDrain = useCallback(() => {
-    if (hydrationRafRef.current !== null || typeof window === 'undefined') return;
-    const drain = () => {
-      hydrationRafRef.current = null;
-      const batch: string[] = [];
-      for (const key of hydrationQueueRef.current) {
-        batch.push(key);
-        hydrationQueueRef.current.delete(key);
-        if (batch.length >= HYDRATE_BATCH_PER_FRAME) break;
-      }
-      if (batch.length > 0) {
-        captureScrollAnchor();
-        startTransition(() => {
-          setHydratedKeys((prev) => {
-            let changed = false;
-            for (const key of batch) if (!prev.has(key)) { changed = true; break; }
-            if (!changed) return prev;
-            const next = new Set(prev);
-            for (const key of batch) next.add(key);
-            return next;
-          });
-          setLoadingKeys((prev) => {
-            if (prev.size === 0) return prev;
-            let changed = false;
-            for (const key of batch) if (prev.has(key)) { changed = true; break; }
-            if (!changed) return prev;
-            const next = new Set(prev);
-            for (const key of batch) next.delete(key);
-            return next;
-          });
-        });
-      }
-      if (hydrationQueueRef.current.size > 0) {
-        hydrationRafRef.current = window.requestAnimationFrame(drain);
-      }
-    };
-    hydrationRafRef.current = window.requestAnimationFrame(drain);
-  }, [captureScrollAnchor]);
-
-  const registerSlot = useCallback((postKey: string, el: HTMLElement | null) => {
-    const prev = slotElementsRef.current.get(postKey);
-    if (prev && prev !== el) {
-      loadObserverRef.current?.unobserve(prev);
-      evictObserverRef.current?.unobserve(prev);
-    }
-    if (el) {
-      slotElementsRef.current.set(postKey, el);
-      loadObserverRef.current?.observe(el);
-      evictObserverRef.current?.observe(el);
-    } else {
-      slotElementsRef.current.delete(postKey);
-      hydrationQueueRef.current.delete(postKey);
-    }
-  }, []);
-
-  // Measure hydrated turns on eviction, when their placeholders first need a height.
-  useEffect(() => {
-    if (!CAN_OBSERVE_VIEWPORT || !shouldVirtualize) return undefined;
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-
-    const loadObs = new IntersectionObserver(
-      (entries) => {
-        const entering: string[] = [];
-        const leavingPending: string[] = [];
-        for (const entry of entries) {
-          const key = (entry.target as HTMLElement).dataset.lazyTurnKey;
-          if (!key || slotElementsRef.current.get(key) !== entry.target) continue;
-          if (entry.isIntersecting) {
-            // Track eager posts too. They can lose their eager status while
-            // still on screen when a newer page displaces the previous tail.
-            hydrationQueueRef.current.add(key);
-            if (!alwaysHydratedKeysRef.current.has(key)) entering.push(key);
-          } else if (hydrationQueueRef.current.delete(key)) {
-            leavingPending.push(key);
-          }
-        }
-        if (entering.length > 0 || leavingPending.length > 0) {
-          setLoadingKeys((prev) => {
-            const next = new Set(prev);
-            for (const k of entering) next.add(k);
-            for (const k of leavingPending) next.delete(k);
-            return next;
-          });
-        }
-        if (hydrationQueueRef.current.size > 0) scheduleHydrationDrain();
-      },
-      { root: scroller, rootMargin: VIEWPORT_LOAD_MARGIN, threshold: 0 },
-    );
-
-    const evictObs = new IntersectionObserver(
-      (entries) => {
-        if (visibleTurnCountRef.current <= VIRTUALIZE_TURN_THRESHOLD) return;
-        const toEvict: string[] = [];
-        const heights = new Map<string, number>();
-        for (const entry of entries) {
-          if (entry.isIntersecting) continue;
-          const el = entry.target as HTMLElement;
-          const key = el.dataset.lazyTurnKey;
-          if (!key || slotElementsRef.current.get(key) !== el || el.dataset.lazyState !== 'hydrated') continue;
-          const h = el.offsetHeight;
-          if (h > 0) heights.set(key, h);
-          toEvict.push(key);
-        }
-        if (toEvict.length > 0) {
-          captureScrollAnchor();
-          startTransition(() => {
-            if (heights.size) setMeasuredHeights((prev) => new Map([...prev, ...heights]));
-            setHydratedKeys((prev) => {
-              let changed = false;
-              for (const k of toEvict) if (prev.has(k)) { changed = true; break; }
-              if (!changed) return prev;
-              const next = new Set(prev);
-              for (const k of toEvict) next.delete(k);
-              return next;
-            });
-          });
-        }
-      },
-      { root: scroller, rootMargin: VIEWPORT_EVICT_MARGIN, threshold: 0 },
-    );
-
-    loadObserverRef.current = loadObs;
-    evictObserverRef.current = evictObs;
-    for (const el of slotElementsRef.current.values()) {
-      loadObs.observe(el);
-      evictObs.observe(el);
-    }
-
-    return () => {
-      loadObs.disconnect();
-      evictObs.disconnect();
-      if (loadObserverRef.current === loadObs) loadObserverRef.current = null;
-      if (evictObserverRef.current === evictObs) evictObserverRef.current = null;
-    };
-  }, [captureScrollAnchor, scheduleHydrationDrain, shouldVirtualize, thread.id]);
-
-  // Anchor reading position when above-viewport turns hydrate or evict.
-  useIsomorphicLayoutEffect(() => {
-    const anchor = scrollAnchorRef.current;
-    scrollAnchorRef.current = null;
-    if (!anchor) return;
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
-    const el = slotElementsRef.current.get(anchor.key);
-    if (!scroller || !el) return;
-    const delta = (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - anchor.topOffset;
-    if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
-    lastScrollTopRef.current = scroller.scrollTop;
-  }, [hydratedKeys, units]);
-
-  // Keep the observer state bounded as whole windows leave the DOM.
-  const slotKeys = useMemo(() => new Set(visibleTurnUnits.map((u) => u.entry.post.id)), [visibleTurnUnits]);
-  if ([...hydratedKeys].some((k) => !slotKeys.has(k))) {
-    setHydratedKeys(new Set([...hydratedKeys].filter((k) => slotKeys.has(k))));
-  }
-  if ([...loadingKeys].some((k) => !slotKeys.has(k))) {
-    setLoadingKeys(new Set([...loadingKeys].filter((k) => slotKeys.has(k))));
-  }
-  if ([...measuredHeights.keys()].some((k) => !slotKeys.has(k))) {
-    setMeasuredHeights(new Map([...measuredHeights].filter(([k]) => slotKeys.has(k))));
-  }
 
   const fetchPage = useCallback(async (
     direction: 'earlier' | 'newer' | 'replace', folded: boolean, target?: number,
@@ -1180,10 +839,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       setReplyWindow({ ...LATEST_REPLIES });
       setPendingScrollSeq(target ?? null);
     } else if (result.loaded && windowEnd) {
-      captureScrollAnchor(true);
       setPageMove({ direction, endSeq: windowEnd, previous: thread.postHistory });
     }
-  }, [actions, captureScrollAnchor, windowEnd, thread.id, thread.postHistory]);
+  }, [actions, windowEnd, thread.id, thread.postHistory]);
 
   const moveWindow = useCallback((direction: 'earlier' | 'newer') => {
     if (paging) return;
@@ -1191,9 +849,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       void fetchPage(direction, includeFolded);
       return;
     }
-    captureScrollAnchor(true);
+    setWindowAnchorNonce((n) => n + 1);
     setReplyWindow((prev) => moveReplyWindow(streamData, prev, direction));
-  }, [canLoadEarlier, captureScrollAnchor, detached, fetchPage, includeFolded, paging, range.newer, streamData]);
+  }, [canLoadEarlier, detached, fetchPage, includeFolded, paging, range.newer, streamData]);
 
   const jumpLatest = () => {
     pageRequest.current++;
@@ -1201,7 +859,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     setPaging(false);
     setPageError(false);
     if (thread.postHistory || paging) actions.returnToLatest(thread.id);
-    scrollAnchorRef.current = null;
     jumpLatestRef.current = true;
     setPendingScrollSeq(null);
     setReplyWindow({ ...LATEST_REPLIES });
@@ -1210,14 +867,15 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   // Only move in the reader's scroll direction. Programmatic anchor corrections
   // update lastScrollTopRef synchronously and cannot trigger a second page.
   useIsomorphicLayoutEffect(() => {
-    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll');
+    const scroller = getScroller();
     if (!scroller || isInChain) return;
-    lastScrollTopRef.current = scroller.scrollTop;
+    lastScrollTopRef.current = clampScrollTop(scroller);
     let timer: number | undefined;
     const onScroll = () => {
       // Freeze the end by sequence while reading history. Never replace an
       // explicit older window with the live tail during a scroll correction.
-      const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120;
+      const currentTop = clampScrollTop(scroller);
+      const nearBottom = scroller.scrollHeight - currentTop - scroller.clientHeight <= 120;
       wasNearBottomRef.current = !detached && nearBottom && range.newer === 0;
       if (range.newer === 0 && latestSeq) {
         setReplyWindow((prev) => {
@@ -1226,8 +884,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           return prev;
         });
       }
-      const delta = scroller.scrollTop - lastScrollTopRef.current;
-      lastScrollTopRef.current = scroller.scrollTop;
+      const delta = currentTop - lastScrollTopRef.current;
+      lastScrollTopRef.current = currentTop;
       if (Math.abs(delta) < 1) return;
       const direction = delta < 0 ? 'earlier' : 'newer';
       window.clearTimeout(timer);
@@ -1244,7 +902,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       scroller.removeEventListener('scroll', onScroll);
       window.clearTimeout(timer);
     };
-  }, [detached, isInChain, latestSeq, moveWindow, range.newer, range.start, range.end]);
+  }, [detached, getScroller, isInChain, latestSeq, moveWindow, range.newer, range.start, range.end]);
 
   const jumpToPostInMain = useCallback((seq: number) => {
     if (!seq) return;
@@ -1254,7 +912,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       if (backendConnected) void fetchPage('replace', includeFolded, seq);
       return;
     }
-    scrollAnchorRef.current = null;
     setReplyWindow(windowAroundPost(data, seq));
     setPendingScrollSeq(seq);
     setFlashingSeq(seq);
@@ -1282,40 +939,46 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     if (isChainOpen || pendingScrollSeq === null) return;
     const el = turnRefs.current.get(pendingScrollSeq);
     if (!el) return;
-    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    const scroller = getScroller();
     if (scroller) {
       scroller.scrollTo({ top: Math.max(0, Math.round(getOffsetTopWithinScroller(el, scroller) - Math.max(24, (scroller.clientHeight - el.offsetHeight) * 0.3))), behavior: 'auto' });
+      lastScrollTopRef.current = clampScrollTop(scroller);
     } else if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'auto', block: 'center' });
-    if (scroller) lastScrollTopRef.current = scroller.scrollTop;
     savedMainScrollRef.current = null;
     setPendingScrollSeq(null);
-  }, [isChainOpen, pendingScrollSeq, scrollContainerRef, units, timelineFilter]);
+  }, [getScroller, isChainOpen, pendingScrollSeq, units, timelineFilter]);
 
   useIsomorphicLayoutEffect(() => {
     const wasOpen = prevChainOpenRef.current;
     prevChainOpenRef.current = isChainOpen;
-    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    const scroller = getScroller();
     if (!scroller) return;
     if (isChainOpen && threadFocusSeq !== null) {
       setReturningFromChain(false);
-      const targetEl = popupTurnRefs.current.get(threadFocusSeq);
-      if (targetEl) {
-        const headerH = timelineWrapRef.current?.querySelector<HTMLElement>('.cb-activity-bar')?.offsetHeight ?? 48;
-        const usableH = Math.max(140, scroller.clientHeight - headerH - 88);
-        const targetTop = getOffsetTopWithinScroller(targetEl, scroller);
-        const top = targetEl.offsetHeight <= usableH * 0.85
-          ? targetTop - headerH - (usableH - targetEl.offsetHeight) / 2
-          : targetTop - headerH - 24;
-        scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior: 'instant' });
+      if (!wasOpen || lastScrolledChainFocusRef.current !== threadFocusSeq) {
+        lastScrolledChainFocusRef.current = threadFocusSeq;
+        const targetEl = popupTurnRefs.current.get(threadFocusSeq);
+        if (targetEl) {
+          const headerH = timelineWrapRef.current?.querySelector<HTMLElement>('.cb-activity-bar')?.offsetHeight ?? 48;
+          const usableH = Math.max(140, scroller.clientHeight - headerH - 88);
+          const targetTop = getOffsetTopWithinScroller(targetEl, scroller);
+          const top = targetEl.offsetHeight <= usableH * 0.85
+            ? targetTop - headerH - (usableH - targetEl.offsetHeight) / 2
+            : targetTop - headerH - 24;
+          scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior: 'instant' });
+          lastScrollTopRef.current = clampScrollTop(scroller);
+        }
       }
     } else if (wasOpen && !isChainOpen) {
+      lastScrolledChainFocusRef.current = null;
       setReturningFromChain(true);
       if (pendingScrollSeq === null && savedMainScrollRef.current !== null) {
         scroller.scrollTo({ top: savedMainScrollRef.current, behavior: 'instant' });
+        lastScrollTopRef.current = clampScrollTop(scroller);
         savedMainScrollRef.current = null;
       }
     }
-  }, [isChainOpen, pendingScrollSeq, popupChainEntries.length, scrollContainerRef, threadFocusSeq]);
+  }, [getScroller, isChainOpen, pendingScrollSeq, popupChainEntries.length, threadFocusSeq]);
 
   if ((!canTalk || mainFuse.selectMode) && selectionQuote) setSelectionQuote(null);
 
@@ -1437,7 +1100,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                 return;
               }
               if (threadFocusSeqRef.current === null) {
-                const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+                const scroller = getScroller();
                 if (scroller) savedMainScrollRef.current = scroller.scrollTop;
               }
               actions.setThreadFocusSeq(post.seq);
@@ -1455,7 +1118,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       e.preventDefault();
       setMainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
     },
-    [actions, canTalk, commitQuote, jumpToPostInMain, mainFuse, scrollContainerRef, t, thread.id],
+    [actions, canTalk, commitQuote, getScroller, jumpToPostInMain, mainFuse, t, thread.id],
   );
 
   const fuseChainFromPost = useCallback((seq: number) => {
@@ -1473,7 +1136,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           return;
         }
         if (threadFocusSeqRef.current === null) {
-          const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+          const scroller = getScroller();
           if (scroller) savedMainScrollRef.current = scroller.scrollTop;
         }
         actions.setThreadFocusSeq(seq);
@@ -1495,7 +1158,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       main: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) turnRefs.current.set(seq, el); else turnRefs.current.delete(seq); } },
       chain: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) popupTurnRefs.current.set(seq, el); else popupTurnRefs.current.delete(seq); } },
     };
-  }, [actions, canTalk, commitQuote, fuseChainFromPost, jumpToPostInMain, mainFuse, openContextMenuForPost, scrollContainerRef, thread.id]);
+  }, [actions, canTalk, commitQuote, fuseChainFromPost, getScroller, jumpToPostInMain, mainFuse, openContextMenuForPost, thread.id]);
 
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
   const firstEntrySeq = streamData.posts[0]?.seq ?? 1;
@@ -1633,12 +1296,20 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             </div>
           )}
 
-          <div
-            key="main-stream"
-            ref={mainStreamRef}
-            className={`dl-stream${mainFuse.selectMode ? ' is-fuse-select-mode' : ''}`}
-            onPointerDown={mainFuse.selectMode ? mainFuse.handleStreamPointerDown : undefined}
+          <ScrollAnchorBoundary
+            anchorNonce={windowAnchorNonce}
+            units={units}
+            active={!isChainOpen && pendingScrollSeq === null}
+            getScroller={getScroller}
+            getTurnElements={getTurnElements}
+            onScrollAdjusted={handleScrollAdjusted}
           >
+            <div
+              key="main-stream"
+              ref={mainStreamRef}
+              className={`dl-stream${mainFuse.selectMode ? ' is-fuse-select-mode' : ''}`}
+              onPointerDown={mainFuse.selectMode ? mainFuse.handleStreamPointerDown : undefined}
+            >
             {timelineFilter === 'all' && streamData.leadingEvents.length > 0 && (
               <div className="cb-activity-stack">{streamData.leadingEvents.map((ev) => <EventRow key={ev.id} item={ev} />)}</div>
             )}
@@ -1691,7 +1362,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                   : isFuseSelected || isPostCompatibleWithFuseSelection(post.seq, mainFuse.selectedSeqs, streamData.postsBySeq)
                     ? 'compatible'
                     : 'incompatible';
-              const turnNode = (
+              return (
                 <TimelineTurn
                   key={unit.key} mode="main" threadId={thread.id} localSite={localSite} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
                   timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
@@ -1704,30 +1375,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                   fusibleChainCount={fusibleChainLengths.get(post.seq) ?? 0}
                   handlers={sharedTurnHandlers.main}
                 />
-              );
-
-              if (!shouldVirtualize) return turnNode;
-
-              const isHydrated = alwaysHydratedKeys.has(post.id) || hydratedKeys.has(post.id);
-              const isLoading = !isHydrated && loadingKeys.has(post.id);
-              const estimatedHeight =
-                measuredHeights.get(post.id) ??
-                estimateTurnHeight(entry, isRef, isSameSpeakerContinuation, estimatedCharsPerLine, hasStaticActionRow);
-
-              return (
-                <ViewportTurnSlot
-                  key={unit.key}
-                  postKey={post.id}
-                  seq={post.seq}
-                  turnClass={turnClass}
-                  isSameSpeaker={isSameSpeakerContinuation}
-                  hydrated={isHydrated}
-                  loading={isLoading}
-                  estimatedHeight={estimatedHeight}
-                  registerSlot={registerSlot}
-                >
-                  {turnNode}
-                </ViewportTurnSlot>
               );
             })}
 
@@ -1779,7 +1426,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             {timelineFilter === 'all' && streamData.orphanRuns.length > 0 && (
               <div className="cb-activity-stack">{streamData.orphanRuns.map((run) => <RunActivityItem key={run.id} run={run} threadId={thread.id} canTalk={canTalk} variant="tile" />)}</div>
             )}
-          </div>
+            </div>
+          </ScrollAnchorBoundary>
         </>
       )}
 
