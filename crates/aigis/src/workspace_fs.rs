@@ -288,6 +288,7 @@ mod linux_openat2 {
             newpath: *const std::ffi::c_char,
             flags: c_int,
         ) -> c_int;
+        fn getegid() -> c_uint;
         fn fchown(fd: c_int, owner: c_uint, group: c_uint) -> c_int;
         fn fchmod(fd: c_int, mode: c_uint) -> c_int;
         fn fsetxattr(
@@ -312,6 +313,10 @@ mod linux_openat2 {
         0x04, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_GROUP_OBJ: rwx
         0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER: ---
     ];
+
+    pub fn current_egid() -> u32 {
+        unsafe { getegid() }
+    }
 
     pub fn fchown_group(fd: RawFd, gid: u32) -> std::io::Result<()> {
         let ret = unsafe { fchown(fd as c_int, u32::MAX, gid) };
@@ -741,6 +746,7 @@ pub(crate) fn prepare_published_workspace_permissions(
             return Ok(());
         }
         let root_gid = root_meta.gid();
+        let current_egid = linux_openat2::current_egid();
 
         let root_fd = linux_openat2::open_root_dir_nofollow(target_dir).map_err(|e| {
             FedError::Internal(anyhow::anyhow!(
@@ -770,12 +776,28 @@ pub(crate) fn prepare_published_workspace_permissions(
                 })?;
             }
             // Set mode 2770 AFTER fchown because Linux fchown clears setgid for non-root callers.
-            linux_openat2::fchmod_mode(dir_raw_fd, 0o2770).map_err(|e| {
-                FedError::Internal(anyhow::anyhow!(
-                    "Setting workspace directory mode 2770 on '{}': {e}",
-                    target_dir.display()
-                ))
-            })?;
+            // When `root_gid != current_egid` (multi-account shared group such as `chobits-worktree`),
+            // setgid is mandatory and must fail loudly. Only when `root_gid == current_egid` (single-group
+            // sandboxes such as Nix builders that forbid `S_ISGID` via seccomp) may we fall back to `0770`.
+            match linux_openat2::fchmod_mode(dir_raw_fd, 0o2770) {
+                Ok(()) => {}
+                Err(err)
+                    if root_gid == current_egid && err.raw_os_error() == Some(1 /* EPERM */) =>
+                {
+                    linux_openat2::fchmod_mode(dir_raw_fd, 0o0770).map_err(|e| {
+                        FedError::Internal(anyhow::anyhow!(
+                            "Setting workspace directory mode 0770 on '{}': {e}",
+                            target_dir.display()
+                        ))
+                    })?;
+                }
+                Err(err) => {
+                    return Err(FedError::Internal(anyhow::anyhow!(
+                        "Setting workspace directory mode 2770 on '{}': {err}",
+                        target_dir.display()
+                    )));
+                }
+            }
             linux_openat2::set_default_posix_acl_rwx_rwx_none(dir_raw_fd).map_err(|e| {
                 FedError::Internal(anyhow::anyhow!(
                     "Setting workspace default POSIX ACL on '{}': {e}",
@@ -3495,15 +3517,24 @@ mod slug_tests {
 
         std::os::unix::fs::symlink(&outside_file, stage_dir.join("escape.txt")).unwrap();
 
+        let setgid_probe = dir.path().join("setgid-probe");
+        std::fs::create_dir(&setgid_probe).unwrap();
+        let probe_fd = linux_openat2::open_root_dir_nofollow(&setgid_probe).unwrap();
+        let expected_dir_mode = match linux_openat2::fchmod_mode(probe_fd.as_raw_fd(), 0o2770) {
+            Ok(()) => 0o2770,
+            Err(err) if err.raw_os_error() == Some(1 /* EPERM */) => 0o0770,
+            Err(err) => panic!("unexpected setgid probe error: {err}"),
+        };
+
         prepare_published_workspace_permissions(&shared_root, &stage_dir).unwrap();
 
         assert_eq!(
             std::fs::symlink_metadata(&stage_dir).unwrap().permissions().mode() & 0o7777,
-            0o2770
+            expected_dir_mode
         );
         assert_eq!(
             std::fs::symlink_metadata(&nested_dir).unwrap().permissions().mode() & 0o7777,
-            0o2770
+            expected_dir_mode
         );
         assert_eq!(
             std::fs::symlink_metadata(&f_priv).unwrap().permissions().mode() & 0o7777,
