@@ -167,7 +167,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   );
   const {
     openThread, openProjectDashboard, openProjectWiki, openNewThreadModal, setNewProjectModalOpen,
-    setDirectoryOpen, decideExecutionHold, canDecideExecutionHold, decideSpawnRequest, canDecideSpawnRequest,
+    setSiteConsoleOpen, decideExecutionHold, canDecideExecutionHold, decideSpawnRequest, canDecideSpawnRequest,
     decideInvitation, markMentionHandled, markAllMentionsHandled,
   } = useStudioActions();
 
@@ -407,16 +407,16 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                 </button>
               </div>
 
-              <div className="cb-central-cell cb-central-cell--directory">
-                <Theme theme="g100" className="cb-directory-theme-wrap">
-                  <button type="button" className="cb-directory-black-btn" title={t('homeDirectorySub')} onClick={() => setDirectoryOpen(true)}>
-                    <div className="cb-directory-black-top">
-                      <span className="cb-directory-black-eyebrow">{t('homeDirectoryEyebrow', { sites: Math.max(sites.length, 1) })}</span>
-                      <Earth size={18} className="cb-directory-black-icon" aria-hidden="true" />
+              <div className="cb-central-cell cb-central-cell--site-console">
+                <Theme theme="g100" className="cb-site-console-theme-wrap">
+                  <button type="button" className="cb-site-console-black-btn" title={t('homeSiteConsoleSub')} onClick={() => setSiteConsoleOpen(true)}>
+                    <div className="cb-site-console-black-top">
+                      <span className="cb-site-console-black-eyebrow">{t('homeSiteConsoleEyebrow', { sites: Math.max(sites.length, 1) })}</span>
+                      <Earth size={18} className="cb-site-console-black-icon" aria-hidden="true" />
                     </div>
-                    <div className="cb-directory-black-footer">
-                      <span className="cb-directory-black-heading">{t('homeDirectoryTitle')}</span>
-                      <ArrowUpRight size={18} className="cb-directory-black-arrow" aria-hidden="true" />
+                    <div className="cb-site-console-black-footer">
+                      <span className="cb-site-console-black-heading">{t('homeSiteConsoleTitle')}</span>
+                      <ArrowUpRight size={18} className="cb-site-console-black-arrow" aria-hidden="true" />
                     </div>
                   </button>
                 </Theme>
@@ -547,7 +547,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                             >
                               <div className="cb-anim-feed-clip">
                                 <div className="cb-fluid-feed-card">
-                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => holdThread ? openThread(holdThread.id, hold.triggerPostSeq) : setDirectoryOpen(true)}>
+                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => holdThread ? openThread(holdThread.id, hold.triggerPostSeq) : setSiteConsoleOpen(true)}>
                                     <div className="cb-fluid-card-top">
                                       <span className="cb-2x-hold-actors">
                                         <Avatar address={hold.requesterAddress} size="xs" disablePopover />

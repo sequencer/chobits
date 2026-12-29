@@ -495,16 +495,6 @@ pub(super) fn run_init(
             let fed = site
                 .federation
                 .get_or_insert_with(FederationConfig::default);
-            let dir_url_def = fed.directory_url.clone().unwrap_or_default();
-            fed.directory_url = non_empty(Some(prompt_value(
-                reader,
-                writer,
-                "Federation directory URL (empty for standalone)",
-                &dir_url_def,
-            )?));
-            if fed.directory_url.is_none() {
-                fed.directory_spiffe_path = None;
-            }
             let pub_def = fed.advertised_url.clone().unwrap_or_default();
             fed.advertised_url = non_empty(Some(prompt_value(
                 reader,
@@ -774,17 +764,13 @@ mod tests {
     }
 
     #[test]
-    fn wizard_switches_backends_and_allows_directory_only_discovery() {
+    fn wizard_switches_backends_and_configures_standalone_site() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.json");
         std::fs::write(&cfg, r#"{"site":{"id":"dev","blobs":{"backend":"s3","bucket":"old","prefix":"old","region":"old","endpoint_url":"https://example.org"}}}"#).unwrap();
         // Accept the site, transport and permission defaults, then choose
-        // memory storage and directory discovery without a SPIFFE identity.
-        let answers = format!(
-            "{}y\nmemory\n\ny\nhttps://directory.example.org\n{}",
-            "\n".repeat(14),
-            "\n".repeat(7)
-        );
+        // memory storage and skip federation/SPIFFE peering.
+        let answers = format!("{}y\nmemory\n\nn\n\n\n", "\n".repeat(14));
         run_init(
             ConfigInitArgs::default(),
             resolve_config_defaults(Some(&cfg)),
@@ -802,17 +788,14 @@ mod tests {
                 ..BlobsConfig::default()
             }
         );
-        assert_eq!(
-            site.federation.unwrap().directory_url.as_deref(),
-            Some("https://directory.example.org")
-        );
+        assert!(site.federation.is_none());
     }
 
     #[test]
     fn init_interactive_prompts_cleanly_for_server_settings() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("inter.json");
-        let input = b"my-box\nKVM host\n\n\n\n\n\n127.0.0.1:9191\nunix\n\ny\n\n\n\n\n\nn\nn\nn\n";
+        let input = b"my-box\nKVM host\n\n\n\n\n\n127.0.0.1:9191\nunix\n\ny\n\n\n\n\nn\nn\nn\n";
         let mut out = Vec::new();
         run_init(
             ConfigInitArgs::default(),

@@ -60,10 +60,6 @@ path = "src/lib.rs"
 name = "chobits"
 path = "src/main.rs"
 
-[[bin]]
-name = "chobits-directory"
-path = "src/bin/chobits-directory.rs"
-
 [dependencies]
 chobits-protocol = { workspace = true, features = ["sqlx-errors"] }
 chobits-config.workspace = true

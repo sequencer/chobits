@@ -48,7 +48,7 @@ export const LeftSidebar = memo(function LeftSidebar({
   const sidebarSearch = useStudioChannelSelector('search', (s) => s.sidebarSearch);
   const {
     centerView, activeProjectId, activeThreadId,
-    directoryOpen, viewerCollapsed, visibleProjects, openThreads,
+    siteConsoleOpen, viewerCollapsed, visibleProjects, openThreads,
     actionableCount, enabledCronjobsCount, totalWikiPages,
     getProject, getThreadAccess, getUnreadCountForThread, canTalkInProject,
     canMoveThreadToProject, isThreadUserPinned,
@@ -57,7 +57,7 @@ export const LeftSidebar = memo(function LeftSidebar({
       const projects = s.getVisibleProjects();
       return {
         centerView: s.centerView, activeProjectId: s.activeProjectId,
-        activeThreadId: s.activeThreadId, directoryOpen: s.directoryOpen,
+        activeThreadId: s.activeThreadId, siteConsoleOpen: s.siteConsoleOpen,
         viewerCollapsed: s.collapsedProjectsByViewer[s.viewer],
         visibleProjects: projects, openThreads: s.openThreads,
         actionableCount: s.getDashboardActionableCount(),
@@ -111,7 +111,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         </div>
         <div className="cb-left-rail-bottom">
           <span className="cb-left-rail-divider" aria-hidden="true" />
-          <button type="button" className="cb-left-rail-btn" aria-pressed={directoryOpen} aria-label={t('topbarDirectory')} title={t('topbarDirectory')} onClick={() => actions.setDirectoryOpen(!directoryOpen)}><Earth size={18} aria-hidden="true" /></button>
+          <button type="button" className="cb-left-rail-btn" aria-pressed={siteConsoleOpen} aria-label={t('topbarSiteConsole')} title={t('topbarSiteConsole')} onClick={() => actions.setSiteConsoleOpen(!siteConsoleOpen)}><Earth size={18} aria-hidden="true" /></button>
         </div>
       </aside>
     );
@@ -326,7 +326,7 @@ export const LeftSidebar = memo(function LeftSidebar({
       </div>
 
       <div className="cb-sidebar-footer">
-        <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>{t('topbarDirectory')}</Button>
+        <Button kind={siteConsoleOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setSiteConsoleOpen(true)}>{t('topbarSiteConsole')}</Button>
       </div>
       {resizeHandle}
       {pendingMove && movingThread && (

@@ -7,7 +7,6 @@
 
 let
   cfg = config.services.chobits;
-  dirCfg = config.services.chobits-directory;
 
   spiffeOptions = {
     enable = lib.mkEnableOption "SPIFFE X.509-SVID mTLS identity via SPIRE Workload API";
@@ -242,7 +241,7 @@ in
     enable = lib.mkEnableOption "Chobits federation site services (core, Share Server, and optional workspace)";
 
     package = lib.mkPackageOption pkgs "chobits" {
-      extraDescription = "Must provide `chobits`, `babylon`, `aigis`, `chobits-directory`, and wrapped `share/chobits/studio`.";
+      extraDescription = "Must provide `chobits`, `babylon`, `aigis`, and wrapped `share/chobits/studio`.";
     };
 
     listenAddress = lib.mkOption {
@@ -421,13 +420,6 @@ in
       default = null;
       example = "https://site-a.internal:8788";
       description = "Reachable HTTPS origin advertised to peer federation sites (`site.federation.advertised_url`).";
-    };
-
-    directoryUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      example = "http://127.0.0.1:8700";
-      description = "Shared federation directory base URL (`site.federation.directory_url`).";
     };
 
     stateDir = lib.mkOption {
@@ -821,12 +813,6 @@ in
         description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/fed/v1/peer/threads/*` and other `/fed/v1/peer/*` routes.";
       };
 
-      directorySpiffePath = lib.mkOption {
-        type = lib.types.str;
-        default = "/directory";
-        description = "Expected SPIFFE URI path when dialing `directoryUrl` (`site.federation.directory_spiffe_path`).";
-      };
-
       autoAcceptPeers = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
@@ -840,52 +826,6 @@ in
       description = ''
         Optional SQLite database path (`site.database_path`). When `null`, defaults to `<stateDir>/site.db`.
       '';
-    };
-  };
-
-  options.services.chobits-directory = {
-    enable = lib.mkEnableOption "Chobits shared federation directory service";
-
-    package = lib.mkPackageOption pkgs "chobits" {
-      extraDescription = "Must provide `chobits-directory`.";
-    };
-
-    listenAddress = lib.mkOption {
-      type = lib.types.str;
-      default = "127.0.0.1";
-      description = "IP address for `chobits-directory` to bind to.";
-    };
-
-    port = lib.mkOption {
-      type = lib.types.port;
-      default = 8700;
-      description = "TCP port for `chobits-directory`.";
-    };
-
-    openFirewall = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Whether to open `services.chobits-directory.port` in the NixOS firewall.";
-    };
-
-    extraEnvironment = lib.mkOption {
-      type = lib.types.attrsOf lib.types.str;
-      default = { };
-      description = "Additional environment variables passed to `chobits-directory.service`.";
-    };
-
-    databasePath = lib.mkOption {
-      type = lib.types.str;
-      default = "/var/lib/chobits-directory/directory.db";
-      description = "SQLite database path for `chobits-directory` (`CHOBITS_DIRECTORY_DB_PATH`).";
-    };
-
-    spiffe = spiffeOptions // {
-      requireRead = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Require SPIFFE client certs on `GET /fed/v1/directory/resources` as well as `POST`.";
-      };
     };
   };
 
@@ -1116,15 +1056,11 @@ in
           // lib.optionalAttrs (cfg.studioDist != null) {
             studio_assets_dir = lib.mkDefault (toString cfg.studioDist);
           }
-          // lib.optionalAttrs (effectivePeerListenAddress != null || cfg.directoryUrl != null) {
+          // lib.optionalAttrs (effectivePeerListenAddress != null) {
             federation =
-              lib.optionalAttrs (effectivePeerListenAddress != null) {
+              {
                 listen_addr = lib.mkDefault "${formatHost effectivePeerListenAddress}:${toString cfg.peerPort}";
                 advertised_url = lib.mkDefault cfg.siteEndpoint;
-              }
-              // lib.optionalAttrs (cfg.directoryUrl != null) {
-                directory_url = lib.mkDefault cfg.directoryUrl;
-                directory_spiffe_path = lib.mkDefault cfg.spiffe.directorySpiffePath;
               }
               // lib.optionalAttrs (cfg.spiffe.autoAcceptPeers != [ ]) {
                 auto_accept_peers = lib.mkDefault cfg.spiffe.autoAcceptPeers;
@@ -1238,12 +1174,10 @@ EOF
         description = "Chobits core site server (${cfg.siteId})";
         after =
           [ "network-online.target" ]
-          ++ lib.optional dirCfg.enable "chobits-directory.service"
           ++ lib.optional cfg.spiffe.enable "spire-agent.service"
           ++ lib.optional autoInternalMtls "chobits-internal-mtls-init.service";
         wants =
           [ "network-online.target" ]
-          ++ lib.optional dirCfg.enable "chobits-directory.service"
           ++ lib.optional cfg.spiffe.enable "spire-agent.service"
           ++ lib.optional autoInternalMtls "chobits-internal-mtls-init.service";
         wantedBy = [ "multi-user.target" ];
@@ -1386,49 +1320,6 @@ EOF
             EnvironmentFile = cfg.workspace.environmentFile;
           };
       };
-
-      chobits-directory = lib.mkIf dirCfg.enable {
-        description = "Chobits shared federation directory";
-        after =
-          [ "network-online.target" ]
-          ++ lib.optional dirCfg.spiffe.enable "spire-agent.service";
-        wants =
-          [ "network-online.target" ]
-          ++ lib.optional dirCfg.spiffe.enable "spire-agent.service";
-        wantedBy = [ "multi-user.target" ];
-        environment =
-          {
-            CHOBITS_DIRECTORY_LISTEN_ADDR = "${formatHost dirCfg.listenAddress}:${toString dirCfg.port}";
-            CHOBITS_DIRECTORY_DB_PATH = dirCfg.databasePath;
-          }
-          // spiffeEnv dirCfg.spiffe
-          // lib.optionalAttrs dirCfg.spiffe.enable {
-            CHOBITS_DIRECTORY_REQUIRE_SPIFFE_READ = if dirCfg.spiffe.requireRead then "1" else "0";
-          }
-          // dirCfg.extraEnvironment;
-        serviceConfig =
-          {
-            DynamicUser = true;
-            StateDirectory = "chobits-directory";
-            StateDirectoryMode = "0750";
-            ExecStart = "${dirCfg.package}/bin/chobits-directory";
-            Restart = "on-failure";
-            RestartSec = "1s";
-            NoNewPrivileges = true;
-            PrivateTmp = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            RestrictAddressFamilies =
-              [
-                "AF_INET"
-                "AF_INET6"
-              ]
-              ++ lib.optional dirCfg.spiffe.enable "AF_UNIX";
-          }
-          // lib.optionalAttrs dirCfg.spiffe.enable {
-            BindReadOnlyPaths = [ "-${builtins.dirOf dirCfg.spiffe.socketPath}" ];
-          };
-      };
     };
 
     networking.firewall.allowedTCPPorts =
@@ -1445,7 +1336,6 @@ EOF
       ) cfg.share.peerPort
       ++ lib.optional (
         cfg.enable && cfg.workspace.enable && cfg.workspace.openIngressFirewall
-      ) cfg.workspace.ingressPort
-      ++ lib.optional (dirCfg.enable && dirCfg.openFirewall) dirCfg.port;
+      ) cfg.workspace.ingressPort;
   };
 }

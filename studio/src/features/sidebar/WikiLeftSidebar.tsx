@@ -19,7 +19,7 @@ const EMPTY_PAGES: ProjectWikiPage[] = [];
 export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { pages, activeSlug, wikiDraftMode, canEdit, directoryOpen, actionableCount, enabledCronjobsCount, totalWikiPages } =
+  const { pages, activeSlug, wikiDraftMode, canEdit, siteConsoleOpen, actionableCount, enabledCronjobsCount, totalWikiPages } =
     useStudioSelector((s) => {
       const p = s.wikiByProject[project.id] ?? EMPTY_PAGES;
       const projects = s.getVisibleProjects();
@@ -28,7 +28,7 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
         activeSlug: s.activeWikiSlugByProject[project.id] ?? p[0]?.slug ?? '',
         wikiDraftMode: s.wikiDraftMode,
         canEdit: s.canTalkInProject(project),
-        directoryOpen: s.directoryOpen,
+        siteConsoleOpen: s.siteConsoleOpen,
         actionableCount: s.getDashboardActionableCount(),
         enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
         totalWikiPages: projects.reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
@@ -125,8 +125,8 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
       </div>
 
       <div className="cb-sidebar-footer">
-        <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>
-          {t('topbarDirectory')}
+        <Button kind={siteConsoleOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setSiteConsoleOpen(true)}>
+          {t('topbarSiteConsole')}
         </Button>
       </div>
       {resizeHandle}

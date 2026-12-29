@@ -9,7 +9,7 @@ use crate::federation::crypto::{
 };
 use crate::federation::db::{dt_to_ms, parse_json, to_json};
 use crate::federation::types::{
-    Actor, Address, FedError, FedResult, SiteDirectoryEntry, SiteFeatures, derive_site_uuid,
+    Actor, Address, FedError, FedResult, SiteFeatures, SiteProfile, derive_site_uuid,
     same_account_id,
 };
 pub use crate::federation::types::{
@@ -585,7 +585,7 @@ impl FederationEngine {
         }
         for candidate in candidate_addrs {
             if let Some(existing_caps) = sqlx::query_scalar::<_, String>(
-                "SELECT capabilities FROM directory_resources WHERE site_id = $1 AND address = $2",
+                "SELECT capabilities FROM site_resources WHERE site_id = $1 AND address = $2",
             )
             .bind(self.site_id())
             .bind(&candidate)
@@ -601,7 +601,7 @@ impl FederationEngine {
                 }
                 let caps_str = to_json(&caps)?;
                 sqlx::query(
-                    "UPDATE directory_resources
+                    "UPDATE site_resources
                      SET capabilities = $1
                      WHERE site_id = $2 AND address = $3",
                 )
@@ -676,7 +676,7 @@ impl FederationEngine {
             candidates.push(format!("{}@{}", resource.short_name(), resource.site));
         }
         for addr in candidates {
-            for table in ["directory_resources"] {
+            for table in ["site_resources"] {
                 let sql = format!(
                     "SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2"
                 );
@@ -795,7 +795,7 @@ impl FederationEngine {
             }
         }
 
-        for table in ["directory_resources"] {
+        for table in ["site_resources"] {
             let sql = format!("SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2");
             if let Some(caps_str) = sqlx::query_scalar::<_, String>(&sql)
                 .bind(self.site_id())
@@ -1422,7 +1422,7 @@ impl FederationEngine {
         } else if resource.site == self.site_id() {
             let active = if resource.is_worker_resource() {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM directory_resources
+                    "SELECT 1 FROM site_resources
                      WHERE site_id = $1 AND resource_site = $1 AND LOWER(address) = LOWER($2)
                        AND kind = 'service' AND blocked = 0
                      LIMIT 1",
@@ -1660,7 +1660,7 @@ impl FederationEngine {
             "SELECT sp.remote_site_id, sp.remote_site_uuid, sp.trust_domain,
                     sp.public_key_b64, COALESCE(ds.endpoint, ''), COALESCE(ds.blocked, 0)
              FROM site_pins sp
-             LEFT JOIN directory_sites ds
+             LEFT JOIN peer_sites ds
                ON ds.site_id = sp.site_id AND ds.remote_site_id = sp.remote_site_id
              WHERE sp.site_id = $1
              ORDER BY sp.remote_site_id ASC",
@@ -1700,7 +1700,7 @@ impl FederationEngine {
             "SELECT p.remote_site_uuid, p.trust_domain, p.public_key_b64,
                     s.endpoint, s.blocked
              FROM site_pins p
-             LEFT JOIN directory_sites s
+             LEFT JOIN peer_sites s
                ON s.site_id = p.site_id AND s.remote_site_id = p.remote_site_id
              WHERE p.site_id = $1 AND p.remote_site_id = $2
              LIMIT 1",
@@ -2079,7 +2079,7 @@ impl FederationEngine {
                 )
                 .await?;
             }
-            let dir_entry = SiteDirectoryEntry {
+            let dir_entry = SiteProfile {
                 site_id: peer_site_id.clone(),
                 endpoint: endpoint.clone(),
                 public_key_b64: payload.public_key_b64.clone(),
@@ -2089,7 +2089,7 @@ impl FederationEngine {
                 features: payload.features.clone(),
                 refreshed_at: now,
             };
-            self.upsert_pinned_directory_site_tx(&mut *tx, &dir_entry)
+            self.upsert_pinned_peer_site_tx(&mut *tx, &dir_entry)
                 .await?;
         }
 
@@ -2234,9 +2234,9 @@ impl FederationEngine {
                 &record.peer_public_key_b64,
             )
             .await?;
-            self.upsert_pinned_directory_site_tx(
+            self.upsert_pinned_peer_site_tx(
                 &mut *tx,
-                &SiteDirectoryEntry {
+                &SiteProfile {
                     site_id: record.peer_site_id.clone(),
                     endpoint: record.peer_endpoint.clone(),
                     public_key_b64: record.peer_public_key_b64.clone(),
@@ -2477,7 +2477,7 @@ impl FederationEngine {
                 entry.trust_domain = ack.trust_domain.clone();
                 entry
             } else {
-                SiteDirectoryEntry {
+                SiteProfile {
                     site_id: ack.site_id.clone(),
                     endpoint: validated_endpoint.unwrap_or_else(|| ack.endpoint.clone()),
                     public_key_b64: ack.public_key_b64.clone(),
@@ -2491,7 +2491,7 @@ impl FederationEngine {
                     refreshed_at: Utc::now(),
                 }
             };
-            self.upsert_pinned_directory_site_tx(&mut *tx, &dir_entry)
+            self.upsert_pinned_peer_site_tx(&mut *tx, &dir_entry)
                 .await?;
         }
 
@@ -2745,9 +2745,9 @@ impl FederationEngine {
                 &peer_pk,
             )
             .await?;
-            self.upsert_pinned_directory_site_tx(
+            self.upsert_pinned_peer_site_tx(
                 &mut *tx,
-                &SiteDirectoryEntry {
+                &SiteProfile {
                     site_id: peer_site_id.clone(),
                     endpoint: endpoint.clone(),
                     public_key_b64: peer_pk.clone(),
@@ -2771,11 +2771,11 @@ impl FederationEngine {
         Ok(record)
     }
 
-    /// Upsert a site directory entry during verified pairing (allowed to set pinned site metadata).
-    pub(crate) async fn upsert_pinned_directory_site_tx(
+    /// Upsert a site profile during verified pairing (allowed to set pinned site metadata).
+    pub(crate) async fn upsert_pinned_peer_site_tx(
         &self,
         tx: &mut SqliteConnection,
-        entry: &SiteDirectoryEntry,
+        entry: &SiteProfile,
     ) -> FedResult<()> {
         if let Some(origin) = &entry.features.share_origin {
             validate_peer_endpoint_url(origin, self.config.allow_loopback_peers)?;
@@ -2784,15 +2784,15 @@ impl FederationEngine {
         let refreshed_ms = dt_to_ms(entry.refreshed_at);
         let uuid_str = entry.site_uuid.map(|u| u.to_string());
         sqlx::query(
-            "INSERT INTO directory_sites
+            "INSERT INTO peer_sites
                 (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
                  description, features, refreshed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (site_id, remote_site_id) DO UPDATE SET
                 endpoint = excluded.endpoint,
                 public_key_b64 = excluded.public_key_b64,
-                site_uuid = COALESCE(excluded.site_uuid, directory_sites.site_uuid),
-                trust_domain = COALESCE(excluded.trust_domain, directory_sites.trust_domain),
+                site_uuid = COALESCE(excluded.site_uuid, peer_sites.site_uuid),
+                trust_domain = COALESCE(excluded.trust_domain, peer_sites.trust_domain),
                 description = excluded.description,
                 features = excluded.features,
                 refreshed_at = excluded.refreshed_at",

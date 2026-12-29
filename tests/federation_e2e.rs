@@ -244,7 +244,7 @@ async fn spawn_federation_site_split(
     site_id: &str,
     dir: &EphemeralDir,
     serial: u8,
-    shared_dir_url: Option<String>,
+    _shared_dir_url: Option<String>,
     mutate: impl FnOnce(&mut SiteConfig),
 ) -> (
     FederationEngine,
@@ -270,7 +270,6 @@ async fn spawn_federation_site_split(
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("credentials").join("site-ml-dsa-44.key")))
-        .shared_directory_url(shared_dir_url)
         .spiffe_svid(Some(svid.clone()))
         .spiffe_trust_domains(vec!["chobits.test".into()])
         .require_spiffe_peers(true)
@@ -415,7 +414,7 @@ async fn only_authenticated_pairing_updates_the_pinned_share_origin() {
 
     let mut unsigned = b.local_site_entry();
     unsigned.features.share_origin = Some("https://other.example".into());
-    a.upsert_directory_site(&unsigned).await.unwrap();
+    a.upsert_peer_site(&unsigned).await.unwrap();
     assert_eq!(a.peer_share_origin(b.site_id()).await.unwrap(), Some(url.clone()));
 
     abort_all(hb);
@@ -3529,7 +3528,7 @@ async fn e2e_r18_peer_v3_capability_checks_fail_closed_before_outbox_commit() {
     // Missing/malformed/v2 metadata must reject before committing any deliverable outbox row.
     for bad_caps in ["{}", "not-json", r#"{"protocol_version":2}"#] {
         sqlx::query(
-            "UPDATE directory_sites SET features = $1 WHERE site_id = 'site-a' AND remote_site_id = 'site-b'",
+            "UPDATE peer_sites SET features = $1 WHERE site_id = 'site-a' AND remote_site_id = 'site-b'",
         )
         .bind(bad_caps)
         .execute(site_a.db.pool())
@@ -3565,7 +3564,7 @@ async fn e2e_r18_peer_v3_capability_checks_fail_closed_before_outbox_commit() {
 
     // Restoring v3 succeeds cleanly.
     sqlx::query(
-        "UPDATE directory_sites SET features = $1 WHERE site_id = 'site-a' AND remote_site_id = 'site-b'",
+        "UPDATE peer_sites SET features = $1 WHERE site_id = 'site-a' AND remote_site_id = 'site-b'",
     )
     .bind(r#"{"protocol_version":3}"#)
     .execute(site_a.db.pool())
@@ -4218,7 +4217,7 @@ async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
     let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let new_home_peer = format!("https://{}", peer_listener.local_addr().unwrap());
     home_cfg.endpoint = new_home_peer.clone();
-    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&new_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4316,7 +4315,7 @@ async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
     let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rec_home_peer = format!("https://{}", rec_listener.local_addr().unwrap());
     home_cfg.endpoint = rec_home_peer.clone();
-    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&rec_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4408,7 +4407,7 @@ async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
     let rev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rev_home_peer = format!("https://{}", rev_listener.local_addr().unwrap());
     home_cfg.endpoint = rev_home_peer.clone();
-    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&rev_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4594,7 +4593,7 @@ async fn e2e_per_stream_outbox_fifo_head_of_line_blocking_and_stream_independenc
     let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let deg_home_peer = format!("https://{}", peer_listener.local_addr().unwrap());
     home_cfg.endpoint = deg_home_peer.clone();
-    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&deg_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4715,7 +4714,7 @@ async fn e2e_per_stream_outbox_fifo_head_of_line_blocking_and_stream_independenc
     let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rec_home_peer = format!("https://{}", rec_listener.local_addr().unwrap());
     home_cfg.endpoint = rec_home_peer.clone();
-    sqlx::query("UPDATE directory_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&rec_home_peer)
         .execute(remote.db.pool())
         .await

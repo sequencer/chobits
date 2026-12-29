@@ -3559,7 +3559,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         (c2, c1)
     };
 
-    // 1. `/fed/v1/discover`: humans see directory resources; agent_token sees thread participants only.
+    // 1. `/fed/v1/discover`: humans see local site resources; agent_token sees thread participants only.
     let human_disc: Value = http
         .get(format!("{url}/fed/v1/discover"))
         .header("x-auth-issuer", "idp")

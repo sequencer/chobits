@@ -17,8 +17,6 @@ pub struct Settings {
     pub(crate) config_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "SiteOptions::is_empty")]
     pub(crate) site: SiteOptions,
-    #[serde(skip_serializing_if = "DirectoryOptions::is_empty")]
-    pub(crate) directory: DirectoryOptions,
     #[serde(skip_serializing_if = "WorkerOptions::is_empty")]
     pub(crate) worker: WorkerOptions,
     #[serde(skip_serializing_if = "SandboxOptions::is_empty")]
@@ -65,8 +63,6 @@ pub(crate) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) database_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) directory_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) state_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) runtime_dir: Option<PathBuf>,
@@ -84,8 +80,6 @@ pub(crate) struct SiteOptions {
     pub(crate) storage: SiteStorageOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) require_spiffe_peers: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) directory_spiffe_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) share: Option<ShareServiceConfig>,
     #[serde(
@@ -107,7 +101,6 @@ impl SiteOptions {
             && self.auth_gateway.is_none()
             && self.http.is_empty()
             && self.database_url.is_none()
-            && self.directory_url.is_none()
             && self.state_dir.is_none()
             && self.runtime_dir.is_none()
             && self.workspaces_dir.is_none()
@@ -117,7 +110,6 @@ impl SiteOptions {
             && self.harness_permission_limits.is_empty()
             && self.storage.is_empty()
             && self.require_spiffe_peers.is_none()
-            && self.directory_spiffe_path.is_none()
             && self.share.is_none()
             && self.workspace.is_none()
             && self.internal.is_none()
@@ -192,25 +184,6 @@ impl SiteHttpOptions {
             && self.peer_listen_addr.is_none()
             && self.allow_non_loopback.is_none()
             && self.max_body_bytes.is_none()
-    }
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct DirectoryOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) listen_addr: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) require_spiffe_read: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) database_path: Option<String>,
-}
-
-impl DirectoryOptions {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.listen_addr.is_none()
-            && self.require_spiffe_read.is_none()
-            && self.database_path.is_none()
     }
 }
 
@@ -485,7 +458,6 @@ impl Settings {
         env.string("CHOBITS_SITE_DESCRIPTION", &mut self.site.description);
         env.string("CHOBITS_SITE_ENDPOINT", &mut self.site.http.public_url);
         env.string("CHOBITS_DATABASE_URL", &mut self.site.database_url);
-        env.string("CHOBITS_DIRECTORY_URL", &mut self.site.directory_url);
         env.path("CHOBITS_STATE_DIR", &mut self.site.state_dir);
         env.path("CHOBITS_RUNTIME_DIR", &mut self.site.runtime_dir);
         env.path("CHOBITS_STUDIO_DIST", &mut self.site.studio_dist);
@@ -573,22 +545,6 @@ impl Settings {
             "CHOBITS_REQUIRE_SPIFFE_PEERS",
             &mut self.site.require_spiffe_peers,
         )?;
-        env.string(
-            "CHOBITS_DIRECTORY_SPIFFE_PATH",
-            &mut self.site.directory_spiffe_path,
-        );
-        env.string(
-            "CHOBITS_DIRECTORY_LISTEN_ADDR",
-            &mut self.directory.listen_addr,
-        );
-        env.flag(
-            "CHOBITS_DIRECTORY_REQUIRE_SPIFFE_READ",
-            &mut self.directory.require_spiffe_read,
-        )?;
-        env.string(
-            "CHOBITS_DIRECTORY_DB_PATH",
-            &mut self.directory.database_path,
-        );
         // Resolve only the site's credential. The shared worker file is a fallback.
         if let Some(value) = read("CHOBITS_WORKER_TOKEN") {
             let token = value

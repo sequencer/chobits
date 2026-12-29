@@ -10,7 +10,6 @@ fn documented_configurations_round_trip() {
         include_str!("../docs/configuration/examples/tcp-gateway.json"),
         include_str!("../docs/configuration/examples/shared.json"),
         include_str!("../docs/configuration/examples/worker.json"),
-        include_str!("../docs/configuration/examples/directory.json"),
         include_str!("../docs/configuration/examples/federated.json"),
     ] {
         let settings = parse_settings_str(raw, None).unwrap();
@@ -82,6 +81,8 @@ fn reject_invalid_or_ambiguous_configurations() {
         r#"{"site":{"id":"x","auth_gateway":{"listen_addr":"127.0.0.1:8789","trusted_ips":["localhost"]}}}"#,
         r#"{"site":{"id":"x","blobs":{"backend":"s3"}}}"#,
         r#"{"site":{"id":"x","federation":{"listen_addr":"127.0.0.1:8788"}}}"#,
+        r#"{"site":{"id":"x","federation":{"directory_url":"https://dir.example"}}}"#,
+        r#"{"directory":{"listen_addr":"127.0.0.1:8700"}}"#,
         r#"{"site":{"id":"x","workers":{"local_owners":{}}}}"#,
         r#"{"site":{"id":"x","workers":{"entries":[]}}}"#,
         r#"{"site":{"id":"x","worker_api":{"token_file":"relative"}}}"#,

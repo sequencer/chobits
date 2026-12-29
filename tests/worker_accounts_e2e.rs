@@ -963,7 +963,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
     // Pair & pin site-a <-> site-b mutually.
     engine_a
-        .upsert_directory_site(&engine_b.local_site_entry())
+        .upsert_peer_site(&engine_b.local_site_entry())
         .await
         .unwrap();
     engine_a
@@ -971,7 +971,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .await
         .unwrap();
     engine_b
-        .upsert_directory_site(&engine_a.local_site_entry())
+        .upsert_peer_site(&engine_a.local_site_entry())
         .await
         .unwrap();
     engine_b
@@ -1218,7 +1218,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
         .unwrap();
 
     engine_a
-        .upsert_directory_site(&engine_b.local_site_entry())
+        .upsert_peer_site(&engine_b.local_site_entry())
         .await
         .unwrap();
     engine_a
@@ -1226,7 +1226,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
         .await
         .unwrap();
     engine_b
-        .upsert_directory_site(&engine_a.local_site_entry())
+        .upsert_peer_site(&engine_a.local_site_entry())
         .await
         .unwrap();
     engine_b

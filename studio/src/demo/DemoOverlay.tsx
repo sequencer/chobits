@@ -66,7 +66,7 @@ function studioNav(patch: Partial<StudioUrlState> & Pick<StudioUrlState, 'center
   window.dispatchEvent(new PopStateEvent('popstate'));
 }
 
-function setDirectoryTearsheetOpen(wantOpen: boolean, selectWorkerPoolTab = false): void {
+function setSiteConsoleTearsheetOpen(wantOpen: boolean, selectWorkerPoolTab = false): void {
   if (typeof document === 'undefined') return;
   window.requestAnimationFrame(() => {
     const firstBtn = document.querySelector<HTMLButtonElement>('.cds--header__global button.cds--header__action');
@@ -167,7 +167,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
       }
       if (scenarioId === 'execution-gate' || scenarioId === 'account-pool') server.setPersona('alice@laptop');
       studioNav(SCENARIO_ROUTES[scenarioId]);
-      setDirectoryTearsheetOpen(scenarioId === 'account-pool', scenarioId === 'account-pool');
+      setSiteConsoleTearsheetOpen(scenarioId === 'account-pool', scenarioId === 'account-pool');
       if (scenarioId === 'execution-gate') scrollPendingHoldCardIntoView();
     },
     [scenarios, server, snap.authMode.kind],
@@ -212,7 +212,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
 
   const handleReset = useCallback(() => {
     const wasUnmapped = snap.authMode.kind !== 'ok';
-    setDirectoryTearsheetOpen(false);
+    setSiteConsoleTearsheetOpen(false);
     server.resetWorld();
     if (wasUnmapped && typeof window !== 'undefined') { window.location.reload(); return; }
     studioNav({ centerView: 'dashboard' });

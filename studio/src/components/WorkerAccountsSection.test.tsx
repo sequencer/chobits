@@ -579,7 +579,7 @@ describe('SpawnAgentFields Account Slot Picker', () => {
     const disabled = options.filter((item) => item.getAttribute('aria-disabled') === 'true');
     expect(disabled.map((item) => item.textContent)).toEqual([
       expect.stringContaining('[仅限所有者]'),
-      expect.stringContaining('[需在目录中申请借用审批]'),
+      expect.stringContaining('[需在站点管理中申请借用审批]'),
       expect.stringContaining('[限额耗尽]'),
     ]);
     await act(async () => disabled[0]!.click());

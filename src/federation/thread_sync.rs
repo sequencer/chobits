@@ -106,7 +106,7 @@ pub async fn verify_incoming_thread_op(
 
 impl FederationEngine {
     /// Ensure a pinned peer explicitly advertises v3 protocol support inside an existing tx (R18, S §8.3).
-    /// Fails closed on missing directory row, malformed JSON, unversioned capabilities, or version < 3.
+    /// Fails closed on missing peer site row, malformed JSON, unversioned capabilities, or version < 3.
     pub(crate) async fn require_peer_supports_v3_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -116,7 +116,7 @@ impl FederationEngine {
             return Ok(());
         }
         let features_raw: Option<String> = sqlx::query_scalar(
-            "SELECT features FROM directory_sites WHERE site_id = $1 AND remote_site_id = $2",
+            "SELECT features FROM peer_sites WHERE site_id = $1 AND remote_site_id = $2",
         )
         .bind(self.site_id())
         .bind(peer_site)

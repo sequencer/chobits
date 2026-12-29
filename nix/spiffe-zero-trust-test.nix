@@ -1,6 +1,6 @@
 # Multi-VM NixOS Zero-Trust SPIFFE integration test for Chobits:
 #   - SPIRE 1.16.0 `sshpop` node attestation + `systemd:id:` kernel workload attestation
-#   - SPIFFE mTLS across `chobits-directory` and `chobits` peering (spoof & forged header rejection)
+#   - SPIFFE mTLS across `chobits` peering (spoof & forged header rejection)
 #   - `bubblewrap` sandbox isolation (`/run/spire` masked; sensitive env vars scrubbed)
 #   - Cross-site Execution Gate human release on v3 threads
 {
@@ -217,7 +217,6 @@ let
         openPeerFirewall = true;
         inherit siteId;
         siteEndpoint = "https://${hostName}:8788";
-        directoryUrl = "https://control:8700";
         workerTokenFile = "/etc/chobits/worker-token";
 
         share = {
@@ -319,18 +318,6 @@ pkgs.testers.runNixOSTest {
             WorkloadAttestor.systemd.plugin_data = { };
             WorkloadAttestor.unix.plugin_data = { };
           };
-        };
-      };
-
-      services.chobits-directory = {
-        enable = true;
-        package = chobitsPkg;
-        listenAddress = "0.0.0.0";
-        port = 8700;
-        openFirewall = true;
-        spiffe = {
-          enable = true;
-          trustDomains = [ trustDomain ];
         };
       };
     };
@@ -480,7 +467,6 @@ pkgs.testers.runNixOSTest {
               f"spire-server entry create -socketPath ${adminSocket} -parentID '{parent_id}' {sel_args} {dns_args} -spiffeID '{spiffe_id}'"
           )
 
-      register_entry(control_agent_id, ["systemd:id:chobits-directory.service"], "spiffe://${trustDomain}/directory", ["directory.control", "control", "localhost"])
       register_entry(sitea_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
       register_entry(sitea_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-a/share", ["site-a.internal", "siteA", "localhost"])
       register_entry(sitea_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-a/workspace", ["site-a.internal", "siteA", "localhost"])
@@ -488,11 +474,6 @@ pkgs.testers.runNixOSTest {
       register_entry(siteb_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
       register_entry(siteb_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-b/share", ["site-b.internal", "siteB", "localhost"])
       register_entry(siteb_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-b/workspace", ["site-b.internal", "siteB", "localhost"])
-
-      control.succeed("systemctl reset-failed chobits-directory.service || true")
-      control.succeed("systemctl restart chobits-directory.service")
-      control.wait_for_unit("chobits-directory.service")
-      control.wait_for_open_port(8700)
 
       for vm, units in [
           (siteA, ["chobits.service", "babylon.service", "aigis.service", "chobits-worker@codex.service"]),
@@ -512,36 +493,9 @@ pkgs.testers.runNixOSTest {
           )
       print("  [ok] All SPIFFE-authenticated services came up")
 
-      print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer thread ops, & exposed worker/local routes ===")
+      print("=== Scene 2: Verify SPIFFE mTLS rejects peer thread ops & exposed worker/local routes ===")
       siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
       siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
-
-      directory_url = "https://control:8700/fed/v1/directory/resources"
-      code, denial = siteA.execute(f"curl -sS --cacert /tmp/spire-bundle.pem {directory_url} 2>&1")
-      assert code != 0 and "certificate required" in denial.lower(), denial
-      authenticated, _ = https_api(siteA, "GET", directory_url,
-                                   cert="/tmp/roguesite/svid.0.pem", key="/tmp/roguesite/svid.0.key")
-      assert authenticated == 200
-
-      st_dir, _ = https_api(
-          siteA,
-          "POST",
-          "https://control:8700/fed/v1/directory/resources",
-          {
-              "address": "codex-deploy@site-b",
-              "site_id": "site-b",
-              "kind": "service",
-              "description": "Spoofed",
-              "capabilities": {},
-              "site_endpoint": "https://siteA:8788",
-              "site_public_key": "fake",
-              "refreshed_at": "2026-01-01T00:00:00Z",
-          },
-          cert="/tmp/roguesite/svid.0.pem",
-          key="/tmp/roguesite/svid.0.key",
-          expect_ok=False,
-      )
-      assert st_dir == 403, f"Expected 403 for spoofed directory publish, got {st_dir}"
 
       st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/peer/threads/submit", {}, expect_ok=False)
       assert st_unauth == 403, f"Expected 403 for unauthenticated peer thread submit, got {st_unauth}"
@@ -598,7 +552,7 @@ pkgs.testers.runNixOSTest {
           "displayName": "Ops Admin",
       })
       siteA.succeed("chobits person admin ops --admin-socket /run/chobits/admin.sock --non-interactive")
-      local_api(siteA, "POST", "/fed/v1/directory/publish", {
+      local_api(siteA, "POST", "/fed/v1/site/resources/publish", {
           "address": "planner@site-a",
           "kind": "agent",
           "description": "Planner on Site A",
@@ -609,7 +563,7 @@ pkgs.testers.runNixOSTest {
           "displayName": "Security Admin",
       })
       siteB.succeed("chobits person admin secadmin --admin-socket /run/chobits/admin.sock --non-interactive")
-      local_api(siteB, "POST", "/fed/v1/directory/publish", {
+      local_api(siteB, "POST", "/fed/v1/site/resources/publish", {
           "address": "codex-deploy@site-b",
           "kind": "service",
           "description": "Privileged deploy service on Site B",

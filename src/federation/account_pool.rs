@@ -6,7 +6,7 @@ use crate::federation::crypto::{
     canonical_hash, extract_raw_json_member, verify_signed_peer_slot_sync_verbatim,
 };
 use crate::federation::db::{dt_to_ms, parse_json, to_json};
-use crate::federation::directory::UpsertDirectoryResource;
+use crate::federation::site_registry::UpsertSiteResource;
 use crate::federation::peering::is_share_policy_currently_active;
 use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
@@ -1224,9 +1224,9 @@ impl FederationEngine {
             return Ok(OutboundSlotDecision::NoSlotContext);
         }
 
-        // Look up cached `accountSlotId` for `remote_target` in `directory_resources`.
+        // Look up cached `accountSlotId` for `remote_target` in `site_resources`.
         let slot_id_opt: Option<String> = sqlx::query_scalar::<_, String>(
-            "SELECT capabilities FROM directory_resources
+            "SELECT capabilities FROM site_resources
              WHERE site_id = $1 AND address = $2",
         )
         .bind(self.site_id())
@@ -3803,7 +3803,7 @@ impl FederationEngine {
         let models_json = serde_json::to_value(&sanitized_models).unwrap_or_else(|_| json!([]));
         let corr_rows = sqlx::query(
             "SELECT address, description, capabilities, 1 AS published, 0 AS hold_inbound, NULL AS last_harness
-             FROM directory_resources
+             FROM site_resources
              WHERE site_id = $1 AND resource_site = $1
                AND kind = 'service' AND blocked = 0",
         )
@@ -4147,13 +4147,13 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
 
-                // Mirror the delegated remote worker service and its model catalog into local directory cache.
+                // Mirror the delegated remote worker service and its model catalog into local site_resources cache.
                 if let Ok(w_addr) = Address::from_str(payload.worker_address.trim())
                     && !w_addr.is_account()
                     && w_addr.site == payload.origin_site
                 {
                     let existing_dir = sqlx::query(
-                        "SELECT description, capabilities FROM directory_resources
+                        "SELECT description, capabilities FROM site_resources
                          WHERE site_id = $1 AND address = $2",
                     )
                     .bind(self.site_id())
@@ -4186,9 +4186,9 @@ impl FederationEngine {
                         }
                     }
                     let _ = self
-                        .upsert_directory_resource_tx(
+                        .upsert_site_resource_tx(
                             &mut tx,
-                            &UpsertDirectoryResource {
+                            &UpsertSiteResource {
                                 address: w_addr,
                                 site_id: payload.origin_site.clone(),
                                 kind: ResourceKind::Service,

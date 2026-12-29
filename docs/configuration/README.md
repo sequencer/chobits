@@ -1,6 +1,6 @@
 # Chobits configuration
 
-The site, directory and worker adapters read the same JSON format. The
+The site and worker adapters read the same JSON format. The
 executable selects its role. A shared file can describe more than one role.
 
 The canonical schema is defined as typed Rust structs in
@@ -20,7 +20,6 @@ chobits config describe site.auth_gateway
 | Babylon (`babylon`) | `site.id` | Site ID, Share Server listeners/origins, internal mTLS credentials and `site.blobs` backend |
 | Aigis (`aigis`) | `site.id` | Site ID, workspace listeners/origins, internal mTLS credentials and writable `paths.workspaces_dir` |
 | Worker | `worker` when using a worker-only file | The same token as the site, a reachable worker API and the selected harness executable |
-| Directory | `directory` when using a directory-only file | A writable database location |
 
 You can save a partial file with `config set`. Startup checks the settings
 for the process you run. A site ID
@@ -101,7 +100,6 @@ of the Nix store and restrict access to the account running the process.
 | Share Server peer blob mTLS | `site.share.peer_listen_addr` | Off. NixOS uses port `8793` when `peer_origin` is set. |
 | Workspace + preview unified ingress | `site.workspace.listen_addr` | `127.0.0.1:8793` (NixOS uses `8790`) |
 | Internal loopback mTLS (core / share / workspace) | `site.internal.core_listen_addr`, `site.share.internal_listen_addr`, `site.workspace.internal_listen_addr` | Loopback ports `8790` / `8792` / `8794` (NixOS uses `18790` / `18791` / `18792`) |
-| Directory process | `directory.listen_addr` | `127.0.0.1:8700` |
 
 ### Auth gateway
 
@@ -200,7 +198,7 @@ with `name`, `url` and optional `tool_timeout_secs`.
 The default Chobits permission ceiling is `workspace-write`. A harness limit
 can only lower `site.max_worker_permission`. The values `read-only`,
 `workspace-write` and `full-access` apply to claim authorization and agent
-commands. For example, a read-only agent cannot use `erza spawn`.
+commands. For example, a read-only agent cannot use `erza agent spawn`.
 These settings do not restrict the files a harness can change.
 
 **By default, harnesses run unattended with the worker account's access.**
@@ -243,7 +241,7 @@ shorter than the 30 second lease.
 | `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` or `<state_dir>/run` | `/run/chobits` |
 | `paths.workspaces_dir` | `<state_dir>/workspaces` | `<state_dir>/workspaces` |
 
-The SQLite files default to `site.db` and `directory.db` under the state
+The SQLite database defaults to `site.db` under the state
 directory. Blob storage defaults to `fs` under `<state_dir>/blobs`. Use
 `site.blobs.backend = "s3"` with a required `bucket` and runtime credentials,
 or `memory` for disposable tests. The request limit is 16 MiB and the blob
@@ -301,8 +299,7 @@ Manage resource approvals in Studio. There is no `local_owners` setting.
 For [peering](examples/federated.json), configure both a bind address and an
 HTTPS origin in `site.federation.advertised_url`. Supply a SPIFFE workload
 socket or the full certificate, private key and CA bundle. The identity
-trust domain is used by default. Directory discovery alone requires only
-`site.federation.directory_url`. See the [directory example](examples/directory.json).
+trust domain is used by default.
 
 On site A, start a request and leave the command running.
 
@@ -323,8 +320,7 @@ and the final request as JSON to stdout. It exits successfully only on
 approval. The request expires five minutes after issuance, even across restarts.
 Use `chobits peer list --status expired` to inspect expired requests. Start
 a fresh pairing if the deadline passes. Existing pins and inbound rules in
-`site.federation.auto_accept_peers` can approve immediately. Directory entries
-never start pairing.
+`site.federation.auto_accept_peers` can approve immediately.
 
 ### Configuration lookup
 
@@ -380,7 +376,7 @@ codex-chan connect --check --config /path/to/copy.json
 | `site.http.listen_addr`, `site.http.allow_non_loopback` | Same leaf names under `site.worker_api` |
 | `site.studio` | `site.auth_gateway` with `trusted_ips` replacing `trusted_proxies` |
 | `site.http.proxy_listen_addr`, `trusted_proxies`, `proxy_socket` | `site.auth_gateway.listen_addr`, `trusted_ips`, `socket_path` |
-| `site.http.peer_listen_addr`, `site.http.public_url`, `site.directory_url` | `site.federation.listen_addr`, `advertised_url`, `directory_url` |
+| `site.http.peer_listen_addr`, `site.http.public_url` | `site.federation.listen_addr`, `advertised_url` |
 | `site.database_url`, `site.studio_dist`, `site.storage` | `site.database_path`, `site.studio_assets_dir`, `site.blobs` |
 | `site.http.max_body_bytes`, `site.studio.max_agent_hop_depth` | `site.max_request_bytes`, `site.max_agent_hop_depth` |
 | `site.default_worker_permission`, entry `permission` | `site.max_worker_permission`, `site.harness_permission_limits.<name>` |

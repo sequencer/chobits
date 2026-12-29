@@ -99,14 +99,14 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
 
   return (
     <section className="cb-teams-section" data-testid="teams-section">
-      <div className="cb-dir-section-head">
-        <h3 className="cb-dir-section-title">{t('teamsHeading')}</h3>
+      <div className="cb-site-section-head">
+        <h3 className="cb-site-section-title">{t('teamsHeading')}</h3>
         <Tag size="sm" type="cool-gray">{filteredTeams.length}</Tag>
       </div>
 
       <Layer>
         <form onSubmit={(e) => void handleCreateSubmit(e)} className="cb-teams-toolbar">
-          <div className="cb-dir-inline-field">
+          <div className="cb-site-inline-field">
             <TextInput
               id="cb-team-create-name"
               size="sm"
@@ -117,7 +117,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
               onChange={(e) => setNewName(e.target.value)}
             />
           </div>
-          <div className="cb-dir-inline-field-wide">
+          <div className="cb-site-inline-field-wide">
             <TextInput
               id="cb-team-create-desc"
               size="sm"
@@ -137,7 +137,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
       {error && <InlineNotification kind="error" lowContrast hideCloseButton title={error} />}
 
       {filteredTeams.length > 0 ? (
-        <ul className="cb-dir-grid">
+        <ul className="cb-site-grid">
           {filteredTeams.map((team) => {
             const memberAddrSet = new Set(team.members.map((m) => parseIdentityAddress(m.address).canonical));
             const availableHumans = sameSiteHumans.filter((h) => !memberAddrSet.has(parseIdentityAddress(h.address).canonical));
@@ -145,17 +145,17 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
             const selectedAddr = availableHumans.some((h) => h.address === stored) ? (stored ?? '') : (availableHumans[0]?.address ?? '');
 
             return (
-              <li key={team.id} className="cb-dir-grid-item">
-                <Tile className="cb-dir-card" data-testid={`team-card-${team.id}`}>
-                  <div className="cb-dir-card-head">
-                    <h4 className="cb-dir-card-title">{team.name}</h4>
+              <li key={team.id} className="cb-site-grid-item">
+                <Tile className="cb-site-card" data-testid={`team-card-${team.id}`}>
+                  <div className="cb-site-card-head">
+                    <h4 className="cb-site-card-title">{team.name}</h4>
                     <Tag size="sm" type="cool-gray">{t('teamsMemberCount', { count: team.members.length })}</Tag>
                   </div>
 
-                  {team.description && <div className="cb-dir-card-subtitle">{team.description}</div>}
+                  {team.description && <div className="cb-site-card-subtitle">{team.description}</div>}
 
                   {team.members.length > 0 ? (
-                    <div className="cb-dir-tag-row">
+                    <div className="cb-site-tag-row">
                       {team.members.map((member) => {
                         const visible = formatVisibleAddress(member.address);
                         const aria = t('teamsRemoveMemberAria', { addr: visible });
@@ -179,10 +179,10 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                   )}
 
                   {team.canManage && (
-                    <div className="cb-dir-divider">
+                    <div className="cb-site-divider">
                       <Layer>
-                        <div className="cb-dir-inline-form">
-                          <div className="cb-dir-inline-field">
+                        <div className="cb-site-inline-form">
+                          <div className="cb-site-inline-field">
                             <DropdownField
                               id={`cb-team-add-member-${team.id}`}
                               size="sm"
@@ -208,7 +208,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                         </div>
                       </Layer>
 
-                      <div className="cb-dir-card-footer-end">
+                      <div className="cb-site-card-footer-end">
                         <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => setDeletingTeam(team)}>
                           {t('teamsDeleteBtn')}
                         </Button>

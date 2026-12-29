@@ -167,7 +167,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                 </div>
                 <IdentityBadge address={addr} alwaysFull disablePopover />
                 {parsed.uuid && (
-                  <div className="cb-dir-tag-row">
+                  <div className="cb-site-tag-row">
                     <Tag size="sm" type="cool-gray" title={t('uuidBadgeTitle')}><span className="cb-modal-mono">~{parsed.uuid}</span></Tag>
                   </div>
                 )}
@@ -208,7 +208,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
               <InfoRow label={t('siteLabel')}>
                 {siteInfo ? (
                   <>
-                    <div className="cb-dir-tag-row">
+                    <div className="cb-site-tag-row">
                       <strong>{siteInfo.label}</strong>
                       <span className="cb-modal-mono cb-modal-helper">({siteInfo.id})</span>
                       <IconIndicator kind={SITE_KIND[siteInfo.status] ?? 'failed'} label={translateSiteStatus(siteInfo.status, tc)} />
@@ -222,13 +222,13 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                 <InfoRow label={tc('threadPrefix', { iid: activeThread.iid })}>
                   {isAgent ? (
                     participant ? (
-                      <div className="cb-dir-tag-row">
+                      <div className="cb-site-tag-row">
                         <span>{t('wakePolicy')} <code className="cb-modal-mono">{participant.triggerPolicy ?? 'mention'}</code></span>
                         {hasRunning && <IconIndicator kind="in-progress" label={tc('runRunning')} />}
                       </div>
                     ) : t('notParticipant')
                   ) : (
-                    <div className="cb-dir-tag-row">
+                    <div className="cb-site-tag-row">
                       {targetAccess && <Tag size="sm" type={ROLE_TAG[targetAccess.roleLabel] ?? 'cool-gray'}>{translateRoleLabel(targetAccess.roleLabel, tc)}</Tag>}
                       {sameIdentity(viewer, addr) && (
                         <span>{(activeThread.viewerSubscribed ?? participant?.subscribed) ? t('subscribed') : t('notSubscribed')}</span>

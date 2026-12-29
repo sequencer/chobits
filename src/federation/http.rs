@@ -17,7 +17,7 @@ use crate::federation::account_pool::{
     WorkerLogoutAckRequest,
 };
 use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
-use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
+use crate::federation::site_registry::{PublishResourceRequest, UpsertSiteResource};
 use crate::federation::gate::HoldDecisionRequest;
 use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, UpdateUserSecretReq};
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
@@ -222,15 +222,14 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/me/thread-drafts/{draft_id}",
             put(update_thread_draft).delete(delete_thread_draft),
         )
-        // Discovery, peers & directory
+        // Discovery, peers & site resources
         .route("/fed/v1/discover", get(discover))
-        .route("/fed/v1/directory/sites", get(list_directory_sites))
-        .route("/fed/v1/directory/publish", post(publish_resource))
+        .route("/fed/v1/site/peers", get(list_site_peers))
+        .route("/fed/v1/site/resources/publish", post(publish_resource))
         .route(
-            "/fed/v1/directory/resources",
-            get(list_directory).post(upsert_directory),
+            "/fed/v1/site/resources",
+            get(list_site_resources).post(upsert_site_resource),
         )
-        .route("/fed/v1/directory/sync", post(sync_directory))
         .route("/fed/v1/peers/{site_id}/health", get(peer_health))
         // Projects & wikis (home-only)
         .route(
@@ -1622,7 +1621,7 @@ async fn discover(
     )?))
 }
 
-async fn list_directory_sites(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+async fn list_site_peers(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
     Ok(Json(serde_json::to_value(engine.discover_sites(None).await?)?))
 }
 
@@ -1647,30 +1646,19 @@ async fn publish_resource(
     Ok(Json(serde_json::to_value(rec)?))
 }
 
-async fn list_directory(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
+async fn list_site_resources(State(engine): State<FederationEngine>) -> FedResult<Json<Value>> {
     Ok(Json(serde_json::to_value(engine.discover(None).await?)?))
 }
 
-async fn upsert_directory(
+async fn upsert_site_resource(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-    Json(req): Json<UpsertDirectoryResource>,
+    Json(req): Json<UpsertSiteResource>,
 ) -> FedResult<Json<Value>> {
     if !engine.is_site_admin_async(&actor).await? {
         return Err(FedError::Forbidden("Site admin authority required".into()));
     }
-    Ok(Json(serde_json::to_value(engine.upsert_directory_resource(&req).await?)?))
-}
-
-async fn sync_directory(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    if !engine.is_site_admin_async(&actor).await? {
-        return Err(FedError::Forbidden("Site admin authority required".into()));
-    }
-    let synced = engine.sync_shared_directory(None).await?;
-    Ok(Json(json!({ "ok": true, "synced": synced })))
+    Ok(Json(serde_json::to_value(engine.upsert_site_resource(&req).await?)?))
 }
 
 async fn peer_health(

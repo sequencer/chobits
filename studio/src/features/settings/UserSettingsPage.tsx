@@ -440,7 +440,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                       <InlineNotification kind="error" lowContrast title={t('settingsSpawnedAgentsHeading')} subtitle={agentDeleteError} onCloseButtonClick={() => setAgentDeleteError(null)} />
                     )}
                     {myAgents.length > 0 && (
-                      <div className="cb-dir-search-bar">
+                      <div className="cb-site-search-bar">
                         <TextInput
                           id="settings-agents-filter"
                           size="sm"

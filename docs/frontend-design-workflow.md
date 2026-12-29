@@ -51,7 +51,7 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
    nix develop -c sh -c 'cd studio && CHOBITS_GATEWAY=http://127.0.0.1:8081 npx vite --port 5174'
    ```
 
-4. **Multi-site testing for peering and the remote resource directory**
+4. **Multi-site testing for peering and Site Console**
    ```sh
    just demo
    ```
@@ -112,5 +112,5 @@ When `studio/package-lock.json` changes, update `npmDepsHash` in [`pkgs/studio/p
 | `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
 | `04 · Right Workbench & Editor` | `StudioEditorPane`, `MonacoSurface` (`IBM Plex Mono`), `FileBrowser`, `FileTree`, `GitBranchPopover`, `LanguagePicker`, `LineCounts` + `editor.scss` | `studio/src/features/editor/` |
 | `05 · Tearsheets & Modals` | `NewThreadModal` (`Tearsheet`), `SpawnAgentModal` (`TearsheetNarrow`), `NewProjectModal` (`Modal`) + `modals.scss` | `studio/src/features/modals/` |
-| `05 · Tearsheets & Modals` | `DirectoryModal` (`Tearsheet` + `Tabs`), `WorkerAccountsSection` (`CarbonQuotaMeter`), `TeamsSection`, `WebCliLoginModal` (`ComposedModal` PTY), `IdentityPopover` (cached Superformula image) | `studio/src/components/` |
+| `05 · Tearsheets & Modals` | `SiteConsoleModal` (`Tearsheet` + `Tabs`), `WorkerAccountsSection` (`CarbonQuotaMeter`), `TeamsSection`, `WebCliLoginModal` (`ComposedModal` PTY), `IdentityPopover` (cached Superformula image) | `studio/src/components/` |
 | `06 · Screens & Dashboards` | `ActivityDashboard`, `ProjectDashboard`, `ProjectSettings`, `ProjectWikiPage`, `GlobalWikiDashboard`, `UserSettingsPage` + `dashboard.scss` | `studio/src/features/{dashboard,projects,settings}/` |

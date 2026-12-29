@@ -90,12 +90,9 @@ imports = [
   inputs.chobits.nixosModules.worker
 ];
 
-services.chobits-directory.enable = true;
-
 services.chobits = {
   enable = true;
   siteId = "workstation";
-  directoryUrl = "http://127.0.0.1:8700";
   workerTokenFile = "/run/secrets/chobits-worker-token";
 
   worker = {
@@ -328,7 +325,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
       cliTitle: 'Local dev & static demo build',
       cliDesc: 'Run inside nix develop without configuring external OIDC or TLS.',
       nixTitle: 'NixOS federation site module',
-      nixDesc: 'Declare the site server, directory endpoint, and isolated CLI worker instances.',
+      nixDesc: 'Declare the site server, peer federation, and isolated CLI worker instances.',
     },
 
     footerBrand: 'Chobits Studio',

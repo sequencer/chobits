@@ -39,8 +39,8 @@ import { isUncategorizedProjectId } from './types/models';
 const LazyNoDataEmptyState = lazy(() =>
   import('./components/CarbonEmptyState').then((m) => ({ default: m.NoDataEmptyState })),
 );
-const DirectoryModal = lazy(() =>
-  import('./components/DirectoryModal').then((m) => ({ default: m.DirectoryModal })),
+const SiteConsoleModal = lazy(() =>
+  import('./components/SiteConsoleModal').then((m) => ({ default: m.SiteConsoleModal })),
 );
 const IdentityPopover = lazy(() =>
   import('./components/IdentityPopover').then((m) => ({ default: m.IdentityPopover })),
@@ -123,7 +123,7 @@ function StudioWorkspaceShell(): JSX.Element {
     threadFocusSeq,
     fileBrowserOpen,
     identityPopoverOpen,
-    directoryOpen,
+    siteConsoleOpen,
     newThreadModalOpen,
     newProjectModalOpen,
     spawnAgentModalOpen,
@@ -151,7 +151,7 @@ function StudioWorkspaceShell(): JSX.Element {
       threadFocusSeq: s.threadFocusSeq,
       fileBrowserOpen: s.fileBrowserOpen,
       identityPopoverOpen: s.identityPopover !== null,
-      directoryOpen: s.directoryOpen,
+      siteConsoleOpen: s.siteConsoleOpen,
       newThreadModalOpen: s.newThreadModalOpen,
       newProjectModalOpen: s.newProjectModalOpen,
       spawnAgentModalOpen: s.spawnAgentModalOpen,
@@ -183,7 +183,7 @@ function StudioWorkspaceShell(): JSX.Element {
   const isThreadView = centerView === 'thread' && Boolean(activeThread);
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
   const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
-  const modalOpen = directoryOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || cronjobModalOpen;
+  const modalOpen = siteConsoleOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || cronjobModalOpen;
   // Discard transient panels when their route or available space changes.
   if (panel && (
     panel.view !== centerView || panel.project !== activeProjectId || panel.thread !== activeThreadId ||
@@ -515,7 +515,7 @@ function StudioWorkspaceShell(): JSX.Element {
 
       <Suspense fallback={null}>
         {identityPopoverOpen && <IdentityPopover />}
-        {directoryOpen && <DirectoryModal />}
+        {siteConsoleOpen && <SiteConsoleModal />}
         {newThreadModalOpen && <NewThreadModal />}
         {newProjectModalOpen && <NewProjectModal />}
         {spawnAgentModalOpen && <SpawnAgentModal />}

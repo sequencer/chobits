@@ -2,7 +2,7 @@
 # (`docs/server-spec.md`).
 #
 # Spins up four isolated NixOS VMs:
-#   - `directory`: Shared federation directory (`chobits-directory` on :8700)
+#   - `siteA`: Site server (`chobits` on :8787/:8788) with isolated SQLite + workers
 #   - `siteA`:     SQLite + `chobits` (`site-a`) + `codex-chan` + `omp-chan`
 #   - `siteB`:     SQLite + `chobits` (`site-b`) + `codex-chan`
 #   - `siteC`:     SQLite + `chobits` (`site-c`) + `omp-chan` (joins dynamically!)
@@ -102,7 +102,7 @@ EOF
         return json.loads(result.stdout)
 
     def request_review(name, nonce, idle):
-        catalog = agent_command("harnesses", "--site", "site-b", "--json")
+        catalog = agent_command("agent", "harnesses", "--site", "site-b", "--json")
         if len(catalog) != 1 or catalog[0]["site"] != "site-b":
             raise ValueError(f"Unexpected remote catalog {catalog}")
         worker = catalog[0]
@@ -112,7 +112,7 @@ EOF
         model = next((m for m in worker["models"] if "high" in m["reasoningEfforts"]), None)
         if worker["status"] != "online" or worker["modelsLoading"] or not model:
             raise ValueError(f"No online reviewer in {catalog}")
-        args = ("spawn", "--harness", worker["address"], "--model", model["id"], "--effort", "high",
+        args = ("agent", "spawn", "--harness", worker["address"], "--model", model["id"], "--effort", "high",
                 "--permission", "workspace-write", "--name", name, "--reason", "Independent review",
                 "--idempotency-key", f"review-{nonce}", "--json")
         if not idle:
@@ -378,7 +378,6 @@ EOF
         CHOBITS_REQUIRE_SPIFFE_PEERS = "1";
         CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS = "spiffe://demo.test/site/site-a";
       };
-      directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
 
       settings.worker = {
@@ -442,14 +441,10 @@ EOF
         out = node.succeed(f"python3 -c {json.dumps(py)}")
         return json.loads(out) if out.strip() else None
 
-    print("Booting Chobits 4-VM QEMU federation cluster (directory, siteA, siteB, siteC)...")
-    directory.start()
+    print("Booting Chobits 3-VM QEMU federation cluster (siteA, siteB, siteC)...")
     siteA.start()
     siteB.start()
     siteC.start()
-
-    directory.wait_for_unit("chobits-directory.service")
-    directory.wait_for_open_port(8700)
 
     for node, units in [
         (siteA, ["chobits.service", "babylon.service", "aigis.service", "chobits-dev-auth-proxy.service"]),
@@ -498,7 +493,7 @@ EOF
         else:
             raise AssertionError(f"Workers did not connect: {expected}")
         for address, description, capabilities in resources:
-            api(node, "POST", "/fed/v1/directory/publish", {
+            api(node, "POST", "/fed/v1/site/resources/publish", {
                 "address": address,
                 "kind": "service",
                 "description": description,
@@ -601,18 +596,6 @@ pkgs.testers.runNixOSTest {
   };
 
   nodes = {
-    directory = { ... }: {
-      imports = [ chobitsModule ];
-
-      services.chobits-directory = {
-        enable = true;
-        package = chobitsPkg;
-        listenAddress = "0.0.0.0";
-        port = 8700;
-        openFirewall = true;
-      };
-    };
-
     siteA = mkSiteNode {
       siteId = "site-a";
       hostName = "siteA";
@@ -681,13 +664,9 @@ pkgs.testers.runNixOSTest {
             time.sleep(0.25)
         raise AssertionError(f"Timed out waiting for: {desc}")
 
-    print("=== Scene 1: Boot directory, siteA, and siteB (isolated SQLite per VM) ===")
-    directory.start()
+    print("=== Scene 1: Boot siteA and siteB (isolated SQLite per VM) ===")
     siteA.start()
     siteB.start()
-
-    directory.wait_for_unit("chobits-directory.service")
-    directory.wait_for_open_port(8700)
 
     for node, units in [
         (siteA, ["chobits.service", "babylon.service", "aigis.service",
@@ -721,7 +700,7 @@ pkgs.testers.runNixOSTest {
         assert request["status"] == "approved", request
 
     def publish(node, worker, harness, description):
-        _, resource = api(node, "POST", "/fed/v1/directory/publish", {
+        _, resource = api(node, "POST", "/fed/v1/site/resources/publish", {
             "address": worker, "kind": "service", "description": description,
             "capabilities": {"harness": harness, "permission": "workspace-write"},
         })
@@ -861,9 +840,8 @@ pkgs.testers.runNixOSTest {
 
     print("=== Scene 2: Remote post, artifact transfer and read-only observer ===")
     review_worker = publish(siteB, "codex@site-b", "codex", "Code review service")
-    # Allow the directory's 30-second refresh cooldown to expire.
     wait_for("worker discovery", lambda: any(r["address"] == review_worker for r in
-             api(siteA, "GET", "/fed/v1/discover?q=review")[1]), timeout=60)
+             api(siteB, "GET", "/fed/v1/discover?q=review")[1]), timeout=30)
     set_gate(siteB, False)
     t1 = create_thread(siteB, "PR #42 review", "Opening thread for PR #42 review.")
     review = agent(siteB, t1["id"], "reviewer", review_worker)
@@ -1123,7 +1101,7 @@ pkgs.testers.runNixOSTest {
     c_worker = publish(siteC, "omp@site-c", "omp", "Benchmark analyzer")
     analyze = agent(siteC, t_c["id"], "analyzer", c_worker)
     wait_for("site C discovery", lambda: any(r["address"] == c_worker for r in
-             api(siteA, "GET", "/fed/v1/discover?q=benchmark")[1]), timeout=60)
+             api(siteC, "GET", "/fed/v1/discover?q=benchmark")[1]), timeout=30)
     joined_c = join_from_a(siteC, t_c, alice)
     body_c = f"@{analyze} Benchmark fleet throughput"
     post(siteA, joined_c, body_c)

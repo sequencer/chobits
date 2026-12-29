@@ -37,7 +37,7 @@ export const Topbar = memo(function Topbar({
   const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
   const {
-    viewer, streamReconnecting, serviceReadiness, centerView, directoryOpen,
+    viewer, streamReconnecting, serviceReadiness, centerView, siteConsoleOpen,
     enabledCronjobsCount, totalWikiPages,
   } = useStudioSelector(
     (s) => ({
@@ -45,7 +45,7 @@ export const Topbar = memo(function Topbar({
       streamReconnecting: s.streamReconnecting,
       serviceReadiness: s.serviceReadiness,
       centerView: s.centerView,
-      directoryOpen: s.directoryOpen,
+      siteConsoleOpen: s.siteConsoleOpen,
       enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
       totalWikiPages: s.getVisibleProjects().reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
     }),
@@ -110,7 +110,7 @@ export const Topbar = memo(function Topbar({
             </div>
           )}
 
-          <HeaderGlobalAction className="cb-hide-phone" aria-label={t('topbarDirectory')} isActive={directoryOpen} onClick={() => actions.setDirectoryOpen(!directoryOpen)} tooltipAlignment="end">
+          <HeaderGlobalAction className="cb-hide-phone" aria-label={t('topbarSiteConsole')} isActive={siteConsoleOpen} onClick={() => actions.setSiteConsoleOpen(!siteConsoleOpen)} tooltipAlignment="end">
             <Earth size={20} />
           </HeaderGlobalAction>
           <HeaderGlobalAction aria-label={t('topbarSettings')} isActive={centerView === 'settings'} onClick={() => actions.openUserSettings()} tooltipAlignment="end">

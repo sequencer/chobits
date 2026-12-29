@@ -5,13 +5,13 @@ import type { ActionServices } from './services';
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'handleMutationFailure' | 'refreshServiceReadiness' | 'reportError'
   | 'setSearch' | 'setActionError' | 'setThemeState'
-  | 'setTimelineFilterState' | 'setIdentityPopoverState' | 'setDirectoryOpenState' | 'setNewThreadModalOpen'
+  | 'setTimelineFilterState' | 'setIdentityPopoverState' | 'setSiteConsoleOpenState' | 'setNewThreadModalOpen'
   | 'setNewThreadDefaultProjectId' | 'setNewProjectModalOpenState'
 >;
 
 export function createShellActions({
   connected, handleMutationFailure, refreshServiceReadiness, reportError, setSearch, setActionError, setThemeState, setTimelineFilterState,
-  setIdentityPopoverState, setDirectoryOpenState, setNewThreadModalOpen, setNewThreadDefaultProjectId,
+  setIdentityPopoverState, setSiteConsoleOpenState, setNewThreadModalOpen, setNewThreadDefaultProjectId,
   setNewProjectModalOpenState,
 }: Dependencies) {
   return {
@@ -24,7 +24,7 @@ export function createShellActions({
     setSidebarSearch: setSearch,
     setTimelineFilter: setTimelineFilterState,
     setIdentityPopover: setIdentityPopoverState,
-    setDirectoryOpen: setDirectoryOpenState,
+    setSiteConsoleOpen: setSiteConsoleOpenState,
     openNewThreadModal(defaultProjectId) { setNewThreadDefaultProjectId(defaultProjectId ?? null); setNewThreadModalOpen(true); },
     closeNewThreadModal() { setNewThreadModalOpen(false); },
     setNewProjectModalOpen: setNewProjectModalOpenState,

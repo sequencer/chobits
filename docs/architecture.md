@@ -238,7 +238,7 @@ administrator grants and peer relationships in its database. Operators manage
 them through the local admin socket. Offline provisioning is limited to the
 first administrator. An operator initiates each pairing. The receiving site
 has five minutes to approve it, either manually or by its inbound policy.
-Directory discovery and site restarts never initiate pairing.
+Site restarts never initiate pairing.
 
 Operators start workers independently of the site server. A worker connects to
 one executing site and uses that site's shared workspace root. A worker on a
@@ -276,8 +276,7 @@ service identities.
 Each binary has its own Rust package. Production dependencies flow from
 the three packages to shared contracts, configuration and transport.
 No site binary links or launches another service implementation. Run them
-from one release. The optional directory and worker adapters retain their
-own lifecycles.
+from one release. Worker adapters retain their own lifecycles.
 
 Core decides which preview plugins are enabled. Aigis runs them. Workers
 and local tools edit the assigned tree directly. Participants

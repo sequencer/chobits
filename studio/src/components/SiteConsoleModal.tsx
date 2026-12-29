@@ -35,21 +35,21 @@ const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 
   online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative',
 };
 
-function DirSection({ title, count, tagType = 'cool-gray', emptyText, children }: {
+function SiteSection({ title, count, tagType = 'cool-gray', emptyText, children }: {
   title: string; count: number; tagType?: 'cool-gray' | 'purple'; emptyText: string; children: ReactNode;
 }): JSX.Element {
   return (
-    <section className="cb-dir-section">
-      <div className="cb-dir-section-head">
-        <h3 className="cb-dir-section-title">{title}</h3>
+    <section className="cb-site-section">
+      <div className="cb-site-section-head">
+        <h3 className="cb-site-section-title">{title}</h3>
         <Tag size="sm" type={tagType}>{count}</Tag>
       </div>
-      {count > 0 ? <ul className="cb-dir-grid">{children}</ul> : <div className="cb-modal-helper">{emptyText}</div>}
+      {count > 0 ? <ul className="cb-site-grid">{children}</ul> : <div className="cb-modal-helper">{emptyText}</div>}
     </section>
   );
 }
 
-const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
+const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
   const actions = useStudioActions();
   const {
     isSiteAdmin, sites, identities, workerAccountCount, teamCount, activeThread,
@@ -94,7 +94,7 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
     if (!activeThread || !canTalkInThread) return;
     if (mentionAddress) actions.insertTextIntoComposer(activeThread.id, `${formatMentionHandle(mentionAddress)} `);
     if (!isViewingThread) actions.openThread(activeThread.id);
-    actions.setDirectoryOpen(false);
+    actions.setSiteConsoleOpen(false);
     if (typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
         const el = composerTextareaRef.current;
@@ -105,14 +105,14 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   };
 
   const renderHumanCard = (id: Identity): JSX.Element => (
-    <li key={id.address} className="cb-dir-grid-item">
-      <Tile className="cb-dir-card">
-        <div className="cb-dir-card-head">
-          <div className="cb-dir-card-identity">
+    <li key={id.address} className="cb-site-grid-item">
+      <Tile className="cb-site-card">
+        <div className="cb-site-card-head">
+          <div className="cb-site-card-identity">
             <Avatar address={id.address} size="lg" />
-            <div className="cb-dir-card-identity-meta">
+            <div className="cb-site-card-identity-meta">
               <IdentityBadge address={id.address} alwaysFull disablePopover />
-              <div className="cb-dir-tag-row">
+              <div className="cb-site-tag-row">
                 <Tag size="sm" type="cool-gray">{tc('kindHuman')}</Tag>
                 <IconIndicator kind={IDENTITY_KIND[id.status] ?? 'informative'} label={translateIdentityStatus(id.status, tc)} />
               </div>
@@ -120,12 +120,12 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
           </div>
         </div>
 
-        <div className="cb-dir-card-subtitle">
+        <div className="cb-site-card-subtitle">
           <div><strong>{id.displayName}</strong>{id.role && <> &mdash; {id.role}</>}</div>
         </div>
 
         {canTalkInThread && activeThread && (
-          <div className="cb-dir-card-footer">
+          <div className="cb-site-card-footer">
             <span />
             <Button kind="primary" size="sm" renderIcon={Chat} onClick={() => openAndFocusComposer(id.address)}>
               {isViewingThread ? t('insertMentionButton') : t('insertMentionInThreadButton', { iid: activeThread.iid })}
@@ -139,18 +139,18 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   return (
     <>
       <Tearsheet
-        open onClose={() => (loginModalReq ? false : (actions.setDirectoryOpen(false), true))}
+        open onClose={() => (loginModalReq ? false : (actions.setSiteConsoleOpen(false), true))}
         selectorsFloatingMenus={['.cb-stacked-modal', '.cb-identity-popover']}
-        hasCloseIcon closeIconDescription={tc('close')} label={t('directoryAriaLabel')} title={t('directoryTitle')}
+        hasCloseIcon closeIconDescription={tc('close')} label={t('siteConsoleAriaLabel')} title={t('siteConsoleTitle')}
         description={`${sites.length} ${t('sitesHeading')} · ${workerAccountCount} ${t('workerAccountsHeading')} · ${teamCount} ${t('teamsHeading')} · ${humans.length} ${t('humansHeading')}`}
         headerActions={isViewingThread && canTalkInThread ? <Button kind="tertiary" size="sm" renderIcon={Chat} onClick={() => openAndFocusComposer()}>{t('openComposer')}</Button> : undefined}
         navigation={
           <FastTabs
             selectedIndex={activeTab}
             onChange={({ selectedIndex }) => setActiveTab(selectedIndex)}
-            ariaLabel={t('directoryAriaLabel')}
+            ariaLabel={t('siteConsoleAriaLabel')}
             tabs={[
-              `${t('directoryAriaLabel')} (${humans.length})`,
+              t('siteConsoleOverviewTab'),
               `${t('sitesHeading')} (${sites.length})`,
               `${t('workerAccountsHeading')} (${workerAccountCount})`,
               `${t('teamsHeading')} (${teamCount})`,
@@ -159,10 +159,10 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
           />
         }
       >
-        <div className="cb-dir-body">
-          <div className="cb-dir-search-bar">
-            <div className="cb-dir-search-field">
-              <Search id="cb-dir-global-search" size="md" labelText={t('searchAriaLabel')} placeholder={t('searchPlaceholder')} value={query} onChange={(e) => setQuery(e.target.value)} onClear={() => setQuery('')} />
+        <div className="cb-site-body">
+          <div className="cb-site-search-bar">
+            <div className="cb-site-search-field">
+              <Search id="cb-site-global-search" size="md" labelText={t('searchAriaLabel')} placeholder={t('searchPlaceholder')} value={query} onChange={(e) => setQuery(e.target.value)} onClear={() => setQuery('')} />
             </div>
           </div>
           {(activeTab === 0 || activeTab === 2) && <WorkerAccountsSection query={query} onOpenLogin={setLoginModalReq} />}
@@ -170,9 +170,9 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
           {(activeTab === 0 || activeTab === 1) && (
             <>
               {isSiteAdmin && (
-                <div className="cb-dir-gate-policy">
+                <div className="cb-site-gate-policy">
                   <Toggle
-                    id="cb-dir-gate-cross-harness"
+                    id="cb-site-gate-cross-harness"
                     size="sm"
                     labelText={t('gateCrossSiteLabel')}
                     labelA={tc('statusClosed')}
@@ -183,25 +183,25 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
                   <div className="cb-modal-helper">{t('gateCrossSiteDesc')}</div>
                 </div>
               )}
-              <DirSection title={t('sitesHeading')} count={filteredSites.length} emptyText={t('noMatchingSites')}>
+              <SiteSection title={t('sitesHeading')} count={filteredSites.length} emptyText={t('noMatchingSites')}>
                 {filteredSites.map((s) => (
-                  <li key={s.id} className="cb-dir-grid-item">
-                    <Tile className="cb-dir-card">
-                      <div className="cb-dir-card-head">
-                        <span className="cb-dir-card-title cb-modal-mono">{s.id}</span>
+                  <li key={s.id} className="cb-site-grid-item">
+                    <Tile className="cb-site-card">
+                      <div className="cb-site-card-head">
+                        <span className="cb-site-card-title cb-modal-mono">{s.id}</span>
                         <IconIndicator kind={SITE_KIND[s.status] ?? 'failed'} label={translateSiteStatus(s.status, tc)} />
                       </div>
-                      <div className="cb-dir-card-title">{s.label}</div>
-                      <div className="cb-dir-card-subtitle">{t('subnetLabel')}: {[s.endpoint ?? s.subnet, s.transport].filter(Boolean).join(' · ')}</div>
+                      <div className="cb-site-card-title">{s.label}</div>
+                      <div className="cb-site-card-subtitle">{t('subnetLabel')}: {[s.endpoint ?? s.subnet, s.transport].filter(Boolean).join(' · ')}</div>
                       {s.trustDomain && <div className="cb-modal-mono cb-modal-helper">{t('trustDomainLabel')}: {s.trustDomain}</div>}
                     </Tile>
                   </li>
                 ))}
-              </DirSection>
+              </SiteSection>
             </>
           )}
           {(activeTab === 0 || activeTab === 4) && (
-            <DirSection title={t('humansHeading')} count={humans.length} emptyText={t('noMatchingHumans')}>{humans.map(renderHumanCard)}</DirSection>
+            <SiteSection title={t('humansHeading')} count={humans.length} emptyText={t('noMatchingHumans')}>{humans.map(renderHumanCard)}</SiteSection>
           )}
         </div>
       </Tearsheet>
@@ -215,6 +215,6 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   );
 });
 
-export const DirectoryModal = memo(function DirectoryModal(): JSX.Element | null {
-  return useStudioSelector((s) => s.directoryOpen) ? <DirectoryModalBody /> : null;
+export const SiteConsoleModal = memo(function SiteConsoleModal(): JSX.Element | null {
+  return useStudioSelector((s) => s.siteConsoleOpen) ? <SiteConsoleModalBody /> : null;
 });

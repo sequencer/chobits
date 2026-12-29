@@ -184,8 +184,7 @@ canonical JSON. A blob digest instead covers the raw bytes.
 
 ### 2.3 Pairing and discovery
 
-Only an explicit console request initiates pairing. Neither directory discovery
-nor startup initiates a request. Send a signed pairing request to `POST /fed/v1/peer/pair`. The payload
+Only an explicit console request initiates pairing. Startup never initiates a request. Send a signed pairing request to `POST /fed/v1/peer/pair`. The payload
 contains `site_id`, `site_uuid`, `endpoint`, `public_key_b64`, `description`,
 `features`, `spiffe_id`, `trust_domain`, a fresh UUID `pair_nonce`, and the UTC
 RFC 3339 timestamp `issued_at`. Both sites retain the signed issue time as
@@ -210,7 +209,7 @@ cannot reset the deadline and completed decisions keep their status.
    with 409. An authenticated repeat with the identical tuple may refresh
    the endpoint and features. Sites that accept peer artifact fetches advertise
    an optional `features.share_origin` HTTPS origin validated under the same
-   endpoint restrictions and persisted in `directory_sites.features`.
+   endpoint restrictions and persisted in `peer_sites.features`.
 
 On the admin socket, `POST /admin/v1/peers/pair` starts a request.
 `GET /admin/v1/peers/requests` filters by effective status, including
@@ -220,10 +219,11 @@ The two IDs are local to their respective sites. The initiating CLI waits
 for its own request and exits successfully only on approval.
 
 Authenticate `GET /fed/v1/discover?q=...`. Match all whitespace-separated tokens
-case-insensitively across published metadata. Publish only discoverable, active
-resources. Use a 30-second single-flight cooldown for human cache misses.
-For agents, directory search reads the local cache of thread participants.
-Use the [worker catalog](#52-agent-creation) to find resources for a new agent. Directory entries cannot confer membership, overwrite
+case-insensitively across locally published site resources and mirrored peer
+services. Publish only discoverable, active resources.
+For agents, discovery reads the local cache of thread participants.
+Use the [worker catalog](#52-agent-creation) to find resources for a new agent.
+Cached resource entries cannot confer membership, overwrite
 pinned keys or endpoints, or authorize execution. A participating site needs
 a direct pairing with the home. Participants need no pairings with one another.
 
@@ -677,12 +677,12 @@ query the home authenticates the requester and forwards their identity as
 part of a site operation. The resource site evaluates that identity against
 its own policy. A cached response must be scoped to that requester and
 thread. Never disclose account slots, provider credentials, or unrelated
-private resources. Directory discovery alone cannot authorize a spawn.
+private resources. Cached resource records alone cannot authorize a spawn.
 
 Show a local harness as online while it has recent authenticated worker
 activity or an unexpired process lease. An idle claim poll establishes
 presence without acquiring a durable lease. A permission setting or published
-directory record alone cannot establish local worker presence.
+resource record alone cannot establish local worker presence.
 
 The resource site builds each entry from the selected harness's model
 inventory and local authorization policy. Include a model and effort only
@@ -709,7 +709,7 @@ The agent response uses the following camelCase fields. See the
 
 1. Accept exactly one of `workerAddress` or `harness`. Resolve a bare harness
    against the catalog at the requester's site first. Otherwise accept only
-   a unique remote match. Never select by directory order or switch sites
+   a unique remote match. Never select by catalog order or switch sites
    because the selected worker is offline. Freeze the resolved address.
 2. Resolve `model`, then `reasoningEffort` within that model, then
    `sandboxMode` using the advertised defaults for omitted values. Validate
@@ -1654,7 +1654,7 @@ Do not expose peer credentials to browsers or harnesses.
 |---|---|
 | `GET /studio/bootstrap`, `GET /studio/events`, `/me/*`, `/inbox/*` | Authorized views, activity, personal preferences and receipts |
 | `POST /studio/predict/complete`, `POST /studio/predict/continue`, `GET, PATCH /studio/predict/provider` | Local word completion, optional phrase completion and site-admin configuration |
-| `/users/map`, `/peers/{site_id}/health`, `/directory/*`, `GET /discover` | Identity, peer health, publication, discovery |
+| `/users/map`, `/peers/{site_id}/health`, `/site/peers`, `/site/resources`, `/site/resources/publish`, `GET /discover` | Identity, peer health, site resources, discovery |
 | `POST /studio/grants` | [Authorize a direct Studio request](#direct-studio-requests) |
 | `POST /agent/grants` | [Authorize a worker bridge transfer](#direct-artifact-transfers) |
 | `GET /studio/previews`, `PUT /studio/previews/{plugin}` | Installed preview catalog and site-admin enablement |
@@ -1763,7 +1763,7 @@ A spawn decision uses `decision` (`approve` or `reject`) and optional
 `decisionNote`. The response contains the persisted spawn request. Reviewed changes
 are stored before provisioning and the worker address stays fixed.
 
-Studio's worker directory lists the authorized local catalog and mirrored
+Studio's Site Console lists the authorized local catalog and mirrored
 remote service advertisements. A mirrored model inventory is cached
 metadata. Show its worker status as unknown and its allowed permissions as
 empty until there is a requester-scoped catalog response from the resource
@@ -2086,7 +2086,7 @@ cases both locally and across a peer link.
 - Insert the same secret in a reply and a new thread. Submit the opening
   post first. Verify distinct lease IDs, reject reuse of either ID in the
   other thread and confirm exhausting one leaves the other usable.
-- Start two sites with directory discovery and verify neither initiates pairing.
+- Start two sites with peering configured and verify neither initiates pairing.
   Run `peer pair`, deny self-approval, reject from the receiving site and check
   the initiator exits with failure. Repeat with approval and check both pins.
   At exactly five minutes reject decisions and delayed acknowledgments,

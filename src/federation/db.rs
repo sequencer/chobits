@@ -254,6 +254,28 @@ impl FedDb {
                 .await?;
 
             let mut tx = self.begin_write().await?;
+            for (old_table, new_table) in [
+                ("directory_sites", "peer_sites"),
+                ("directory_resources", "site_resources"),
+            ] {
+                let has_old: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $1)",
+                )
+                .bind(old_table)
+                .fetch_one(&mut *tx)
+                .await?;
+                let has_new: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $1)",
+                )
+                .bind(new_table)
+                .fetch_one(&mut *tx)
+                .await?;
+                if has_old && !has_new {
+                    sqlx::query(&format!("ALTER TABLE {old_table} RENAME TO {new_table}"))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             let columns: Vec<String> =
                 sqlx::query_scalar("SELECT name FROM pragma_table_info('thread_posts')")
                     .fetch_all(&mut *tx)
@@ -382,18 +404,6 @@ impl FedDb {
         )
         .execute(&mut *tx)
         .await?;
-
-        // `directory_sites.share_endpoint`: configured HTTPS origin for each paired peer's Share Server.
-        let peer_has_share_ep: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('directory_sites') WHERE name = 'share_endpoint')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !peer_has_share_ep {
-            sqlx::query("ALTER TABLE directory_sites ADD COLUMN share_endpoint TEXT")
-                .execute(&mut *tx)
-                .await?;
-        }
 
         // `turn_steers` auto-steer metadata columns (ack-gated wake settlement + full InputSnapshot).
         let steer_columns: Vec<String> =

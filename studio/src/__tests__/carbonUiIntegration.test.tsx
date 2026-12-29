@@ -24,7 +24,7 @@ import { ProjectWikiPage } from '../features/projects/ProjectWikiPage';
 import { UserSettingsPage } from '../features/settings/UserSettingsPage';
 import { AgentRunsSidebar } from '../features/right-panel/AgentRunsSidebar';
 import { AgentSpawnRequestCard } from '../features/thread/AgentSpawnRequestCard';
-import { DirectoryModal } from '../components/DirectoryModal';
+import { SiteConsoleModal } from '../components/SiteConsoleModal';
 import { DevtoolsSidebar } from '../features/right-panel/DevtoolsSidebar';
 import { computeWakePlan } from '../api/wakePlan';
 import type { AgentSpawnRequest, Identity, Thread } from '../types/models';
@@ -88,7 +88,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(html).toMatch(/\bcds--g10\b/);
     expect(html).toContain('cb-central-2x-matrix');
     expect(html).toContain('cb-poster-new-thread-btn');
-    expect(html).toContain('cb-directory-black-btn');
+    expect(html).toContain('cb-site-console-black-btn');
     expect(html).toContain('cb-pane-edge-handle');
     expect(html).toContain('cb-fluid-batch-bar');
     expect(html).toContain('cb-2x-rebus-svg');
@@ -126,7 +126,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(html.length).toBeGreaterThan(2000);
     expect(html).toContain('cds--');
     expect(html).toContain('cb-central-cell--new-thread');
-    expect(html).toContain('cb-central-cell--directory');
+    expect(html).toContain('cb-central-cell--site-console');
     expect(html).toContain('cb-central-cell--approvals');
     expect(html).toContain('cb-central-cell--mentions');
     expect(html).toContain('cb-central-cell--recent');
@@ -246,7 +246,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     ).toEqual([]);
   });
 
-  it('scopes DirectoryModal, InboxDashboard running agents, SpawnRequest cards, UserSettingsPage cleanup, and wakePlan isolation', () => {
+  it('scopes SiteConsoleModal, InboxDashboard running agents, SpawnRequest cards, UserSettingsPage cleanup, and wakePlan isolation', () => {
     const runningThread: Thread = {
       ...INITIAL_THREADS[0]!,
       items: [
@@ -325,13 +325,13 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
       return <StudioContext.Provider value={{ ...ctx, ...overrides }}>{children}</StudioContext.Provider>;
     }
 
-    // 1. DirectoryModal omits Agents section completely while rendering Sites & Humans
+    // 1. SiteConsoleModal omits Agents section completely while rendering Sites & Humans
     const dirHtml = renderToStaticMarkup(
       <StudioFeatureFlags>
         <I18nProvider>
           <StudioProvider initialBootstrap={customBootstrap}>
-            <StateOverride overrides={{ directoryOpen: true }}>
-              <DirectoryModal />
+            <StateOverride overrides={{ siteConsoleOpen: true }}>
+              <SiteConsoleModal />
             </StateOverride>
           </StudioProvider>
         </I18nProvider>

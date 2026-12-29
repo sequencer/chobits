@@ -289,7 +289,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         summary:
           'Manage CLI quota meters, team sharing, cross-site share_control custodians, and zero-terminal guided OAuth / API token connection.',
         tryHint:
-          'In the Directory tearsheet, find the expired OAuth slot, click Re-login, and step through the Security Connect wizard to commit the slot.',
+          'In the Site Console tearsheet, find the expired OAuth slot, click Re-login, and step through the Security Connect wizard to commit the slot.',
       },
       {
         id: 'wiki-governance',

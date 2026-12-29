@@ -4391,7 +4391,7 @@ impl FederationEngine {
         Ok(out)
     }
 
-    /// Studio's directory includes mirrored services for discovery, even when
+    /// Studio's Site Console includes mirrored services for discovery, even when
     /// their current availability and permissions have not been verified.
     pub async fn studio_worker_catalog(&self, actor: &Actor) -> FedResult<Vec<Value>> {
         let local = self.build_local_worker_catalog_for_requester(Some(&actor.address), None).await?;
@@ -4405,7 +4405,7 @@ impl FederationEngine {
         }).collect();
         let rows = sqlx::query(
             "SELECT address, resource_site, description, capabilities
-             FROM directory_resources
+             FROM site_resources
              WHERE site_id = $1 AND resource_site != $1 AND kind = 'service' AND blocked = 0
              ORDER BY address ASC",
         )
@@ -6027,7 +6027,7 @@ impl FederationEngine {
         let site_rows = sqlx::query(
             "SELECT d.remote_site_id, d.endpoint, d.description, d.blocked, COALESCE(p.trust_domain, d.trust_domain),
                     p.remote_site_id IS NOT NULL AS paired
-             FROM directory_sites d LEFT JOIN site_pins p
+             FROM peer_sites d LEFT JOIN site_pins p
                ON p.site_id = d.site_id AND p.remote_site_id = d.remote_site_id
              WHERE d.site_id = $1 AND d.remote_site_id != $1 ORDER BY d.remote_site_id ASC",
         )

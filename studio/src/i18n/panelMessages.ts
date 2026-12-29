@@ -25,7 +25,7 @@ export const PANEL_MESSAGES = definePairs({
   addMemberTitle: ["添加成员", "Add member"], selectHumanAria: ["选择要添加的成员", "Select human to add"],
   selectPermissionAria: ["选择成员权限", "Select member permission"], permAdminOptionDesc: ["管理员（同创建者权限 · 可管理/置顶）", "Admin (same as creator · manage/pin)"],
   permTalkOptionDesc: ["可发言（阅读并回复）", "Talk (read & post)"], permReadOptionDesc: ["只读", "Read only"], addButton: ["添加", "Add"],
-  allHumansAlreadyMembers: ["通讯录中的所有成员均已加入。", "All directory humans are already members."], deleteProjectTitle: ["删除项目", "Delete Project"],
+  allHumansAlreadyMembers: ["本站所有成员均已加入。", "All site members are already in this project."], deleteProjectTitle: ["删除项目", "Delete Project"],
   deleteProjectDesc: ["删除项目将移除其成员权限与 Wiki 文档，项目下的所有话题将保留并移至「未分类」。", "Deleting this project permanently removes its member ACLs and Wiki pages. Existing threads are preserved and moved to Uncategorized."],
   deleteProjectBtn: ["删除此项目", "Delete project"], deleteProjectConfirmPrompt: ["确认永久删除项目「{name}」？", "Permanently delete project \"{name}\"?"],
   deleteProjectConfirmBtn: ["确认删除", "Confirm delete"], wikiTocTitle: ["本页目录", "On this page"],

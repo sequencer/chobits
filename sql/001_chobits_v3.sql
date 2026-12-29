@@ -68,7 +68,7 @@ CREATE TABLE peer_requests (
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE directory_sites (
+CREATE TABLE peer_sites (
     site_id TEXT NOT NULL,
     remote_site_id TEXT NOT NULL,
     endpoint TEXT NOT NULL,
@@ -82,7 +82,7 @@ CREATE TABLE directory_sites (
     PRIMARY KEY (site_id, remote_site_id)
 );
 
-CREATE TABLE directory_resources (
+CREATE TABLE site_resources (
     site_id TEXT NOT NULL,
     address TEXT NOT NULL,
     resource_site TEXT NOT NULL,

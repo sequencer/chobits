@@ -78,7 +78,7 @@ def _publish_worker_and_spawn_agent(
     worker_address = f"{worker_short_name}@{site.site_id}"
     site.api(
         "POST",
-        "/fed/v1/directory/publish",
+        "/fed/v1/site/resources/publish",
         {
             "address": worker_address,
             "kind": "service",
@@ -772,7 +772,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     worker_address = f"codex@{site.site_id}"
     site.api(
         "POST",
-        "/fed/v1/directory/publish",
+        "/fed/v1/site/resources/publish",
         {
             "address": worker_address,
             "kind": "service",
@@ -963,7 +963,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     worker_address = f"claude@{site.site_id}"
     site.api(
         "POST",
-        "/fed/v1/directory/publish",
+        "/fed/v1/site/resources/publish",
         {
             "address": worker_address,
             "kind": "service",

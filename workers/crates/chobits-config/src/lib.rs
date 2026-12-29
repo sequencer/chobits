@@ -90,9 +90,6 @@ pub struct ConfigDocument {
     /// Worker runtime and harness configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerSection>,
-    /// Federation directory service configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory: Option<DirectoryConfig>,
     /// Filesystem directory overrides for state, runtime, and workspaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<PathsConfig>,
@@ -152,7 +149,7 @@ pub struct SiteConfig {
         deserialize_with = "deserialize_nullable"
     )]
     pub admin_socket_path: Option<Option<String>>,
-    /// Site-to-site federation peering and directory discovery settings.
+    /// Site-to-site federation peering settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub federation: Option<FederationConfig>,
     /// Artifact blob storage settings.
@@ -406,7 +403,7 @@ impl AuthGatewayConfig {
     }
 }
 
-/// Federation peering and directory discovery settings.
+/// Federation peering settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FederationConfig {
@@ -416,12 +413,6 @@ pub struct FederationConfig {
     /// HTTPS origin advertised to remote peers (required with `listen_addr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertised_url: Option<String>,
-    /// HTTP/HTTPS URL of the federation directory service.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory_url: Option<String>,
-    /// Expected SPIFFE path for the directory service (requires `directory_url`, default: `/directory`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory_spiffe_path: Option<String>,
     /// List of auto-accepted peer SPIFFE/site patterns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_accept_peers: Option<Vec<String>>,
@@ -457,7 +448,7 @@ pub struct BlobsConfig {
     pub endpoint_url: Option<String>,
 }
 
-/// Filesystem directory overrides shared by site, worker, and directory roles.
+/// Filesystem directory overrides shared by site and worker roles.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PathsConfig {
@@ -549,21 +540,6 @@ pub struct McpServerConfig {
     /// Optional per-tool call timeout in seconds (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_timeout_secs: Option<u64>,
-}
-
-/// Federation directory service configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DirectoryConfig {
-    /// IP:port bind address for the directory HTTP/mTLS listener (default: `127.0.0.1:8700`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listen_addr: Option<String>,
-    /// Absolute path to the directory SQLite database file (default: `<state_dir>/directory.db`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database_path: Option<String>,
-    /// Require a SPIFFE client certificate for directory read requests (default: `true`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require_spiffe_read: Option<bool>,
 }
 
 /// SPIFFE/mTLS identity transport configuration.
@@ -738,7 +714,7 @@ impl ConfigDocument {
         self.validate_for(Role::All)
     }
 
-    /// Validate the site and directory settings, allowing an incomplete worker section.
+    /// Validate the site settings, allowing an incomplete worker section.
     pub fn validate_server(&self) -> Result<()> {
         self.validate_for(Role::Server)?;
         if let Some(Some(gateway)) = self.site.as_ref().and_then(|s| s.auth_gateway.as_ref()) {
@@ -749,8 +725,8 @@ impl ConfigDocument {
 
     fn validate_for(&self, role: Role) -> Result<()> {
         ensure!(
-            self.site.is_some() || self.worker.is_some() || self.directory.is_some(),
-            "expected a site, worker or directory section"
+            self.site.is_some() || self.worker.is_some(),
+            "expected a site or worker section"
         );
 
         if let Some(log_filter) = &self.log_filter {
@@ -830,28 +806,13 @@ impl ConfigDocument {
                 if let Some(url) = &fed.advertised_url {
                     check_http_url("site.federation.advertised_url", url)?;
                 }
-                if let Some(url) = &fed.directory_url {
-                    check_http_url("site.federation.directory_url", url)?;
-                }
-                if let Some(path) = &fed.directory_spiffe_path {
-                    check_abs_path("site.federation.directory_spiffe_path", path)?;
-                }
                 if let Some(peers) = &fed.auto_accept_peers {
                     check_unique_texts("site.federation.auto_accept_peers", peers)?;
                 }
-                if fed.listen_addr.is_some()
-                    || fed.advertised_url.is_some()
-                    || fed.directory_url.is_none()
-                {
-                    ensure!(
-                        fed.listen_addr.is_some()
-                            && fed.advertised_url.as_deref().is_some_and(https_origin),
-                        "site.federation requires listen_addr and an HTTPS advertised_url for peering"
-                    );
-                }
                 ensure!(
-                    fed.directory_spiffe_path.is_none() || fed.directory_url.is_some(),
-                    "directory_spiffe_path requires directory_url"
+                    fed.listen_addr.is_some()
+                        && fed.advertised_url.as_deref().is_some_and(https_origin),
+                    "site.federation requires listen_addr and an HTTPS advertised_url for peering"
                 );
             }
             if let Some(blobs) = &site.blobs {
@@ -1144,17 +1105,6 @@ impl ConfigDocument {
         }
 
         if role != Role::Worker
-            && let Some(dir) = &self.directory
-        {
-            if let Some(addr) = &dir.listen_addr {
-                check_addr("directory.listen_addr", addr)?;
-            }
-            if let Some(p) = &dir.database_path {
-                check_abs_path("directory.database_path", p)?;
-            }
-        }
-
-        if role != Role::Worker
             && let Some(spiffe) = &self.spiffe
         {
             if let Some(domains) = &spiffe.trust_domains {
@@ -1231,11 +1181,6 @@ const FIELDS: &[(&str, &str)] = &[
     ("site.admin_socket_path", "site.http.admin_socket"),
     ("site.federation.listen_addr", "site.http.peer_listen_addr"),
     ("site.federation.advertised_url", "site.http.public_url"),
-    ("site.federation.directory_url", "site.directory_url"),
-    (
-        "site.federation.directory_spiffe_path",
-        "site.directory_spiffe_path",
-    ),
     (
         "site.federation.auto_accept_peers",
         "spiffe.auto_accept_peers",
@@ -1300,12 +1245,6 @@ const FIELDS: &[(&str, &str)] = &[
     (
         "worker.sandbox.writable_state_dirs",
         "sandbox.harness_state_dirs",
-    ),
-    ("directory.listen_addr", "directory.listen_addr"),
-    ("directory.database_path", "directory.database_path"),
-    (
-        "directory.require_spiffe_read",
-        "directory.require_spiffe_read",
     ),
     ("spiffe.workload_socket", "spiffe.socket"),
     ("spiffe.trust_domains", "spiffe.trust_domains"),
@@ -1379,10 +1318,8 @@ fn old_format(doc: &Value) -> bool {
                 "workspaces_dir",
                 "runtime_dir",
                 "database_url",
-                "directory_url",
                 "studio_dist",
                 "default_worker_permission",
-                "directory_spiffe_path",
                 "allow_loopback_peers",
                 "require_spiffe_peers",
             ],
@@ -1539,7 +1476,7 @@ pub fn parse(raw: &str) -> Result<Value> {
     parse_for(raw, Role::All)
 }
 
-/// Parse site and directory inputs. Resolve the gateway after CLI and environment overrides.
+/// Parse site inputs. Resolve the gateway after CLI and environment overrides.
 pub fn parse_for_server(raw: &str) -> Result<Value> {
     parse_for(raw, Role::Server)
 }

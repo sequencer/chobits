@@ -5,7 +5,7 @@
 #   - Loopback-only binding with default `allowNonLoopback = false`
 #   - Custom core Unix user (`alice`) + distinct `chobits-share` / `chobits-workspace` accounts
 #   - Runtime `environmentFile` (`CHOBITS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
-#   - Local shared `chobits-directory` registration, discovery, and SQLite durability across restart
+#   - Local site resource publication, discovery, and SQLite durability across restart
 {
   pkgs,
   chobitsPkg,
@@ -33,18 +33,12 @@ pkgs.testers.runNixOSTest {
       group = "users";
     };
 
-    services.chobits-directory = {
-      enable = true;
-      package = chobitsPkg;
-    };
-
     services.chobits = {
       enable = true;
       package = chobitsPkg;
       user = "alice";
       group = "users";
       siteId = "workstation";
-      directoryUrl = "http://127.0.0.1:8700";
       environmentFile = "/etc/chobits/local.env";
       settings.site.max_request_bytes = 4096;
     };
@@ -81,13 +75,12 @@ pkgs.testers.runNixOSTest {
 
     workstation.start()
     for unit in [
-        "chobits-directory.service",
         "chobits.service",
         "babylon.service",
         "aigis.service",
     ]:
         workstation.wait_for_unit(unit)
-    for port in (8700, 8787, 8790, 8791):
+    for port in (8787, 8790, 8791):
         workstation.wait_for_open_port(port)
 
     # Confirm distinct Unix accounts and loopback-only listeners.
@@ -176,10 +169,10 @@ pkgs.testers.runNixOSTest {
         "runuser -u alice -- ${chobitsPkg}/bin/chobits person admin owner --non-interactive"
     )
 
-    # Register and publish a local resource to the shared directory.
+    # Register and publish a local resource.
     status, pub = http_call(
         "POST",
-        "http://localhost/fed/v1/directory/publish",
+        "http://localhost/fed/v1/site/resources/publish",
         {
             "address": "assistant@workstation",
             "kind": "agent",
@@ -191,18 +184,16 @@ pkgs.testers.runNixOSTest {
     )
     assert status == 200 and pub["address"] == "assistant@workstation", (status, pub)
 
-    status, dir_res = http_call("GET", "http://127.0.0.1:8700/fed/v1/directory/resources")
+    status, dir_res = http_call(
+        "GET",
+        "http://localhost/fed/v1/site/resources",
+        headers=OWNER_HDRS,
+        unix_socket=PROXY_SOCK,
+    )
     assert status == 200
     assert [r["address"] for r in dir_res] == ["assistant@workstation"], dir_res
 
-    # Restart chobits-directory.service and verify SQLite-backed directory persistence.
-    workstation.succeed("systemctl restart chobits-directory.service")
-    workstation.wait_for_unit("chobits-directory.service")
-    workstation.wait_for_open_port(8700)
-    status, dir_res_after = http_call("GET", "http://127.0.0.1:8700/fed/v1/directory/resources")
-    assert status == 200 and [r["address"] for r in dir_res_after] == ["assistant@workstation"], (status, dir_res_after)
-
-    # Persist user-owned data separately from the directory and signing key.
+    # Persist user-owned data and signing key across restart.
     def owner_call(method, path, body=None, socket=PROXY_SOCK):
         return http_call(method, "http://localhost/fed/v1/" + path, body, headers=OWNER_HDRS, unix_socket=socket)
 
@@ -353,7 +344,7 @@ pkgs.testers.runNixOSTest {
 
     st_worker, worker = http_call(
         "POST",
-        "http://localhost/fed/v1/directory/publish",
+        "http://localhost/fed/v1/site/resources/publish",
         {
             "address": "codex@solo",
             "kind": "service",

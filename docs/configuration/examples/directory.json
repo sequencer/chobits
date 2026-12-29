@@ -1,7 +1,0 @@
-{
-  "directory": { "listen_addr": "10.0.0.1:8700" },
-  "spiffe": {
-    "trust_domains": ["example.org"],
-    "workload_socket": "/run/spire/agent/public/api.sock"
-  }
-}

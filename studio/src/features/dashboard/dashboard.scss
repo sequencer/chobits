@@ -251,7 +251,7 @@
     @include breakpoint(lg) { grid-column: 1 / 2; grid-row: 1 / 3; }
   }
 
-  &--directory {
+  &--site-console {
     display: none;
     @include breakpoint(md) { display: flex; grid-column: 2 / 3; grid-row: 1; }
     @include breakpoint(lg) { grid-column: 1 / 2; grid-row: 3 / 4; }
@@ -354,9 +354,9 @@
 .cb-poster-cta-sub { display: none; @include type.type-style('helper-text-01'); color: var(--cds-text-on-color); opacity: 0.84; @include breakpoint(lg) { @include clamp(2); } }
 .cb-2x-cta-arrow { width: 18px; height: 18px; color: var(--cds-text-on-color); flex-shrink: 0; transition: transform $duration-fast-02 motion(standard, productive); @include breakpoint(lg) { width: 20px; height: 20px; } }
 
-// Cell 2: Black Directory Button
-.cb-directory-theme-wrap { display: flex; flex: 1; width: 100%; min-height: 0; }
-.cb-directory-black-btn {
+// Cell 2: Black Site Console Button
+.cb-site-console-theme-wrap { display: flex; flex: 1; width: 100%; min-height: 0; }
+.cb-site-console-black-btn {
   appearance: none;
   @include col($spacing-03);
   flex: 1;
@@ -373,15 +373,15 @@
   transition: background-color $duration-fast-02 motion(standard, productive);
 
   @include breakpoint(lg) { min-height: 0; height: 100%; padding: $spacing-05; }
-  &:hover { background-color: var(--cds-layer-hover-01); .cb-directory-black-arrow { transform: translate(2px, -2px); } }
+  &:hover { background-color: var(--cds-layer-hover-01); .cb-site-console-black-arrow { transform: translate(2px, -2px); } }
   &:active { background-color: var(--cds-layer-active-01); }
   &:focus-visible { @include focus-ring; }
 }
-.cb-directory-black-top, .cb-directory-black-footer { @include row($spacing-02, center, nowrap); justify-content: space-between; width: 100%; }
-.cb-directory-black-eyebrow { @include type.type-style('code-01'); color: var(--cds-text-secondary); letter-spacing: 0.03em; text-transform: uppercase; @include ellipsis; }
-.cb-directory-black-icon { color: var(--cds-icon-secondary); flex-shrink: 0; }
-.cb-directory-black-heading { @include type.type-style('heading-compact-02'); color: var(--cds-text-primary); @include ellipsis; @include breakpoint(lg) { @include type.type-style('heading-03'); } }
-.cb-directory-black-arrow { color: var(--cds-icon-primary); flex-shrink: 0; transition: transform $duration-fast-02 motion(standard, productive); }
+.cb-site-console-black-top, .cb-site-console-black-footer { @include row($spacing-02, center, nowrap); justify-content: space-between; width: 100%; }
+.cb-site-console-black-eyebrow { @include type.type-style('code-01'); color: var(--cds-text-secondary); letter-spacing: 0.03em; text-transform: uppercase; @include ellipsis; }
+.cb-site-console-black-icon { color: var(--cds-icon-secondary); flex-shrink: 0; }
+.cb-site-console-black-heading { @include type.type-style('heading-compact-02'); color: var(--cds-text-primary); @include ellipsis; @include breakpoint(lg) { @include type.type-style('heading-03'); } }
+.cb-site-console-black-arrow { color: var(--cds-icon-primary); flex-shrink: 0; transition: transform $duration-fast-02 motion(standard, productive); }
 
 // Interactive Seam Handles for 2D Expansion
 .cb-pane-edge-handle {
@@ -666,6 +666,6 @@
   .cb-central-2x-matrix, .cb-central-cell--approvals .cb-fluid-pane-body, .cb-central-cell--mentions .cb-fluid-pane-body,
   .cb-anim-feed-item, .cb-fluid-feed-card, .cb-fluid-mention-card, .cb-fluid-batch-bar,
   .cb-pane-edge-handle::before, .cb-pane-edge-pill, .cb-poster-new-thread-btn,
-  .cb-directory-black-btn, .cb-directory-black-arrow, .cb-2x-cta-arrow,
+  .cb-site-console-black-btn, .cb-site-console-black-arrow, .cb-2x-cta-arrow,
   .cb-2x-rebus-artwork, .cb-2x-thread-btn, .cb-thread-title-btn { transition: none; }
 }

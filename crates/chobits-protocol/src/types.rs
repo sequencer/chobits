@@ -1129,9 +1129,9 @@ impl SiteFeatures {
     }
 }
 
-/// Site-level directory manifest entry advertising static site features and description.
+/// Site profile metadata exchanged during pairing and stored in `peer_sites`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiteDirectoryEntry {
+pub struct SiteProfile {
     pub site_id: String,
     pub endpoint: String,
     pub public_key_b64: String,
@@ -1186,7 +1186,7 @@ pub struct PeerPairAckPayload {
     pub pair_nonce: Uuid,
     pub approved: bool,
     #[serde(default)]
-    pub responder_entry: Option<SiteDirectoryEntry>,
+    pub responder_entry: Option<SiteProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1332,9 +1332,9 @@ pub struct SiteConnectivity {
     pub error: Option<String>,
 }
 
-/// Published directory entry returned by `discover(query)`.
+/// Local or peer-delegated resource record returned by `discover(query)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DirectoryResource {
+pub struct SiteResource {
     pub address: Address,
     pub site_id: String,
     pub kind: ResourceKind,

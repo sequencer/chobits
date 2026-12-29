@@ -441,29 +441,6 @@ impl Settings {
     pub fn log_filter(&self) -> &str {
         self.logging.filter.as_deref().unwrap_or("info")
     }
-
-    pub fn directory(&self) -> Result<DirectorySettings> {
-        let default_db = self
-            .site
-            .state_dir
-            .as_deref()
-            .unwrap_or_else(|| Path::new("/var/lib/chobits"))
-            .join("directory.db")
-            .to_string_lossy()
-            .into_owned();
-        Ok(DirectorySettings {
-            listen_addr: self
-                .directory
-                .listen_addr
-                .addr("127.0.0.1:8700", "CHOBITS_DIRECTORY_LISTEN_ADDR")?,
-            require_read: self.directory.require_spiffe_read.unwrap_or(true),
-            database_path: self
-                .directory
-                .database_path
-                .trimmed_string()
-                .unwrap_or(default_db),
-        })
-    }
 }
 
 fn split_list(raw: &str, separator: char) -> impl Iterator<Item = &str> {
@@ -544,12 +521,6 @@ pub fn detect_site_features() -> crate::types::SiteFeatures {
     }
 }
 
-pub struct DirectorySettings {
-    pub listen_addr: SocketAddr,
-    pub require_read: bool,
-    pub database_path: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,7 +580,6 @@ mod tests {
                 "id": "from-file", "database_url": "dbname=test",
                 "http": {"listen_addr": "127.0.0.1:0", "max_body_bytes": 512}
             },
-            "directory": {"require_spiffe_read": false},
             "worker": {"token": "from-file"}
         });
         std::fs::write(&path, file.to_string()).unwrap();
@@ -629,7 +599,16 @@ mod tests {
         assert_eq!(server.database_url, "dbname=test");
         assert_eq!(server.worker_token.as_deref(), Some(""));
         assert!(server.validate_worker_token().is_err());
-        assert!(!settings.directory().unwrap().require_read);
+        assert!(
+            parse_settings_str(r#"{"directory":{"listen_addr":"127.0.0.1:8700"}}"#, None).is_err()
+        );
+        assert!(
+            parse_settings_str(
+                r#"{"site":{"id":"x","federation":{"directory_url":"https://dir.example"}}}"#,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]

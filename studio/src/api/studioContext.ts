@@ -53,7 +53,7 @@ export interface StudioApi {
   deleteAgent(address: string): Promise<{ ok: boolean; error?: string }>;
   setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
-  setDirectoryOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
+  setSiteConsoleOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
   saveThreadDraft(input: { baseRef?: string; emptyWorkspace?: boolean; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
   deleteThreadDraft(draftId?: string): void; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
@@ -187,7 +187,7 @@ export interface StudioContextValue extends StudioApi {
   executionHolds: ExecutionGateHold[]; spawnRequests: AgentSpawnRequest[]; executionGatePolicy: ExecutionGatePolicy;
   invitations: ThreadInvitation[];
   identityPopover: IdentityPopoverState;
-  directoryOpen: boolean; spawnAgentModalOpen: boolean; spawnAgentOriginThreadId: string | null;
+  siteConsoleOpen: boolean; spawnAgentModalOpen: boolean; spawnAgentOriginThreadId: string | null;
   lastAgentRename: { fromAddress: string; toAddress: string; seq: number } | null;
   newThreadModalOpen: boolean; newThreadDefaultProjectId: string | null; newProjectModalOpen: boolean;
 

@@ -153,20 +153,20 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
 
   return (
     <section className="cb-wa-section" data-testid="worker-accounts-section">
-      <div className="cb-dir-section-head">
-        <h3 className="cb-dir-section-title">{t('workerAccountsHeading')}</h3>
+      <div className="cb-site-section-head">
+        <h3 className="cb-site-section-title">{t('workerAccountsHeading')}</h3>
         <Tag size="sm" type="cool-gray">{filteredSlots.length}</Tag>
       </div>
 
       {localWorkers.length > 0 ? (
         <Layer>
           <form onSubmit={handleLoginSubmit} className="cb-wa-toolbar">
-            <div className="cb-dir-inline-field">
+            <div className="cb-site-inline-field">
               <DropdownField id="cb-wa-login-worker" size="sm" hideLabel label={t('workerAccountsWorkerAria')} value={effectiveWorkerAddr} onChange={setSelectedWorkerAddr}
                 options={localWorkers.map((w) => [w.address, `${w.name} (${w.harness}@${w.site})`])}
               />
             </div>
-            <div className="cb-dir-inline-field-wide">
+            <div className="cb-site-inline-field-wide">
               <TextInput id="cb-wa-login-label" size="sm" hideLabel labelText={t('workerAccountsLabelAria')} placeholder={t('workerAccountsLabelPlaceholder')} value={newLabel} onChange={(e) => setNewLabel(e.target.value)} />
             </div>
             <Button type="submit" kind="primary" size="sm" renderIcon={Login} disabled={!effectiveWorkerAddr} data-testid="login-account-btn">
@@ -179,7 +179,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
       )}
 
       {filteredSlots.length > 0 ? (
-        <ul className="cb-dir-grid">
+        <ul className="cb-site-grid">
           {filteredSlots.map((slot) => {
             const pct = clampPct(slot.remainingPct);
             const isDelegated = Boolean(localSite && slot.originSite !== localSite);
@@ -189,12 +189,12 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
             const draftRemoteHumans = remoteHumansBySite.get(draft.peerSiteId) ?? [];
 
             return (
-              <li key={slot.id} className="cb-dir-grid-item">
-                <Tile className="cb-dir-card" data-testid={`worker-account-card-${slot.id}`}>
-                  <div className="cb-dir-card-head">
-                    <div className="cb-dir-card-identity-meta">
-                      <div className="cb-dir-tag-row">
-                        <h4 className="cb-dir-card-title">{slot.label}</h4>
+              <li key={slot.id} className="cb-site-grid-item">
+                <Tile className="cb-site-card" data-testid={`worker-account-card-${slot.id}`}>
+                  <div className="cb-site-card-head">
+                    <div className="cb-site-card-identity-meta">
+                      <div className="cb-site-tag-row">
+                        <h4 className="cb-site-card-title">{slot.label}</h4>
                         <Tag size="sm" type="purple">{slot.harness}</Tag>
                         {isDelegated && <Tag size="sm" type="blue">{t('workerAccountsDelegatedBadge')}</Tag>}
                       </div>
@@ -245,7 +245,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                     )}
                   </div>
 
-                  <div className="cb-dir-tag-row">
+                  <div className="cb-site-tag-row">
                     <Tag size="sm" type="cool-gray">{t(POLICY_KEY[slot.localPolicy])}</Tag>
                     {isHomeSite && (
                       <Tag size="sm" type="outline">
@@ -329,7 +329,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                             <div className="cb-modal-stack-sm">
                               <span className="cb-wa-sublabel">{t('workerAccountsDelegationsLabel')}</span>
                               {slot.delegations.length > 0 && (
-                                <div className="cb-dir-tag-row">
+                                <div className="cb-site-tag-row">
                                   {slot.delegations.map((del) => {
                                     const aria = t('workerAccountsRemoveDelegationAria', { site: del.peerSiteId });
                                     return (
@@ -347,8 +347,8 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                                 </div>
                               )}
 
-                              <div className="cb-dir-inline-form">
-                                <div className="cb-dir-inline-field">
+                              <div className="cb-site-inline-form">
+                                <div className="cb-site-inline-field">
                                   {remotePeerSiteIds.length > 0 ? (
                                     <DropdownField
                                       id={`cb-wa-del-site-${slot.id}`}
@@ -372,7 +372,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                                   )}
                                 </div>
 
-                                <div className="cb-dir-inline-field">
+                                <div className="cb-site-inline-field">
                                   {draftRemoteHumans.length > 0 ? (
                                     <DropdownField
                                       id={`cb-wa-del-custodian-${slot.id}`}
@@ -411,7 +411,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                   {slotErrorById[slot.id] && <InlineNotification kind="error" lowContrast hideCloseButton title={slotErrorById[slot.id]} />}
 
                   {slot.canLogout && isHomeSite && (
-                    <div className="cb-dir-card-footer-end">
+                    <div className="cb-site-card-footer-end">
                       {slot.health !== 'logged_out' && (
                         <Button
                           kind="tertiary"

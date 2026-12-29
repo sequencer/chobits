@@ -1916,9 +1916,9 @@ impl FederationEngine {
             ] {
                 sqlx::query(statement).bind(self.site_id()).bind(&old_address).bind(&address).execute(&mut *tx).await?;
             }
-            // Directory publication is a signed operation. A renamed agent is
-            // rediscovered through its active membership and must be republished.
-            self.unpublish_directory_resources_tx(&mut *tx, &old_address).await?;
+            // A renamed agent is rediscovered through its active membership and
+            // its old resource entry is removed locally.
+            self.unpublish_site_resources_tx(&mut *tx, &old_address).await?;
             let meta = self.build_thread_meta_effect_value_tx(&mut *tx, &tref).await?;
             self.append_home_revision_tx(&mut *tx, &tref, vec![
                 RevisionEffect { collection: "memberships".into(), key: mid.clone(), value: json!({
@@ -1945,7 +1945,6 @@ impl FederationEngine {
         tx.commit().await?;
         if renamed {
             self.notify_outbox();
-            let _ = self.sync_directory_unpublication(&Address::from_str(&old_address)?).await;
         }
         self.publish_studio_event_with_audience(
             "agent_updated", Some(&tref.thread_id), None,
