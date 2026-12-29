@@ -19,7 +19,7 @@ const PERM_KEYS: Record<ProjectPermission, StoreMessageKey> = {
 };
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'handleMutationFailure' | 'navigate' | 'replaceProjectId' | 'mapThread'
+  | 'connected' | 'loc' | 'formatActionError' | 'navigate' | 'mapThread'
   | 'syncThread' | 'withCanManageProject' | 'setProjects' | 'setThreads' | 'setWikiByProject'
   | 'setWikiDraftMode' | 'setCollapsedProjectsByViewer' | 'setUserThreadDraftsByViewer'
   | 'setNewProjectModalOpenState'
@@ -29,7 +29,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createProjectActions({
-  read, connected, loc, handleMutationFailure, navigate, replaceProjectId, mapThread, syncThread,
+  read, connected, loc, formatActionError, navigate, mapThread, syncThread,
   withCanManageProject, setProjects, setThreads, setWikiByProject, setWikiDraftMode,
   setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, setNewProjectModalOpenState,
 }: Dependencies) {
@@ -46,91 +46,136 @@ export function createProjectActions({
   };
 
   return {
-    createProject(input) {
+    async createProject(input) {
       const v = read().viewer;
       const id = `proj-${shortHex(5)}`;
       const createdAt = nowTime();
       const seen = new Set([v]);
       const currentLoc = loc();
       const members = (input.initialMembers ?? []).filter((m) => Boolean(m.address) && !seen.has(m.address) && (seen.add(m.address), true)).map((m) => ({ address: m.address, permission: m.permission, addedAt: createdAt }));
-      const newProj: Project = {
-        id,
-        name: input.name.trim() || tStore(currentLoc, 'defaultProjectName'),
-        description: input.description.trim() || tStore(currentLoc, 'defaultProjectDesc', { owner: formatMentionHandle(v) }),
-        ...(input.icon ? { icon: input.icon } : {}),
-        ...(input.color ? { color: input.color } : {}),
-        status: 'active',
-        creator: v,
-        createdAt,
-        members,
-      };
-      setProjects((p) => [newProj, ...p]);
-      setWikiByProject((p) => ({
-        ...p,
-        [id]: [{
-          slug: 'home',
-          group: tStore(currentLoc, 'defaultWikiGroup'),
-          title: tStore(currentLoc, 'defaultWikiTitle', { name: newProj.name }),
-          body: `# ${newProj.name}\n\n${newProj.description}\n\n- ${tStore(currentLoc, 'defaultWikiAdminLabel')}：${formatMentionHandle(v)}\n`,
-          updatedAt: createdAt,
-          updatedBy: v,
-        }],
-      }));
-      navigate({ type: 'navigate', view: 'project', projectId: id }); setNewProjectModalOpenState(false);
-      if (connected) {
-        void api.apiCreateProject({ name: newProj.name, description: newProj.description, ...(input.icon ? { icon: input.icon } : {}), ...(input.color ? { color: input.color } : {}), initialMembers: members.map((m) => ({ address: m.address, permission: m.permission })) })
-          .then((res) => {
-            if (!res?.project) return;
-            const srv = res.project; syncProject(id, srv);
-            if (res.wiki) setWikiByProject((p) => { const n = { ...p }; if (id !== srv.id) delete n[id]; n[srv.id] = res.wiki!; return n; });
-            replaceProjectId(id, srv.id);
-          }).catch((err) => handleMutationFailure(err));
+      const name = input.name.trim() || tStore(currentLoc, 'defaultProjectName');
+      const description = input.description.trim() || tStore(currentLoc, 'defaultProjectDesc', { owner: formatMentionHandle(v) });
+      const makeDefaultWiki = (projName: string, projDesc: string, ts: string) => [{
+        slug: 'home',
+        group: tStore(currentLoc, 'defaultWikiGroup'),
+        title: tStore(currentLoc, 'defaultWikiTitle', { name: projName }),
+        body: `# ${projName}\n\n${projDesc}\n\n- ${tStore(currentLoc, 'defaultWikiAdminLabel')}：${formatMentionHandle(v)}\n`,
+        updatedAt: ts,
+        updatedBy: v,
+      }];
+      if (!connected) {
+        const newProj: Project = {
+          id,
+          name,
+          description,
+          ...(input.icon ? { icon: input.icon } : {}),
+          ...(input.color ? { color: input.color } : {}),
+          status: 'active',
+          creator: v,
+          createdAt,
+          members,
+        };
+        setProjects((p) => [newProj, ...p]);
+        setWikiByProject((p) => ({
+          ...p,
+          [id]: makeDefaultWiki(newProj.name, newProj.description, createdAt),
+        }));
+        navigate({ type: 'navigate', view: 'project', projectId: id });
+        setNewProjectModalOpenState(false);
+        return { projectId: id };
       }
-      return id;
+      try {
+        const res = await api.apiCreateProject({
+          name,
+          description,
+          ...(input.icon ? { icon: input.icon } : {}),
+          ...(input.color ? { color: input.color } : {}),
+          initialMembers: members.map((m) => ({ address: m.address, permission: m.permission })),
+        });
+        const srv = res?.project;
+        if (!srv) {
+          return { error: tStore(currentLoc, 'actionErrorFallback') };
+        }
+        setProjects((p) => [srv, ...p.filter((proj) => proj.id !== srv.id)]);
+        setWikiByProject((p) => ({
+          ...p,
+          [srv.id]: res.wiki ?? makeDefaultWiki(srv.name, srv.description, srv.createdAt ?? createdAt),
+        }));
+        navigate({ type: 'navigate', view: 'project', projectId: srv.id });
+        setNewProjectModalOpenState(false);
+        return { projectId: srv.id };
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
     },
-    renameProject(projectId, name) {
+    async renameProject(projectId, name) {
       const proj = withCanManageProject(projectId);
       const cleanName = name.trim();
-      if (!proj || !cleanName || cleanName === proj.name) return;
-      mapProject(projectId, (p) => ({ ...p, name: cleanName }));
-      if (connected) {
-        void api.apiUpdateProject(projectId, { name: cleanName })
-          .then((srv) => syncProject(projectId, srv))
-          .catch((err) => handleMutationFailure(err));
+      if (!proj || !cleanName || cleanName === proj.name) return {};
+      if (!connected) {
+        mapProject(projectId, (p) => ({ ...p, name: cleanName }));
+        return {};
+      }
+      try {
+        const srv = await api.apiUpdateProject(projectId, { name: cleanName });
+        if (srv?.id) syncProject(projectId, srv);
+        else mapProject(projectId, (p) => ({ ...p, name: cleanName }));
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
-    updateProjectStyle(projectId, patch) {
-      if (!withCanManageProject(projectId)) return;
-      setProjects((prev) => updateProjectStyleHelper(prev, projectId, patch));
-      if (connected) {
-        void api.apiUpdateProject(projectId, patch)
-          .then((srv) => syncProject(projectId, srv))
-          .catch((err) => handleMutationFailure(err));
+    async updateProjectStyle(projectId, patch) {
+      if (!withCanManageProject(projectId)) return {};
+      if (!connected) {
+        setProjects((prev) => updateProjectStyleHelper(prev, projectId, patch));
+        return {};
+      }
+      try {
+        const srv = await api.apiUpdateProject(projectId, patch);
+        if (srv?.id) syncProject(projectId, srv);
+        else setProjects((prev) => updateProjectStyleHelper(prev, projectId, patch));
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
-    deleteProject(projectId) {
+    async deleteProject(projectId) {
       const cur = read();
       const proj = cur.projectsById.get(projectId);
-      if (!proj || !canDeleteProjectHelper(proj, cur.viewer, cur.isSiteAdmin)) return;
-      const next = deleteProjectFromStateHelper(cur.projects, cur.threads, cur.userThreadDraftsByViewer[cur.viewer] ?? [], projectId);
+      if (!proj || !canDeleteProjectHelper(proj, cur.viewer, cur.isSiteAdmin)) return {};
+      if (connected) {
+        try {
+          await api.apiDeleteProject(projectId);
+        } catch (err) {
+          return { error: formatActionError(err) };
+        }
+      }
+      const latest = read();
+      const next = deleteProjectFromStateHelper(latest.projects, latest.threads, latest.userThreadDraftsByViewer[latest.viewer] ?? [], projectId);
       setProjects(next.projects); setThreads(next.threads);
-      setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: next.drafts }));
+      setUserThreadDraftsByViewer((p) => ({ ...p, [latest.viewer]: next.drafts }));
       setWikiByProject((p) => { const c = { ...p }; delete c[projectId]; return c; });
-      if ((cur.centerView === 'project' || cur.centerView === 'project-wiki') && cur.activeProjectId === projectId) {
+      if ((latest.centerView === 'project' || latest.centerView === 'project-wiki') && latest.activeProjectId === projectId) {
         setWikiDraftMode('view'); navigate({ type: 'navigate', view: 'project', projectId: UNCATEGORIZED_PROJECT_ID });
       }
-      if (connected) {
-        void api.apiDeleteProject(projectId).catch((err) => handleMutationFailure(err));
-      }
+      return {};
     },
     toggleProjectFolderCollapsed(projectId) {
       const v = read().viewer;
       setCollapsedProjectsByViewer((prev) => ({ ...prev, [v]: toggleProjectFolderCollapsedHelper(prev[v] ?? {}, projectId) }));
     },
-    addProjectMember(projectId, address, permission) {
+    async addProjectMember(projectId, address, permission) {
       const cur = read();
       const proj = withCanManageProject(projectId);
-      if (!proj || !address || sameIdentity(address, proj.creator) || !cur.identities.some((i) => sameIdentity(i.address, address))) return;
+      if (!proj || !address || sameIdentity(address, proj.creator) || !cur.identities.some((i) => sameIdentity(i.address, address))) return {};
+      if (connected) {
+        try {
+          await api.apiAddProjectMember(projectId, { address, permission });
+        } catch (err) {
+          return { error: formatActionError(err) };
+        }
+      }
       const addedAt = nowTime();
       mapProject(projectId, (p) => ({
         ...p,
@@ -147,14 +192,18 @@ export function createProjectActions({
           permission: tStore(loc(), PERM_KEYS[permission]),
         }),
       );
-      if (connected) {
-        void api.apiAddProjectMember(projectId, { address, permission })
-          .catch((err) => handleMutationFailure(err));
-      }
+      return {};
     },
-    updateProjectMemberPermission(projectId, address, permission) {
+    async updateProjectMemberPermission(projectId, address, permission) {
       const proj = withCanManageProject(projectId);
-      if (!proj || !proj.members.some((m) => sameIdentity(m.address, address))) return;
+      if (!proj || !proj.members.some((m) => sameIdentity(m.address, address))) return {};
+      if (connected) {
+        try {
+          await api.apiUpdateProjectMember(projectId, address, { permission });
+        } catch (err) {
+          return { error: formatActionError(err) };
+        }
+      }
       mapProject(projectId, (p) => ({ ...p, members: p.members.map((m) => (sameIdentity(m.address, address) ? { ...m, permission } : m)) }));
       appendProjectEvent(
         projectId,
@@ -164,14 +213,18 @@ export function createProjectActions({
           permission: tStore(loc(), PERM_KEYS[permission]),
         }),
       );
-      if (connected) {
-        void api.apiUpdateProjectMember(projectId, address, { permission })
-          .catch((err) => handleMutationFailure(err));
-      }
+      return {};
     },
-    removeProjectMember(projectId, address) {
+    async removeProjectMember(projectId, address) {
       const proj = withCanManageProject(projectId);
-      if (!proj || sameIdentity(address, proj.creator) || !proj.members.some((m) => sameIdentity(m.address, address))) return;
+      if (!proj || sameIdentity(address, proj.creator) || !proj.members.some((m) => sameIdentity(m.address, address))) return {};
+      if (connected) {
+        try {
+          await api.apiRemoveProjectMember(projectId, address);
+        } catch (err) {
+          return { error: formatActionError(err) };
+        }
+      }
       mapProject(projectId, (p) => ({ ...p, members: p.members.filter((m) => !sameIdentity(m.address, address)) }));
       setThreads((prev) => prev.map((t) => t.projectId === projectId && t.plan && sameIdentity(t.plan.owner, address)
         ? { ...t, plan: { ...t.plan, owner: null } } : t));
@@ -180,16 +233,22 @@ export function createProjectActions({
         read().viewer,
         tStore(loc(), 'evRemovedProjectMember', { target: formatMentionHandle(address), project: proj.name }),
       );
-      if (connected) {
-        void api.apiRemoveProjectMember(projectId, address).catch((err) => handleMutationFailure(err));
-      }
+      return {};
     },
-    updateProjectDescription(projectId, description) {
-      if (!withCanManageProject(projectId)) return;
+    async updateProjectDescription(projectId, description) {
+      if (!withCanManageProject(projectId)) return {};
       const clean = description.trim();
-      mapProject(projectId, (p) => ({ ...p, description: clean }));
-      if (connected) {
-        void api.apiUpdateProject(projectId, { description: clean }).catch((err) => handleMutationFailure(err));
+      if (!connected) {
+        mapProject(projectId, (p) => ({ ...p, description: clean }));
+        return {};
+      }
+      try {
+        const srv = await api.apiUpdateProject(projectId, { description: clean });
+        if (srv?.id) syncProject(projectId, srv);
+        else mapProject(projectId, (p) => ({ ...p, description: clean }));
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
     async updateThreadPlan(projectId, threadId, plan) {

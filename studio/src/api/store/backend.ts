@@ -148,15 +148,6 @@ export function useStudioBackend(
 
   const loadThreadWorkspace = useWorkspaceLoader(connected, loc, observeServiceError, updates);
 
-  useEffect(() => {
-    if (!connected || !i18n) return;
-    return i18n.subscribeUserLocaleChange((locale) => {
-      void api.apiUpdatePreferences({ locale }).catch((err) => {
-        console.warn('Failed to persist locale preference:', err);
-      });
-    });
-  }, [i18n, connected]);
-
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
     const {
       setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin,
@@ -265,17 +256,33 @@ export function useStudioBackend(
   }, [applyBootstrap]);
 
   const reportError = useCallback((message: string) => {
-    updates.setActionError({ id: ++actionErrorSeqRef.current, message });
+    updates.setActionErrors((prev) => [
+      ...prev.filter((e) => e.message !== message),
+      { id: ++actionErrorSeqRef.current, message },
+    ].slice(-3));
   }, [updates]);
+
+  const formatActionError = useCallback((err: unknown, fallback?: string): string => {
+    observeServiceError(err);
+    return formatServiceErrorMessage(err, loc(), fallback ?? tStore(loc(), 'actionErrorFallback'));
+  }, [loc, observeServiceError]);
 
   const handleMutationFailure = useCallback((err: unknown, options?: { reconcile?: boolean }) => {
     if (api.parseAuthErrorFromApiError(err)) return;
-    observeServiceError(err);
-    reportError(formatServiceErrorMessage(err, loc(), tStore(loc(), 'actionErrorFallback')));
+    reportError(formatActionError(err));
     if (options?.reconcile !== false) void refreshBootstrapFromBackend();
-  }, [loc, observeServiceError, reportError, refreshBootstrapFromBackend]);
+  }, [formatActionError, reportError, refreshBootstrapFromBackend]);
+
+  useEffect(() => {
+    if (!connected || !i18n) return;
+    return i18n.subscribeUserLocaleChange((locale) => {
+      void api.apiUpdatePreferences({ locale }).catch((err) => {
+        handleMutationFailure(err, { reconcile: false });
+      });
+    });
+  }, [i18n, connected, handleMutationFailure]);
 
   return useMemo(() => ({
-    connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, handleMutationFailure,
-  }), [connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, handleMutationFailure]);
+    connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, formatActionError, handleMutationFailure,
+  }), [connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, formatActionError, handleMutationFailure]);
 }

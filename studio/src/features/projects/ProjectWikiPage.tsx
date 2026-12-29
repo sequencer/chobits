@@ -1,6 +1,6 @@
-import { memo, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
-  Breadcrumb, BreadcrumbItem, Button, ClickableTile, Column, Grid, Layer, SelectableTag,
+  Breadcrumb, BreadcrumbItem, Button, ClickableTile, Column, Grid, InlineNotification, Layer, SelectableTag,
   Tab, TabList, Tabs, TextArea, TextInput, Tile,
 } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
@@ -61,11 +61,21 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
   } = useStudioActions();
 
   const [editorTab, setEditorTab] = useState<EditorTab>('split');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const { registerScrollContainer } = useStudioDom();
   const splitStageRef = useRef<HTMLDivElement | null>(null);
   const splitBounds = PANEL_SIZE_BOUNDS.wikiSplitPct;
   const effectiveSplitPct = splitPct ?? splitBounds.defaultValue;
   const illustrationTheme = theme === 'dark' ? 'dark' : 'light';
+
+  const activeWikiSlug = activeWikiSlugByProject[activeProjectId ?? ''] ?? '';
+  useEffect(() => {
+    setSaveError(null);
+    setDeleteError(null);
+  }, [activeProjectId, activeWikiSlug, wikiDraftMode]);
 
   const project = projects.find((p) => p.id === activeProjectId) ?? getProject(activeProjectId);
   if (!project) {
@@ -102,14 +112,28 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
   const hasLeafPage = wikiDraftMode === 'new' || Boolean(activePage);
   const leafLabel = wikiDraftMode === 'new' ? wikiDraftTitle.trim() || t('wikiNewPageHeading') : activePage?.title ?? '';
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    saveProjectWikiPage(project.id, {
+    if (saving) return;
+    setSaving(true);
+    setSaveError(null);
+    const res = await saveProjectWikiPage(project.id, {
       originalSlug: wikiDraftMode === 'edit' ? activePage?.slug : undefined,
       group: wikiDraftGroup,
       title: wikiDraftTitle,
       body: wikiDraftBody,
     });
+    setSaving(false);
+    if (res.error) setSaveError(res.error);
+  };
+
+  const handleDelete = async (slug: string) => {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    const res = await deleteProjectWikiPage(project.id, slug);
+    setDeleting(false);
+    if (res.error) setDeleteError(res.error);
   };
 
   return (
@@ -134,22 +158,22 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
                   {!canEdit && <Tag type="cool-gray" size="sm">{t('wikiReadOnlyHint')}</Tag>}
                   {canEdit && wikiDraftMode !== 'view' && (
                     <>
-                      <Button kind="secondary" size="sm" onClick={cancelWikiPageEdit}>{tc('cancel')}</Button>
-                      <Button type="submit" form="cb-wiki-editor-form" kind="primary" size="sm">{tc('save')}</Button>
+                      <Button kind="secondary" size="sm" disabled={saving} onClick={() => { setSaveError(null); cancelWikiPageEdit(); }}>{tc('cancel')}</Button>
+                      <Button type="submit" form="cb-wiki-editor-form" kind="primary" size="sm" disabled={saving}>{tc('save')}</Button>
                     </>
                   )}
                   {canEdit && wikiDraftMode === 'view' && activePage && (
-                    <Button kind="tertiary" size="sm" renderIcon={Edit} onClick={() => startEditWikiPage(project.id, activePage.slug)}>
+                    <Button kind="tertiary" size="sm" renderIcon={Edit} onClick={() => { setSaveError(null); setDeleteError(null); startEditWikiPage(project.id, activePage.slug); }}>
                       {t('wikiEditPageBtn')}
                     </Button>
                   )}
                   {canEdit && wikiDraftMode === 'view' && (
-                    <Button kind="primary" size="sm" renderIcon={Add} onClick={() => startNewWikiPage(project.id, activePage?.group)}>
+                    <Button kind="primary" size="sm" renderIcon={Add} onClick={() => { setSaveError(null); setDeleteError(null); startNewWikiPage(project.id, activePage?.group); }}>
                       {t('wikiNewPageBtn').replace(/^\+\s*/, '')}
                     </Button>
                   )}
                   {canManage && wikiDraftMode === 'view' && activePage && pages.length > 1 && (
-                    <Button kind="danger--ghost" size="sm" renderIcon={TrashCan} onClick={() => deleteProjectWikiPage(project.id, activePage.slug)}>
+                    <Button kind="danger--ghost" size="sm" renderIcon={TrashCan} disabled={deleting} onClick={() => { void handleDelete(activePage.slug); }}>
                       {t('wikiDeletePageBtn')}
                     </Button>
                   )}
@@ -164,7 +188,16 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
                 {wikiDraftMode !== 'view' && canEdit ? (
                   <Tile className="cb-wiki-editor-shell">
                     <Layer>
-                      <form id="cb-wiki-editor-form" className="cb-wiki-editor-form" onSubmit={handleSave}>
+                      <form id="cb-wiki-editor-form" className="cb-wiki-editor-form" onSubmit={(e) => { void handleSave(e); }}>
+                        {saveError && (
+                          <InlineNotification
+                            kind="error"
+                            lowContrast
+                            title={tc('errorTitle')}
+                            subtitle={saveError}
+                            onCloseButtonClick={() => setSaveError(null)}
+                          />
+                        )}
                         <Grid narrow className="cb-grid-narrow">
                           <Column sm={4} md={4} lg={8}>
                             <TextInput
@@ -268,14 +301,23 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
                         </div>
 
                         <div className="cb-wiki-editor-actions">
-                          <Button kind="secondary" size="md" onClick={cancelWikiPageEdit}>{tc('cancel')}</Button>
-                          <Button type="submit" kind="primary" size="md">{tc('save')}</Button>
+                          <Button kind="secondary" size="md" disabled={saving} onClick={() => { setSaveError(null); cancelWikiPageEdit(); }}>{tc('cancel')}</Button>
+                          <Button type="submit" kind="primary" size="md" disabled={saving}>{tc('save')}</Button>
                         </div>
                       </form>
                     </Layer>
                   </Tile>
                 ) : activePage ? (
                   <>
+                    {deleteError && (
+                      <InlineNotification
+                        kind="error"
+                        lowContrast
+                        title={tc('errorTitle')}
+                        subtitle={deleteError}
+                        onCloseButtonClick={() => setDeleteError(null)}
+                      />
+                    )}
                     <header className="cb-wiki-article-head">
                       <div>
                         <Tag type="cool-gray" size="sm" renderIcon={FolderOpen}>{activePage.group || t('wikiNavGeneralGroup')}</Tag>

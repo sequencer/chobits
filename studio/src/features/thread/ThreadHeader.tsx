@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Breadcrumb, BreadcrumbItem, InlineNotification, MenuItem, Modal, OverflowMenu, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Locked, Pin, PinFilled, Unlocked } from '@carbon/icons-react';
@@ -49,10 +49,9 @@ function MoveThreadMenu({ thread }: ThreadHeaderProps) {
   );
 }
 
-function CloseThreadButton({ thread }: ThreadHeaderProps) {
+function CloseThreadButton({ thread, onStatusChange }: ThreadHeaderProps & { onStatusChange: (status: Thread['status']) => Promise<void> }) {
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
-  const { setThreadStatus } = useStudioActions();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const launcher = useRef<HTMLButtonElement>(null);
 
@@ -74,7 +73,7 @@ function CloseThreadButton({ thread }: ThreadHeaderProps) {
         onRequestClose={() => setConfirmOpen(false)}
         onRequestSubmit={() => {
           setConfirmOpen(false);
-          setThreadStatus(thread.id, 'closed');
+          void onStatusChange('closed');
         }}
       >
         <p>{t('closeThreadConfirmBody', { title: thread.title })}</p>
@@ -88,6 +87,22 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
   const t = useSliceT(THREAD_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
+  const [actionError, setActionError] = useState<string | null>(null);
+  const activeThreadIdRef = useRef(thread.id);
+
+  useEffect(() => {
+    activeThreadIdRef.current = thread.id;
+    setActionError(null);
+  }, [thread.id]);
+
+  const handleSetStatus = async (status: Thread['status']) => {
+    const reqThreadId = thread.id;
+    setActionError(null);
+    const res = await actions.setThreadStatus(reqThreadId, status);
+    if (activeThreadIdRef.current === reqThreadId && res.error) {
+      setActionError(res.error);
+    }
+  };
   const { canRead, canTalk, canAdmin, roleLabel, project, canPin, isSidebarPinned } =
     useStudioSelector((s) => {
       const access = s.getThreadAccess(thread);
@@ -140,14 +155,24 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
           )}
           {!isRemote && canAdmin && <MoveThreadMenu key={`move-${thread.id}`} thread={thread} />}
           {canAdmin && (thread.status === 'open' ? (
-            <CloseThreadButton key={thread.id} thread={thread} />
+            <CloseThreadButton key={thread.id} thread={thread} onStatusChange={handleSetStatus} />
           ) : (
-            <IconButton kind="ghost" size="sm" label={t('reopenThread')} onClick={() => actions.setThreadStatus(thread.id, 'open')}>
+            <IconButton kind="ghost" size="sm" label={t('reopenThread')} onClick={() => void handleSetStatus('open')}>
               <Unlocked size={16} />
             </IconButton>
           ))}
         </div>
       </div>
+
+      {actionError && (
+        <InlineNotification
+          kind="error"
+          lowContrast
+          title={tc('errorTitle')}
+          subtitle={actionError}
+          onCloseButtonClick={() => setActionError(null)}
+        />
+      )}
 
       {thread.syncStatus === 'stale' && (
         <InlineNotification kind="warning" lowContrast hideCloseButton title={t('remoteSyncStaleBanner')} />

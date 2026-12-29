@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Layer, TextArea, Tile } from '@carbon/react';
+import { Button, InlineNotification, Layer, TextArea, Tile } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { AiGenerate, Checkmark, ChevronDown, ChevronUp, Edit, Renew } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -49,8 +49,17 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [draftSummary, setDraftSummary] = useState(() => prettifyComposerText(thread.summary));
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [savingSummary, setSavingSummary] = useState(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const lastAutoKeyRef = useRef<string | null>(null);
+  const activeThreadIdRef = useRef(thread.id);
+
+  useEffect(() => {
+    activeThreadIdRef.current = thread.id;
+    setSummaryError(null);
+    setSavingSummary(false);
+  }, [thread.id]);
 
   const localActiveAgents = useMemo(() => {
     const hostLower = thread.hostSite.toLowerCase();
@@ -69,7 +78,7 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
     if (!canTalk || isEditing || isRefreshing || refreshAnchorSeq === null) return;
     const triggerKey = `${thread.id}:${refreshAnchorSeq}`;
     if (lastAutoKeyRef.current === triggerKey) return;
-    const timer = window.setTimeout(() => { lastAutoKeyRef.current = triggerKey; actions.refreshThreadSummary(thread.id); }, AUTO_SUMMARY_SETTLE_MS);
+    const timer = window.setTimeout(() => { lastAutoKeyRef.current = triggerKey; void actions.refreshThreadSummary(thread.id); }, AUTO_SUMMARY_SETTLE_MS);
     return () => window.clearTimeout(timer);
   }, [actions, canTalk, isEditing, isRefreshing, refreshAnchorSeq, thread.id]);
 
@@ -91,6 +100,40 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
     typeof thread.revision === 'number' &&
     thread.revision > thread.summaryRevision;
 
+  const handleManualRefresh = async () => {
+    const reqThreadId = thread.id;
+    setSummaryError(null);
+    const res = await actions.refreshThreadSummary(reqThreadId);
+    if (activeThreadIdRef.current === reqThreadId && res.error) {
+      setSummaryError(res.error);
+    }
+  };
+
+  const handleSaveSummary = async () => {
+    if (savingSummary) return;
+    const reqThreadId = thread.id;
+    setSavingSummary(true);
+    setSummaryError(null);
+    const res = await actions.updateThreadSummaryManual(reqThreadId, draftSummary);
+    if (activeThreadIdRef.current !== reqThreadId) return;
+    setSavingSummary(false);
+    if (res.error) {
+      setSummaryError(res.error);
+      return;
+    }
+    setIsEditing(false);
+  };
+
+  const handleSelectSummaryAgent = async (agentAddress: string | null) => {
+    const reqThreadId = thread.id;
+    setPickerOpen(false);
+    setSummaryError(null);
+    const res = await actions.setThreadSummaryAgent(reqThreadId, agentAddress);
+    if (activeThreadIdRef.current === reqThreadId && res.error) {
+      setSummaryError(res.error);
+    }
+  };
+
   return (
     <Layer className="cb-summary-layer">
       <Tile className={`cb-summary-box${!isEditing && isCollapsed ? ' is-collapsed' : ''}`}>
@@ -109,10 +152,10 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
           <div className="cb-summary-head-actions">
             {canTalk && (
               <>
-                <IconButton kind="ghost" size="sm" disabled={isRefreshing} label={t('summaryRefresh')} onClick={() => actions.refreshThreadSummary(thread.id)}><Renew size={16} /></IconButton>
+                <IconButton kind="ghost" size="sm" disabled={isRefreshing} label={t('summaryRefresh')} onClick={() => void handleManualRefresh()}><Renew size={16} /></IconButton>
                 <IconButton
-                  kind={isEditing ? 'tertiary' : 'ghost'} size="sm" label={isEditing ? t('summaryEditing') : t('summaryEdit')} aria-pressed={isEditing}
-                  onClick={() => { if (!isEditing) { setDraftSummary(prettifyComposerText(thread.summary)); setIsCollapsed(false); } setIsEditing((prev) => !prev); }}
+                  kind={isEditing ? 'tertiary' : 'ghost'} size="sm" disabled={savingSummary} label={isEditing ? t('summaryEditing') : t('summaryEdit')} aria-pressed={isEditing}
+                  onClick={() => { setSummaryError(null); if (!isEditing) { setDraftSummary(prettifyComposerText(thread.summary)); setIsCollapsed(false); } setIsEditing((prev) => !prev); }}
                 ><Edit size={16} /></IconButton>
               </>
             )}
@@ -122,10 +165,21 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
           </div>
         </div>
 
+        {summaryError && (
+          <InlineNotification
+            kind="error"
+            lowContrast
+            title={tc('errorTitle')}
+            subtitle={summaryError}
+            onCloseButtonClick={() => setSummaryError(null)}
+          />
+        )}
+
         {isEditing && canTalk ? (
           <div className="cb-summary-editor">
             <TextArea
               id={`thread-summary-${thread.id}`} labelText={t('summaryTitle')} hideLabel rows={5}
+              disabled={savingSummary}
               value={draftSummary} placeholder={t('summaryPlaceholder')}
               onChange={(e) => {
                 const el = e.currentTarget;
@@ -135,8 +189,8 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
               }}
             />
             <div className="cb-summary-editor-actions">
-              <Button kind="secondary" size="sm" onClick={() => setIsEditing(false)}>{tc('cancel')}</Button>
-              <Button kind="primary" size="sm" onClick={() => { actions.updateThreadSummaryManual(thread.id, draftSummary); setIsEditing(false); }}>{t('summarySaveContext')}</Button>
+              <Button kind="secondary" size="sm" disabled={savingSummary} onClick={() => { setSummaryError(null); setIsEditing(false); }}>{tc('cancel')}</Button>
+              <Button kind="primary" size="sm" disabled={savingSummary} onClick={() => void handleSaveSummary()}>{t('summarySaveContext')}</Button>
             </div>
           </div>
         ) : !isCollapsed && (
@@ -171,7 +225,7 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
 
               {pickerOpen && canConfigure && (
                 <div className="cb-summary-agent-menu" role="listbox" aria-label={t('summaryPickerAria')}>
-                  <button type="button" role="option" aria-selected={isAuto} className={`cb-summary-agent-option${isAuto ? ' is-active' : ''}`} onClick={() => { if (!isAuto) actions.setThreadSummaryAgent(thread.id, null); setPickerOpen(false); }}>
+                  <button type="button" role="option" aria-selected={isAuto} className={`cb-summary-agent-option${isAuto ? ' is-active' : ''}`} onClick={() => { if (!isAuto) void handleSelectSummaryAgent(null); else setPickerOpen(false); }}>
                     <AiGenerate size={16} aria-hidden="true" />
                     <span className="cb-summary-agent-name">{t('summaryAutoFollowOption')}</span>
                     {isAuto && <Checkmark size={16} aria-hidden="true" />}
@@ -180,7 +234,7 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
                   {localActiveAgents.map((agent) => {
                     const isCurrent = !isAuto && agent.address === thread.summaryAgent;
                     return (
-                      <button key={agent.address} type="button" role="option" aria-selected={isCurrent} className={`cb-summary-agent-option${isCurrent ? ' is-active' : ''}`} title={formatVisibleAddress(agent.address)} onClick={() => { actions.setThreadSummaryAgent(thread.id, agent.address); setPickerOpen(false); }}>
+                      <button key={agent.address} type="button" role="option" aria-selected={isCurrent} className={`cb-summary-agent-option${isCurrent ? ' is-active' : ''}`} title={formatVisibleAddress(agent.address)} onClick={() => void handleSelectSummaryAgent(agent.address)}>
                         <Avatar address={agent.address} size="xs" disablePopover />
                         <span className="cb-summary-agent-name">{agent.name || formatVisibleName(agent.address)}</span>
                         {agent.model && !isCurrent && <span className="cb-summary-agent-meta">{agent.model}</span>}

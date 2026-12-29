@@ -7,7 +7,7 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'handleMutationFailure' | 'withCanManageProject' | 'setWikiByProject'
+  | 'connected' | 'loc' | 'formatActionError' | 'withCanManageProject' | 'setWikiByProject'
   | 'setActiveWikiSlugByProject' | 'setWikiDraftMode' | 'setWikiDraftGroup' | 'setWikiDraftTitle'
   | 'setWikiDraftBody'
 > & ReadState<
@@ -15,7 +15,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createWikiActions({
-  read, connected, loc, handleMutationFailure, withCanManageProject, setWikiByProject,
+  read, connected, loc, formatActionError, withCanManageProject, setWikiByProject,
   setActiveWikiSlugByProject, setWikiDraftMode, setWikiDraftGroup, setWikiDraftTitle, setWikiDraftBody,
 }: Dependencies) {
   return {
@@ -43,10 +43,10 @@ export function createWikiActions({
       if (patch.body !== undefined) setWikiDraftBody(prettifyComposerText(patch.body));
     },
     cancelWikiPageEdit() { setWikiDraftMode('view'); },
-    saveProjectWikiPage(projectId, input) {
+    async saveProjectWikiPage(projectId, input) {
       const cur = read();
       const proj = cur.projectsById.get(projectId);
-      if (!proj || !canTalkInProjectHelper(proj, cur.viewer, cur.isSiteAdmin)) return null;
+      if (!proj || !canTalkInProjectHelper(proj, cur.viewer, cur.isSiteAdmin)) return {};
       const currentLoc = loc();
       const group = input.group?.trim() || tStore(currentLoc, 'defaultWikiPageGroup');
       const title = input.title.trim() || tStore(currentLoc, 'defaultWikiPageTitle');
@@ -59,28 +59,54 @@ export function createWikiActions({
         slugVal = existing.some((p) => p.slug === base) ? `${base}-${shortHex(3)}` : base;
       }
       const s = slugVal;
-      setWikiByProject((p) => { const list = p[projectId] ?? []; return { ...p, [projectId]: list.some((x) => x.slug === s) ? list.map((x) => (x.slug === s ? { ...x, group, title, body, updatedAt, updatedBy: cur.viewer } : x)) : [...list, { slug: s, group, title, body, updatedAt, updatedBy: cur.viewer }] }; });
-      setActiveWikiSlugByProject((p) => ({ ...p, [projectId]: s })); setWikiDraftMode('view');
-      if (connected) {
-        void (input.originalSlug ? api.apiUpsertWikiPage(projectId, s, { group, title, body }) : api.apiCreateWikiPage(projectId, { slug: s, group, title, body }))
-          .then((srv) => {
-            if (!srv?.slug) return;
-            setWikiByProject((p) => { const list = p[projectId] ?? []; return { ...p, [projectId]: list.some((x) => x.slug === s) ? list.map((x) => (x.slug === s ? srv : x)) : [...list, srv] }; });
-            setActiveWikiSlugByProject((p) => ({ ...p, [projectId]: srv.slug }));
-          }).catch((err) => handleMutationFailure(err));
+      if (!connected) {
+        const localPage = { slug: s, group, title, body, updatedAt, updatedBy: cur.viewer };
+        setWikiByProject((p) => {
+          const list = p[projectId] ?? [];
+          return { ...p, [projectId]: list.some((x) => x.slug === s) ? list.map((x) => (x.slug === s ? { ...x, group, title, body, updatedAt, updatedBy: cur.viewer } : x)) : [...list, localPage] };
+        });
+        setActiveWikiSlugByProject((p) => ({ ...p, [projectId]: s }));
+        setWikiDraftMode('view');
+        return { slug: s };
       }
-      return s;
+      try {
+        const srv = await (input.originalSlug
+          ? api.apiUpsertWikiPage(projectId, s, { group, title, body })
+          : api.apiCreateWikiPage(projectId, { slug: s, group, title, body }));
+        const nextSlug = srv?.slug ?? s;
+        const page = srv?.slug ? srv : { slug: s, group, title, body, updatedAt, updatedBy: cur.viewer };
+        setWikiByProject((p) => {
+          const list = p[projectId] ?? [];
+          return {
+            ...p,
+            [projectId]: list.some((x) => x.slug === s || x.slug === nextSlug)
+              ? list.map((x) => (x.slug === s || x.slug === nextSlug ? page : x))
+              : [...list, page],
+          };
+        });
+        setActiveWikiSlugByProject((p) => ({ ...p, [projectId]: nextSlug }));
+        setWikiDraftMode('view');
+        return { slug: nextSlug };
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
     },
-    deleteProjectWikiPage(projectId, slug) {
+    async deleteProjectWikiPage(projectId, slug) {
       const cur = read();
       const list = cur.wikiByProject[projectId] ?? [];
-      if (!withCanManageProject(projectId) || list.length <= 1) return;
-      const nextList = list.filter((p) => p.slug !== slug);
+      if (!withCanManageProject(projectId) || list.length <= 1) return {};
+      if (connected) {
+        try {
+          await api.apiDeleteWikiPage(projectId, slug);
+        } catch (err) {
+          return { error: formatActionError(err) };
+        }
+      }
+      const latestList = read().wikiByProject[projectId] ?? list;
+      const nextList = latestList.filter((p) => p.slug !== slug);
       setWikiByProject((prev) => ({ ...prev, [projectId]: nextList }));
       setActiveWikiSlugByProject((prev) => ({ ...prev, [projectId]: nextList[0]?.slug ?? 'home' }));
-      if (connected) {
-        void api.apiDeleteWikiPage(projectId, slug).catch((err) => handleMutationFailure(err));
-      }
+      return {};
     },
   } satisfies Partial<StudioApi>;
 }

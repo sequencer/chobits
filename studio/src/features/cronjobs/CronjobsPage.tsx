@@ -58,6 +58,8 @@ export const CronjobsPage = memo(function CronjobsPage() {
   const [busyByJob, setBusyByJob] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Cronjob | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [expandedRunsByJob, setExpandedRunsByJob] = useState<Record<string, CronjobRun[] | null>>({});
 
   const filteredJobs = cronjobs.filter((job) => (filterTab === 1 ? job.triggerKind === 'cron' : filterTab === 2 ? job.triggerKind === 'url_poll' : true));
@@ -99,11 +101,17 @@ export const CronjobsPage = memo(function CronjobsPage() {
   }, [expandedRunsByJob, fetchCronjobRuns, withJobBusy]);
 
   const handleConfirmDelete = useCallback(async () => {
-    if (!deleteTarget) return;
-    const job = deleteTarget;
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    const res = await deleteCronjob(deleteTarget.id);
+    setDeleting(false);
+    if (res.error) {
+      setDeleteError(res.error);
+      return;
+    }
     setDeleteTarget(null);
-    await withJobBusy(job.id, () => deleteCronjob(job.id));
-  }, [deleteCronjob, deleteTarget, withJobBusy]);
+  }, [deleteCronjob, deleteTarget, deleting]);
 
   const renderJobCard = (job: Cronjob) => {
     const indicator = getJobIndicator(job, t);
@@ -209,7 +217,7 @@ export const CronjobsPage = memo(function CronjobsPage() {
             <IconButton kind="ghost" size="sm" label={t('editBtn')} disabled={isBusy} onClick={() => openCronjobModal({ editJob: job })}>
               <Edit size={16} />
             </IconButton>
-            <IconButton kind="ghost" size="sm" label={t('deleteBtn')} disabled={isBusy} onClick={() => setDeleteTarget(job)}>
+            <IconButton kind="ghost" size="sm" label={t('deleteBtn')} disabled={isBusy} onClick={() => { setDeleteError(null); setDeleteTarget(job); }}>
               <TrashCan size={16} />
             </IconButton>
           </div>
@@ -308,7 +316,7 @@ export const CronjobsPage = memo(function CronjobsPage() {
         {errorMsg && (
           <Grid fullWidth>
             <Column sm={4} md={8} lg={16}>
-              <InlineNotification kind="error" lowContrast title="Error" subtitle={errorMsg} onCloseButtonClick={() => setErrorMsg(null)} />
+              <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={errorMsg} onCloseButtonClick={() => setErrorMsg(null)} />
             </Column>
           </Grid>
         )}
@@ -339,9 +347,13 @@ export const CronjobsPage = memo(function CronjobsPage() {
         modalHeading={t('deleteBtn')}
         primaryButtonText={t('deleteBtn')}
         secondaryButtonText={tc('cancel')}
-        onRequestClose={() => setDeleteTarget(null)}
+        primaryButtonDisabled={deleting}
+        onRequestClose={() => { if (!deleting) { setDeleteError(null); setDeleteTarget(null); } }}
         onRequestSubmit={() => void handleConfirmDelete()}
       >
+        {deleteError && (
+          <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={deleteError} onCloseButtonClick={() => setDeleteError(null)} />
+        )}
         <p>{deleteTarget ? t('confirmDeleteMsg', { name: deleteTarget.name }) : ''}</p>
       </Modal>
     </div>

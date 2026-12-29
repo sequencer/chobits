@@ -12,9 +12,8 @@ import { SessionProvider, useSession } from './api/sessionStore';
 import { StudioProvider } from './api/studioStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
 import { useStudioDom } from './api/studioDomContext';
-import { AppErrorBoundary } from './components/AppErrorBoundary';
+import { AppErrorBoundary, ScopedErrorBoundary } from './components/AppErrorBoundary';
 import { BootScreen, OnboardingScreen, UnauthorizedScreen } from './features/auth/AuthScreens';
-import { useSafeTimeout } from './lib/useTimers';
 import { STORE_MESSAGES } from './i18n/storeMessages';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
 import { PANEL_MESSAGES } from './i18n/panelMessages';
@@ -114,6 +113,7 @@ function StudioWorkspaceShell(): JSX.Element {
     bootstrapSettled,
     isOfflineBlocked,
     actionError,
+    actionErrors,
     centerView,
     activeProjectId,
     activeThreadId,
@@ -142,6 +142,7 @@ function StudioWorkspaceShell(): JSX.Element {
       bootstrapSettled: s.bootstrapSettled,
       isOfflineBlocked: s.isOfflineBlocked,
       actionError: s.actionError,
+      actionErrors: s.actionErrors ?? [],
       centerView: s.centerView,
       activeProjectId: s.activeProjectId,
       activeThreadId: s.activeThreadId,
@@ -159,7 +160,16 @@ function StudioWorkspaceShell(): JSX.Element {
       cronjobModalOpen: s.cronjobModalState.open,
     };
   }, shallowEqual);
-  const { dismissActionError, toggleRightPanelMode } = useStudioActions();
+  const {
+    dismissActionError,
+    toggleRightPanelMode,
+    setIdentityPopover,
+    setSiteConsoleOpen,
+    closeNewThreadModal,
+    setNewProjectModalOpen,
+    closeSpawnAgentModal,
+    closeCronjobModal,
+  } = useStudioActions();
   const { registerCenterContainer, registerScrollContainer } = useStudioDom();
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
@@ -167,7 +177,6 @@ function StudioWorkspaceShell(): JSX.Element {
   const tp = useSliceT(PANEL_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
   const tStoreSlice = useSliceT(STORE_MESSAGES);
-  const actionToastTimer = useSafeTimeout();
   useVisualViewportSync();
   const { sizes, viewportWidth, setPanelSize } = usePanelSizes();
   const isMobile = isMobileViewport(viewportWidth);
@@ -364,11 +373,7 @@ function StudioWorkspaceShell(): JSX.Element {
     else el.removeAttribute('inert');
   }, [isOfflineBlocked]);
 
-  useEffect(() => {
-    actionToastTimer.clear();
-    if (!actionError) return;
-    actionToastTimer.schedule(() => dismissActionError(), 6000);
-  }, [actionError, actionToastTimer, dismissActionError]);
+  const visibleErrors = actionErrors.length > 0 ? actionErrors : actionError ? [actionError] : [];
 
   const effectiveRightPaneWidth = isPhone
     ? Math.max(240, viewportWidth)
@@ -393,9 +398,11 @@ function StudioWorkspaceShell(): JSX.Element {
             <div className="gl-mobile-backdrop" aria-hidden="true" onClick={closeMobilePanels} />
           )}
           {isProjectWikiView && activeProject ? (
-            <Suspense fallback={<aside className="gl-left cb-route-loading" aria-busy="true" />}>
-              <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
-            </Suspense>
+            <ScopedErrorBoundary className="gl-left" resetKey={activeProject.id}>
+              <Suspense fallback={<aside className="gl-left cb-route-loading" aria-busy="true" />}>
+                <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
+              </Suspense>
+            </ScopedErrorBoundary>
           ) : (
             <LeftSidebar
               collapsed={isLeftRail}
@@ -412,7 +419,11 @@ function StudioWorkspaceShell(): JSX.Element {
 
           {centerView === 'dashboard' && <ActivityDashboard />}
           {centerView !== 'dashboard' && (
-            <Suspense fallback={<div className="gl-center cb-route-loading" aria-busy="true" />}>
+            <ScopedErrorBoundary
+              className="gl-center"
+              resetKey={`${centerView}:${activeProjectId ?? ''}:${activeThreadId}`}
+            >
+              <Suspense fallback={<div className="gl-center cb-route-loading" aria-busy="true" />}>
 
               {centerView === 'wiki' && <GlobalWikiDashboard />}
               {centerView === 'cronjobs' && <CronjobsPage />}
@@ -458,7 +469,8 @@ function StudioWorkspaceShell(): JSX.Element {
                   {activeThread && <Composer key={activeThread.id} thread={activeThread} />}
                 </div>
               )}
-            </Suspense>
+              </Suspense>
+            </ScopedErrorBoundary>
           )}
 
           {hasRightPane && isProjectWikiView && activeProject && (
@@ -466,9 +478,11 @@ function StudioWorkspaceShell(): JSX.Element {
               {rightResizeHandle}
               {mobileSheetBar}
               <div className="gl-right-scroll">
-                <Suspense fallback={null}>
-                  <WikiTocSidebar project={activeProject} />
-                </Suspense>
+                <ScopedErrorBoundary resetKey={`${activeProject.id}:wiki-toc`}>
+                  <Suspense fallback={null}>
+                    <WikiTocSidebar project={activeProject} />
+                  </Suspense>
+                </ScopedErrorBoundary>
               </div>
             </aside>
           )}
@@ -477,36 +491,41 @@ function StudioWorkspaceShell(): JSX.Element {
             <aside className="gl-right">
               {rightResizeHandle}
               {mobileSheetBar}
-              <Suspense fallback={null}>
-                {previewConfigured && (hasRightPreview || previewThread === activeThread.id) && (
-                  <PreviewPane key={`preview-${activeThread.id}`} threadId={activeThread.id} visible={hasRightPreview} />
-                )}
-                {hasRightPreview && !previewConfigured && <div className="gl-right-scroll">{tp('previewDisabled')}</div>}
-                {hasRightPreview ? null : rightPanelMode === 'editor' ? (
-                  <StudioEditorPane
-                    key={activeThread.id}
-                    thread={activeThread}
-                    fileBrowserWidth={sizes.fileBrowserWidth}
-                    rightPaneWidth={effectiveRightPaneWidth}
-                    onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
-                  />
-                ) : rightPanelMode === 'devtools' ? (
-                  <DevtoolsSidebar
-                    key={activeThread.id}
-                    thread={activeThread}
-                    detailHeight={sizes.devtoolsDetailHeight}
-                    onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
-                  />
-                ) : rightPanelMode === 'runs' ? (
-                  <div className="gl-right-scroll">
-                    <AgentRunsSidebar thread={activeThread} />
-                  </div>
-                ) : (
-                  <div className="gl-right-scroll">
-                    <ThreadInfoSidebar key={activeThread.id} thread={activeThread} />
-                  </div>
-                )}
-              </Suspense>
+              <ScopedErrorBoundary
+                className="gl-right-scroll"
+                resetKey={`${activeThread.id}:${rightPanelMode}`}
+              >
+                <Suspense fallback={null}>
+                  {previewConfigured && (hasRightPreview || previewThread === activeThread.id) && (
+                    <PreviewPane key={`preview-${activeThread.id}`} threadId={activeThread.id} visible={hasRightPreview} />
+                  )}
+                  {hasRightPreview && !previewConfigured && <div className="gl-right-scroll">{tp('previewDisabled')}</div>}
+                  {hasRightPreview ? null : rightPanelMode === 'editor' ? (
+                    <StudioEditorPane
+                      key={activeThread.id}
+                      thread={activeThread}
+                      fileBrowserWidth={sizes.fileBrowserWidth}
+                      rightPaneWidth={effectiveRightPaneWidth}
+                      onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
+                    />
+                  ) : rightPanelMode === 'devtools' ? (
+                    <DevtoolsSidebar
+                      key={activeThread.id}
+                      thread={activeThread}
+                      detailHeight={sizes.devtoolsDetailHeight}
+                      onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
+                    />
+                  ) : rightPanelMode === 'runs' ? (
+                    <div className="gl-right-scroll">
+                      <AgentRunsSidebar thread={activeThread} />
+                    </div>
+                  ) : (
+                    <div className="gl-right-scroll">
+                      <ThreadInfoSidebar key={activeThread.id} thread={activeThread} />
+                    </div>
+                  )}
+                </Suspense>
+              </ScopedErrorBoundary>
             </aside>
           )}
 
@@ -518,27 +537,41 @@ function StudioWorkspaceShell(): JSX.Element {
         </div>
       </Content>
 
-      <Suspense fallback={null}>
-        {identityPopoverOpen && <IdentityPopover />}
-        {siteConsoleOpen && <SiteConsoleModal />}
-        {newThreadModalOpen && <NewThreadModal />}
-        {newProjectModalOpen && <NewProjectModal />}
-        {spawnAgentModalOpen && <SpawnAgentModal />}
-        {cronjobModalOpen && <CronjobModal />}
-      </Suspense>
+      <ScopedErrorBoundary
+        className="cb-scoped-error-overlay"
+        resetKey={`${identityPopoverOpen}:${siteConsoleOpen}:${newThreadModalOpen}:${newProjectModalOpen}:${spawnAgentModalOpen}:${cronjobModalOpen}`}
+        onDismiss={() => {
+          setIdentityPopover(null);
+          setSiteConsoleOpen(false);
+          closeNewThreadModal();
+          setNewProjectModalOpen(false);
+          closeSpawnAgentModal();
+          closeCronjobModal();
+        }}
+      >
+        <Suspense fallback={null}>
+          {identityPopoverOpen && <IdentityPopover />}
+          {siteConsoleOpen && <SiteConsoleModal />}
+          {newThreadModalOpen && <NewThreadModal />}
+          {newProjectModalOpen && <NewProjectModal />}
+          {spawnAgentModalOpen && <SpawnAgentModal />}
+          {cronjobModalOpen && <CronjobModal />}
+        </Suspense>
+      </ScopedErrorBoundary>
       </div>
-      {actionError && !isOfflineBlocked && (
-        <div className="cb-action-toast" role="status" aria-live="polite" data-testid="action-error-toast">
-          <ToastNotification
-            kind="error"
-            lowContrast
-            title={tStoreSlice('actionErrorTitle')}
-            subtitle={actionError.message}
-            onCloseButtonClick={() => {
-              actionToastTimer.clear();
-              dismissActionError();
-            }}
-          />
+      {visibleErrors.length > 0 && !isOfflineBlocked && (
+        <div className="cb-action-toast" data-testid="action-error-toast">
+          {visibleErrors.map((err) => (
+            <ToastNotification
+              key={err.id}
+              kind="error"
+              role="alert"
+              lowContrast
+              title={tStoreSlice('actionErrorTitle')}
+              subtitle={err.message}
+              onCloseButtonClick={() => dismissActionError(err.id)}
+            />
+          ))}
         </div>
       )}
       {isOfflineBlocked && (

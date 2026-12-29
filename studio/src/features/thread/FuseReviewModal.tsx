@@ -85,6 +85,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const [generalNote, setGeneralNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [dismissedDraftError, setDismissedDraftError] = useState<string | null>(null);
   const lastSyncedKeyRef = useRef<string | null>(null);
   const lastDraftIdRef = useRef<string | null>(null);
 
@@ -120,6 +121,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
       setSelectedAgent(draftAgentAddress ?? defaultAgent?.address ?? '');
       setRawEditMode(draftStatus === 'reviewing' && !(draftMarkdown ?? '').trim());
       setSourcesOpen(false);
+      setDismissedDraftError(null);
     }
     const syncKey = `${draftId}:${draftRound}:${draftStatus}`;
     if (lastSyncedKeyRef.current === syncKey) return;
@@ -251,7 +253,8 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     setRawEditMode(true);
   };
 
-  const displayError = localError || draft.errorMessage || null;
+  const visibleDraftError = draft.errorMessage && draft.errorMessage !== dismissedDraftError ? draft.errorMessage : null;
+  const displayError = localError || visibleDraftError || null;
   const activeAgentName = selectedAgent ? (identities.find((id) => id.address === selectedAgent)?.name || formatVisibleName(selectedAgent)) : '';
 
   return (
@@ -276,7 +279,10 @@ export const FuseReviewModal = memo(function FuseReviewModal({
               lowContrast
               title={t('fuseErrorTitle')}
               subtitle={displayError}
-              onCloseButtonClick={() => setLocalError(null)}
+              onCloseButtonClick={() => {
+                setLocalError(null);
+                setDismissedDraftError(draft.errorMessage ?? null);
+              }}
             />
           )}
 

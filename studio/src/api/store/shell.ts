@@ -4,13 +4,13 @@ import type { ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'handleMutationFailure' | 'refreshServiceReadiness' | 'reportError'
-  | 'setSearch' | 'setActionError' | 'setThemeState'
+  | 'setSearch' | 'setActionErrors' | 'setThemeState'
   | 'setTimelineFilterState' | 'setIdentityPopoverState' | 'setSiteConsoleOpenState' | 'setNewThreadModalOpen'
   | 'setNewThreadDefaultProjectId' | 'setNewProjectModalOpenState'
 >;
 
 export function createShellActions({
-  connected, handleMutationFailure, refreshServiceReadiness, reportError, setSearch, setActionError, setThemeState, setTimelineFilterState,
+  connected, handleMutationFailure, refreshServiceReadiness, reportError, setSearch, setActionErrors, setThemeState, setTimelineFilterState,
   setIdentityPopoverState, setSiteConsoleOpenState, setNewThreadModalOpen, setNewThreadDefaultProjectId,
   setNewProjectModalOpenState,
 }: Dependencies) {
@@ -30,8 +30,12 @@ export function createShellActions({
     setNewProjectModalOpen: setNewProjectModalOpenState,
     refreshServiceReadiness,
     reportActionError: reportError,
-    dismissActionError() {
-      setActionError(null);
+    dismissActionError(id) {
+      if (id !== undefined) {
+        setActionErrors((prev) => prev.filter((e) => e.id !== id));
+      } else {
+        setActionErrors([]);
+      }
     },
   } satisfies Partial<StudioApi>;
 }

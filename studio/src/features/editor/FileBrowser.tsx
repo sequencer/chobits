@@ -82,13 +82,14 @@ export const FileBrowser = memo(function FileBrowser({
   const [dropTarget, setDropTarget] = useState<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [failedUploads, setFailedUploads] = useState<{ file: File; destPath: string }[]>([]);
   const [collision, setCollision] = useState<CollisionPrompt | null>(null);
   const dragged = useRef<string[] | undefined>(undefined);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetDirRef = useRef<string>(repoRoot);
 
-  useEffect(() => { setFolder(repoRoot); setCreating(undefined); setRenaming(undefined); setSelected(new Set()); }, [repoRoot]);
+  useEffect(() => { setFolder(repoRoot); setCreating(undefined); setRenaming(undefined); setSelected(new Set()); setActionError(null); }, [repoRoot]);
   useEffect(() => { if (activeFile) setFocused(join(repoRoot, activeFile)); }, [activeFile, repoRoot]);
 
   const fileByPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
@@ -253,7 +254,7 @@ export const FileBrowser = memo(function FileBrowser({
       if (err instanceof ApiError && err.status === 409) {
         setCollision((prev) => (prev ? { ...prev, collidedPath: validPath, error: t('uploadCollisionTitle') } : null));
       } else {
-        setCollision((prev) => (prev ? { ...prev, error: err instanceof Error ? err.message : String(err) } : null));
+        setCollision((prev) => (prev ? { ...prev, error: formatServiceErrorMessage(err, locale) } : null));
       }
     } finally {
       setUploading(false);
@@ -283,7 +284,12 @@ export const FileBrowser = memo(function FileBrowser({
   const handleDelete = useCallback((pathsAbs: string[]) => {
     if (!canTalk || !pathsAbs.length) return;
     const rels = pathsAbs.map((p) => relative(p, repoRoot)).filter((p): p is string => Boolean(p));
-    if (rels.length) { actions.deleteWorkspaceEntries(thread.id, rels); setSelected(new Set()); }
+    if (!rels.length) return;
+    setActionError(null);
+    void actions.deleteWorkspaceEntries(thread.id, rels).then((res) => {
+      if (res.ok) setSelected(new Set());
+      else if (res.error) setActionError(res.error);
+    });
   }, [actions, canTalk, repoRoot, thread.id]);
 
   const handleCreate = (parentAbs: string, name: string, isDir: boolean): boolean => {
@@ -291,9 +297,16 @@ export const FileBrowser = memo(function FileBrowser({
     const targetAbs = join(parentAbs, name);
     const relPath = canTalk ? relative(targetAbs, repoRoot) : undefined;
     if (!relPath) return false;
-    const ok = actions.createWorkspaceFolder(thread.id, relPath);
+    setActionError(null);
     setCreating(undefined);
-    if (ok) { setSelected(new Set([targetAbs])); setFocused(targetAbs); }
+    void actions.createWorkspaceFolder(thread.id, relPath).then((res) => {
+      if (res.ok) {
+        setSelected(new Set([targetAbs]));
+        setFocused(targetAbs);
+      } else if (res.error) {
+        setActionError(res.error);
+      }
+    });
     return true;
   };
 
@@ -302,9 +315,17 @@ export const FileBrowser = memo(function FileBrowser({
     const fromRel = canTalk ? relative(pathAbs, repoRoot) : undefined;
     const toRel = canTalk ? relative(targetAbs, repoRoot) : undefined;
     if (!fromRel || !toRel) return false;
-    const ok = actions.renameWorkspaceEntry(thread.id, fromRel, toRel);
-    if (ok) { setRenaming(undefined); setSelected(new Set([targetAbs])); setFocused(targetAbs); }
-    return ok;
+    setActionError(null);
+    setRenaming(undefined);
+    void actions.renameWorkspaceEntry(thread.id, fromRel, toRel).then((res) => {
+      if (res.ok) {
+        setSelected(new Set([targetAbs]));
+        setFocused(targetAbs);
+      } else if (res.error) {
+        setActionError(res.error);
+      }
+    });
+    return true;
   };
 
   const handleDrop = (intoAbs: string, e: DragEvent) => {
@@ -313,11 +334,17 @@ export const FileBrowser = memo(function FileBrowser({
     if (raw) {
       dragged.current = undefined;
       try {
-        for (const p of JSON.parse(raw) as string[]) {
+        const items = JSON.parse(raw) as string[];
+        setActionError(null);
+        for (const p of items) {
           if (parent(p) === intoAbs || within(intoAbs, p)) continue;
           const fromRel = relative(p, repoRoot);
           const toRel = relative(join(intoAbs, basename(p)), repoRoot);
-          if (fromRel && toRel) actions.renameWorkspaceEntry(thread.id, fromRel, toRel);
+          if (fromRel && toRel) {
+            void actions.renameWorkspaceEntry(thread.id, fromRel, toRel).then((res) => {
+              if (!res.ok && res.error) setActionError(res.error);
+            });
+          }
         }
         if (intoAbs !== folder) setOpenFolders((prev) => new Set([...prev, intoAbs]));
       } catch { /* ignore invalid drag payload */ }
@@ -393,10 +420,17 @@ export const FileBrowser = memo(function FileBrowser({
         </div>
       )}
       {s.load?.pending && <p className="cb-workspace-notice" role="status">{git('loading')}</p>}
-      {s.load?.error && !workspaceDisabled && <div className="cb-workspace-notice">
-        <p role="alert">{git('failed')} · {s.load.error}</p>
-        <Button size="sm" kind="tertiary" onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>{git('retry')}</Button>
-      </div>}
+      {s.load?.error && !workspaceDisabled && (
+        <div className="cb-workspace-notice" data-testid="workspace-load-error">
+          <InlineNotification kind="error" lowContrast hideCloseButton title={git('failed')} subtitle={s.load.error} />
+          <Button size="sm" kind="ghost" onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>{git('retry')}</Button>
+        </div>
+      )}
+      {actionError && (
+        <div className="cb-workspace-notice" data-testid="workspace-action-error">
+          <InlineNotification kind="error" lowContrast title={t('workspaceActionErrorTitle')} subtitle={actionError} onCloseButtonClick={() => setActionError(null)} />
+        </div>
+      )}
       {uploadError && (
         <div className="cb-workspace-notice" data-testid="workspace-upload-error">
           <InlineNotification kind="error" lowContrast title={uploadError} onCloseButtonClick={() => { setUploadError(null); setFailedUploads([]); }} />

@@ -15,7 +15,7 @@ import { registerSessionCleanup } from '../../api/sessionCleanup';
 import { SessionProvider, useSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
-import { AppErrorBoundary } from '../../components/AppErrorBoundary';
+import { AppErrorBoundary, ScopedErrorBoundary } from '../../components/AppErrorBoundary';
 import { I18nProvider } from '../../i18n';
 import { BrowserNotifications, setBrowserNotifications } from '../shell/BrowserNotifications';
 import { UserSettingsPage } from '../settings/UserSettingsPage';
@@ -528,7 +528,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
   });
 
-  it('surfaces actionError and reconciles optimistic state when a backend mutation fails', async () => {
+  it('returns local error for createProject without ghost state and surfaces global actionError for chrome fallback failures', async () => {
     const serverBootstrap = makeBootstrap('alice@laptop');
     let bootstrapCount = 0;
 
@@ -548,11 +548,18 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url.includes('/preferences') && (method === 'PUT' || method === 'PATCH' || method === 'POST')) {
+        return new Response(JSON.stringify({ error: 'Preferences unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({}), { status: 200 });
     }) as unknown as typeof fetch;
 
     function MutationProbe() {
-      const { createProject, dismissActionError } = useStudioActions();
+      const { createProject, setTheme, dismissActionError } = useStudioActions();
+      const [localErr, setLocalErr] = useState<string | null>(null);
       const { projectsCount, actionError } = useStudioSelector(
         (s) => ({
           projectsCount: s.projects.length,
@@ -563,14 +570,24 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       return (
         <div>
           <span data-testid="proj-count">{projectsCount}</span>
+          {localErr && <span data-testid="local-err">{localErr}</span>}
           {actionError && <span data-testid="action-err">{actionError.message}</span>}
           <button
             data-testid="create-proj"
-            onClick={() => createProject({ name: 'Ghost Project', description: '' })}
+            onClick={async () => {
+              const res = await createProject({ name: 'Ghost Project', description: '' });
+              setLocalErr(res.error ?? null);
+            }}
           >
             create
           </button>
-          <button data-testid="dismiss-err" onClick={dismissActionError}>
+          <button
+            data-testid="toggle-theme"
+            onClick={() => setTheme('dark')}
+          >
+            theme
+          </button>
+          <button data-testid="dismiss-err" onClick={() => dismissActionError()}>
             dismiss
           </button>
         </div>
@@ -603,23 +620,104 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       String(INITIAL_PROJECTS.length),
     );
 
+    // Local-first mutation failure returns error directly with zero ghost state or global toast.
     await act(async () => {
       (container.querySelector('[data-testid="create-proj"]') as HTMLButtonElement).click();
     });
     await flushAsync();
 
-    expect(bootstrapCount).toBe(1);
+    expect(bootstrapCount).toBe(0);
     expect(container.querySelector('[data-testid="proj-count"]')?.textContent).toBe(
       String(INITIAL_PROJECTS.length),
     );
-    expect(container.querySelector('[data-testid="action-err"]')?.textContent).toContain(
+    expect(container.querySelector('[data-testid="local-err"]')?.textContent).toContain(
       'Project quota exceeded',
+    );
+    expect(container.querySelector('[data-testid="action-err"]')).toBeNull();
+
+    // Global-fallback mutation failure (chrome preference toggle) surfaces actionError and reconciles.
+    await act(async () => {
+      (container.querySelector('[data-testid="toggle-theme"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+
+    expect(bootstrapCount).toBe(1);
+    expect(container.querySelector('[data-testid="action-err"]')?.textContent).toContain(
+      'Preferences unavailable',
     );
 
     await act(async () => {
       (container.querySelector('[data-testid="dismiss-err"]') as HTMLButtonElement).click();
     });
     expect(container.querySelector('[data-testid="action-err"]')).toBeNull();
+  });
+
+  it('ScopedErrorBoundary isolates render errors and resets on retry or resetKey change', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let shouldThrow = true;
+      function MaybeCrash() {
+        if (shouldThrow) throw new Error('Boom panel');
+        return <div data-testid="panel-ok">recovered</div>;
+      }
+
+      function Harness() {
+        const [resetKey, setResetKey] = useState('v1');
+        return (
+          <I18nProvider>
+            <button data-testid="bump-key" onClick={() => setResetKey('v2')}>
+              bump
+            </button>
+            <ScopedErrorBoundary resetKey={resetKey}>
+              <MaybeCrash />
+            </ScopedErrorBoundary>
+          </I18nProvider>
+        );
+      }
+
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(<Harness />);
+      });
+
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('Boom panel');
+
+      // Retry button recovers when error clears.
+      shouldThrow = false;
+      const retryBtn = container.querySelector('button.cds--btn--tertiary') as HTMLButtonElement;
+      expect(retryBtn).not.toBeNull();
+      await act(async () => {
+        retryBtn.click();
+      });
+      expect(container.querySelector('[data-testid="panel-ok"]')?.textContent).toBe('recovered');
+
+      // Changing resetKey resets an errored boundary automatically.
+      shouldThrow = true;
+      await act(async () => {
+        root!.render(
+          <I18nProvider>
+            <ScopedErrorBoundary resetKey="k1">
+              <MaybeCrash />
+            </ScopedErrorBoundary>
+          </I18nProvider>,
+        );
+      });
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('Boom panel');
+
+      shouldThrow = false;
+      await act(async () => {
+        root!.render(
+          <I18nProvider>
+            <ScopedErrorBoundary resetKey="k2">
+              <MaybeCrash />
+            </ScopedErrorBoundary>
+          </I18nProvider>,
+        );
+      });
+      expect(container.querySelector('[data-testid="panel-ok"]')?.textContent).toBe('recovered');
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it('invokes registered session cleanups only once when bootstrap returns 401', async () => {

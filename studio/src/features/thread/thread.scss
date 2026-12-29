@@ -753,6 +753,12 @@
 
 .cb-composer-atts { @include row($spacing-02, center, wrap); padding: $spacing-02 $spacing-04; border-bottom: 1px solid var(--cds-border-subtle-00); }
 
+.cb-composer-inline-notice,
+.cb-composer-upload-error {
+  @include row($spacing-03, center, wrap);
+  > :first-child { flex: 1 1 12rem; min-width: 0; max-width: none; }
+}
+
 .cb-composer-input-row {
   @include row($spacing-03, flex-end);
   padding: $spacing-03 $spacing-03 $spacing-03 $spacing-04;

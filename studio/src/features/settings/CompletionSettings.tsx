@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Button, Checkbox, Column, Grid, InlineNotification, PasswordInput, TextInput, Tile, Toggle } from '@carbon/react';
 import { fetchCompletionProvider, type CompletionProvider } from '../../api/httpClient';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { errMessage } from '../../api/studioHelpers';
 import { DropdownField } from '../../components/DropdownField';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
@@ -9,9 +10,11 @@ import { setPhrasePreference, usePhrasePreference } from '../../lib/phraseComple
 
 const deepSeek: CompletionProvider = { baseUrl: 'https://api.deepseek.com/beta', mode: 'completion', model: 'deepseek-flash' };
 
-function ProviderForm({ current, onNotice }: {
+function ProviderForm({ current, loadAttempt, onNotice, onLoadError }: {
   current: string | null;
-  onNotice: (notice?: 'failed' | 'saved') => void;
+  loadAttempt: number;
+  onNotice: (notice?: 'failed' | 'saved', detail?: string) => void;
+  onLoadError: (detail: string | null) => void;
 }) {
   const t = useSliceT(SHELL_MESSAGES);
   const { configureCompletion } = useStudioActions();
@@ -22,15 +25,21 @@ function ProviderForm({ current, onNotice }: {
   const [custom, setCustom] = useState(false);
 
   useEffect(() => {
-    if (!current) return;
+    if (!current) {
+      onLoadError(null);
+      return;
+    }
     const request = new AbortController();
+    onLoadError(null);
     void fetchCompletionProvider(request.signal).then((provider) => {
       if (request.signal.aborted || !provider) return;
       setConfig(provider);
       setCustom(provider.baseUrl !== deepSeek.baseUrl || provider.mode !== deepSeek.mode);
-    }).catch(() => { if (!request.signal.aborted) onNotice('failed'); });
+    }).catch((err: unknown) => {
+      if (!request.signal.aborted) onLoadError(errMessage(err, t('completionFailed')));
+    });
     return () => request.abort();
-  }, [current, onNotice]);
+  }, [current, loadAttempt, onLoadError, t]);
 
   const save = async (enable: boolean) => {
     if (enable && !config) return;
@@ -42,7 +51,7 @@ function ProviderForm({ current, onNotice }: {
         : { action: 'disable' });
       setApiKey('');
       onNotice('saved');
-    } catch { onNotice('failed'); }
+    } catch (err) { onNotice('failed', errMessage(err, t('completionFailed'))); }
     finally { setPending(false); }
   };
 
@@ -92,6 +101,13 @@ export function CompletionSettings({ viewer, admin }: { viewer: string; admin: b
   const current = useStudioSelector((s) => s.completionModel);
   const enabled = usePhrasePreference(viewer);
   const [notice, setNotice] = useState<'saved' | 'failed'>();
+  const [errorDetail, setErrorDetail] = useState<string>();
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const handleNotice = useCallback((next?: 'saved' | 'failed', detail?: string) => {
+    setNotice(next);
+    setErrorDetail(next === 'failed' ? detail : undefined);
+  }, []);
   if (current === undefined || (!admin && !current)) return null;
   return (
     <Grid fullWidth className="cb-grid-default">
@@ -105,11 +121,43 @@ export function CompletionSettings({ viewer, admin }: { viewer: string; admin: b
           {current && (
             <Toggle id="completion-browser" labelText={t('completionBrowser')} toggled={enabled}
               labelA={t('completionOff')} labelB={t('completionOn')}
-              onToggle={(next) => { try { setPhrasePreference(viewer, next); } catch { setNotice('failed'); } }} />
+              onToggle={(next) => {
+                try { setPhrasePreference(viewer, next); }
+                catch (err) { handleNotice('failed', errMessage(err, t('completionFailed'))); }
+              }} />
           )}
-          {admin && <ProviderForm key={current ?? ''} current={current} onNotice={setNotice} />}
-          {notice && <InlineNotification lowContrast kind={notice === 'saved' ? 'success' : 'error'}
-            title={notice === 'saved' ? t('completionSaved') : t('completionFailed')} onCloseButtonClick={() => setNotice(undefined)} />}
+          {admin && (
+            <ProviderForm
+              key={current ?? ''}
+              current={current}
+              loadAttempt={loadAttempt}
+              onNotice={handleNotice}
+              onLoadError={setLoadError}
+            />
+          )}
+          {admin && loadError && (
+            <div className="cb-inline-flex">
+              <InlineNotification
+                lowContrast
+                kind="error"
+                title={t('completionFailed')}
+                subtitle={loadError}
+                onCloseButtonClick={() => setLoadError(null)}
+              />
+              <Button kind="ghost" size="sm" onClick={() => setLoadAttempt((n) => n + 1)}>
+                {t('panelErrorBoundaryRetryBtn')}
+              </Button>
+            </div>
+          )}
+          {notice && (
+            <InlineNotification
+              lowContrast
+              kind={notice === 'saved' ? 'success' : 'error'}
+              title={notice === 'saved' ? t('completionSaved') : t('completionFailed')}
+              subtitle={notice === 'failed' ? errorDetail : undefined}
+              onCloseButtonClick={() => handleNotice(undefined)}
+            />
+          )}
         </Tile>
       </Column>
     </Grid>

@@ -270,4 +270,7 @@ export const THREAD_MESSAGES = definePairs({
   spawnTargetSiteLabel: ["目标站点", "Target site"],
   spawnModelsLoadingHint: ["模型目录正在加载中，暂不可批准。", "Model catalog is still loading; approval is disabled."],
   spawnWorkerOfflineHint: ["目标 Worker 当前离线，暂不可批准。", "Target worker is offline; approval is disabled."],
+  crossSiteDisclosureWarning: ["跨站点披露：批准后将把此话题发送至 {targetSite}（当前站点：{homeSite}）", "Cross-site disclosure: releasing sends this thread to {targetSite} (from {homeSite})"],
+  postSendFailedTitle: ["发送失败", "Failed to send"],
+  downloadFailedTitle: ["下载失败", "Download failed"],
 });

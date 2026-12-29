@@ -198,7 +198,7 @@ function ExecutionGateHoldCardInner({
           {isSpawn && isCrossSiteSpawn && hold.status === 'pending' && (
             <InlineNotification
               kind="warning" lowContrast hideCloseButton
-              title={`Cross-site disclosure: releasing sends this thread to ${spawnCfg!.targetSite}`}
+              title={tt('crossSiteDisclosureWarning', { homeSite: hold.homeSite, targetSite: spawnCfg!.targetSite })}
             />
           )}
           {isSpawn && approvalBlockedReason && hold.status === 'pending' && (

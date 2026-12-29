@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import { Checkbox, FormGroup, Layer, Modal, Stack, TextArea, TextInput } from '@carbon/react';
+import { Checkbox, FormGroup, InlineNotification, Layer, Modal, Stack, TextArea, TextInput } from '@carbon/react';
 import { DropdownField } from '../../components/DropdownField';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
@@ -24,31 +24,52 @@ const NewProjectModalBody = memo(function NewProjectModalBody() {
   const [icon, setIcon] = useState<ProjectIconKey>('folder');
   const [color, setColor] = useState<ProjectColorKey | null>(null);
   const [memberPermissions, setMemberPermissions] = useState<Record<string, ProjectPermission>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const candidates = useMemo(() => identities.filter((id) => id.address !== viewer), [identities, viewer]);
 
-  const handleSubmit = () => {
-    const createdId = actions.createProject({
+  const handleSubmit = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    const res = await actions.createProject({
       name: name.trim() || t('newProjectDefaultName'),
       description: description.trim(),
       icon,
       color,
       initialMembers: Object.entries(memberPermissions).map(([address, permission]) => ({ address, permission })),
     });
-    actions.setNewProjectModalOpen(false);
-    if (createdId) actions.openProjectDashboard(createdId);
+    if (res.error) {
+      setSubmitError(res.error);
+      setSubmitting(false);
+      return;
+    }
+    // Store already closes modal and navigates on success (both connected and local modes).
   };
 
   return (
     <Modal
-      open onRequestClose={() => actions.setNewProjectModalOpen(false)} onRequestSubmit={handleSubmit}
+      open preventCloseOnClickOutside={submitting}
+      onRequestClose={() => { if (!submitting) actions.setNewProjectModalOpen(false); }}
+      onRequestSubmit={() => { void handleSubmit(); }}
+      primaryButtonDisabled={submitting}
       modalHeading={t('newProjectModalTitle')} primaryButtonText={t('newProjectSubmitBtn')} secondaryButtonText={tc('cancel')} size="md"
     >
       <Layer>
         <Stack gap={5}>
+          {submitError && (
+            <InlineNotification
+              kind="error"
+              lowContrast
+              title={tc('errorTitle')}
+              subtitle={submitError}
+              onCloseButtonClick={() => setSubmitError(null)}
+            />
+          )}
           <TextInput
             data-modal-primary-focus id="cb-new-project-name" labelText={t('newProjectNameLabel')}
             placeholder={t('newProjectNamePlaceholder')} value={name} onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(); } }}
+            onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); void handleSubmit(); } }}
           />
           <TextArea
             id="cb-new-project-description" rows={2} labelText={`${t('newProjectDescLabel')} ${t('optionalTag')}`}

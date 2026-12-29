@@ -68,22 +68,26 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     };
   }, shallowEqual);
   const actions = useStudioActions();
-  const { locale } = useI18n();
+  const { locale, tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
   const checkoutPending = useStudioSelector((s) => s.workspaceLoad?.[thread.id]?.pending);
+  const workspaceError = useStudioSelector((s) => s.workspaceLoad?.[thread.id]?.error);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const capsuleRef = useRef<HTMLDivElement | null>(null);
   const composerInnerRef = useRef<HTMLDivElement | null>(null);
   const ghostRef = useRef<GhostWordCompletionBinding | null>(null);
   const sizeStateRef = useRef({ height: -1, val: '' });
+  const submitSeqRef = useRef(0);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [wsLinkOpen, setWsLinkOpen] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const attachDeviceInputRef = useRef<HTMLInputElement | null>(null);
   const [silentMode, setSilentMode] = useState(false);
@@ -142,6 +146,12 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       }
     }
   }, [draft]);
+
+  useEffect(() => {
+    submitSeqRef.current += 1;
+    setSubmitError(null);
+    setSubmitting(false);
+  }, [thread.id]);
 
   useEffect(() => {
     if ((hasReplyTarget || pendingQuotes.length > 0) && canTalk) {
@@ -370,9 +380,18 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
   const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0 && crossThreadMentionAgents.length === 0;
 
-  const handleSubmit = (forceSilent = false) => {
-    if (!canSubmit || uploadingFiles || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
-    if (!actions.submitPost(thread.id, { silent: forceSilent || silentMode })) return;
+  const handleSubmit = async (forceSilent = false) => {
+    if (!canSubmit || submitting || uploadingFiles || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
+    const reqId = ++submitSeqRef.current;
+    setSubmitting(true);
+    setSubmitError(null);
+    const res = await actions.submitPost(thread.id, { silent: forceSilent || silentMode });
+    if (submitSeqRef.current !== reqId) return;
+    setSubmitting(false);
+    if (!res.ok) {
+      if (res.error) setSubmitError(res.error);
+      return;
+    }
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     setPreviewOpen(false); setWsLinkOpen(false);
     if (typeof window !== 'undefined') {
@@ -387,8 +406,8 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (ghostCompletion.handleKeyDown(e) || mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e)) return;
-    if (e.altKey && e.key === 'Enter') { e.preventDefault(); if (canSubmit) handleSubmit(true); else setSilentMode((v) => !v); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(false); return; }
+    if (e.altKey && e.key === 'Enter') { e.preventDefault(); if (canSubmit) void handleSubmit(true); else setSilentMode((v) => !v); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); void handleSubmit(false); return; }
     if (e.key === 'Escape') {
       if (wsLinkOpen) { e.preventDefault(); setWsLinkOpen(false); }
       else if (replyTarget) { e.preventDefault(); actions.setReplyTarget(thread.id, null); }
@@ -444,12 +463,14 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
       <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode}>
         <div className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}>
-          {thread.checkoutFailed && <div className="cb-workspace-notice">
-            <p role="alert">{git('blocked')}</p>
-            <Button size="sm" kind="tertiary" disabled={checkoutPending} onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>
-              {git(checkoutPending ? 'loading' : 'retry')}
-            </Button>
-          </div>}
+          {thread.checkoutFailed && (
+            <div className="cb-composer-inline-notice">
+              <InlineNotification kind="warning" lowContrast hideCloseButton title={git('blocked')} />
+              <Button size="sm" kind="ghost" disabled={checkoutPending} onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>
+                {git(checkoutPending ? 'loading' : 'retry')}
+              </Button>
+            </div>
+          )}
           {pendingQuotes.length > 0 ? (
             <div className="dl-refs-stack">
               {pendingQuotes.map((q, idx) =>
@@ -540,6 +561,15 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                     <MarkdownBody text={draft} attachments={attachments} authorSite={viewerSite} localSite={viewerSite} mode="static" />
                   </div>
                 )}
+                {submitError && (
+                  <InlineNotification
+                    kind="error"
+                    lowContrast
+                    title={t('postSendFailedTitle')}
+                    subtitle={submitError}
+                    onCloseButtonClick={() => setSubmitError(null)}
+                  />
+                )}
                 <div className={`cb-composer-input-row${draft.includes('\n') ? ' is-multiline' : ''}`}>
                   <div className="gl-editor-body">
                     <GhostMirrorOverlay
@@ -586,8 +616,16 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                         <PopoverContent>
                           <div className="cb-attach-popover-content">
                             <div className="cb-attach-section-head">{t('insertWorkspaceLinkHeading')}</div>
+                            {workspaceError && (
+                              <div className="cb-composer-inline-notice">
+                                <InlineNotification kind="error" lowContrast hideCloseButton title={tc('errorTitle')} subtitle={workspaceError} />
+                                <Button size="sm" kind="ghost" disabled={checkoutPending} onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>
+                                  {git(checkoutPending ? 'loading' : 'retry')}
+                                </Button>
+                              </div>
+                            )}
                             {workspaceFiles.length === 0 ? (
-                              <div className="cb-empty-hint">{t('noWorkspaceFiles')}</div>
+                              !workspaceError && <div className="cb-empty-hint">{t('noWorkspaceFiles')}</div>
                             ) : (
                               workspaceFiles.map((wf) => (
                                 <button key={wf.path} type="button" className="cb-attach-option" onClick={() => handleInsertWorkspaceLink(wf)}>
@@ -609,7 +647,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                       <View size={16} />
                     </IconButton>
                     <IconButton kind={silentMode ? 'tertiary' : 'ghost'} size="sm" label={t('silentModeTitle')} aria-pressed={silentMode} onClick={() => setSilentMode((v) => !v)}><NotificationOff size={16} /></IconButton>
-                    <Button kind="primary" size="sm" renderIcon={SendAlt} disabled={!canSubmit || uploadingFiles} onClick={() => handleSubmit(false)}>{t('sendMessage')}</Button>
+                    <Button kind="primary" size="sm" renderIcon={SendAlt} disabled={!canSubmit || uploadingFiles || submitting} onClick={() => void handleSubmit(false)}>{t('sendMessage')}</Button>
                   </div>
                 </div>
                 {blockedMentionAgents.length > 0 && (

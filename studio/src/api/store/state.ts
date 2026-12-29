@@ -45,7 +45,8 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     return null;
   });
   const [isSiteAdmin, setIsSiteAdmin] = useState(() => Boolean(seedBootstrap.isSiteAdmin));
-  const [actionError, setActionError] = useState<{ id: number; message: string } | null>(null);
+  const [actionErrors, setActionErrors] = useState<Array<{ id: number; message: string }>>([]);
+  const [workspaceFileErrorByThread, setWorkspaceFileErrorByThread] = useState<Record<string, { path: string; message: string } | null>>({});
   const [resourceShares, setResourceShares] = useState<ResourceShare[]>(() => seedBootstrap.resourceShares ?? []);
   const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(() => seedBootstrap.approvalHistory ?? []);
   const [workerResources, setWorkerResources] = useState<WorkerResource[]>(() => seedBootstrap.workerResources ?? []);
@@ -141,7 +142,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
 
   // React keeps setters and reducer dispatchers stable for the lifetime of this provider.
   const updates = useMemo(() => ({
-    setStreamReconnecting, setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin, setActionError, setResourceShares,
+    setStreamReconnecting, setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
     setApprovalHistory, setWorkerResources, setWorkerAccounts, setTeams, setCronjobs, setCronjobModalState,
     setSecrets, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
     dispatchNavigation, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
@@ -162,7 +163,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     updates,
     state: {
       previewsConfigured: seedBootstrap.previewsConfigured,
-      isLiveSession, streamReconnecting, peeringEnabled, workspaceOrigin, shareOrigin, serviceReadiness, isSiteAdmin, actionError, resourceShares, approvalHistory,
+      isLiveSession, streamReconnecting, peeringEnabled, workspaceOrigin, shareOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,

@@ -2,12 +2,14 @@ import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Button, InlineLoading, InlineNotification } from '@carbon/react';
 import { Add, Launch, Maximize, Pin, PinFilled, Renew, Stop, TrashCan } from '@carbon/icons-react';
 import { previewApi, type PreviewPlugin, type PreviewWorkspace } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { FastIconButton as IconButton } from '../../components/FastCarbon';
-import { useSliceT } from '../../i18n';
+import { useI18n, useSliceT } from '../../i18n';
 import { PREVIEW_MESSAGES } from '../../i18n/previewMessages';
 import { historyKey, ordered, readHistory, type HistoryEntry } from './history';
 import { PreviewSetup } from './PreviewSetup';
 import { StaticPreviewContext } from './StaticPreviewContext';
+import '../../styles/carbon-inline-loading.scss';
 import './preview.scss';
 
 async function navigate(threadId: string, id: string, target: string, signal?: AbortSignal) {
@@ -79,6 +81,7 @@ function PreviewFrame({ threadId, item, visible, stop, fail, minimumWidth }: {
 }
 
 export default function PreviewPane({ threadId, visible }: { threadId: string; visible: boolean }) {
+  const { locale } = useI18n();
   const t = useSliceT(PREVIEW_MESSAGES);
   const [workspace, setWorkspace] = useState<PreviewWorkspace>();
   const [plugins, setPlugins] = useState<PreviewPlugin[]>([]);
@@ -87,7 +90,7 @@ export default function PreviewPane({ threadId, visible }: { threadId: string; v
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [setup, setSetup] = useState<{ plugin: PreviewPlugin; entry?: HistoryEntry }>();
   const [error, setError] = useState('');
-  const fail = useCallback((e: unknown) => setError(String(e)), []);
+  const fail = useCallback((e: unknown) => setError(formatServiceErrorMessage(e, locale)), [locale]);
   const request = useRef(0);
   const refresh = useCallback(async () => {
     const seq = ++request.current;
@@ -134,8 +137,13 @@ export default function PreviewPane({ threadId, visible }: { threadId: string; v
       {workspace?.active.map((item) => <button key={item.id} title={item.name} aria-pressed={item.id === active}
         onClick={() => show(item.id)}>{item.name}</button>)}
     </div>
-    {error && <InlineNotification lowContrast kind="error" title={t('error')} subtitle={error}
-      onCloseButtonClick={() => { setError(''); void refresh(); }} />}
+    {error && (
+      <div className="cb-preview-tools">
+        <InlineNotification lowContrast kind="error" title={t('error')} subtitle={error}
+          onCloseButtonClick={() => setError('')} />
+        <Button kind="ghost" size="sm" onClick={() => { setError(''); void refresh(); }}>{t('retry')}</Button>
+      </div>
+    )}
     {!workspace && !error && <InlineLoading description={t('title')} />}
     {workspace && !active && <div className="cb-preview-launcher">
       <h2>{t('launching')}</h2>

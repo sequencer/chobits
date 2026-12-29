@@ -514,7 +514,7 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
         )}
       </div>
       {spawningAgent && <div className="cb-nt-completion-status">{t('newThreadCompletionSpawning')}</div>}
-      {wizardState.error && <div className="cb-nt-completion-error">{wizardState.error}</div>}
+      {wizardState.error && <div className="cb-nt-completion-error" role="alert">{wizardState.error}</div>}
     </div>
   );
 });

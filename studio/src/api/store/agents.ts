@@ -2,13 +2,13 @@ import type { UpdateAgentInput } from '../../types/models';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import { tStore } from '../../i18n/storeMessages';
 import { sameIdentity } from '../studioPermissions';
-import { errMessage, validateAgentName } from '../studioHelpers';
+import { validateAgentName } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
 import { runCatch, type ReadState, type ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'handleMutationFailure' | 'refreshBootstrapFromBackend' | 'updateDrafts'
+  | 'connected' | 'loc' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'updateDrafts'
   | 'setIdentities' | 'setThreads' | 'setIdentityPopoverState' | 'setSpawnAgentModalOpen'
   | 'setSpawnAgentOriginThreadId' | 'setLastAgentRename'
 > & ReadState<'identities' | 'workerResources'>;
@@ -19,7 +19,7 @@ type Actions = Pick<StudioApi,
 >;
 
 export function createAgentActions({
-  read, connected, loc, handleMutationFailure, refreshBootstrapFromBackend, updateDrafts, setIdentities,
+  read, connected, loc, formatActionError, refreshBootstrapFromBackend, updateDrafts, setIdentities,
   setThreads, setIdentityPopoverState, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
   setLastAgentRename,
 }: Dependencies): Actions {
@@ -78,24 +78,26 @@ export function createAgentActions({
         return { identity: u };
       }, tStore(loc(), 'updateAgentFailed'));
     },
-    archiveAgent(address) {
-      if (connected) {
-        void api.apiArchiveStudioAgent(address)
-          .then((u) => {
-            setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id)));
-            void refreshBootstrapFromBackend();
-          })
-          .catch((err) => handleMutationFailure(err));
+    async archiveAgent(address) {
+      if (!connected) return {};
+      try {
+        const u = await api.apiArchiveStudioAgent(address);
+        setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id)));
+        void refreshBootstrapFromBackend();
+        return { identity: u };
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
-    unarchiveAgent(address) {
-      if (connected) {
-        void api.apiUnarchiveStudioAgent(address)
-          .then((u) => {
-            setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id)));
-            void refreshBootstrapFromBackend();
-          })
-          .catch((err) => handleMutationFailure(err));
+    async unarchiveAgent(address) {
+      if (!connected) return {};
+      try {
+        const u = await api.apiUnarchiveStudioAgent(address);
+        setIdentities((prev) => prev.map((id) => (id.address === u.address ? u : id)));
+        void refreshBootstrapFromBackend();
+        return { identity: u };
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
     async deleteAgent(address) {
@@ -105,8 +107,7 @@ export function createAgentActions({
         if (connected) void refreshBootstrapFromBackend();
         return { ok: true };
       } catch (err) {
-        handleMutationFailure(err);
-        return { ok: false, error: errMessage(err, 'Failed to delete agent') };
+        return { ok: false, error: formatActionError(err, 'Failed to delete agent') };
       }
     },
   };

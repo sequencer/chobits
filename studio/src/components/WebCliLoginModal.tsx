@@ -12,6 +12,7 @@ import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studio
 import { parseIdentityAddress } from '../api/wakePlan';
 import type { StartWorkerLoginSessionInput, UpdateWorkerAccountSlotPatch } from '../api/httpClient';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
+import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { useI18n, useSliceT } from '../i18n/index';
 import {
   formatHarnessDisplayName,
@@ -90,6 +91,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   );
   const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
+  const ts = useSliceT(SHELL_MESSAGES);
 
   const localSite = useMemo(() => {
     const parsed = parseIdentityAddress(viewer);
@@ -123,6 +125,8 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   const [error, setError] = useState<string | null>(initialSession?.error ?? null);
   const [busy, setBusy] = useState(false);
   const completedNotifiedRef = useRef(false);
+  const pollErrorCountRef = useRef(0);
+  const cancelFailedSessionRef = useRef<string | null>(null);
 
   const patchForm = (p: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...p }));
   const selectedWorker = useMemo(() => localWorkers.find((w) => w.address === form.workerAddr) ?? null, [localWorkers, form.workerAddr]);
@@ -157,11 +161,22 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
     if (!sessionId) return;
     const unsub = actions.subscribeWorkerLoginUpdates((u) => { if (u.id === sessionId) applySessionUpdate(u); });
     if (!isSessionActive) return unsub;
+    pollErrorCountRef.current = 0;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = () => {
       void actions.getWorkerLoginSession(sessionId).then((res) => {
-        if (active && res.session) applySessionUpdate(res.session);
+        if (!active) return;
+        if (res.session) {
+          pollErrorCountRef.current = 0;
+          applySessionUpdate(res.session);
+        } else if (res.error) {
+          pollErrorCountRef.current += 1;
+          if (pollErrorCountRef.current >= 3) {
+            setError(res.error);
+            active = false;
+          }
+        }
       }).finally(() => {
         if (active) timer = setTimeout(poll, 500);
       });
@@ -196,7 +211,17 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
 
   const handleStep2Back = async () => {
     setError(null); setOauthInputError(null);
-    if (sessionId && isSessionActive) { setBusy(true); await actions.cancelWorkerLoginSession(sessionId); setBusy(false); }
+    if (sessionId && isSessionActive && cancelFailedSessionRef.current !== sessionId) {
+      setBusy(true);
+      const res = await actions.cancelWorkerLoginSession(sessionId);
+      setBusy(false);
+      if (res.error) {
+        cancelFailedSessionRef.current = sessionId;
+        setError(res.error);
+        return;
+      }
+    }
+    cancelFailedSessionRef.current = null;
     sessionRef.current = null;
     setSession(null); setStepIndex(0);
   };
@@ -248,8 +273,19 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   };
 
   const handleCancelOrClose = async () => {
-    if (sessionId && isSessionActive) await actions.cancelWorkerLoginSession(sessionId);
-    else if (committedSlot) notifyCompletedOnce(committedSlot);
+    if (sessionId && isSessionActive && cancelFailedSessionRef.current !== sessionId) {
+      setBusy(true);
+      const res = await actions.cancelWorkerLoginSession(sessionId);
+      setBusy(false);
+      if (res.error) {
+        cancelFailedSessionRef.current = sessionId;
+        setError(res.error);
+        return;
+      }
+    } else if (!sessionId && committedSlot) {
+      notifyCompletedOnce(committedSlot);
+    }
+    cancelFailedSessionRef.current = null;
     onClose();
   };
 
@@ -335,7 +371,18 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
                   <span className="cb-connect-device-code-value" data-testid="web-login-device-code">{deviceCode}</span>
                   <Button
                     kind="ghost" size="sm" renderIcon={copiedCode === deviceCode ? Checkmark : Copy} data-testid="web-login-copy-code-btn"
-                    onClick={() => { void navigator.clipboard?.writeText?.(deviceCode).catch(() => {}); triggerCopiedCode(deviceCode); }}
+                    onClick={() => {
+                      const writeText = navigator.clipboard?.writeText;
+                      if (!writeText) {
+                        setError(ts('clipboardCopyFailed'));
+                        return;
+                      }
+                      setError(null);
+                      void writeText.call(navigator.clipboard, deviceCode).then(
+                        () => triggerCopiedCode(deviceCode),
+                        () => setError(ts('clipboardCopyFailed')),
+                      );
+                    }}
                   >
                     {t(copiedCode === deviceCode ? 'webLoginCopiedBtn' : 'webLoginCopyCodeBtn')}
                   </Button>

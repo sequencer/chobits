@@ -24,6 +24,7 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
+import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
 import {
@@ -58,6 +59,8 @@ interface PendingSelectionQuote { seq: number; text: string; top: number; left: 
 type FuseCompatibility = 'none' | 'compatible' | 'incompatible' | 'ineligible';
 interface PostContextMenuState { position: { x: number; y: number }; actions: ContextMenuAction[]; }
 
+interface TimelineError { title: string; message: string; }
+
 interface TimelineTurnHandlers {
   registerRef: (seq: number, el: HTMLElement | null) => void;
   openChain: (seq: number) => void;
@@ -69,6 +72,7 @@ interface TimelineTurnHandlers {
   selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => void;
   toggleSelectSeq: (seq: number, shiftKey: boolean) => void;
   fuseChainFromPost: (seq: number) => void;
+  onError: (err: TimelineError) => void;
 }
 
 function shouldAllowNativeContextMenu(e: ReactMouseEvent<HTMLElement>): boolean {
@@ -172,12 +176,29 @@ const EventRow = memo(function EventRow({ item }: { item: ThreadEventItem }) {
 });
 
 const RunActivityItem = memo(function RunActivityItem({
-  run, threadId, canTalk, variant,
-}: { run: ThreadRunItem; threadId: string; canTalk: boolean; variant: 'tile' | 'live' }) {
+  run, threadId, canTalk, variant, onError,
+}: { run: ThreadRunItem; threadId: string; canTalk: boolean; variant: 'tile' | 'live'; onError: (err: TimelineError) => void }) {
   const actions = useStudioActions();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const threadIdRef = useRef(threadId);
+  useEffect(() => { threadIdRef.current = threadId; }, [threadId]);
+
+  const handleCancelRun = async () => {
+    if (cancelling) return;
+    const reqThreadId = threadId;
+    setCancelling(true);
+    try {
+      const res = await actions.cancelAgentRun(reqThreadId, run.runId);
+      if (res.error && threadIdRef.current === reqThreadId) {
+        onError({ title: tc('errorTitle'), message: res.error });
+      }
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const activity = summarizeRunActivity(run);
   const hasSteps = activity.steps.length > 0;
@@ -200,7 +221,7 @@ const RunActivityItem = memo(function RunActivityItem({
         <div className="cb-live-steps-footer">
           <Button kind="ghost" size="sm" onClick={() => actions.openRunInspector(run.runId, threadId)}>{t('inspectRun')}</Button>
           {canTalk && run.status === 'running' && (
-            <Button kind="danger--tertiary" size="sm" renderIcon={StopFilled} onClick={() => actions.cancelAgentRun(threadId, run.runId)}>{t('cancelRun')}</Button>
+            <Button kind="danger--tertiary" size="sm" disabled={cancelling} renderIcon={StopFilled} onClick={() => void handleCancelRun()}>{t('cancelRun')}</Button>
           )}
         </div>
       )}
@@ -255,7 +276,7 @@ const RunActivityItem = memo(function RunActivityItem({
             )}
             <Button kind="tertiary" size="sm" onClick={() => actions.openRunInspector(run.runId, threadId)}>{t('inspectRun')}</Button>
             {canTalk && run.status === 'running' && (
-              <Button kind="danger--tertiary" size="sm" renderIcon={StopFilled} onClick={() => actions.cancelAgentRun(threadId, run.runId)}>{t('cancelRun')}</Button>
+              <Button kind="danger--tertiary" size="sm" disabled={cancelling} renderIcon={StopFilled} onClick={() => void handleCancelRun()}>{t('cancelRun')}</Button>
             )}
           </div>
         </div>
@@ -265,7 +286,9 @@ const RunActivityItem = memo(function RunActivityItem({
   );
 });
 
-const PostAttachments = memo(function PostAttachments({ post, threadId }: { post: ThreadPostItem; threadId: string }) {
+const PostAttachments = memo(function PostAttachments({
+  post, threadId, onError,
+}: { post: ThreadPostItem; threadId: string; onError: (err: TimelineError) => void }) {
   const actions = useStudioActions();
   const backendConnected = useStudioSelector((s) => s.backendConnected);
   const { locale } = useI18n();
@@ -282,7 +305,7 @@ const PostAttachments = memo(function PostAttachments({ post, threadId }: { post
     void apiDownloadBlob(sha256, threadId)
       .then((blob) => downloadBlobFile(name || 'attachment.bin', blob))
       .catch((err) => {
-        actions.reportActionError(formatServiceErrorMessage(err, locale));
+        onError({ title: t('downloadFailedTitle'), message: formatServiceErrorMessage(err, locale) });
       });
   };
 
@@ -593,15 +616,15 @@ const TimelineTurn = memo(
               </div>
             )}
 
-            <PostAttachments post={post} threadId={threadId} />
+            <PostAttachments post={post} threadId={threadId} onError={handlers.onError} />
 
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
                 {holds.map((hold) => <ExecutionGateHoldCard key={`hold:${hold.id}`} hold={hold} canDecide variant="thread" />)}
-                {activeRuns.map((run) => <RunActivityItem key={`live:${run.runId}`} run={run} threadId={threadId} canTalk={canTalk} variant="live" />)}
+                {activeRuns.map((run) => <RunActivityItem key={`live:${run.runId}`} run={run} threadId={threadId} canTalk={canTalk} variant="live" onError={handlers.onError} />)}
                 {timelineFilter === 'all' && (
                   <>
-                    {runs.map((run) => <RunActivityItem key={run.id} run={run} threadId={threadId} canTalk={canTalk} variant="tile" />)}
+                    {runs.map((run) => <RunActivityItem key={run.id} run={run} threadId={threadId} canTalk={canTalk} variant="tile" onError={handlers.onError} />)}
                     {events.map((ev) => <EventRow key={ev.id} item={ev} />)}
                   </>
                 )}
@@ -657,6 +680,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 function ThreadStream({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
+  const git = useSliceT(REPOSITORY_MESSAGES);
   const { viewer, viewerSite, backendConnected, timelineFilter, executionHolds, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
@@ -710,9 +734,12 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const [returningFromChain, setReturningFromChain] = useState(false);
   const [mainContextMenu, setMainContextMenu] = useState<PostContextMenuState | null>(null);
   const [includeFolded, setIncludeFolded] = useState(thread.postHistory?.includeFolded ?? false);
-  const [pageError, setPageError] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [timelineError, setTimelineError] = useState<TimelineError | null>(null);
   const [paging, setPaging] = useState(false);
   const pageRequest = useRef(0);
+  const lastFailedPageRef = useRef<{ direction: 'earlier' | 'newer' | 'replace'; folded: boolean; target?: number } | null>(null);
+  const handleTimelineError = useCallback((err: TimelineError) => setTimelineError(err), []);
   const detached = thread.postHistory?.endSeq !== undefined;
   const [pageMove, setPageMove] = useState<{
     direction: 'earlier' | 'newer'; endSeq: number; previous: Thread['postHistory'];
@@ -826,14 +853,16 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     const request = ++pageRequest.current;
     wasNearBottomRef.current = false;
     setPaging(true);
-    setPageError(false);
+    setPageError(null);
     const result = await actions.loadThreadPage(thread.id, direction, folded, target);
     if (pageRequest.current !== request) return;
     setPaging(false);
     if (result.error || (target !== undefined && !result.loaded)) {
-      setPageError(true);
+      lastFailedPageRef.current = { direction, folded, target };
+      setPageError(result.error ?? '');
       return;
     }
+    lastFailedPageRef.current = null;
     if (direction === 'replace') {
       setIncludeFolded(folded);
       setReplyWindow({ ...LATEST_REPLIES });
@@ -857,7 +886,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     pageRequest.current++;
     setPageMove(null);
     setPaging(false);
-    setPageError(false);
+    lastFailedPageRef.current = null;
+    setPageError(null);
     if (thread.postHistory || paging) actions.returnToLatest(thread.id);
     jumpLatestRef.current = true;
     setPendingScrollSeq(null);
@@ -1153,12 +1183,13 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => mainFuse.handleTurnClick(seq, e),
       toggleSelectSeq: (seq: number, shiftKey: boolean) => mainFuse.toggleSeq(seq, { shiftKey }),
       fuseChainFromPost,
+      onError: handleTimelineError,
     };
     return {
       main: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) turnRefs.current.set(seq, el); else turnRefs.current.delete(seq); } },
       chain: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) popupTurnRefs.current.set(seq, el); else popupTurnRefs.current.delete(seq); } },
     };
-  }, [actions, canTalk, commitQuote, fuseChainFromPost, getScroller, jumpToPostInMain, mainFuse, openContextMenuForPost, thread.id]);
+  }, [actions, canTalk, commitQuote, fuseChainFromPost, getScroller, handleTimelineError, jumpToPostInMain, mainFuse, openContextMenuForPost, thread.id]);
 
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
   const firstEntrySeq = streamData.posts[0]?.seq ?? 1;
@@ -1231,6 +1262,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           streamData={streamData}
           activeFuseDrafts={activeFuseDrafts}
           baseHandlers={sharedTurnHandlers.chain}
+          timelineError={timelineError}
+          onClearTimelineError={() => setTimelineError(null)}
           onLocate={() => {
             actions.setThreadFocusSeq(null);
             if (threadFocusSeq) jumpToPostInMain(threadFocusSeq);
@@ -1296,6 +1329,18 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             </div>
           )}
 
+          {timelineError && (
+            <div className="cb-timeline-fuse-error">
+              <InlineNotification
+                kind="error"
+                lowContrast
+                title={timelineError.title}
+                subtitle={timelineError.message}
+                onCloseButtonClick={() => setTimelineError(null)}
+              />
+            </div>
+          )}
+
           <ScrollAnchorBoundary
             anchorNonce={windowAnchorNonce}
             units={units}
@@ -1314,8 +1359,29 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
               <div className="cb-activity-stack">{streamData.leadingEvents.map((ev) => <EventRow key={ev.id} item={ev} />)}</div>
             )}
 
-            {pageError && (
-              <InlineNotification kind="error" lowContrast title={t('historyLoadError')} onCloseButtonClick={() => setPageError(false)} />
+            {pageError !== null && (
+              <div className="cb-composer-inline-notice">
+                <InlineNotification
+                  kind="error"
+                  lowContrast
+                  title={t('historyLoadError')}
+                  subtitle={pageError || undefined}
+                  onCloseButtonClick={() => { setPageError(null); lastFailedPageRef.current = null; }}
+                />
+                {lastFailedPageRef.current && (
+                  <Button
+                    kind="ghost"
+                    size="sm"
+                    disabled={paging}
+                    onClick={() => {
+                      const req = lastFailedPageRef.current;
+                      if (req) void fetchPage(req.direction, req.folded, req.target);
+                    }}
+                  >
+                    {git('retry')}
+                  </Button>
+                )}
+              </div>
             )}
             {canLoadEarlier && (
               <div ref={earlierRef} className="dl-collapsed-break">
@@ -1424,7 +1490,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
               </div>
             )}
             {timelineFilter === 'all' && streamData.orphanRuns.length > 0 && (
-              <div className="cb-activity-stack">{streamData.orphanRuns.map((run) => <RunActivityItem key={run.id} run={run} threadId={thread.id} canTalk={canTalk} variant="tile" />)}</div>
+              <div className="cb-activity-stack">{streamData.orphanRuns.map((run) => <RunActivityItem key={run.id} run={run} threadId={thread.id} canTalk={canTalk} variant="tile" onError={handleTimelineError} />)}</div>
             )}
             </div>
           </ScrollAnchorBoundary>
@@ -1485,7 +1551,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
 
 function ReplyChain({
   thread, threadFocusSeq, localSite, timelineFilter, canTalk, popupChainEntries,
-  streamData, activeFuseDrafts, baseHandlers, onLocate,
+  streamData, activeFuseDrafts, baseHandlers, timelineError, onClearTimelineError, onLocate,
 }: {
   thread: Thread;
   threadFocusSeq: number;
@@ -1496,6 +1562,8 @@ function ReplyChain({
   streamData: ThreadStreamData;
   activeFuseDrafts: ThreadFuseDraft[];
   baseHandlers: TimelineTurnHandlers;
+  timelineError: TimelineError | null;
+  onClearTimelineError: () => void;
   onLocate: () => void;
 }) {
   const actions = useStudioActions();
@@ -1678,6 +1746,17 @@ function ReplyChain({
             title={t('fuseErrorTitle')}
             subtitle={chainFuse.fuseError}
             onCloseButtonClick={() => chainFuse.setFuseError(null)}
+          />
+        </div>
+      )}
+      {timelineError && (
+        <div className="cb-timeline-fuse-error">
+          <InlineNotification
+            kind="error"
+            lowContrast
+            title={timelineError.title}
+            subtitle={timelineError.message}
+            onCloseButtonClick={onClearTimelineError}
           />
         </div>
       )}

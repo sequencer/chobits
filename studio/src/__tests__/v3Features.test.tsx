@@ -157,7 +157,7 @@ describe('Chobits v3 Studio features', () => {
     );
     expect(pendingHtml).toContain('data-execution-hold-id="hold-spawn-cross-1"');
     expect(pendingHtml).toContain('spawn');
-    expect(pendingHtml).toContain('Cross-site disclosure: releasing sends this thread to site-b');
+    expect(pendingHtml).toContain('跨站点披露：批准后将把此话题发送至 site-b');
     expect(pendingHtml).toContain('目标 Worker 当前离线');
     expect(pendingHtml).toContain('disabled=""');
   });

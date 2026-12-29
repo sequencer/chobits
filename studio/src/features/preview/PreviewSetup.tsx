@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from 'react';
 import { Checkbox, InlineNotification, Layer, Modal, PasswordInput, Stack, TextArea, TextInput } from '@carbon/react';
 import { previewApi, type PreviewInputs, type PreviewPlugin } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { useI18n, useSliceT } from '../../i18n';
 import { PREVIEW_MESSAGES } from '../../i18n/previewMessages';
 import { remember, type HistoryEntry } from './history';
@@ -11,7 +12,7 @@ export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
   threadId: string; plugin: PreviewPlugin; entry?: HistoryEntry;
   close: () => void; opened: (id: string, saved?: HistoryEntry) => void;
 }) {
-  const { tc } = useI18n();
+  const { locale, tc } = useI18n();
   const isStatic = Boolean(useContext(StaticPreviewContext));
   const t = useSliceT(PREVIEW_MESSAGES);
   const [name, setName] = useState(entry?.name ?? plugin.name);
@@ -24,10 +25,15 @@ export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
   const [error, setError] = useState('');
   const [paths, setPaths] = useState<string[]>([]);
   useEffect(() => {
-    if (plugin.inputs.some((f) => f.type === 'files' || f.type === 'file')) {
-      void previewApi.files(threadId).then(setPaths).catch((e) => setError(String(e)));
-    }
-  }, [threadId, plugin]);
+    if (!plugin.inputs.some((f) => f.type === 'files' || f.type === 'file')) return;
+    let active = true;
+    void previewApi.files(threadId).then((next) => {
+      if (active) setPaths(next);
+    }).catch((e) => {
+      if (active) setError(formatServiceErrorMessage(e, locale));
+    });
+    return () => { active = false; };
+  }, [threadId, plugin, locale]);
   const valid = name.trim() && plugin.inputs.every(({ id, optional, type }) =>
     optional || type === 'boolean' || String(values[id]).trim());
   async function submit() {
@@ -39,7 +45,7 @@ export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
     try {
       const result = await previewApi.launch(threadId, plugin.id, name.trim(), inputs);
       opened(result.id, save ? remember(plugin, name.trim(), inputs, entry) : undefined);
-    } catch (e) { setError(String(e)); setBusy(false); }
+    } catch (e) { setError(formatServiceErrorMessage(e, locale)); setBusy(false); }
   }
   return <Modal open size="sm" modalHeading={plugin.name} onRequestClose={() => { if (!busy) close(); }}
     onRequestSubmit={() => void submit()} primaryButtonDisabled={!valid || busy}

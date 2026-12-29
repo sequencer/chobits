@@ -176,4 +176,10 @@ export const PANEL_MESSAGES = definePairs({
   gitAheadBehind: ["领先 {ahead} · 落后 {behind} ({upstream})", "{ahead} ahead · {behind} behind ({upstream})"],
   gitAtCommit: ["位于提交 {commit}", "At commit {commit}"], gitTooManyChanges: ["变更条目过多，仅显示部分摘要", "Too many changes to show"],
   deletedHeadNotice: ["该文件已在当前工作区删除（正在展示 HEAD 对比）。", "Deleted in workspace (showing diff against HEAD)."],
+  fileLoadErrorTitle: ["无法打开文件", "Could not open file"],
+  fileRefreshErrorTitle: ["刷新文件失败", "Failed to refresh file"],
+  workspaceActionErrorTitle: ["工作区操作失败", "Workspace action failed"],
+  runActionErrorTitle: ["运行操作失败", "Run action failed"],
+  invitationActionErrorTitle: ["邀请处理失败", "Invitation action failed"],
+  holdActionErrorTitle: ["审批处理失败", "Approval action failed"],
 });

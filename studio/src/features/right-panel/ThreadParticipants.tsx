@@ -192,8 +192,8 @@ export function ThreadParticipants({ thread }: { thread: Thread }) {
                 onClick={() => setDialog({ kind: 'leave' })}>{tt('leaveThreadBtn')}</Button>}
               {editable && <Button kind="danger--ghost" size="sm" aria-haspopup="dialog"
                 onClick={() => setDialog({ kind: 'remove', address })}>{t('removeBtn')}</Button>}
-              {editable && agent && !archived && info && <Button kind="danger--ghost" size="sm" renderIcon={TrashCan}
-                onClick={() => actions.archiveAgent(address)}>{t('archiveAgentBtn')}</Button>}
+              {editable && agent && !archived && info && <Button kind="danger--ghost" size="sm" renderIcon={TrashCan} disabled={saving}
+                onClick={() => void save(actions.archiveAgent(address))}>{t('archiveAgentBtn')}</Button>}
             </div>
           </Layer>
         )}

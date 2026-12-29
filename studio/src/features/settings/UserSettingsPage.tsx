@@ -142,10 +142,14 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const [deletingAllArchivedOpen, setDeletingAllArchivedOpen] = useState(false);
   const [agentDeleteSubmitting, setAgentDeleteSubmitting] = useState(false);
   const [agentDeleteError, setAgentDeleteError] = useState<string | null>(null);
+  const [agentActionError, setAgentActionError] = useState<string | null>(null);
+  const [agentActionBusyByAddr, setAgentActionBusyByAddr] = useState<Record<string, boolean>>({});
+  const [sharePolicyError, setSharePolicyError] = useState<string | null>(null);
   const [secretFilter, setSecretFilter] = useState('');
   const [expandedSecretIds, setExpandedSecretIds] = useState<Record<string, boolean>>({});
   const [secretDetailsById, setSecretDetailsById] = useState<Record<string, SecretAccessDetail | undefined>>({});
   const [loadingDetailById, setLoadingDetailById] = useState<Record<string, boolean>>({});
+  const [secretAccessErrorById, setSecretAccessErrorById] = useState<Record<string, string | null>>({});
   const [secretBannerError, setSecretBannerError] = useState<string | null>(null);
 
   const [secretModalOpen, setSecretModalOpen] = useState(false);
@@ -177,11 +181,16 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     const seq = (requestSeqBySecretRef.current[secretId] ?? 0) + 1;
     requestSeqBySecretRef.current[secretId] = seq;
     setLoadingDetailById((prev) => ({ ...prev, [secretId]: true }));
+    setSecretAccessErrorById((prev) => ({ ...prev, [secretId]: null }));
     const res = await fetchUserSecretAccesses(secretId);
     if (!mountedRef.current || requestSeqBySecretRef.current[secretId] !== seq) return;
     setLoadingDetailById((prev) => ({ ...prev, [secretId]: false }));
-    if (res.detail) setSecretDetailsById((prev) => ({ ...prev, [secretId]: res.detail }));
-    else if (res.error) setSecretBannerError(res.error);
+    if (res.detail) {
+      setSecretDetailsById((prev) => ({ ...prev, [secretId]: res.detail }));
+      setSecretAccessErrorById((prev) => ({ ...prev, [secretId]: null }));
+    } else if (res.error) {
+      setSecretAccessErrorById((prev) => ({ ...prev, [secretId]: res.error ?? null }));
+    }
   }, [fetchUserSecretAccesses]);
 
   useEffect(() => {
@@ -274,13 +283,30 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const archivedAgents = filteredAgents.filter((ag) => Boolean(ag.archived || ag.status === 'archived'));
   const myShares = resourceShares.filter((s) => sameAddr(s.grantorAddress, viewer));
 
+  const handleAgentArchiveToggle = async (address: string, mode: 'archive' | 'unarchive') => {
+    if (agentActionBusyByAddr[address]) return;
+    setAgentActionError(null);
+    setAgentActionBusyByAddr((prev) => ({ ...prev, [address]: true }));
+    const res = mode === 'archive' ? await archiveAgent(address) : await unarchiveAgent(address);
+    if (!mountedRef.current) return;
+    setAgentActionBusyByAddr((prev) => ({ ...prev, [address]: false }));
+    if (res.error) setAgentActionError(res.error);
+  };
+
+  const handleSetSharePolicy = async (resourceAddress: string, granteeAddress: string, policy: ResourceSharePolicy) => {
+    setSharePolicyError(null);
+    const res = await setResourceSharePolicy(resourceAddress, granteeAddress, policy);
+    if (!mountedRef.current) return;
+    if (res.error) setSharePolicyError(res.error);
+  };
+
   const handleConfirmDeleteAgent = async () => {
     if (!deletingAgent || agentDeleteSubmitting) return;
     setAgentDeleteSubmitting(true);
     setAgentDeleteError(null);
     const res = await deleteAgent(deletingAgent.address);
     setAgentDeleteSubmitting(false);
-    if (!res.ok) setAgentDeleteError(res.error ?? 'Failed to delete agent');
+    if (!res.ok) setAgentDeleteError(res.error ?? tc('errorTitle'));
     else setDeletingAgent(null);
   };
 
@@ -291,7 +317,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     for (const ag of archivedAgents) {
       const res = await deleteAgent(ag.address);
       if (!res.ok) {
-        setAgentDeleteError(res.error ?? 'Failed to delete agent');
+        setAgentDeleteError(res.error ?? tc('errorTitle'));
         setAgentDeleteSubmitting(false);
         return;
       }
@@ -430,14 +456,14 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                       subtitle={t('settingsSpawnedAgentsDesc')}
                       action={
                         archivedAgents.length > 0 ? (
-                          <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => setDeletingAllArchivedOpen(true)}>
+                          <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => { setAgentDeleteError(null); setDeletingAllArchivedOpen(true); }}>
                             {t('settingsDeleteArchivedBtn', { count: archivedAgents.length })}
                           </Button>
                         ) : undefined
                       }
                     />
-                    {agentDeleteError && (
-                      <InlineNotification kind="error" lowContrast title={t('settingsSpawnedAgentsHeading')} subtitle={agentDeleteError} onCloseButtonClick={() => setAgentDeleteError(null)} />
+                    {agentActionError && (
+                      <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={agentActionError} onCloseButtonClick={() => setAgentActionError(null)} />
                     )}
                     {myAgents.length > 0 && (
                       <div className="cb-site-search-bar">
@@ -484,11 +510,11 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                   <StructuredListCell>
                                     <span className="cb-inline-flex">
                                       {!isArchived ? (
-                                        <Button kind="ghost" size="sm" renderIcon={Archive} onClick={() => archiveAgent(agent.address)}>{tp('archiveAgentBtn')}</Button>
+                                        <Button kind="ghost" size="sm" renderIcon={Archive} disabled={Boolean(agentActionBusyByAddr[agent.address])} onClick={() => void handleAgentArchiveToggle(agent.address, 'archive')}>{tp('archiveAgentBtn')}</Button>
                                       ) : (
-                                        <Button kind="ghost" size="sm" renderIcon={Restart} onClick={() => unarchiveAgent(agent.address)}>{t('settingsUnarchiveAgentBtn')}</Button>
+                                        <Button kind="ghost" size="sm" renderIcon={Restart} disabled={Boolean(agentActionBusyByAddr[agent.address])} onClick={() => void handleAgentArchiveToggle(agent.address, 'unarchive')}>{t('settingsUnarchiveAgentBtn')}</Button>
                                       )}
-                                      <Button kind="danger--ghost" size="sm" renderIcon={TrashCan} onClick={() => setDeletingAgent(agent)}>{t('settingsDeleteAgentBtn')}</Button>
+                                      <Button kind="danger--ghost" size="sm" renderIcon={TrashCan} onClick={() => { setAgentDeleteError(null); setDeletingAgent(agent); }}>{t('settingsDeleteAgentBtn')}</Button>
                                     </span>
                                   </StructuredListCell>
                                 </StructuredListRow>
@@ -570,6 +596,8 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                 expandRowId={`secret-expanded-${sec.id}`}
                                 detail={secretDetailsById[sec.id]}
                                 isLoadingDetail={Boolean(loadingDetailById[sec.id])}
+                                loadError={secretAccessErrorById[sec.id] ?? null}
+                                onRetryLoad={() => void loadSecretDetail(sec.id)}
                                 onToggleExpand={() => toggleExpandSecret(sec.id)}
                                 onEdit={() => openSecretModal(sec)}
                                 onDelete={() => setDeletingSecret(sec)}
@@ -602,6 +630,9 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                         </Button>
                       }
                     />
+                    {sharePolicyError && (
+                      <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={sharePolicyError} onCloseButtonClick={() => setSharePolicyError(null)} />
+                    )}
                     {resourceGroups.length > 0 ? (
                       <div className="cb-resource-group-list">
                         {resourceGroups.map(([resourceAddr, groupShares]) => {
@@ -659,7 +690,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                                 hideLabel
                                                 label={`${t('settingsResPolicyLabel')} · ${share.granteeAddress}`}
                                                 value={share.policy}
-                                                onChange={(value) => setResourceSharePolicy(share.resourceAddress, share.granteeAddress, value)}
+                                                onChange={(value) => void handleSetSharePolicy(share.resourceAddress, share.granteeAddress, value)}
                                                 options={SHARE_POLICIES.map((pol) => [pol, policyLabel(pol)])}
                                               />
                                             </div>
@@ -817,9 +848,12 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
           primaryButtonText={t('settingsDeleteAgentBtn')}
           secondaryButtonText={t('spawnAgentCancelBtn')}
           primaryButtonDisabled={agentDeleteSubmitting}
-          onRequestClose={() => !agentDeleteSubmitting && setDeletingAgent(null)}
+          onRequestClose={() => { if (!agentDeleteSubmitting) { setAgentDeleteError(null); setDeletingAgent(null); } }}
           onRequestSubmit={() => void handleConfirmDeleteAgent()}
         >
+          {agentDeleteError && (
+            <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={agentDeleteError} onCloseButtonClick={() => setAgentDeleteError(null)} />
+          )}
           <p className="cb-text-secondary">{t('settingsDeleteAgentConfirmBody', { address: deletingAgent.address })}</p>
         </Modal>
       )}
@@ -833,9 +867,12 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
           primaryButtonText={t('settingsDeleteAgentBtn')}
           secondaryButtonText={t('spawnAgentCancelBtn')}
           primaryButtonDisabled={agentDeleteSubmitting}
-          onRequestClose={() => !agentDeleteSubmitting && setDeletingAllArchivedOpen(false)}
+          onRequestClose={() => { if (!agentDeleteSubmitting) { setAgentDeleteError(null); setDeletingAllArchivedOpen(false); } }}
           onRequestSubmit={() => void handleConfirmDeleteAllArchived()}
         >
+          {agentDeleteError && (
+            <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={agentDeleteError} onCloseButtonClick={() => setAgentDeleteError(null)} />
+          )}
           <p className="cb-text-secondary">{t('settingsDeleteArchivedConfirmBody', { count: archivedAgents.length })}</p>
         </Modal>
       )}
@@ -850,13 +887,16 @@ interface SecretTableRowProps {
   expandRowId: string;
   detail: SecretAccessDetail | undefined;
   isLoadingDetail: boolean;
+  loadError: string | null;
+  onRetryLoad: () => void;
   onToggleExpand: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onRevokeLease: (leaseId: string) => void;
 }
 
-function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail, onToggleExpand, onEdit, onDelete, onRevokeLease }: SecretTableRowProps) {
+function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail, loadError, onRetryLoad, onToggleExpand, onEdit, onDelete, onRevokeLease }: SecretTableRowProps) {
+  const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const expandLabel = t('settingsSecretsExpandAria', { name: sec.name });
   const renderLeaseTag = (lease: SecretLease) => {
@@ -891,9 +931,15 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
       {isExpanded && (
         <TableExpandedRow id={expandRowId} colSpan={8}>
           <div className="cb-secret-expanded-pane" data-testid={`secret-detail-${sec.name}`}>
+            {loadError && !isLoadingDetail && (
+              <div className="cb-inline-flex">
+                <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={loadError} hideCloseButton />
+                <Button kind="ghost" size="sm" onClick={onRetryLoad}>{t('panelErrorBoundaryRetryBtn')}</Button>
+              </div>
+            )}
             {isLoadingDetail && !detail ? (
               <p className="cb-text-helper">{t('settingsSecretsAuditLoading')}</p>
-            ) : (
+            ) : loadError && !detail ? null : (
               <>
                 <div className="cb-secret-audit-section">
                   <h4 className="cb-secret-audit-heading">{t('settingsSecretsLeasesTitle', { count: detail?.leases.length ?? 0 })}</h4>

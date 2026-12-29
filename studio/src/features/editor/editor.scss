@@ -190,6 +190,25 @@ $git-colors: (
   flex-shrink: 0;
 }
 
+.cb-editor-error {
+  @include row($spacing-02, center);
+  padding: $spacing-02 $spacing-03;
+  background: var(--cds-layer-01);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  flex-shrink: 0;
+
+  .cds--inline-notification {
+    flex: 1;
+    min-width: 0;
+    max-inline-size: none;
+    margin: 0;
+  }
+
+  > .cds--btn {
+    flex-shrink: 0;
+  }
+}
+
 // 4. Monaco Surface, Markdown Preview & Split View
 .cb-editor-surface { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden; background: var(--cds-background); }
 
@@ -290,6 +309,12 @@ $git-colors: (
   overflow-wrap: anywhere;
   color: var(--cds-text-primary);
   background: var(--cds-layer-01);
+
+  .cds--inline-notification {
+    inline-size: 100%;
+    max-inline-size: none;
+    margin: 0;
+  }
 }
 
 .cb-file-browser { @include col; flex: 1; min-width: 0; min-height: 0; background: var(--cds-layer-01); color: var(--cds-text-primary); }

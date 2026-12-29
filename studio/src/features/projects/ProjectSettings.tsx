@@ -59,7 +59,17 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
 
   const [selectedCandidate, setSelectedCandidate] = useState('');
   const [selectedPerm, setSelectedPerm] = useState<ProjectPermission>('talk');
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [confirmingDeleteFor, setConfirmingDeleteFor] = useState<string | null>(null);
+  const [memberBusyFor, setMemberBusyFor] = useState<string | null>(null);
+  const [memberErrorState, setMemberErrorState] = useState<{ projectId: string; message: string } | null>(null);
+  const [deletingFor, setDeletingFor] = useState<string | null>(null);
+  const [deleteErrorState, setDeleteErrorState] = useState<{ projectId: string; message: string } | null>(null);
+
+  const confirmingDelete = confirmingDeleteFor === project.id;
+  const memberBusy = memberBusyFor === project.id;
+  const deleting = deletingFor === project.id;
+  const memberError = memberErrorState?.projectId === project.id ? memberErrorState.message : null;
+  const deleteError = deleteErrorState?.projectId === project.id ? deleteErrorState.message : null;
 
   const live = useStudioSelector((s) => s.isLiveSession);
   const canManage = canManageProject(project);
@@ -79,6 +89,50 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
     [identities, memberList, project.creator],
   );
   const effectiveCandidate = candidates.some((c) => c.address === selectedCandidate) ? selectedCandidate : (candidates[0]?.address ?? '');
+
+  const handleAddMember = async () => {
+    if (!effectiveCandidate || memberBusy) return;
+    const pid = project.id;
+    setMemberBusyFor(pid);
+    setMemberErrorState(null);
+    const res = await actions.addProjectMember(pid, effectiveCandidate, selectedPerm);
+    setMemberBusyFor((cur) => (cur === pid ? null : cur));
+    if (res.error) setMemberErrorState({ projectId: pid, message: res.error });
+  };
+
+  const handleUpdateMemberPerm = async (address: string, permission: ProjectPermission) => {
+    if (memberBusy) return;
+    const pid = project.id;
+    setMemberBusyFor(pid);
+    setMemberErrorState(null);
+    const res = await actions.updateProjectMemberPermission(pid, address, permission);
+    setMemberBusyFor((cur) => (cur === pid ? null : cur));
+    if (res.error) setMemberErrorState({ projectId: pid, message: res.error });
+  };
+
+  const handleRemoveMember = async (address: string) => {
+    if (memberBusy) return;
+    const pid = project.id;
+    setMemberBusyFor(pid);
+    setMemberErrorState(null);
+    const res = await actions.removeProjectMember(pid, address);
+    setMemberBusyFor((cur) => (cur === pid ? null : cur));
+    if (res.error) setMemberErrorState({ projectId: pid, message: res.error });
+  };
+
+  const handleDeleteProject = async () => {
+    if (deleting) return;
+    const pid = project.id;
+    setDeletingFor(pid);
+    setDeleteErrorState(null);
+    const res = await actions.deleteProject(pid);
+    setDeletingFor((cur) => (cur === pid ? null : cur));
+    if (res.error) {
+      setDeleteErrorState({ projectId: pid, message: res.error });
+      return;
+    }
+    setConfirmingDeleteFor((cur) => (cur === pid ? null : cur));
+  };
 
   return (
     <div className="cb-project-settings">
@@ -102,6 +156,15 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
             <h2 className="cb-wb-card-title">{t('membersHeadingCount', { count: allMemberAddrs.length })}</h2>
             <span className="cb-wb-helper">{t('accessColumnHeader')}</span>
           </div>
+          {memberError && (
+            <InlineNotification
+              kind="error"
+              lowContrast
+              title={tc('errorTitle')}
+              subtitle={memberError}
+              onCloseButtonClick={() => setMemberErrorState(null)}
+            />
+          )}
           <ul className="cb-wb-list">
             <MemberRow address={project.creator} meta={memberDetails(creatorInfo, tc('roleCreator'))} right={<Tag type="blue" size="sm">{tc('roleCreator')}</Tag>} />
             {memberList.map((member) => {
@@ -118,10 +181,11 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
                           id={`member-perm-${project.id}-${member.address}`}
                           size="sm" hideLabel label={t('memberPermissionAria', { address: visibleAddr })}
                           value={member.permission}
-                          onChange={(value) => actions.updateProjectMemberPermission(project.id, member.address, value)}
+                          disabled={memberBusy}
+                          onChange={(value) => { void handleUpdateMemberPerm(member.address, value); }}
                           options={PERM_LIST.map((p) => [p, tc(PERM_META[p].commonKey)])}
                         />
-                        <IconButton kind="ghost" size="sm" label={t('removeMemberTitle', { address: visibleAddr })} onClick={() => actions.removeProjectMember(project.id, member.address)}><Close size={16} /></IconButton>
+                        <IconButton kind="ghost" size="sm" disabled={memberBusy} label={t('removeMemberTitle', { address: visibleAddr })} onClick={() => { void handleRemoveMember(member.address); }}><Close size={16} /></IconButton>
                       </div>
                     ) : <Tag type={PERM_META[member.permission].tagType} size="sm">{tc(PERM_META[member.permission].commonKey)}</Tag>
                   }
@@ -133,16 +197,16 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
           {canManage && (candidates.length > 0 ? (
             <div className="cb-wb-stack">
               <div className="cb-wb-section-head"><span className="cb-wb-section-label">{t('addMemberTitle')}</span></div>
-              <DropdownField id={`add-member-candidate-${project.id}`} size="sm" label={t('selectHumanAria')} value={effectiveCandidate} onChange={setSelectedCandidate}
+              <DropdownField id={`add-member-candidate-${project.id}`} size="sm" label={t('selectHumanAria')} value={effectiveCandidate} disabled={memberBusy} onChange={setSelectedCandidate}
                 options={candidates.map((c) => [c.address, `${formatMentionHandle(c.address)} (${c.displayName})`])}
               />
               <div className="cb-wb-form-row">
                 <div className="cb-wb-form-grow">
-                  <DropdownField id={`add-member-perm-${project.id}`} size="sm" label={t('selectPermissionAria')} value={selectedPerm} onChange={setSelectedPerm}
+                  <DropdownField id={`add-member-perm-${project.id}`} size="sm" label={t('selectPermissionAria')} value={selectedPerm} disabled={memberBusy} onChange={setSelectedPerm}
                     options={PERM_LIST.map((p) => [p, t(PERM_META[p].descKey)])}
                   />
                 </div>
-                <Button kind="primary" size="sm" renderIcon={UserFollow} disabled={!effectiveCandidate} onClick={() => effectiveCandidate && actions.addProjectMember(project.id, effectiveCandidate, selectedPerm)}>{t('addButton')}</Button>
+                <Button kind="primary" size="sm" renderIcon={UserFollow} disabled={!effectiveCandidate || memberBusy} onClick={() => { void handleAddMember(); }}>{t('addButton')}</Button>
               </div>
             </div>
           ) : <p className="cb-wb-helper">{t('allHumansAlreadyMembers')}</p>)}
@@ -156,13 +220,22 @@ export const ProjectSettings = memo(function ProjectSettings({ project }: Projec
             <Layer withBackground>
               <div className="cb-wb-stack">
                 <InlineNotification kind="warning" lowContrast hideCloseButton title={t('deleteProjectConfirmPrompt', { name: project.name })} />
+                {deleteError && (
+                  <InlineNotification
+                    kind="error"
+                    lowContrast
+                    title={tc('errorTitle')}
+                    subtitle={deleteError}
+                    onCloseButtonClick={() => setDeleteErrorState(null)}
+                  />
+                )}
                 <div className="cb-wb-actions-end">
-                  <Button kind="secondary" size="sm" onClick={() => setConfirmingDelete(false)}>{tc('cancel')}</Button>
-                  <Button kind="danger" size="sm" renderIcon={TrashCan} onClick={() => { setConfirmingDelete(false); actions.deleteProject(project.id); }}>{t('deleteProjectConfirmBtn')}</Button>
+                  <Button kind="secondary" size="sm" disabled={deleting} onClick={() => { setDeleteErrorState(null); setConfirmingDeleteFor(null); }}>{tc('cancel')}</Button>
+                  <Button kind="danger" size="sm" renderIcon={TrashCan} disabled={deleting} onClick={() => { void handleDeleteProject(); }}>{t('deleteProjectConfirmBtn')}</Button>
                 </div>
               </div>
             </Layer>
-          ) : <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} className="cb-project-delete" onClick={() => setConfirmingDelete(true)}>{t('deleteProjectBtn')}</Button>}
+          ) : <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} className="cb-project-delete" onClick={() => { setDeleteErrorState(null); setConfirmingDeleteFor(project.id); }}>{t('deleteProjectBtn')}</Button>}
         </Tile>
       )}
     </div>

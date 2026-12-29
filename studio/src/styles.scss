@@ -29,6 +29,7 @@
 @use '@carbon/styles/scss/components/link';
 @use '@carbon/styles/scss/components/notification/tokens' as notification-tokens;
 @use '@carbon/styles/scss/components/notification/inline-notification';
+@use '@carbon/styles/scss/components/notification/toast-notification';
 @use '@carbon/styles/scss/components/search';
 @use '@carbon/styles/scss/components/skeleton-styles';
 @use '@carbon/styles/scss/components/stack';
@@ -41,6 +42,12 @@
 @include carbon-flags.enable('enable-v12-tile-radio-icons');
 @include theme.add-component-tokens(notification-tokens.$notification-tokens);
 @include inline-notification.inline-notification;
+@include toast-notification.toast-notification;
+
+.cds--inline-notification {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
 @include tile.tile($enable-v12-tile-radio-icons: true);
 @include content.content;
 @include header.header;
@@ -1072,18 +1079,78 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 
 .cb-action-toast {
   position: fixed;
+  top: calc(3rem + #{$spacing-04});
   right: $spacing-05;
-  bottom: calc(#{$spacing-05} + env(safe-area-inset-bottom, 0px));
   z-index: 9500;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
   max-width: min(26rem, calc(100vw - 2rem));
+
+  .cds--toast-notification {
+    inline-size: 100%;
+    min-inline-size: 0;
+    margin: 0;
+    box-shadow: 0 4px 16px var(--cds-shadow);
+  }
+}
+
+@media (max-width: 672px) {
+  .cb-action-toast {
+    left: $spacing-04;
+    right: $spacing-04;
+    max-width: none;
+  }
+}
+
+.cb-scoped-error {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  width: 100%;
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: $spacing-05;
+
+  &.gl-left,
+  &.gl-center,
+  &.gl-right,
+  &.gl-right-scroll {
+    max-width: none;
+    margin: 0;
+    overflow-y: auto;
+  }
+}
+
+.cb-scoped-error-overlay {
+  position: fixed;
+  top: calc(3rem + #{$spacing-04});
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9400;
+  width: min(36rem, calc(100vw - 2rem));
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-subtle-01);
+  box-shadow: 0 8px 24px var(--cds-shadow);
+}
+
+.cb-scoped-error-inner {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  width: 100%;
+  max-width: 36rem;
+  margin: 0 auto;
+}
+
+.cb-scoped-error-actions {
+  display: flex;
+  flex-direction: row;
+  gap: $spacing-03;
+  align-items: center;
 }
 
 html[data-vv-keyboard='true'] {
-  .cb-action-toast {
-    top: calc(var(--cb-vv-top, 0px) + #{$spacing-04});
-    bottom: auto;
-  }
-
   .cds--modal,
   .c4p--tearsheet {
     top: var(--cb-vv-top, 0px);

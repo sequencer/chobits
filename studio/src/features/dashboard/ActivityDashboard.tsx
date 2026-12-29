@@ -1,7 +1,7 @@
 import { runningAgentsFor } from '../../lib/threadActivity';
 import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type JSX } from 'react';
 import { durationFast01, durationFast02, durationModerate01, durationModerate02 } from '@carbon/motion';
-import { Button, Column, Grid, Theme, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Button, Column, Grid, InlineNotification, Theme, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
   Add, ArrowRight, ArrowUpRight, Book, Checkmark, CheckmarkOutline, ChevronDown,
@@ -14,6 +14,7 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../../i18n/common';
+import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
@@ -143,6 +144,7 @@ function PaneEdgeHandle({
 export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element | null {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const tp = useSliceT(PANEL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
   const {
     theme, viewer, sites, identities, openThreads, workerAccounts,
@@ -171,6 +173,8 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   } = useStudioActions();
 
   const [holdError, setHoldError] = useState<string | null>(null);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [busyInvitationId, setBusyInvitationId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [mentionBatchBusy, setMentionBatchBusy] = useState(false);
   const [exitingHoldDelays, setExitingHoldDelays] = useState<Record<string, number>>({});
@@ -259,6 +263,18 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
 
   const toggleExpanded = (target: 'approvals' | 'mentions') => setExpandedPane((prev) => (prev === target ? 'none' : target));
 
+  const handleDecideInvitation = async (threadId: string, invitationId: string, decision: 'accept' | 'decline') => {
+    if (busyInvitationId === invitationId) return;
+    setInviteError(null);
+    setBusyInvitationId(invitationId);
+    try {
+      const res = await decideInvitation(threadId, invitationId, decision);
+      if (res.error) setInviteError(res.error);
+    } finally {
+      setBusyInvitationId((cur) => (cur === invitationId ? null : cur));
+    }
+  };
+
   const handleQuickHoldDecision = async (holdId: string, threadId: string, triggerPostSeq: number, action: 'release' | 'reject') => {
     if (batchBusy || Object.prototype.hasOwnProperty.call(exitingHoldDelays, holdId)) return;
     const borrow = pendingExecutionHolds.some(({ hold }) => hold.id === holdId && hold.accountBorrow);
@@ -267,8 +283,13 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     try {
       await waitForAnimation(ITEM_EXIT_TOTAL_MS);
       const res = await decideExecutionHold(holdId, action, borrow && action === 'release' ? '1d' : undefined);
-      if (!res.ok && 'error' in res) setHoldError(res.error);
-      if (!res.ok && !borrow) openThread(threadId, triggerPostSeq);
+      if (!res.ok) {
+        if ('conflict' in res && res.conflict) {
+          if (!borrow) openThread(threadId, triggerPostSeq);
+        } else if ('error' in res) {
+          setHoldError(res.error);
+        }
+      }
     } finally {
       setExitingHoldDelays((prev) => { const next = { ...prev }; delete next[holdId]; return next; });
     }
@@ -280,19 +301,28 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     const holdTargets = decidableHolds.filter(({ hold }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, hold.id));
     if (holdTargets.length === 0) return;
     setBatchBusy(true);
+    setHoldError(null);
     const stepMs = computeCascadeStepMs(holdTargets.length);
     const delays: Record<string, number> = {};
     let idx = 0;
     for (const { hold } of holdTargets) delays[hold.id] = idx++ * stepMs;
     setExitingHoldDelays((prev) => ({ ...prev, ...delays }));
     let conflictTarget: { threadId: string; seq?: number } | null = null;
+    const errors: string[] = [];
     try {
       await waitForAnimation((holdTargets.length - 1) * stepMs + ITEM_EXIT_TOTAL_MS);
       for (const { hold, thread } of holdTargets) {
         const res = await decideExecutionHold(hold.id, action);
-        if (!res.ok && thread && !conflictTarget) conflictTarget = { threadId: thread.id, seq: hold.triggerPostSeq };
+        if (!res.ok) {
+          if ('conflict' in res && res.conflict && thread && !conflictTarget) {
+            conflictTarget = { threadId: thread.id, seq: hold.triggerPostSeq };
+          } else if ('error' in res) {
+            errors.push(res.error);
+          }
+        }
       }
-      if (conflictTarget) openThread(conflictTarget.threadId, conflictTarget.seq);
+      if (errors.length > 0) setHoldError(errors.join(' · '));
+      else if (conflictTarget) openThread(conflictTarget.threadId, conflictTarget.seq);
     } finally {
       setExitingHoldDelays((prev) => {
         const next = { ...prev };
@@ -419,7 +449,24 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                     </IconButton>
                   </div>
 
-                  {holdError && <p role="alert">{holdError}</p>}
+                  {inviteError && (
+                    <InlineNotification
+                      kind="error"
+                      lowContrast
+                      title={tp('invitationActionErrorTitle')}
+                      subtitle={inviteError}
+                      onCloseButtonClick={() => setInviteError(null)}
+                    />
+                  )}
+                  {holdError && (
+                    <InlineNotification
+                      kind="error"
+                      lowContrast
+                      title={tp('holdActionErrorTitle')}
+                      subtitle={holdError}
+                      onCloseButtonClick={() => setHoldError(null)}
+                    />
+                  )}
                   <div className={`cb-fluid-batch-bar${isApprovalsExpanded ? ' is-open' : ''}`} aria-hidden={!isApprovalsExpanded}>
                     <div className="cb-fluid-batch-inner">
                       <span className="cb-fluid-batch-label">{t('homeExpandedBatchSummary', { count: totalDecidableCount })}</span>
@@ -457,10 +504,10 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                                 <div className="cb-fluid-card-footer">
                                   <span className="cb-2x-mono">{formatLocalDateTime(inv.createdAt)}</span>
                                   <div className="cb-2x-hold-actions">
-                                    <Button kind="ghost" size="sm" onClick={() => void decideInvitation(inv.threadId, inv.id, 'decline')}>
+                                    <Button kind="ghost" size="sm" disabled={busyInvitationId === inv.id} onClick={() => void handleDecideInvitation(inv.threadId, inv.id, 'decline')}>
                                       {t('activityDeclineInviteBtn')}
                                     </Button>
-                                    <Button kind="primary" size="sm" onClick={() => void decideInvitation(inv.threadId, inv.id, 'accept')}>
+                                    <Button kind="primary" size="sm" disabled={busyInvitationId === inv.id} onClick={() => void handleDecideInvitation(inv.threadId, inv.id, 'accept')}>
                                       {t('activityAcceptInviteBtn')}
                                     </Button>
                                   </div>

@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useMemo, useState, type JSX, type ReactNode } from 'react';
 import {
-  Button, Search,
+  Button, InlineNotification, Search,
   Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastTabs, FastTag as Tag } from './FastCarbon';
@@ -14,6 +14,7 @@ import { translateIdentityStatus, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
 import type { Identity, SiteInfo } from '../types/models';
+import { ScopedErrorBoundary } from './AppErrorBoundary';
 import { Avatar } from './Avatar';
 import { IdentityBadge } from './IdentityBadge';
 import { TeamsSection } from './TeamsSection';
@@ -69,6 +70,7 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
 
   const [activeTab, setActiveTab] = useState(0);
   const [query, setQuery] = useState('');
+  const [policyError, setPolicyError] = useState<string | null>(null);
   const [loginModalReq, setLoginModalReq] = useState<OpenWorkerLoginRequest | null>(null);
 
   const normQ = query.trim().toLowerCase();
@@ -171,6 +173,15 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
             <>
               {isSiteAdmin && (
                 <div className="cb-site-gate-policy">
+                  {policyError && (
+                    <InlineNotification
+                      kind="error"
+                      lowContrast
+                      title={tc('errorTitle')}
+                      subtitle={policyError}
+                      onCloseButtonClick={() => setPolicyError(null)}
+                    />
+                  )}
                   <Toggle
                     id="cb-site-gate-cross-harness"
                     size="sm"
@@ -178,7 +189,12 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
                     labelA={tc('statusClosed')}
                     labelB={tc('enabled')}
                     toggled={executionGatePolicy.gateCrossHarness !== false}
-                    onToggle={(checked) => actions.updateExecutionGatePolicy({ gateCrossHarness: checked })}
+                    onToggle={(checked) => {
+                      setPolicyError(null);
+                      void actions.updateExecutionGatePolicy({ gateCrossHarness: checked }).then((res) => {
+                        if (res.error) setPolicyError(res.error);
+                      });
+                    }}
                   />
                   <div className="cb-modal-helper">{t('gateCrossSiteDesc')}</div>
                 </div>
@@ -207,9 +223,11 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
       </Tearsheet>
 
       {loginModalReq && (
-        <Suspense fallback={null}>
-          <WebCliLoginModal workerAddress={loginModalReq.workerAddress} harness={loginModalReq.harness} initialLabel={loginModalReq.label} reloginSlotId={loginModalReq.reloginSlotId} onClose={() => setLoginModalReq(null)} />
-        </Suspense>
+        <ScopedErrorBoundary onDismiss={() => setLoginModalReq(null)}>
+          <Suspense fallback={null}>
+            <WebCliLoginModal workerAddress={loginModalReq.workerAddress} harness={loginModalReq.harness} initialLabel={loginModalReq.label} reloginSlotId={loginModalReq.reloginSlotId} onClose={() => setLoginModalReq(null)} />
+          </Suspense>
+        </ScopedErrorBoundary>
       )}
     </>
   );

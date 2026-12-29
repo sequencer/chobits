@@ -9,18 +9,18 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'handleMutationFailure' | 'refreshBootstrapFromBackend' | 'frameRequests'
+  | 'connected' | 'loc' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'frameRequests'
   | 'mapThread' | 'syncThread' | 'withCanTalk'
 > & ReadState<'getThreadAccess' | 'threadsById' | 'viewer'>;
 
 export function createRunActions({
-  read, connected, loc, handleMutationFailure, refreshBootstrapFromBackend, frameRequests, mapThread,
+  read, connected, loc, formatActionError, refreshBootstrapFromBackend, frameRequests, mapThread,
   syncThread, withCanTalk,
 }: Dependencies) {
   return {
-    steerAgentRun(threadId, runId, instruction, options) {
+    async steerAgentRun(threadId, runId, instruction, options) {
       const trimmed = instruction.trim();
-      if (!trimmed || !withCanTalk(threadId)) return;
+      if (!trimmed || !withCanTalk(threadId)) return {};
       const v = read().viewer;
       const currentLoc = loc();
       const time = nowTime();
@@ -36,34 +36,44 @@ export function createRunActions({
             : item
         )),
       }));
-      if (connected) {
-        const sendSteer = async () => {
-          let pseq = options?.postSeq;
+      if (!connected) return {};
+      try {
+        let pseq = options?.postSeq;
+        if (typeof pseq !== 'number') {
+          const created = await api.apiCreatePost(threadId, {
+            body: trimmed,
+            inReplyTo: null,
+            idempotencyKey: api.createIdempotencyKey(),
+          });
+          pseq = created.postSeq ?? created.post?.seq;
           if (typeof pseq !== 'number') {
-            const created = await api.apiCreatePost(threadId, {
-              body: trimmed,
-              inReplyTo: null,
-              idempotencyKey: api.createIdempotencyKey(),
-            });
-            pseq = created.postSeq ?? created.post?.seq;
-            if (typeof pseq !== 'number') {
-              const detail = await api.apiGetThread(threadId);
-              syncThread(threadId, detail);
-              const ownPosts = detail.items.filter((i): i is ThreadPostItem => i.type === 'post' && sameIdentity(i.author, v));
-              pseq = ownPosts.reduce((m, p) => Math.max(m, p.seq), 0) || undefined;
-            }
+            const detail = await api.apiGetThread(threadId);
+            syncThread(threadId, detail);
+            const ownPosts = detail.items.filter((i): i is ThreadPostItem => i.type === 'post' && sameIdentity(i.author, v));
+            pseq = ownPosts.reduce((m, p) => Math.max(m, p.seq), 0) || undefined;
           }
-          if (typeof pseq !== 'number') return;
-          await api.apiSteerStudioRun(threadId, runId, trimmed, { postSeq: pseq });
-        };
-        void sendSteer().catch((err) => handleMutationFailure(err));
+        }
+        if (typeof pseq !== 'number') return {};
+        await api.apiSteerStudioRun(threadId, runId, trimmed, { postSeq: pseq });
+        return {};
+      } catch (err) {
+        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+        return { error: formatActionError(err) };
       }
     },
-    cancelAgentRun(threadId, runId) {
-      if (!withCanTalk(threadId)) return;
+    async cancelAgentRun(threadId, runId) {
+      if (!withCanTalk(threadId)) return {};
       const v = read().viewer;
       const currentLoc = loc();
       const event = makeEventItem(v, '');
+      if (connected) {
+        try {
+          await api.apiCancelStudioRun(threadId, runId);
+        } catch (err) {
+          void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+          return { error: formatActionError(err) };
+        }
+      }
       mapThread(threadId, (t) => {
         const run = t.items.find((it) => it.type === 'run' && it.runId === runId && it.status === 'running');
         if (run?.type !== 'run') return t;
@@ -73,16 +83,18 @@ export function createRunActions({
         const action = tStore(currentLoc, 'evCancelledRun', { runId, agent: formatMentionHandle(run.agent) });
         return { ...t, items: [...next, { ...event, action }] };
       });
-      if (connected) {
-        void api.apiCancelStudioRun(threadId, runId).catch((err) => handleMutationFailure(err));
-      }
+      return {};
     },
-    reconcileAgentRun(threadId, runId, outcome, summary) {
+    async reconcileAgentRun(threadId, runId, outcome, summary) {
       const th = read().threadsById.get(threadId);
-      if (th && read().getThreadAccess(th).canAdmin) {
-        void api.apiReconcileStudioRun(threadId, runId, outcome, summary)
-          .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => refreshBootstrapFromBackend()))
-          .catch((err) => handleMutationFailure(err));
+      if (!th || !read().getThreadAccess(th).canAdmin) return {};
+      if (!connected) return {};
+      try {
+        await api.apiReconcileStudioRun(threadId, runId, outcome, summary);
+        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => refreshBootstrapFromBackend());
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
     hydrateRunFrames(threadId, runId) {

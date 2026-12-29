@@ -8,11 +8,11 @@ import type { WorkspaceFile } from '../../types/models';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'handleMutationFailure' | 'loadThreadWorkspace' | 'showThread'
+  | 'connected' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadWorkspace' | 'showThread'
   | 'withCanTalk' | 'setRightPanelOpen' | 'setRightPanelMode' | 'setFileBrowserOpenState' | 'dispatchTabs'
   | 'setFilesByThread' | 'setFoldersByThread' | 'setGitByThread' | 'setCompareFileByThread'
   | 'setLanguageOverridesByThread' | 'setMarkdownPreviewByThread' | 'setRevealFileRequest'
-  | 'setEditorWordWrapState' | 'setCompareSideBySideState'
+  | 'setEditorWordWrapState' | 'setCompareSideBySideState' | 'setWorkspaceFileErrorByThread'
 > & ReadState<
   | 'activeFileByThread' | 'filesByThread' | 'gitByThread' | 'openTabsByThread' | 'rightPanelMode'
   | 'rightPanelOpen'
@@ -20,7 +20,7 @@ type Dependencies = Pick<ActionServices,
 
 type Actions = Pick<StudioApi,
   | 'loadThreadWorkspace' | 'openThreadInfoPanel' | 'openStudioEditorAlone' | 'toggleRightPanelMode'
-  | 'openWorkspaceFile' | 'openAttachmentInEditor' | 'refreshWorkspaceFile' | 'uploadWorkspaceFile'
+  | 'openWorkspaceFile' | 'clearWorkspaceFileError' | 'openAttachmentInEditor' | 'refreshWorkspaceFile' | 'uploadWorkspaceFile'
   | 'toggleFileBrowser' | 'setFileBrowserOpen'
   | 'pinEditorTab' | 'reorderEditorTabs' | 'closeEditorTabs' | 'closeEditorTab'
   | 'createWorkspaceFolder' | 'renameWorkspaceEntry'
@@ -29,18 +29,15 @@ type Actions = Pick<StudioApi,
 >;
 
 export function createWorkspaceActions({
-  read, connected, handleMutationFailure, loadThreadWorkspace, showThread, withCanTalk,
+  read, connected, formatActionError, handleMutationFailure, loadThreadWorkspace, showThread, withCanTalk,
   setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState, dispatchTabs, setFilesByThread,
   setFoldersByThread, setGitByThread, setCompareFileByThread, setLanguageOverridesByThread,
   setMarkdownPreviewByThread, setRevealFileRequest, setEditorWordWrapState, setCompareSideBySideState,
+  setWorkspaceFileErrorByThread,
 }: Dependencies): Actions {
   const stripSlashes = (p: string) => p.trim().replace(/^\/+|\/+$/g, '');
   const fetchSeqByFile = new Map<string, number>();
   const fileKey = (threadId: string, path: string) => `${threadId}\0${path}`;
-  const refreshAfterFailure = (threadId: string, err: unknown) => {
-    handleMutationFailure(err, { reconcile: false });
-    void loadThreadWorkspace(threadId, true);
-  };
 
   const upsertWorkspaceFile = (threadId: string, nextFile: WorkspaceFile) => {
     setFilesByThread((prev) => {
@@ -79,6 +76,8 @@ export function createWorkspaceActions({
       const cur = read();
       const cleanPath = parseFileLink(filePath).path.replace(/^\/+|\/+$/g, '');
       if (!cleanPath) return;
+
+      setWorkspaceFileErrorByThread((prev) => (prev[threadId] ? { ...prev, [threadId]: null } : prev));
 
       const existing = (cur.filesByThread[threadId] ?? []).find((f) => f.path === cleanPath);
       const repoHead = cur.gitByThread[threadId]?.headFiles;
@@ -124,6 +123,7 @@ export function createWorkspaceActions({
       void api.apiGetWorkspaceFile(threadId, cleanPath)
         .then((fetched) => {
           if (fetchSeqByFile.get(key) !== seq) return;
+          setWorkspaceFileErrorByThread((prev) => (prev[threadId] ? { ...prev, [threadId]: null } : prev));
           upsertWorkspaceFile(threadId, { ...fetched, contentLoaded: true });
           if (!existing) openTab();
           void loadThreadWorkspace(threadId);
@@ -144,8 +144,16 @@ export function createWorkspaceActions({
             openTab();
             return;
           }
-          handleMutationFailure(err, { reconcile: false });
+          setWorkspaceFileErrorByThread((prev) => ({
+            ...prev,
+            [threadId]: { path: cleanPath, message: formatActionError(err) },
+          }));
+          setRightPanelOpen(true);
+          setRightPanelMode('editor');
         });
+    },
+    clearWorkspaceFileError(threadId) {
+      setWorkspaceFileErrorByThread((prev) => (prev[threadId] ? { ...prev, [threadId]: null } : prev));
     },
     openAttachmentInEditor(threadId, filePath) {
       const cleanPath = parseFileLink(filePath).path.replace(/^\/+|\/+$/g, '');
@@ -155,21 +163,21 @@ export function createWorkspaceActions({
     },
     async refreshWorkspaceFile(threadId, filePath) {
       const cleanPath = stripSlashes(filePath);
-      if (!cleanPath) return;
-      if (!connected) return;
+      if (!cleanPath || !connected) return {};
       const existing = (read().filesByThread[threadId] ?? []).find((f) => f.path === cleanPath);
       await loadThreadWorkspace(threadId, true);
       const refreshedEntry = (read().filesByThread[threadId] ?? []).find((f) => f.path === cleanPath) ?? existing;
-      if (refreshedEntry && (refreshedEntry.isBinary || refreshedEntry.tooLarge)) return;
+      if (refreshedEntry && (refreshedEntry.isBinary || refreshedEntry.tooLarge)) return {};
       const key = fileKey(threadId, cleanPath);
       const seq = (fetchSeqByFile.get(key) ?? 0) + 1;
       fetchSeqByFile.set(key, seq);
       try {
         const fetched = await api.apiGetWorkspaceFile(threadId, cleanPath);
-        if (fetchSeqByFile.get(key) !== seq) return;
+        if (fetchSeqByFile.get(key) !== seq) return {};
         upsertWorkspaceFile(threadId, { ...fetched, contentLoaded: true });
+        return {};
       } catch (err) {
-        if (fetchSeqByFile.get(key) !== seq) return;
+        if (fetchSeqByFile.get(key) !== seq) return {};
         if (err instanceof api.ApiError && (err.status === 400 || err.status === 413)) {
           upsertWorkspaceFile(threadId, {
             path: cleanPath,
@@ -181,9 +189,9 @@ export function createWorkspaceActions({
             tooLarge: err.status === 413 ? true : Boolean(refreshedEntry?.tooLarge),
             contentLoaded: false,
           });
-          return;
+          return {};
         }
-        handleMutationFailure(err, { reconcile: false });
+        return { error: formatActionError(err) };
       }
     },
     async uploadWorkspaceFile(threadId, relPath, file) {
@@ -208,23 +216,30 @@ export function createWorkspaceActions({
       dispatchTabs({ type: 'close', threadId, paths: filePaths });
     },
     closeEditorTab(threadId, filePath) { actions.closeEditorTabs(threadId, [filePath]); },
-    createWorkspaceFolder(threadId, folderPath) {
+    async createWorkspaceFolder(threadId, folderPath) {
       const clean = stripSlashes(folderPath);
-      if (!withCanTalk(threadId) || !clean) return false;
+      if (!withCanTalk(threadId) || !clean) return { ok: false };
       const addFolder = () => setFoldersByThread((prev) => { const list = prev[threadId] ?? []; return list.includes(clean) ? prev : { ...prev, [threadId]: [...list, clean] }; });
-      if (connected) {
-        void api.apiCreateWorkspaceFolder(threadId, clean)
-          .then(() => { addFolder(); return loadThreadWorkspace(threadId, true); })
-          .catch((err) => refreshAfterFailure(threadId, err));
-      } else addFolder();
-      return true;
+      if (!connected) {
+        addFolder();
+        return { ok: true };
+      }
+      try {
+        await api.apiCreateWorkspaceFolder(threadId, clean);
+        addFolder();
+        void loadThreadWorkspace(threadId, true);
+        return { ok: true };
+      } catch (err) {
+        void loadThreadWorkspace(threadId, true);
+        return { ok: false, error: formatActionError(err) };
+      }
     },
-    renameWorkspaceEntry(threadId, fromPath, toPath) {
+    async renameWorkspaceEntry(threadId, fromPath, toPath) {
       const from = stripSlashes(fromPath);
       const to = stripSlashes(toPath);
-      if (!withCanTalk(threadId) || !from || !to || from === to) return false;
+      if (!withCanTalk(threadId) || !from || !to || from === to) return { ok: false };
       const existingFiles = read().filesByThread[threadId] ?? [];
-      if (existingFiles.some((f) => f.path === to || (f.path.startsWith(`${to}/`) && !f.path.startsWith(`${from}/`)))) return false;
+      if (existingFiles.some((f) => f.path === to || (f.path.startsWith(`${to}/`) && !f.path.startsWith(`${from}/`)))) return { ok: false };
       const remap = (path: string) => remapPath(path, from, to);
       const updatedAt = nowTime();
       const applyRename = () => {
@@ -242,16 +257,23 @@ export function createWorkspaceActions({
         });
         dispatchTabs({ type: 'rename', threadId, from, to });
       };
-      if (connected) {
-        void api.apiRenameWorkspaceEntry(threadId, from, to)
-          .then(() => { applyRename(); return loadThreadWorkspace(threadId, true); })
-          .catch((err) => refreshAfterFailure(threadId, err));
-      } else applyRename();
-      return true;
+      if (!connected) {
+        applyRename();
+        return { ok: true };
+      }
+      try {
+        await api.apiRenameWorkspaceEntry(threadId, from, to);
+        applyRename();
+        void loadThreadWorkspace(threadId, true);
+        return { ok: true };
+      } catch (err) {
+        void loadThreadWorkspace(threadId, true);
+        return { ok: false, error: formatActionError(err) };
+      }
     },
-    deleteWorkspaceEntries(threadId, paths) {
+    async deleteWorkspaceEntries(threadId, paths) {
       const targets = paths.map(stripSlashes).filter(Boolean);
-      if (!withCanTalk(threadId) || !targets.length) return false;
+      if (!withCanTalk(threadId) || !targets.length) return { ok: false };
       const matches = (c: string) => targets.some((t) => c === t || c.startsWith(`${t}/`));
       const removed = (read().filesByThread[threadId] ?? []).filter((f) => matches(f.path)).map((f) => f.path);
       const applyDeletion = () => {
@@ -259,12 +281,19 @@ export function createWorkspaceActions({
         setFoldersByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((d) => !matches(d)) }));
         if (removed.length) actions.closeEditorTabs(threadId, removed);
       };
-      if (connected) {
-        void api.apiDeleteWorkspaceEntries(threadId, targets)
-          .then(() => { applyDeletion(); return loadThreadWorkspace(threadId, true); })
-          .catch((err) => refreshAfterFailure(threadId, err));
-      } else applyDeletion();
-      return true;
+      if (!connected) {
+        applyDeletion();
+        return { ok: true };
+      }
+      try {
+        await api.apiDeleteWorkspaceEntries(threadId, targets);
+        applyDeletion();
+        void loadThreadWorkspace(threadId, true);
+        return { ok: true };
+      } catch (err) {
+        void loadThreadWorkspace(threadId, true);
+        return { ok: false, error: formatActionError(err) };
+      }
     },
     setEditorWordWrap(wrap) {
       setEditorWordWrapState(wrap);

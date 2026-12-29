@@ -53,6 +53,13 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     ? savedDraft.emptyWorkspace ? ':empty' : savedDraft.baseRef ?? '' : '');
   const workspaceChoice = workspace === ':empty' ? { emptyWorkspace: true } : workspace ? { baseRef: workspace } : {};
   const [lookupFailed, setLookupFailed] = useState(false);
+  const [repoError, setRepoError] = useState<unknown>(null);
+  const [repoRetryCount, setRepoRetryCount] = useState(0);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [draftActionBusy, setDraftActionBusy] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
 
   const [attachedCopies, setAttachedCopies] = useState<Attachment[]>([]);
   const [attachingCopy, setAttachingCopy] = useState(false);
@@ -64,13 +71,21 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   useEffect(() => {
     if (!live || !resolvedProjectId) return;
     const request = new AbortController();
+    setLookupFailed(false);
+    setRepoError(null);
     void fetchProjectRepository(resolvedProjectId, request.signal).then((repo) => {
       if (request.signal.aborted) return;
       setRepository(repo);
       setWorkspace((value) => value === ':empty' || (value !== repo?.baseRef && repo?.branches.includes(value)) ? value : '');
-    }).catch(() => { if (!request.signal.aborted) setLookupFailed(true); });
+    }).catch((err: unknown) => {
+      if (!request.signal.aborted) {
+        setLookupFailed(true);
+        setRepoError(err);
+      }
+    });
     return () => request.abort();
-  }, [live, resolvedProjectId]);
+  }, [live, resolvedProjectId, repoRetryCount]);
+  const repoErrorDetail = lookupFailed && repoError != null ? formatServiceErrorMessage(repoError, locale) : undefined;
   const [draftConfirmOpen, setDraftConfirmOpen] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -124,12 +139,13 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   }, [lastAgentRename]);
 
   const requestExit = useCallback((): boolean => {
+    if (submitting) return false;
     mentionWizard.closeReset(); slashWizard.closeReset();
-    if (prompt.trim().length > 0) { setDraftConfirmOpen(true); return false; }
-    actions.deleteThreadDraft(savedDraft?.id);
+    if (prompt.trim().length > 0) { setDraftError(null); setDraftConfirmOpen(true); return false; }
+    void actions.deleteThreadDraft(savedDraft?.id);
     actions.closeNewThreadModal();
     return true;
-  }, [actions, mentionWizard, prompt, savedDraft, slashWizard]);
+  }, [actions, mentionWizard, prompt, savedDraft, slashWizard, submitting]);
 
   const handleSelectAttachCopies = async (files: readonly File[] | FileList | null) => {
     const list = files ? Array.from(files) : [];
@@ -189,12 +205,14 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     }
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
+    if (!trimmed || submitting || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
+    setSubmitting(true);
+    setSubmitError(null);
 
-    const createdId = actions.createThread({
+    const res = await actions.createThread({
       ...workspaceChoice,
       title: '',
       prompt: trimmed,
@@ -204,11 +222,57 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       draftId: savedDraft?.id,
       ...(attachedCopies.length > 0 ? { attachments: attachedCopies } : {}),
     });
-    actions.closeNewThreadModal();
-    if (createdId) actions.openThread(createdId);
+    if (res.error) {
+      setSubmitError(res.error);
+      setSubmitting(false);
+      return;
+    }
+    // Store already closes modal and opens the thread on success (both connected and local modes).
   };
 
-  const handleCloseConfirm = () => { setDraftConfirmOpen(false); mentionWizard.scheduleCaret(); };
+  const handleCloseConfirm = () => {
+    if (draftActionBusy) return;
+    setDraftError(null);
+    setDraftConfirmOpen(false);
+    mentionWizard.scheduleCaret();
+  };
+
+  const handleDiscardDraft = async () => {
+    if (draftActionBusy) return;
+    setDraftActionBusy(true);
+    setDraftError(null);
+    const res = await actions.deleteThreadDraft(savedDraft?.id);
+    setDraftActionBusy(false);
+    if (res.error) {
+      setDraftError(res.error);
+      return;
+    }
+    setDraftConfirmOpen(false);
+    actions.closeNewThreadModal();
+  };
+
+  const handleSaveDraft = async () => {
+    if (draftActionBusy || !prompt.trim()) return;
+    setDraftActionBusy(true);
+    setDraftError(null);
+    const res = await actions.saveThreadDraft({
+      ...workspaceChoice,
+      id: savedDraft?.id ?? null,
+      title: '',
+      prompt,
+      projectId: resolvedProjectId,
+      summaryAgent: null,
+      spawnAgent,
+    });
+    setDraftActionBusy(false);
+    if (res.error) {
+      setDraftError(res.error);
+      return;
+    }
+    setDraftConfirmOpen(false);
+    actions.closeNewThreadModal();
+  };
+
   const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
   const blockingOverlay = Boolean(mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen);
 
@@ -216,9 +280,19 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     <Theme theme={carbonTheme}>
       <ComposedModal
         open size="lg" isFullWidth className="cb-stacked-modal cb-nt-floating-modal" containerClassName="cb-nt-floating-container"
-        preventCloseOnClickOutside={blockingOverlay || attachingCopy} onClose={() => (blockingOverlay || attachingCopy ? false : requestExit())} data-testid="new-thread-floating-modal"
+        preventCloseOnClickOutside={blockingOverlay || attachingCopy || submitting}
+        onClose={() => (blockingOverlay || attachingCopy || submitting ? false : requestExit())} data-testid="new-thread-floating-modal"
       >
         <ModalBody className="cb-nt-floating-body">
+          {submitError && (
+            <InlineNotification
+              kind="error"
+              lowContrast
+              title={tc('errorTitle')}
+              subtitle={submitError}
+              onCloseButtonClick={() => setSubmitError(null)}
+            />
+          )}
           <div
             ref={canvasRef}
             className="cb-nt-canvas"
@@ -236,7 +310,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               onPaste={handlePromptPaste}
               onKeyDown={(e) => {
                 if (ghostCompletion.handleKeyDown(e) || mentionWizard.handleTextareaKeyDown(e) || slashWizard.handleTextareaKeyDown(e)) return;
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); handleSubmit(); }
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); void handleSubmit(); }
               }}
             />
             <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="nt-completion" />
@@ -304,14 +378,27 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
           </div>
 
           {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
-          {lookupFailed && <p className="cb-modal-helper" role="alert">{git('loadError')}</p>}
+          {lookupFailed && (
+            <div className="cb-modal-stack-sm">
+              <InlineNotification
+                kind="error"
+                lowContrast
+                hideCloseButton
+                title={git('loadError')}
+                subtitle={repoErrorDetail}
+              />
+              <Button kind="ghost" size="sm" onClick={() => setRepoRetryCount((c) => c + 1)}>
+                {git('retry')}
+              </Button>
+            </div>
+          )}
           {repository && <DropdownField id="thread-workspace" label={git('workspace')} value={workspace}
             onChange={setWorkspace} size="sm" type="inline"
             options={[['', repository.baseRef], ...repository.branches.filter((b) => b !== repository.baseRef)
               .map((b): [string, string] => [b, b]), [':empty', git('empty')]]} />}
           <div className="cb-nt-actions-bar">
-            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
-            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => handleSubmit()} data-testid="new-thread-create-btn">
+            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy || submitting} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
+            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
               {t('newThreadCreateBtn')}
             </Button>
           </div>
@@ -322,13 +409,31 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const draftConfirmNode = draftConfirmOpen ? (
     <Theme theme={carbonTheme}>
-      <ComposedModal open size="sm" className="cb-stacked-modal cb-nt-draft-confirm-modal" onClose={handleCloseConfirm} data-testid="new-thread-draft-confirm-modal">
+      <ComposedModal
+        open size="sm" className="cb-stacked-modal cb-nt-draft-confirm-modal"
+        preventCloseOnClickOutside={draftActionBusy}
+        onClose={() => (draftActionBusy ? false : handleCloseConfirm())}
+        data-testid="new-thread-draft-confirm-modal"
+      >
         <ModalHeader title={t('newThreadDraftConfirmTitle')} iconDescription={tc('close')} />
-        <ModalBody><p>{t('newThreadDraftConfirmBody')}</p></ModalBody>
+        <ModalBody>
+          <div className="cb-modal-stack-sm">
+            {draftError && (
+              <InlineNotification
+                kind="error"
+                lowContrast
+                title={tc('errorTitle')}
+                subtitle={draftError}
+                onCloseButtonClick={() => setDraftError(null)}
+              />
+            )}
+            <p>{t('newThreadDraftConfirmBody')}</p>
+          </div>
+        </ModalBody>
         <ModalFooter>
-          <Button kind="danger--tertiary" data-testid="new-thread-draft-discard-btn" onClick={() => { actions.deleteThreadDraft(savedDraft?.id); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadDraftDiscard')}</Button>
-          <Button kind="secondary" data-testid="new-thread-draft-keep-btn" onClick={handleCloseConfirm}>{t('newThreadDraftKeep')}</Button>
-          <Button kind="primary" disabled={!prompt.trim()} data-testid="new-thread-draft-save-btn" onClick={() => { actions.saveThreadDraft({ ...workspaceChoice, id: savedDraft?.id ?? null, title: '', prompt, projectId: resolvedProjectId, summaryAgent: null, spawnAgent }); setDraftConfirmOpen(false); actions.closeNewThreadModal(); }}>{t('newThreadSaveDraftBtn')}</Button>
+          <Button kind="danger--tertiary" disabled={draftActionBusy} data-testid="new-thread-draft-discard-btn" onClick={() => { void handleDiscardDraft(); }}>{t('newThreadDraftDiscard')}</Button>
+          <Button kind="secondary" disabled={draftActionBusy} data-testid="new-thread-draft-keep-btn" onClick={handleCloseConfirm}>{t('newThreadDraftKeep')}</Button>
+          <Button kind="primary" disabled={!prompt.trim() || draftActionBusy} data-testid="new-thread-draft-save-btn" onClick={() => { void handleSaveDraft(); }}>{t('newThreadSaveDraftBtn')}</Button>
         </ModalFooter>
       </ComposedModal>
     </Theme>

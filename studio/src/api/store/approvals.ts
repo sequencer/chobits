@@ -6,7 +6,7 @@ import * as api from '../httpClient';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'handleMutationFailure' | 'refreshBootstrapFromBackend' | 'syncThread'
+  | 'connected' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'syncThread'
   | 'setExecutionHolds' | 'setExecutionGatePolicy'
 > & ReadState<
   | 'executionHolds' | 'getThreadAccess' | 'isSiteAdmin' | 'threads' | 'viewer'
@@ -17,7 +17,7 @@ type Actions = Pick<StudioApi,
 >;
 
 export function createApprovalActions({
-  read, connected, handleMutationFailure, refreshBootstrapFromBackend, syncThread,
+  read, connected, formatActionError, refreshBootstrapFromBackend, syncThread,
   setExecutionHolds, setExecutionGatePolicy,
 }: Dependencies): Actions {
   const actions: Actions = {
@@ -62,12 +62,17 @@ export function createApprovalActions({
         return { ok: false, error: errMessage(err, 'Hold decision failed') };
       }
     },
-    updateExecutionGatePolicy(patch) {
-      setExecutionGatePolicy((prev) => ({ ...prev, ...patch }));
-      if (connected) {
-        void api.apiUpdateGatePolicy(patch)
-          .then((srv) => setExecutionGatePolicy(srv))
-          .catch((err) => handleMutationFailure(err));
+    async updateExecutionGatePolicy(patch) {
+      if (!connected) {
+        setExecutionGatePolicy((prev) => ({ ...prev, ...patch }));
+        return {};
+      }
+      try {
+        const srv = await api.apiUpdateGatePolicy(patch);
+        setExecutionGatePolicy(srv);
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
       }
     },
   };

@@ -7,7 +7,7 @@ import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
 import {
-  buildCreatePostWirePayloadHelper, errMessage, getMaxSeq, makeEventItem, mergeThreadPreservingLiveRuns,
+  buildCreatePostWirePayloadHelper, getMaxSeq, makeEventItem, mergeThreadPreservingLiveRuns,
   nowTime, shortHex,
 } from '../studioHelpers';
 import * as api from '../httpClient';
@@ -15,7 +15,7 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'loc' | 'handleMutationFailure' | 'updateDrafts' | 'readDraft' | 'mapThread' | 'setThreads'
+  | 'connected' | 'loc' | 'formatActionError' | 'updateDrafts' | 'readDraft' | 'mapThread' | 'setThreads'
   | 'setComposerAttachmentsByThread' | 'setReplyTargetByThread' | 'setComposerQuotesByThread'
   | 'setComposerQuoteModeByThread' | 'setSkippedWakeByThread' | 'setExecutionHolds'
 > & ReadState<
@@ -25,7 +25,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createComposerActions({
-  read, loc, handleMutationFailure, updateDrafts, readDraft, mapThread, setThreads,
+  read, connected, loc, formatActionError, updateDrafts, readDraft, mapThread, setThreads,
   setComposerAttachmentsByThread, setReplyTargetByThread, setComposerQuotesByThread,
   setComposerQuoteModeByThread, setSkippedWakeByThread, setExecutionHolds,
 }: Dependencies) {
@@ -86,19 +86,19 @@ export function createComposerActions({
       setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: { ...(prev[threadId] ?? {}), [address]: !prev[threadId]?.[address] } }));
     },
     restoreAllWakeTargets(threadId) { setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} })); },
-    submitPost(threadId, override) {
+    async submitPost(threadId, override) {
       const cur = read();
       const thread = cur.threadsById.get(threadId);
-      if (!thread) return false;
+      if (!thread) return { ok: false };
       const access = cur.getThreadAccess(thread);
-      if (thread.status !== 'open' || !access.canTalk) return false;
+      if (thread.status !== 'open' || !access.canTalk) return { ok: false };
       const isDirect = override !== undefined && typeof override.body === 'string';
       const forceSilent = Boolean(override?.silent);
       const pendingQuotes = isDirect ? [] : (cur.composerQuotesByThread[threadId] ?? []);
       const quoteMode = cur.composerQuoteModeByThread[threadId] ?? 'stacked';
       const draftInput = isDirect ? override.body!.trim() : (readDraft(threadId) ?? '').trim();
       const attachments = isDirect ? (override.attachments ?? []) : (cur.composerAttachmentsByThread[threadId] ?? []);
-      if (!draftInput && pendingQuotes.length === 0 && attachments.length === 0) return false;
+      if (!draftInput && pendingQuotes.length === 0 && attachments.length === 0) return { ok: false };
 
       const currentLoc = loc();
       const replyTarget = isDirect ? null : (cur.replyTargetByThread[threadId] ?? null);
@@ -206,10 +206,14 @@ export function createComposerActions({
           setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
           setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
         }
-        void api.apiCreatePost(threadId, {
-          ...payload,
-          idempotencyKey: api.createIdempotencyKey(),
-        }).then((res) => {
+        if (!connected) {
+          return { ok: true };
+        }
+        try {
+          const res = await api.apiCreatePost(threadId, {
+            ...payload,
+            idempotencyKey: api.createIdempotencyKey(),
+          });
           const durableOpId = res?.operationId ?? pendingOp.operationId;
           if (res?.thread?.id) {
             setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
@@ -246,25 +250,25 @@ export function createComposerActions({
               .catch(() => {});
           }
           if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
-        }).catch((err) => {
+          return { ok: true };
+        } catch (err) {
+          const error = formatActionError(err);
           if (shouldPreserveDraftOnError(err)) {
             mapThread(threadId, (t) => ({
               ...t,
               pendingSubmissions: (t.pendingSubmissions ?? []).filter((s) => s.id !== pendingOp.id),
             }));
             restoreComposerDraft();
-            handleMutationFailure(err, { reconcile: false });
-            return;
+            return { ok: false, error };
           }
           mapThread(threadId, (t) => ({
             ...t,
             pendingSubmissions: (t.pendingSubmissions ?? []).map((s) =>
-              s.id === pendingOp.id ? { ...s, status: 'rejected', error: errMessage(err) } : s,
+              s.id === pendingOp.id ? { ...s, status: 'rejected', error } : s,
             ),
           }));
-          handleMutationFailure(err);
-        });
-        return true;
+          return { ok: false, error };
+        }
       }
 
       const nextSeq = getMaxSeq(thread.items) + 1;
@@ -304,7 +308,11 @@ export function createComposerActions({
         setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
         setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
       }
-      void api.apiCreatePost(threadId, payload).then((res) => {
+      if (!connected) {
+        return { ok: true };
+      }
+      try {
+        const res = await api.apiCreatePost(threadId, payload);
         if (res?.thread?.id) {
           setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
         } else if (res?.status === 'pending' || res?.pending) {
@@ -325,19 +333,16 @@ export function createComposerActions({
           }));
         }
         if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
-      }).catch((err) => {
-        if (shouldPreserveDraftOnError(err)) {
-          mapThread(threadId, (t) => ({
-            ...t,
-            items: t.items.filter((item) => item.id !== newPost.id && !extraEventIds.has(item.id)),
-          }));
-          restoreComposerDraft();
-          handleMutationFailure(err, { reconcile: false });
-          return;
-        }
-        handleMutationFailure(err);
-      });
-      return true;
+        return { ok: true };
+      } catch (err) {
+        const error = formatActionError(err);
+        mapThread(threadId, (t) => ({
+          ...t,
+          items: t.items.filter((item) => item.id !== newPost.id && !extraEventIds.has(item.id)),
+        }));
+        restoreComposerDraft();
+        return { ok: false, error };
+      }
     },
   } satisfies Partial<StudioApi>;
 }

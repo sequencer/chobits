@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
-import { Button, InlineLoading, Layer, TextInput, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Button, InlineLoading, InlineNotification, Layer, TextInput, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
@@ -9,6 +9,7 @@ import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
+import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { useI18n, useSliceT } from '../i18n/index';
 import { AvatarImage } from './AvatarImage';
 import type { Identity, IdentityPopoverState, SiteInfo, ThreadAccessInfo } from '../types/models';
@@ -57,6 +58,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   );
   const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
+  const ts = useSliceT(SHELL_MESSAGES);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const initialViewportWidthRef = useRef(typeof window !== 'undefined' ? window.innerWidth : 1024);
@@ -64,10 +66,17 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const [pos, setPos] = useState({ left: 24, top: 64 });
   const [viewportTick, setViewportTick] = useState(0);
   const [edit, setEdit] = useState<AgentEditState | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [archiving, setArchiving] = useState(false);
 
   const rawAddr = identityPopover.address.replace(/^@/, '');
   const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
   const addr = resolvedInfo?.address ?? rawAddr;
+
+  useEffect(() => {
+    setActionError(null);
+    setArchiving(false);
+  }, [addr]);
 
   useEffect(() => {
     if (!copied) return;
@@ -124,6 +133,28 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
     activeThread?.items.some((item) => item.type === 'run' && (item.agent === addr || item.agent === rawAddr) && item.status === 'running') ?? false;
   const targetAccess = activeThread ? getThreadAccess(activeThread, addr) : null;
   const patchEdit = (p: Partial<AgentEditState>) => setEdit((cur) => (cur ? { ...cur, ...p } : cur));
+
+  const handleCopyAddress = () => {
+    const writeText = navigator.clipboard?.writeText;
+    if (!writeText) {
+      setActionError(ts('clipboardCopyFailed'));
+      return;
+    }
+    setActionError(null);
+    void writeText.call(navigator.clipboard, `@${parsed.canonical}`).then(
+      () => setCopied(true),
+      () => setActionError(ts('clipboardCopyFailed')),
+    );
+  };
+
+  const handleArchiveAgent = async () => {
+    if (!info || archiving) return;
+    setActionError(null);
+    setArchiving(true);
+    const res = await actions.archiveAgent(info.address);
+    setArchiving(false);
+    if (res.error) setActionError(res.error);
+  };
 
   const handleSaveAgent = async () => {
     if (!info || !edit || edit.saving) return;
@@ -267,8 +298,18 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
               </div>
             )}
 
+            {actionError && (
+              <InlineNotification
+                kind="error"
+                lowContrast
+                title={tc('errorTitle')}
+                subtitle={actionError}
+                onCloseButtonClick={() => setActionError(null)}
+              />
+            )}
+
             <div className="cb-identity-popover-actions">
-              <Button kind="tertiary" size="sm" renderIcon={copied ? Checkmark : Copy} onClick={() => { navigator.clipboard?.writeText?.(`@${parsed.canonical}`).catch(() => {}); setCopied(true); }}>
+              <Button kind="tertiary" size="sm" renderIcon={copied ? Checkmark : Copy} onClick={handleCopyAddress}>
                 {t(copied ? 'copied' : 'copyAddress')}
               </Button>
               {canMention && (
@@ -277,7 +318,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                 </Button>
               )}
               {canManageAgent && info && !isArchivedAgent && (
-                <Button kind="danger--tertiary" size="sm" renderIcon={Archive} onClick={() => actions.archiveAgent(info.address)}>{t('archiveAgentBtn')}</Button>
+                <Button kind="danger--tertiary" size="sm" renderIcon={Archive} disabled={archiving} onClick={() => void handleArchiveAgent()}>{t('archiveAgentBtn')}</Button>
               )}
             </div>
           </div>

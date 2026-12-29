@@ -34,6 +34,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
   const [selectedMemberByTeam, setSelectedMemberByTeam] = useState<Record<string, string>>({});
   const [deletingTeam, setDeletingTeam] = useState<StudioTeam | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const localSite = useMemo(() => {
     const parsed = parseIdentityAddress(viewer);
@@ -90,10 +91,10 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
   const handleConfirmDelete = async () => {
     if (!deletingTeam || deleteBusy) return;
     setDeleteBusy(true);
-    setError(null);
+    setDeleteError(null);
     const res = await deleteTeam(deletingTeam.id);
     setDeleteBusy(false);
-    if (res.error) setError(res.error);
+    if (res.error) setDeleteError(res.error);
     else setDeletingTeam(null);
   };
 
@@ -209,7 +210,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                       </Layer>
 
                       <div className="cb-site-card-footer-end">
-                        <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => setDeletingTeam(team)}>
+                        <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => { setDeleteError(null); setDeletingTeam(team); }}>
                           {t('teamsDeleteBtn')}
                         </Button>
                       </div>
@@ -233,9 +234,12 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
           primaryButtonText={t('teamsDeleteBtn')}
           secondaryButtonText={tc('cancel')}
           primaryButtonDisabled={deleteBusy}
-          onRequestClose={() => !deleteBusy && setDeletingTeam(null)}
+          onRequestClose={() => { if (!deleteBusy) { setDeleteError(null); setDeletingTeam(null); } }}
           onRequestSubmit={() => void handleConfirmDelete()}
         >
+          {deleteError && (
+            <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={deleteError} onCloseButtonClick={() => setDeleteError(null)} />
+          )}
           <p className="cb-modal-helper">{t('teamsDeleteConfirmBody', { name: deletingTeam.name })}</p>
         </Modal>
       )}

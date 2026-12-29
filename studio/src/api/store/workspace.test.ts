@@ -33,10 +33,12 @@ const loadedFile = (content: string, etag: string, overrides?: Partial<Workspace
 
 function setup(initialFiles: WorkspaceFile[] = []) {
   let files: Record<string, WorkspaceFile[]> = { [threadId]: initialFiles };
+  let workspaceFileErrorByThread: Record<string, { path: string; message: string } | null> = {};
   const dispatchTabs = vi.fn();
   const setRightPanelOpen = vi.fn();
   const setRightPanelMode = vi.fn();
   const handleMutationFailure = vi.fn();
+  const formatActionError = vi.fn((err: unknown) => (err instanceof Error ? err.message : String(err)));
   const loadThreadWorkspace = vi.fn().mockResolvedValue(undefined);
   const actions = createWorkspaceActions({
     connected: true,
@@ -63,8 +65,16 @@ function setup(initialFiles: WorkspaceFile[] = []) {
     setFilesByThread: (update: (previous: Record<string, WorkspaceFile[]>) => Record<string, WorkspaceFile[]>) => {
       files = update(files);
     },
+    setWorkspaceFileErrorByThread: (
+      update:
+        | Record<string, { path: string; message: string } | null>
+        | ((previous: Record<string, { path: string; message: string } | null>) => Record<string, { path: string; message: string } | null>),
+    ) => {
+      workspaceFileErrorByThread = typeof update === 'function' ? update(workspaceFileErrorByThread) : update;
+    },
     setFoldersByThread: vi.fn(),
     setGitByThread: vi.fn(),
+    formatActionError,
     handleMutationFailure,
     loadThreadWorkspace,
   } as unknown as Parameters<typeof createWorkspaceActions>[0]);
@@ -72,9 +82,11 @@ function setup(initialFiles: WorkspaceFile[] = []) {
     actions,
     files: () => files[threadId] ?? [],
     file: () => files[threadId]?.[0],
+    fileError: () => workspaceFileErrorByThread[threadId] ?? null,
     dispatchTabs,
     setRightPanelOpen,
     setRightPanelMode,
+    formatActionError,
     handleMutationFailure,
     loadThreadWorkspace,
   };
@@ -100,7 +112,7 @@ describe('workspace read-only state and mutations', () => {
 
   it('fetches file content on openWorkspaceFile and never creates phantom empty files on 404/403/503', async () => {
     vi.spyOn(api, 'apiGetWorkspaceFile').mockResolvedValueOnce(loadedFile('fresh content', '"v2"'));
-    const { actions, files, dispatchTabs, handleMutationFailure } = setup([]);
+    const { actions, files, fileError, dispatchTabs, setRightPanelOpen, setRightPanelMode, handleMutationFailure } = setup([]);
 
     actions.openWorkspaceFile(threadId, path);
     await vi.waitFor(() => expect(files()).toEqual([loadedFile('fresh content', '"v2"')]));
@@ -109,9 +121,15 @@ describe('workspace read-only state and mutations', () => {
     for (const status of [404, 403, 503]) {
       vi.spyOn(api, 'apiGetWorkspaceFile').mockRejectedValueOnce(new api.ApiError(status, `err ${status}`));
       actions.openWorkspaceFile(threadId, `missing-${status}.rs`);
-      await vi.waitFor(() => expect(handleMutationFailure).toHaveBeenCalled());
+      await vi.waitFor(() => expect(fileError()).toEqual({ path: `missing-${status}.rs`, message: `err ${status}` }));
+      expect(handleMutationFailure).not.toHaveBeenCalled();
+      expect(setRightPanelOpen).toHaveBeenCalledWith(true);
+      expect(setRightPanelMode).toHaveBeenCalledWith('editor');
       expect(files().some((f) => f.path === `missing-${status}.rs`)).toBe(false);
     }
+
+    actions.clearWorkspaceFileError(threadId);
+    expect(fileError()).toBeNull();
   });
 
   it('opens binary or oversized files in non-text download view on metadata flag or 400/413 response', async () => {
@@ -140,14 +158,18 @@ describe('workspace read-only state and mutations', () => {
     const rename = deferred<{ ok: boolean }>();
     vi.spyOn(api, 'apiRenameWorkspaceEntry').mockReturnValueOnce(rename.promise);
     const { actions, file, handleMutationFailure } = setup([loadedFile('saved', '"v1"')]);
-    actions.renameWorkspaceEntry(threadId, path, 'src/new.txt');
+    const pendingRename = actions.renameWorkspaceEntry(threadId, path, 'src/new.txt');
     expect(file()?.path).toBe(path);
     rename.resolve({ ok: true });
-    await vi.waitFor(() => expect(file()?.path).toBe('src/new.txt'));
+    expect(await pendingRename).toEqual({ ok: true });
+    expect(file()?.path).toBe('src/new.txt');
 
     vi.spyOn(api, 'apiRenameWorkspaceEntry').mockRejectedValueOnce(new Error('destination exists'));
-    actions.renameWorkspaceEntry(threadId, 'src/new.txt', 'src/occupied.txt');
-    await vi.waitFor(() => expect(handleMutationFailure).toHaveBeenCalled());
+    expect(await actions.renameWorkspaceEntry(threadId, 'src/new.txt', 'src/occupied.txt')).toEqual({
+      ok: false,
+      error: 'destination exists',
+    });
+    expect(handleMutationFailure).not.toHaveBeenCalled();
     expect(file()?.path).toBe('src/new.txt');
   });
 });

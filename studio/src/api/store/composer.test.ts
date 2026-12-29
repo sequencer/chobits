@@ -22,9 +22,10 @@ function fixture(
   };
   let drafts: Record<string, string> = { [thread.id]: initialDraft };
   let attachmentsByThread: Record<string, Attachment[]> = { [thread.id]: initialAttachments };
-  const handleMutationFailure = vi.fn();
+  const formatActionError = vi.fn((err: unknown) => (err instanceof Error ? err.message : String(err)));
 
   const actions = createComposerActions({
+    connected: true,
     read: () => ({
       viewer,
       identities: INITIAL_IDENTITIES,
@@ -45,7 +46,7 @@ function fixture(
       }),
     }),
     loc: () => 'en',
-    handleMutationFailure,
+    formatActionError,
     updateDrafts: (updater) => { drafts = updater(drafts); },
     readDraft: (tid) => drafts[tid],
     mapThread: (_, update) => { thread = update(thread); },
@@ -64,7 +65,7 @@ function fixture(
     getThread: () => thread,
     getDraft: () => drafts[thread.id] ?? '',
     getAttachments: () => attachmentsByThread[thread.id] ?? [],
-    handleMutationFailure,
+    formatActionError,
     thread,
   };
 }
@@ -74,23 +75,21 @@ afterEach(() => vi.restoreAllMocks());
 it.each([false, true])('submits explicit Silent Note intent even with an empty wake plan (remote: %s)', async (remote) => {
   const post = vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'pending', pending: true });
   const { actions, thread } = fixture(remote, 'Keep this in the thread');
-  expect(actions.submitPost(thread.id, { silent: true })).toBe(true);
+  expect(await actions.submitPost(thread.id, { silent: true })).toEqual({ ok: true });
   expect(post).toHaveBeenCalledWith(thread.id, expect.objectContaining({
     body: 'Keep this in the thread',
     silent: true,
     skippedTargets: [],
   }));
-  await Promise.resolve();
 });
 
 it('preserves selective skip intent on an ordinary post', async () => {
   const post = vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'committed' });
   const target = INITIAL_IDENTITIES[4]!.address;
   const { actions, thread } = fixture(false, `@${target} shared context`, { [target]: true });
-  expect(actions.submitPost(thread.id, undefined)).toBe(true);
+  expect(await actions.submitPost(thread.id, undefined)).toEqual({ ok: true });
   expect(post.mock.calls[0]![1].skippedTargets).toEqual([target]);
   expect(post.mock.calls[0]![1].silent).toBeUndefined();
-  await Promise.resolve();
 });
 
 it('marks remote 200 pending response cleanly with durable operationId without erroring or duplicating', async () => {
@@ -99,19 +98,17 @@ it('marks remote 200 pending response cleanly with durable operationId without e
     operationId: '42140c51-9d1a-4bb7-b834-71240f670259',
     pending: true,
   });
-  const { actions, thread, getThread, handleMutationFailure } = fixture(true, 'Patch waiting for bytes');
-  expect(actions.submitPost(thread.id, undefined)).toBe(true);
-  await vi.waitFor(() =>
-    expect(getThread().pendingSubmissions).toEqual([
-      expect.objectContaining({
-        operationId: '42140c51-9d1a-4bb7-b834-71240f670259',
-        status: 'pending',
-        body: 'Patch waiting for bytes',
-      }),
-    ]),
-  );
+  const { actions, thread, getThread, formatActionError } = fixture(true, 'Patch waiting for bytes');
+  expect(await actions.submitPost(thread.id, undefined)).toEqual({ ok: true });
+  expect(getThread().pendingSubmissions).toEqual([
+    expect.objectContaining({
+      operationId: '42140c51-9d1a-4bb7-b834-71240f670259',
+      status: 'pending',
+      body: 'Patch waiting for bytes',
+    }),
+  ]);
   expect(getThread().pendingSubmissions).toHaveLength(1);
-  expect(handleMutationFailure).not.toHaveBeenCalled();
+  expect(formatActionError).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -133,15 +130,15 @@ it.each([
   };
   const err = new api.ApiError(status, message, { code });
   vi.spyOn(api, 'apiCreatePost').mockRejectedValueOnce(err);
-  const { actions, thread, getThread, getDraft, getAttachments, handleMutationFailure } = fixture(
+  const { actions, thread, getThread, getDraft, getAttachments, formatActionError } = fixture(
     remote,
     'Please review attached patch',
     {},
     [att],
   );
 
-  expect(actions.submitPost(thread.id, undefined)).toBe(true);
-  await vi.waitFor(() => expect(handleMutationFailure).toHaveBeenCalledWith(err, { reconcile: false }));
+  expect(await actions.submitPost(thread.id, undefined)).toEqual({ ok: false, error: message });
+  expect(formatActionError).toHaveBeenCalledWith(err);
 
   expect(getDraft()).toBe('Please review attached patch');
   expect(getAttachments()).toEqual([att]);

@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Button } from '@carbon/react';
+import { Button, InlineNotification } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
@@ -7,6 +7,7 @@ import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-modal.scss';
 import { At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Renew, SplitScreen, TextWrap } from '@carbon/icons-react';
 import { apiDownloadWorkspaceFile } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { PanelResizeHandle } from '../../components/PanelResizeHandle';
@@ -16,6 +17,7 @@ import { basename, formatSize, parent } from '../../files/paths';
 import { deriveWorkspaceGitRepos, utf8ByteLength } from '../../files/workspaceGit';
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { computeEffectiveFileBrowserWidth, PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
 import { useSafeTimeout } from '../../lib/useTimers';
 import { formatWorkspaceLink } from '../../lib/workspaceLink';
@@ -82,6 +84,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
 }: StudioEditorPaneProps) {
   const { locale, tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
+  const git = useSliceT(REPOSITORY_MESSAGES);
   const s = useStudioSelector(
     (st) => ({
       theme: st.theme, fileBrowserOpen: st.fileBrowserOpen,
@@ -90,6 +93,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
       previewTab: st.previewTabByThread[thread.id] ?? null,
       requestedActive: st.activeFileByThread[thread.id] ?? null,
       files: st.filesByThread[thread.id] ?? EMPTY_FILES,
+      workspaceFileError: st.workspaceFileErrorByThread[thread.id] ?? null,
       repo: st.gitByThread[thread.id], compareMap: st.compareFileByThread[thread.id],
       langOverrides: st.languageOverridesByThread[thread.id], mdPreviewMap: st.markdownPreviewByThread[thread.id],
       editorWordWrap: st.editorWordWrap, compareSideBySide: st.compareSideBySide,
@@ -144,6 +148,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const [diffStats, setDiffStats] = useState<[number, number] | null>(null);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [editorError, setEditorError] = useState<{ kind: 'refresh' | 'download'; message: string } | null>(null);
   const [tabContextMenu, setTabContextMenu] = useState<{ tabPath: string; position: { x: number; y: number } } | null>(null);
 
   const controlsRef = useRef<CompareControls | null>(null);
@@ -171,6 +176,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   }, [activePath]);
 
   useEffect(() => { if (!comparing) setDiffStats(null); }, [comparing, activePath]);
+  useEffect(() => { setEditorError(null); }, [thread.id, activePath]);
 
   const requestCloseTabs = useCallback((paths: string[]) => {
     if (!paths.length) return;
@@ -182,24 +188,29 @@ export const StudioEditorPane = memo(function StudioEditorPane({
       downloadTextFile(basename(file.path), file.content);
       return;
     }
+    setEditorError(null);
     setDownloadingPath(file.path);
     try {
       const blob = await apiDownloadWorkspaceFile(thread.id, file.path);
       downloadBlobFile(basename(file.path), blob);
-    } catch {
+    } catch (err) {
       if (!file.isBinary && !file.tooLarge && file.contentLoaded) {
         downloadTextFile(basename(file.path), file.content);
+      } else {
+        setEditorError({ kind: 'download', message: formatServiceErrorMessage(err, locale) });
       }
     } finally {
       setDownloadingPath((prev) => (prev === file.path ? null : prev));
     }
-  }, [s.backendConnected, thread.id]);
+  }, [locale, s.backendConnected, thread.id]);
 
   const handleRefreshActive = useCallback(async () => {
     if (!activePath || refreshing) return;
+    setEditorError(null);
     setRefreshing(true);
     try {
-      await actions.refreshWorkspaceFile(thread.id, activePath);
+      const res = await actions.refreshWorkspaceFile(thread.id, activePath);
+      if (res.error) setEditorError({ kind: 'refresh', message: res.error });
     } finally {
       setRefreshing(false);
     }
@@ -360,6 +371,45 @@ export const StudioEditorPane = memo(function StudioEditorPane({
         )}
 
         <div className="cb-editor-col">
+          {s.workspaceFileError && (
+            <div className="cb-editor-error" data-testid="editor-file-load-error">
+              <InlineNotification
+                kind="error"
+                lowContrast
+                title={t('fileLoadErrorTitle')}
+                subtitle={`${s.workspaceFileError.path}: ${s.workspaceFileError.message}`}
+                onCloseButtonClick={() => actions.clearWorkspaceFileError(thread.id)}
+              />
+              <Button
+                kind="ghost"
+                size="sm"
+                onClick={() => actions.openWorkspaceFile(thread.id, s.workspaceFileError!.path)}
+              >
+                {git('retry')}
+              </Button>
+            </div>
+          )}
+          {editorError && (
+            <div className="cb-editor-error" data-testid="editor-action-error">
+              <InlineNotification
+                kind="error"
+                lowContrast
+                title={editorError.kind === 'refresh' ? t('fileRefreshErrorTitle') : tc('errorTitle')}
+                subtitle={editorError.message}
+                onCloseButtonClick={() => setEditorError(null)}
+              />
+              {editorError.kind === 'refresh' && activePath && (
+                <Button
+                  kind="ghost"
+                  size="sm"
+                  disabled={refreshing}
+                  onClick={() => void handleRefreshActive()}
+                >
+                  {git('retry')}
+                </Button>
+              )}
+            </div>
+          )}
           {activePath ? (
             <>
               <div className="cb-editor-toolbar" role="toolbar" aria-label={t('tabStudioEditor')}>

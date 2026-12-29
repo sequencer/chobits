@@ -140,11 +140,14 @@ function RunPicker({ thread, selectedRun }: AgentRunsSidebarProps & { selectedRu
   );
 }
 
-function SteerControls({ threadId, runId }: { threadId: string; runId: string }) {
+function SteerControls({ threadId, runId, onActionError }: {
+  threadId: string; runId: string; onActionError: (error: string | null) => void;
+}) {
   const actions = useStudioActions();
   const tt = useSliceT(THREAD_MESSAGES);
   const [draft, setDraft] = useState('');
   const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -160,10 +163,30 @@ function SteerControls({ threadId, runId }: { threadId: string; runId: string })
     };
   }, [confirming]);
 
-  function steer() {
-    if (confirming || !draft.trim()) return;
-    actions.steerAgentRun(threadId, runId, draft.trim());
-    setDraft('');
+  async function steer() {
+    const instruction = draft.trim();
+    if (confirming || !instruction || busy) return;
+    setBusy(true);
+    onActionError(null);
+    try {
+      const res = await actions.steerAgentRun(threadId, runId, instruction);
+      if (res.error) onActionError(res.error);
+      else setDraft('');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelRun() {
+    if (busy) return;
+    setBusy(true);
+    onActionError(null);
+    try {
+      const res = await actions.cancelAgentRun(threadId, runId);
+      if (res.error) onActionError(res.error);
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -175,27 +198,33 @@ function SteerControls({ threadId, runId }: { threadId: string; runId: string })
           hideLabel
           labelText={tt('steerTitle')}
           placeholder={tt('steerPlaceholder')}
+          disabled={busy}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              steer();
+              void steer();
             }
           }}
         />
         <div className="cb-wb-actions-stretch">
-          {!confirming && <Button kind="primary" size="sm" renderIcon={Send} disabled={!draft.trim()} onClick={steer}>{tt('steerSubmit')}</Button>}
+          {!confirming && <Button kind="primary" size="sm" renderIcon={Send} disabled={busy || !draft.trim()} onClick={() => void steer()}>{tt('steerSubmit')}</Button>}
           <Button
             ref={cancelButton}
             kind={confirming ? 'danger' : 'danger--tertiary'}
             size="sm"
             renderIcon={Stop}
+            disabled={busy}
             onBlur={() => setConfirming(false)}
             onKeyDown={(e) => { if (e.key === 'Escape') setConfirming(false); }}
             onClick={() => {
-              if (confirming) actions.cancelAgentRun(threadId, runId);
-              setConfirming(!confirming);
+              if (confirming) {
+                setConfirming(false);
+                void cancelRun();
+              } else {
+                setConfirming(true);
+              }
             }}
           >
             {tt(confirming ? 'confirmCancelRun' : 'cancelRun')}
@@ -347,7 +376,12 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
   const selectedRunId = useStudioSelector((s) => s.selectedRunIdByThread[thread.id]);
   const theme = useStudioSelector((s) => s.theme);
   const tp = useSliceT(PANEL_MESSAGES);
+  const [errorState, setErrorState] = useState<{ key: string; message: string } | null>(null);
   const selectedRun = resolveSelectedRunHelper(thread, selectedRunId);
+  const runKey = selectedRun ? `${thread.id}:${selectedRun.runId}` : thread.id;
+  const activeRunKeyRef = useRef(runKey);
+  useEffect(() => { activeRunKeyRef.current = runKey; }, [runKey]);
+  const runActionError = errorState?.key === runKey ? errorState.message : null;
   if (!selectedRun) {
     return (
       <Tile className="cb-wb-card">
@@ -355,15 +389,36 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
       </Tile>
     );
   }
+  const setScopedError = (message: string | null) => {
+    if (activeRunKeyRef.current !== runKey) return;
+    setErrorState(message ? { key: runKey, message } : null);
+  };
   return (
     <div className="cb-wb-stack">
+      {runActionError && (
+        <InlineNotification
+          kind="error"
+          lowContrast
+          title={tp('runActionErrorTitle')}
+          subtitle={runActionError}
+          onCloseButtonClick={() => setErrorState(null)}
+        />
+      )}
       <RunPicker thread={thread} selectedRun={selectedRun} />
-      <RunDetails key={JSON.stringify([thread.id, selectedRun.runId])} thread={thread} selectedRun={selectedRun} />
+      <RunDetails
+        key={runKey}
+        thread={thread}
+        selectedRun={selectedRun}
+        onActionError={setScopedError}
+      />
     </div>
   );
 });
 
-function RunDetails({ thread, selectedRun }: AgentRunsSidebarProps & { selectedRun: ThreadRunItem }) {
+function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProps & {
+  selectedRun: ThreadRunItem;
+  onActionError: (error: string | null) => void;
+}) {
   const actions = useStudioActions();
   const { executionHolds, getThreadAccess } = useStudioSelector(
     (s) => ({ executionHolds: s.executionHolds, getThreadAccess: s.getThreadAccess }),
@@ -373,6 +428,7 @@ function RunDetails({ thread, selectedRun }: AgentRunsSidebarProps & { selectedR
   const tt = useSliceT(THREAD_MESSAGES);
   const access = getThreadAccess(thread);
   const [reconcileNote, setReconcileNote] = useState('');
+  const [reconciling, setReconciling] = useState(false);
   const [copiedSessionFlag, triggerCopiedSession] = useTransientValue<boolean>(1400);
   const copiedSession = Boolean(copiedSessionFlag);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -478,9 +534,17 @@ function RunDetails({ thread, selectedRun }: AgentRunsSidebarProps & { selectedR
                       key={outcome}
                       kind={kind}
                       size="sm"
+                      disabled={reconciling}
                       onClick={() => {
-                        actions.reconcileAgentRun(thread.id, selectedRun.runId, outcome, reconcileNote.trim() || undefined);
-                        setReconcileNote('');
+                        if (reconciling) return;
+                        setReconciling(true);
+                        onActionError(null);
+                        void actions.reconcileAgentRun(thread.id, selectedRun.runId, outcome, reconcileNote.trim() || undefined)
+                          .then((res) => {
+                            if (res.error) onActionError(res.error);
+                            else setReconcileNote('');
+                          })
+                          .finally(() => setReconciling(false));
                       }}
                     >
                       {tt(key)}
@@ -489,7 +553,7 @@ function RunDetails({ thread, selectedRun }: AgentRunsSidebarProps & { selectedR
                 </div>
               </div>
             )}
-            <SteerControls threadId={thread.id} runId={selectedRun.runId} />
+            <SteerControls threadId={thread.id} runId={selectedRun.runId} onActionError={onActionError} />
           </>
         )}
       </SectionCard>
