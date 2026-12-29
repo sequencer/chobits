@@ -1025,7 +1025,8 @@ in
                 // lib.optionalAttrs cfg.preview.enable {
                   preview = {
                     studio_origin = cfg.preview.studioOrigin;
-                    inherit (cfg.preview) domain plugins;
+                    inherit (cfg.preview) domain;
+                    plugins = map (lib.filterAttrs (_: v: v != null)) cfg.preview.plugins;
                   };
                 }
               else
