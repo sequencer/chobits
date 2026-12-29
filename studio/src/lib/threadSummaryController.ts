@@ -91,3 +91,32 @@ export function computeSummaryRefreshAnchor(
   }
   return null;
 }
+
+/** Resolves active enrolled agents for Fuse drafting/revision and picks the default agent. */
+export function resolveThreadFuseAgents(
+  thread: Thread,
+  identities: readonly Identity[],
+): { agents: Identity[]; defaultAgent: Identity | null } {
+  const agents: Identity[] = [];
+  const seen = new Set<string>();
+  for (const participant of thread.participants) {
+    if (!participant.address) continue;
+    const id = identities.find(
+      (candidate) =>
+        candidate.kind === 'agent' &&
+        !candidate.archived &&
+        candidate.status !== 'archived' &&
+        sameCanonicalAccount(candidate.address, participant.address),
+    );
+    if (id && !seen.has(id.address)) {
+      seen.add(id.address);
+      agents.push(id);
+    }
+  }
+  const summaryAgent = resolveEffectiveSummaryAgent(thread, identities).identity;
+  const defaultAgent =
+    summaryAgent && agents.some((a) => sameCanonicalAccount(a.address, summaryAgent.address))
+      ? summaryAgent
+      : (agents[0] ?? null);
+  return { agents, defaultAgent };
+}

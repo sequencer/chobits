@@ -203,6 +203,155 @@ export function isValidFuseReplyChain(
   return { valid: true, orderedSeqs: unique, rootParentSeq: rootParent };
 }
 
+/**
+ * Computes the maximal linear, active (unfolded) reply chain passing through `seedSeq`.
+ * Walks up `inReplyTo` through active ancestors and walks down while there is a unique active direct child.
+ */
+export function computeFusibleReplyChain(
+  seedSeq: number,
+  data: Pick<ThreadStreamData, 'posts' | 'postsBySeq'>,
+): number[] {
+  const seed = data.postsBySeq.get(seedSeq);
+  if (!seed || seed.fusedIntoSeq != null) return [];
+
+  const ancestors: number[] = [];
+  const visitedUp = new Set<number>([seedSeq]);
+  let curParent = seed.inReplyTo ?? null;
+  while (curParent != null && !visitedUp.has(curParent)) {
+    const parent = data.postsBySeq.get(curParent);
+    if (!parent || parent.fusedIntoSeq != null) break;
+    visitedUp.add(curParent);
+    ancestors.push(curParent);
+    curParent = parent.inReplyTo ?? null;
+  }
+  ancestors.reverse();
+
+  const childrenByParent = new Map<number, number[]>();
+  for (const post of data.posts) {
+    if (post.fusedIntoSeq != null || post.inReplyTo == null) continue;
+    const list = childrenByParent.get(post.inReplyTo);
+    if (list) list.push(post.seq);
+    else childrenByParent.set(post.inReplyTo, [post.seq]);
+  }
+
+  const descendants: number[] = [];
+  const visitedDown = new Set<number>([...ancestors, seedSeq]);
+  let tip = seedSeq;
+  while (true) {
+    const nextChildren = (childrenByParent.get(tip) ?? []).filter((seq) => !visitedDown.has(seq));
+    if (nextChildren.length !== 1) break;
+    const next = nextChildren[0]!;
+    visitedDown.add(next);
+    descendants.push(next);
+    tip = next;
+  }
+
+  return [...ancestors, seedSeq, ...descendants];
+}
+
+/** Checks whether toggling `candidateSeq` into `selectedSeqs` remains on one valid reply chain. */
+export function isPostCompatibleWithFuseSelection(
+  candidateSeq: number,
+  selectedSeqs: readonly number[],
+  postsBySeq: PostLookup,
+): boolean {
+  const candidate = postsBySeq.get(candidateSeq);
+  if (!candidate || candidate.fusedIntoSeq != null) return false;
+  if (selectedSeqs.length === 0 || selectedSeqs.includes(candidateSeq)) return true;
+  return isValidFuseReplyChain([...selectedSeqs, candidateSeq], postsBySeq).valid;
+}
+
+/**
+ * Resolves a dragged or Shift-clicked sweep of post sequences against reply-chain rules.
+ * When the anchor and swept endpoint share a valid reply chain, interleaved off-branch posts are skipped.
+ */
+export function resolveDragFuseSelection(
+  anchorSeq: number | null,
+  sweptSeqs: readonly number[],
+  postsBySeq: PostLookup,
+): { seqs: number[]; skippedOffBranch: number } {
+  const sorted = Array.from(new Set(sweptSeqs))
+    .filter((seq) => {
+      const p = postsBySeq.get(seq);
+      return Boolean(p && p.fusedIntoSeq == null);
+    })
+    .sort((a, b) => a - b);
+
+  if (sorted.length < 2 || anchorSeq == null || isValidFuseReplyChain(sorted, postsBySeq).valid) {
+    return { seqs: sorted, skippedOffBranch: 0 };
+  }
+
+  const first = sorted[0]!;
+  const last = sorted[sorted.length - 1]!;
+  const endSeq = anchorSeq === first
+    ? last
+    : anchorSeq === last
+      ? first
+      : Math.abs(last - anchorSeq) >= Math.abs(anchorSeq - first) ? last : first;
+
+  if (endSeq !== anchorSeq && isValidFuseReplyChain([anchorSeq, endSeq], postsBySeq).valid) {
+    const lo = Math.min(anchorSeq, endSeq);
+    const hi = Math.max(anchorSeq, endSeq);
+    const filtered = sorted.filter(
+      (s) => s === lo || s === hi || isValidFuseReplyChain([lo, s, hi], postsBySeq).valid,
+    );
+    return { seqs: filtered, skippedOffBranch: sorted.length - filtered.length };
+  }
+
+  return { seqs: sorted, skippedOffBranch: 0 };
+}
+
+/** Finds the longest subset of active `selectedSeqs` lying on a single reply chain (min 2 posts). */
+export function findBestFuseChainSubset(
+  selectedSeqs: readonly number[],
+  postsBySeq: PostLookup,
+): number[] {
+  const sorted = Array.from(new Set(selectedSeqs))
+    .filter((seq) => {
+      const p = postsBySeq.get(seq);
+      return Boolean(p && p.fusedIntoSeq == null);
+    })
+    .sort((a, b) => a - b);
+  if (sorted.length < 2) return [];
+
+  const n = sorted.length;
+  const dpLen = new Array<number>(n).fill(1);
+  const prevIdx = new Array<number>(n).fill(-1);
+  const startSeq = sorted.slice();
+
+  let bestIdx = 0;
+  for (let i = 0; i < n; i++) {
+    const curr = sorted[i]!;
+    for (let j = 0; j < i; j++) {
+      const prev = sorted[j]!;
+      if (!isValidFuseReplyChain([prev, curr], postsBySeq).valid) continue;
+      const candidateLen = dpLen[j]! + 1;
+      if (
+        candidateLen > dpLen[i]! ||
+        (candidateLen === dpLen[i]! && startSeq[j]! < startSeq[i]!)
+      ) {
+        dpLen[i] = candidateLen;
+        prevIdx[i] = j;
+        startSeq[i] = startSeq[j]!;
+      }
+    }
+    if (
+      dpLen[i]! > dpLen[bestIdx]! ||
+      (dpLen[i]! === dpLen[bestIdx]! && startSeq[i]! < startSeq[bestIdx]!)
+    ) {
+      bestIdx = i;
+    }
+  }
+
+  if (dpLen[bestIdx]! < 2) return [];
+  const chain: number[] = [];
+  for (let cur = bestIdx; cur >= 0; cur = prevIdx[cur]!) {
+    chain.push(sorted[cur]!);
+  }
+  chain.reverse();
+  return chain;
+}
+
 // Keep one previous tree per mounted timeline. Never mutate a published tree:
 // React may still be rendering an older snapshot.
 export function createThreadStreamBuilder() {

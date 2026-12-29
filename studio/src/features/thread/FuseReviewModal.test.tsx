@@ -76,6 +76,11 @@ function makeFuseThread(): Thread {
   };
 }
 
+function LiveTimeline() {
+  const current = useStudioSelector((s) => s.threads[0]!);
+  return <ThreadTimeline thread={current} />;
+}
+
 function FuseHarness({ threadId }: { threadId: string }) {
   const actions = useStudioActions();
   const thread = useStudioSelector((s) => s.threads.find((t) => t.id === threadId) ?? null);
@@ -334,5 +339,234 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     expect(unanchoredBox).not.toBeNull();
     expect(unanchoredBox?.textContent).toContain('Keep this constraint short');
     expect(unanchoredBox?.textContent).toContain(`L${lastLineNum}`);
+  });
+
+  it('right-click enters select mode, left-click toggles posts, and Escape exits select mode', async () => {
+    const thread = makeFuseThread();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+            }}
+          >
+            <LiveTimeline />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    const post2 = container.querySelector('[data-post-seq="2"]') as HTMLElement;
+    expect(post2).not.toBeNull();
+    await act(async () => {
+      post2.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+    });
+    await flushUi();
+
+    const menuItems = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    const selectItem = menuItems.find((btn) => btn.textContent?.includes('选择以合并'));
+    expect(selectItem).toBeDefined();
+    await act(async () => {
+      selectItem!.click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="fuse-select-seq-2"]')?.getAttribute('aria-checked')).toBe('true');
+
+    // Left-click post #3 to add to selection
+    const post3 = container.querySelector('[data-post-seq="3"]') as HTMLElement;
+    await act(async () => {
+      post3.click();
+    });
+    expect(container.querySelector('[data-testid="fuse-select-seq-3"]')?.getAttribute('aria-checked')).toBe('true');
+    expect((container.querySelector('[data-testid="fuse-start-compact-btn"]') as HTMLButtonElement).disabled).toBe(false);
+
+    // Escape exits select mode
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).toBeNull();
+  });
+
+  it('supports drag-and-select while skipping interleaved off-branch posts', async () => {
+    const thread = makeFuseThread();
+    thread.items = [
+      { type: 'post', id: 'p1', seq: 1, author: 'alice@laptop', createdAt: '2026-12-25T10:00:00Z', inReplyTo: null, body: 'Root', mentions: [], attachments: [], triggeredRuns: [] },
+      { type: 'post', id: 'p2', seq: 2, author: 'coder@laptop', createdAt: '2026-12-25T10:01:00Z', inReplyTo: 1, body: 'Branch A1', mentions: [], attachments: [], triggeredRuns: [] },
+      { type: 'post', id: 'p3', seq: 3, author: 'alice@laptop', createdAt: '2026-12-25T10:02:00Z', inReplyTo: 1, body: 'Off-branch sibling', mentions: [], attachments: [], triggeredRuns: [] },
+      { type: 'post', id: 'p4', seq: 4, author: 'alice@laptop', createdAt: '2026-12-25T10:03:00Z', inReplyTo: 2, body: 'Branch A2', mentions: [], attachments: [], triggeredRuns: [] },
+    ];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+            }}
+          >
+            <LiveTimeline />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      (container!.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).click();
+    });
+
+    const rectMap = new Map<number, DOMRect>([
+      [1, new DOMRect(0, 100, 400, 80)],
+      [2, new DOMRect(0, 200, 400, 80)],
+      [3, new DOMRect(0, 300, 400, 80)],
+      [4, new DOMRect(0, 400, 400, 80)],
+    ]);
+    for (const [seq, rect] of rectMap) {
+      const el = container.querySelector(`[data-post-seq="${seq}"]`) as HTMLElement;
+      Object.defineProperty(el, 'getBoundingClientRect', { value: () => rect, configurable: true });
+    }
+
+    const post1 = container.querySelector('[data-post-seq="1"]') as HTMLElement;
+    await act(async () => {
+      post1.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 50, clientY: 120 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, clientX: 60, clientY: 420 }));
+    });
+    expect(container.querySelector('[data-testid="fuse-drag-marquee"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="fuse-skipped-tag"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="fuse-select-seq-1"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(container.querySelector('[data-testid="fuse-select-seq-2"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(container.querySelector('[data-testid="fuse-select-seq-3"]')?.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('[data-testid="fuse-select-seq-4"]')?.getAttribute('aria-checked')).toBe('true');
+
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, clientX: 60, clientY: 420 }));
+    });
+    expect(container.querySelector('[data-testid="fuse-drag-marquee"]')).toBeNull();
+  });
+
+  it('right-click fuses a reply chain straight into interactive compact mode with source preview and commits', async () => {
+    const thread = makeFuseThread();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+            }}
+          >
+            <LiveTimeline />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    const post2 = container.querySelector('[data-post-seq="2"]') as HTMLElement;
+    await act(async () => {
+      post2.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 140 }));
+    });
+    await flushUi();
+
+    const menuItems = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    const fuseChainItem = menuItems.find((btn) => btn.textContent?.includes('合并此回复链'));
+    expect(fuseChainItem).toBeDefined();
+    await act(async () => {
+      fuseChainItem!.click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-review-modal"]')).not.toBeNull();
+    // Open collapsible source messages panel
+    const sourcesToggle = container.querySelector('[data-testid="fuse-sources-toggle"]') as HTMLButtonElement;
+    expect(sourcesToggle).not.toBeNull();
+    await act(async () => {
+      sourcesToggle.click();
+    });
+    const sourcesPanel = container.querySelector('[data-testid="fuse-sources-panel"]');
+    expect(sourcesPanel?.textContent).toContain('Root discussion prompt');
+    expect(sourcesPanel?.textContent).toContain('First reply in chain');
+    expect(sourcesPanel?.textContent).toContain('Follow-up agreement point');
+
+    await act(async () => {
+      (container!.querySelector('[data-testid="fuse-commit-btn"]') as HTMLButtonElement).click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-review-modal"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="1"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="4"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).toBeNull();
+  });
+
+  it('enters interactive compact mode from the sticky FuseSelectBar and exits select mode on commit', async () => {
+    const thread = makeFuseThread();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+            }}
+          >
+            <LiveTimeline />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      (container!.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container!.querySelector('[data-testid="fuse-select-seq-2"]') as HTMLButtonElement).click();
+      (container!.querySelector('[data-testid="fuse-select-seq-3"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container!.querySelector('[data-testid="fuse-start-compact-btn"]') as HTMLButtonElement).click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-review-modal"]')).not.toBeNull();
+    await act(async () => {
+      (container!.querySelector('[data-testid="fuse-commit-btn"]') as HTMLButtonElement).click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="2"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="3"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="4"]')).not.toBeNull();
   });
 });

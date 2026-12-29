@@ -591,11 +591,16 @@ impl FederationEngine {
             new_wake_id = Some(wid);
         }
 
+        let next_status = if new_wake_id.is_some() {
+            "drafting"
+        } else {
+            "reviewing"
+        };
         let now = now_iso();
         sqlx::query(
             "UPDATE thread_fuse_drafts
              SET version = $5, round = $6, draft_markdown = $7, comments_json = $8, agent_address = $9,
-                 wake_id = $10, status = 'drafting', updated_at = $11
+                 wake_id = $10, status = $11, updated_at = $12
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
         )
         .bind(self.site_id())
@@ -608,6 +613,7 @@ impl FederationEngine {
         .bind(to_json(&comments)?)
         .bind(agent_addr.as_deref())
         .bind(new_wake_id.as_deref())
+        .bind(next_status)
         .bind(&now)
         .execute(&mut *tx)
         .await?;

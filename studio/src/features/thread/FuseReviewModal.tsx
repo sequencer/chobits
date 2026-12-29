@@ -12,11 +12,21 @@ import {
   Theme,
   Toggle,
 } from '@carbon/react';
-import { Chat, Close, TrashCan } from '@carbon/icons-react';
-import { useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { Chat, ChevronDown, ChevronRight, Close, TrashCan } from '@carbon/icons-react';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { Avatar } from '../../components/Avatar';
+import { DropdownField } from '../../components/DropdownField';
+import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import type { FuseReviewComment, ThreadFuseDraft } from '../../types/models';
+import { formatMentionHandle, formatVisibleName } from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
+import { extractSiteFromAddress, MarkdownBody } from '../../lib/markdownRenderer';
+import { resolveThreadFuseAgents } from '../../lib/threadSummaryController';
+import type { FuseReviewComment, ThreadFuseDraft, ThreadPostItem } from '../../types/models';
+import '../../styles/carbon-modal.scss';
+import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-inline-loading.scss';
 
 export interface FuseReviewModalProps {
   open: boolean;
@@ -24,6 +34,21 @@ export interface FuseReviewModalProps {
   draft: ThreadFuseDraft | null;
   onClose: () => void;
   onCommitted: () => void;
+}
+
+function buildOutlineFromSources(posts: readonly ThreadPostItem[]): string {
+  if (posts.length === 0) return '';
+  const first = posts[0]!.seq;
+  const last = posts[posts.length - 1]!.seq;
+  return [
+    `### Fused Agreement (#${first}-#${last})`,
+    '',
+    '**Discussion Points:**',
+    ...posts.map((p) => `- **#${p.seq} (@${formatMentionHandle(p.author)}):** ${p.body.replace(/\s+/g, ' ').trim().slice(0, 140)}`),
+    '',
+    '**Agreed Decisions:**',
+    '- ',
+  ].join('\n');
 }
 
 export const FuseReviewModal = memo(function FuseReviewModal({
@@ -36,29 +61,65 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const actions = useStudioActions();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
-  const theme = useStudioSelector((s) => s.theme);
+  const { theme, thread, identities, backendConnected, viewer, viewerSite } = useStudioSelector(
+    (s) => ({
+      theme: s.theme,
+      thread: s.threads.find((item) => item.id === threadId) ?? null,
+      identities: s.identities,
+      backendConnected: s.backendConnected,
+      viewer: s.viewer,
+      viewerSite: s.getIdentity(s.viewer)?.site ?? null,
+    }),
+    shallowEqual,
+  );
+  const localSite = viewerSite ?? extractSiteFromAddress(viewer);
   const carbonTheme = theme === 'dark' ? 'g90' : 'g10';
 
   const [draftText, setDraftText] = useState('');
   const [comments, setComments] = useState<FuseReviewComment[]>([]);
   const [rawEditMode, setRawEditMode] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [selectedAgent, setSelectedAgent] = useState('');
   const [activeLine, setActiveLine] = useState<number | null>(null);
   const [lineCommentInput, setLineCommentInput] = useState('');
   const [generalNote, setGeneralNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const lastSyncedKeyRef = useRef<string | null>(null);
+  const lastDraftIdRef = useRef<string | null>(null);
+
+  const { agents: availableAgents, defaultAgent } = useMemo(
+    () => (thread ? resolveThreadFuseAgents(thread, identities) : { agents: [], defaultAgent: null }),
+    [thread, identities],
+  );
+
+  const sourcePosts = useMemo(() => {
+    if (!thread || !draft) return [] as ThreadPostItem[];
+    const seqSet = new Set(draft.sourceSeqs);
+    return thread.items
+      .filter((item): item is ThreadPostItem => item.type === 'post' && seqSet.has(item.seq))
+      .sort((a, b) => a.seq - b.seq);
+  }, [thread, draft]);
 
   const draftId = draft?.id;
   const draftRound = draft?.round;
   const draftStatus = draft?.status;
   const draftMarkdown = draft?.draftMarkdown;
   const draftComments = draft?.comments;
+  const draftAgentAddress = draft?.agentAddress;
 
   useEffect(() => {
     if (!draftId) {
       lastSyncedKeyRef.current = null;
+      lastDraftIdRef.current = null;
       return;
+    }
+    const isNewDraft = lastDraftIdRef.current !== draftId;
+    if (isNewDraft) {
+      lastDraftIdRef.current = draftId;
+      setSelectedAgent(draftAgentAddress ?? defaultAgent?.address ?? '');
+      setRawEditMode(draftStatus === 'reviewing' && !(draftMarkdown ?? '').trim());
+      setSourcesOpen(false);
     }
     const syncKey = `${draftId}:${draftRound}:${draftStatus}`;
     if (lastSyncedKeyRef.current === syncKey) return;
@@ -70,8 +131,11 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     setLocalError(null);
     if (draftStatus === 'reviewing') {
       setGeneralNote('');
+      if (isNewDraft && !(draftMarkdown ?? '').trim()) {
+        setRawEditMode(true);
+      }
     }
-  }, [draftId, draftRound, draftStatus, draftMarkdown, draftComments]);
+  }, [draftId, draftRound, draftStatus, draftMarkdown, draftComments, draftAgentAddress, defaultAgent]);
 
   const lines = useMemo(() => draftText.replace(/\r\n/g, '\n').split('\n'), [draftText]);
   const commentsByLine = useMemo(() => {
@@ -92,8 +156,10 @@ export const FuseReviewModal = memo(function FuseReviewModal({
 
   const isDrafting = draft.status === 'drafting' || busy;
   const seqRangeLabel = draft.sourceSeqs.map((s) => `#${s}`).join(', ');
-  const canRevise = !isDrafting && (comments.length > 0 || generalNote.trim().length > 0);
+  const missingAgentForRevise = backendConnected && !selectedAgent;
+  const canRevise = !isDrafting && !missingAgentForRevise && (comments.length > 0 || generalNote.trim().length > 0);
   const canCommit = !isDrafting && draftText.trim().length > 0;
+  const hasEmptyManualDraft = draft.status === 'reviewing' && !draftText.trim();
 
   const handleAddLineComment = async (lineNum: number, lineText: string) => {
     const trimmed = lineCommentInput.trim();
@@ -148,6 +214,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
       draftMarkdown: draftText,
       comments,
       instruction: generalNote.trim() || undefined,
+      agentAddress: selectedAgent || undefined,
       expectedVersion: draft.version,
     });
     setBusy(false);
@@ -177,7 +244,15 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     else onClose();
   };
 
+  const handleFillOutline = () => {
+    const outline = buildOutlineFromSources(sourcePosts);
+    if (!outline) return;
+    setDraftText(outline);
+    setRawEditMode(true);
+  };
+
   const displayError = localError || draft.errorMessage || null;
+  const activeAgentName = selectedAgent ? (identities.find((id) => id.address === selectedAgent)?.name || formatVisibleName(selectedAgent)) : '';
 
   return (
     <Theme theme={carbonTheme}>
@@ -185,7 +260,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
         open={open}
         size="lg"
         onClose={onClose}
-        preventCloseOnClickOutside={isDrafting}
+        preventCloseOnClickOutside
         className="cb-fuse-modal"
         data-testid="fuse-review-modal"
       >
@@ -204,6 +279,71 @@ export const FuseReviewModal = memo(function FuseReviewModal({
               onCloseButtonClick={() => setLocalError(null)}
             />
           )}
+
+          {sourcePosts.length > 0 && (
+            <div className="cb-fuse-sources-disclosure">
+              <button
+                type="button"
+                className="cb-fused-toggle-btn"
+                aria-expanded={sourcesOpen}
+                data-testid="fuse-sources-toggle"
+                onClick={() => setSourcesOpen((v) => !v)}
+              >
+                {sourcesOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                <span>{t('fuseSourcesToggle', { count: sourcePosts.length })}</span>
+              </button>
+              {sourcesOpen && (
+                <div className="cb-fuse-sources-list" data-testid="fuse-sources-panel">
+                  {sourcePosts.map((sp) => (
+                    <div key={`src-${sp.id}`} className="cb-folded-post-item" data-testid={`fuse-source-post-${sp.seq}`}>
+                      <div className="cb-folded-post-head">
+                        <Avatar address={sp.author} size="xs" disablePopover />
+                        <IdentityBadge address={sp.author} />
+                        <span className="dl-meta-time">#{sp.seq} &middot; {formatLocalDateTime(sp.createdAt)}</span>
+                      </div>
+                      <div className="cb-folded-post-body">
+                        <MarkdownBody
+                          text={sp.body}
+                          attachments={sp.attachments}
+                          authorSite={extractSiteFromAddress(sp.author)}
+                          localSite={localSite}
+                          onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="cb-fuse-agent-row">
+            <span className="cb-fuse-agent-label">{t('fuseAgentLabel')}</span>
+            {availableAgents.length > 1 ? (
+              <DropdownField
+                id={`fuse-agent-select-${draft.id}`}
+                label={t('fuseAgentLabel')}
+                hideLabel
+                size="sm"
+                type="inline"
+                value={selectedAgent}
+                disabled={isDrafting}
+                options={availableAgents.map((agent) => [agent.address, agent.name || formatVisibleName(agent.address)])}
+                onChange={(next) => setSelectedAgent(next)}
+              />
+            ) : availableAgents.length === 1 || selectedAgent ? (
+              <Tag type="cool-gray" size="sm">
+                {activeAgentName || formatVisibleName(availableAgents[0]!.address)}
+              </Tag>
+            ) : (
+              <Tag type="gray" size="sm">
+                {t('fuseAgentManualTag')}
+              </Tag>
+            )}
+            {missingAgentForRevise && (
+              <span className="cb-fuse-agent-hint">{t('fuseNoAgentHint')}</span>
+            )}
+          </div>
 
           {draft.status === 'drafting' ? (
             <div className="cb-fuse-drafting-state" data-testid="fuse-drafting-state">
@@ -236,6 +376,20 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                   />
                 </div>
               </div>
+
+              {hasEmptyManualDraft && sourcePosts.length > 0 && (
+                <div className="cb-fuse-empty-manual">
+                  <span className="cb-fuse-toolbar-hint">{t('fuseManualEmptyHint')}</span>
+                  <Button
+                    kind="tertiary"
+                    size="sm"
+                    data-testid="fuse-fill-outline-btn"
+                    onClick={handleFillOutline}
+                  >
+                    {t('fuseFillOutlineBtn')}
+                  </Button>
+                </div>
+              )}
 
               {rawEditMode ? (
                 <TextArea
@@ -286,6 +440,12 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                               rows={2}
                               value={lineCommentInput}
                               onChange={(e) => setLineCommentInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && lineCommentInput.trim()) {
+                                  e.preventDefault();
+                                  void handleAddLineComment(lineNum, lineText);
+                                }
+                              }}
                               data-testid={`fuse-comment-input-${lineNum}`}
                             />
                             <div className="cb-fuse-comment-editor-actions">

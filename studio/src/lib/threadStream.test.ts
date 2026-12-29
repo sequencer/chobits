@@ -11,9 +11,13 @@ import {
   replyRange,
   windowAroundPost,
   buildThreadStreamData,
+  computeFusibleReplyChain,
   computeIsolatedChainEntries,
   extractPostQuotes,
+  findBestFuseChainSubset,
   formatStructuredQuoteBlock,
+  isPostCompatibleWithFuseSelection,
+  resolveDragFuseSelection,
 } from './threadStream';
 
 function makePost(
@@ -438,5 +442,72 @@ describe('incremental reply indexing', () => {
     const unordered = build(makeThread([middle, root, tail]), [], [], false);
     expect(unordered.tree).toBeNull();
     expect(unordered.entryBySeq.get(5)?.causalChildSeqs).toEqual([10, 21]);
+  });
+});
+
+describe('fuse reply-chain selection helpers', () => {
+  it('computes maximal linear active chain and stops at forks and folded posts', () => {
+    const posts: ThreadPostItem[] = [
+      { ...makePost(1, 'alice@laptop', null), fusedIntoSeq: 99 },
+      makePost(2, 'bob@laptop', 1),
+      makePost(3, 'alice@laptop', 2),
+      makePost(4, 'bob@laptop', 3),
+      makePost(5, 'carol@laptop', 3), // fork at #3
+      makePost(6, 'alice@laptop', 4),
+    ];
+    const data = buildThreadStreamData(makeThread(posts));
+    // From #2: cannot walk up past folded #1, stops down at fork #3
+    expect(computeFusibleReplyChain(2, data)).toEqual([2, 3]);
+    // From #4: walks up through #3 -> #2 (stops before folded #1) and down to #6
+    expect(computeFusibleReplyChain(4, data)).toEqual([2, 3, 4, 6]);
+    // Folded post returns empty
+    expect(computeFusibleReplyChain(1, data)).toEqual([]);
+  });
+
+  it('checks compatibility against current fuse selection', () => {
+    const posts: ThreadPostItem[] = [
+      makePost(1, 'alice@laptop', null),
+      makePost(2, 'bob@laptop', 1),
+      makePost(3, 'carol@laptop', 1), // sibling of #2
+      makePost(4, 'alice@laptop', 2),
+      { ...makePost(5, 'bob@laptop', 4), fusedIntoSeq: 9 },
+    ];
+    const data = buildThreadStreamData(makeThread(posts));
+    expect(isPostCompatibleWithFuseSelection(3, [], data.postsBySeq)).toBe(true);
+    expect(isPostCompatibleWithFuseSelection(4, [1, 2], data.postsBySeq)).toBe(true);
+    expect(isPostCompatibleWithFuseSelection(3, [1, 2], data.postsBySeq)).toBe(false);
+    expect(isPostCompatibleWithFuseSelection(5, [1, 2], data.postsBySeq)).toBe(false);
+    expect(isPostCompatibleWithFuseSelection(2, [2], data.postsBySeq)).toBe(true);
+  });
+
+  it('skips off-branch posts during drag sweep when endpoints lie on one chain', () => {
+    const posts: ThreadPostItem[] = [
+      makePost(1, 'alice@laptop', null),
+      makePost(2, 'bob@laptop', 1),
+      makePost(3, 'carol@laptop', 1), // interleaved off-branch post
+      makePost(4, 'alice@laptop', 2),
+      makePost(5, 'dave@laptop', 3),  // off-branch reply
+      makePost(6, 'bob@laptop', 4),
+    ];
+    const data = buildThreadStreamData(makeThread(posts));
+    const swept = resolveDragFuseSelection(1, [1, 2, 3, 4, 5, 6], data.postsBySeq);
+    expect(swept).toEqual({ seqs: [1, 2, 4, 6], skippedOffBranch: 2 });
+
+    // Endpoints on different branches keep raw sweep so conflict UI can guide user
+    const conflict = resolveDragFuseSelection(2, [2, 3, 5], data.postsBySeq);
+    expect(conflict).toEqual({ seqs: [2, 3, 5], skippedOffBranch: 0 });
+  });
+
+  it('finds the longest valid reply chain subset from a conflicted selection', () => {
+    const posts: ThreadPostItem[] = [
+      makePost(1, 'alice@laptop', null),
+      makePost(2, 'bob@laptop', 1),
+      makePost(3, 'carol@laptop', 1),
+      makePost(4, 'alice@laptop', 2),
+      makePost(5, 'bob@laptop', 4),
+    ];
+    const data = buildThreadStreamData(makeThread(posts));
+    expect(findBestFuseChainSubset([1, 2, 3, 4, 5], data.postsBySeq)).toEqual([1, 2, 4, 5]);
+    expect(findBestFuseChainSubset([2, 3], data.postsBySeq)).toEqual([]);
   });
 });

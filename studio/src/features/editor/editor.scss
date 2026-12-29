@@ -450,9 +450,12 @@ $git-colors: (
 .cb-lang-picker-content { @include col($spacing-02); width: 16rem; padding: $spacing-03; }
 .cb-lang-picker-list { @include col; max-height: 15rem; overflow-y: auto; }
 
-.cb-lang-option, .cb-context-menu-item {
+.cb-lang-option {
+  @include row($spacing-02);
+  justify-content: space-between;
   width: 100%;
   min-height: 2rem;
+  padding: $spacing-02 $spacing-03;
   border: none;
   background: transparent;
   color: var(--cds-text-primary);
@@ -460,41 +463,10 @@ $git-colors: (
   text-align: left;
   cursor: pointer;
   &:focus-visible { @include focus-inset; }
-}
-
-.cb-lang-option {
-  @include row($spacing-02);
-  justify-content: space-between;
-  padding: $spacing-02 $spacing-03;
   &:hover, &[aria-selected='true'] { background: var(--cds-layer-hover-02); }
 }
 
-// 10. Floating Right-Click Context Menu
-.cb-context-menu {
-  @include col;
-  position: fixed;
-  z-index: 9500;
-  min-width: 12.5rem;
-  max-width: 18rem;
-  padding: $spacing-01 0;
-  background: var(--cds-layer-02);
-  border: 1px solid var(--cds-border-subtle-02);
-  box-shadow: var(--cds-shadow);
-}
-.cb-context-menu-divider { height: 1px; margin: $spacing-01 0; background: var(--cds-border-subtle-02); }
-
-.cb-context-menu-item {
-  @include row($spacing-03);
-  padding: $spacing-02 $spacing-04;
-  &:hover:not(:disabled), &:focus-visible:not(:disabled) { background: var(--cds-layer-hover-02); }
-  &:disabled { color: var(--cds-text-disabled); cursor: not-allowed; }
-  &.is-danger {
-    color: var(--cds-support-error);
-    &:hover:not(:disabled) { background: var(--cds-button-danger-primary); color: var(--cds-text-on-color); }
-  }
-}
-
-// 11. Modals & Screen-Reader Utilities
+// 10. Modals & Screen-Reader Utilities
 .cb-modal-desc { margin: 0 0 $spacing-05; @include type.type-style('body-compact-01'); color: var(--cds-text-secondary); }
 .cb-editor-sr-only {
   position: absolute;

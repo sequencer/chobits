@@ -7,10 +7,11 @@ import {
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs } from '../../components/FastCarbon';
+import { FloatingContextMenu, menuAction, type ContextMenuAction } from '../../components/FloatingContextMenu';
 import { matchesThreadIdentity } from '../../types/models';
 import {
   Branch, Checkmark, ChevronDown, ChevronRight, Close, Code, Download,
-  Image as ImageIcon, Launch, Layers, Quotes, Reply, StopFilled,
+  Image as ImageIcon, Launch, Layers, ListChecked, Quotes, Reply, StopFilled,
 } from '@carbon/icons-react';
 import { apiDownloadBlob } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
@@ -33,16 +34,18 @@ import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
 import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
-  LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder, type PostLookup,
+  LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder,
   moveReplyWindow, replyRange, windowAroundPost, type ReplyWindow,
-  computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
-  isValidFuseReplyChain,
-  type PostReferenceRow, type StreamPostEntry,
+  computeFusibleReplyChain, computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
+  isPostCompatibleWithFuseSelection, isValidFuseReplyChain,
+  type PostReferenceRow, type StreamPostEntry, type ThreadStreamData,
 } from '../../lib/threadStream';
 import type {
   ComposerQuoteItem, Thread, ThreadEventItem, ThreadFuseDraft, ThreadPostItem, ThreadRunItem, TimelineFilter,
 } from '../../types/models';
 import { FuseReviewModal } from './FuseReviewModal';
+import { FuseSelectBar } from './FuseSelectBar';
+import { useFuseSelection } from './useFuseSelection';
 import { AgentSpawnRequestCard } from './AgentSpawnRequestCard';
 import { ExecutionGateHoldCard } from './ExecutionGateHoldCard';
 import '../../styles/carbon-inline-loading.scss';
@@ -52,6 +55,9 @@ import './thread.scss';
 export interface ThreadTimelineProps { thread: Thread; }
 
 interface PendingSelectionQuote { seq: number; text: string; top: number; left: number; }
+type FuseCompatibility = 'none' | 'compatible' | 'incompatible' | 'ineligible';
+interface PostContextMenuState { position: { x: number; y: number }; actions: ContextMenuAction[]; }
+
 interface TimelineTurnHandlers {
   registerRef: (seq: number, el: HTMLElement | null) => void;
   openChain: (seq: number) => void;
@@ -59,6 +65,66 @@ interface TimelineTurnHandlers {
   locateInMain: (seq: number) => void;
   reply: (post: ThreadPostItem, closeChain: boolean) => void;
   quote: (post: ThreadPostItem, displayBody: string, closeChain: boolean) => void;
+  contextMenu: (post: ThreadPostItem, displayBody: string, chainCount: number, isChain: boolean, e: ReactMouseEvent<HTMLElement>) => void;
+  selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => void;
+  toggleSelectSeq: (seq: number, shiftKey: boolean) => void;
+  fuseChainFromPost: (seq: number) => void;
+}
+
+function shouldAllowNativeContextMenu(e: ReactMouseEvent<HTMLElement>): boolean {
+  if (e.shiftKey) return true;
+  if ((e.target as HTMLElement | null)?.closest('a, img')) return true;
+  if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim()) {
+      const postEl = (e.currentTarget as HTMLElement | null) ?? null;
+      if (postEl && sel.anchorNode && postEl.contains(sel.anchorNode)) return true;
+    }
+  }
+  return false;
+}
+
+function computeFusibleChainLengthMap(
+  data: Pick<ThreadStreamData, 'posts' | 'postsBySeq'>,
+  seqs: readonly number[],
+): Map<number, number> {
+  const result = new Map<number, number>();
+  if (seqs.length === 0) return result;
+  const childrenByParent = new Map<number, number[]>();
+  for (const post of data.posts) {
+    if (post.fusedIntoSeq != null || post.inReplyTo == null) continue;
+    const list = childrenByParent.get(post.inReplyTo);
+    if (list) list.push(post.seq);
+    else childrenByParent.set(post.inReplyTo, [post.seq]);
+  }
+  for (const seq of seqs) {
+    const seed = data.postsBySeq.get(seq);
+    if (!seed || seed.fusedIntoSeq != null) {
+      result.set(seq, 0);
+      continue;
+    }
+    const visited = new Set<number>([seq]);
+    let count = 1;
+    let curParent = seed.inReplyTo ?? null;
+    while (curParent != null && !visited.has(curParent)) {
+      const p = data.postsBySeq.get(curParent);
+      if (!p || p.fusedIntoSeq != null) break;
+      visited.add(curParent);
+      count += 1;
+      curParent = p.inReplyTo ?? null;
+    }
+    let tip = seq;
+    while (true) {
+      const nextChildren = (childrenByParent.get(tip) ?? []).filter((c) => !visited.has(c));
+      if (nextChildren.length !== 1) break;
+      const next = nextChildren[0]!;
+      visited.add(next);
+      count += 1;
+      tip = next;
+    }
+    result.set(seq, count);
+  }
+  return result;
 }
 
 const EMPTY_QUOTES: ComposerQuoteItem[] = [];
@@ -419,13 +485,20 @@ interface TimelineTurnProps {
   showDownstreamRefs: boolean;
   chainCount: number;
   omittedCount: number;
+  selectMode: boolean;
+  showSelectCheckbox: boolean;
+  isFuseSelected: boolean;
+  fuseCompatibility: FuseCompatibility;
+  fusibleChainCount: number;
   handlers: TimelineTurnHandlers;
 }
 
 const TimelineTurn = memo(
   function TimelineTurn({
     mode, threadId, localSite, entry, referenceRows, timelineFilter, canTalk, turnClass,
-    isSameSpeaker, isAdjacentReply, showDownstreamRefs, chainCount, omittedCount, handlers,
+    isSameSpeaker, isAdjacentReply, showDownstreamRefs, chainCount, omittedCount,
+    selectMode, showSelectCheckbox, isFuseSelected, fuseCompatibility, fusibleChainCount,
+    handlers,
   }: TimelineTurnProps) {
     const actions = useStudioActions();
     const t = useSliceT(THREAD_MESSAGES);
@@ -434,7 +507,7 @@ const TimelineTurn = memo(
     const [foldedOpen, setFoldedOpen] = useState(false);
 
     const handleDoubleClick = (e: ReactMouseEvent<HTMLElement>) => {
-      if (!canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code')) return;
+      if (selectMode || !canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code')) return;
       const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
       if (sel && !sel.isCollapsed && sel.toString().trim()) return;
       handlers.reply(post, isChain);
@@ -442,9 +515,27 @@ const TimelineTurn = memo(
 
     const activeRuns = timelineFilter === 'conversation' ? runs.filter((r) => r.status === 'running') : [];
     const hasSubItems = holds.length > 0 || spawnRequests.length > 0 || activeRuns.length > 0 || (timelineFilter === 'all' && (runs.length > 0 || events.length > 0));
+    const effectiveTurnClass = [
+      turnClass,
+      selectMode ? 'is-fuse-selectable' : '',
+      isFuseSelected ? 'is-fuse-selected' : '',
+      selectMode && fuseCompatibility === 'incompatible' ? 'is-fuse-incompatible' : '',
+      selectMode && fuseCompatibility === 'ineligible' ? 'is-fuse-ineligible' : '',
+    ].filter(Boolean).join(' ');
 
     const article = (
-      <article id={isChain ? undefined : `note-${post.id}`} ref={(el) => handlers.registerRef(post.seq, el)} data-post-seq={post.seq} data-devtools-post-seq={post.seq} className={turnClass} onDoubleClick={handleDoubleClick}>
+      <article
+        id={isChain ? undefined : `note-${post.id}`}
+        ref={(el) => handlers.registerRef(post.seq, el)}
+        data-post-seq={post.seq}
+        data-devtools-post-seq={post.seq}
+        className={effectiveTurnClass}
+        onDoubleClick={handleDoubleClick}
+        onClick={(e) => {
+          if (selectMode) handlers.selectClick(post.seq, e);
+        }}
+        onContextMenu={(e) => handlers.contextMenu(post, extracted.displayBody, chainCount, isChain, e)}
+      >
         {referenceRows.length > 0 && (
           <div className="dl-refs-stack">
             {referenceRows.map((ref, idx) => (
@@ -464,12 +555,23 @@ const TimelineTurn = memo(
           </div>
         )}
 
-        {(isChain || canTalk || chainCount > 1) && (
+        {!selectMode && (isChain || canTalk || chainCount > 1) && (
           <div className="dl-actions">
             {isChain ? (
               <IconButton kind="ghost" size="sm" label={t('popupLocateInMain')} onClick={() => handlers.locateInMain(post.seq)}><Launch size={16} /></IconButton>
             ) : chainCount > 1 && (
               <Button kind="ghost" size="sm" renderIcon={Branch} onClick={() => handlers.openChain(post.seq)} title={`${t('viewChain')} (${chainCount})`}>{chainCount}</Button>
+            )}
+            {!isChain && canTalk && fusibleChainCount >= 2 && (
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('fusePostChainBtn')}
+                data-testid={`fuse-turn-chain-${post.seq}`}
+                onClick={() => handlers.fuseChainFromPost(post.seq)}
+              >
+                <Layers size={16} />
+              </IconButton>
             )}
             {canTalk && (
               <>
@@ -481,6 +583,24 @@ const TimelineTurn = memo(
         )}
 
         <div className="dl-row">
+          {showSelectCheckbox && (
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={isFuseSelected}
+              aria-label={t('fuseSelectPostAria', { seq: post.seq })}
+              data-fuse-select-control="true"
+              data-testid={`fuse-select-seq-${post.seq}`}
+              disabled={fuseCompatibility === 'ineligible'}
+              className={`cb-fuse-check-btn${isFuseSelected ? ' is-checked' : ''}${fuseCompatibility === 'incompatible' ? ' is-incompatible' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                handlers.toggleSelectSeq(post.seq, e.shiftKey);
+              }}
+            >
+              {isFuseSelected && <Checkmark size={12} aria-hidden="true" />}
+            </button>
+          )}
           <div className="dl-avatar-col">
             {isSameSpeaker ? <span className="dl-gutter-seq">#{post.seq}</span> : <Avatar address={post.author} size="sm" />}
           </div>
@@ -623,7 +743,10 @@ const TimelineTurn = memo(
     prev.entry.extracted.displayBody === next.entry.extracted.displayBody && prev.timelineFilter === next.timelineFilter &&
     prev.canTalk === next.canTalk && prev.turnClass === next.turnClass && prev.isSameSpeaker === next.isSameSpeaker &&
     prev.isAdjacentReply === next.isAdjacentReply && prev.showDownstreamRefs === next.showDownstreamRefs &&
-    prev.chainCount === next.chainCount && prev.omittedCount === next.omittedCount && prev.handlers === next.handlers &&
+    prev.chainCount === next.chainCount && prev.omittedCount === next.omittedCount &&
+    prev.selectMode === next.selectMode && prev.showSelectCheckbox === next.showSelectCheckbox &&
+    prev.isFuseSelected === next.isFuseSelected && prev.fuseCompatibility === next.fuseCompatibility &&
+    prev.fusibleChainCount === next.fusibleChainCount && prev.handlers === next.handlers &&
     arrayShallowEqual(prev.entry.runs, next.entry.runs) && arrayShallowEqual(prev.entry.events, next.entry.events) &&
     arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.spawnRequests, next.entry.spawnRequests) &&
     (!next.showDownstreamRefs || arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs)) &&
@@ -654,6 +777,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const localSite = viewerSite ?? extractSiteFromAddress(viewer);
 
   const timelineWrapRef = useRef<HTMLDivElement | null>(null);
+  const mainStreamRef = useRef<HTMLDivElement | null>(null);
   const turnRefs = useRef<Map<number, HTMLElement>>(new Map());
   const popupTurnRefs = useRef<Map<number, HTMLElement>>(new Map());
   const savedMainScrollRef = useRef<number | null>(null);
@@ -693,7 +817,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const [returningFromChain, setReturningFromChain] = useState(false);
   const [hydratedKeys, setHydratedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
+  const [mainContextMenu, setMainContextMenu] = useState<PostContextMenuState | null>(null);
   const [includeFolded, setIncludeFolded] = useState(thread.postHistory?.includeFolded ?? false);
   const [pageError, setPageError] = useState(false);
   const [paging, setPaging] = useState(false);
@@ -809,6 +933,29 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const visibleTurnCount = visibleTurnUnits.length;
   const shouldVirtualize = CAN_OBSERVE_VIEWPORT && visibleTurnCount > INITIAL_EAGER_TAIL;
 
+  const activeFuseDrafts = useMemo(
+    () => (thread.fuseDrafts ?? []).filter((d) => d.status === 'drafting' || d.status === 'reviewing'),
+    [thread.fuseDrafts],
+  );
+  const availableMainSeqs = useMemo(
+    () => visibleTurnUnits.filter((u) => u.entry.post.fusedIntoSeq == null).map((u) => u.entry.post.seq),
+    [visibleTurnUnits],
+  );
+  const fusibleChainLengths = useMemo(
+    () => computeFusibleChainLengthMap(streamData, availableMainSeqs),
+    [streamData, availableMainSeqs],
+  );
+  const mainFuse = useFuseSelection({
+    thread,
+    canTalk,
+    streamData,
+    availableSeqs: availableMainSeqs,
+    activeFuseDrafts,
+    streamRef: mainStreamRef,
+    contextMenuOpen: mainContextMenu !== null,
+  });
+  const selectedMainSeqSet = useMemo(() => new Set(mainFuse.selectedSeqs), [mainFuse.selectedSeqs]);
+
   const alwaysHydratedKeys = useMemo(() => {
     const keep = new Set<string>();
     if (!shouldVirtualize) {
@@ -828,6 +975,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         post.seq === pendingScrollSeq ||
         post.seq === flashingSeq ||
         post.seq === activeReplySeq ||
+        selectedMainSeqSet.has(post.seq) ||
         holds.some((h) => h.status === 'pending') ||
         runs.some((r) => r.status === 'running')
       ) {
@@ -835,7 +983,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       }
     }
     return keep;
-  }, [activeReplySeq, flashingSeq, pendingScrollSeq, shouldVirtualize, visibleTurnUnits]);
+  }, [activeReplySeq, flashingSeq, pendingScrollSeq, selectedMainSeqSet, shouldVirtualize, visibleTurnUnits]);
 
   const alwaysHydratedKeysRef = useRef(alwaysHydratedKeys);
   const visibleTurnCountRef = useRef(visibleTurnCount);
@@ -1130,6 +1278,13 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     [streamData, threadFocusSeq],
   );
   const isChainOpen = threadFocusSeq !== null && popupChainEntries.length > 0;
+  const exitMainSelectMode = mainFuse.exitSelectMode;
+  useEffect(() => {
+    if (isChainOpen) {
+      setMainContextMenu(null);
+      exitMainSelectMode();
+    }
+  }, [isChainOpen, exitMainSelectMode]);
 
   useEffect(() => {
     if (isChainOpen || pendingScrollSeq === null) return;
@@ -1170,10 +1325,10 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     }
   }, [isChainOpen, pendingScrollSeq, popupChainEntries.length, scrollContainerRef, threadFocusSeq]);
 
-  if (!canTalk && selectionQuote) setSelectionQuote(null);
+  if ((!canTalk || mainFuse.selectMode) && selectionQuote) setSelectionQuote(null);
 
   useEffect(() => {
-    if (!canTalk) return;
+    if (!canTalk || mainFuse.selectMode) return;
     const updateSel = () => {
       const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
       const text = sel && sel.rangeCount > 0 && !sel.isCollapsed ? sel.toString().trim() : '';
@@ -1195,7 +1350,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     document.addEventListener('mouseup', onMouseUp);
     document.addEventListener('keyup', onKeyUp);
     return () => { document.removeEventListener('mouseup', onMouseUp); document.removeEventListener('keyup', onKeyUp); };
-  }, [canTalk, selectionTimers]);
+  }, [canTalk, mainFuse.selectMode, selectionTimers]);
 
   useEffect(() => {
     if (!selectionQuote) return undefined;
@@ -1226,6 +1381,97 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     [actions, canTalk, t, thread.id],
   );
 
+  const openContextMenuForPost = useCallback(
+    (
+      post: ThreadPostItem,
+      displayBody: string,
+      chainCount: number,
+      isChain: boolean,
+      e: ReactMouseEvent<HTMLElement>,
+    ) => {
+      if (shouldAllowNativeContextMenu(e)) return;
+      const items: ContextMenuAction[] = [];
+      if (canTalk) {
+        items.push(
+          menuAction('select-fuse', t('fuseContextSelect'), () => mainFuse.enterSelectMode(post.seq), ListChecked),
+        );
+        if (post.fusedIntoSeq == null) {
+          const chain = computeFusibleReplyChain(post.seq, streamDataRef.current);
+          if (chain.length >= 2) {
+            items.push(
+              menuAction(
+                'fuse-chain',
+                t('fuseContextFuseChain', { count: chain.length }),
+                () => void mainFuse.startFuseForSeqs(chain),
+                Layers,
+              ),
+            );
+          }
+        }
+        if (mainFuse.selectMode && mainFuse.validation.valid) {
+          items.push(
+            menuAction(
+              'compact-selected',
+              t('fuseContextEnterCompact', { count: mainFuse.selectedSeqs.length }),
+              () => void mainFuse.startFuseForSeqs(mainFuse.selectedSeqs),
+              Layers,
+            ),
+          );
+        }
+        items.push(
+          menuAction(
+            'reply',
+            t('reply'),
+            () => actions.setReplyTarget(thread.id, { seq: post.seq, author: post.author }),
+            Reply,
+            { hasDivider: true },
+          ),
+          menuAction(
+            'quote',
+            t('quoteReply'),
+            () => commitQuote(post, displayBody, undefined, isChain),
+            Quotes,
+          ),
+        );
+      }
+      if (!isChain && chainCount > 1) {
+        items.push(
+          menuAction(
+            'view-chain',
+            t('viewChain'),
+            () => {
+              if (!streamDataRef.current.entryBySeq.has(post.seq)) {
+                jumpToPostInMain(post.seq);
+                return;
+              }
+              if (threadFocusSeqRef.current === null) {
+                const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+                if (scroller) savedMainScrollRef.current = scroller.scrollTop;
+              }
+              actions.setThreadFocusSeq(post.seq);
+            },
+            Branch,
+          ),
+        );
+      }
+      if (mainFuse.selectMode) {
+        items.push(
+          menuAction('exit-select', t('fuseExitSelectModeBtn'), () => mainFuse.exitSelectMode(), Close, { hasDivider: true }),
+        );
+      }
+      if (!items.length) return;
+      e.preventDefault();
+      setMainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
+    },
+    [actions, canTalk, commitQuote, jumpToPostInMain, mainFuse, scrollContainerRef, t, thread.id],
+  );
+
+  const fuseChainFromPost = useCallback((seq: number) => {
+    const chain = computeFusibleReplyChain(seq, streamDataRef.current);
+    if (chain.length < 2) return;
+    void mainFuse.startFuseForSeqs(chain);
+  }, [mainFuse]);
+
   const sharedTurnHandlers = useMemo(() => {
     const common = {
       openChain: (seq: number) => {
@@ -1248,19 +1494,19 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         if (closeChain) actions.setThreadFocusSeq(null);
       },
       quote: (post: ThreadPostItem, displayBody: string, closeChain: boolean) => commitQuote(post, displayBody, undefined, closeChain),
+      contextMenu: openContextMenuForPost,
+      selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => mainFuse.handleTurnClick(seq, e),
+      toggleSelectSeq: (seq: number, shiftKey: boolean) => mainFuse.toggleSeq(seq, { shiftKey }),
+      fuseChainFromPost,
     };
     return {
       main: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) turnRefs.current.set(seq, el); else turnRefs.current.delete(seq); } },
       chain: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) popupTurnRefs.current.set(seq, el); else popupTurnRefs.current.delete(seq); } },
     };
-  }, [actions, canTalk, commitQuote, jumpToPostInMain, scrollContainerRef, thread.id]);
+  }, [actions, canTalk, commitQuote, fuseChainFromPost, jumpToPostInMain, mainFuse, openContextMenuForPost, scrollContainerRef, thread.id]);
 
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
   const firstEntrySeq = streamData.posts[0]?.seq ?? 1;
-  const activeFuseDrafts = useMemo(
-    () => (thread.fuseDrafts ?? []).filter((d) => d.status === 'drafting' || d.status === 'reviewing'),
-    [thread.fuseDrafts],
-  );
   return (
     <div
       ref={(el) => {
@@ -1274,6 +1520,18 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         <div className="cb-activity-bar">
           <h2 className="cb-activity-heading">{t('activityHeading')}</h2>
           <div className="cb-activity-controls">
+            {canTalk && streamData.posts.length >= 2 && (
+              <Button
+                kind={mainFuse.selectMode ? 'tertiary' : 'ghost'}
+                size="sm"
+                renderIcon={ListChecked}
+                aria-pressed={mainFuse.selectMode}
+                data-testid="enter-fuse-select-btn"
+                onClick={() => (mainFuse.selectMode ? mainFuse.exitSelectMode() : mainFuse.enterSelectMode())}
+              >
+                {t('fuseSelectModeBtn')}
+              </Button>
+            )}
             <Button
               kind={includeFolded ? 'tertiary' : 'ghost'}
               size="sm"
@@ -1310,37 +1568,19 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         <ReplyChain
           key={threadFocusSeq}
           thread={thread}
+          threadFocusSeq={threadFocusSeq!}
+          localSite={localSite}
+          timelineFilter={timelineFilter}
           canTalk={canTalk}
           popupChainEntries={popupChainEntries}
-          postsBySeq={streamData.postsBySeq}
+          streamData={streamData}
           activeFuseDrafts={activeFuseDrafts}
+          baseHandlers={sharedTurnHandlers.chain}
           onLocate={() => {
             actions.setThreadFocusSeq(null);
             if (threadFocusSeq) jumpToPostInMain(threadFocusSeq);
           }}
-        >
-          {popupChainEntries.map((entry, idx) => {
-            const { post, extracted } = entry;
-            const prev = idx > 0 ? popupChainEntries[idx - 1]! : null;
-            const next = idx + 1 < popupChainEntries.length ? popupChainEntries[idx + 1]! : null;
-            const omittedCount = prev ? Math.max(0, entry.index - prev.index - 1) : 0;
-            const isPopupAdjReply = prev !== null && omittedCount === 0 && extracted.stackedQuotes.length === 0 && post.inReplyTo === prev.post.seq;
-            const isContinuousSame = isPopupAdjReply && prev !== null && prev.post.author === post.author && prev.holds.length === 0 && prev.runs.length === 0;
-            const hasPopupAdjBelow = next !== null && Math.max(0, next.index - entry.index - 1) === 0 && next.extracted.stackedQuotes.length === 0 && next.post.inReplyTo === post.seq && next.post.author !== post.author;
-            const popupQuoteRows: PostReferenceRow[] = extracted.stackedQuotes.map((q) => ({
-              seq: q.seq, author: streamData.postsBySeq.get(q.seq)?.author ?? q.author, snippet: q.excerpt,
-              isExplicitQuote: true, isOriginCollapsed: !popupChainEntries.some((ce) => ce.post.seq === q.seq),
-            }));
-            const turnClass = ['dl-turn', post.seq === threadFocusSeq ? 'is-focus' : '', isPopupAdjReply ? 'is-adj-reply' : '', hasPopupAdjBelow ? 'has-adj-reply-below' : '', isContinuousSame ? 'is-same-speaker' : ''].filter(Boolean).join(' ');
-            return (
-              <TimelineTurn
-                key={`chain-${post.id}`} mode="chain" threadId={thread.id} localSite={localSite} entry={turnContent(entry, false)} referenceRows={popupQuoteRows}
-                timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isContinuousSame}
-                isAdjacentReply={isPopupAdjReply} showDownstreamRefs={false} chainCount={0} omittedCount={omittedCount} handlers={sharedTurnHandlers.chain}
-              />
-            );
-          })}
-        </ReplyChain>
+        />
       ) : (
         <>
           {pendingHolds.length > 0 && (
@@ -1366,7 +1606,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                 size="sm"
                 data-testid="fuse-resume-btn"
                 onClick={() => {
-                  setActiveFuseDraftId(activeFuseDrafts[0]!.id);
+                  mainFuse.setActiveFuseDraftId(activeFuseDrafts[0]!.id);
                 }}
               >
                 {t('fuseResumeBtn')}
@@ -1374,7 +1614,39 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             </div>
           )}
 
-          <div key="main-stream" className="dl-stream">
+          {mainFuse.selectMode && (
+            <FuseSelectBar
+              selectedSeqs={mainFuse.selectedSeqs}
+              valid={mainFuse.validation.valid}
+              skippedOffBranch={mainFuse.skippedOffBranch}
+              singleChainSuggestion={mainFuse.singleChainSuggestion}
+              bestSubset={mainFuse.bestSubset}
+              busy={mainFuse.fuseBusy}
+              onSelectSeqs={mainFuse.selectSeqs}
+              onClear={mainFuse.clearSelection}
+              onExit={mainFuse.exitSelectMode}
+              onCompact={() => void mainFuse.startFuseForSeqs(mainFuse.selectedSeqs)}
+            />
+          )}
+
+          {mainFuse.fuseError && (
+            <div className="cb-timeline-fuse-error" data-testid="fuse-timeline-error">
+              <InlineNotification
+                kind="error"
+                lowContrast
+                title={t('fuseErrorTitle')}
+                subtitle={mainFuse.fuseError}
+                onCloseButtonClick={() => mainFuse.setFuseError(null)}
+              />
+            </div>
+          )}
+
+          <div
+            key="main-stream"
+            ref={mainStreamRef}
+            className={`dl-stream${mainFuse.selectMode ? ' is-fuse-select-mode' : ''}`}
+            onPointerDown={mainFuse.selectMode ? mainFuse.handleStreamPointerDown : undefined}
+          >
             {timelineFilter === 'all' && streamData.leadingEvents.length > 0 && (
               <div className="cb-activity-stack">{streamData.leadingEvents.map((ev) => <EventRow key={ev.id} item={ev} />)}</div>
             )}
@@ -1419,12 +1691,26 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                 post.mentions.includes(viewer) ? 'is-mention' : '', flashingSeq === post.seq ? 'is-target-flash' : '',
               ].filter(Boolean).join(' ');
 
+              const isFuseSelected = selectedMainSeqSet.has(post.seq);
+              const fuseCompatibility: FuseCompatibility = !mainFuse.selectMode
+                ? 'none'
+                : post.fusedIntoSeq != null
+                  ? 'ineligible'
+                  : isFuseSelected || isPostCompatibleWithFuseSelection(post.seq, mainFuse.selectedSeqs, streamData.postsBySeq)
+                    ? 'compatible'
+                    : 'incompatible';
               const turnNode = (
                 <TimelineTurn
                   key={unit.key} mode="main" threadId={thread.id} localSite={localSite} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
                   timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
                   isAdjacentReply={isAdjacentReply} showDownstreamRefs={hasDownstream}
-                  chainCount={chainCount} omittedCount={0} handlers={sharedTurnHandlers.main}
+                  chainCount={chainCount} omittedCount={0}
+                  selectMode={mainFuse.selectMode}
+                  showSelectCheckbox={mainFuse.selectMode && canTalk}
+                  isFuseSelected={isFuseSelected}
+                  fuseCompatibility={fuseCompatibility}
+                  fusibleChainCount={fusibleChainLengths.get(post.seq) ?? 0}
+                  handlers={sharedTurnHandlers.main}
                 />
               );
 
@@ -1506,8 +1792,36 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         </>
       )}
 
-      {!isChainOpen && activeFuseDraftId && (
-        <DraftReview thread={thread} drafts={activeFuseDrafts} id={activeFuseDraftId} onClose={() => setActiveFuseDraftId(null)} />
+      {!isChainOpen && mainFuse.activeFuseDraftId && (
+        <DraftReview
+          thread={thread}
+          drafts={activeFuseDrafts}
+          id={mainFuse.activeFuseDraftId}
+          onClose={() => mainFuse.setActiveFuseDraftId(null)}
+          onCommitted={() => mainFuse.exitSelectMode()}
+        />
+      )}
+
+      {!isChainOpen && mainFuse.dragRect && (
+        <div
+          className="cb-fuse-marquee"
+          data-testid="fuse-drag-marquee"
+          style={{
+            left: `${mainFuse.dragRect.left}px`,
+            top: `${mainFuse.dragRect.top}px`,
+            width: `${mainFuse.dragRect.width}px`,
+            height: `${mainFuse.dragRect.height}px`,
+          }}
+        />
+      )}
+
+      {!isChainOpen && (
+        <FloatingContextMenu
+          position={mainContextMenu?.position ?? null}
+          actions={mainContextMenu?.actions ?? []}
+          ariaLabel={t('fusePostMenuAria')}
+          onClose={() => setMainContextMenu(null)}
+        />
       )}
 
       {selectionQuote && (
@@ -1530,137 +1844,297 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   );
 }
 
-function ReplyChain({ thread, canTalk, popupChainEntries, postsBySeq, activeFuseDrafts, onLocate, children }: {
+function ReplyChain({
+  thread, threadFocusSeq, localSite, timelineFilter, canTalk, popupChainEntries,
+  streamData, activeFuseDrafts, baseHandlers, onLocate,
+}: {
   thread: Thread;
+  threadFocusSeq: number;
+  localSite: string | null;
+  timelineFilter: TimelineFilter;
   canTalk: boolean;
   popupChainEntries: StreamPostEntry[];
-  postsBySeq: PostLookup;
+  streamData: ThreadStreamData;
   activeFuseDrafts: ThreadFuseDraft[];
+  baseHandlers: TimelineTurnHandlers;
   onLocate: () => void;
-  children: ReactNode;
 }) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
-  const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
-  const [fuseBusy, setFuseBusy] = useState(false);
-  const [fuseError, setFuseError] = useState<string | null>(null);
-  const [selectedFuseSeqs, setSelectedFuseSeqs] = useState<number[]>([]);
+  const chainStreamRef = useRef<HTMLDivElement | null>(null);
+  const [chainContextMenu, setChainContextMenu] = useState<PostContextMenuState | null>(null);
   const chainFirstSeq = popupChainEntries[0]!.post.seq;
   const chainTipSeq = popupChainEntries[popupChainEntries.length - 1]!.post.seq;
   const chainParticipants = Array.from(new Set(popupChainEntries.map((e) => e.post.author)));
+  const availableChainSeqs = useMemo(
+    () => popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((e) => e.post.seq),
+    [popupChainEntries],
+  );
 
-  const handleFuseChain = useCallback(async () => {
-    if (!canTalk || fuseBusy || popupChainEntries.length < 2) return;
-    const available = popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((e) => e.post.seq);
-    const candidateSeqs = selectedFuseSeqs.length ? available.filter((seq) => selectedFuseSeqs.includes(seq)) : available;
-    const check = isValidFuseReplyChain(candidateSeqs, postsBySeq);
-    if (!check.valid) {
-      setFuseError(t('fuseChainInvalidHint'));
+  const chainFuse = useFuseSelection({
+    thread,
+    canTalk,
+    streamData,
+    availableSeqs: availableChainSeqs,
+    activeFuseDrafts,
+    streamRef: chainStreamRef,
+    contextMenuOpen: chainContextMenu !== null,
+  });
+  const selectedChainSeqSet = useMemo(() => new Set(chainFuse.selectedSeqs), [chainFuse.selectedSeqs]);
+
+  const handleFuseChain = useCallback(() => {
+    if (!canTalk || chainFuse.fuseBusy || popupChainEntries.length < 2) return;
+    if (chainFuse.selectedSeqs.length > 0) {
+      void chainFuse.startFuseForSeqs(chainFuse.selectedSeqs);
       return;
     }
-    const sourceSeqs = check.orderedSeqs;
-    const matching = activeFuseDrafts.find(
-      (d) => d.sourceSeqs.length === sourceSeqs.length && d.sourceSeqs.every((s, idx) => s === sourceSeqs[idx]),
-    );
-    if (matching) {
-      setActiveFuseDraftId(matching.id);
+    const allCheck = isValidFuseReplyChain(availableChainSeqs, streamData.postsBySeq);
+    if (allCheck.valid) {
+      void chainFuse.startFuseForSeqs(allCheck.orderedSeqs);
       return;
     }
-    setFuseBusy(true);
-    setFuseError(null);
-    const res = await actions.createFuseDraft(thread.id, { sourceSeqs });
-    setFuseBusy(false);
-    if (res.draft) {
-      setActiveFuseDraftId(res.draft.id);
-    } else if (res.error) {
-      setFuseError(res.error);
+    const focusChain = computeFusibleReplyChain(threadFocusSeq, streamData);
+    if (focusChain.length >= 2) {
+      void chainFuse.startFuseForSeqs(focusChain);
+      return;
     }
-  }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, selectedFuseSeqs, postsBySeq, t, thread.id]);
+    chainFuse.enterSelectMode();
+    chainFuse.setFuseError(t('fuseForkChainHint'));
+  }, [availableChainSeqs, canTalk, chainFuse, popupChainEntries.length, streamData, t, threadFocusSeq]);
+
+  const openChainContextMenu = useCallback(
+    (
+      post: ThreadPostItem,
+      displayBody: string,
+      _chainCount: number,
+      _isChain: boolean,
+      e: ReactMouseEvent<HTMLElement>,
+    ) => {
+      if (shouldAllowNativeContextMenu(e)) return;
+      const items: ContextMenuAction[] = [];
+      if (canTalk) {
+        items.push(
+          menuAction('select-fuse', t('fuseContextSelect'), () => chainFuse.enterSelectMode(post.seq), ListChecked),
+        );
+        if (post.fusedIntoSeq == null) {
+          const chain = computeFusibleReplyChain(post.seq, streamData);
+          if (chain.length >= 2) {
+            items.push(
+              menuAction(
+                'fuse-chain',
+                t('fuseContextFuseChain', { count: chain.length }),
+                () => void chainFuse.startFuseForSeqs(chain),
+                Layers,
+              ),
+            );
+          }
+        }
+        if (chainFuse.selectMode && chainFuse.validation.valid) {
+          items.push(
+            menuAction(
+              'compact-selected',
+              t('fuseContextEnterCompact', { count: chainFuse.selectedSeqs.length }),
+              () => void chainFuse.startFuseForSeqs(chainFuse.selectedSeqs),
+              Layers,
+            ),
+          );
+        }
+        items.push(
+          menuAction(
+            'reply',
+            t('reply'),
+            () => {
+              actions.setReplyTarget(thread.id, { seq: post.seq, author: post.author });
+              actions.setThreadFocusSeq(null);
+            },
+            Reply,
+            { hasDivider: true },
+          ),
+          menuAction(
+            'quote',
+            t('quoteReply'),
+            () => baseHandlers.quote(post, displayBody, true),
+            Quotes,
+          ),
+        );
+      }
+      if (chainFuse.selectMode) {
+        items.push(
+          menuAction('exit-select', t('fuseExitSelectModeBtn'), () => chainFuse.exitSelectMode(), Close, { hasDivider: true }),
+        );
+      }
+      if (!items.length) return;
+      e.preventDefault();
+      setChainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
+    },
+    [actions, baseHandlers, canTalk, chainFuse, streamData, t, thread.id],
+  );
+
+  const chainTurnHandlers = useMemo<TimelineTurnHandlers>(
+    () => ({
+      ...baseHandlers,
+      contextMenu: openChainContextMenu,
+      selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => chainFuse.handleTurnClick(seq, e),
+      toggleSelectSeq: (seq: number, shiftKey: boolean) => chainFuse.toggleSeq(seq, { shiftKey, enterMode: true }),
+      fuseChainFromPost: (seq: number) => {
+        const chain = computeFusibleReplyChain(seq, streamData);
+        if (chain.length >= 2) void chainFuse.startFuseForSeqs(chain);
+      },
+    }),
+    [baseHandlers, chainFuse, openChainContextMenu, streamData],
+  );
 
   return (
     <>
-      <div className="cb-activity-bar">
-        <div className="cb-chain-bar-title">
-          <Branch size={16} aria-hidden="true" />
-          <h2 className="cb-activity-heading">{t('popupChainTitle')}</h2>
-          <span className="cb-chain-thread-context" title={thread.title}>
-            <span className="cb-chain-thread-iid mono">#{thread.iid}</span>
-            <span className="cb-chain-thread-title">{thread.title}</span>
-          </span>
-          <span className="cb-chain-range mono">{t('popupChainTurnsRange', { count: popupChainEntries.length, start: chainFirstSeq, end: chainTipSeq })}</span>
-          <span className="avatar-stack">{chainParticipants.slice(0, 5).map((addr) => <Avatar key={addr} address={addr} size="xs" disablePopover />)}</span>
-        </div>
-        <div className="cb-activity-controls">
-          {canTalk && popupChainEntries.length >= 2 && (
-            <Button
-              kind="tertiary"
-              size="sm"
-              renderIcon={Layers}
-              disabled={fuseBusy}
-              data-testid="fuse-chain-btn"
-              onClick={() => void handleFuseChain()}
-            >
-              {t('fuseChainBtn')}
+      <div className="cb-chain-sticky-head">
+        <div className="cb-activity-bar">
+          <div className="cb-chain-bar-title">
+            <Branch size={16} aria-hidden="true" />
+            <h2 className="cb-activity-heading">{t('popupChainTitle')}</h2>
+            <span className="cb-chain-thread-context" title={thread.title}>
+              <span className="cb-chain-thread-iid mono">#{thread.iid}</span>
+              <span className="cb-chain-thread-title">{thread.title}</span>
+            </span>
+            <span className="cb-chain-range mono">{t('popupChainTurnsRange', { count: popupChainEntries.length, start: chainFirstSeq, end: chainTipSeq })}</span>
+            <span className="avatar-stack">{chainParticipants.slice(0, 5).map((addr) => <Avatar key={addr} address={addr} size="xs" disablePopover />)}</span>
+          </div>
+          <div className="cb-activity-controls">
+            {canTalk && popupChainEntries.length >= 2 && (
+              <Button
+                kind="tertiary"
+                size="sm"
+                renderIcon={Layers}
+                disabled={chainFuse.fuseBusy}
+                data-testid="fuse-chain-btn"
+                onClick={handleFuseChain}
+              >
+                {t('fuseChainBtn')}
+              </Button>
+            )}
+            <Button kind="ghost" size="sm" renderIcon={Launch} onClick={onLocate}>
+              {t('popupLocateInMain')}
             </Button>
-          )}
-          <Button kind="ghost" size="sm" renderIcon={Launch} onClick={onLocate}>
-            {t('popupLocateInMain')}
-          </Button>
+          </div>
         </div>
+        {chainFuse.selectMode && (
+          <FuseSelectBar
+            selectedSeqs={chainFuse.selectedSeqs}
+            valid={chainFuse.validation.valid}
+            skippedOffBranch={chainFuse.skippedOffBranch}
+            singleChainSuggestion={chainFuse.singleChainSuggestion}
+            bestSubset={chainFuse.bestSubset}
+            busy={chainFuse.fuseBusy}
+            onSelectSeqs={chainFuse.selectSeqs}
+            onClear={chainFuse.clearSelection}
+            onExit={chainFuse.exitSelectMode}
+            onCompact={() => void chainFuse.startFuseForSeqs(chainFuse.selectedSeqs)}
+          />
+        )}
       </div>
-      {fuseError && (
+      {chainFuse.fuseError && (
         <div className="cb-timeline-fuse-error" data-testid="fuse-timeline-error">
           <InlineNotification
             kind="error"
             lowContrast
             title={t('fuseErrorTitle')}
-            subtitle={fuseError}
-            onCloseButtonClick={() => setFuseError(null)}
+            subtitle={chainFuse.fuseError}
+            onCloseButtonClick={() => chainFuse.setFuseError(null)}
           />
         </div>
       )}
 
-      <div className="dl-stream is-central-chain">
-        {canTalk && (
-          <div className="cb-fused-bar" data-testid="fuse-chain-selector">
-            {popupChainEntries.filter((e) => e.post.fusedIntoSeq == null).map((entry) => {
-              const selected = selectedFuseSeqs.includes(entry.post.seq);
-              return (
-                <Button
-                  key={`sel-${entry.post.seq}`}
-                  kind={selected ? 'primary' : 'ghost'}
-                  size="sm"
-                  aria-pressed={selected}
-                  data-testid={`fuse-select-seq-${entry.post.seq}`}
-                  onClick={() => {
-                    setFuseError(null);
-                    setSelectedFuseSeqs((prev) =>
-                      prev.includes(entry.post.seq)
-                        ? prev.filter((s) => s !== entry.post.seq)
-                        : [...prev, entry.post.seq].sort((a, b) => a - b),
-                    );
-                  }}
-                >
-                  #{entry.post.seq}
-                </Button>
-              );
-            })}
-          </div>
-        )}
-        {children}
+      <div
+        ref={chainStreamRef}
+        className={`dl-stream is-central-chain${chainFuse.selectMode ? ' is-fuse-select-mode' : ''}`}
+        onPointerDown={chainFuse.selectMode ? chainFuse.handleStreamPointerDown : undefined}
+      >
+        {popupChainEntries.map((entry, idx) => {
+          const { post, extracted } = entry;
+          const prev = idx > 0 ? popupChainEntries[idx - 1]! : null;
+          const next = idx + 1 < popupChainEntries.length ? popupChainEntries[idx + 1]! : null;
+          const omittedCount = prev ? Math.max(0, entry.index - prev.index - 1) : 0;
+          const isPopupAdjReply = prev !== null && omittedCount === 0 && extracted.stackedQuotes.length === 0 && post.inReplyTo === prev.post.seq;
+          const isContinuousSame = isPopupAdjReply && prev !== null && prev.post.author === post.author && prev.holds.length === 0 && prev.runs.length === 0;
+          const hasPopupAdjBelow = next !== null && Math.max(0, next.index - entry.index - 1) === 0 && next.extracted.stackedQuotes.length === 0 && next.post.inReplyTo === post.seq && next.post.author !== post.author;
+          const popupQuoteRows: PostReferenceRow[] = extracted.stackedQuotes.map((q) => ({
+            seq: q.seq, author: streamData.postsBySeq.get(q.seq)?.author ?? q.author, snippet: q.excerpt,
+            isExplicitQuote: true, isOriginCollapsed: !popupChainEntries.some((ce) => ce.post.seq === q.seq),
+          }));
+          const turnClass = ['dl-turn', post.seq === threadFocusSeq ? 'is-focus' : '', isPopupAdjReply ? 'is-adj-reply' : '', hasPopupAdjBelow ? 'has-adj-reply-below' : '', isContinuousSame ? 'is-same-speaker' : ''].filter(Boolean).join(' ');
+          const isFuseSelected = selectedChainSeqSet.has(post.seq);
+          const fuseCompatibility: FuseCompatibility = post.fusedIntoSeq != null
+            ? 'ineligible'
+            : !chainFuse.selectMode
+              ? 'none'
+              : isFuseSelected || isPostCompatibleWithFuseSelection(post.seq, chainFuse.selectedSeqs, streamData.postsBySeq)
+                ? 'compatible'
+                : 'incompatible';
+          return (
+            <TimelineTurn
+              key={`chain-${post.id}`}
+              mode="chain"
+              threadId={thread.id}
+              localSite={localSite}
+              entry={turnContent(entry, false)}
+              referenceRows={popupQuoteRows}
+              timelineFilter={timelineFilter}
+              canTalk={canTalk}
+              turnClass={turnClass}
+              isSameSpeaker={isContinuousSame}
+              isAdjacentReply={isPopupAdjReply}
+              showDownstreamRefs={false}
+              chainCount={0}
+              omittedCount={omittedCount}
+              selectMode={chainFuse.selectMode}
+              showSelectCheckbox={canTalk && post.fusedIntoSeq == null}
+              isFuseSelected={isFuseSelected}
+              fuseCompatibility={fuseCompatibility}
+              fusibleChainCount={0}
+              handlers={chainTurnHandlers}
+            />
+          );
+        })}
       </div>
-      {activeFuseDraftId && (
-        <DraftReview thread={thread} drafts={activeFuseDrafts} id={activeFuseDraftId} onClose={() => setActiveFuseDraftId(null)} />
+
+      {chainFuse.dragRect && (
+        <div
+          className="cb-fuse-marquee"
+          data-testid="fuse-drag-marquee"
+          style={{
+            left: `${chainFuse.dragRect.left}px`,
+            top: `${chainFuse.dragRect.top}px`,
+            width: `${chainFuse.dragRect.width}px`,
+            height: `${chainFuse.dragRect.height}px`,
+          }}
+        />
+      )}
+
+      <FloatingContextMenu
+        position={chainContextMenu?.position ?? null}
+        actions={chainContextMenu?.actions ?? []}
+        ariaLabel={t('fusePostMenuAria')}
+        onClose={() => setChainContextMenu(null)}
+      />
+
+      {chainFuse.activeFuseDraftId && (
+        <DraftReview
+          thread={thread}
+          drafts={activeFuseDrafts}
+          id={chainFuse.activeFuseDraftId}
+          onClose={() => chainFuse.setActiveFuseDraftId(null)}
+          onCommitted={() => chainFuse.exitSelectMode()}
+        />
       )}
     </>
   );
 }
 
-function DraftReview({ thread, drafts, id, onClose }: {
+function DraftReview({ thread, drafts, id, onClose, onCommitted }: {
   thread: Thread;
   drafts: ThreadFuseDraft[];
   id: string;
   onClose: () => void;
+  onCommitted?: () => void;
 }) {
   const actions = useStudioActions();
   const draft = drafts.find((item) => item.id === id);
@@ -1672,6 +2146,7 @@ function DraftReview({ thread, drafts, id, onClose }: {
       draft={draft}
       onClose={onClose}
       onCommitted={() => {
+        onCommitted?.();
         onClose();
         actions.setThreadFocusSeq(null);
       }}

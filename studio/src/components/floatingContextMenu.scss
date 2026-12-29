@@ -1,0 +1,61 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+// Shared Floating Right-Click Context Menu (Carbon tokens only)
+.cb-context-menu {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  z-index: 9500;
+  min-width: 12.5rem;
+  max-width: 18rem;
+  padding: $spacing-01 0;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-02);
+  box-shadow: var(--cds-shadow);
+}
+
+.cb-context-menu-divider {
+  height: 1px;
+  margin: $spacing-01 0;
+  background: var(--cds-border-subtle-02);
+}
+
+.cb-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  width: 100%;
+  min-height: 2rem;
+  padding: $spacing-02 $spacing-04;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-primary);
+  @include type.type-style('body-compact-01');
+  text-align: left;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--cds-focus);
+    outline-offset: -2px;
+  }
+
+  &:hover:not(:disabled),
+  &:focus-visible:not(:disabled) {
+    background: var(--cds-layer-hover-02);
+  }
+
+  &:disabled {
+    color: var(--cds-text-disabled);
+    cursor: not-allowed;
+  }
+
+  &.is-danger {
+    color: var(--cds-support-error);
+
+    &:hover:not(:disabled) {
+      background: var(--cds-button-danger-primary);
+      color: var(--cds-text-on-color);
+    }
+  }
+}
