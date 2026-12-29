@@ -115,11 +115,13 @@ EOF
         args = ("agent", "spawn", "--harness", worker["address"], "--model", model["id"], "--effort", "high",
                 "--permission", "workspace-write", "--name", name, "--reason", "Independent review",
                 "--idempotency-key", f"review-{nonce}", "--json")
-        if not idle:
-            args += (f"[REMOTE_TASK:{nonce}]",)
         first = agent_command(*args)
         retry = agent_command(*args)
-        return f"Review requests {first['id']} {retry['id']} {retry['status']}"
+        if first["id"] != retry["id"] or retry["status"] != "reserved":
+            raise ValueError(f"Unexpected reservation retry result: {first} vs {retry}")
+        if idle:
+            return f"Reserved {first['id']} {retry['id']} {retry['status']} {first['address']}"
+        return f"{first['handle']} [REMOTE_TASK:{nonce}] (reservation {first['id']} {retry['id']} {retry['status']})"
 
     def run_turn(thread_id, turn_id, prompt_text, params):
         send({
@@ -956,23 +958,20 @@ pkgs.testers.runNixOSTest {
         detail = api(siteA, "GET", f"/fed/v1/threads/{remote_tid}")[1]
         return [p["address"] for p in detail["participants"]]
 
-    def pending_review(name, mode="task"):
+    def pending_review(name):
         remote_tid = create_thread(siteA, f"Review by {name}")["id"]
         coordinator = agent(siteA, remote_tid, f"ask-{name}", work)
         nonce = uuid.uuid4().hex
-        task = f"[REMOTE_TASK:{nonce}]" if mode == "task" else ""
-        ask = post(siteA, remote_tid, f"@{coordinator} [REQUEST_REVIEW:{name}:{nonce}:{mode}]")
+        ask = post(siteA, remote_tid, f"@{coordinator} [REQUEST_REVIEW:{name}:{nonce}:task]")
         ack = wait_for_reply(siteA, remote_tid, coordinator, ask["seq"])
         home_holds = [h for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1]
                       if h["thread"]["thread_id"] == remote_tid and h.get("resourceKind") == "spawn"]
         assert len(home_holds) == 1, (home_holds, ack)
         pending = home_holds[0]
         assert not evidence(siteA, nonce) and not evidence(siteB, nonce)
-        return pending, nonce, ack
+        return pending, remote_tid, coordinator, nonce, ack
 
-    pending, nonce, ack = pending_review("remote-reviewer")
-    remote_tid = pending["thread"]["thread_id"]
-    coordinator = pending["requesterAddress"]
+    pending, remote_tid, coordinator, nonce, ack = pending_review("remote-reviewer")
     reviewer = pending["targetAddress"]
     seq = pending["triggerPostSeq"]
     api(siteA, "POST", f"/fed/v1/gate/holds/{pending['id']}/decision", {
@@ -1009,26 +1008,43 @@ pkgs.testers.runNixOSTest {
     assert runs[0]["status"] == "completed" and runs[0]["publicationStatus"] == "committed", runs
     assert runs[0]["producedPostSeq"] == result["seq"] and result["sourceWakeId"] == runs[0]["wakeId"], runs
 
-    print("=== Scene 4c: Rejection and idle enrollment do not dispatch work ===")
-    for name, mode in [("declined", "task"), ("standby", "idle")]:
-        request_card, token, _, path = pending_review(name, mode)
-        tid, owner = request_card["threadId"], request_card["requesterAddress"]
-        before = thread_posts(siteA, tid)
-        if mode == "task":
-            reject = {"decision": "reject", "decisionNote": "No review needed"}
-            denied = api(siteA, "POST", path, reject)[1]
-            assert denied["status"] == "rejected" and denied["decisionNote"] == reject["decisionNote"], denied
-            assert denied["spawnedAgentAddress"] is None and denied["initialPostSeq"] is None, denied
-            assert sorted(roster(tid)) == sorted([alice, owner])
-        else:
-            idle = api(siteA, "POST", path, approve)[1]
-            assert idle["status"] == "approved" and idle["initialPostSeq"] is None, idle
-            standby = idle["spawnedAgentAddress"]
-            assert standby.startswith("standby@site-b~") and sorted(roster(tid)) == sorted([alice, owner, standby])
-        assert thread_posts(siteA, tid) == before
-        assert [r["agent"] for r in thread_runs(siteA, tid)] == [owner]
-        assert not evidence(siteB, token)
-        assert not any(h["thread"]["thread_id"] == tid for h in api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+    print("=== Scene 4c: Rejection and idle reservation do not dispatch work ===")
+    declined_hold, tid, owner, token, _ = pending_review("declined")
+    declined = declined_hold["targetAddress"]
+    before = thread_posts(siteA, tid)
+    denied = api(siteA, "POST", f"/fed/v1/gate/holds/{declined_hold['id']}/decision", {
+        "action": "reject",
+        "wakeId": declined_hold["wakeId"],
+        "permissionCeiling": declined_hold["permissionCeiling"],
+        "authorizedInputHash": declined_hold["authorizedInputHash"],
+        "reason": "No review needed",
+    })[1]
+    assert denied["status"] == "rejected", denied
+    assert sorted(roster(tid)) == sorted([alice, owner]), roster(tid)
+    assert thread_posts(siteA, tid) == before
+    declined_runs = thread_runs(siteA, tid)
+    assert {r["agent"] for r in declined_runs} == {owner, declined}, declined_runs
+    assert [r["status"] for r in declined_runs if r["agent"] == declined] == ["cancelled"], declined_runs
+    assert not evidence(siteB, token)
+    assert not any(h["thread"]["thread_id"] == tid for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1])
+    assert not any(h["thread"]["thread_id"] == tid for h in api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+
+    idle_tid = create_thread(siteA, "Review by standby")["id"]
+    idle_owner = agent(siteA, idle_tid, "ask-standby", work)
+    idle_token = uuid.uuid4().hex
+    idle_ask = post(siteA, idle_tid, f"@{idle_owner} [REQUEST_REVIEW:standby:{idle_token}:idle]")
+    idle_ack = wait_for_reply(siteA, idle_tid, idle_owner, idle_ask["seq"])
+    assert " reserved standby@site-b~" in idle_ack["body"], idle_ack
+    idle_detail = api(siteA, "GET", f"/fed/v1/threads/{idle_tid}")[1]
+    reserved_parts = [p for p in idle_detail["participants"] if p.get("reserved")]
+    active_parts = [p["address"] for p in idle_detail["participants"] if not p.get("reserved")]
+    assert len(reserved_parts) == 1 and reserved_parts[0]["address"].startswith("standby@site-b~"), reserved_parts
+    assert reserved_parts[0]["reservationStatus"] == "reserved", reserved_parts
+    assert sorted(active_parts) == sorted([alice, idle_owner]), active_parts
+    assert [r["agent"] for r in thread_runs(siteA, idle_tid)] == [idle_owner]
+    assert not evidence(siteB, idle_token)
+    assert not any(h["thread"]["thread_id"] == idle_tid for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1])
+    assert not any(h["thread"]["thread_id"] == idle_tid for h in api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
 
     print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()

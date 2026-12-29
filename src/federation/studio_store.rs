@@ -1805,6 +1805,7 @@ impl FederationEngine {
         }
 
         let mut suppressed_by_hop_limit = false;
+        let mut scheduled_wakes: Vec<(Uuid, String, Address)> = Vec::new();
         // Lazily materialize or hold unmaterialized reservations triggered by this post.
         let author_is_human_admin: bool = {
             let role_row = sqlx::query(
@@ -1991,6 +1992,7 @@ impl FederationEngine {
                         "produced_post_seq": null,
                     }),
                 });
+                scheduled_wakes.push((wid, String::new(), res.address.clone()));
                 continue;
             }
 
@@ -2133,9 +2135,9 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
             }
+            scheduled_wakes.push((wid, String::new(), res.address.clone()));
         }
 
-        let mut scheduled_wakes: Vec<(Uuid, String, Address)> = Vec::new();
         for (mid, target_addr) in wake_targets.into_values() {
             if hop_depth >= self.config.max_agent_hop_depth {
                 suppressed_by_hop_limit = true;
@@ -2271,7 +2273,10 @@ impl FederationEngine {
             .bind(&thread.thread_id)
             .execute(&mut *tx)
             .await?;
-            if target_addr.site != self.site_id() {
+            // Only dispatch remote `/threads/wake` for already-materialized memberships;
+            // unmaterialized reservation wakes (`mid.is_empty()`) are dispatched once
+            // provisioning or execution-gate release creates their membership.
+            if !mid.is_empty() && target_addr.site != self.site_id() {
                 let op = ThreadOpPayload {
                     version: PROTOCOL_VERSION,
                     operation_id: new_uuid_v4(),

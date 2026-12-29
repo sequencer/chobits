@@ -50,7 +50,18 @@ const SANDBOX_MODES: readonly [AgentPermission, keyof (typeof SHELL_MESSAGES)['e
 
 const stop = (fn?: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn?.(); };
 
-export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
+interface SpawnOverrides {
+  name?: string;
+  model?: string;
+  effort?: string;
+  perm?: AgentPermission | string;
+}
+
+export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard(props: ExecutionGateHoldCardProps) {
+  return <ExecutionGateHoldCardInner key={`${props.hold.id}:${props.hold.status}`} {...props} />;
+});
+
+function ExecutionGateHoldCardInner({
   hold, canDecide, variant = 'thread', thread,
 }: ExecutionGateHoldCardProps) {
   const uid = useId();
@@ -82,25 +93,25 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'release' | 'reject' | null>(null);
   const [grantPolicy, setGrantPolicy] = useState<'' | ResourceSharePolicy>('');
-  const [overrideName, setOverrideName] = useState(spawnCfg?.requestedName ?? '');
-  const [overrideModel, setOverrideModel] = useState(spawnCfg?.model ?? '');
-  const [overrideEffort, setOverrideEffort] = useState(spawnCfg?.reasoningEffort ?? '');
-  const [overridePerm, setOverridePerm] = useState(spawnCfg?.sandboxMode ?? hold.permissionCeiling);
+  const [overrides, setOverrides] = useState<SpawnOverrides>({});
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<RelatedHoldWarningDetails | null>(null);
   const [pendingDecision, setPendingDecision] = useState<{ action: 'release' | 'reject'; grantPolicy?: ResourceSharePolicy } | null>(null);
 
-  const resetDecisionUi = () => {
-    setConfirmAction(null); setCustomizeOpen(false); setGrantPolicy('');
-    setPendingConflict(null); setPendingDecision(null);
-    setOverrideName(spawnCfg?.requestedName ?? '');
-    setOverrideModel(spawnCfg?.model ?? '');
-    setOverrideEffort(spawnCfg?.reasoningEffort ?? '');
-    setOverridePerm(spawnCfg?.sandboxMode ?? hold.permissionCeiling);
-  };
+  const overrideName = overrides.name ?? spawnCfg?.requestedName ?? '';
+  const overrideModel = overrides.model ?? spawnCfg?.model ?? '';
+  const overrideEffort = overrides.effort ?? spawnCfg?.reasoningEffort ?? '';
+  const overridePerm = overrides.perm ?? spawnCfg?.sandboxMode ?? hold.permissionCeiling;
 
-  useEffect(() => { resetDecisionUi(); setSubmitting(false); setErrorMessage(null); }, [hold.id, hold.status]);
+  const resetDecisionUi = () => {
+    setConfirmAction(null);
+    setCustomizeOpen(false);
+    setGrantPolicy('');
+    setPendingConflict(null);
+    setPendingDecision(null);
+    setOverrides({});
+  };
 
   useEffect(() => {
     if (confirmAction === null) return;
@@ -250,24 +261,24 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
 
       {isSpawn && hold.status === 'pending' && allowedToDecide && customizeOpen && (
         <div className="cb-spawn-customize-panel" onClick={stop()}>
-          <TextInput id={`${uid}-name`} size="sm" labelText={ts('spawnAgentNameLabel')} value={overrideName} onChange={(e) => setOverrideName(e.target.value)} />
+          <TextInput id={`${uid}-name`} size="sm" labelText={ts('spawnAgentNameLabel')} value={overrideName} onChange={(e) => setOverrides((prev) => ({ ...prev, name: e.target.value }))} />
           {supportedModels.length > 0 && (
             <DropdownField
               id={`${uid}-model`} label={ts('spawnAgentModelLabel')} size="sm"
-              value={resolvedModel} onChange={(v) => { setOverrideModel(v); setOverrideEffort(''); }}
+              value={resolvedModel} onChange={(v) => setOverrides((prev) => ({ ...prev, model: v, effort: '' }))}
               options={supportedModels.map((m) => [m.id, m.displayName || m.id])}
             />
           )}
           {effortOptions.length > 0 && (
             <DropdownField
               id={`${uid}-effort`} label={ts('spawnAgentEffortLabel')} size="sm"
-              value={overrideEffort} onChange={setOverrideEffort}
+              value={overrideEffort} onChange={(v) => setOverrides((prev) => ({ ...prev, effort: v }))}
               options={[['', 'Default'], ...effortOptions.map((e) => [e.value, e.value] as [string, string])]}
             />
           )}
           <DropdownField
             id={`${uid}-perm`} label={ts('spawnAgentPermissionLabel')} size="sm"
-            value={overridePerm} onChange={setOverridePerm}
+            value={overridePerm} onChange={(v) => setOverrides((prev) => ({ ...prev, perm: v }))}
             options={allowedSandboxModes.map(([p, k]) => [p, ts(k)])}
           />
         </div>
@@ -335,4 +346,4 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
 
   if (isDecided) return <div className={cardClassName} data-execution-hold-id={hold.id} data-devtools-hold-id={hold.id}>{cardInner}</div>;
   return <Layer><Tile className={cardClassName} data-execution-hold-id={hold.id} data-devtools-hold-id={hold.id}>{cardInner}</Tile></Layer>;
-});
+}

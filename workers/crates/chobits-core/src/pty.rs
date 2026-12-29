@@ -1627,7 +1627,9 @@ mod tests {
 
     #[test]
     fn pty_session_ctrl_c_interrupt() {
-        let script = "trap 'echo CAUGHT_INT; exit 0' INT\necho ARMED\nsleep 30\n";
+        // Wait in a shell builtin (`read`) rather than an external `sleep` child to avoid
+        // bash's fork/exec SIGINT race where a child absorbs Ctrl+C before execve("sleep").
+        let script = "trap 'echo CAUGHT_INT; exit 0' INT\necho ARMED\nwhile IFS= read -r _; do :; done\n";
         let args = vec!["-c".to_owned(), script.to_owned()];
         let Some(session) = try_spawn_pty_for_test("/bin/sh", &args, PtyConfig::default()) else {
             return;
