@@ -3,6 +3,7 @@ import {
   type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject,
 } from 'react';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useIsomorphicLayoutEffect } from '../../components/completionPopup';
 import { useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
@@ -35,6 +36,7 @@ export interface UseFuseSelectionOptions {
   activeFuseDrafts: readonly ThreadFuseDraft[];
   streamRef: RefObject<HTMLElement | null>;
   contextMenuOpen?: boolean;
+  enabled?: boolean;
 }
 
 export function useFuseSelection({
@@ -45,6 +47,7 @@ export function useFuseSelection({
   activeFuseDrafts,
   streamRef,
   contextMenuOpen = false,
+  enabled = true,
 }: UseFuseSelectionOptions) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
@@ -66,10 +69,30 @@ export function useFuseSelection({
   const lastAnchorSeqRef = useRef(lastAnchorSeq);
   const availableSeqsRef = useRef(availableSeqs);
   const postsBySeqRef = useRef(streamData.postsBySeq);
-  selectedSeqsRef.current = selectedSeqs;
-  lastAnchorSeqRef.current = lastAnchorSeq;
-  availableSeqsRef.current = availableSeqs;
-  postsBySeqRef.current = streamData.postsBySeq;
+  useIsomorphicLayoutEffect(() => {
+    selectedSeqsRef.current = selectedSeqs;
+    lastAnchorSeqRef.current = lastAnchorSeq;
+    availableSeqsRef.current = availableSeqs;
+    postsBySeqRef.current = streamData.postsBySeq;
+  }, [selectedSeqs, lastAnchorSeq, availableSeqs, streamData.postsBySeq]);
+
+  if (
+    !enabled &&
+    (selectMode || selectedSeqs.length > 0 || lastAnchorSeq !== null || dragRect !== null || skippedOffBranch !== 0 || fuseError !== null)
+  ) {
+    setSelectMode(false);
+    setSelectedSeqs([]);
+    setLastAnchorSeq(null);
+    setDragRect(null);
+    setSkippedOffBranch(0);
+    setFuseError(null);
+  }
+
+  useEffect(() => {
+    if (!enabled || !selectMode) {
+      dragCleanupRef.current?.();
+    }
+  }, [enabled, selectMode]);
 
   useEffect(() => () => {
     dragCleanupRef.current?.();
@@ -105,7 +128,7 @@ export function useFuseSelection({
   }, []);
 
   const enterSelectMode = useCallback((initialSeq?: number) => {
-    if (!canTalk) return;
+    if (!enabled || !canTalk) return;
     setSelectMode(true);
     setFuseError(null);
     setSkippedOffBranch(0);
@@ -113,7 +136,7 @@ export function useFuseSelection({
       setSelectedSeqs([initialSeq]);
       setLastAnchorSeq(initialSeq);
     }
-  }, [canTalk, isActiveSeq]);
+  }, [canTalk, enabled, isActiveSeq]);
 
   const exitSelectMode = useCallback(() => {
     dragCleanupRef.current?.();
@@ -143,7 +166,7 @@ export function useFuseSelection({
   }, [isActiveSeq]);
 
   const toggleSeq = useCallback((seq: number, opts?: { shiftKey?: boolean; enterMode?: boolean }) => {
-    if (!canTalk || !isActiveSeq(seq)) return;
+    if (!enabled || !canTalk || !isActiveSeq(seq)) return;
     if (opts?.enterMode) setSelectMode(true);
     setFuseError(null);
 
@@ -169,10 +192,10 @@ export function useFuseSelection({
       prev.includes(seq) ? prev.filter((s) => s !== seq) : [...prev, seq].sort((a, b) => a - b),
     );
     setLastAnchorSeq(seq);
-  }, [canTalk, isActiveSeq]);
+  }, [canTalk, enabled, isActiveSeq]);
 
   const startFuseForSeqs = useCallback(async (seqs: readonly number[]) => {
-    if (!canTalk || fuseBusy) return;
+    if (!enabled || !canTalk || fuseBusy) return;
     const check = isValidFuseReplyChain(seqs, postsBySeqRef.current);
     if (!check.valid) {
       setFuseError(t('fuseChainInvalidHint'));
@@ -199,10 +222,10 @@ export function useFuseSelection({
     } else if (res.error) {
       setFuseError(res.error);
     }
-  }, [actions, activeFuseDrafts, canTalk, defaultAgent, fuseBusy, t, thread.id]);
+  }, [actions, activeFuseDrafts, canTalk, defaultAgent, enabled, fuseBusy, t, thread.id]);
 
   const handleStreamPointerDown = useCallback((e: ReactPointerEvent<HTMLElement>) => {
-    if (!selectMode || !canTalk || e.button !== 0) return;
+    if (!enabled || !selectMode || !canTalk || e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest(INTERACTIVE_TARGET_SELECTOR)) return;
 
@@ -303,7 +326,7 @@ export function useFuseSelection({
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
-  }, [canTalk, isActiveSeq, selectMode, streamRef]);
+  }, [canTalk, enabled, isActiveSeq, selectMode, streamRef]);
 
   const handleTurnClick = useCallback((seq: number, e: ReactMouseEvent<HTMLElement>) => {
     if (!selectMode) return;
@@ -321,7 +344,7 @@ export function useFuseSelection({
   }, [selectMode, toggleSeq]);
 
   useEffect(() => {
-    if (!selectMode || activeFuseDraftId || contextMenuOpen) return undefined;
+    if (!enabled || !selectMode || activeFuseDraftId || contextMenuOpen) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && e.key === 'Escape') {
         e.preventDefault();
@@ -330,7 +353,7 @@ export function useFuseSelection({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectMode, activeFuseDraftId, contextMenuOpen, exitSelectMode]);
+  }, [enabled, selectMode, activeFuseDraftId, contextMenuOpen, exitSelectMode]);
 
   return {
     selectMode,

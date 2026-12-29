@@ -569,4 +569,81 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     expect(container.querySelector('[data-post-seq="3"]')).toBeNull();
     expect(container.querySelector('[data-post-seq="4"]')).not.toBeNull();
   });
+
+  it('clears main-stream Fuse select mode, selection, and context menu when entering and exiting a reply chain', async () => {
+    const thread = makeFuseThread();
+    function TimelineWithChainToggle() {
+      const actions = useStudioActions();
+      const current = useStudioSelector((s) => s.threads[0]!);
+      return (
+        <>
+          <button type="button" data-testid="open-chain-btn" onClick={() => actions.setThreadFocusSeq(3)}>
+            Open chain
+          </button>
+          <button type="button" data-testid="close-chain-btn" onClick={() => actions.setThreadFocusSeq(null)}>
+            Close chain
+          </button>
+          <ThreadTimeline thread={current} />
+        </>
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+            }}
+          >
+            <TimelineWithChainToggle />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      (container!.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container!.querySelector('[data-testid="fuse-select-seq-2"]') as HTMLButtonElement).click();
+    });
+    const post2 = container.querySelector('[data-post-seq="2"]') as HTMLElement;
+    await act(async () => {
+      post2.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="fuse-select-seq-2"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(document.body.querySelector('[role="menu"]')).not.toBeNull();
+
+    await act(async () => {
+      (container!.querySelector('[data-testid="open-chain-btn"]') as HTMLButtonElement).click();
+    });
+    await flushUi();
+
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).toBeNull();
+
+    await act(async () => {
+      (container!.querySelector('[data-testid="close-chain-btn"]') as HTMLButtonElement).click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-select-bar"]')).toBeNull();
+    expect(container.querySelector('[data-testid="fuse-select-seq-2"]')).toBeNull();
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+    expect(
+      (container.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).getAttribute('aria-pressed'),
+    ).toBe('false');
+  });
 });

@@ -945,6 +945,13 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     () => computeFusibleChainLengthMap(streamData, availableMainSeqs),
     [streamData, availableMainSeqs],
   );
+  const popupChainEntries = useMemo(
+    () => (threadFocusSeq !== null ? computeIsolatedChainEntries(streamData, threadFocusSeq) : []),
+    [streamData, threadFocusSeq],
+  );
+  const isChainOpen = threadFocusSeq !== null && popupChainEntries.length > 0;
+  if (isChainOpen && mainContextMenu) setMainContextMenu(null);
+
   const mainFuse = useFuseSelection({
     thread,
     canTalk,
@@ -953,6 +960,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     activeFuseDrafts,
     streamRef: mainStreamRef,
     contextMenuOpen: mainContextMenu !== null,
+    enabled: !isChainOpen,
   });
   const selectedMainSeqSet = useMemo(() => new Set(mainFuse.selectedSeqs), [mainFuse.selectedSeqs]);
 
@@ -1272,19 +1280,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       jumpToPostInMain(threadFocusSeq);
     }
   }, [backendConnected, jumpToPostInMain, streamData, thread.detailLoaded, threadFocusSeq]);
-
-  const popupChainEntries = useMemo(
-    () => (threadFocusSeq !== null ? computeIsolatedChainEntries(streamData, threadFocusSeq) : []),
-    [streamData, threadFocusSeq],
-  );
-  const isChainOpen = threadFocusSeq !== null && popupChainEntries.length > 0;
-  const exitMainSelectMode = mainFuse.exitSelectMode;
-  useEffect(() => {
-    if (isChainOpen) {
-      setMainContextMenu(null);
-      exitMainSelectMode();
-    }
-  }, [isChainOpen, exitMainSelectMode]);
 
   useEffect(() => {
     if (isChainOpen || pendingScrollSeq === null) return;
