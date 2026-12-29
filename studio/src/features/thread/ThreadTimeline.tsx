@@ -734,11 +734,13 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const [returningFromChain, setReturningFromChain] = useState(false);
   const [mainContextMenu, setMainContextMenu] = useState<PostContextMenuState | null>(null);
   const [includeFolded, setIncludeFolded] = useState(thread.postHistory?.includeFolded ?? false);
-  const [pageError, setPageError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<{
+    message: string;
+    retry: { direction: 'earlier' | 'newer' | 'replace'; folded: boolean; target?: number };
+  } | null>(null);
   const [timelineError, setTimelineError] = useState<TimelineError | null>(null);
   const [paging, setPaging] = useState(false);
   const pageRequest = useRef(0);
-  const lastFailedPageRef = useRef<{ direction: 'earlier' | 'newer' | 'replace'; folded: boolean; target?: number } | null>(null);
   const handleTimelineError = useCallback((err: TimelineError) => setTimelineError(err), []);
   const detached = thread.postHistory?.endSeq !== undefined;
   const [pageMove, setPageMove] = useState<{
@@ -858,11 +860,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     if (pageRequest.current !== request) return;
     setPaging(false);
     if (result.error || (target !== undefined && !result.loaded)) {
-      lastFailedPageRef.current = { direction, folded, target };
-      setPageError(result.error ?? '');
+      setPageError({ message: result.error ?? '', retry: { direction, folded, target } });
       return;
     }
-    lastFailedPageRef.current = null;
     if (direction === 'replace') {
       setIncludeFolded(folded);
       setReplyWindow({ ...LATEST_REPLIES });
@@ -886,7 +886,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     pageRequest.current++;
     setPageMove(null);
     setPaging(false);
-    lastFailedPageRef.current = null;
     setPageError(null);
     if (thread.postHistory || paging) actions.returnToLatest(thread.id);
     jumpLatestRef.current = true;
@@ -1365,22 +1364,17 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                   kind="error"
                   lowContrast
                   title={t('historyLoadError')}
-                  subtitle={pageError || undefined}
-                  onCloseButtonClick={() => { setPageError(null); lastFailedPageRef.current = null; }}
+                  subtitle={pageError.message || undefined}
+                  onCloseButtonClick={() => setPageError(null)}
                 />
-                {lastFailedPageRef.current && (
-                  <Button
-                    kind="ghost"
-                    size="sm"
-                    disabled={paging}
-                    onClick={() => {
-                      const req = lastFailedPageRef.current;
-                      if (req) void fetchPage(req.direction, req.folded, req.target);
-                    }}
-                  >
-                    {git('retry')}
-                  </Button>
-                )}
+                <Button
+                  kind="ghost"
+                  size="sm"
+                  disabled={paging}
+                  onClick={() => void fetchPage(pageError.retry.direction, pageError.retry.folded, pageError.retry.target)}
+                >
+                  {git('retry')}
+                </Button>
               </div>
             )}
             {canLoadEarlier && (

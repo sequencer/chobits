@@ -88,11 +88,16 @@ export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderP
   const ts = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
   const [actionError, setActionError] = useState<string | null>(null);
+  const [prevThreadId, setPrevThreadId] = useState(thread.id);
   const activeThreadIdRef = useRef(thread.id);
+
+  if (prevThreadId !== thread.id) {
+    setPrevThreadId(thread.id);
+    setActionError(null);
+  }
 
   useEffect(() => {
     activeThreadIdRef.current = thread.id;
-    setActionError(null);
   }, [thread.id]);
 
   const handleSetStatus = async (status: Thread['status']) => {

@@ -72,11 +72,13 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const rawAddr = identityPopover.address.replace(/^@/, '');
   const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
   const addr = resolvedInfo?.address ?? rawAddr;
+  const [prevAddr, setPrevAddr] = useState(addr);
 
-  useEffect(() => {
+  if (prevAddr !== addr) {
+    setPrevAddr(addr);
     setActionError(null);
     setArchiving(false);
-  }, [addr]);
+  }
 
   useEffect(() => {
     if (!copied) return;
