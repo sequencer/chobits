@@ -243,11 +243,11 @@ fn format_thread_context_section(
     if snap.omitted_thread_context_count > 0 {
         let hint = match snap.thread_context.first() {
             Some(first) => format!(
-                "{} older post(s) omitted; run: erza thread --before {}",
+                "{} older post(s) omitted; run: erza thread log --before {}",
                 snap.omitted_thread_context_count, first.seq
             ),
             None => format!(
-                "{} older post(s) omitted; run: erza thread",
+                "{} older post(s) omitted; run: erza thread log",
                 snap.omitted_thread_context_count
             ),
         };
@@ -273,7 +273,7 @@ fn format_thread_context_section(
             .join(", ");
         let cmds = missing_agreements
             .iter()
-            .map(|s| format!("erza post {s}"))
+            .map(|s| format!("erza thread show {s}"))
             .collect::<Vec<_>>()
             .join("; ");
         tc_lines.push(format!(
@@ -368,7 +368,7 @@ fn format_attachments_section(all_attachments: &[AttachmentManifest], read_only:
         };
         if read_only {
             att_lines.push(format!(
-                "- {} (size={} bytes, type={}, sha256={}{extra_str}; inspect: `erza blob {}`)",
+                "- {} (size={} bytes, type={}, sha256={}{extra_str}; inspect: `erza blob cat {}`)",
                 xml_escape(&att.name),
                 att.size_bytes,
                 xml_escape(&att.media_type),
@@ -377,12 +377,12 @@ fn format_attachments_section(all_attachments: &[AttachmentManifest], read_only:
             ));
         } else {
             let cmd_hint = if att.format.as_deref() == Some("tar.zst") {
-                format!("erza download {fetch_arg} --extract <dir>")
+                format!("erza blob download {fetch_arg} --extract <dir>")
             } else {
-                format!("erza download {fetch_arg}")
+                format!("erza blob download {fetch_arg}")
             };
             att_lines.push(format!(
-                "- {} (size={} bytes, type={}, sha256={}{extra_str}; download: `{}` or inspect: `erza blob {}`)",
+                "- {} (size={} bytes, type={}, sha256={}{extra_str}; download: `{}` or inspect: `erza blob cat {}`)",
                 xml_escape(&att.name),
                 att.size_bytes,
                 xml_escape(&att.media_type),
@@ -611,9 +611,9 @@ fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
 
 fn cli_hint_line(read_only: bool) -> &'static str {
     if read_only {
-        "CLI: erza (thread, post, harnesses, spawn-status, blob, secret; run `erza --help`)"
+        "CLI: erza (thread log|show, agent harnesses|requests, blob cat, secret; run `erza --help`)"
     } else {
-        "CLI: erza (thread, post, reply, harnesses, spawn, spawn-status, upload, download, blob, secret; run `erza --help`)"
+        "CLI: erza (thread log|show|reply, agent harnesses|spawn|requests, blob upload|download|cat, secret; run `erza --help`)"
     }
 }
 
@@ -679,15 +679,15 @@ fn format_thread_wake_context_with_dir(
 
     lines.push(cli_hint_line(read_only).to_owned());
     lines.push(
-        "Collaboration: mention an existing participant handle in your reply to wake them, or run `erza harnesses` to discover and request a new agent.".to_owned(),
+        "Collaboration: mention an existing participant handle in your reply to wake them, or run `erza agent harnesses` to discover and request a new agent.".to_owned(),
     );
     if read_only {
         lines.push(
-            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob REF`.".to_owned(),
+            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob cat REF`.".to_owned(),
         );
     } else {
         lines.push(
-            "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza upload <path>`, then `erza reply --to N --attach REF TEXT`. Retrieve an attachment with `erza download REF`.".to_owned(),
+            "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza blob upload <path>`, then `erza thread reply --to N --attach REF TEXT`. Retrieve an attachment with `erza blob download REF`.".to_owned(),
         );
     }
     participants.append_xml_lines(&mut lines);
@@ -1105,9 +1105,9 @@ mod tests {
         let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
         assert!(prompt.contains("home_site=workstation, thread_id=th-42"));
         assert!(prompt.contains("executing_site=laptop"));
-        assert!(prompt.contains("erza harnesses"));
-        assert!(prompt.contains("erza upload"));
-        assert!(prompt.contains("erza download"));
+        assert!(prompt.contains("erza agent harnesses"));
+        assert!(prompt.contains("erza blob upload"));
+        assert!(prompt.contains("erza blob download"));
         assert!(!prompt.contains("secret-agent-bearer-tok"));
         assert!(!prompt.contains("mailbox"));
         assert!(prompt.contains("supersedes=\"2,3\""));
@@ -1115,8 +1115,8 @@ mod tests {
         assert!(prompt.contains("created_at=\"2026-12-25T07:14:40Z\""));
         assert!(prompt.contains("<resumed_warning>"));
         assert!(prompt.contains("<unseen_agreements seqs=\"1\">"));
-        assert!(prompt.contains("erza post 1"));
-        assert!(prompt.contains("3 older post(s) omitted; run: erza thread --before 4"));
+        assert!(prompt.contains("erza thread show 1"));
+        assert!(prompt.contains("3 older post(s) omitted; run: erza thread log --before 4"));
         // Historical chobits-blob:// prose stays intact and inert (no rewriting)
         assert!(prompt.contains(&format!("chobits-blob://sha256/{sha1}/trace.log.")));
         assert!(prompt.contains(&format!("chobits-blob://sha256/{sha3}/bench.txt")));
@@ -1124,13 +1124,13 @@ mod tests {
         assert!(prompt.contains("author=\"bob\" site=\"workstation\""));
         assert!(prompt.contains("author=\"alice\" site=\"workstation\""));
         // Duplicate names disambiguated by full 64-hex digest (never 12-hex prefix)
-        assert!(prompt.contains(&format!("erza download {sha1}")));
-        assert!(prompt.contains(&format!("erza download {sha3}")));
-        assert!(prompt.contains(&format!("erza blob {sha1}")));
-        assert!(prompt.contains(&format!("erza blob {sha3}")));
+        assert!(prompt.contains(&format!("erza blob download {sha1}")));
+        assert!(prompt.contains(&format!("erza blob download {sha3}")));
+        assert!(prompt.contains(&format!("erza blob cat {sha1}")));
+        assert!(prompt.contains(&format!("erza blob cat {sha3}")));
         // Directory snapshot displays format, file count, base_commit, extract hint (XML-escaped)
         assert!(prompt.contains("format=tar.zst, files=12, base_commit=82de141"));
-        assert!(prompt.contains("erza download workspace.tar.zst --extract &lt;dir&gt;"));
+        assert!(prompt.contains("erza blob download workspace.tar.zst --extract &lt;dir&gt;"));
     }
 
     #[test]
@@ -1140,7 +1140,7 @@ mod tests {
         let sha_dash = "c".repeat(64);
         let sha_dot = "d".repeat(64);
 
-        let expected_writable_guidance = "Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza upload <path>`, then `erza reply --to N --attach REF TEXT`. Retrieve an attachment with `erza download REF`.";
+        let expected_writable_guidance = "Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza blob upload <path>`, then `erza thread reply --to N --attach REF TEXT`. Retrieve an attachment with `erza blob download REF`.";
 
         // Test both new (empty session_id) and resumed writable turns
         for sid in ["", "sess-resumed-42"] {
@@ -1190,11 +1190,11 @@ mod tests {
             let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
             assert!(prompt.contains(expected_writable_guidance), "sid={sid}: {prompt}");
             assert!(prompt.contains("file:///src/client.rs"));
-            assert!(prompt.contains("erza download clean-file_1.0+a.txt"));
-            assert!(prompt.contains(&format!("erza download {sha_space}")));
-            assert!(prompt.contains(&format!("erza download {sha_dash}")));
-            assert!(prompt.contains(&format!("erza download {sha_dot}")));
-            assert!(prompt.contains(&format!("erza blob {sha_space}")));
+            assert!(prompt.contains("erza blob download clean-file_1.0+a.txt"));
+            assert!(prompt.contains(&format!("erza blob download {sha_space}")));
+            assert!(prompt.contains(&format!("erza blob download {sha_dash}")));
+            assert!(prompt.contains(&format!("erza blob download {sha_dot}")));
+            assert!(prompt.contains(&format!("erza blob cat {sha_space}")));
         }
 
         // Read-only turn must omit upload, reply, and download from CLI hint, guidance, and <attachments>
@@ -1232,18 +1232,19 @@ mod tests {
 
         let ro_prompt = build_turn_prompt("http://127.0.0.1:8787", &ro_claimed);
         assert!(ro_prompt.contains(
-            "CLI: erza (thread, post, harnesses, spawn-status, blob, secret; run `erza --help`)"
+            "CLI: erza (thread log|show, agent harnesses|requests, blob cat, secret; run `erza --help`)"
         ));
-        assert!(!ro_prompt.contains("erza upload"));
-        assert!(!ro_prompt.contains("erza reply"));
-        assert!(!ro_prompt.contains("erza download"));
+        assert!(!ro_prompt.contains("blob upload"));
+        assert!(!ro_prompt.contains("thread reply"));
+        assert!(!ro_prompt.contains("blob download"));
+        assert!(!ro_prompt.contains("agent spawn"));
         assert!(ro_prompt.contains(
-            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob REF`."
+            "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob cat REF`."
         ));
-        assert!(ro_prompt.contains("inspect: `erza blob safe.txt`"));
-        assert!(ro_prompt.contains(&format!("inspect: `erza blob {sha_space}`")));
+        assert!(ro_prompt.contains("inspect: `erza blob cat safe.txt`"));
+        assert!(ro_prompt.contains(&format!("inspect: `erza blob cat {sha_space}`")));
 
-        // Side-query (/btw) prompt must also omit download/upload/reply
+        // Side-query (/btw) prompt must also omit download/upload/reply/spawn
         let mut btw_claimed = sample_claimed_turn(
             "Summarize",
             json!({
@@ -1255,11 +1256,12 @@ mod tests {
         );
         btw_claimed.input_snapshot.attachments = ro_claimed.input_snapshot.attachments.clone();
         let btw_prompt = build_btw_prompt("http://127.0.0.1:8787", &btw_claimed, None);
-        assert!(!btw_prompt.contains("erza download"));
-        assert!(!btw_prompt.contains("erza upload"));
-        assert!(!btw_prompt.contains("erza reply"));
-        assert!(btw_prompt.contains("inspect: `erza blob safe.txt`"));
-        assert!(btw_prompt.contains(&format!("inspect: `erza blob {sha_space}`")));
+        assert!(!btw_prompt.contains("blob download"));
+        assert!(!btw_prompt.contains("blob upload"));
+        assert!(!btw_prompt.contains("thread reply"));
+        assert!(!btw_prompt.contains("agent spawn"));
+        assert!(btw_prompt.contains("inspect: `erza blob cat safe.txt`"));
+        assert!(btw_prompt.contains(&format!("inspect: `erza blob cat {sha_space}`")));
     }
 
     #[test]

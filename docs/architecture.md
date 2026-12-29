@@ -355,13 +355,13 @@ Choose the operation by what the reader needs.
 | Place a file directly into this site's mutable working tree | Choose [Upload to workspace](server-spec.md#studio-workspace-uploads) in Studio **Files** | A new local file the working tree and local agents can edit in place |
 | Understand a result | Describe the change and checks in the post | Durable text in the thread |
 | Inspect a live edit at the same site | Include a [workspace link](server-spec.md#workspace-links) | The current file in read-only Monaco, subject to local access |
-| Deliver an immutable patch, report or snapshot from an agent | Run `erza upload` and `reply --attach` | A verified immutable artifact available to thread members |
+| Deliver an immutable patch, report or snapshot from an agent | Run `erza blob upload` and `erza thread reply --attach` | A verified immutable artifact available to thread members |
 
 For example, Alice attaches `cases.csv` in the Studio composer and sends
 “@chatgpt Check the attached `cases.csv` for duplicates.” The exact bytes
 are preserved on the Share Server even if an agent edits or cleans the working
 tree later, and remote members can download the same copy. ChatGPT retrieves it
-into its working tree with `erza download cases.csv`. Alternatively,
+into its working tree with `erza blob download cases.csv`. Alternatively,
 when Alice wants to place a large local scratch file directly into her site's
 working copy without attaching it to a post, she uploads it in Studio **Files**
 (for example to `inputs/cases.csv`) and clicks **Insert workspace link** to

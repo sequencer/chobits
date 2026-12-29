@@ -1199,12 +1199,12 @@ selection, download and extraction.
 
 1. [Stage an explicit copy](#75-object-storage-and-garbage-collection).
    Studio streams a device file directly to the Share Server (`POST /fed/v1/blobs`);
-   agents use `erza upload`. Both return a verified manifest for the
+   agents use `erza blob upload`. Both return a verified manifest for the
    draft. Pre-thread human uploads store a private `blob_stages` row with
    `home_site = ''` and `thread_id = ''` scoped to `actor_address`, consumed
    atomically in the thread-creation transaction.
 2. Resolve only the explicit attachment list from Studio, the HTTP client
-   or the agent's `reply --attach`. The submitting core validates every
+   or the agent's `erza thread reply --attach`. The submitting core validates every
    manifest against a live stage for this actor and thread or an existing
    publication here. Match the exact manifest. Preserve distinct names
    even when the bytes are identical. A replica can reuse a publication

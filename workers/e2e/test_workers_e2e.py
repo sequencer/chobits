@@ -18,16 +18,16 @@ from conftest import LiveSite, WORKERS_DIR, make_fake_cli, resolve_worker_comman
 
 ERZA_V3_COMMANDS = (
     "thread",
-    "post",
-    "reply",
-    "harnesses",
-    "spawn",
-    "spawn-status",
-    "upload",
-    "download",
+    "agent",
     "blob",
     "secret",
 )
+
+ERZA_V3_SUBCOMMANDS = {
+    "thread": ("log", "show", "reply"),
+    "agent": ("harnesses", "spawn", "requests"),
+    "blob": ("upload", "download", "cat"),
+}
 
 
 def _resolve_erza_bin() -> Path | None:
@@ -192,7 +192,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         st_worker, _ = site.worker_raw_api("GET", retired_path)
         assert st_worker == 404, f"Expected 404 for retired worker route {retired_path}, got {st_worker}"
 
-    # Verify erza exposes all 10 v3 CLI commands when built.
+    # Verify erza exposes the v3 top-level command groups and nested subcommands when built.
     agent_bin = _resolve_erza_bin()
     if agent_bin is not None:
         help_out = subprocess.run(
@@ -203,6 +203,17 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         ).stdout
         for cmd in ERZA_V3_COMMANDS:
             assert cmd in help_out, f"Missing v3 command '{cmd}' in erza --help:\n{help_out}"
+        for group, subcmds in ERZA_V3_SUBCOMMANDS.items():
+            group_help = subprocess.run(
+                [str(agent_bin), group, "--help"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            for sub in subcmds:
+                assert sub in group_help, (
+                    f"Missing v3 subcommand '{group} {sub}' in erza {group} --help:\n{group_help}"
+                )
 
     created = site.create_thread("v3 claim contract", "Initial context post.")
     thread_id = created["id"]

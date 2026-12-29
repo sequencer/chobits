@@ -11,9 +11,10 @@ fn agent(args: &[&str]) -> std::process::Output {
 #[test]
 fn json_usage_errors_use_stderr_even_when_parse_fails_before_json() {
     for args in [
-        &["spawn", "--json"][..],
-        &["post", "invalid", "--json"],
-        &["thread", "--json", "--unknown"],
+        &["agent", "spawn", "--json"][..],
+        &["thread", "show", "invalid", "--json"],
+        &["thread", "log", "--json", "--unknown"],
+        &["blob", "upload", "--json"],
     ] {
         let output = agent(args);
         assert_eq!(output.status.code(), Some(2));
@@ -22,7 +23,7 @@ fn json_usage_errors_use_stderr_even_when_parse_fails_before_json() {
         assert_eq!(error["code"], "usage_error");
         assert!(!error["message"].as_str().unwrap().is_empty());
     }
-    let literal = agent(&["post", "invalid", "--", "--json"]);
+    let literal = agent(&["thread", "show", "invalid", "--", "--json"]);
     assert!(literal.stderr.starts_with(b"error: "));
 }
 
@@ -31,8 +32,11 @@ fn help_and_version_print_once_without_a_bridge() {
     for args in [
         &[][..],
         &["--help"],
-        &["help", "spawn"],
-        &["spawn", "--json", "--help"],
+        &["thread", "--help"],
+        &["agent", "--help"],
+        &["blob", "--help"],
+        &["help", "agent", "spawn"],
+        &["agent", "spawn", "--json", "--help"],
         &["--version"],
     ] {
         let output = agent(args);

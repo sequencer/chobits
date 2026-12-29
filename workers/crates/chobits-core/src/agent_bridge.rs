@@ -2766,7 +2766,7 @@ fn handle_get_download(
         return BridgeResponse::err_json_or_text(
             403,
             "read_only_turn",
-            "Writing downloaded files to workspace is disabled for read-only turns (use `erza blob` to inspect)",
+            "Writing downloaded files to workspace is disabled for read-only turns (use `erza blob cat` to inspect)",
             as_json,
         );
     }

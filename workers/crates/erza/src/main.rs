@@ -3,7 +3,7 @@
 //! via the worker-managed `CHOBITS_AGENT_URL` loopback bridge.
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, Subcommand};
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ fn parse_post_seq(raw: &str) -> std::result::Result<u64, String> {
 fn parse_non_empty_harness(raw: &str) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("spawn requires a non-empty --harness <target>".to_owned());
+        return Err("agent spawn requires a non-empty --harness <target>".to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -37,20 +37,45 @@ fn parse_non_empty_harness(raw: &str) -> std::result::Result<String, String> {
 #[command(
     name = "erza",
     version,
-    about = "CLI for Chobits v3 threads, replies, agents, artifacts, and leased secrets"
+    about = "CLI for Chobits v3 threads, agents, blobs, and leased secrets"
 )]
 enum Command {
-    /// Read the compact timeline, roster, summary, and pagination windows.
+    /// Read the thread timeline, inspect a post, or submit a reply.
     Thread {
+        #[command(subcommand)]
+        command: ThreadCommand,
+    },
+    /// Discover harnesses, request new agents, and inspect spawn requests.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Upload, download, or stream portable thread artifacts.
+    Blob {
+        #[command(subcommand)]
+        command: BlobCommand,
+    },
+    /// Print the raw value of a leased secret.
+    Secret {
+        /// Leased secret name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum ThreadCommand {
+    /// Read the compact timeline, roster, summary, and pagination windows.
+    Log {
         /// Show posts strictly before #<seq>.
-        #[arg(long, value_name = "seq")]
-        before: Option<i64>,
+        #[arg(long, value_name = "seq", value_parser = parse_post_seq)]
+        before: Option<u64>,
         /// Show posts strictly after #<seq>.
-        #[arg(long, value_name = "seq")]
-        after: Option<i64>,
+        #[arg(long, value_name = "seq", value_parser = parse_post_seq)]
+        after: Option<u64>,
         /// Show a window of posts centered on #<seq>.
-        #[arg(long, value_name = "seq")]
-        around: Option<i64>,
+        #[arg(long, value_name = "seq", value_parser = parse_post_seq)]
+        around: Option<u64>,
         /// Maximum posts to return (1..=50, default 20).
         #[arg(long, value_name = "n")]
         limit: Option<i64>,
@@ -65,7 +90,7 @@ enum Command {
         json: bool,
     },
     /// Read a specific post (and optional reply chain / direct replies).
-    Post {
+    Show {
         /// Post sequence number (optional leading '#').
         #[arg(value_name = "seq", value_parser = parse_post_seq)]
         seq: u64,
@@ -103,6 +128,10 @@ enum Command {
         #[arg(value_name = "TEXT")]
         text_parts: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum AgentCommand {
     /// List requestable worker resources, models, permissions, and efforts.
     Harnesses {
         /// Optional remote site filter.
@@ -151,13 +180,17 @@ enum Command {
         text_parts: Vec<String>,
     },
     /// Inspect one spawn request or list requests in the current thread.
-    SpawnStatus {
+    Requests {
         /// Optional spawn request ID.
         request_id: Option<String>,
         /// Output structured JSON instead of XML.
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum BlobCommand {
     /// Stage one regular file or compressed directory snapshot for attachment.
     Upload {
         /// Workspace file or directory path to stage.
@@ -180,16 +213,10 @@ enum Command {
         json: bool,
     },
     /// Stream a referenced blob to stdout without modifying the workspace.
-    Blob {
+    Cat {
         /// Unique attachment filename or full 64-hex sha256 digest.
         #[arg(value_name = "REF")]
         target: String,
-    },
-    /// Print the raw value of a leased secret.
-    Secret {
-        /// Leased secret name.
-        #[arg(value_name = "NAME")]
-        name: String,
     },
 }
 
@@ -332,13 +359,16 @@ fn execute_command(
 ) -> Result<()> {
     match cmd {
         Command::Thread {
-            before,
-            after,
-            around,
-            limit,
-            include_folded,
-            summary,
-            json,
+            command:
+                ThreadCommand::Log {
+                    before,
+                    after,
+                    around,
+                    limit,
+                    include_folded,
+                    summary,
+                    json,
+                },
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
@@ -377,12 +407,15 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Post {
-            seq,
-            chain,
-            replies,
-            include_folded,
-            json,
+        Command::Thread {
+            command:
+                ThreadCommand::Show {
+                    seq,
+                    chain,
+                    replies,
+                    include_folded,
+                    json,
+                },
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
@@ -412,20 +445,23 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Reply {
-            to,
-            attach,
-            idempotency_key,
-            body_file,
-            text_parts,
-            json,
+        Command::Thread {
+            command:
+                ThreadCommand::Reply {
+                    to,
+                    attach,
+                    idempotency_key,
+                    body_file,
+                    text_parts,
+                    json,
+                },
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let text = read_text_input(body_file, text_parts, stdin_override)?;
             if text.trim().is_empty() && attach.is_empty() {
                 return Err(usage_err(
-                    "reply requires text or at least one --attach <ref>",
+                    "thread reply requires text or at least one --attach <ref>",
                 ));
             }
             let body_json = serde_json::to_vec(&json!({
@@ -447,7 +483,9 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Harnesses { site, json } => {
+        Command::Agent {
+            command: AgentCommand::Harnesses { site, json },
+        } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let mut params = Vec::new();
@@ -470,17 +508,20 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Spawn {
-            harness,
-            model,
-            effort,
-            name,
-            permission,
-            reason,
-            idempotency_key,
-            body_file,
-            text_parts,
-            json,
+        Command::Agent {
+            command:
+                AgentCommand::Spawn {
+                    harness,
+                    model,
+                    effort,
+                    name,
+                    permission,
+                    reason,
+                    idempotency_key,
+                    body_file,
+                    text_parts,
+                    json,
+                },
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
@@ -529,7 +570,9 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::SpawnStatus { request_id, json } => {
+        Command::Agent {
+            command: AgentCommand::Requests { request_id, json },
+        } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let qs = if json { "?format=json" } else { "" };
@@ -549,7 +592,9 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Upload { path, json } => {
+        Command::Blob {
+            command: BlobCommand::Upload { path, json },
+        } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let body_json = serde_json::to_vec(&json!({
@@ -568,10 +613,13 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Download {
-            target,
-            extract,
-            json,
+        Command::Blob {
+            command:
+                BlobCommand::Download {
+                    target,
+                    extract,
+                    json,
+                },
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
@@ -592,7 +640,9 @@ fn execute_command(
             }
             Ok(())
         }
-        Command::Blob { target } => {
+        Command::Blob {
+            command: BlobCommand::Cat { target },
+        } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
             let qs = encode_query_pair("ref", target.trim());
@@ -685,30 +735,48 @@ mod tests {
     #[test]
     fn parse_args_supports_all_v3_commands_and_rejects_retired() {
         assert_eq!(
-            parse_args(&sv(&["thread", "--before", "12", "--limit=5", "--include-folded", "--summary"])).unwrap(),
+            parse_args(&sv(&[
+                "thread",
+                "log",
+                "--before",
+                "#12",
+                "--after",
+                "#3",
+                "--around",
+                "#7",
+                "--limit=5",
+                "--include-folded",
+                "--summary"
+            ]))
+            .unwrap(),
             Command::Thread {
-                before: Some(12),
-                after: None,
-                around: None,
-                limit: Some(5),
-                include_folded: true,
-                summary: true,
-                json: false,
+                command: ThreadCommand::Log {
+                    before: Some(12),
+                    after: Some(3),
+                    around: Some(7),
+                    limit: Some(5),
+                    include_folded: true,
+                    summary: true,
+                    json: false,
+                },
             }
         );
         assert_eq!(
-            parse_args(&sv(&["post", "#7", "--chain", "--replies"])).unwrap(),
-            Command::Post {
-                seq: 7,
-                chain: true,
-                replies: true,
-                include_folded: false,
-                json: false,
+            parse_args(&sv(&["thread", "show", "#7", "--chain", "--replies"])).unwrap(),
+            Command::Thread {
+                command: ThreadCommand::Show {
+                    seq: 7,
+                    chain: true,
+                    replies: true,
+                    include_folded: false,
+                    json: false,
+                },
             }
         );
         let digest = "a".repeat(64);
         assert_eq!(
             parse_args(&sv(&[
+                "thread",
                 "reply",
                 "--to",
                 "12",
@@ -722,34 +790,50 @@ mod tests {
                 "go"
             ]))
             .unwrap(),
-            Command::Reply {
-                to: 12,
-                attach: sv(&["diff.patch", &digest]),
-                idempotency_key: Some("k1".to_owned()),
-                body_file: None,
-                text_parts: sv(&["@deepseek", "go"]),
-                json: false,
+            Command::Thread {
+                command: ThreadCommand::Reply {
+                    to: 12,
+                    attach: sv(&["diff.patch", &digest]),
+                    idempotency_key: Some("k1".to_owned()),
+                    body_file: None,
+                    text_parts: sv(&["@deepseek", "go"]),
+                    json: false,
+                },
             }
         );
         assert_eq!(
-            parse_args(&sv(&["upload", ".", "--json"])).unwrap(),
-            Command::Upload {
-                path: ".".to_owned(),
-                json: true,
-            }
-        );
-        assert_eq!(
-            parse_args(&sv(&["download", "workspace.tar.zst", "--extract", "./review", "--json"])).unwrap(),
-            Command::Download {
-                target: "workspace.tar.zst".to_owned(),
-                extract: Some("./review".to_owned()),
-                json: true,
-            }
-        );
-        assert_eq!(
-            parse_args(&sv(&["blob", "data.csv"])).unwrap(),
+            parse_args(&sv(&["blob", "upload", ".", "--json"])).unwrap(),
             Command::Blob {
-                target: "data.csv".to_owned(),
+                command: BlobCommand::Upload {
+                    path: ".".to_owned(),
+                    json: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&[
+                "blob",
+                "download",
+                "workspace.tar.zst",
+                "--extract",
+                "./review",
+                "--json"
+            ]))
+            .unwrap(),
+            Command::Blob {
+                command: BlobCommand::Download {
+                    target: "workspace.tar.zst".to_owned(),
+                    extract: Some("./review".to_owned()),
+                    json: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["blob", "cat", "data.csv"])).unwrap(),
+            Command::Blob {
+                command: BlobCommand::Cat {
+                    target: "data.csv".to_owned(),
+                },
             }
         );
         assert_eq!(
@@ -759,44 +843,71 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(&sv(&["harnesses", "--site", "site-b", "--json"])).unwrap(),
-            Command::Harnesses {
-                site: Some("site-b".to_owned()),
-                json: true,
+            parse_args(&sv(&["agent", "harnesses", "--site", "site-b", "--json"])).unwrap(),
+            Command::Agent {
+                command: AgentCommand::Harnesses {
+                    site: Some("site-b".to_owned()),
+                    json: true,
+                },
             }
         );
         assert_eq!(
-            parse_args(&sv(&["spawn", "--harness", "codex@site-b", "--permission", "read-only", "review"])).unwrap(),
-            Command::Spawn {
-                harness: "codex@site-b".to_owned(),
-                model: None,
-                effort: None,
-                name: None,
-                permission: Some("read-only".to_owned()),
-                reason: None,
-                idempotency_key: None,
-                body_file: None,
-                text_parts: sv(&["review"]),
-                json: false,
+            parse_args(&sv(&[
+                "agent",
+                "spawn",
+                "--harness",
+                "codex@site-b",
+                "--permission",
+                "read-only",
+                "review"
+            ]))
+            .unwrap(),
+            Command::Agent {
+                command: AgentCommand::Spawn {
+                    harness: "codex@site-b".to_owned(),
+                    model: None,
+                    effort: None,
+                    name: None,
+                    permission: Some("read-only".to_owned()),
+                    reason: None,
+                    idempotency_key: None,
+                    body_file: None,
+                    text_parts: sv(&["review"]),
+                    json: false,
+                },
             }
         );
         assert_eq!(
-            parse_args(&sv(&["spawn-status", "sr-7", "--json"])).unwrap(),
-            Command::SpawnStatus {
-                request_id: Some("sr-7".to_owned()),
-                json: true,
+            parse_args(&sv(&["agent", "requests", "sr-7", "--json"])).unwrap(),
+            Command::Agent {
+                command: AgentCommand::Requests {
+                    request_id: Some("sr-7".to_owned()),
+                    json: true,
+                },
             }
         );
 
-        // Retired commands and flags must be rejected
+        // Retired commands, old flat/renamed commands, and flags must be rejected
         for bad in [
             vec!["send", "--to", "a@s~1", "hi"],
             vec!["status", "msg-1"],
             vec!["mailbox"],
             vec!["discover"],
-            vec!["thread", "--thread", "other"],
-            vec!["post", "1", "--thread", "other"],
-            vec!["blob", "x", "-o", "out"],
+            vec!["post", "1"],
+            vec!["reply", "--to", "1", "hi"],
+            vec!["harnesses"],
+            vec!["spawn", "--harness", "codex"],
+            vec!["spawn-status"],
+            vec!["upload", "."],
+            vec!["download", "data.csv"],
+            vec!["thread", "--before", "12"],
+            vec!["thread", "read"],
+            vec!["agent", "status"],
+            vec!["blob", "data.csv"],
+            vec!["blob", "read", "data.csv"],
+            vec!["thread", "log", "--thread", "other"],
+            vec!["thread", "show", "1", "--thread", "other"],
+            vec!["blob", "cat", "x", "-o", "out"],
             vec!["secret", "TOK", "--exec", "env"],
         ] {
             assert!(parse_args(&sv(&bad)).is_err(), "expected error for {bad:?}");
@@ -821,9 +932,9 @@ mod tests {
         });
 
         for args in [
-            vec!["reply", "--to", "1", "--json", "hi"],
-            vec!["upload", ".", "--json"],
-            vec!["spawn", "--harness", "codex", "--json", "do work"],
+            vec!["thread", "reply", "--to", "1", "--json", "hi"],
+            vec!["blob", "upload", ".", "--json"],
+            vec!["agent", "spawn", "--harness", "codex", "--json", "do work"],
         ] {
             let mut out = Vec::new();
             let err = execute_command(
