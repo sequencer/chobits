@@ -24,8 +24,8 @@ ERZA_V3_COMMANDS = (
 )
 
 ERZA_V3_SUBCOMMANDS = {
-    "thread": ("log", "show", "reply"),
-    "agent": ("harnesses", "spawn", "requests"),
+    "thread": ("log", "show", "status", "reply"),
+    "agent": ("harnesses", "spawn"),
     "blob": ("upload", "download", "cat"),
 }
 
@@ -414,8 +414,9 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert explicit_reply["status"] == "committed"
     assert explicit_reply["post_seq"] == explicit_reply["seq"]
 
-    spawn_list = site.worker_api("GET", "/fed/v1/agent/spawn-requests", token=agent_token)
-    assert isinstance(spawn_list, list)
+    status_view = site.worker_api("GET", "/fed/v1/agent/thread/status", token=agent_token)
+    assert isinstance(status_view.get("runs"), list)
+    assert isinstance(status_view.get("reservations"), list)
 
     # Progress checkpoint persists opaque frames.
     cp1 = site.worker_api(

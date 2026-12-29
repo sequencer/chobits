@@ -52,7 +52,7 @@ fn generate_ephemeral_agent_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn compute_wake_input_hash(
+pub(crate) fn compute_wake_input_hash(
     wake_id: &str,
     wake_mode: &str,
     trigger_seq: Option<i64>,
@@ -955,6 +955,10 @@ impl FederationEngine {
                 None
             };
 
+            // Skip wakes still waiting for remote agent provisioning / membership binding.
+            if target_mid.trim().is_empty() {
+                continue;
+            }
             // Load target active agent bound to THIS ThreadRef.
             let agent_row = sqlx::query(
                 "SELECT address, home_site, thread_id, worker_address, harness, model, reasoning_effort,
@@ -1203,7 +1207,11 @@ impl FederationEngine {
                                 blocked_reason = Some(("cancelled", "Hold input hash mismatch"));
                                 break;
                             }
-                            if h_kind == "agent" {
+                            if h_kind == "spawn" {
+                                // Unified spawn approval satisfies both agent and worker gate policies for this wake/input hash.
+                                released_agent_ok = true;
+                                released_worker_ok = true;
+                            } else if h_kind == "agent" {
                                 if h_res.eq_ignore_ascii_case(&eval.agent_address.as_canonical())
                                     && h_pver as u64 == eval.agent_policy_version
                                 {

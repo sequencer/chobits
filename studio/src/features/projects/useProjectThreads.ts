@@ -62,41 +62,31 @@ function threadActivity(thread: Thread, viewer: string) {
 }
 
 export function useProjectThreads(threads: Thread[]): ProjectThreadRow[] {
-  const { canDecideExecutionHold, canDecideSpawnRequest } = useStudioActions();
-  const { viewer, getUnreadCountForThread, getPendingExecutionHoldsForThread, getPendingSpawnRequestsForThread, canPinThread } =
+  const { canDecideExecutionHold } = useStudioActions();
+  const { viewer, getUnreadCountForThread, getPendingExecutionHoldsForThread, canPinThread } =
     useStudioSelector((s) => ({
       viewer: s.viewer, getUnreadCountForThread: s.getUnreadCountForThread, canPinThread: s.canPinThread,
       getPendingExecutionHoldsForThread: s.getPendingExecutionHoldsForThread,
-      getPendingSpawnRequestsForThread: s.getPendingSpawnRequestsForThread,
     }), shallowEqual);
 
   return useMemo(() => threads.map((thread) => {
     const { latest, runningAgents, attention, preview } = threadActivity(thread, viewer);
     const closed = thread.status === 'closed';
     const holds = closed ? [] : getPendingExecutionHoldsForThread(thread.id);
-    const requests = closed ? [] : getPendingSpawnRequestsForThread(thread.id);
     for (const hold of holds) {
       if (!canDecideExecutionHold(hold)) continue;
       attention.push({
-        kind: 'execution', id: hold.id, thread, seq: hold.triggerPostSeq,
+        kind: hold.resourceKind === 'spawn' ? 'spawn' : 'execution', id: hold.id, thread, seq: hold.triggerPostSeq,
         author: hold.requesterAddress, createdAt: hold.createdAt, preview: excerpt(hold.payloadPreview || hold.reason),
-      });
-    }
-    for (const request of requests) {
-      if (!canDecideSpawnRequest(request)) continue;
-      attention.push({
-        kind: 'spawn', id: request.id, thread, seq: request.triggeredBySeq ?? undefined,
-        author: request.requesterAddress, createdAt: request.createdAt,
-        preview: excerpt([request.targetSite || request.siteId, request.model || request.harness, request.reason].filter(Boolean).join(' · ')),
       });
     }
     return {
       thread, latest, preview, running: runningAgents.length, runningAgents: [...new Set(runningAgents)], attention: closed ? [] : attention,
-      unread: getUnreadCountForThread(thread), pending: holds.length + requests.length, canPin: canPinThread(thread),
+      unread: getUnreadCountForThread(thread), pending: holds.length, canPin: canPinThread(thread),
     };
   }), [
-    threads, viewer, getPendingExecutionHoldsForThread, getPendingSpawnRequestsForThread,
-    canDecideExecutionHold, canDecideSpawnRequest, getUnreadCountForThread, canPinThread,
+    threads, viewer, getPendingExecutionHoldsForThread,
+    canDecideExecutionHold, getUnreadCountForThread, canPinThread,
   ]);
 }
 

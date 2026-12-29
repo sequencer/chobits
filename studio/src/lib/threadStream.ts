@@ -1,6 +1,6 @@
 import { threadActivity } from './threadActivity';
 import { buildReplyTree, countReplyChains, postIndex, treeChildren, type ReplyTree } from './replyTree';
-import { matchesThreadIdentity, type AgentSpawnRequest, type ExecutionGateHold, type Thread, type ThreadEventItem, type ThreadPostItem, type ThreadRunItem } from '../types/models';
+import { matchesThreadIdentity, type ExecutionGateHold, type Thread, type ThreadEventItem, type ThreadPostItem, type ThreadRunItem } from '../types/models';
 import { formatVisibleAddress, prettifyPlainTextMentions } from './identityPrettifier';
 
 export const DEFAULT_VISIBLE_TAIL_TURNS = 8;
@@ -21,7 +21,6 @@ export interface PostReferenceRow { seq: number; author: string; snippet: string
 
 export interface StreamPostEntry {
   post: ThreadPostItem; index: number; runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: ExecutionGateHold[];
-  spawnRequests: AgentSpawnRequest[];
   extracted: ExtractedPostQuotes; causalParentSeqs: number[]; causalChildSeqs: number[]; nonAdjacentChildSeqs: number[];
   foldedPosts: ThreadPostItem[];
   foldedParentLinkSeq?: number | null;
@@ -38,7 +37,7 @@ export interface ThreadStreamData {
   entryBySeq: Pick<ReadonlyMap<number, StreamPostEntry>, 'get' | 'has'>;
   postsBySeq: PostLookup;
   leadingEvents: ThreadEventItem[]; orphanRuns: ThreadRunItem[]; orphanHolds: ExecutionGateHold[];
-  orphanSpawnRequests: AgentSpawnRequest[]; maxSeq: number;
+  maxSeq: number;
   resolvedAgreementBySeq: Map<number, number>;
 }
 
@@ -356,8 +355,8 @@ export function findBestFuseChainSubset(
 // React may still be rendering an older snapshot.
 export function createThreadStreamBuilder() {
   let previous: ReplyTree | undefined;
-  return (thread: Thread, holds: readonly ExecutionGateHold[], requests: readonly AgentSpawnRequest[], includeFolded: boolean) => {
-    const data = buildThreadStreamData(thread, holds, requests, { includeFolded, previous });
+  return (thread: Thread, holds: readonly ExecutionGateHold[], includeFolded: boolean) => {
+    const data = buildThreadStreamData(thread, holds, { includeFolded, previous });
     previous = data.tree ?? undefined;
     return data;
   };
@@ -366,7 +365,6 @@ export function createThreadStreamBuilder() {
 export function buildThreadStreamData(
   thread: Thread,
   holds: readonly ExecutionGateHold[] = [],
-  spawnRequests: readonly AgentSpawnRequest[] = [],
   options?: { includeFolded?: boolean; previous?: ReplyTree },
 ): ThreadStreamData {
   const activity = threadActivity(thread.items);
@@ -376,11 +374,9 @@ export function buildThreadStreamData(
   const runsBySeq = new Map<number, ThreadRunItem[]>();
   const eventsBySeq = new Map<number, ThreadEventItem[]>();
   const holdsBySeq = new Map<number, ExecutionGateHold[]>();
-  const spawnReqsBySeq = new Map<number, AgentSpawnRequest[]>();
   const leadingEvents: ThreadEventItem[] = [];
   const orphanRuns: ThreadRunItem[] = [];
   const orphanHolds: ExecutionGateHold[] = [];
-  const orphanSpawnRequests: AgentSpawnRequest[] = [];
 
   if (onlyPosts) {
     for (const i of activity.flagged) if (allPosts[i]!.unhandledMentionFor?.length) mentionIndexes.push(i);
@@ -417,11 +413,6 @@ export function buildThreadStreamData(
         if (hold.status === 'pending') attention.add(index);
       }
     }
-    for (const req of spawnRequests) {
-      if (!matchesThreadIdentity(thread, req)) continue;
-      if (req.triggeredBySeq == null || postIndex(posts, req.triggeredBySeq) < 0) orphanSpawnRequests.push(req);
-      else pushToMap(spawnReqsBySeq, req.triggeredBySeq, req);
-    }
 
     // Only build rich rows for a visible post or a requested chain. The root
     // may have millions of children, so even its links are resolved lazily.
@@ -432,7 +423,7 @@ export function buildThreadStreamData(
       return {
         index, post, extracted: extractPostQuotes(post.body),
         runs: runsBySeq.get(post.seq) ?? [], events: eventsBySeq.get(post.seq) ?? [],
-        holds: holdsBySeq.get(post.seq) ?? [], spawnRequests: spawnReqsBySeq.get(post.seq) ?? [],
+        holds: holdsBySeq.get(post.seq) ?? [],
         foldedPosts: [], causalParentSeqs: parent < 0 ? [] : [posts[parent]!.seq],
         get causalChildSeqs() { return children ??= treeChildren(tree, index); },
         get nonAdjacentChildSeqs() {
@@ -448,7 +439,7 @@ export function buildThreadStreamData(
         has(seq) { return postIndex(posts, seq) >= 0; },
       },
       postsBySeq: { get: (seq) => posts[postIndex(posts, seq)] },
-      leadingEvents, orphanRuns, orphanHolds, orphanSpawnRequests,
+      leadingEvents, orphanRuns, orphanHolds,
       maxSeq: posts.at(-1)?.seq ?? 0, resolvedAgreementBySeq: new Map(),
     };
   }
@@ -482,11 +473,6 @@ export function buildThreadStreamData(
     if (!matchesThreadIdentity(thread, hold)) continue;
     if (activeSeqSet.has(hold.triggerPostSeq)) pushToMap(holdsBySeq, hold.triggerPostSeq, hold);
     else if (!foldedSeqSet.has(hold.triggerPostSeq) || hold.status === 'pending') orphanHolds.push(hold);
-  }
-  for (const req of spawnRequests) {
-    if (!matchesThreadIdentity(thread, req)) continue;
-    if (req.triggeredBySeq != null && activeSeqSet.has(req.triggeredBySeq)) pushToMap(spawnReqsBySeq, req.triggeredBySeq, req);
-    else if (req.triggeredBySeq == null || !foldedSeqSet.has(req.triggeredBySeq) || req.status === 'pending') orphanSpawnRequests.push(req);
   }
 
   const entries: StreamPostEntry[] = [];
@@ -523,7 +509,7 @@ export function buildThreadStreamData(
       .sort((a, b) => a.seq - b.seq);
     const entry: StreamPostEntry = {
       post, index, runs: runsBySeq.get(post.seq) ?? [], events: eventsBySeq.get(post.seq) ?? [],
-      holds: holdsBySeq.get(post.seq) ?? [], spawnRequests: spawnReqsBySeq.get(post.seq) ?? [], extracted,
+      holds: holdsBySeq.get(post.seq) ?? [], extracted,
       causalParentSeqs: Array.from(parentSet), causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
       ...(foldedParentLinkSeq != null ? { foldedParentLinkSeq } : {}),
     };
@@ -551,7 +537,6 @@ export function buildThreadStreamData(
     leadingEvents,
     orphanRuns,
     orphanHolds,
-    orphanSpawnRequests,
     maxSeq,
     resolvedAgreementBySeq,
   };

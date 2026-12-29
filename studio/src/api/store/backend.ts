@@ -164,7 +164,7 @@ export function useStudioBackend(
       setWorkerAccounts, setTeams, setCronjobs, setSecrets, setThemeState, setViewerState, setSites,
       setIdentities, setProjects, setThreads, dispatchNavigation, setActiveThreadId, setFilesByThread,
       setFoldersByThread, setGitByThread, setEditorWordWrapState, setCompareSideBySideState, setWikiByProject,
-      setUserPinnedByViewer, setUserThreadDraftsByViewer, setExecutionHolds, setInvitations, setSpawnRequests,
+      setUserPinnedByViewer, setUserThreadDraftsByViewer, setExecutionHolds, setInvitations,
       setCompletionModel, setExecutionGatePolicy,
     } = updates;
     if (typeof data.peeringEnabled === 'boolean') setPeeringEnabled(data.peeringEnabled);
@@ -226,7 +226,6 @@ export function useStudioBackend(
     if (data.wikiByProject) setWikiByProject(data.wikiByProject);
     if (data.executionHolds) setExecutionHolds(data.executionHolds);
     if (Array.isArray(data.invitations)) setInvitations(data.invitations);
-    if (Array.isArray(data.spawnRequests)) setSpawnRequests(data.spawnRequests);
     setCompletionModel(data.completionModel);
     if (data.executionGatePolicy) setExecutionGatePolicy(data.executionGatePolicy);
     if (data.resourceShares) setResourceShares(data.resourceShares);

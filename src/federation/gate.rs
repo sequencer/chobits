@@ -42,6 +42,11 @@ pub struct ExecutionHoldRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_post_seq: Option<u64>,
     pub target_membership_id: String,
+    pub resource_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_config: Option<Value>,
     pub target_address: Address,
     pub requester_address: Address,
     pub authorized_input_hash: String,
@@ -79,6 +84,12 @@ pub struct HoldDecisionRequest {
     pub authorized_input_hash: Option<String>,
     #[serde(default, alias = "permission_ceiling")]
     pub permission_ceiling: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, alias = "reasoning_effort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default, alias = "grant_policy")]
     pub grant_policy: Option<String>,
     #[serde(default, alias = "confirm_related_holds")]
@@ -198,6 +209,18 @@ fn row_to_hold_record(row: &sqlx::sqlite::SqliteRow) -> FedResult<ExecutionHoldR
         serde_json::from_str(&row.try_get::<String, _>("approvers_json")?).unwrap_or_default();
     let attachments: Value =
         parse_json(&row.try_get::<String, _>("attachments_json")?).unwrap_or_else(|_| json!([]));
+    let resource_kind: String = row
+        .try_get::<String, _>("resource_kind")
+        .unwrap_or_else(|_| "agent".to_owned());
+    let reservation_id: Option<String> = row
+        .try_get::<Option<String>, _>("reservation_id")
+        .unwrap_or(None);
+    let spawn_config: Option<Value> = row
+        .try_get::<Option<String>, _>("spawn_config_json")
+        .ok()
+        .flatten()
+        .and_then(|s| parse_json(&s).ok())
+        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
     Ok(ExecutionHoldRecord {
         id: parse_uuid(&row.try_get::<String, _>("id")?)?,
         wake_id: parse_uuid(&row.try_get::<String, _>("wake_id")?)?,
@@ -207,6 +230,9 @@ fn row_to_hold_record(row: &sqlx::sqlite::SqliteRow) -> FedResult<ExecutionHoldR
         },
         trigger_post_seq: row.try_get::<Option<i64>, _>("trigger_post_seq")?.map(|s| s as u64),
         target_membership_id: row.try_get("target_membership_id")?,
+        resource_kind,
+        reservation_id,
+        spawn_config,
         target_address: Address::from_str(&row.try_get::<String, _>("target_address")?)?,
         requester_address: Address::from_str(&row.try_get::<String, _>("requester_address")?)?,
         authorized_input_hash: row.try_get("authorized_input_hash")?,
@@ -290,40 +316,6 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
         Ok(1)
-    }
-
-    /// Evaluate Execution Gate policy for an incoming wake targeting a local agent.
-    /// Evaluates agent and worker policies independently; rejection beats hold.
-    pub(crate) async fn evaluate_wake_execution_gate_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        target_agent: &Address,
-        worker_address: &Address,
-        requester: &Address,
-    ) -> FedResult<AgentAccessDecision> {
-        let eval = self
-            .evaluate_wake_gate_detailed_tx(tx, target_agent, worker_address, requester)
-            .await?;
-        if let AgentAccessDecision::Reject { reason } = eval.agent_decision {
-            return Ok(AgentAccessDecision::Reject { reason });
-        }
-        if let AgentAccessDecision::Reject { reason } = eval.worker_decision {
-            return Ok(AgentAccessDecision::Reject { reason });
-        }
-        // Preserve separate decisions via detailed API; summary returns Hold if either requires Hold.
-        if let AgentAccessDecision::Hold { reason, approvers } = eval.agent_decision {
-            return Ok(AgentAccessDecision::Hold { reason, approvers });
-        }
-        if let AgentAccessDecision::Hold { reason, approvers } = eval.worker_decision {
-            return Ok(AgentAccessDecision::Hold { reason, approvers });
-        }
-        let sponsor = match (eval.agent_decision, eval.worker_decision) {
-            (AgentAccessDecision::Allow { sponsor: s1 }, AgentAccessDecision::Allow { sponsor: s2 }) => {
-                s1.or(s2)
-            }
-            _ => None,
-        };
-        Ok(AgentAccessDecision::Allow { sponsor })
     }
 
     /// Evaluate agent and worker Execution Gate policies independently (Finding 6).
@@ -475,7 +467,7 @@ impl FederationEngine {
         Ok((decision, policy_version))
     }
 
-    async fn find_active_resource_share_tx(
+    pub(crate) async fn find_active_resource_share_tx(
         &self,
         tx: &mut SqliteConnection,
         resource: &Address,
@@ -627,7 +619,25 @@ impl FederationEngine {
             return Err(FedError::BadRequest(format!("Invalid grant_policy '{gp}'")));
         }
 
+        // Pre-fetch local worker catalog outside the write transaction if this is a spawn hold.
+        let pre_spawn_meta: Option<(String, String, String)> = sqlx::query(
+            "SELECT resource_kind, home_site, thread_id FROM execution_holds WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(hold_id.hyphenated().to_string())
+        .fetch_optional(self.db.pool())
+        .await?
+        .map(|r| (r.get(0), r.get(1), r.get(2)));
+        let local_catalog_opt = if pre_spawn_meta.as_ref().is_some_and(|(k, _, _)| k == "spawn")
+            && req.action == HoldDecisionAction::Release
+        {
+            Some(self.build_local_worker_catalog(Some(self.site_id())).await?)
+        } else {
+            None
+        };
+
         let mut wake_to_admit: Option<ThreadRef> = None;
+        let mut notify_outbox_after = false;
         let mut tx = self.db.begin_write().await?;
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
@@ -665,8 +675,19 @@ impl FederationEngine {
         {
             return Err(FedError::conflict(format!("Hold '{hold_id}' has expired")));
         }
-        // Fail closed when approvers is empty unless caller is site admin (Finding 6).
-        if !is_admin && (hold.approvers.is_empty() || !address_matches_any(&actor.address, &hold.approvers)) {
+        let is_spawn_hold = hold.resource_kind == "spawn";
+        let actor_is_thread_admin = if is_spawn_hold {
+            self.get_actor_thread_role_tx(&mut *tx, &hold.thread, actor)
+                .await?
+                .is_some_and(|(_, r)| r.can_admin())
+        } else {
+            false
+        };
+        // Fail closed when approvers is empty unless caller is site admin (or human thread admin for spawn holds).
+        if !is_admin
+            && !(is_spawn_hold && actor_is_thread_admin)
+            && (hold.approvers.is_empty() || !address_matches_any(&actor.address, &hold.approvers))
+        {
             return Err(FedError::Forbidden(
                 "Actor is not authorized to decide this hold".into(),
             ));
@@ -683,8 +704,9 @@ impl FederationEngine {
             return Err(FedError::conflict("Hold wake_id mismatch"));
         }
 
-        // Recheck open thread, active target membership, and unfolded trigger on release (Finding 6).
+        // Recheck open thread, active target membership (or reservation for spawn holds), and unfolded trigger.
         let mut effective_ceiling = hold.permission_ceiling.clone();
+        let mut spawn_materialized_local: Option<(String, Address)> = None;
         if req.action == HoldDecisionAction::Release && hold.thread.thread_id != "_slot_borrow" {
             let tstatus: Option<String> = sqlx::query_scalar(
                 "SELECT status FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
@@ -696,20 +718,6 @@ impl FederationEngine {
             .await?;
             if tstatus.as_deref() != Some("open") {
                 return Err(FedError::conflict("Thread is no longer open"));
-            }
-            let active_mem: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM thread_memberships
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                   AND lower(member_address) = lower($4) AND active = 1",
-            )
-            .bind(self.site_id())
-            .bind(&hold.thread.home_site)
-            .bind(&hold.thread.thread_id)
-            .bind(hold.target_address.as_canonical())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if active_mem.is_none() {
-                return Err(FedError::conflict("Target agent is no longer an active thread member"));
             }
             if let Some(trig_seq) = hold.trigger_post_seq {
                 let fused: Option<Option<i64>> = sqlx::query_scalar(
@@ -726,18 +734,220 @@ impl FederationEngine {
                     return Err(FedError::conflict("Trigger post has been folded into an agreement"));
                 }
             }
-            if let Some(ref req_ceil_raw) = req.permission_ceiling {
-                let req_ceil = crate::federation::types::normalize_permission_strict(req_ceil_raw)?;
-                let cur_ceil = crate::federation::types::normalize_permission_strict(&hold.permission_ceiling)
-                    .unwrap_or(crate::federation::types::PERM_READ_ONLY);
-                if crate::federation::types::perm_rank(req_ceil).unwrap_or(0)
-                    > crate::federation::types::perm_rank(cur_ceil).unwrap_or(0)
-                {
-                    return Err(FedError::Forbidden(format!(
-                        "Requested permission ceiling '{req_ceil}' exceeds hold ceiling '{cur_ceil}'"
+            if is_spawn_hold {
+                let res_id = hold.reservation_id.as_deref().ok_or_else(|| {
+                    FedError::conflict("Spawn hold is missing reservation_id")
+                })?;
+                let rr = sqlx::query(
+                    "SELECT id, agent_id, address, name, display_name, worker_address, target_site,
+                            harness, model, reasoning_effort, sandbox_mode, account_slot_id,
+                            trigger_policy, reason, requester_address, requester_is_human,
+                            triggered_by_seq, source_wake_id, source_hop_depth, status
+                     FROM thread_agent_reservations
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&hold.thread.home_site)
+                .bind(&hold.thread.thread_id)
+                .bind(res_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| FedError::conflict("Reservation not found"))?;
+                let rstatus: String = rr.try_get("status")?;
+                if matches!(rstatus.as_str(), "rejected" | "cancelled" | "failed") {
+                    return Err(FedError::conflict(format!(
+                        "Reservation '{res_id}' is already terminal ({rstatus})"
                     )));
                 }
-                effective_ceiling = req_ceil.to_owned();
+                let res_row = crate::federation::studio_store::ActiveReservationRow {
+                    id: rr.try_get("id")?,
+                    agent_id: rr.try_get("agent_id")?,
+                    address: Address::from_str(&rr.try_get::<String, _>("address")?)?,
+                    name: rr.try_get("name")?,
+                    display_name: rr.try_get("display_name")?,
+                    worker_address: rr.try_get("worker_address")?,
+                    target_site: rr.try_get("target_site")?,
+                    harness: rr.try_get("harness")?,
+                    model: rr.try_get("model")?,
+                    reasoning_effort: rr.try_get("reasoning_effort")?,
+                    sandbox_mode: rr.try_get("sandbox_mode")?,
+                    account_slot_id: rr.try_get("account_slot_id")?,
+                    trigger_policy: rr.try_get("trigger_policy")?,
+                    reason: rr.try_get("reason")?,
+                    requester_address: rr.try_get("requester_address")?,
+                    requester_is_human: rr.try_get::<i64, _>("requester_is_human")? != 0,
+                    status: rstatus.clone(),
+                };
+                let chosen_model = req
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&res_row.model)
+                    .to_owned();
+                let chosen_effort: Option<String> = match req.reasoning_effort.as_deref() {
+                    Some(raw) => {
+                        let t = raw.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    }
+                    None => {
+                        if req.model.as_deref().is_some_and(|m| m.trim() != res_row.model) {
+                            None
+                        } else {
+                            res_row.reasoning_effort.clone()
+                        }
+                    }
+                };
+                let chosen_perm = match req.permission_ceiling.as_deref() {
+                    Some(raw) => crate::federation::types::normalize_permission_strict(raw)?.to_owned(),
+                    None => res_row.sandbox_mode.clone(),
+                };
+                effective_ceiling = chosen_perm.clone();
+                let chosen_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(n) => crate::federation::studio_store::validate_agent_name(n)?,
+                    None => res_row.name.clone(),
+                };
+
+                let is_local_target = res_row.target_site.eq_ignore_ascii_case(self.site_id());
+                if is_local_target {
+                    if let Some(ref cat) = local_catalog_opt
+                        && let Some(err_msg) =
+                            crate::federation::studio_store::validate_worker_selection_against_catalog(
+                                cat,
+                                &res_row.harness,
+                                &chosen_model,
+                                chosen_effort.as_deref(),
+                                &chosen_perm,
+                            )
+                    {
+                        return Err(FedError::BadRequest(err_msg));
+                    }
+                    if rstatus != "materialized" {
+                        let (mid, mat_addr, mat_effects) = self
+                            .materialize_local_reservation_tx(
+                                &mut *tx,
+                                &hold.thread,
+                                &res_row,
+                                Some((
+                                    Some(&chosen_name),
+                                    Some(&chosen_model),
+                                    Some(chosen_effort.as_deref().unwrap_or("")),
+                                    Some(&chosen_perm),
+                                )),
+                            )
+                            .await?;
+                        self.append_home_revision_tx(&mut *tx, &hold.thread, mat_effects, &[])
+                            .await?;
+                        spawn_materialized_local = Some((mid, mat_addr));
+                        notify_outbox_after = true;
+                    }
+                } else if rstatus == "pending_approval" || rstatus == "reserved" {
+                    // Remote target: approve disclosure and enqueue /threads/provision carrying pre-allocated agent_id.
+                    let prov_op_id = uuid::Uuid::new_v4();
+                    let agent_uuid = uuid::Uuid::parse_str(&res_row.agent_id)
+                        .map_err(|_| FedError::Internal(anyhow::anyhow!("Invalid reservation agent_id")))?;
+                    let updated_addr = Address::with_id(&chosen_name, &agent_uuid, &res_row.target_site)?;
+                    let prov_op = crate::federation::types::ThreadOpPayload {
+                        version: crate::federation::types::PROTOCOL_VERSION,
+                        operation_id: prov_op_id,
+                        origin_site: self.site_id().to_owned(),
+                        destination_site: res_row.target_site.clone(),
+                        thread: hold.thread.clone(),
+                        actor: None,
+                        membership_id: None,
+                        kind: "provision".into(),
+                        issued_at: Utc::now(),
+                        body: json!({
+                            "request_id": res_row.id,
+                            "agent_id": res_row.agent_id,
+                            "requester": res_row.requester_address,
+                            "approver": actor.address.as_canonical(),
+                            "worker_address": res_row.worker_address,
+                            "harness": res_row.harness,
+                            "model": chosen_model,
+                            "reasoning_effort": chosen_effort,
+                            "sandbox_mode": chosen_perm,
+                            "requested_name": chosen_name,
+                        }),
+                    };
+                    let prov_json = crate::federation::db::to_json(&prov_op)?;
+                    let now_iso_s = now.to_rfc3339();
+                    sqlx::query(
+                        "UPDATE thread_agent_reservations
+                         SET status = 'provisioning', name = $5, address = $6, model = $7,
+                             reasoning_effort = $8, sandbox_mode = $9,
+                             provision_operation_id = $10, provision_payload_json = $11,
+                             decided_by = $12, decided_at = $13, decision_note = $14, updated_at = $13
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hold.thread.home_site)
+                    .bind(&hold.thread.thread_id)
+                    .bind(&res_row.id)
+                    .bind(&chosen_name)
+                    .bind(updated_addr.as_canonical())
+                    .bind(&chosen_model)
+                    .bind(chosen_effort.as_deref())
+                    .bind(&chosen_perm)
+                    .bind(prov_op_id.hyphenated().to_string())
+                    .bind(&prov_json)
+                    .bind(actor.address.as_canonical())
+                    .bind(&now_iso_s)
+                    .bind(req.reason.as_deref())
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_wakes SET target_address = $5, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND reservation_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hold.thread.home_site)
+                    .bind(&hold.thread.thread_id)
+                    .bind(&res_row.id)
+                    .bind(updated_addr.as_canonical())
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    let _ = self
+                        .enqueue_peer_op_tx(&mut *tx, "/threads/provision", prov_op)
+                        .await?;
+                    if let Some(eff) = self
+                        .build_reservation_effect_tx(&mut *tx, &hold.thread, &res_row.id)
+                        .await?
+                    {
+                        self.append_home_revision_tx(&mut *tx, &hold.thread, vec![eff], &[])
+                            .await?;
+                    }
+                    notify_outbox_after = true;
+                }
+            } else {
+                let active_mem: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM thread_memberships
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND lower(member_address) = lower($4) AND active = 1",
+                )
+                .bind(self.site_id())
+                .bind(&hold.thread.home_site)
+                .bind(&hold.thread.thread_id)
+                .bind(hold.target_address.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?;
+                if active_mem.is_none() {
+                    return Err(FedError::conflict("Target agent is no longer an active thread member"));
+                }
+                if let Some(ref req_ceil_raw) = req.permission_ceiling {
+                    let req_ceil = crate::federation::types::normalize_permission_strict(req_ceil_raw)?;
+                    let cur_ceil = crate::federation::types::normalize_permission_strict(&hold.permission_ceiling)
+                        .unwrap_or(crate::federation::types::PERM_READ_ONLY);
+                    if crate::federation::types::perm_rank(req_ceil).unwrap_or(0)
+                        > crate::federation::types::perm_rank(cur_ceil).unwrap_or(0)
+                    {
+                        return Err(FedError::Forbidden(format!(
+                            "Requested permission ceiling '{req_ceil}' exceeds hold ceiling '{cur_ceil}'"
+                        )));
+                    }
+                    effective_ceiling = req_ceil.to_owned();
+                }
             }
         }
 
@@ -1009,6 +1219,80 @@ impl FederationEngine {
                 .bind(req.reason.as_deref().unwrap_or("Execution hold rejected"))
                 .execute(&mut *tx)
                 .await?;
+
+                if hrec.resource_kind == "spawn"
+                    && let Some(ref res_id) = hrec.reservation_id
+                {
+                    let upd_res = sqlx::query(
+                        "UPDATE thread_agent_reservations
+                         SET status = 'rejected', decided_by = $5, decided_at = $6,
+                             decision_note = $7, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4
+                           AND status IN ('reserved', 'pending_approval')",
+                    )
+                    .bind(self.site_id())
+                    .bind(&hrec.thread.home_site)
+                    .bind(&hrec.thread.thread_id)
+                    .bind(res_id)
+                    .bind(actor.address.as_canonical())
+                    .bind(&now_str)
+                    .bind(req.reason.as_deref().unwrap_or("Spawn hold rejected"))
+                    .execute(&mut *tx)
+                    .await?;
+                    if upd_res.rows_affected() > 0 {
+                        // Invalidate sibling pending spawn holds & reject their wakes for the same unmaterialized reservation.
+                        sqlx::query(
+                            "UPDATE execution_holds SET status = 'invalidated', decided_by = $5, decided_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND reservation_id = $4 AND status = 'pending'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&hrec.thread.home_site)
+                        .bind(&hrec.thread.thread_id)
+                        .bind(res_id)
+                        .bind(actor.address.as_canonical())
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE thread_wakes SET status = 'rejected', final_summary = $5, updated_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND reservation_id = $4 AND status = 'held'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&hrec.thread.home_site)
+                        .bind(&hrec.thread.thread_id)
+                        .bind(res_id)
+                        .bind(req.reason.as_deref().unwrap_or("Spawn hold rejected"))
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE thread_runs SET status = 'cancelled', finished_at = $5, summary = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND wake_id IN (
+                                   SELECT wake_id FROM thread_wakes
+                                   WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND reservation_id = $4
+                               ) AND status = 'held'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&hrec.thread.home_site)
+                        .bind(&hrec.thread.thread_id)
+                        .bind(res_id)
+                        .bind(&now_str)
+                        .bind(req.reason.as_deref().unwrap_or("Spawn hold rejected"))
+                        .execute(&mut *tx)
+                        .await?;
+                        if let Some(eff) = self
+                            .build_reservation_effect_tx(&mut *tx, &hrec.thread, res_id)
+                            .await?
+                        {
+                            self.append_home_revision_tx(&mut *tx, &hrec.thread, vec![eff], &[])
+                                .await?;
+                        }
+                        notify_outbox_after = true;
+                    }
+                }
             }
         }
 
@@ -1056,10 +1340,15 @@ impl FederationEngine {
         .await?;
         let updated_hold = row_to_hold_record(&updated_row)?;
         if req.action == HoldDecisionAction::Release && hold.thread.thread_id != "_slot_borrow" {
-            wake_to_admit = Some(hold.thread.clone());
+            if !is_spawn_hold || spawn_materialized_local.is_some() {
+                wake_to_admit = Some(hold.thread.clone());
+            }
         }
         tx.commit().await?;
 
+        if notify_outbox_after {
+            self.notify_outbox();
+        }
         if let Some(ref tref) = wake_to_admit {
             let _ = self.admit_waiting_wakes_for_thread(tref).await;
             self.notify_wake_admission();

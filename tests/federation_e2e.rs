@@ -13,8 +13,8 @@ use chobits::federation::crypto::sha256_hex;
 use chobits::federation::db::{FedDb, open_sqlite_pool};
 use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use chobits::federation::studio_store::{
-    CommitFuseDraftReq, CreateAgentSpawnReq, CreateFuseDraftReq, CreateInvitationReq,
-    CreateThreadReq, DecideSpawnRequestReq, SpawnAgentDirectReq, SubmitPostReq, UpdateThreadReq,
+    CommitFuseDraftReq, CreateFuseDraftReq, CreateInvitationReq,
+    CreateThreadReq, ReserveAgentReq, SpawnAgentDirectReq, SubmitPostReq, UpdateThreadReq,
 };
 use chobits::federation::types::{
     Actor, Address, AgentPolicyRule, AttachmentManifest, CheckpointRequest, ClaimTurnRequest,
@@ -1120,24 +1120,22 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     let tref = ThreadRef::new("home", &tid).unwrap();
 
     // Enroll a remote agent on exec and invite it to home thread.
+    let local_th = exec
+        .create_studio_thread(
+            &exec_admin,
+            CreateThreadReq {
+                title: "seed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seed_tid = local_th["threadId"].as_str().unwrap().to_owned();
     let agent_dto = exec
         .spawn_direct_agent(
             &exec_admin,
             SpawnAgentDirectReq {
-                thread_id: {
-                    // Create a replica row first via invitation flow after agent exists.
-                    let local_th = exec
-                        .create_studio_thread(
-                            &exec_admin,
-                            CreateThreadReq {
-                                title: "seed".into(),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    local_th["threadId"].as_str().unwrap().to_owned()
-                },
+                thread_id: seed_tid.clone(),
                 harness: Some("codex".into()),
                 name: Some("workerbot".into()),
                 sandbox_mode: Some("workspace-write".into()),
@@ -1148,6 +1146,31 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
         .unwrap();
     let agent_addr = Address::from_str(agent_dto["address"].as_str().unwrap()).unwrap();
     let agent_id = agent_addr.discriminator_id().unwrap().to_owned();
+
+    // Materialize the lazy human reservation on exec via a mention post in seed thread,
+    // then clear seed thread's queued turn/wake so it does not serialize the real thread's wake.
+    exec.submit_studio_post(
+        &exec_admin,
+        &seed_tid,
+        SubmitPostReq {
+            text: Some(format!("@{} materialize", agent_addr.as_canonical())),
+            ..Default::default()
+        },
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM turns WHERE site_id = 'exec' AND thread_id = $1")
+        .bind(&seed_tid)
+        .execute(exec.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM thread_wakes WHERE site_id = 'exec' AND thread_id = $1")
+        .bind(&seed_tid)
+        .execute(exec.db.pool())
+        .await
+        .unwrap();
 
     // Rebind agent to the real home ThreadRef on exec.
     sqlx::query("UPDATE agents SET home_site = $2, thread_id = $3 WHERE site_id = $1 AND address = $4")
@@ -1561,9 +1584,24 @@ async fn e2e_agent_to_agent_cross_site_mention_dedup_no_callback_and_hop_pause()
         is_human: false,
         user_id: None,
     };
-    for ag in [&a1, &a2] {
-        let _ = ag;
-    }
+
+    // Materialize both lazy human reservations via a human mention post before agents post.
+    home.submit_studio_post(
+        &alice,
+        &tid,
+        SubmitPostReq {
+            text: Some(format!(
+                "@{} @{} join thread",
+                a1.address.as_canonical(),
+                a2.address.as_canonical()
+            )),
+            ..Default::default()
+        },
+        None,
+        0,
+    )
+    .await
+    .unwrap();
 
     // Mention @deepseek TWICE in the same agent post -> exactly ONE wake.
     let p1 = home
@@ -1684,7 +1722,7 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
 
     // 6a. Loading catalog (no models reported yet) must be rejected with `models_loading`.
     let err_loading = site_a
-        .create_agent_spawn_request(
+        .reserve_agent_for_thread(
             &req_agent,
             &tref,
             None,
@@ -1692,7 +1730,7 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
             0,
             false,
             None,
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 worker_address: Some("codex@site-b".into()),
                 ..Default::default()
             },
@@ -1733,7 +1771,7 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
 
     // 6b. Bare harness `codex` across two remote sites -> 409 ambiguous_worker.
     let err_ambig = site_a
-        .create_agent_spawn_request(
+        .reserve_agent_for_thread(
             &req_agent,
             &tref,
             None,
@@ -1741,7 +1779,7 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
             0,
             false,
             None,
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 harness: Some("codex".into()),
                 ..Default::default()
             },
@@ -1752,7 +1790,7 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
 
     // 6c. Reasoning effort from a different model (`xhigh` belongs to `m-beta`, not `m-alpha`).
     let err_eff = site_a
-        .create_agent_spawn_request(
+        .reserve_agent_for_thread(
             &req_agent,
             &tref,
             None,
@@ -1760,7 +1798,7 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
             0,
             false,
             None,
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 worker_address: Some("codex@site-b".into()),
                 model: Some("m-alpha".into()),
                 reasoning_effort: Some("xhigh".into()),
@@ -1771,121 +1809,225 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
         .unwrap_err();
     assert_eq!(err_eff.status_code(), 400);
 
-    // 6d. Local capability change during review -> fails without silent substitution.
-    let (local_eng, _ul, hl) = spawn_local_site("cap-site", &dir, |_| {}).await;
-    poll_idle_worker(&local_eng, "codex").await;
-    let l_admin = local_eng.ensure_human_user("iss", "admin", "admin", "Admin").await.unwrap();
-    let l_th = local_eng
-        .create_studio_thread(
-            &l_admin,
-            CreateThreadReq {
-                title: "Cap change".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let l_tid = l_th["threadId"].as_str().unwrap().to_owned();
-    let l_tref = ThreadRef::new("cap-site", &l_tid).unwrap();
-    let l_req_agent = Actor {
-        address: Address::with_id("req", &new_uuid_v4(), "cap-site").unwrap(),
-        is_human: false,
-        user_id: None,
-    };
-    sqlx::query(
-        "INSERT INTO thread_memberships (
-            membership_id, site_id, home_site, thread_id, member_address,
-            member_site, member_account_id, member_kind, role, trigger_policy,
-            active, admitted_revision, created_at, updated_at
-         ) VALUES ($1, 'cap-site', 'cap-site', $2, $3, 'cap-site', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
-    )
-    .bind(new_uuid_v4().to_string())
-    .bind(&l_tid)
-    .bind(l_req_agent.address.as_canonical())
-    .bind(l_req_agent.address.discriminator_id().unwrap())
-    .bind(Utc::now().to_rfc3339())
-    .execute(local_eng.db.pool())
-    .await
-    .unwrap();
-    local_eng
-        .worker_report_models(WorkerModelsReportRequest {
-            worker_id: "w-cap".into(),
-            harness: "codex".into(),
-            default_model: Some("m-old".into()),
-            models: vec![HarnessModelSpec {
-                id: "m-old".into(),
-                display_name: None,
-                is_default: true,
-                reasoning_efforts: vec!["low".into()],
-                default_reasoning_effort: Some("low".into()),
-            }],
-        })
-        .await
-        .unwrap();
-    let sr = local_eng
-        .create_agent_spawn_request(
-            &l_req_agent,
-            &l_tref,
+    // 6d. Cross-site lazy reservation discloses ZERO thread data to site-b until home releases the hold.
+    let remote_res = site_a
+        .reserve_agent_for_thread(
+            &req_agent,
+            &tref,
             None,
             None,
             0,
             false,
-            Some("cap-key-1"),
-            CreateAgentSpawnReq {
-                worker_address: Some("codex@cap-site".into()),
-                model: Some("m-old".into()),
-                reasoning_effort: Some("low".into()),
+            Some("remote-res-1"),
+            ReserveAgentReq {
+                worker_address: Some("codex@site-b".into()),
+                model: Some("m-alpha".into()),
+                reasoning_effort: Some("high".into()),
+                name: Some("remote-rev".into()),
+                reason: Some("Cross-site review".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let sr_id = sr["id"].as_str().unwrap().to_owned();
+    let remote_addr = remote_res["address"].as_str().unwrap().to_owned();
+    let remote_agent_id = remote_res["agentId"].as_str().unwrap().to_owned();
+    let b_threads_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE site_id = 'site-b'")
+        .fetch_one(site_b.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(b_threads_before, 0, "reserving remote agent must NOT disclose thread to site-b");
 
-    // Remove `m-old` before approval -> MUST fail without substituting `m-new`.
-    local_eng
-        .worker_report_models(WorkerModelsReportRequest {
-            worker_id: "w-cap".into(),
-            harness: "codex".into(),
-            default_model: Some("m-new".into()),
-            models: vec![HarnessModelSpec {
-                id: "m-new".into(),
-                display_name: None,
-                is_default: true,
-                reasoning_efforts: vec!["low".into()],
-                default_reasoning_effort: Some("low".into()),
-            }],
+    // Agent mentions remote reserved handle -> home holds wake, site-b STILL has zero threads!
+    site_a
+        .submit_studio_post(
+            &req_agent,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{remote_addr} please review")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let b_threads_while_held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE site_id = 'site-b'")
+        .fetch_one(site_b.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(b_threads_while_held, 0, "held cross-site spawn must NOT disclose thread to site-b");
+
+    // Configure site-b's resource owner Execution Gate to hold codex@site-b for remote requesters.
+    let b_owner = site_b
+        .ensure_human_user("iss", "owner-b", "owner-b", "OwnerB")
+        .await
+        .unwrap();
+    site_b
+        .grant_console_admin(&b_owner.address.as_canonical())
+        .await
+        .unwrap();
+    site_b
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: "codex@site-b".into(),
+            access_mode: "mesh".into(),
+            allow: vec![],
+            hold: vec![req_agent.address.as_canonical()],
+            approvers: vec![b_owner.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "hold".into(),
         })
         .await
         .unwrap();
-    let decided = local_eng
-        .decide_spawn_request(
-            &l_admin,
-            &sr_id,
-            DecideSpawnRequestReq {
-                decision: "approve".into(),
-                decision_note: None,
-                worker_address: None,
+
+    // Approve home spawn hold (as thread admin alice) -> site-b provisions with exact pre-allocated `agent_id`.
+    let holds = site_a.list_execution_holds(&alice, Some("pending")).await.unwrap();
+    let spawn_hold = holds
+        .iter()
+        .find(|h| h.resource_kind == "spawn" && h.target_address.as_canonical() == remote_addr)
+        .expect("home spawn hold");
+    site_a
+        .decide_execution_hold(
+            &alice,
+            spawn_hold.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                wake_id: Some(spawn_hold.wake_id),
+                authorized_input_hash: Some(spawn_hold.authorized_input_hash.clone()),
+                permission_ceiling: None,
                 model: None,
                 reasoning_effort: None,
-                sandbox_mode: None,
                 name: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(decided["status"].as_str(), Some("failed"));
-    assert!(decided["spawnedAgentAddress"].is_null());
+    // Flush provision op (home -> site-b), then flush resulting wake op (home -> site-b).
+    let _ = site_a.flush_outbox_once().await.unwrap();
+    let _ = site_a.flush_outbox_once().await.unwrap();
+    let b_agent_id: Option<String> = sqlx::query_scalar(
+        "SELECT agent_id FROM agents WHERE site_id = 'site-b' AND lower(agent_id) = lower($1)",
+    )
+    .bind(&remote_agent_id)
+    .fetch_optional(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        b_agent_id.as_deref(),
+        Some(remote_agent_id.as_str()),
+        "site-b must preserve pre-allocated agent_id"
+    );
+
+    // Sync site-b and verify site-b's Execution Gate holds the wake for b_owner.
+    site_b.sync_remote_thread(&tref).await.unwrap();
+    let _ = site_b.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+    let b_holds = site_b
+        .list_execution_holds(&b_owner, Some("pending"))
+        .await
+        .unwrap();
+    assert!(
+        !b_holds.is_empty(),
+        "site-b resource owner must receive a pending execution hold for the provisioned remote agent"
+    );
+    for bh in &b_holds {
+        site_b
+            .decide_execution_hold(
+                &b_owner,
+                bh.id,
+                HoldDecisionRequest {
+                    action: HoldDecisionAction::Release,
+                    wake_id: Some(bh.wake_id),
+                    authorized_input_hash: Some(bh.authorized_input_hash.clone()),
+                    permission_ceiling: None,
+                    model: None,
+                    reasoning_effort: None,
+                    name: None,
+                    grant_policy: None,
+                    confirm_related_holds: false,
+                    confirmed_related_holds: vec![],
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let b_claim = site_b
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-site-b".into(),
+            worker_instance_id: new_uuid_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("site-b worker must claim turn after resource owner releases hold");
+    assert_eq!(
+        b_claim.conversation_address.discriminator_id(),
+        Some(remote_agent_id.as_str()),
+        "claimed turn must carry the exact pre-allocated agent_id"
+    );
+    assert_eq!(
+        b_claim.input_snapshot.payload.model.as_deref(),
+        Some("m-alpha")
+    );
+    assert_eq!(
+        b_claim.input_snapshot.payload.metadata["reasoning_effort"].as_str(),
+        Some("high")
+    );
+
+    // 6e. Remote participating site agent reserving via /threads/submit `kind = "reserve_agent"` gets canonical handle from home.
+    let b_req_agent = Actor {
+        address: Address::from_str(&remote_addr).unwrap(),
+        is_human: false,
+        user_id: None,
+    };
+    let remote_submitted_res = site_b
+        .reserve_agent_for_thread(
+            &b_req_agent,
+            &tref,
+            None,
+            Some(b_claim.wake_id.to_string()),
+            0,
+            false,
+            Some("remote-relay-res-1"),
+            ReserveAgentReq {
+                worker_address: Some("codex@site-b".into()),
+                model: Some("m-alpha".into()),
+                reasoning_effort: Some("low".into()),
+                name: Some("b-subagent".into()),
+                reason: Some("Relay reserve check".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let relay_addr = remote_submitted_res["address"].as_str().unwrap();
+    assert!(
+        relay_addr.starts_with("b-subagent@site-b~"),
+        "expected canonical handle from home, got {relay_addr}"
+    );
+    let b_sub_exists_on_b: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE site_id = 'site-b' AND lower(address) = lower($1)",
+    )
+    .bind(relay_addr)
+    .fetch_one(site_b.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(b_sub_exists_on_b, 0, "relay reservation must not create an agent row before mention");
 
     abort_all(ha);
     abort_all(hb);
     abort_all(hc);
-    abort_all(hl);
 }
 
 // ============================================================================
-// Test 7: Spawn request retry, approval retry, rejection, requester removal
-//         before enrollment, and blank initial prompt (zero wakes)
+// Test 7: Reservation retry, unified hold reject/approve, idempotency conflict
 // ============================================================================
 
 #[tokio::test]
@@ -1943,24 +2085,23 @@ async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
     .await
     .unwrap();
 
-    // 7a. Retry spawn request with identical Idempotency-Key -> same request id; changed input -> 409.
-    let sr_req = CreateAgentSpawnReq {
+    // 7a. Retry reservation with identical Idempotency-Key -> same reservation id; changed input -> 409.
+    let sr_req = ReserveAgentReq {
         worker_address: Some("codex@spawn-site".into()),
         name: Some("helper1".into()),
-        initial_prompt: Some("Please audit timeout logic.".into()),
         ..Default::default()
     };
     let s1 = eng
-        .create_agent_spawn_request(&req_agent, &tref, Some(1), None, 0, false, Some("idem-1"), sr_req.clone())
+        .reserve_agent_for_thread(&req_agent, &tref, Some(1), None, 0, false, Some("idem-1"), sr_req.clone())
         .await
         .unwrap();
     let s1_retry = eng
-        .create_agent_spawn_request(&req_agent, &tref, Some(1), None, 0, false, Some("idem-1"), sr_req)
+        .reserve_agent_for_thread(&req_agent, &tref, Some(1), None, 0, false, Some("idem-1"), sr_req)
         .await
         .unwrap();
     assert_eq!(s1["id"], s1_retry["id"]);
     let conflict = eng
-        .create_agent_spawn_request(
+        .reserve_agent_for_thread(
             &req_agent,
             &tref,
             Some(1),
@@ -1968,7 +2109,7 @@ async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
             0,
             false,
             Some("idem-1"),
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 worker_address: Some("codex@spawn-site".into()),
                 name: Some("different-name".into()),
                 ..Default::default()
@@ -1978,57 +2119,69 @@ async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
         .unwrap_err();
     assert_eq!(conflict.status_code(), 409);
 
-    // Retry approval after lost receipt -> one identity, one enrollment, one initial post, one wake.
-    let s1_id = s1["id"].as_str().unwrap();
-    let d1 = eng
-        .decide_spawn_request(
-            &alice,
-            s1_id,
-            DecideSpawnRequestReq {
-                decision: "approve".into(),
-                decision_note: None,
-                worker_address: None,
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: None,
-                name: None,
-            },
-        )
-        .await
-        .unwrap();
-    let d1_retry = eng
-        .decide_spawn_request(
-            &alice,
-            s1_id,
-            DecideSpawnRequestReq {
-                decision: "approve".into(),
-                decision_note: None,
-                worker_address: None,
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: None,
-                name: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(d1["status"].as_str(), Some("approved"));
-    assert_eq!(d1["spawnedAgentAddress"], d1_retry["spawnedAgentAddress"]);
-    assert_eq!(d1["initialPostSeq"], d1_retry["initialPostSeq"]);
-    let init_seq = d1["initialPostSeq"].as_i64().unwrap();
-    let wakes_for_init: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM thread_wakes WHERE site_id = 'spawn-site' AND thread_id = $1 AND trigger_post_seq = $2",
+    // Mention reserved agent -> held via unified spawn hold; releasing once materializes & wakes once!
+    let s1_addr = s1["address"].as_str().unwrap().to_owned();
+    eng.submit_studio_post(
+        &req_agent,
+        &tid,
+        SubmitPostReq {
+            body: Some(format!("@{s1_addr} Please audit timeout logic.")),
+            ..Default::default()
+        },
+        None,
+        0,
     )
-    .bind(&tid)
-    .bind(init_seq)
-    .fetch_one(eng.db.pool())
     .await
     .unwrap();
-    assert_eq!(wakes_for_init, 1);
+    let holds = eng.list_execution_holds(&alice, Some("pending")).await.unwrap();
+    let h1 = holds.iter().find(|h| h.target_address.as_canonical() == s1_addr).unwrap();
+    let d1 = eng
+        .decide_execution_hold(
+            &alice,
+            h1.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                wake_id: Some(h1.wake_id),
+                authorized_input_hash: Some(h1.authorized_input_hash.clone()),
+                permission_ceiling: None,
+                model: None,
+                reasoning_effort: None,
+                name: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1.status, "released");
+    // Re-deciding fails with 409 conflict.
+    let d1_retry = eng
+        .decide_execution_hold(
+            &alice,
+            h1.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                wake_id: Some(h1.wake_id),
+                authorized_input_hash: Some(h1.authorized_input_hash.clone()),
+                permission_ceiling: None,
+                model: None,
+                reasoning_effort: None,
+                name: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(d1_retry.status_code(), 409);
 
-    // 7b. Blank initial prompt -> approved quietly with zero initial post and zero wakes.
-    let s_blank = eng
-        .create_agent_spawn_request(
+    // 7b. Never mentioned -> zero agents row, zero wakes.
+    let s_quiet = eng
+        .reserve_agent_for_thread(
             &req_agent,
             &tref,
             Some(1),
@@ -2036,37 +2189,26 @@ async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
             0,
             false,
             Some("idem-blank"),
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 worker_address: Some("codex@spawn-site".into()),
                 name: Some("quietbot".into()),
-                initial_prompt: Some("   ".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let d_blank = eng
-        .decide_spawn_request(
-            &alice,
-            s_blank["id"].as_str().unwrap(),
-            DecideSpawnRequestReq {
-                decision: "approve".into(),
-                decision_note: None,
-                worker_address: None,
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: None,
-                name: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(d_blank["status"].as_str(), Some("approved"));
-    assert!(d_blank["initialPostSeq"].is_null());
+    let q_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE lower(agent_id) = lower($1)",
+    )
+    .bind(s_quiet["agentId"].as_str().unwrap())
+    .fetch_one(eng.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(q_count, 0);
 
-    // 7c. Rejection.
+    // 7c. Rejection leaves zero agents rows.
     let s_rej = eng
-        .create_agent_spawn_request(
+        .reserve_agent_for_thread(
             &req_agent,
             &tref,
             Some(1),
@@ -2074,7 +2216,7 @@ async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
             0,
             false,
             Some("idem-rej"),
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 worker_address: Some("codex@spawn-site".into()),
                 name: Some("rejectme".into()),
                 ..Default::default()
@@ -2082,63 +2224,47 @@ async fn e2e_spawn_request_retry_rejection_removal_and_blank_prompt() {
         )
         .await
         .unwrap();
+    let s_rej_addr = s_rej["address"].as_str().unwrap().to_owned();
+    eng.submit_studio_post(
+        &req_agent,
+        &tid,
+        SubmitPostReq {
+            body: Some(format!("@{s_rej_addr} check")),
+            ..Default::default()
+        },
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    let h_rej = eng
+        .list_execution_holds(&alice, Some("pending"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.target_address.as_canonical() == s_rej_addr)
+        .unwrap();
     let d_rej = eng
-        .decide_spawn_request(
+        .decide_execution_hold(
             &alice,
-            s_rej["id"].as_str().unwrap(),
-            DecideSpawnRequestReq {
-                decision: "reject".into(),
-                decision_note: Some("not needed".into()),
-                worker_address: None,
+            h_rej.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Reject,
+                wake_id: None,
+                authorized_input_hash: None,
+                permission_ceiling: None,
                 model: None,
                 reasoning_effort: None,
-                sandbox_mode: None,
                 name: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: Some("not needed".into()),
             },
         )
         .await
         .unwrap();
-    assert_eq!(d_rej["status"].as_str(), Some("rejected"));
-
-    // 7d. Requester removed before approval -> fails enrollment.
-    let s_rem = eng
-        .create_agent_spawn_request(
-            &req_agent,
-            &tref,
-            Some(1),
-            None,
-            0,
-            false,
-            Some("idem-rem"),
-            CreateAgentSpawnReq {
-                worker_address: Some("codex@spawn-site".into()),
-                name: Some("ghostbot".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    eng.remove_thread_participant(&alice, &tid, &req_agent.address.as_canonical())
-        .await
-        .unwrap();
-    let d_rem = eng
-        .decide_spawn_request(
-            &alice,
-            s_rem["id"].as_str().unwrap(),
-            DecideSpawnRequestReq {
-                decision: "approve".into(),
-                decision_note: None,
-                worker_address: None,
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: None,
-                name: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(d_rem["status"].as_str(), Some("cancelled"));
-    assert!(d_rem["spawnedAgentAddress"].is_null());
+    assert_eq!(d_rej.status, "rejected");
 
     abort_all(handles);
 }
@@ -2335,7 +2461,7 @@ async fn e2e_execution_gate_deny_read_preserved_grant_revocation_and_stale_takeo
         .await
         .unwrap();
     let agent_addr = Address::from_str(agent_dto["address"].as_str().unwrap()).unwrap();
-    let _agent_mid = agent_dto["membershipId"].as_str().unwrap().to_owned();
+    assert!(agent_dto["membershipId"].is_null(), "human spawn must be lazy with no membershipId");
 
     // Invite Bob with talk role locally.
     let inv = eng
@@ -2676,7 +2802,7 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
         .await
         .unwrap();
     let ag_addr = Address::from_str(ag_dto["address"].as_str().unwrap()).unwrap();
-    let _ag_mid = ag_dto["membershipId"].as_str().unwrap().to_owned();
+    assert!(ag_dto["membershipId"].is_null(), "human spawn must be lazy with no membershipId");
 
     // 11a. Terminal checkpoint retry returns identical response and publishes at most ONE post.
     let p_trig = eng
@@ -2950,6 +3076,9 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
                 wake_id: None,
                 authorized_input_hash: Some(hold_hash),
                 permission_ceiling: None,
+                model: None,
+                reasoning_effort: None,
+                name: None,
                 grant_policy: None,
                 confirm_related_holds: false,
                 confirmed_related_holds: vec![],
@@ -2969,6 +3098,9 @@ async fn e2e_terminal_checkpoint_retry_session_lost_and_restart_with_held_wake()
                 wake_id: None,
                 authorized_input_hash: None,
                 permission_ceiling: None,
+                model: None,
+                reasoning_effort: None,
+                name: None,
                 grant_policy: None,
                 confirm_related_holds: false,
                 confirmed_related_holds: vec![],
@@ -3881,8 +4013,8 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
         })
         .await
         .unwrap();
-    let request = home
-        .create_agent_spawn_request(
+    let reserved_remote = home
+        .reserve_agent_for_thread(
             &alice,
             &tref,
             None,
@@ -3890,7 +4022,7 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
             0,
             false,
             None,
-            CreateAgentSpawnReq {
+            ReserveAgentReq {
                 worker_address: Some("codex@remote".into()),
                 name: Some("remote-auto".into()),
                 ..Default::default()
@@ -3898,24 +4030,7 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
         )
         .await
         .unwrap();
-    let decision = home
-        .decide_spawn_request(
-            &alice,
-            request["id"].as_str().unwrap(),
-            DecideSpawnRequestReq {
-                decision: "approve".into(),
-                decision_note: None,
-                worker_address: None,
-                model: None,
-                reasoning_effort: None,
-                sandbox_mode: None,
-                name: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(decision["status"], "approved", "{decision}");
-    let remote_auto = decision["spawnedAgentAddress"].as_str().unwrap().to_owned();
+    let remote_auto = reserved_remote["address"].as_str().unwrap().to_owned();
     for address in [automatic, &remote_auto] {
         home.upsert_thread_participant(
             &alice,
@@ -4822,23 +4937,22 @@ async fn e2e_federated_auto_steer_silent_completion() {
     let tid = th["threadId"].as_str().unwrap().to_owned();
     let tref = ThreadRef::new("home", &tid).unwrap();
 
+    let seed = exec
+        .create_studio_thread(
+            &exec_admin,
+            CreateThreadReq {
+                title: "seed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seed_tid = seed["threadId"].as_str().unwrap().to_owned();
     let agent_dto = exec
         .spawn_direct_agent(
             &exec_admin,
             SpawnAgentDirectReq {
-                thread_id: {
-                    let seed = exec
-                        .create_studio_thread(
-                            &exec_admin,
-                            CreateThreadReq {
-                                title: "seed".into(),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    seed["threadId"].as_str().unwrap().to_owned()
-                },
+                thread_id: seed_tid.clone(),
                 harness: Some("codex".into()),
                 name: Some("steerbot".into()),
                 sandbox_mode: Some("workspace-write".into()),
@@ -4849,6 +4963,30 @@ async fn e2e_federated_auto_steer_silent_completion() {
         .unwrap();
     let agent_addr = Address::from_str(agent_dto["address"].as_str().unwrap()).unwrap();
     let agent_id = agent_addr.discriminator_id().unwrap().to_owned();
+    // Materialize the lazy human reservation on exec via a mention post in seed thread,
+    // then clear seed thread's queued turn/wake so it does not serialize the real thread's wake.
+    exec.submit_studio_post(
+        &exec_admin,
+        &seed_tid,
+        SubmitPostReq {
+            text: Some(format!("@{} materialize", agent_addr.as_canonical())),
+            ..Default::default()
+        },
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM turns WHERE site_id = 'exec' AND thread_id = $1")
+        .bind(&seed_tid)
+        .execute(exec.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM thread_wakes WHERE site_id = 'exec' AND thread_id = $1")
+        .bind(&seed_tid)
+        .execute(exec.db.pool())
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE agents SET home_site = $2, thread_id = $3 WHERE site_id = $1 AND address = $4",
     )

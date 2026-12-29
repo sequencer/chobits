@@ -45,7 +45,7 @@ enum Command {
         #[command(subcommand)]
         command: ThreadCommand,
     },
-    /// Discover harnesses, request new agents, and inspect spawn requests.
+    /// Discover harnesses and reserve new agents in the current thread.
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -107,6 +107,12 @@ enum ThreadCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read active and recent runs and agent reservations in the current thread.
+    Status {
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
+        json: bool,
+    },
     /// Submit an explicit reply to a post in the current thread.
     Reply {
         /// Parent post sequence number in the current thread.
@@ -141,7 +147,7 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Request human approval to add a new agent to the current thread.
+    /// Reserve a thread-local agent identity (returns its mentionable handle immediately).
     Spawn {
         /// Target worker address (<harness>@<site>) or bare harness.
         #[arg(
@@ -169,20 +175,6 @@ enum AgentCommand {
         /// Optional caller retry idempotency key.
         #[arg(long, value_name = "key")]
         idempotency_key: Option<String>,
-        /// Read optional initial prompt from a file.
-        #[arg(long, value_name = "path")]
-        body_file: Option<String>,
-        /// Output structured JSON instead of XML.
-        #[arg(long)]
-        json: bool,
-        /// Optional initial prompt text (or `-` to read from stdin).
-        #[arg(value_name = "PROMPT")]
-        text_parts: Vec<String>,
-    },
-    /// Inspect one spawn request or list requests in the current thread.
-    Requests {
-        /// Optional spawn request ID.
-        request_id: Option<String>,
         /// Output structured JSON instead of XML.
         #[arg(long)]
         json: bool,
@@ -446,6 +438,20 @@ fn execute_command(
             Ok(())
         }
         Command::Thread {
+            command: ThreadCommand::Status { json },
+        } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let qs = if json { "?format=json" } else { "" };
+            let resp = client.get(format!("{base}/status{qs}")).send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Command::Thread {
             command:
                 ThreadCommand::Reply {
                     to,
@@ -518,14 +524,11 @@ fn execute_command(
                     permission,
                     reason,
                     idempotency_key,
-                    body_file,
-                    text_parts,
                     json,
                 },
         } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
-            let initial_prompt = read_text_input(body_file, text_parts, stdin_override)?;
 
             let mut payload = serde_json::Map::new();
             if harness.contains('@') {
@@ -551,9 +554,6 @@ fn execute_command(
             if let Some(k) = idempotency_key {
                 payload.insert("idempotency_key".to_owned(), json!(k));
             }
-            if !initial_prompt.trim().is_empty() {
-                payload.insert("initial_prompt".to_owned(), json!(initial_prompt));
-            }
             if json {
                 payload.insert("format".to_owned(), json!("json"));
             }
@@ -563,28 +563,6 @@ fn execute_command(
                 .header(CONTENT_TYPE, "application/json")
                 .body(serde_json::to_vec(&Value::Object(payload))?)
                 .send()?;
-            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
-            out.write_all(&bytes)?;
-            if !bytes.ends_with(b"\n") {
-                out.write_all(b"\n")?;
-            }
-            Ok(())
-        }
-        Command::Agent {
-            command: AgentCommand::Requests { request_id, json },
-        } => {
-            let base = resolve_bridge_base_url(bridge_url_override)?;
-            let client = build_client()?;
-            let qs = if json { "?format=json" } else { "" };
-            let url = match request_id {
-                Some(id) => {
-                    let enc: String =
-                        form_urlencoded::byte_serialize(id.trim().as_bytes()).collect();
-                    format!("{base}/spawn/{enc}{qs}")
-                }
-                None => format!("{base}/spawns{qs}"),
-            };
-            let resp = client.get(url).send()?;
             let (_hdrs, bytes) = check_response_bytes(resp, json)?;
             out.write_all(&bytes)?;
             if !bytes.ends_with(b"\n") {
@@ -852,6 +830,12 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&sv(&["thread", "status", "--json"])).unwrap(),
+            Command::Thread {
+                command: ThreadCommand::Status { json: true },
+            }
+        );
+        assert_eq!(
             parse_args(&sv(&[
                 "agent",
                 "spawn",
@@ -859,7 +843,6 @@ mod tests {
                 "codex@site-b",
                 "--permission",
                 "read-only",
-                "review"
             ]))
             .unwrap(),
             Command::Agent {
@@ -871,18 +854,7 @@ mod tests {
                     permission: Some("read-only".to_owned()),
                     reason: None,
                     idempotency_key: None,
-                    body_file: None,
-                    text_parts: sv(&["review"]),
                     json: false,
-                },
-            }
-        );
-        assert_eq!(
-            parse_args(&sv(&["agent", "requests", "sr-7", "--json"])).unwrap(),
-            Command::Agent {
-                command: AgentCommand::Requests {
-                    request_id: Some("sr-7".to_owned()),
-                    json: true,
                 },
             }
         );
@@ -898,6 +870,10 @@ mod tests {
             vec!["harnesses"],
             vec!["spawn", "--harness", "codex"],
             vec!["spawn-status"],
+            vec!["agent", "requests"],
+            vec!["agent", "requests", "sr-7"],
+            vec!["agent", "spawn", "--harness", "codex", "prompt-not-allowed"],
+            vec!["agent", "spawn", "--harness", "codex", "--body-file", "p.txt"],
             vec!["upload", "."],
             vec!["download", "data.csv"],
             vec!["thread", "--before", "12"],
@@ -934,7 +910,7 @@ mod tests {
         for args in [
             vec!["thread", "reply", "--to", "1", "--json", "hi"],
             vec!["blob", "upload", ".", "--json"],
-            vec!["agent", "spawn", "--harness", "codex", "--json", "do work"],
+            vec!["agent", "spawn", "--harness", "codex", "--json"],
         ] {
             let mut out = Vec::new();
             let err = execute_command(

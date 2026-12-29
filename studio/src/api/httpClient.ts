@@ -1,5 +1,4 @@
 import type {
-  AgentSpawnRequest,
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
@@ -8,7 +7,6 @@ import type {
   CronjobInput,
   CronjobPatch,
   CronjobRun,
-  DecideSpawnRequestInput,
   ExecutionGateHold,
   ExecutionGatePolicy,
   FuseReviewComment,
@@ -69,7 +67,6 @@ import {
   normalizePostFromWire,
   normalizeSiteReadiness,
   normalizeStudioBootstrap,
-  normalizeSpawnRequest,
   normalizeSummaryMutationResult,
   normalizeThread,
   normalizeWorkspaceFileFromWire,
@@ -206,7 +203,6 @@ export interface StudioBootstrapResponse {
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
   approvalHistory?: ApprovalHistoryItem[];
-  spawnRequests?: AgentSpawnRequest[];
   cronjobs?: Cronjob[];
   secrets?: UserSecret[];
   preferences?: Partial<UserPreferences>;
@@ -325,14 +321,13 @@ const del = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('DE
 const SSE_EVENTS = [
   'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
   'hold_created', 'hold_updated', 'hold_decided', 'gate_policy_updated', 'completion_provider_updated',
-  'spawn_request_created', 'spawn_request_decided',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
   'thread_fuse_updated', 'thread_sync_updated',
   'invitation_created', 'invitation_updated',
   'thread_read', 'participant_updated',
   'project_created', 'project_updated', 'project_deleted', 'project_member_updated',
   'wiki_updated', 'wiki_deleted',
-  'agent_spawned', 'agent_updated', 'agent_archived', 'agent_unarchived', 'agent_deleted',
+  'agent_reserved', 'agent_spawned', 'agent_updated', 'agent_archived', 'agent_unarchived', 'agent_deleted',
   'account_archived', 'account_unarchived', 'account_deleted',
   'worker_resources_updated', 'presence_updated',
   'worker_accounts_updated', 'worker_login_updated', 'teams_updated',
@@ -697,16 +692,6 @@ export const apiUnarchiveStudioAgent = (addr: string) =>
   post<Identity>(`/fed/v1/studio/agents/${enc(addr)}/unarchive`);
 export const apiDeleteStudioAgent = (addr: string) =>
   del<{ deleted?: boolean; address?: string }>(`/fed/v1/studio/agents/${enc(addr)}`);
-export const apiDecideSpawnRequest = async (requestId: string, input: DecideSpawnRequestInput) => {
-  const { action, note, ...settings } = input;
-  const response = await post<AgentSpawnRequest | { spawnRequest: AgentSpawnRequest; agent?: Identity; thread?: Thread; approvalRecord?: ApprovalHistoryItem }>(
-    `/fed/v1/studio/spawn-requests/${enc(requestId)}/decision`,
-    { ...settings, decision: action, decisionNote: note },
-  );
-  return 'spawnRequest' in response
-    ? { ...response, spawnRequest: normalizeSpawnRequest(response.spawnRequest) }
-    : { spawnRequest: normalizeSpawnRequest(response), agent: undefined, thread: undefined, approvalRecord: undefined };
-};
 export const apiListApprovalHistory = () => get<ApprovalHistoryItem[]>('/fed/v1/me/approval-history');
 
 export interface TurnFrameEntry {
@@ -824,6 +809,10 @@ export interface HoldDecisionRequest {
   wake_id: string;
   permission_ceiling: string;
   authorized_input_hash: string;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  name?: string | null;
+  reason?: string | null;
   grant_policy?: ResourceSharePolicy | null;
   confirm_related_holds?: boolean;
   confirmed_related_holds?: HoldHashBinding[];

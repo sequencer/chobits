@@ -1,14 +1,15 @@
-import { memo, useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
-  Button, InlineNotification, Layer, Tile,
+  Button, InlineNotification, Layer, TextInput, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { DropdownField } from '../../components/DropdownField';
 import { FastTag as Tag } from '../../components/FastCarbon';
-import { ChevronDown, ChevronRight, Document } from '@carbon/icons-react';
+import { ChevronDown, ChevronRight, Document, SettingsAdjust } from '@carbon/icons-react';
 import type { RelatedHoldWarningDetails } from '../../api/httpClient';
-import { useStudioActions, useStudioSelector, type ExecutionGateDecisionOptions } from '../../api/studioContext';
+import { shallowEqual, useStudioActions, useStudioSelector, type ExecutionGateDecisionOptions } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
+import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../modals/newThreadIsland';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
@@ -16,7 +17,7 @@ import {
   formatMentionHandle, formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import type { ExecutionGateHold, ResourceSharePolicy, Thread } from '../../types/models';
+import type { AgentPermission, ExecutionGateHold, ResourceSharePolicy, Thread } from '../../types/models';
 import './thread.scss';
 import '../../styles/carbon-form-controls.scss';
 
@@ -41,27 +42,62 @@ const POLICY_OPTIONS = [
   ['permanent', 'settingsResPolicyPermanent'],
 ] as const;
 
+const SANDBOX_MODES: readonly [AgentPermission, keyof (typeof SHELL_MESSAGES)['en']][] = [
+  ['read-only', 'spawnAgentPermissionReadOnly'],
+  ['workspace-write', 'spawnAgentPermissionWorkspaceWrite'],
+  ['full-access', 'spawnAgentPermissionFullAccess'],
+];
+
 const stop = (fn?: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn?.(); };
 
 export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
   hold, canDecide, variant = 'thread', thread,
 }: ExecutionGateHoldCardProps) {
+  const uid = useId();
   const actions = useStudioActions();
-  const allowedToDecide = useStudioSelector((s) => canDecide && s.canDecideExecutionHold(hold));
+  const { allowedToDecide, workerResources } = useStudioSelector(
+    (s) => ({
+      allowedToDecide: canDecide && s.canDecideExecutionHold(hold),
+      workerResources: s.workerResources,
+    }),
+    shallowEqual,
+  );
   const { tc } = useI18n();
   const ts = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
 
+  const isSpawn = hold.resourceKind === 'spawn' || Boolean(hold.spawnConfig);
+  const spawnCfg = hold.spawnConfig;
+  const selectedWorker = spawnCfg ? workerResources.find((w) => w.address === spawnCfg.workerAddress) ?? null : null;
+  const isCrossSiteSpawn = Boolean(spawnCfg && hold.homeSite && spawnCfg.targetSite && spawnCfg.targetSite.toLowerCase() !== hold.homeSite.toLowerCase());
+  const isWorkerOffline = isSpawn && selectedWorker?.status === 'offline';
+  const isModelsLoading = isSpawn && selectedWorker?.status !== 'unknown' && Boolean(selectedWorker?.modelsLoading);
+  const approvalBlockedReason = isWorkerOffline
+    ? tt('spawnWorkerOfflineHint')
+    : isModelsLoading
+      ? tt('spawnModelsLoadingHint')
+      : null;
+
   const [expanded, setExpanded] = useState(false);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'release' | 'reject' | null>(null);
   const [grantPolicy, setGrantPolicy] = useState<'' | ResourceSharePolicy>('');
+  const [overrideName, setOverrideName] = useState(spawnCfg?.requestedName ?? '');
+  const [overrideModel, setOverrideModel] = useState(spawnCfg?.model ?? '');
+  const [overrideEffort, setOverrideEffort] = useState(spawnCfg?.reasoningEffort ?? '');
+  const [overridePerm, setOverridePerm] = useState(spawnCfg?.sandboxMode ?? hold.permissionCeiling);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<RelatedHoldWarningDetails | null>(null);
   const [pendingDecision, setPendingDecision] = useState<{ action: 'release' | 'reject'; grantPolicy?: ResourceSharePolicy } | null>(null);
 
   const resetDecisionUi = () => {
-    setConfirmAction(null); setGrantPolicy(''); setPendingConflict(null); setPendingDecision(null);
+    setConfirmAction(null); setCustomizeOpen(false); setGrantPolicy('');
+    setPendingConflict(null); setPendingDecision(null);
+    setOverrideName(spawnCfg?.requestedName ?? '');
+    setOverrideModel(spawnCfg?.model ?? '');
+    setOverrideEffort(spawnCfg?.reasoningEffort ?? '');
+    setOverridePerm(spawnCfg?.sandboxMode ?? hold.permissionCeiling);
   };
 
   useEffect(() => { resetDecisionUi(); setSubmitting(false); setErrorMessage(null); }, [hold.id, hold.status]);
@@ -73,11 +109,36 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [confirmAction]);
 
+  const supportedModels = useMemo(
+    () => (spawnCfg ? getSupportedModelsForHarness(selectedWorker?.harness ?? spawnCfg.harness, selectedWorker?.defaultModel ?? spawnCfg.model ?? undefined, [], selectedWorker?.models) : []),
+    [selectedWorker, spawnCfg],
+  );
+  const resolvedModel = overrideModel || selectedWorker?.defaultModel || supportedModels[0]?.id || '';
+  const effortOptions = useMemo(
+    () => (spawnCfg ? getThinkingEffortsForModel(selectedWorker?.harness ?? spawnCfg.harness, resolvedModel, selectedWorker?.models) : []),
+    [resolvedModel, selectedWorker, spawnCfg],
+  );
+  const allowedSandboxModes = useMemo(() => {
+    const allowed = selectedWorker?.allowedPermissions;
+    return allowed?.length ? SANDBOX_MODES.filter(([perm]) => allowed.includes(perm)) : SANDBOX_MODES;
+  }, [selectedWorker?.allowedPermissions]);
+
   const submitDecision = async (action: 'release' | 'reject', chosenPolicy?: ResourceSharePolicy, options?: ExecutionGateDecisionOptions) => {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const res = await actions.decideExecutionHold(hold.id, action, chosenPolicy, options);
+      const mergedOptions: ExecutionGateDecisionOptions = {
+        ...options,
+        ...(isSpawn && action === 'release'
+          ? {
+              ...(overrideName.trim() ? { name: overrideName.trim() } : {}),
+              ...(overrideModel.trim() ? { model: overrideModel.trim() } : {}),
+              reasoningEffort: overrideEffort,
+              permissionCeiling: overridePerm || hold.permissionCeiling,
+            }
+          : {}),
+      };
+      const res = await actions.decideExecutionHold(hold.id, action, chosenPolicy, mergedOptions);
       if (res.ok) resetDecisionUi();
       else if ('conflict' in res) { setPendingDecision({ action, grantPolicy: chosenPolicy }); setPendingConflict(res.conflict); setConfirmAction(null); }
       else setErrorMessage(res.error);
@@ -112,11 +173,26 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
         <IdentityBadge address={hold.requesterAddress} />
         <span className="cb-hold-verb">{ts('inboxGateWantsToAccess')}</span>
         <IdentityBadge address={hold.targetAddress} />
+        {isSpawn && <Tag type="purple" size="sm">spawn</Tag>}
+        {isSpawn && spawnCfg?.workerAddress && <Tag type="cool-gray" size="sm">{spawnCfg.workerAddress}</Tag>}
+        {isSpawn && spawnCfg?.model && <Tag type="gray" size="sm">{spawnCfg.model}{spawnCfg.reasoningEffort ? ` · ${spawnCfg.reasoningEffort}` : ''}</Tag>}
         <Tag type="cool-gray" size="sm">{hold.permissionCeiling}</Tag>
       </div>
       {!isCollapsed && (
         <>
+          {isSpawn && spawnCfg?.reason && (
+            <div className="cb-hold-summary" title={spawnCfg.reason}>{spawnCfg.reason}</div>
+          )}
           <div className="cb-hold-summary" title={requestSummary}>{requestSummary}</div>
+          {isSpawn && isCrossSiteSpawn && hold.status === 'pending' && (
+            <InlineNotification
+              kind="warning" lowContrast hideCloseButton
+              title={`Cross-site disclosure: releasing sends this thread to ${spawnCfg!.targetSite}`}
+            />
+          )}
+          {isSpawn && approvalBlockedReason && hold.status === 'pending' && (
+            <InlineNotification kind="warning" lowContrast hideCloseButton title={approvalBlockedReason} />
+          )}
           <div className="cb-hold-meta">
             <time className="cb-hold-time mono" title={ts('inboxGateSentAt', { time: createdAtLabel })}>{createdAtLabel}</time>
             <Tag type="gray" size="sm">{hold.homeSite}</Tag>
@@ -151,8 +227,11 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
             allowedToDecide ? (
               !pendingConflict && activeConfirm === null && (
                 <div className="cb-hold-btn-row">
+                  {isSpawn && (
+                    <Button kind="ghost" size="sm" renderIcon={SettingsAdjust} hasIconOnly iconDescription={tt('spawnReqCustomizeBtn')} disabled={submitting} onClick={stop(() => setCustomizeOpen((prev) => !prev))} />
+                  )}
                   <Button kind="danger--tertiary" size="sm" disabled={submitting} onClick={stop(() => setConfirmAction('reject'))}>{ts('inboxGateRejectBtn')}</Button>
-                  <Button kind="primary" size="sm" disabled={submitting} onClick={stop(() => setConfirmAction('release'))}>{ts('inboxGateApproveBtn')}</Button>
+                  <Button kind="primary" size="sm" disabled={submitting || Boolean(approvalBlockedReason)} onClick={stop(() => setConfirmAction('release'))}>{ts('inboxGateApproveBtn')}</Button>
                 </div>
               )
             ) : (
@@ -168,6 +247,31 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
           )}
         </div>
       </div>
+
+      {isSpawn && hold.status === 'pending' && allowedToDecide && customizeOpen && (
+        <div className="cb-spawn-customize-panel" onClick={stop()}>
+          <TextInput id={`${uid}-name`} size="sm" labelText={ts('spawnAgentNameLabel')} value={overrideName} onChange={(e) => setOverrideName(e.target.value)} />
+          {supportedModels.length > 0 && (
+            <DropdownField
+              id={`${uid}-model`} label={ts('spawnAgentModelLabel')} size="sm"
+              value={resolvedModel} onChange={(v) => { setOverrideModel(v); setOverrideEffort(''); }}
+              options={supportedModels.map((m) => [m.id, m.displayName || m.id])}
+            />
+          )}
+          {effortOptions.length > 0 && (
+            <DropdownField
+              id={`${uid}-effort`} label={ts('spawnAgentEffortLabel')} size="sm"
+              value={overrideEffort} onChange={setOverrideEffort}
+              options={[['', 'Default'], ...effortOptions.map((e) => [e.value, e.value] as [string, string])]}
+            />
+          )}
+          <DropdownField
+            id={`${uid}-perm`} label={ts('spawnAgentPermissionLabel')} size="sm"
+            value={overridePerm} onChange={setOverridePerm}
+            options={allowedSandboxModes.map(([p, k]) => [p, ts(k)])}
+          />
+        </div>
+      )}
 
       {errorMessage && <InlineNotification kind="error" lowContrast hideCloseButton title={tt('mailGateDecisionFailed', { error: errorMessage })} />}
 
@@ -185,7 +289,7 @@ export const ExecutionGateHoldCard = memo(function ExecutionGateHoldCard({
           )}
           <div className="cb-hold-btn-row">
             <Button kind="ghost" size="sm" disabled={submitting} onClick={stop(() => setConfirmAction(null))}>{ts('inboxGateCancelBtn')}</Button>
-            <Button kind={activeConfirm === 'release' ? 'primary' : 'danger'} size="sm" disabled={submitting} onClick={stop(() => { void submitDecision(activeConfirm, activeConfirm === 'release' && grantPolicy ? grantPolicy : undefined); })}>
+            <Button kind={activeConfirm === 'release' ? 'primary' : 'danger'} size="sm" disabled={submitting || (activeConfirm === 'release' && Boolean(approvalBlockedReason))} onClick={stop(() => { void submitDecision(activeConfirm, activeConfirm === 'release' && grantPolicy ? grantPolicy : undefined); })}>
               {activeConfirm === 'release' ? ts('inboxGateConfirmApproveBtn') : ts('inboxGateConfirmRejectBtn')}
             </Button>
           </div>

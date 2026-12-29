@@ -20,7 +20,6 @@ import {
   apiSteerStudioRun,
   apiUpdateStudioAgent,
   apiSpawnStudioAgent,
-  apiDecideSpawnRequest,
   cancelWorkerLoginSession,
   createStudioTeam,
   deleteStudioTeam,
@@ -105,9 +104,6 @@ describe('httpClient v2 wire contracts', () => {
       workerAddress: 'codex@site', threadId: 'thread', name: 'reviewer',
     });
     expect(agent.originThreadId).toBe('thread');
-    const result = await apiDecideSpawnRequest('request-1', { action: 'reject', note: 'Already reviewed' });
-    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ decision: 'reject', decisionNote: 'Already reviewed' });
-    expect(result.spawnRequest).toMatchObject({ id: 'request-1', status: 'rejected', decisionNote: 'Already reviewed' });
   });
 
   it('keeps repository choices separate from the opening post', async () => {

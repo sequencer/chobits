@@ -1,6 +1,6 @@
 import { refreshHistory } from '../lib/threadHistory';
 import type {
-  AgentSpawnRequest, Attachment, CenterViewMode, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
+  Attachment, CenterViewMode, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
   Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
   Thread, ThreadEventItem, ThreadInvitation, ThreadRunItem, ThreadTimelineItem,
 } from '../types/models';
@@ -24,7 +24,6 @@ import { tStore } from '../i18n/storeMessages';
 
 export const EMPTY_EXECUTION_GATE_POLICY: ExecutionGatePolicy = {};
 export const EMPTY_HOLDS: ExecutionGateHold[] = [];
-export const EMPTY_SPAWN_REQUESTS: AgentSpawnRequest[] = [];
 export const EMPTY_INVITATIONS: ThreadInvitation[] = [];
 export const DELIVERY_STAGE_RANK: Record<NonNullable<ThreadRunItem['deliveryStage']>, number> = {
   queued: 1,

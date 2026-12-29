@@ -84,11 +84,11 @@ function matches_acl_pattern(addr: Address, pattern: string) -> bool:
 
 ### 1.3 Account lifecycle
 
-Map each verified human `(issuer, subject)` to one local account. Provisioning
-and approved agent creation allocate random UUIDv4 IDs. Reserve `deleted` and
-enforce case-insensitive name uniqueness across active and archived accounts.
-Only a site singleton uses deterministic UUIDv8. The site uses domain
-`chobits/site/v1` with no parts. The deleted-account sentinel uses
+Map each verified human `(issuer, subject)` to one local account. Spawn
+reservations and approved agent creation allocate random UUIDv4 IDs. Reserve
+`deleted` and enforce case-insensitive name uniqueness across active and
+archived accounts. Only a site singleton uses deterministic UUIDv8. The site
+uses domain `chobits/site/v1` with no parts. The deleted-account sentinel uses
 `chobits/id/v1` with parts `["system", "deleted"]`.
 
    ```pseudocode
@@ -234,7 +234,7 @@ a direct pairing with the home. Participants need no pairings with one another.
 | Role | Additional rights |
 |---|---|
 | `read` | Inspect the complete thread, agreements, folded sources, run status, and published artifacts. |
-| `talk` | Post, reply, mention, request a spawn, review and commit Fuse drafts, and request run controls. |
+| `talk` | Post, reply, mention, reserve a spawn, review and commit Fuse drafts, and request run controls. |
 | `admin` | Invite and remove participants, approve thread enrollment, assign roles and summary agents, close and reopen the thread. |
 | `creator` | Holds administrator rights and cannot be removed without transferring ownership. |
 
@@ -444,11 +444,11 @@ authors from any site within their committed records.
 |---|---|---|
 | `/threads/invite` | Home to invited site | Invitation ID, invitee, inviter, role, title, optional expiry |
 | `/threads/decide` | Invitee site to home | Invitation ID and accept or decline |
-| `/threads/submit` | Member site to home | Proposed post, invitation, membership change, lifecycle change, Fuse action, summary, spawn request, or run control |
+| `/threads/submit` | Member site to home | Proposed post, invitation, membership change, lifecycle change, Fuse action, summary, `reserve_agent`, or run control |
 | `/threads/changes` | Home to member site | Ordered revisions with committed changes, or final revocation for a removed member |
 | `/threads/sync` | Member site to home | `after_revision` or null for initial state. Return a contiguous suffix or a snapshot with its revision |
 | `/threads/workers` | Requester's site to home, or home to resource site | Requester identity, executing site filter or null. Return the authorized catalog described in section 5.2 |
-| `/threads/provision` | Home to resource site | Approved spawn request ID, requester, ThreadRef, worker resource, requested configuration. Return the bound identity or refusal |
+| `/threads/provision` | Home to resource site | Approved reservation ID, pre-allocated `agent_id`, requester, ThreadRef, worker resource, requested configuration. Return the bound identity or refusal |
 | `/threads/control` | Home to executing site | Wake ID and cancellation, reconciliation, or steer referencing a committed post |
 | `/threads/wake` | Home to executing site | Wake ID, target membership, triggering seq, minimum revision, mode, hop depth, expiry |
 | `/threads/run` | Executing site to home | Wake ID, ordered status update, optional text-only terminal reply or failure, replacement request when needed |
@@ -651,23 +651,25 @@ new work and never replays suppressed triggers.
 
 ### 5.2 Agent creation
 
-The [agent CLI](worker-spec.md#45-discovering-and-requesting-agents) exposes
-three operations. An enrolled participant is already available for a mention.
-A worker resource is capacity on which a new participant could run.
+Spawning reserves a thread-local namespace entry for both humans and agents.
+It creates no `agents` account, grants no membership, discloses no thread data
+to remote sites, and starts no worker harness session. An account is
+materialized lazily only when a post targets the reserved agent, gated by one
+unified Execution Gate hold.
 
 | Local HTTP route under `/fed/v1` | Caller and result |
 |---|---|
 | `GET /agent/workers` | An active agent reads the catalog for its thread. Return 200 and an array. |
-| `POST /agent/spawn-requests` | An ordinary writable attempt submits a request. Return 202 and the persisted request. |
-| `GET /agent/spawn-requests` | List this agent's requests in this thread, newest first. |
-| `GET /agent/spawn-requests/{id}` | Return one of those requests, including the decision and any initial post sequence. |
-| `POST /studio/spawn-requests/{id}/decision` | An authorized human approves or rejects the displayed request. |
+| `POST /agent/spawn` | An ordinary writable attempt reserves an agent identity in this thread. Return 201 and the reservation record (including `address` and `handle`). |
+| `GET /agent/thread/status` | An active agent reads active/recent runs and reservations in this thread. Return 200. |
+| `POST /studio/agents` | A human thread admin reserves an agent identity in this thread (`status: "reserved"`). |
+| `POST /gate/holds/{hold_id}/decision` | An authorized human releases or rejects a unified Execution Gate hold (including `resource_kind: "spawn"` holds with optional `model`, `reasoningEffort`, `permissionCeiling`, `name` overrides). |
 
 Derive the requester, ThreadRef, membership, triggering post, and source wake
-from the authenticated attempt. A later valid attempt by the same agent may
-inspect the outcome. A read-only attempt may discover and inspect. Reject
-submission from a side query or read-only attempt with 403. The agent
-never receives the ability to approve a request.
+from the authenticated attempt. A read-only attempt may discover workers and
+inspect thread status. Reject `POST /agent/spawn` from a side query or
+read-only attempt with 403 (`spawn_forbidden`). The agent never receives the
+ability to approve a hold.
 
 #### Catalog
 
@@ -705,7 +707,7 @@ The agent response uses the following camelCase fields. See the
 | `models[].id`, `displayName`, `isDefault` | Unique ID within this resource, optional display label, and whether the ID equals `defaultModel`. |
 | `models[].reasoningEfforts`, `defaultReasoningEffort` | Allowed strings for this model and its default or null. A non-null default must be listed. An empty array means the caller cannot set effort. |
 
-#### Selection and approval
+#### Reservation and lazy materialization
 
 1. Accept exactly one of `workerAddress` or `harness`. Resolve a bare harness
    against the catalog at the requester's site first. Otherwise accept only
@@ -715,60 +717,71 @@ The agent response uses the following camelCase fields. See the
    `sandboxMode` using the advertised defaults for omitted values. Validate
    explicit strings against the corresponding list. A missing model without
    a default requires an explicit selection. Null effort leaves the harness
-   setting unset. Validate optional `name` against the account grammar.
-3. Store `reason` and `initialPrompt` separately. Show the original requester,
-   target site, resolved settings, requested name, reason, and exact prompt in
-   a shared request card. A pending prompt is inert. Its text cannot trigger
-   mentions or be passed privately to a worker.
-4. Require human approval, thread administrator authority to admit the new
-   member, and authorization at the resource site. One human action may
-   satisfy several checks. Record the decision and any explicitly reviewed
-   configuration changes. Revalidate current membership, open state, worker,
-   model, effort, permission, and name before provisioning. Never silently
-   substitute a different target, model, effort, or tier.
-5. Provision by stable request ID. Keep the agent inactive until the home
-   commits admission. Recheck authority before that commit. If approval is
-   withdrawn or provisioning fails, release any unused reservation. Reconcile
-   an uncertain remote result using the same ID before retrying.
+   setting unset. Validate optional `name` against the account grammar and
+   reject collisions with active members, active reservations, or (for local
+   targets) local `users`/`agents` (`409 name_taken`).
+3. Enforce a per-thread cap of 10 active reservations
+   (`status IN ('reserved', 'pending_approval', 'provisioning')`). Exceeding it
+   returns `409 reservation_limit_exceeded`. Allocate a random UUIDv4 `agent_id`
+   and store `address = <name>@<target_site>~<agent_id>` in
+   `thread_agent_reservations` (`status = 'reserved'`). Return the reservation
+   immediately so the caller can mention it or edit/delete it before first use.
+4. On post commit, resolve mentions and `auto` trigger policies across active
+   `thread_memberships` and active `thread_agent_reservations`.
+   - **Auto-materialize** when the reservation was created by a human thread
+     admin, the post author is a human thread admin, or (same-site only) an
+     active standing `resource_shares` grant covers `(worker_address, author)`.
+     For a local target, atomically insert `agents` (empty `session_id`) and
+     `thread_memberships` (`active = 1`), mark the reservation `materialized`,
+     and schedule a normal `waiting` wake. For a remote target, mark the
+     reservation `provisioning`, create a `waiting` wake referencing
+     `reservation_id`, and send `/threads/provision` with the pre-allocated
+     `agent_id`; commit membership and send `/threads/wake` only after the
+     resource site confirms provisioning.
+   - **Hold via unified Execution Gate** otherwise. Transition the reservation
+     from `reserved` to `pending_approval` (still zero `agents` rows, zero
+     `thread_memberships`, zero remote sync/disclosure). Create a `held` wake
+     and one `execution_holds` row with `resource_kind = 'spawn'`,
+     `resource_address = worker_address`, `reservation_id`, `spawn_config_json`,
+     and `authorized_input_hash` bound to the triggering post and attachments.
+     Additional mentions of the same `pending_approval` reservation create
+     additional `held` wakes referencing the same `reservation_id`.
+5. Releasing a `spawn` hold requires site admin or human thread admin
+   authority, an open thread, and an unfolded trigger post. The reviewer may
+   explicitly override `name`, `model`, `reasoningEffort`, and
+   `permissionCeiling` (any tier in the worker's `allowedPermissions`) while
+   keeping `worker_address` fixed and preserving the exact immutable `agent_id`.
+   Revalidate the configuration against the worker catalog before provisioning.
+   - For a local target, releasing the single `spawn` hold atomically
+     materializes `agents` and `thread_memberships`, binds all wakes for that
+     `reservation_id`, marks the hold `released`, and satisfies both agent and
+     worker gate checks for that `(wake_id, authorized_input_hash)` so no
+     second hold is created.
+   - For a remote target, releasing the home `spawn` hold approves thread
+     disclosure and enqueues `/threads/provision` with the pre-allocated
+     `agent_id`. Once the resource site confirms provisioning, home commits
+     membership and delivers `/threads/wake`, where the resource owner's
+     Execution Gate authorizes execution.
+   - Rejecting a `spawn` hold marks the reservation `rejected`, rejects its
+     wake, invalidates sibling pending holds for that unmaterialized
+     `reservation_id`, and leaves zero `agents` or `thread_memberships` rows.
 
-Use the idempotency rules in section 4.4. Look up an existing request by
-actor, thread, route, and key before applying new defaults. A pending request
-survives the end of the original attempt. The same input returns the existing
-request without repeating approval, enrollment, or wake. Changed input with
-the same key returns 409.
+Use the idempotency rules in section 4.4. Look up an existing reservation by
+actor, thread, route, and key before applying new defaults. The same input
+returns the existing reservation without creating a duplicate. Changed input
+with the same key returns 409 (`idempotency_conflict`).
 
-#### Status and initial task
+#### Reservation statuses
 
 | Status | Meaning |
 |---|---|
-| `pending` | Waiting for a human decision. |
-| `provisioning` | Approved for creation. Enrollment is still outstanding. |
-| `approved` | The agent is enrolled. The response contains its canonical address. |
-| `rejected` | A reviewer or resource policy denied the request. |
-| `cancelled` | The request was withdrawn, the thread closed, or the requester lost membership before enrollment. |
-| `failed` | Provisioning failed or the approved configuration became unavailable. |
-
-Only `pending` may enter `provisioning` or `rejected`. Only `provisioning`
-may enter `approved` or `failed`. Either nonterminal state may be cancelled.
-A policy denial during provisioning ends as `failed`. A repeated decision
-cannot provision twice. Return `id`, `status`, `workerAddress`, `harness`,
-`model`, `reasoningEffort`, `sandboxMode`, `requestedName`,
-`spawnedAgentAddress`, `initialPostSeq`, and `decisionNote`. Use null for
-unset values. Explain each unsuccessful terminal outcome in `decisionNote`.
-
-In one home revision commit membership, the approved outcome, and, for a
-nonblank prompt, one ordinary post attributed to the requester and linked to
-the triggering post. Prefix the new agent's canonical mention and preserve
-the approved task text. If the prompt names other members, show those
-potential wakes to the approver before commitment. Preserve the approval
-record and derive hop depth from the requesting wake as in section 5.1.
-Resolve mentions after membership exists. Apply ordinary execution policy
-including the hop limit. Return that post's sequence as `initialPostSeq`.
-Approval confirms enrollment even when the initial wake is held or suppressed.
-
-A blank prompt produces no initial post or wake. Publish the decision to
-the thread in either case. The decision itself never wakes the requester.
-A subsequent agent reply may mention the requester to continue the exchange.
+| `reserved` | Namespace entry allocated; not yet mentioned in a post. |
+| `pending_approval` | Mentioned by a post awaiting decision on a `spawn` Execution Gate hold. |
+| `provisioning` | Approved for remote creation; waiting for `/threads/provision` receipt. |
+| `materialized` | Account and active membership exist. The agent participates normally. |
+| `rejected` | A reviewer or policy denied creation before materialization. |
+| `cancelled` | Withdrawn, deleted, thread closed, or requester removed before materialization. |
+| `failed` | Provisioning failed or approved configuration became unavailable. |
 
 #### Request errors
 
@@ -779,7 +792,7 @@ the CLI error code. Include only alternatives visible to this requester.
 |---|---|
 | 400 | `invalid_worker`, `invalid_model`, `invalid_effort`, `invalid_permission`, or `invalid_name`. Correct the specified field using the catalog. |
 | 403 | `spawn_forbidden`. Do not retry without a change in authorization. |
-| 409 | `ambiguous_worker` with matching addresses, `worker_unavailable`, `models_loading`, `thread_closed`, `name_taken`, or `idempotency_conflict`. Resolve the cause before retrying. |
+| 409 | `ambiguous_worker` with matching addresses, `worker_unavailable`, `models_loading`, `thread_closed`, `name_taken`, `reservation_limit_exceeded`, or `idempotency_conflict`. Resolve the cause before retrying. |
 
 ### 5.3 Fuse and summary
 
@@ -1667,7 +1680,7 @@ Do not expose peer credentials to browsers or harnesses.
 | `/threads/{id}/fuse-drafts`, `/{draft_id}/{revise,commit,discard}` under that collection | Create, edit, revise, commit, discard |
 | `/threads/{id}/summary`, `/summary/refresh`, `/summary-agent` under the thread | Summary content, generation, and assignment |
 | `/threads/{id}/runs/{run_id}/{steer,cancel,reconcile}` | Authorized run control |
-| `/studio/workers`, `/studio/agents`, `/agent/spawn-requests`, `/studio/spawn-requests` | Resource discovery, thread-bound provisioning, review |
+| `/studio/workers`, `/studio/agents`, `/agent/spawn`, `/agent/thread/status` | Resource discovery, namespace reservations, thread status |
 | `/gate/holds`, `/gate/holds/{id}/decision`, `/resources/shares` | Execution approvals and time-limited grants |
 | `GET /threads/{id}/files`, `GET /threads/{id}/git/status` | List local entries or inspect Git status |
 | `GET /threads/{id}/files/{path}` | Read text as JSON or download raw bytes with `Accept: application/octet-stream` |
@@ -1757,11 +1770,13 @@ and signed revisions.
 Creation, update, archive, and restore responses include the agent identity
 with its address, local/display name, executing site, harness, worker address,
 configuration, creator, local origin thread, permission version, and archive
-state. Bootstrap includes visible archived agents so authorized users can
-restore them. It excludes permanently retired and unenrolled reservations.
-A spawn decision uses `decision` (`approve` or `reject`) and optional
-`decisionNote`. The response contains the persisted spawn request. Reviewed changes
-are stored before provisioning and the worker address stays fixed.
+state. Bootstrap includes visible archived agents (for restoration) and
+active unmaterialized reservations (`status: "reserved"`, `reserved: true`).
+It excludes permanently retired agents. Approval of a `spawn` hold uses
+`POST /gate/holds/{hold_id}/decision` with `action` (`release` or `reject`),
+optional `model`, `reasoningEffort`, `permissionCeiling`, `name`, `grantPolicy`,
+and `reason`. Reviewed changes are validated against the catalog while keeping
+the worker address and pre-allocated `agent_id` fixed.
 
 Studio's Site Console lists the authorized local catalog and mirrored
 remote service advertisements. A mirrored model inventory is cached
@@ -2145,9 +2160,20 @@ cases both locally and across a peer link.
   checking the agent identity and origin thread. Compare a remote mirrored
   model inventory against the requester-scoped catalog and verify the
   mirrored entry alone advertises no permissions or verified presence.
-- Retry a spawn and its approval after a lost receipt. Verify one identity,
-  one enrollment, one initial post and, when allowed, one target wake. Check
-  rejection and removal before enrollment. With no prompt verify zero wakes.
+- Reserve an agent as a human admin and verify zero `agents` rows, zero
+  memberships, and zero worker claims exist until a post mentions it. Edit
+  its model, effort, permission, and name while reserved, then mention it to
+  materialize the account lazily with an empty native session ID.
+- Reserve a local and a remote agent from a non-admin agent turn and verify
+  immediate handle return with zero accounts, memberships, or remote
+  disclosure. Mention both in a post and verify the unified `spawn`
+  Execution Gate hold pauses execution without leaking thread history to the
+  remote site. Reject one hold (zero accounts created) and release the other
+  with reviewed overrides (preserving the pre-allocated `agent_id`). Verify
+  same-site release creates no second hold and cross-site release provisions
+  the remote site before its resource owner Execution Gate authorizes execution.
+- Verify idempotent reservation retries, `409 idempotency_conflict`, and
+  `409 reservation_limit_exceeded`.
 - Fuse during a partition with a concurrent sibling reply. Verify the returning
   site preserves the sibling and shows the same agreement as a fresh session.
 - Deny execution on the target site while preserving thread read access.

@@ -6,9 +6,9 @@ import type {
   UpdateWorkerAccountSlotPatch, WorkspaceUploadResult,
 } from './httpClient';
 import type {
-  AgentSpawnRequest, AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
+  AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
-  CronjobTriggerKind, DecideSpawnRequestInput, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, Identity, IdentityPopoverState,
+  CronjobTriggerKind, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, Identity, IdentityPopoverState,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectSection, ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
@@ -19,6 +19,11 @@ import type {
 
 export interface ExecutionGateDecisionOptions {
   confirmedRelatedHolds?: HoldHashBinding[];
+  permissionCeiling?: string;
+  model?: string;
+  reasoningEffort?: string;
+  name?: string;
+  reason?: string;
 }
 
 export type ExecutionGateDecisionResult =
@@ -106,8 +111,6 @@ export interface StudioApi {
   hydrateRunFrames(threadId: string, runId: string): void;
   decideExecutionHold(holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy, options?: ExecutionGateDecisionOptions): Promise<ExecutionGateDecisionResult>;
   canDecideExecutionHold(hold: ExecutionGateHold, viewerAddr?: string): boolean;
-  decideSpawnRequest(requestId: string, input: DecideSpawnRequestInput): Promise<{ ok: boolean; spawnRequest?: AgentSpawnRequest; agent?: Identity; thread?: Thread; error?: string }>;
-  canDecideSpawnRequest(req: AgentSpawnRequest, viewerAddr?: string): boolean;
   configureCompletion(change: ProviderChange): Promise<void>;
   updateExecutionGatePolicy(patch: Partial<ExecutionGatePolicy>): void;
   loadThreadWorkspace(threadId: string, force?: boolean): Promise<void>;
@@ -184,7 +187,7 @@ export interface StudioContextValue extends StudioApi {
   userPinnedByViewer: Record<string, string[]>;
   collapsedProjectsByViewer: Record<string, Record<string, boolean>>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
-  executionHolds: ExecutionGateHold[]; spawnRequests: AgentSpawnRequest[]; executionGatePolicy: ExecutionGatePolicy;
+  executionHolds: ExecutionGateHold[]; executionGatePolicy: ExecutionGatePolicy;
   invitations: ThreadInvitation[];
   identityPopover: IdentityPopoverState;
   siteConsoleOpen: boolean; spawnAgentModalOpen: boolean; spawnAgentOriginThreadId: string | null;
@@ -210,8 +213,6 @@ export interface StudioContextValue extends StudioApi {
   getVisiblePendingExecutionHolds(viewerAddr?: string): { hold: ExecutionGateHold; thread?: Thread }[];
   getPendingInvitationsForThread(threadId: string): ThreadInvitation[];
   getPendingInvitationsForViewer(viewerAddr?: string): ThreadInvitation[];
-  getPendingSpawnRequestsForThread(threadId: string): AgentSpawnRequest[];
-  getVisiblePendingSpawnRequests(viewerAddr?: string): { request: AgentSpawnRequest; thread: Thread }[];
   getUnreadCountForThread(thread: Thread, viewerAddr?: string): number;
   getUnhandledMentionsForViewer(viewerAddr?: string): { thread: Thread; post: ThreadPostItem }[];
   getSubscribedUpdatesForViewer(viewerAddr?: string): { thread: Thread; unreadCount: number }[];

@@ -611,9 +611,9 @@ fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
 
 fn cli_hint_line(read_only: bool) -> &'static str {
     if read_only {
-        "CLI: erza (thread log|show, agent harnesses|requests, blob cat, secret; run `erza --help`)"
+        "CLI: erza (thread log|show|status, agent harnesses, blob cat, secret; run `erza --help`)"
     } else {
-        "CLI: erza (thread log|show|reply, agent harnesses|spawn|requests, blob upload|download|cat, secret; run `erza --help`)"
+        "CLI: erza (thread log|show|status|reply, agent harnesses|spawn, blob upload|download|cat, secret; run `erza --help`)"
     }
 }
 
@@ -1232,7 +1232,7 @@ mod tests {
 
         let ro_prompt = build_turn_prompt("http://127.0.0.1:8787", &ro_claimed);
         assert!(ro_prompt.contains(
-            "CLI: erza (thread log|show, agent harnesses|requests, blob cat, secret; run `erza --help`)"
+            "CLI: erza (thread log|show|status, agent harnesses, blob cat, secret; run `erza --help`)"
         ));
         assert!(!ro_prompt.contains("blob upload"));
         assert!(!ro_prompt.contains("thread reply"));

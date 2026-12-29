@@ -22,11 +22,11 @@ use crate::federation::gate::HoldDecisionRequest;
 use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, UpdateUserSecretReq};
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
-    CommitFuseDraftReq, CreateAgentSpawnReq, CreateFuseDraftReq, CreateInvitationReq,
-    CreateProjectReq, CreateThreadReq, DecideInvitationReq, DecideSpawnRequestReq,
-    ReviseFuseDraftReq, SetSummaryAgentReq, SpawnAgentDirectReq, SubmitPostReq,
-    UpdateFuseDraftReq, UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq,
-    UpdateSummaryReq, UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
+    CommitFuseDraftReq, CreateFuseDraftReq, CreateInvitationReq, CreateProjectReq,
+    CreateThreadReq, DecideInvitationReq, ReserveAgentReq, ReviseFuseDraftReq,
+    SetSummaryAgentReq, SpawnAgentDirectReq, SubmitPostReq, UpdateFuseDraftReq,
+    UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq,
+    UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
     validate_idempotency_key_header,
 };
 use crate::federation::thread_sync::verify_incoming_thread_op;
@@ -167,18 +167,12 @@ fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine>
     Router::new()
         .route("/fed/v1/agent/grants", post(issue_agent_grant_http))
         .route("/fed/v1/agent/thread", get(agent_get_thread))
+        .route("/fed/v1/agent/thread/status", get(agent_get_thread_status))
         .route("/fed/v1/agent/posts/{seq}", get(agent_get_post))
         .route("/fed/v1/agent/reply", post(agent_submit_reply))
         .route("/fed/v1/agent/secrets/{name}", get(agent_redeem_secret_by_name))
         .route("/fed/v1/agent/workers", get(agent_list_workers))
-        .route(
-            "/fed/v1/agent/spawn-requests",
-            get(agent_list_spawn_requests).post(agent_create_spawn_request),
-        )
-        .route(
-            "/fed/v1/agent/spawn-requests/{request_id}",
-            get(agent_get_spawn_request),
-        )
+        .route("/fed/v1/agent/spawn", post(agent_spawn_reserve))
         .route("/fed/v1/secret-leases/{lease_token}", get(redeem_secret_lease))
         .route_layer(middleware::from_fn_with_state(
             engine,
@@ -381,14 +375,6 @@ fn human_routes_inner() -> Router<FederationEngine> {
         .route(
             "/fed/v1/turns/{turn_id}/activities",
             get(get_turn_activities_http),
-        )
-        .route(
-            "/fed/v1/studio/spawn-requests",
-            get(list_studio_spawn_requests),
-        )
-        .route(
-            "/fed/v1/studio/spawn-requests/{request_id}/decision",
-            post(decide_studio_spawn_request),
         )
         // Execution Gate & standing resource shares
         .route("/fed/v1/gate/holds", get(list_holds))
@@ -1103,21 +1089,18 @@ async fn agent_list_workers(
     Ok(Json(serde_json::to_value(entries)?))
 }
 
-async fn agent_list_spawn_requests(
+async fn agent_get_thread_status(
     State(engine): State<FederationEngine>,
     Extension(ctx): Extension<AttemptTokenContext>,
 ) -> FedResult<Json<Value>> {
-    let list = engine
-        .list_spawn_requests_for_actor(Some(&ctx.conversation_address), Some(&ctx.thread))
-        .await?;
-    Ok(Json(Value::Array(list)))
+    Ok(Json(engine.get_agent_thread_status(&ctx.thread).await?))
 }
 
-async fn agent_create_spawn_request(
+async fn agent_spawn_reserve(
     State(engine): State<FederationEngine>,
     Extension(ctx): Extension<AttemptTokenContext>,
     headers: HeaderMap,
-    Json(req): Json<CreateAgentSpawnReq>,
+    Json(req): Json<ReserveAgentReq>,
 ) -> FedResult<(StatusCode, Json<Value>)> {
     let ikey = validate_idempotency_key_header(
         headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
@@ -1128,7 +1111,7 @@ async fn agent_create_spawn_request(
         user_id: None,
     };
     let created = engine
-        .create_agent_spawn_request(
+        .reserve_agent_for_thread(
             &actor,
             &ctx.thread,
             ctx.post_seq,
@@ -1139,23 +1122,7 @@ async fn agent_create_spawn_request(
             req,
         )
         .await?;
-    Ok((StatusCode::ACCEPTED, Json(created)))
-}
-
-async fn agent_get_spawn_request(
-    State(engine): State<FederationEngine>,
-    Extension(ctx): Extension<AttemptTokenContext>,
-    Path(request_id): Path<String>,
-) -> FedResult<Json<Value>> {
-    let req = engine
-        .get_spawn_request_by_id_scoped(Some(&ctx.thread), &request_id)
-        .await?;
-    if req.get("requesterAddress").and_then(Value::as_str)
-        != Some(&ctx.conversation_address.as_canonical())
-    {
-        return Err(FedError::Forbidden("Spawn request belongs to another agent".into()));
-    }
-    Ok(Json(req))
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn redeem_secret_lease(
@@ -2172,48 +2139,6 @@ async fn delete_studio_agent(
     Path(addr): Path<String>,
 ) -> FedResult<Json<Value>> {
     Ok(Json(engine.archive_or_delete_agent(&actor, &addr, true, true).await?))
-}
-
-async fn list_studio_spawn_requests(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-) -> FedResult<Json<Value>> {
-    let is_admin = engine.is_site_admin_async(&actor).await.unwrap_or(false);
-    if is_admin {
-        return Ok(Json(Value::Array(
-            engine.list_spawn_requests_for_actor(None, None).await?,
-        )));
-    }
-    let threads = engine.list_studio_threads(&actor).await?;
-    let visible: std::collections::HashSet<(String, String)> = threads
-        .iter()
-        .filter_map(|t| {
-            Some((
-                t.get("homeSite")?.as_str()?.to_owned(),
-                t.get("threadId")?.as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    let filtered: Vec<Value> = engine
-        .list_spawn_requests_for_actor(None, None)
-        .await?
-        .into_iter()
-        .filter(|s| {
-            let hs = s.get("homeSite").and_then(Value::as_str).unwrap_or("");
-            let tid = s.get("threadId").and_then(Value::as_str).unwrap_or("");
-            visible.contains(&(hs.to_owned(), tid.to_owned()))
-        })
-        .collect();
-    Ok(Json(Value::Array(filtered)))
-}
-
-async fn decide_studio_spawn_request(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(request_id): Path<String>,
-    Json(req): Json<DecideSpawnRequestReq>,
-) -> FedResult<Json<Value>> {
-    Ok(Json(engine.decide_spawn_request(&actor, &request_id, req).await?))
 }
 
 // Execution Gate & shares

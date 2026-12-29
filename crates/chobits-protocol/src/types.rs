@@ -1226,31 +1226,6 @@ pub struct WorkerCatalogEntry {
     pub models: Vec<HarnessModelSpec>,
 }
 
-/// Spawn request lifecycle state (`server-spec.md` §5.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpawnRequestStatus {
-    Pending,
-    Provisioning,
-    Approved,
-    Rejected,
-    Cancelled,
-    Failed,
-}
-
-impl SpawnRequestStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Provisioning => "provisioning",
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-            Self::Cancelled => "cancelled",
-            Self::Failed => "failed",
-        }
-    }
-}
-
 /// Unsigned peer worker account slot sync payload signed under `"chobits/slot-sync/v3"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerSlotSyncPayload {

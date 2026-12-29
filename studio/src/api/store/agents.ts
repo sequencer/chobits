@@ -9,7 +9,7 @@ import { runCatch, type ReadState, type ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loc' | 'handleMutationFailure' | 'refreshBootstrapFromBackend' | 'updateDrafts'
-  | 'setIdentities' | 'setThreads' | 'setSpawnRequests' | 'setIdentityPopoverState' | 'setSpawnAgentModalOpen'
+  | 'setIdentities' | 'setThreads' | 'setIdentityPopoverState' | 'setSpawnAgentModalOpen'
   | 'setSpawnAgentOriginThreadId' | 'setLastAgentRename'
 > & ReadState<'identities' | 'workerResources'>;
 
@@ -20,7 +20,7 @@ type Actions = Pick<StudioApi,
 
 export function createAgentActions({
   read, connected, loc, handleMutationFailure, refreshBootstrapFromBackend, updateDrafts, setIdentities,
-  setThreads, setSpawnRequests, setIdentityPopoverState, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
+  setThreads, setIdentityPopoverState, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
   setLastAgentRename,
 }: Dependencies): Actions {
   const actions: Actions = {
@@ -102,9 +102,6 @@ export function createAgentActions({
       try {
         await api.apiDeleteStudioAgent(address);
         setIdentities((prev) => prev.filter((id) => !sameIdentity(id.address, address)));
-        setSpawnRequests((prev) =>
-          prev.map((req) => (req.status === 'pending' && sameIdentity(req.requesterAddress, address) ? { ...req, status: 'cancelled' } : req)),
-        );
         if (connected) void refreshBootstrapFromBackend();
         return { ok: true };
       } catch (err) {

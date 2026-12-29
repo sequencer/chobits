@@ -23,11 +23,11 @@ import { GlobalWikiDashboard } from '../features/projects/GlobalWikiDashboard';
 import { ProjectWikiPage } from '../features/projects/ProjectWikiPage';
 import { UserSettingsPage } from '../features/settings/UserSettingsPage';
 import { AgentRunsSidebar } from '../features/right-panel/AgentRunsSidebar';
-import { AgentSpawnRequestCard } from '../features/thread/AgentSpawnRequestCard';
+import { ExecutionGateHoldCard } from '../features/thread/ExecutionGateHoldCard';
 import { SiteConsoleModal } from '../components/SiteConsoleModal';
 import { DevtoolsSidebar } from '../features/right-panel/DevtoolsSidebar';
 import { computeWakePlan } from '../api/wakePlan';
-import type { AgentSpawnRequest, Identity, Thread } from '../types/models';
+import type { ExecutionGateHold, Identity, Thread } from '../types/models';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
 import { ProjectSettings } from '../features/projects/ProjectSettings';
 import { WikiTocSidebar } from '../features/right-panel/WikiTocSidebar';
@@ -280,29 +280,40 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
       originThreadId: 'th-42',
       originThreadIid: 42,
     };
-    const pendingSpawnReq: AgentSpawnRequest = {
-      id: 'sr-ui-1',
-      siteId: 'laptop',
+    const pendingSpawnHold: ExecutionGateHold = {
+      id: 'hold-spawn-ui-1',
+      wakeId: 'wake-spawn-ui-1',
+      homeSite: 'laptop',
       threadId: 'th-42',
-      triggeredBySeq: 1,
+      triggerPostSeq: 1,
+      targetMembershipId: '',
+      targetAddress: 'auditor-ui@laptop~b4a50aba-f266-4397-8cb5-1ff366366405',
       requesterAddress: 'codex-5.3@laptop',
-      workerAddress: 'codex-runner@laptop',
-      harness: 'codex',
-      model: 'gpt-6.3-astra',
-      reasoningEffort: 'high',
-      sandboxMode: 'workspace-write',
-      requestedName: 'auditor-ui',
+      authorizedInputHash: 'hash-ui-1',
+      permissionCeiling: 'workspace-write',
+      payloadPreview: 'Inspect auth handlers',
+      attachmentPaths: [],
+      revision: 0,
       reason: 'Need security review',
-      initialPrompt: 'Inspect auth handlers',
       status: 'pending',
       createdAt: '2026-12-25T10:00:00Z',
-      updatedAt: '2026-12-25T10:00:00Z',
+      resourceKind: 'spawn',
+      reservationId: 'res-ui-1',
+      spawnConfig: {
+        workerAddress: 'codex-runner@laptop',
+        harness: 'codex',
+        targetSite: 'laptop',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        sandboxMode: 'workspace-write',
+        requestedName: 'auditor-ui',
+        reason: 'Need security review',
+      },
     };
-    const decidedSpawnReq: AgentSpawnRequest = {
-      ...pendingSpawnReq,
-      id: 'sr-ui-2',
-      status: 'approved',
-      spawnedAgentAddress: 'qwen-coder@laptop',
+    const decidedSpawnHold: ExecutionGateHold = {
+      ...pendingSpawnHold,
+      id: 'hold-spawn-ui-2',
+      status: 'released',
       decidedBy: 'alice@laptop',
       decidedAt: '2026-12-25T10:01:00Z',
     };
@@ -311,7 +322,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
       ...FULL_BOOTSTRAP,
       identities: [...INITIAL_IDENTITIES, archivedAgent],
       threads: [runningThread, ...INITIAL_THREADS.slice(1)],
-      spawnRequests: [pendingSpawnReq],
+      executionHolds: [pendingSpawnHold],
     };
 
     function StateOverride({
@@ -355,24 +366,22 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(agentsPane).toContain('Qwen Coder');
     expect(agentsPane).not.toContain('Gemini Pro');
     expect(agentsPane).not.toContain('Claude Opus');
-    expect(dashHtml).toContain('创建请求');
-    expect(dashHtml).toContain('前往话题审阅');
 
-    // 3. AgentSpawnRequestCard pending + decided rendering
+    // 3. Unified ExecutionGateHoldCard for spawn hold pending + decided rendering
     const reqCardsHtml = renderToStaticMarkup(
       <StudioFeatureFlags>
         <I18nProvider>
           <StudioProvider initialBootstrap={customBootstrap}>
-            <AgentSpawnRequestCard request={pendingSpawnReq} canDecide variant="thread" />
-            <AgentSpawnRequestCard request={decidedSpawnReq} canDecide variant="thread" />
+            <ExecutionGateHoldCard hold={pendingSpawnHold} canDecide variant="thread" />
+            <ExecutionGateHoldCard hold={decidedSpawnHold} canDecide variant="thread" />
           </StudioProvider>
         </I18nProvider>
       </StudioFeatureFlags>,
     );
     expect(reqCardsHtml).toContain('Need security review');
     expect(reqCardsHtml).toContain('Inspect auth handlers');
-    expect(reqCardsHtml).toContain('批准并创建');
-    expect(reqCardsHtml).toContain('status-approved is-decided');
+    expect(reqCardsHtml).toContain('spawn');
+    expect(reqCardsHtml).toContain('status-released is-decided');
 
     // 4. UserSettingsPage shows lifecycle cleanup actions and omits '+ Spawn agent'
     const settingsHtml = renderToStaticMarkup(

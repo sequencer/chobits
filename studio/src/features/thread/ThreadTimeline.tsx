@@ -46,7 +46,6 @@ import type {
 import { FuseReviewModal } from './FuseReviewModal';
 import { FuseSelectBar } from './FuseSelectBar';
 import { useFuseSelection } from './useFuseSelection';
-import { AgentSpawnRequestCard } from './AgentSpawnRequestCard';
 import { ExecutionGateHoldCard } from './ExecutionGateHoldCard';
 import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-tabs.scss';
@@ -464,9 +463,9 @@ const PostAttachments = memo(function PostAttachments({ post, threadId }: { post
 // Keep memoized rows independent of the stream's lazy child lookups. Retaining
 // those getters would keep an old copy of the entire reply tree alive per row.
 function turnContent(entry: StreamPostEntry, showDownstream: boolean) {
-  const { post, extracted, runs, events, holds, spawnRequests, foldedPosts, foldedParentLinkSeq } = entry;
+  const { post, extracted, runs, events, holds, foldedPosts, foldedParentLinkSeq } = entry;
   return {
-    post, extracted, runs, events, holds, spawnRequests, foldedPosts, foldedParentLinkSeq,
+    post, extracted, runs, events, holds, foldedPosts, foldedParentLinkSeq,
     nonAdjacentChildSeqs: showDownstream ? entry.nonAdjacentChildSeqs : [],
   };
 }
@@ -502,7 +501,7 @@ const TimelineTurn = memo(
   }: TimelineTurnProps) {
     const actions = useStudioActions();
     const t = useSliceT(THREAD_MESSAGES);
-    const { post, extracted, runs, events, holds, spawnRequests, nonAdjacentChildSeqs, foldedPosts } = entry;
+    const { post, extracted, runs, events, holds, nonAdjacentChildSeqs, foldedPosts } = entry;
     const isChain = mode === 'chain';
     const [foldedOpen, setFoldedOpen] = useState(false);
 
@@ -514,7 +513,7 @@ const TimelineTurn = memo(
     };
 
     const activeRuns = timelineFilter === 'conversation' ? runs.filter((r) => r.status === 'running') : [];
-    const hasSubItems = holds.length > 0 || spawnRequests.length > 0 || activeRuns.length > 0 || (timelineFilter === 'all' && (runs.length > 0 || events.length > 0));
+    const hasSubItems = holds.length > 0 || activeRuns.length > 0 || (timelineFilter === 'all' && (runs.length > 0 || events.length > 0));
     const effectiveTurnClass = [
       turnClass,
       selectMode ? 'is-fuse-selectable' : '',
@@ -701,7 +700,6 @@ const TimelineTurn = memo(
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
                 {holds.map((hold) => <ExecutionGateHoldCard key={`hold:${hold.id}`} hold={hold} canDecide variant="thread" />)}
-                {spawnRequests.map((req) => <AgentSpawnRequestCard key={`spawn:${req.id}`} request={req} canDecide variant="thread" />)}
                 {activeRuns.map((run) => <RunActivityItem key={`live:${run.runId}`} run={run} threadId={threadId} canTalk={canTalk} variant="live" />)}
                 {timelineFilter === 'all' && (
                   <>
@@ -748,7 +746,7 @@ const TimelineTurn = memo(
     prev.isFuseSelected === next.isFuseSelected && prev.fuseCompatibility === next.fuseCompatibility &&
     prev.fusibleChainCount === next.fusibleChainCount && prev.handlers === next.handlers &&
     arrayShallowEqual(prev.entry.runs, next.entry.runs) && arrayShallowEqual(prev.entry.events, next.entry.events) &&
-    arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.spawnRequests, next.entry.spawnRequests) &&
+    arrayShallowEqual(prev.entry.holds, next.entry.holds) &&
     (!next.showDownstreamRefs || arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs)) &&
     arrayShallowEqual(prev.entry.foldedPosts, next.entry.foldedPosts) &&
     refRowsEqual(prev.referenceRows, next.referenceRows),
@@ -761,12 +759,12 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 function ThreadStream({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
-  const { viewer, viewerSite, backendConnected, timelineFilter, executionHolds, spawnRequests, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
+  const { viewer, viewerSite, backendConnected, timelineFilter, executionHolds, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
         viewer: s.viewer,
         viewerSite: s.getIdentity(s.viewer)?.site ?? null,
-        backendConnected: s.backendConnected, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds, spawnRequests: s.spawnRequests,
+        backendConnected: s.backendConnected, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds,
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
         scrollTargetSeq: s.scrollTargetSeq, threadFocusSeq: s.threadFocusSeq,
@@ -829,12 +827,11 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
 
 
   const threadHolds = useMemo(() => executionHolds.filter((h) => matchesThreadIdentity(thread, h)), [executionHolds, thread]);
-  const threadSpawnRequests = useMemo(() => spawnRequests.filter((r) => matchesThreadIdentity(thread, r)), [spawnRequests, thread]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
   const [buildStream] = useState(createThreadStreamBuilder);
   const streamData = useMemo(
-    () => buildStream(timelineThread(thread), threadHolds, threadSpawnRequests, includeFolded),
-    [buildStream, thread, threadHolds, threadSpawnRequests, includeFolded],
+    () => buildStream(timelineThread(thread), threadHolds, includeFolded),
+    [buildStream, thread, threadHolds, includeFolded],
   );
   // The store subscription can publish the page one render after the
   // request resolves. Move the fold only once the new posts are indexed.
@@ -1748,10 +1745,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
               </div>
             )}
 
-            {(streamData.orphanHolds.length > 0 || streamData.orphanSpawnRequests.length > 0) && (
+            {streamData.orphanHolds.length > 0 && (
               <div className="cb-activity-stack">
                 {streamData.orphanHolds.map((hold) => <ExecutionGateHoldCard key={hold.id} hold={hold} canDecide variant="thread" />)}
-                {streamData.orphanSpawnRequests.map((req) => <AgentSpawnRequestCard key={req.id} request={req} canDecide variant="thread" />)}
               </div>
             )}
             {(thread.pendingSubmissions?.length ?? 0) > 0 && (

@@ -66,7 +66,7 @@ const SITE_KEYS: Record<SiteInfo['status'], CommonKey> = {
   online: 'statusOnline', degraded: 'statusDegraded', offline: 'statusOffline', unknown: 'statusUnknown',
 };
 const IDENTITY_KEYS: Record<Identity['status'], CommonKey> = {
-  online: 'statusOnline', idle: 'statusIdle', busy: 'statusBusy', offline: 'statusOffline', archived: 'statusArchived',
+  online: 'statusOnline', idle: 'statusIdle', busy: 'statusBusy', offline: 'statusOffline', archived: 'statusArchived', reserved: 'statusIdle',
 };
 
 export const translateRoleLabel = (roleLabel: ThreadAccessInfo['roleLabel'], tc: (k: CommonKey) => string): string => tc(ROLE_KEYS[roleLabel]);

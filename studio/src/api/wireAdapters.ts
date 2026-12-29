@@ -512,37 +512,24 @@ export function normalizeExecutionHold(raw: unknown): ExecutionGateHold {
     ...(typeof obj.decidedBy === 'string' ? { decidedBy: obj.decidedBy } : {}),
     ...(typeof obj.decidedAt === 'string' ? { decidedAt: obj.decidedAt } : {}),
     ...(Array.isArray(obj.approvers) ? { approvers: obj.approvers.filter((x): x is string => typeof x === 'string') } : {}),
-  };
-}
-
-export function normalizeSpawnRequest(raw: unknown): StudioBootstrapResponse['spawnRequests'] extends (infer T)[] | undefined ? T : never {
-  const obj = isRecord(raw) ? raw : {};
-  const homeSite = typeof obj.homeSite === 'string' ? obj.homeSite : typeof obj.home_site === 'string' ? obj.home_site : '';
-  const siteId = typeof obj.siteId === 'string' && obj.siteId.length > 0 ? obj.siteId : homeSite;
-  return {
-    id: typeof obj.id === 'string' ? obj.id : '',
-    siteId,
-    ...(homeSite ? { homeSite } : {}),
-    threadId: typeof obj.threadId === 'string' ? obj.threadId : typeof obj.thread_id === 'string' ? obj.thread_id : '',
-    triggeredBySeq: typeof obj.triggeredBySeq === 'number' ? obj.triggeredBySeq : null,
-    requesterAddress: typeof obj.requesterAddress === 'string' ? obj.requesterAddress : '',
-    workerAddress: typeof obj.workerAddress === 'string' ? obj.workerAddress : null,
-    targetSite: typeof obj.targetSite === 'string' ? obj.targetSite : null,
-    harness: typeof obj.harness === 'string' ? obj.harness : '',
-    model: typeof obj.model === 'string' ? obj.model : null,
-    reasoningEffort: typeof obj.reasoningEffort === 'string' ? obj.reasoningEffort : null,
-    sandboxMode: typeof obj.sandboxMode === 'string' ? obj.sandboxMode : null,
-    requestedName: typeof obj.requestedName === 'string' ? obj.requestedName : null,
-    reason: typeof obj.reason === 'string' ? obj.reason : '',
-    initialPrompt: typeof obj.initialPrompt === 'string' ? obj.initialPrompt : null,
-    status: (typeof obj.status === 'string' ? obj.status : 'pending') as 'pending' | 'provisioning' | 'approved' | 'rejected' | 'cancelled' | 'failed',
-    spawnedAgentAddress: typeof obj.spawnedAgentAddress === 'string' ? obj.spawnedAgentAddress : null,
-    initialPostSeq: typeof obj.initialPostSeq === 'number' ? obj.initialPostSeq : null,
-    decidedBy: typeof obj.decidedBy === 'string' ? obj.decidedBy : null,
-    decidedAt: typeof obj.decidedAt === 'string' ? obj.decidedAt : null,
-    decisionNote: typeof obj.decisionNote === 'string' ? obj.decisionNote : null,
-    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
-    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+    ...(obj.resourceKind === 'agent' || obj.resourceKind === 'worker' || obj.resourceKind === 'spawn'
+      ? { resourceKind: obj.resourceKind }
+      : {}),
+    ...(typeof obj.reservationId === 'string' ? { reservationId: obj.reservationId } : {}),
+    ...(isRecord(obj.spawnConfig)
+      ? {
+          spawnConfig: {
+            workerAddress: typeof obj.spawnConfig.workerAddress === 'string' ? obj.spawnConfig.workerAddress : '',
+            harness: typeof obj.spawnConfig.harness === 'string' ? obj.spawnConfig.harness : '',
+            targetSite: typeof obj.spawnConfig.targetSite === 'string' ? obj.spawnConfig.targetSite : '',
+            model: typeof obj.spawnConfig.model === 'string' ? obj.spawnConfig.model : null,
+            reasoningEffort: typeof obj.spawnConfig.reasoningEffort === 'string' ? obj.spawnConfig.reasoningEffort : null,
+            sandboxMode: typeof obj.spawnConfig.sandboxMode === 'string' ? obj.spawnConfig.sandboxMode : null,
+            requestedName: typeof obj.spawnConfig.requestedName === 'string' ? obj.spawnConfig.requestedName : null,
+            reason: typeof obj.spawnConfig.reason === 'string' ? obj.spawnConfig.reason : null,
+          },
+        }
+      : {}),
   };
 }
 
@@ -774,7 +761,6 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     ...(isRecord(obj.userThreadDraftsByViewer) ? { userThreadDraftsByViewer: obj.userThreadDraftsByViewer as StudioBootstrapResponse['userThreadDraftsByViewer'] } : {}),
     ...(Array.isArray(obj.resourceShares) ? { resourceShares: obj.resourceShares as StudioBootstrapResponse['resourceShares'] } : {}),
     ...(Array.isArray(obj.approvalHistory) ? { approvalHistory: obj.approvalHistory as StudioBootstrapResponse['approvalHistory'] } : {}),
-    ...(Array.isArray(obj.spawnRequests) ? { spawnRequests: obj.spawnRequests.map(normalizeSpawnRequest) } : {}),
     ...(Array.isArray(obj.cronjobs) ? { cronjobs: obj.cronjobs as StudioBootstrapResponse['cronjobs'] } : {}),
     ...(Array.isArray(obj.secrets) ? { secrets: obj.secrets as StudioBootstrapResponse['secrets'] } : {}),
     ...(isRecord(obj.preferences) ? { preferences: obj.preferences as StudioBootstrapResponse['preferences'] } : {}),

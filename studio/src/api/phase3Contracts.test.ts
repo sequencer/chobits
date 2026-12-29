@@ -48,8 +48,6 @@ describe('Phase 3 v3 wire contracts (R08, R09, R10, R12, R16, R17)', () => {
         },
       ],
       invitations: [],
-      executionHolds: [],
-      spawnRequests: [],
       workerResources: [],
     };
     const boot = normalizeStudioBootstrap(rawBootstrap);

@@ -880,6 +880,7 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
 
     match (req.method.as_str(), sub_path.as_str()) {
         ("GET", "/thread") => handle_get_thread(inner, &state, active, &query),
+        ("GET", "/status") => handle_get_status(inner, &active, &query),
         ("GET", p) if p.starts_with("/post/") => {
             let seq_raw = p.trim_start_matches("/post/");
             handle_get_post(inner, &state, active, seq_raw, &query)
@@ -887,11 +888,6 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
         ("POST", "/reply") => handle_post_reply(inner, &active, &req.body),
         ("GET", "/harnesses") => handle_get_harnesses(inner, &active, &query),
         ("POST", "/spawn") => handle_post_spawn(inner, &active, &req.body),
-        ("GET", "/spawns") => handle_get_spawns(inner, &active, None, &query),
-        ("GET", p) if p.starts_with("/spawn/") => {
-            let req_id = p.trim_start_matches("/spawn/");
-            handle_get_spawns(inner, &active, Some(req_id), &query)
-        }
         ("POST", "/upload") => handle_post_upload(inner, &state, &active, &req.body, &req.headers),
         ("GET", "/download") => handle_get_download(inner, &active, &query),
         ("GET", p) if p.starts_with("/blob/") => {
@@ -1747,7 +1743,8 @@ fn handle_get_harnesses(
 }
 
 // ---------------------------------------------------------------------------
-// 5 & 6. `POST /spawn`, `GET /spawns`, `GET /spawn/{id}`
+// 5 & 6. `POST /spawn` -> `POST /fed/v1/agent/spawn`,
+//        `GET /status` -> `GET /fed/v1/agent/thread/status`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1766,30 +1763,29 @@ struct BridgeSpawnBody {
     name: Option<String>,
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default, alias = "initialPrompt", alias = "prompt")]
-    initial_prompt: Option<String>,
     #[serde(default, alias = "idempotencyKey")]
     idempotency_key: Option<String>,
     #[serde(default)]
     format: Option<String>,
 }
 
-fn format_spawn_request_xml(sr: &Value) -> String {
+fn format_reservation_xml(sr: &Value) -> String {
     let id = sr.get("id").and_then(Value::as_str).unwrap_or("");
     let status = sr.get("status").and_then(Value::as_str).unwrap_or("");
+    let handle = sr.get("handle").and_then(Value::as_str).unwrap_or("");
+    let addr = sr.get("address").and_then(Value::as_str).unwrap_or("");
     let worker = sr.get("workerAddress").and_then(Value::as_str).unwrap_or("");
     let harness = sr.get("harness").and_then(Value::as_str).unwrap_or("");
     let model = sr.get("model").and_then(Value::as_str).unwrap_or("");
     let effort = sr.get("reasoningEffort").and_then(Value::as_str).unwrap_or("");
     let perm = sr.get("sandboxMode").and_then(Value::as_str).unwrap_or("");
-    let name = sr.get("requestedName").and_then(Value::as_str).unwrap_or("");
-    let spawned = sr.get("spawnedAgentAddress").and_then(Value::as_str).unwrap_or("");
-    let initial_post_seq = sr.get("initialPostSeq").and_then(Value::as_u64);
     let note = sr.get("decisionNote").and_then(Value::as_str).unwrap_or("");
     let mut attrs = format!(
-        "id=\"{}\" status=\"{}\" worker=\"{}\" harness=\"{}\" model=\"{}\" effort=\"{}\"",
+        "id=\"{}\" status=\"{}\" handle=\"{}\" address=\"{}\" worker=\"{}\" harness=\"{}\" model=\"{}\" effort=\"{}\"",
         xml_escape_attr(id),
         xml_escape_attr(status),
+        xml_escape_attr(handle),
+        xml_escape_attr(addr),
         xml_escape_attr(worker),
         xml_escape_attr(harness),
         xml_escape_attr(model),
@@ -1798,19 +1794,10 @@ fn format_spawn_request_xml(sr: &Value) -> String {
     if !perm.is_empty() {
         attrs.push_str(&format!(" permission=\"{}\"", xml_escape_attr(perm)));
     }
-    if !name.is_empty() {
-        attrs.push_str(&format!(" name=\"{}\"", xml_escape_attr(name)));
-    }
-    if !spawned.is_empty() {
-        attrs.push_str(&format!(" spawned_agent=\"{}\"", xml_escape_attr(spawned)));
-    }
-    if let Some(seq) = initial_post_seq {
-        attrs.push_str(&format!(" initial_post_seq=\"{seq}\""));
-    }
     if !note.is_empty() {
         attrs.push_str(&format!(" note=\"{}\"", xml_escape_attr(note)));
     }
-    format!("<spawn_request {attrs} />")
+    format!("<agent_reservation {attrs} />")
 }
 
 fn handle_post_spawn(
@@ -1830,7 +1817,7 @@ fn handle_post_spawn(
         return BridgeResponse::err_json_or_text(
             403,
             "spawn_forbidden",
-            "Agent spawn requests are disabled for read-only and side-query turns",
+            "Agent spawn reservations are disabled for read-only and side-query turns",
             as_json,
         );
     }
@@ -1857,9 +1844,6 @@ fn handle_post_spawn(
     if let Some(r) = req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("reason".into(), Value::String(r.to_owned()));
     }
-    if let Some(ip) = req.initial_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        obj.insert("initialPrompt".into(), Value::String(ip.to_owned()));
-    }
     let idem_key = req
         .idempotency_key
         .as_deref()
@@ -1867,7 +1851,6 @@ fn handle_post_spawn(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
-    obj.insert("idempotencyKey".into(), Value::String(idem_key.clone()));
 
     let payload_bytes = match serde_json::to_vec(&Value::Object(obj)) {
         Ok(b) => b,
@@ -1880,7 +1863,7 @@ fn handle_post_spawn(
             );
         }
     };
-    let url = format!("{}/fed/v1/agent/spawn-requests", inner.server_url);
+    let url = format!("{}/fed/v1/agent/spawn", inner.server_url);
     let (_status, val) = match post_idempotent_upstream(
         inner,
         &active.agent_token,
@@ -1893,25 +1876,18 @@ fn handle_post_spawn(
         Err(resp) => return resp,
     };
     if as_json {
-        return BridgeResponse::json(202, &val);
+        return BridgeResponse::json(201, &val);
     }
-    BridgeResponse::xml(202, format_spawn_request_xml(&val))
+    BridgeResponse::xml(201, format_reservation_xml(&val))
 }
 
-fn handle_get_spawns(
+fn handle_get_status(
     inner: &ServerInner,
     active: &ActiveAgentTurn,
-    request_id: Option<&str>,
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
     let as_json = want_json(query);
-    let url = match request_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => {
-            let enc: String = form_urlencoded::byte_serialize(id.as_bytes()).collect();
-            format!("{}/fed/v1/agent/spawn-requests/{enc}", inner.server_url)
-        }
-        None => format!("{}/fed/v1/agent/spawn-requests", inner.server_url),
-    };
+    let url = format!("{}/fed/v1/agent/thread/status", inner.server_url);
     let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1919,16 +1895,48 @@ fn handle_get_spawns(
     if as_json {
         return BridgeResponse::json(200, &val);
     }
-    if let Some(arr) = val.as_array() {
-        let mut lines = vec![format!("<spawn_requests count=\"{}\">", arr.len())];
-        for item in arr {
-            lines.push(format!("  {}", format_spawn_request_xml(item)));
+    let mut lines = vec!["<thread_status>".to_owned()];
+    let runs = val.get("runs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    lines.push(format!("  <runs count=\"{}\">", runs.len()));
+    for run in runs {
+        let rid = run.get("runId").and_then(Value::as_str).unwrap_or("");
+        let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+        let handle = run.get("handle").and_then(Value::as_str).unwrap_or("");
+        let site = run.get("executingSite").and_then(Value::as_str).unwrap_or("");
+        let trig = run.get("triggeredBySeq").and_then(Value::as_i64);
+        let prod = run.get("producedPostSeq").and_then(Value::as_i64);
+        let summary = run.get("summary").and_then(Value::as_str).unwrap_or("");
+        let mut attrs = format!(
+            "run_id=\"{}\" status=\"{}\" handle=\"{}\" site=\"{}\"",
+            xml_escape_attr(rid),
+            xml_escape_attr(status),
+            xml_escape_attr(handle),
+            xml_escape_attr(site),
+        );
+        if let Some(t) = trig {
+            attrs.push_str(&format!(" triggered_by_seq=\"{t}\""));
         }
-        lines.push("</spawn_requests>".to_owned());
-        BridgeResponse::xml(200, lines.join("\n"))
-    } else {
-        BridgeResponse::xml(200, format_spawn_request_xml(&val))
+        if let Some(p) = prod {
+            attrs.push_str(&format!(" produced_post_seq=\"{p}\""));
+        }
+        if !summary.is_empty() {
+            attrs.push_str(&format!(" summary=\"{}\"", xml_escape_attr(summary)));
+        }
+        lines.push(format!("    <run {attrs} />"));
     }
+    lines.push("  </runs>".to_owned());
+    let ress = val
+        .get("reservations")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    lines.push(format!("  <reservations count=\"{}\">", ress.len()));
+    for rr in ress {
+        lines.push(format!("    {}", format_reservation_xml(rr)));
+    }
+    lines.push("  </reservations>".to_owned());
+    lines.push("</thread_status>".to_owned());
+    BridgeResponse::xml(200, lines.join("\n"))
 }
 
 // ---------------------------------------------------------------------------
@@ -3109,21 +3117,48 @@ mod tests {
                     }]))
                     .unwrap(),
                 ),
-                ("POST", "/fed/v1/agent/spawn-requests") => (
-                    202,
+                ("POST", "/fed/v1/agent/spawn") => (
+                    201,
                     "application/json",
                     serde_json::to_vec(&json!({
-                        "id": "sr-7",
-                        "status": "approved",
+                        "id": "res-7",
+                        "status": "reserved",
+                        "agentId": "b4a50aba-f266-4397-8cb5-1ff366366405",
+                        "address": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+                        "handle": "@reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
                         "workerAddress": "codex@site-b",
                         "harness": "codex",
                         "model": "rev-1",
                         "reasoningEffort": "high",
-                        "sandboxMode": "read-only",
-                        "requestedName": "reviewer",
-                        "spawnedAgentAddress": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
-                        "initialPostSeq": 18,
-                        "decisionNote": null
+                        "sandboxMode": "read-only"
+                    }))
+                    .unwrap(),
+                ),
+                ("GET", "/fed/v1/agent/thread/status") => (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&json!({
+                        "homeSite": "site-a",
+                        "threadId": "th-1",
+                        "runs": [{
+                            "runId": "run-1",
+                            "status": "held",
+                            "handle": "@reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+                            "executingSite": "site-b",
+                            "triggeredBySeq": 18,
+                            "summary": "Awaiting spawn approval"
+                        }],
+                        "reservations": [{
+                            "id": "res-7",
+                            "status": "pending_approval",
+                            "handle": "@reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+                            "address": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+                            "workerAddress": "codex@site-b",
+                            "harness": "codex",
+                            "model": "rev-1",
+                            "reasoningEffort": "high",
+                            "sandboxMode": "read-only"
+                        }]
                     }))
                     .unwrap(),
                 ),
@@ -3203,16 +3238,29 @@ mod tests {
         let h_xml = client.get(format!("{}/harnesses", guard.url())).send().unwrap().text().unwrap();
         assert!(h_xml.contains("allowed_permissions=\"read-only,workspace-write\""));
 
-        // Spawn XML includes initial_post_seq
-        let s_xml = client
+        // Spawn returns 201 reservation XML immediately with handle
+        let s_resp = client
             .post(format!("{}/spawn", guard.url()))
             .header(CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&json!({"worker_address": "codex@site-b"})).unwrap())
             .send()
+            .unwrap();
+        assert_eq!(s_resp.status().as_u16(), 201);
+        let s_xml = s_resp.text().unwrap();
+        assert!(s_xml.contains("<agent_reservation ") && s_xml.contains("status=\"reserved\"") && s_xml.contains("handle=\"@reviewer@site-b~"));
+
+        // Thread status returns runs & reservations XML
+        let st_xml = client
+            .get(format!("{}/status", guard.url()))
+            .send()
             .unwrap()
             .text()
             .unwrap();
-        assert!(s_xml.contains("initial_post_seq=\"18\""));
+        assert!(st_xml.contains("<thread_status>") && st_xml.contains("status=\"held\"") && st_xml.contains("status=\"pending_approval\""));
+
+        // Retired /spawns and /spawn/{id} routes return 404
+        assert_eq!(client.get(format!("{}/spawns", guard.url())).send().unwrap().status().as_u16(), 404);
+        assert_eq!(client.get(format!("{}/spawn/sr-7", guard.url())).send().unwrap().status().as_u16(), 404);
 
         // Upstream JSON error envelope mapped to {code, message, ...}
         let err_resp = upstream_error_response(

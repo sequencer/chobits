@@ -11,11 +11,10 @@ use crate::federation::studio_store::{
     UpsertWikiPageReq,
 };
 use crate::federation::types::{
-    Actor, Address, FedError, FedResult, HarnessBinding, PROTOCOL_VERSION,
+    Actor, Address, FedError, FedResult, PROTOCOL_VERSION,
     RevisionEffect, ThreadOpPayload, ThreadRef, ThreadRole, new_uuid_v4, same_account_id,
 };
 use crate::federation::worker_api::{ReconcileTurnRequest, SteerTurnRequest};
-use crate::federation::workspace_fs::ensure_thread_workspace_tx;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -189,7 +188,10 @@ impl FederationEngine {
         if md.trim().is_empty()
             && let Some(agent_addr) = req.agent_address.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
-            if let Some((mid, exec_site)) = self.resolve_active_thread_agent_tx(&mut *tx, &tref, agent_addr).await? {
+            if let Some((mid, exec_site, resolved_addr)) = self
+                .resolve_or_materialize_thread_agent_tx(&mut *tx, &tref, agent_addr)
+                .await?
+            {
                 let wid = new_uuid_v4().hyphenated().to_string();
                 let instruction = req.instruction.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let payload = json!({
@@ -217,7 +219,7 @@ impl FederationEngine {
                 .bind(&tref.home_site)
                 .bind(&tref.thread_id)
                 .bind(&mid)
-                .bind(agent_addr)
+                .bind(&resolved_addr)
                 .bind(&exec_site)
                 .bind(actor.address.as_canonical())
                 .bind(to_json(&payload)?)
@@ -313,7 +315,92 @@ impl FederationEngine {
         .bind(agent_addr)
         .fetch_optional(&mut *tx)
         .await?;
-        Ok(row.map(|r| (r.get(0), r.get(1))))
+        if let Some(r) = row {
+            return Ok(Some((r.get(0), r.get(1))));
+        }
+        let rrow = sqlx::query(
+            "SELECT id, target_site FROM thread_agent_reservations
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(address) = lower($4)
+               AND status IN ('reserved', 'pending_approval', 'provisioning')
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .bind(agent_addr)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(rrow.map(|r| (r.get(0), r.get(1))))
+    }
+
+    async fn resolve_or_materialize_thread_agent_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        tref: &ThreadRef,
+        agent_addr: &str,
+    ) -> FedResult<Option<(String, String, String)>> {
+        if let Some(r) = sqlx::query(
+            "SELECT membership_id, member_site, member_address FROM thread_memberships
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(member_address) = lower($4) AND member_kind = 'agent' AND active = 1
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .bind(agent_addr)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(Some((r.get(0), r.get(1), r.get(2))));
+        }
+
+        let Some(rr) = sqlx::query(
+            "SELECT id, agent_id, address, name, display_name, worker_address, target_site,
+                    harness, model, reasoning_effort, sandbox_mode, account_slot_id,
+                    trigger_policy, reason, requester_address, requester_is_human, status
+             FROM thread_agent_reservations
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND lower(address) = lower($4)
+               AND status = 'reserved' AND requester_is_human = 1
+               AND lower(target_site) = lower($1)
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .bind(agent_addr)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let res_row = crate::federation::studio_store::ActiveReservationRow {
+            id: rr.try_get("id")?,
+            agent_id: rr.try_get("agent_id")?,
+            address: Address::from_str(&rr.try_get::<String, _>("address")?)?,
+            name: rr.try_get("name")?,
+            display_name: rr.try_get("display_name")?,
+            worker_address: rr.try_get("worker_address")?,
+            target_site: rr.try_get("target_site")?,
+            harness: rr.try_get("harness")?,
+            model: rr.try_get("model")?,
+            reasoning_effort: rr.try_get("reasoning_effort")?,
+            sandbox_mode: rr.try_get("sandbox_mode")?,
+            account_slot_id: rr.try_get("account_slot_id")?,
+            trigger_policy: rr.try_get("trigger_policy")?,
+            reason: rr.try_get("reason")?,
+            requester_address: rr.try_get("requester_address")?,
+            requester_is_human: rr.try_get::<i64, _>("requester_is_human")? != 0,
+            status: rr.try_get("status")?,
+        };
+        let (mid, mat_addr, mat_effects) = self
+            .materialize_local_reservation_tx(&mut *tx, tref, &res_row, None)
+            .await?;
+        self.append_home_revision_tx(&mut *tx, tref, mat_effects, &[])
+            .await?;
+        Ok(Some((mid, self.site_id().to_owned(), mat_addr.as_canonical())))
     }
 
     async fn cancel_fuse_wake_tx(
@@ -530,7 +617,9 @@ impl FederationEngine {
         let mut new_wake_id: Option<String> = None;
         let mut notify_remote_wake = false;
         if let Some(ref addr) = agent_addr
-            && let Some((mid, exec_site)) = self.resolve_active_thread_agent_tx(&mut *tx, &tref, addr).await?
+            && let Some((mid, exec_site, resolved_addr)) = self
+                .resolve_or_materialize_thread_agent_tx(&mut *tx, &tref, addr)
+                .await?
         {
             let wid = new_uuid_v4().hyphenated().to_string();
             let payload = json!({
@@ -558,7 +647,7 @@ impl FederationEngine {
             .bind(&tref.home_site)
             .bind(&tref.thread_id)
             .bind(&mid)
-            .bind(addr)
+            .bind(&resolved_addr)
             .bind(&exec_site)
             .bind(actor.address.as_canonical())
             .bind(to_json(&payload)?)
@@ -1108,16 +1197,17 @@ impl FederationEngine {
         .await?
         .ok_or_else(|| FedError::NotFound("Thread not found".into()))?;
         let summary_agent: Option<String> = trow.try_get("summary_agent")?;
-        let Some(agent_addr) = summary_agent.filter(|s| !s.trim().is_empty()) else {
-            return Err(FedError::BadRequest("No summary agent assigned to thread".into()));
-        };
-        let Some((target_mid, exec_site)) =
-            self.resolve_active_thread_agent_tx(&mut *tx, &tref, &agent_addr).await?
-        else {
-            return Err(FedError::conflict(format!(
-                "Summary agent '{agent_addr}' is no longer an active participant"
-            )));
-        };
+        let raw_agent_addr = summary_agent.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            FedError::BadRequest("No summary agent assigned to thread".into())
+        })?;
+        let (target_mid, exec_site, agent_addr) = self
+            .resolve_or_materialize_thread_agent_tx(&mut *tx, &tref, &raw_agent_addr)
+            .await?
+            .ok_or_else(|| {
+                FedError::conflict(format!(
+                    "Summary agent '{raw_agent_addr}' is no longer an active participant"
+                ))
+            })?;
         let covered_rev: i64 = trow.try_get("current_revision")?;
         let covered_seq: i64 = trow.try_get("current_seq")?;
         let base_updated_at: Option<String> = trow.try_get("summary_updated_at")?;
@@ -1279,7 +1369,7 @@ impl FederationEngine {
             }
 
             let target_id = target.discriminator_id().unwrap_or("");
-            let mrow = sqlx::query(
+            let mrow_opt = sqlx::query(
                 "SELECT membership_id, member_address, member_site, member_account_id, member_kind, role, trigger_policy, admitted_revision, created_at
                  FROM thread_memberships
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
@@ -1291,8 +1381,53 @@ impl FederationEngine {
             .bind(&target.site)
             .bind(target_id)
             .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| FedError::NotFound("Active membership not found".into()))?;
+            .await?;
+            let Some(mrow) = mrow_opt else {
+                // Allow updating trigger_policy on an unmaterialized reservation.
+                if req.role.is_some() {
+                    return Err(FedError::NotFound("Active membership not found".into()));
+                }
+                let res_id_opt: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM thread_agent_reservations
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND lower(address) = lower($4)
+                       AND status IN ('reserved', 'pending_approval', 'provisioning')",
+                )
+                .bind(self.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .bind(target.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(res_id) = res_id_opt else {
+                    return Err(FedError::NotFound("Active membership not found".into()));
+                };
+                if let Some(ref new_tpol) = req.trigger_policy {
+                    let now = now_iso();
+                    sqlx::query(
+                        "UPDATE thread_agent_reservations SET trigger_policy = $5, updated_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&tref.home_site)
+                    .bind(&tref.thread_id)
+                    .bind(&res_id)
+                    .bind(new_tpol)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                    if let Some(eff) = self
+                        .build_reservation_effect_tx(&mut *tx, &tref, &res_id)
+                        .await?
+                    {
+                        self.append_home_revision_tx(&mut *tx, &tref, vec![eff], &[])
+                            .await?;
+                    }
+                }
+                tx.commit().await?;
+                self.notify_outbox();
+                return Ok(json!({ "ok": true, "address": target.as_canonical() }));
+            };
             let target_mid: String = mrow.try_get("membership_id")?;
             let cur_role: String = mrow.try_get("role")?;
             let cur_tpol: String = mrow.try_get("trigger_policy")?;
@@ -1607,148 +1742,6 @@ impl FederationEngine {
         })
     }
 
-    pub(crate) async fn insert_direct_agent_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        tref: &ThreadRef,
-        actor: &Actor,
-        prepared: &PreparedDirectSpawn,
-        append_revision: bool,
-    ) -> FedResult<Value> {
-        let addr = Address::with_id(&prepared.name, &prepared.agent_id, self.site_id())
-            .map_err(|e| FedError::BadRequest(e.to_string()))?;
-        let now = now_iso();
-        let binding = to_json(&HarnessBinding {
-            session_id: String::new(),
-            harness: prepared.harness.clone(),
-            worker_id: String::new(),
-            permission: prepared.sandbox.clone(),
-        })?;
-        self.ensure_local_name_unique_tx(tx, &prepared.name, None).await?;
-        let parsed_worker_addr = Address::from_str(&prepared.worker_addr)?;
-        let selected_slot = self
-            .select_or_validate_slot_for_spawn_tx(
-                tx,
-                &actor.address,
-                None,
-                &parsed_worker_addr,
-                &prepared.harness,
-                prepared.account_slot_id.as_deref(),
-                false,
-                Utc::now(),
-            )
-            .await?;
-        let bound_slot_id = selected_slot
-            .as_ref()
-            .map(|s| s.slot_id.clone())
-            .or_else(|| {
-                prepared
-                    .account_slot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_default();
-        sqlx::query(
-            "INSERT INTO agents (
-                address, site_id, agent_id, name, display_name, home_site, thread_id,
-                worker_address, harness, model, reasoning_effort, sandbox_mode,
-                permission_policy_version, permission_updated_at, creator_address,
-                account_slot_id, harness_binding_json, archived, retired, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, $13, $14, $15, $16, 0, 0, $17, $17)",
-        )
-        .bind(addr.as_canonical())
-        .bind(self.site_id())
-        .bind(prepared.agent_id.hyphenated().to_string())
-        .bind(&prepared.name)
-        .bind(&prepared.display_name)
-        .bind(&tref.home_site)
-        .bind(&tref.thread_id)
-        .bind(&prepared.worker_addr)
-        .bind(&prepared.harness)
-        .bind(&prepared.model)
-        .bind(&prepared.reasoning_effort)
-        .bind(&prepared.sandbox)
-        .bind(dt_to_ms(Utc::now()))
-        .bind(actor.address.as_canonical())
-        .bind(&bound_slot_id)
-        .bind(&binding)
-        .bind(&now)
-        .execute(&mut **tx)
-        .await?;
-
-        let mid = new_uuid_v4().to_string();
-        sqlx::query(
-            "INSERT INTO thread_memberships (
-                membership_id, site_id, home_site, thread_id, member_address,
-                member_site, member_account_id, member_kind, role, trigger_policy,
-                active, admitted_revision, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent', 'talk', 'mention', 1, 0, $8, $8)",
-        )
-        .bind(&mid)
-        .bind(self.site_id())
-        .bind(&tref.home_site)
-        .bind(&tref.thread_id)
-        .bind(addr.as_canonical())
-        .bind(&addr.site)
-        .bind(prepared.agent_id.hyphenated().to_string())
-        .bind(&now)
-        .execute(&mut **tx)
-        .await?;
-
-        let _ = ensure_thread_workspace_tx(&mut **tx, self.site_id(), tref).await?;
-        if append_revision && tref.home_site == self.site_id() {
-            let _ = self
-                .append_home_revision_tx(
-                    &mut **tx,
-                    tref,
-                    vec![RevisionEffect {
-                        collection: "memberships".into(),
-                        key: mid.clone(),
-                        value: json!({
-                            "membership_id": mid,
-                            "member_address": addr.as_canonical(),
-                            "member_site": addr.site,
-                            "member_account_id": prepared.agent_id.hyphenated().to_string(),
-                            "member_kind": "agent",
-                            "role": "talk",
-                            "trigger_policy": "mention",
-                            "active": true,
-                            "admitted_revision": 0,
-                            "revoked_revision": null,
-                            "created_at": now,
-                            "updated_at": now,
-                        }),
-                    }],
-                    &[],
-                )
-                .await?;
-        }
-        Ok(json!({
-            "address": addr.as_canonical(),
-            "site": self.site_id(),
-            "kind": "agent",
-            "status": "idle",
-            "archived": false,
-            "creator": actor.address.as_canonical(),
-            "canManage": true,
-            "canRename": true,
-            "originThreadId": tref.thread_id,
-            "name": prepared.name,
-            "displayName": prepared.display_name,
-            "harness": prepared.harness,
-            "workerAddress": prepared.worker_addr,
-            "model": prepared.model,
-            "reasoningEffort": prepared.reasoning_effort,
-            "sandboxMode": prepared.sandbox,
-            "accountSlotId": if bound_slot_id.is_empty() { Value::Null } else { Value::String(bound_slot_id) },
-            "homeSite": tref.home_site,
-            "threadId": tref.thread_id,
-            "membershipId": mid,
-        }))
-    }
-
     pub async fn spawn_direct_agent(
         &self,
         actor: &Actor,
@@ -1757,7 +1750,7 @@ impl FederationEngine {
         let (_local_id, tref) = self.resolve_thread_ref(&req.thread_id).await?;
         if tref.home_site != self.site_id() {
             return Err(FedError::Forbidden(
-                "Direct agent spawn must use the spawn-request workflow through the thread home".into(),
+                "Direct agent spawn must use the reservation workflow through the thread home".into(),
             ));
         }
         let prepared = self.resolve_and_validate_direct_spawn(actor, &req).await?;
@@ -1780,19 +1773,17 @@ impl FederationEngine {
             return Err(FedError::conflict("Cannot spawn an agent into a closed thread"));
         }
         let out = self
-            .insert_direct_agent_tx(&mut tx, &tref, actor, &prepared, true)
+            .insert_human_reservation_tx(&mut tx, &tref, actor, &prepared, true)
             .await?;
         tx.commit().await?;
         self.notify_outbox();
         let address = out["address"].as_str().unwrap_or_default();
         self.publish_studio_event_with_audience(
-            "agent_spawned", Some(&tref.thread_id), None,
+            "agent_reserved", Some(&tref.thread_id), None,
             &json!({ "homeSite": tref.home_site, "address": address }),
             crate::federation::studio_replay::EventAudience::Thread(tref.clone()),
         );
-        let mut identity = self.studio_agent_identity(actor, address).await?;
-        identity["membershipId"] = out["membershipId"].clone();
-        Ok(identity)
+        Ok(out)
     }
 
     pub async fn update_studio_agent(&self, actor: &Actor, raw_addr: &str, body: Value) -> FedResult<Value> {
@@ -1813,14 +1804,110 @@ impl FederationEngine {
 
         let catalog = self.build_local_worker_catalog_for_requester(Some(&actor.address), None).await?;
         let mut tx = self.db.begin_write().await?;
-        let row = sqlx::query(
+        let row_opt = sqlx::query(
             "SELECT * FROM agents WHERE site_id = $1 AND lower(address) = lower($2) AND retired = 0",
         )
         .bind(self.site_id())
         .bind(raw_addr)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Agent '{raw_addr}' not found")))?;
+        .await?;
+        let Some(row) = row_opt else {
+            // Fall back to editing an unmaterialized reservation (free to edit model/effort/permission/name before first mention).
+            let res_row = sqlx::query(
+                "SELECT * FROM thread_agent_reservations
+                 WHERE site_id = $1 AND lower(address) = lower($2)
+                   AND status IN ('reserved', 'pending_approval')",
+            )
+            .bind(self.site_id())
+            .bind(raw_addr)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| FedError::NotFound(format!("Agent '{raw_addr}' not found")))?;
+            let res_id: String = res_row.get("id");
+            let creator: String = res_row.get("requester_address");
+            let tref = ThreadRef { home_site: res_row.get("home_site"), thread_id: res_row.get("thread_id") };
+            let is_creator = Address::from_str(&creator).ok().is_some_and(|a| same_account_id(&a, &actor.address))
+                || creator.eq_ignore_ascii_case(&actor.address.as_canonical());
+            if !is_creator && !self.is_site_admin_tx(&mut *tx, actor).await?
+                && !self.get_actor_thread_role_tx(&mut *tx, &tref, actor).await?.is_some_and(|(_, role)| role.can_admin())
+            {
+                return Err(FedError::Forbidden("Agent creator or administrator authority required".into()));
+            }
+            let old_name: String = res_row.get("name");
+            let old_display: String = res_row.get("display_name");
+            let old_model: String = res_row.get("model");
+            let old_effort: String = res_row.get::<Option<String>, _>("reasoning_effort").unwrap_or_default();
+            let old_sandbox: String = res_row.get("sandbox_mode");
+            let harness: String = res_row.get("harness");
+            let worker: String = res_row.get("worker_address");
+            let target_site: String = res_row.get("target_site");
+            let agent_id_s: String = res_row.get("agent_id");
+            let name = field("name", "name").map(crate::federation::studio_store::validate_agent_name).transpose()?
+                .unwrap_or_else(|| old_name.clone());
+            let display_name = field("displayName", "display_name").map(str::to_owned).unwrap_or_else(|| {
+                if old_display == old_name { name.clone() } else { old_display }
+            });
+            let model = field("model", "model").unwrap_or(&old_model);
+            let entry = catalog.iter().find(|w| w.address.eq_ignore_ascii_case(&worker));
+            let effort = field("reasoningEffort", "reasoning_effort").map(str::to_owned).unwrap_or_else(|| {
+                if model == old_model { old_effort.clone() } else {
+                    entry.and_then(|w| w.models.iter().find(|m| m.id == model))
+                        .and_then(|m| m.default_reasoning_effort.clone()).unwrap_or_default()
+                }
+            });
+            let (default_permission, allowed_permissions) = self.catalog_permissions(&harness);
+            let sandbox = field("sandboxMode", "sandbox_mode").map(|v| if v.is_empty() { default_permission.as_str() } else { v })
+                .unwrap_or(&old_sandbox);
+            if model != old_model || effort != old_effort {
+                if let Some(error) = crate::federation::studio_store::validate_worker_selection_against_catalog(
+                    &catalog, &harness, model, (!effort.is_empty()).then_some(effort.as_str()), sandbox,
+                ) {
+                    return Err(FedError::BadRequest(error));
+                }
+            }
+            if sandbox != old_sandbox && !allowed_permissions.iter().any(|p| p == sandbox) {
+                return Err(FedError::BadRequest(format!("Permission '{sandbox}' is not allowed for '{worker}'")));
+            }
+            if name != old_name {
+                self.ensure_reservation_name_available_tx(
+                    &mut *tx,
+                    &tref,
+                    &name,
+                    target_site.eq_ignore_ascii_case(self.site_id()),
+                    Some(&res_id),
+                )
+                .await?;
+            }
+            let agent_uuid = Uuid::parse_str(&agent_id_s)
+                .map_err(|_| FedError::BadRequest("Invalid reservation agent_id".into()))?;
+            let new_addr = Address::with_id(&name, &agent_uuid, &target_site)?.as_canonical();
+            let now = now_iso();
+            sqlx::query(
+                "UPDATE thread_agent_reservations
+                 SET name = $5, display_name = $6, address = $7, model = $8,
+                     reasoning_effort = NULLIF($9, ''), sandbox_mode = $10, updated_at = $11
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(&res_id)
+            .bind(&name)
+            .bind(&display_name)
+            .bind(&new_addr)
+            .bind(model)
+            .bind(&effort)
+            .bind(sandbox)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(eff) = self.build_reservation_effect_tx(&mut *tx, &tref, &res_id).await? {
+                self.append_home_revision_tx(&mut *tx, &tref, vec![eff], &[]).await?;
+            }
+            tx.commit().await?;
+            self.notify_outbox();
+            return self.studio_agent_identity(actor, &new_addr).await;
+        };
         let old_address: String = row.get("address");
         let creator: String = row.get("creator_address");
         let tref = ThreadRef { home_site: row.get("home_site"), thread_id: row.get("thread_id") };
@@ -1877,8 +1964,8 @@ impl FederationEngine {
                          AND status IN ('queued','claimed','running','reconciling'))
                     OR EXISTS(SELECT 1 FROM thread_wakes WHERE site_id = $1 AND target_address = $2
                          AND status IN ('held','waiting','admitted'))
-                    OR EXISTS(SELECT 1 FROM agent_spawn_requests WHERE site_id = $1 AND requester_address = $2
-                         AND status IN ('pending','provisioning'))",
+                    OR EXISTS(SELECT 1 FROM thread_agent_reservations WHERE site_id = $1 AND requester_address = $2
+                         AND status IN ('reserved','pending_approval','provisioning'))",
             ).bind(self.site_id()).bind(&old_address).fetch_one(&mut *tx).await?;
             if active != 0 {
                 return Err(FedError::conflict("Wait for the agent's outstanding work before changing its configuration"));
@@ -1969,15 +2056,117 @@ impl FederationEngine {
         let now = now_iso();
         let now_ms = dt_to_ms(Utc::now());
         let mut tx = self.db.begin_write().await?;
-        let arow = sqlx::query(
+        let arow_opt = sqlx::query(
             "SELECT address, agent_id, home_site, thread_id, creator_address, archived, retired
              FROM agents WHERE site_id = $1 AND lower(address) = lower($2)",
         )
         .bind(self.site_id())
         .bind(raw_addr)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Agent '{raw_addr}' not found")))?;
+        .await?;
+        let Some(arow) = arow_opt else {
+            let res_row = sqlx::query(
+                "SELECT id, address, home_site, thread_id, requester_address, status
+                 FROM thread_agent_reservations
+                 WHERE site_id = $1 AND lower(address) = lower($2)
+                   AND status IN ('reserved', 'pending_approval')",
+            )
+            .bind(self.site_id())
+            .bind(raw_addr)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| FedError::NotFound(format!("Agent '{raw_addr}' not found")))?;
+            let res_id: String = res_row.try_get("id")?;
+            let canon_addr: String = res_row.try_get("address")?;
+            let tref = ThreadRef {
+                home_site: res_row.try_get("home_site")?,
+                thread_id: res_row.try_get("thread_id")?,
+            };
+            let creator_addr: String = res_row.try_get("requester_address")?;
+            let is_site_admin = self.is_site_admin_tx(&mut *tx, actor).await.unwrap_or(false);
+            let is_creator = !creator_addr.is_empty()
+                && (creator_addr.eq_ignore_ascii_case(&actor.address.as_canonical())
+                    || Address::from_str(&creator_addr)
+                        .ok()
+                        .is_some_and(|c| c.same_account_id(&actor.address)));
+            let is_thread_admin = self
+                .get_actor_thread_role_tx(&mut *tx, &tref, actor)
+                .await?
+                .is_some_and(|(_, r)| r.can_admin());
+            if !is_site_admin && !is_creator && !is_thread_admin {
+                return Err(FedError::Forbidden(
+                    "Admin or agent creator authority required".into(),
+                ));
+            }
+            if !retire {
+                return Err(FedError::conflict(
+                    "Cannot archive or restore an unmaterialized agent reservation; delete it instead",
+                ));
+            }
+            sqlx::query(
+                "UPDATE thread_agent_reservations
+                 SET status = 'cancelled', decision_note = 'Deleted before materialization',
+                     decided_by = $5, decided_at = $6, updated_at = $6
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(&res_id)
+            .bind(actor.address.as_canonical())
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND reservation_id = $4 AND status = 'pending'",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(&res_id)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND reservation_id = $4 AND status IN ('held', 'waiting')",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(&res_id)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE thread_runs SET status = 'cancelled', summary = 'Reservation deleted', finished_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND wake_id IN (
+                       SELECT wake_id FROM thread_wakes
+                       WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND reservation_id = $4
+                   ) AND status IN ('held', 'waiting')",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(&res_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(eff) = self.build_reservation_effect_tx(&mut *tx, &tref, &res_id).await? {
+                self.append_home_revision_tx(&mut *tx, &tref, vec![eff], &[]).await?;
+            }
+            tx.commit().await?;
+            self.notify_outbox();
+            return Ok(json!({
+                "address": canon_addr,
+                "status": "cancelled",
+                "deleted": true,
+            }));
+        };
 
         let canon_addr: String = arow.try_get("address")?;
         let agent_id_s: String = arow.try_get("agent_id")?;
@@ -2102,10 +2291,10 @@ impl FederationEngine {
                    AND status IN ('held', 'waiting', 'running', 'reconciling') RETURNING run_id",
             ).bind(self.site_id()).bind(&canon_addr).bind(&now).fetch_all(&mut *tx).await?;
             let spawn_ids: Vec<String> = sqlx::query_scalar(
-                "UPDATE agent_spawn_requests SET status = 'cancelled', decision_note = 'Requester archived',
+                "UPDATE thread_agent_reservations SET status = 'cancelled', decision_note = 'Requester archived',
                    decided_at = $3, updated_at = $3
                  WHERE site_id = $1 AND lower(requester_address) = lower($2)
-                   AND status IN ('pending', 'provisioning') RETURNING id",
+                   AND status IN ('reserved', 'pending_approval', 'provisioning') RETURNING id",
             ).bind(self.site_id()).bind(&canon_addr).bind(&now).fetch_all(&mut *tx).await?;
             let mut effects = Vec::new();
             for id in run_ids {
@@ -2114,7 +2303,7 @@ impl FederationEngine {
                 }
             }
             for id in spawn_ids {
-                if let Some(effect) = self.build_spawn_effect_tx(&mut *tx, &tref, &id).await? {
+                if let Some(effect) = self.build_reservation_effect_tx(&mut *tx, &tref, &id).await? {
                     effects.push(effect);
                 }
             }
@@ -2511,38 +2700,12 @@ impl FederationEngine {
 
     pub async fn get_activity_dashboard(&self, actor: &Actor) -> FedResult<Value> {
         let threads = self.list_studio_threads(actor).await?;
-        let visible_thread_keys: std::collections::HashSet<(String, String)> = threads
-            .iter()
-            .filter_map(|t| {
-                Some((
-                    t.get("homeSite")?.as_str()?.to_owned(),
-                    t.get("threadId")?.as_str()?.to_owned(),
-                ))
-            })
-            .collect();
-        let is_admin = self.is_site_admin_async(actor).await.unwrap_or(false);
         let holds = self.list_execution_holds(actor, Some("pending")).await?;
         let invitations = self.list_invitations_for_actor(actor).await?;
-        let spawns = self.list_spawn_requests_for_actor(None, None).await?;
-        let pending_spawns: Vec<_> = spawns
-            .into_iter()
-            .filter(|s| {
-                if s.get("status").and_then(Value::as_str) != Some("pending") {
-                    return false;
-                }
-                if is_admin {
-                    return true;
-                }
-                let hs = s.get("homeSite").and_then(Value::as_str).unwrap_or("");
-                let tid = s.get("threadId").and_then(Value::as_str).unwrap_or("");
-                visible_thread_keys.contains(&(hs.to_owned(), tid.to_owned()))
-            })
-            .collect();
         Ok(json!({
             "threads": threads,
             "pendingInvitations": invitations.into_iter().filter(|i| i.get("status").and_then(Value::as_str) == Some("pending")).collect::<Vec<_>>(),
             "executionHolds": holds,
-            "pendingSpawnRequests": pending_spawns,
         }))
     }
 
@@ -2644,6 +2807,110 @@ impl FederationEngine {
     // -----------------------------------------------------------------------
     // Agent Bridge Helpers (`worker-spec.md` §4.4)
     // -----------------------------------------------------------------------
+
+    /// Non-blocking thread-scoped operational snapshot of runs and agent reservations.
+    pub async fn get_agent_thread_status(&self, tref: &ThreadRef) -> FedResult<Value> {
+        let active_runs = sqlx::query(
+            "SELECT run_id, wake_id, agent, executing_site, triggered_by_seq, status,
+                    produced_post_seq, summary, started_at, finished_at
+             FROM thread_runs
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND status IN ('held', 'waiting', 'queued', 'claimed', 'running', 'reconciling')
+             ORDER BY started_at DESC",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let recent_terminal_runs = sqlx::query(
+            "SELECT run_id, wake_id, agent, executing_site, triggered_by_seq, status,
+                    produced_post_seq, summary, started_at, finished_at
+             FROM thread_runs
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND status NOT IN ('held', 'waiting', 'queued', 'claimed', 'running', 'reconciling')
+             ORDER BY COALESCE(finished_at, started_at) DESC
+             LIMIT 20",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut runs = Vec::with_capacity(active_runs.len() + recent_terminal_runs.len());
+        for r in active_runs.into_iter().chain(recent_terminal_runs.into_iter()) {
+            let agent: String = r.get(2);
+            let handle = Address::from_str(&agent)
+                .map(|a| format!("@{}", a.as_canonical()))
+                .unwrap_or_else(|_| format!("@{agent}"));
+            runs.push(json!({
+                "runId": r.get::<String, _>(0),
+                "wakeId": r.get::<Option<String>, _>(1),
+                "agent": agent,
+                "handle": handle,
+                "executingSite": r.get::<String, _>(3),
+                "triggeredBySeq": r.get::<Option<i64>, _>(4),
+                "status": r.get::<String, _>(5),
+                "producedPostSeq": r.get::<Option<i64>, _>(6),
+                "summary": r.get::<String, _>(7),
+                "startedAt": r.get::<String, _>(8),
+                "finishedAt": r.get::<Option<String>, _>(9),
+            }));
+        }
+
+        let active_res = sqlx::query(
+            "SELECT id, address, name, worker_address, target_site, harness, model,
+                    reasoning_effort, sandbox_mode, status, decision_note
+             FROM thread_agent_reservations
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND status IN ('reserved', 'pending_approval', 'provisioning')
+             ORDER BY created_at DESC",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let recent_res = sqlx::query(
+            "SELECT id, address, name, worker_address, target_site, harness, model,
+                    reasoning_effort, sandbox_mode, status, decision_note
+             FROM thread_agent_reservations
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND status IN ('rejected', 'cancelled', 'failed')
+             ORDER BY updated_at DESC
+             LIMIT 10",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut reservations = Vec::with_capacity(active_res.len() + recent_res.len());
+        for rr in active_res.into_iter().chain(recent_res.into_iter()) {
+            let addr: String = rr.get(1);
+            reservations.push(json!({
+                "id": rr.get::<String, _>(0),
+                "handle": format!("@{addr}"),
+                "address": addr,
+                "name": rr.get::<String, _>(2),
+                "workerAddress": rr.get::<String, _>(3),
+                "site": rr.get::<String, _>(4),
+                "harness": rr.get::<String, _>(5),
+                "model": rr.get::<String, _>(6),
+                "reasoningEffort": rr.get::<Option<String>, _>(7),
+                "sandboxMode": rr.get::<String, _>(8),
+                "status": rr.get::<String, _>(9),
+                "decisionNote": rr.get::<Option<String>, _>(10),
+            }));
+        }
+
+        Ok(json!({
+            "homeSite": tref.home_site,
+            "threadId": tref.thread_id,
+            "runs": runs,
+            "reservations": reservations,
+        }))
+    }
 
     pub async fn get_agent_thread_view(
         &self,

@@ -165,7 +165,7 @@ creates an independent lease. Copying the visible name grants no access.
 | Action | Effect |
 |---|---|
 | Invite | Propose membership for an existing identity. |
-| Spawn | Provision a new agent for this thread, subject to human approval and the executing site's policy. |
+| Spawn | Reserve a thread-local unbound agent identity; materialization and execution occur on first mention through the Execution Gate. |
 | Subscribe | Receive local activity notifications. |
 | Post | Add information to the common history. |
 | Mention a human | Mark the post for that person's attention. |
@@ -205,8 +205,15 @@ An agent with nothing to add may finish silently.
 
 First inspect the thread participants. Mention an existing agent when it can
 do the work. To request a new one, inspect the worker catalog, choose a site,
-harness, model, and supported reasoning effort, then submit a spawn request.
-A worker address selects a resource. A mention can wake only an enrolled agent.
+harness, model, and supported reasoning effort, then call spawn to reserve a
+thread-local identity.
+
+Spawn occupies only the thread namespace with a pre-allocated immutable
+account ID (`<name>@<site>~<agent_id>`) and immediately returns the mentionable
+handle. It creates no `agents` account, grants no membership, discloses no
+thread data to remote sites, and starts no worker session. The caller can edit
+or delete an unused reservation freely, or mention it directly in an ordinary
+post.
 
 The resource site sets a default Chobits permission ceiling of
 `workspace-write`. It may set a lower ceiling for a harness. The catalog
@@ -214,13 +221,24 @@ advertises these tiers and the resource site enforces them when issuing a
 claim. They govern Chobits operations, including which agent commands are
 available. They provide no operating system restrictions on the harness.
 
-A human reviews the proposed settings, reason, and optional initial task.
-The proposed worker address is fixed. The reviewer can explicitly change
-the proposed name, model, effort, and permission at that worker, subject
-to revalidation by its site.
-After approval and enrollment, the home publishes the task as a post mentioning
-the new agent. Without a task the agent joins quietly. The requester may finish
-its turn while approval is pending. The outcome remains visible in the thread.
+Account materialization happens only when a post actually mentions the reserved
+agent (or triggers it):
+
+- If already authorized (for example, a human thread administrator reserved or
+  mentioned it, or a same-site standing grant covers the worker resource), the
+  account materializes lazily with an empty native session ID. The worker starts
+  the harness session with the configured model and reasoning effort when it
+  claims the first wake.
+- Otherwise, the post commits normally and the Execution Gate holds the first
+  wake with a single approval record (`resource_kind = 'spawn'`). On the same
+  site, approving that hold validates optional reviewer overrides (name, model,
+  effort, or permission at the fixed worker address), materializes the account
+  and membership, and releases the wake with no second hold. Across sites, home
+  approval confirms thread disclosure and triggers provisioning at the resource
+  site, where the resource owner's Execution Gate authorizes execution.
+
+The requester may finish its turn while a hold is pending and inspect active or
+recent runs and reservations with `erza thread status`.
 
 See [agent discovery and creation](worker-spec.md#45-discovering-and-requesting-agents)
 for the commands and [server authorization](server-spec.md#52-agent-creation)

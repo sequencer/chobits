@@ -962,13 +962,14 @@ impl FederationEngine {
             );
         }
 
-        let mut spawns = Map::new();
+        let mut reservations = Map::new();
         let srows = sqlx::query(
-            "SELECT id, triggered_by_seq, requester_address, worker_address, target_site,
-                    harness, model, reasoning_effort, sandbox_mode, requested_name, reason,
-                    initial_prompt, status, spawned_agent_address, spawned_membership_id,
-                    initial_post_seq, decided_by, decided_at, decision_note, created_at, updated_at
-             FROM agent_spawn_requests
+            "SELECT id, agent_id, address, name, display_name, worker_address, target_site,
+                    harness, model, reasoning_effort, sandbox_mode, trigger_policy, reason,
+                    requester_address, requester_is_human, triggered_by_seq, source_wake_id,
+                    source_hop_depth, status, materialized_membership_id, decided_by, decided_at,
+                    decision_note, created_at, updated_at
+             FROM thread_agent_reservations
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
         .bind(self.site_id())
@@ -978,25 +979,29 @@ impl FederationEngine {
         .await?;
         for r in srows {
             let sid: String = r.try_get("id")?;
-            spawns.insert(
+            reservations.insert(
                 sid.clone(),
                 json!({
                     "id": sid,
-                    "triggered_by_seq": r.try_get::<Option<i64>, _>("triggered_by_seq")?,
-                    "requester_address": r.try_get::<String, _>("requester_address")?,
+                    "agent_id": r.try_get::<String, _>("agent_id")?,
+                    "address": r.try_get::<String, _>("address")?,
+                    "name": r.try_get::<String, _>("name")?,
+                    "display_name": r.try_get::<String, _>("display_name")?,
                     "worker_address": r.try_get::<String, _>("worker_address")?,
                     "target_site": r.try_get::<String, _>("target_site")?,
                     "harness": r.try_get::<String, _>("harness")?,
                     "model": r.try_get::<String, _>("model")?,
                     "reasoning_effort": r.try_get::<Option<String>, _>("reasoning_effort")?,
                     "sandbox_mode": r.try_get::<String, _>("sandbox_mode")?,
-                    "requested_name": r.try_get::<Option<String>, _>("requested_name")?,
+                    "trigger_policy": r.try_get::<String, _>("trigger_policy")?,
                     "reason": r.try_get::<String, _>("reason")?,
-                    "initial_prompt": r.try_get::<String, _>("initial_prompt")?,
+                    "requester_address": r.try_get::<String, _>("requester_address")?,
+                    "requester_is_human": r.try_get::<i64, _>("requester_is_human")? != 0,
+                    "triggered_by_seq": r.try_get::<Option<i64>, _>("triggered_by_seq")?,
+                    "source_wake_id": r.try_get::<Option<String>, _>("source_wake_id")?,
+                    "source_hop_depth": r.try_get::<i64, _>("source_hop_depth")?,
                     "status": r.try_get::<String, _>("status")?,
-                    "spawned_agent_address": r.try_get::<Option<String>, _>("spawned_agent_address")?,
-                    "spawned_membership_id": r.try_get::<Option<String>, _>("spawned_membership_id")?,
-                    "initial_post_seq": r.try_get::<Option<i64>, _>("initial_post_seq")?,
+                    "materialized_membership_id": r.try_get::<Option<String>, _>("materialized_membership_id")?,
                     "decided_by": r.try_get::<Option<String>, _>("decided_by")?,
                     "decided_at": r.try_get::<Option<String>, _>("decided_at")?,
                     "decision_note": r.try_get::<Option<String>, _>("decision_note")?,
@@ -1043,7 +1048,7 @@ impl FederationEngine {
                 "memberships": memberships,
                 "posts": posts,
                 "runs": runs,
-                "spawn_requests": spawns,
+                "reservations": reservations,
                 "events": events,
             }
         }))
@@ -1343,27 +1348,43 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
             }
-            "spawn_requests" => {
+            "reservations" => {
                 if effect.value.is_null() {
+                    sqlx::query(
+                        "DELETE FROM thread_agent_reservations
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&effect.key)
+                    .execute(&mut *tx)
+                    .await?;
                     return Ok(());
                 }
                 let v = &effect.value;
                 let now = now_iso();
                 sqlx::query(
-                    "INSERT INTO agent_spawn_requests (
-                        id, site_id, home_site, thread_id, triggered_by_seq, requester_address,
+                    "INSERT INTO thread_agent_reservations (
+                        id, site_id, home_site, thread_id, agent_id, address, name, display_name,
                         worker_address, target_site, harness, model, reasoning_effort, sandbox_mode,
-                        requested_name, reason, initial_prompt, status, spawned_agent_address,
-                        spawned_membership_id, initial_post_seq, decided_by, decided_at, decision_note,
+                        trigger_policy, reason, requester_address, requester_is_human,
+                        triggered_by_seq, source_wake_id, source_hop_depth, status,
+                        materialized_membership_id, decided_by, decided_at, decision_note,
                         created_at, updated_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
                      ON CONFLICT (site_id, home_site, thread_id, id) DO UPDATE SET
+                        address = excluded.address,
+                        name = excluded.name,
+                        display_name = excluded.display_name,
+                        model = excluded.model,
+                        reasoning_effort = excluded.reasoning_effort,
+                        sandbox_mode = excluded.sandbox_mode,
+                        trigger_policy = excluded.trigger_policy,
                         status = excluded.status,
-                        spawned_agent_address = COALESCE(excluded.spawned_agent_address, agent_spawn_requests.spawned_agent_address),
-                        spawned_membership_id = COALESCE(excluded.spawned_membership_id, agent_spawn_requests.spawned_membership_id),
-                        initial_post_seq = COALESCE(excluded.initial_post_seq, agent_spawn_requests.initial_post_seq),
-                        decided_by = COALESCE(excluded.decided_by, agent_spawn_requests.decided_by),
-                        decided_at = COALESCE(excluded.decided_at, agent_spawn_requests.decided_at),
+                        materialized_membership_id = COALESCE(excluded.materialized_membership_id, thread_agent_reservations.materialized_membership_id),
+                        decided_by = COALESCE(excluded.decided_by, thread_agent_reservations.decided_by),
+                        decided_at = COALESCE(excluded.decided_at, thread_agent_reservations.decided_at),
                         decision_note = excluded.decision_note,
                         updated_at = excluded.updated_at",
                 )
@@ -1371,21 +1392,25 @@ impl FederationEngine {
                 .bind(self.site_id())
                 .bind(&thread.home_site)
                 .bind(&thread.thread_id)
-                .bind(v.get("triggered_by_seq").and_then(Value::as_i64))
-                .bind(v.get("requester_address").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("agent_id").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("address").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("name").and_then(Value::as_str).unwrap_or(""))
+                .bind(v.get("display_name").and_then(Value::as_str).unwrap_or(""))
                 .bind(v.get("worker_address").and_then(Value::as_str).unwrap_or(""))
                 .bind(v.get("target_site").and_then(Value::as_str).unwrap_or(""))
                 .bind(v.get("harness").and_then(Value::as_str).unwrap_or(""))
                 .bind(v.get("model").and_then(Value::as_str).unwrap_or(""))
                 .bind(v.get("reasoning_effort").and_then(Value::as_str))
                 .bind(v.get("sandbox_mode").and_then(Value::as_str).unwrap_or(""))
-                .bind(v.get("requested_name").and_then(Value::as_str))
+                .bind(v.get("trigger_policy").and_then(Value::as_str).unwrap_or("mention"))
                 .bind(v.get("reason").and_then(Value::as_str).unwrap_or(""))
-                .bind(v.get("initial_prompt").and_then(Value::as_str).unwrap_or(""))
-                .bind(v.get("status").and_then(Value::as_str).unwrap_or("pending"))
-                .bind(v.get("spawned_agent_address").and_then(Value::as_str))
-                .bind(v.get("spawned_membership_id").and_then(Value::as_str))
-                .bind(v.get("initial_post_seq").and_then(Value::as_i64))
+                .bind(v.get("requester_address").and_then(Value::as_str).unwrap_or(""))
+                .bind(if v.get("requester_is_human").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 })
+                .bind(v.get("triggered_by_seq").and_then(Value::as_i64))
+                .bind(v.get("source_wake_id").and_then(Value::as_str))
+                .bind(v.get("source_hop_depth").and_then(Value::as_i64).unwrap_or(0))
+                .bind(v.get("status").and_then(Value::as_str).unwrap_or("reserved"))
+                .bind(v.get("materialized_membership_id").and_then(Value::as_str))
                 .bind(v.get("decided_by").and_then(Value::as_str))
                 .bind(v.get("decided_at").and_then(Value::as_str))
                 .bind(v.get("decision_note").and_then(Value::as_str))
@@ -1442,7 +1467,7 @@ impl FederationEngine {
             .and_then(Value::as_object)
             .ok_or_else(|| FedError::BadRequest("Snapshot missing collections".into()))?;
 
-        for tbl in ["thread_memberships", "thread_posts", "thread_runs", "thread_events"] {
+        for tbl in ["thread_memberships", "thread_posts", "thread_runs", "thread_agent_reservations", "thread_events"] {
             sqlx::query(&format!(
                 "DELETE FROM {tbl} WHERE site_id = $1 AND home_site = $2 AND thread_id = $3"
             ))
@@ -1453,7 +1478,7 @@ impl FederationEngine {
             .await?;
         }
 
-        for coll in ["thread", "memberships", "posts", "runs", "spawn_requests", "events"] {
+        for coll in ["thread", "memberships", "posts", "runs", "reservations", "events"] {
             if let Some(map) = collections.get(coll).and_then(Value::as_object) {
                 for (k, v) in map {
                     self.apply_effect_tx(
@@ -3064,7 +3089,7 @@ impl FederationEngine {
                         origin_site: self.site_id().to_owned(),
                         destination_site: peer_site.clone(),
                         thread: op.thread.clone(),
-                        actor: Some(req_addr.clone()),
+                        actor: None,
                         membership_id: None,
                         kind: "workers".into(),
                         issued_at: Utc::now(),
@@ -3265,7 +3290,39 @@ impl FederationEngine {
             return Ok(receipt);
         }
 
-        let agent_id = new_uuid_v4();
+        // Preserve pre-allocated UUIDv4 `agent_id` when supplied so committed post mentions remain immutable.
+        let agent_id = match op.body.get("agent_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_id) => {
+                let parsed = Uuid::parse_str(raw_id).map_err(|_| {
+                    FedError::with_code(400, "invalid_agent_id", "Invalid pre-allocated agent_id", None)
+                })?;
+                let id_exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM agents WHERE site_id = $1 AND lower(agent_id) = lower($2)",
+                )
+                .bind(self.site_id())
+                .bind(parsed.hyphenated().to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+                if id_exists > 0 {
+                    let receipt = self
+                        .commit_and_sign_receipt_tx(
+                            &mut *tx,
+                            &op.origin_site,
+                            op.operation_id,
+                            req_hash,
+                            "rejected",
+                            None,
+                            json!({ "code": "agent_id_taken", "error": "Pre-allocated agent_id already exists" }),
+                            true,
+                        )
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(receipt);
+                }
+                parsed
+            }
+            None => new_uuid_v4(),
+        };
         let raw_name = requested_name
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("{harness}-{}", &agent_id.simple().to_string()[..6]));
@@ -4189,8 +4246,8 @@ impl FederationEngine {
             }
         }
 
-        // Delegate spawn_decision and run_control to home Studio methods AFTER peer idempotency + auth checks (R12, R15).
-        if matches!(op.kind.as_str(), "spawn_decision" | "run_control") {
+        // Delegate run_control to home Studio methods AFTER peer idempotency + auth checks (R12, R15).
+        if op.kind == "run_control" {
             let mut rtx = self.db.begin_write().await?;
             if let Some(cached) = self
                 .check_peer_idempotency_tx(&mut *rtx, &op.origin_site, op.operation_id, req_hash)
@@ -4214,9 +4271,6 @@ impl FederationEngine {
             let is_human = mkind == "human";
             rtx.commit().await?;
 
-            if op.kind == "spawn_decision" && (!is_human || !role.can_admin()) {
-                return Err(FedError::Forbidden("Human thread admin required".into()));
-            }
             if op.kind == "run_control" && (!is_human || !role.can_talk()) {
                 return Err(FedError::Forbidden("Human talk/admin role required".into()));
             }
@@ -4235,26 +4289,7 @@ impl FederationEngine {
             .await?
             .ok_or_else(|| FedError::NotFound("Thread not found".into()))?;
 
-            let res = if op.kind == "spawn_decision" {
-                let req_id = op.body.get("request_id").and_then(Value::as_str).unwrap_or("");
-                let decision = op.body.get("decision").and_then(Value::as_str).unwrap_or("");
-                let note = op.body.get("decision_note").and_then(Value::as_str).map(ToOwned::to_owned);
-                self.decide_spawn_request_scoped(
-                    &home_actor,
-                    Some(&op.thread),
-                    req_id,
-                    crate::federation::studio_store::DecideSpawnRequestReq {
-                        decision: decision.to_owned(),
-                        decision_note: note,
-                        worker_address: op.body.get("worker_address").and_then(Value::as_str).map(ToOwned::to_owned),
-                        model: op.body.get("model").and_then(Value::as_str).map(ToOwned::to_owned),
-                        reasoning_effort: op.body.get("reasoning_effort").and_then(Value::as_str).map(ToOwned::to_owned),
-                        sandbox_mode: op.body.get("sandbox_mode").and_then(Value::as_str).map(ToOwned::to_owned),
-                        name: op.body.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
-                    },
-                )
-                .await?
-            } else {
+            let res = {
                 let run_id = op.body.get("run_id").and_then(Value::as_str).unwrap_or("");
                 let action = op.body.get("action").and_then(Value::as_str).unwrap_or("");
                 let post_seq = op.body.get("post_seq").and_then(Value::as_u64);
@@ -5010,17 +5045,95 @@ impl FederationEngine {
                 }
                 (None, json!({ "wakeId": wid, "runId": rid, "status": "waiting" }))
             }
-            "spawn_request" => {
+            "reserve_agent" => {
                 if !role.can_talk() {
-                    return Err(FedError::Forbidden("Talk role required to request agent spawn".into()));
+                    return Err(FedError::Forbidden("Talk role required to reserve an agent".into()));
                 }
-                let req_id = op
+                let res_id = op
                     .body
-                    .get("request_id")
+                    .get("reservation_id")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("res-{}", &new_uuid_v4().simple().to_string()[..10]));
+                let agent_id_s = op
+                    .body
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
                     .unwrap_or_else(|| new_uuid_v4().hyphenated().to_string());
+                let agent_uuid = Uuid::parse_str(&agent_id_s)
+                    .map_err(|_| FedError::with_code(400, "invalid_agent_id", "Invalid agent_id", None))?;
+                let target_site = op.body.get("target_site").and_then(Value::as_str).unwrap_or("");
+                let name = op.body.get("name").and_then(Value::as_str).unwrap_or("");
+                let validated_name = crate::federation::studio_store::validate_agent_name(name)?;
+                let display_name = op
+                    .body
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&validated_name);
+                let res_addr = Address::with_id(&validated_name, &agent_uuid, target_site)
+                    .map_err(|e| FedError::with_code(400, "invalid_name", e.to_string(), None))?;
                 let now = now_iso();
+
+                let active_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM thread_agent_reservations
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND status IN ('reserved', 'pending_approval', 'provisioning')",
+                )
+                .bind(self.site_id())
+                .bind(&op.thread.home_site)
+                .bind(&op.thread.thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if active_count >= crate::federation::studio_store::MAX_ACTIVE_RESERVATIONS_PER_THREAD {
+                    let receipt = self
+                        .commit_and_sign_receipt_tx(
+                            &mut *tx,
+                            &op.origin_site,
+                            op.operation_id,
+                            req_hash,
+                            "rejected",
+                            None,
+                            json!({
+                                "code": "reservation_limit_exceeded",
+                                "error": "Thread active agent reservation limit exceeded",
+                            }),
+                            true,
+                        )
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(receipt);
+                }
+
+                if let Err(err) = self
+                    .ensure_reservation_name_available_tx(
+                        &mut *tx,
+                        &op.thread,
+                        &validated_name,
+                        target_site.eq_ignore_ascii_case(self.site_id()),
+                        None,
+                    )
+                    .await
+                {
+                    let receipt = self
+                        .commit_and_sign_receipt_tx(
+                            &mut *tx,
+                            &op.origin_site,
+                            op.operation_id,
+                            req_hash,
+                            "rejected",
+                            None,
+                            json!({ "code": "name_taken", "error": err.to_string() }),
+                            true,
+                        )
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(receipt);
+                }
+
                 // Derive source_wake_id, triggered_by_seq, and source_hop_depth strictly at home (R15).
                 let (verified_trig_seq, verified_src_wake, verified_src_hop): (Option<i64>, Option<String>, i64) =
                     if actor_is_human {
@@ -5048,7 +5161,7 @@ impl FederationEngine {
                         .await?
                         .ok_or_else(|| {
                             FedError::Forbidden(
-                                "spawn_request source_wake_id does not match a recorded wake for this agent".into(),
+                                "reserve_agent source_wake_id does not match a recorded wake for this agent".into(),
                             )
                         })?;
                         (
@@ -5058,68 +5171,61 @@ impl FederationEngine {
                         )
                     } else {
                         return Err(FedError::Forbidden(
-                            "Agent spawn_request requires a recorded source_wake_id".into(),
+                            "Agent reserve_agent requires a recorded source_wake_id".into(),
                         ));
                     };
+
                 sqlx::query(
-                    "INSERT OR IGNORE INTO agent_spawn_requests (
-                        id, site_id, home_site, thread_id, triggered_by_seq, source_wake_id,
-                        source_hop_depth, requester_address, requester_membership_id,
-                        worker_address, target_site, harness, model, reasoning_effort,
-                        sandbox_mode, requested_name, reason, initial_prompt, status,
-                        created_at, updated_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'pending', $19, $19)",
+                    "INSERT OR IGNORE INTO thread_agent_reservations (
+                        id, site_id, home_site, thread_id, agent_id, address, name, display_name,
+                        worker_address, target_site, harness, model, reasoning_effort, sandbox_mode,
+                        trigger_policy, reason, requester_address, requester_membership_id,
+                        requester_is_human, triggered_by_seq, source_wake_id, source_hop_depth,
+                        status, created_at, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'mention', $15, $16, $17, $18, $19, $20, $21, 'reserved', $22, $22)",
                 )
-                .bind(&req_id)
+                .bind(&res_id)
                 .bind(self.site_id())
                 .bind(&op.thread.home_site)
                 .bind(&op.thread.thread_id)
-                .bind(verified_trig_seq)
-                .bind(verified_src_wake.as_deref())
-                .bind(verified_src_hop)
-                .bind(actor.as_canonical())
-                .bind(membership_id.to_string())
+                .bind(agent_uuid.hyphenated().to_string())
+                .bind(res_addr.as_canonical())
+                .bind(&validated_name)
+                .bind(display_name)
                 .bind(op.body.get("worker_address").and_then(Value::as_str).unwrap_or(""))
-                .bind(op.body.get("target_site").and_then(Value::as_str).unwrap_or(""))
+                .bind(target_site)
                 .bind(op.body.get("harness").and_then(Value::as_str).unwrap_or(""))
                 .bind(op.body.get("model").and_then(Value::as_str).unwrap_or(""))
                 .bind(op.body.get("reasoning_effort").and_then(Value::as_str))
                 .bind(op.body.get("sandbox_mode").and_then(Value::as_str).unwrap_or("workspace-write"))
-                .bind(op.body.get("requested_name").and_then(Value::as_str))
                 .bind(op.body.get("reason").and_then(Value::as_str).unwrap_or(""))
-                .bind(op.body.get("initial_prompt").and_then(Value::as_str).unwrap_or(""))
+                .bind(actor.as_canonical())
+                .bind(membership_id.to_string())
+                .bind(if actor_is_human { 1 } else { 0 })
+                .bind(verified_trig_seq)
+                .bind(verified_src_wake.as_deref())
+                .bind(verified_src_hop)
                 .bind(&now)
                 .execute(&mut *tx)
                 .await?;
-                let ch = self
-                    .append_home_revision_tx(
-                        &mut *tx,
-                        &op.thread,
-                        vec![RevisionEffect {
-                            collection: "spawn_requests".into(),
-                            key: req_id.clone(),
-                            value: json!({
-                                "id": req_id,
-                                "triggered_by_seq": op.body.get("triggered_by_seq").and_then(Value::as_i64),
-                                "requester_address": actor.as_canonical(),
-                                "worker_address": op.body.get("worker_address").and_then(Value::as_str).unwrap_or(""),
-                                "target_site": op.body.get("target_site").and_then(Value::as_str).unwrap_or(""),
-                                "harness": op.body.get("harness").and_then(Value::as_str).unwrap_or(""),
-                                "model": op.body.get("model").and_then(Value::as_str).unwrap_or(""),
-                                "reasoning_effort": op.body.get("reasoning_effort").and_then(Value::as_str),
-                                "sandbox_mode": op.body.get("sandbox_mode").and_then(Value::as_str).unwrap_or("workspace-write"),
-                                "requested_name": op.body.get("requested_name").and_then(Value::as_str),
-                                "reason": op.body.get("reason").and_then(Value::as_str).unwrap_or(""),
-                                "initial_prompt": op.body.get("initial_prompt").and_then(Value::as_str).unwrap_or(""),
-                                "status": "pending",
-                                "created_at": now,
-                                "updated_at": now,
-                            }),
-                        }],
-                        &[],
-                    )
+                let eff = self
+                    .build_reservation_effect_tx(&mut *tx, &op.thread, &res_id)
                     .await?;
-                (Some(ch.revision), json!({ "id": req_id, "status": "pending", "revision": ch.revision }))
+                let rev_effects = eff.into_iter().collect::<Vec<_>>();
+                let ch = self
+                    .append_home_revision_tx(&mut *tx, &op.thread, rev_effects, &[])
+                    .await?;
+                (
+                    Some(ch.revision),
+                    json!({
+                        "id": res_id,
+                        "status": "reserved",
+                        "agentId": agent_uuid.hyphenated().to_string(),
+                        "address": res_addr.as_canonical(),
+                        "handle": format!("@{}", res_addr.as_canonical()),
+                        "revision": ch.revision,
+                    }),
+                )
             }
             other => {
                 return Err(FedError::BadRequest(format!(

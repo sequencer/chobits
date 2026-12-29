@@ -149,7 +149,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     wikiByProject, centerView,
     getIdentity, getProject, getProjectRole,
     getVisibleProjects, getVisiblePendingExecutionHolds, getPendingInvitationsForViewer,
-    getVisiblePendingSpawnRequests, getUnreadCountForThread, getUnhandledMentionsForViewer,
+    getUnreadCountForThread, getUnhandledMentionsForViewer,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
@@ -159,7 +159,6 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
       getVisibleProjects: s.getVisibleProjects,
       getVisiblePendingExecutionHolds: s.getVisiblePendingExecutionHolds,
       getPendingInvitationsForViewer: s.getPendingInvitationsForViewer,
-      getVisiblePendingSpawnRequests: s.getVisiblePendingSpawnRequests,
       getUnreadCountForThread: s.getUnreadCountForThread,
       getUnhandledMentionsForViewer: s.getUnhandledMentionsForViewer,
     }),
@@ -167,7 +166,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   );
   const {
     openThread, openProjectDashboard, openProjectWiki, openNewThreadModal, setNewProjectModalOpen,
-    setSiteConsoleOpen, decideExecutionHold, canDecideExecutionHold, decideSpawnRequest, canDecideSpawnRequest,
+    setSiteConsoleOpen, decideExecutionHold, canDecideExecutionHold,
     decideInvitation, markMentionHandled, markAllMentionsHandled,
   } = useStudioActions();
 
@@ -207,9 +206,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const derived = useMemo(() => {
     if (!isDash) return null;
     const pendingExecutionHolds = getVisiblePendingExecutionHolds();
-    const decidableHolds = pendingExecutionHolds.filter(({ hold }) => !hold.accountBorrow && canDecideExecutionHold(hold));
-    const pendingSpawnRequests = getVisiblePendingSpawnRequests();
-    const decidableSpawnRequests = pendingSpawnRequests.filter(({ request }) => canDecideSpawnRequest(request));
+    const decidableHolds = pendingExecutionHolds.filter(({ hold }) => !hold.accountBorrow && hold.resourceKind !== 'spawn' && canDecideExecutionHold(hold));
     const pendingInvitations = getPendingInvitationsForViewer();
     const unhandledMentions = getUnhandledMentionsForViewer();
     const visibleProjects = getVisibleProjects();
@@ -233,24 +230,24 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
       (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived' && runningThreadByAgent.has(id.address),
     );
     const onlineAgentsCount = activeAgents.length;
-    const totalPendingCount = pendingExecutionHolds.length + pendingSpawnRequests.length + pendingInvitations.length;
+    const totalPendingCount = pendingExecutionHolds.length + pendingInvitations.length;
     const totalDecidableCount = decidableHolds.length;
     return {
-      pendingExecutionHolds, decidableHolds, pendingSpawnRequests, decidableSpawnRequests, pendingInvitations,
+      pendingExecutionHolds, decidableHolds, pendingInvitations,
       totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
       openThreadsCount: openThreads.length, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount,
       attentionCount: totalPendingCount + unhandledMentions.length,
     };
   }, [
     isDash, openThreads, identities,
-    getVisiblePendingExecutionHolds, canDecideExecutionHold, getVisiblePendingSpawnRequests, canDecideSpawnRequest,
+    getVisiblePendingExecutionHolds, canDecideExecutionHold,
     getPendingInvitationsForViewer, getUnhandledMentionsForViewer, getVisibleProjects,
   ]);
 
   if (!derived) return null;
 
   const {
-    pendingExecutionHolds, decidableHolds, pendingSpawnRequests, pendingInvitations,
+    pendingExecutionHolds, decidableHolds, pendingInvitations,
     totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
     openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount, attentionCount,
   } = derived;
@@ -277,19 +274,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     }
   };
 
-  const handleRejectSpawn = async (requestId: string, threadId: string, triggeredBySeq: number | null | undefined) => {
-    if (batchBusy || Object.prototype.hasOwnProperty.call(exitingHoldDelays, requestId)) return;
-    setExitingHoldDelays((prev) => ({ ...prev, [requestId]: 0 }));
-    try {
-      await waitForAnimation(ITEM_EXIT_TOTAL_MS);
-      const res = await decideSpawnRequest(requestId, { action: 'reject' });
-      if (!res.ok) openThread(threadId, triggeredBySeq ?? undefined);
-    } finally {
-      setExitingHoldDelays((prev) => { const next = { ...prev }; delete next[requestId]; return next; });
-    }
-  };
-
-  // Batch actions apply strictly to Execution Gate holds; spawn requests require per-card inspection of target site, prompt, and mentions.
+  // Batch actions apply strictly to non-spawn Execution Gate holds; spawn holds require per-card inspection.
   const handleBatchHoldDecision = async (action: 'release' | 'reject') => {
     if (batchBusy || totalDecidableCount === 0) return;
     const holdTargets = decidableHolds.filter(({ hold }) => !Object.prototype.hasOwnProperty.call(exitingHoldDelays, hold.id));
@@ -484,54 +469,6 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                             </div>
                           </li>
                         ))}
-                        {pendingSpawnRequests.map(({ request, thread: reqThread }) => {
-                          const canDecide = canDecideSpawnRequest(request);
-                          const exitDelay = exitingHoldDelays[request.id];
-                          const isExiting = exitDelay !== undefined;
-                          const isBusy = batchBusy || isExiting;
-                          const targetSite = request.targetSite || (request.workerAddress?.includes('@') ? request.workerAddress.split('@')[1] : request.siteId);
-                          const summary = request.reason?.trim() || t('homeSpawnRequestLine', { iid: reqThread.iid, harness: request.harness, model: request.model ? ` (${request.model})` : '' });
-                          return (
-                            <li
-                              key={`spawn:${request.id}`}
-                              className={`cb-anim-feed-item${isExiting ? ' is-exiting' : ''}`}
-                              style={isExiting && exitDelay > 0 ? ({ '--cb-exit-delay': `${exitDelay}ms` } as CSSProperties) : undefined}
-                            >
-                              <div className="cb-anim-feed-clip">
-                                <div className="cb-fluid-feed-card">
-                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => openThread(reqThread.id, request.triggeredBySeq ?? undefined)}>
-                                    <div className="cb-fluid-card-top">
-                                      <span className="cb-2x-hold-actors">
-                                        <Avatar address={request.requesterAddress} size="xs" disablePopover />
-                                        <span className="cb-2x-actor-name">{formatVisibleName(request.requesterAddress)}</span>
-                                        <Tag size="sm" type="purple">{t('homeSpawnRequestKindTag')}</Tag>
-                                        <span className="cb-2x-actor-target">{request.workerAddress ?? request.harness}{request.model ? ` · ${request.model}` : ''}</span>
-                                        {targetSite && <Tag size="sm" type="cool-gray">{targetSite}</Tag>}
-                                      </span>
-                                      <span className="cb-2x-mono">#{reqThread.iid}</span>
-                                    </div>
-                                    <p className="cb-fluid-card-excerpt" title={summary}>{summary}</p>
-                                  </button>
-                                  <div className="cb-fluid-card-footer">
-                                    <span className="cb-2x-mono">{formatLocalDateTime(request.createdAt)}</span>
-                                    {canDecide ? (
-                                      <div className="cb-2x-hold-actions">
-                                        <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleRejectSpawn(request.id, reqThread.id, request.triggeredBySeq)}>
-                                          {t('homeSpawnRejectBtn')}
-                                        </Button>
-                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => openThread(reqThread.id, request.triggeredBySeq ?? undefined)}>
-                                          {t('activityReviewSpawnBtn')}
-                                        </Button>
-                                      </div>
-                                    ) : (
-                                      <span className="cb-2x-waiting-note">{t('inboxGateWaitingOwner')}</span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                            </li>
-                          );
-                        })}
                         {pendingExecutionHolds.map(({ hold, thread: holdThread }) => {
                           const canDecide = canDecideExecutionHold(hold);
                           const slot = hold.accountBorrow ? workerAccounts.find((s) => s.resourceAddress === hold.targetAddress) : undefined;

@@ -12,8 +12,8 @@ import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { validateWorkspaceUploadPath } from '../lib/workspaceLink';
 import {
-  isThreadPlan, normalizeTriggerPolicy, type AgentPermission, type AgentTriggerPolicy, type ApprovalHistoryItem, type Cronjob,
-  type CronjobPollCondition, type CronjobRun, type DecideSpawnRequestInput, type ExecutionGateHold, type FuseReviewComment, type Identity, type NewThreadDraft,
+  isThreadPlan, normalizeTriggerPolicy, type AgentTriggerPolicy, type ApprovalHistoryItem, type Cronjob,
+  type CronjobPollCondition, type CronjobRun, type ExecutionGateHold, type FuseReviewComment, type Identity, type NewThreadDraft,
   type ThreadInvitation, type ThreadRole,
   type Project, type ProjectColorKey, type ProjectIconKey, type ProjectPermission, type ProjectWikiPage,
   type ResourceShare, type ResourceSharePolicy, type SecretLease, type SlotLocalPolicy, type SpawnAgentInput,
@@ -822,9 +822,6 @@ export class DemoVirtualServer {
     for (const hold of this.state.executionHolds) {
       if (hold.threadId === thread.id && hold.status === 'pending') hold.status = 'invalidated';
     }
-    for (const request of this.state.spawnRequests ?? []) {
-      if (request.threadId === thread.id && request.status === 'pending') request.status = 'cancelled';
-    }
   }
 
   private manifests?: Promise<PreviewPlugin[]>;
@@ -1312,7 +1309,6 @@ export class DemoVirtualServer {
       if (this.state.authMode.kind === 'unmapped') return err(401, 'OIDC subject is not mapped to a local Chobits handle', { code: 'unmapped_user', issuer: this.state.authMode.issuer, subject: this.state.authMode.subject });
       return this.handleMintGrant(body);
     }
-    if (sub[0] === 'spawn-requests' && sub[1] && sub[2] === 'decision' && method === 'POST') return this.handleSpawnRequestDecision(sub[1], { ...body, action: body.decision, note: body.decisionNote } as unknown as DecideSpawnRequestInput);
     if (sub[0] === 'workers' && method === 'GET') return ok(this.state.workerResources);
     if (sub[0] === 'predict' && sub[1] === 'complete' && method === 'POST') return this.handleWordPredictComplete(body);
     if (sub[0] === 'agents') {
@@ -1322,12 +1318,6 @@ export class DemoVirtualServer {
         const idx = this.state.identities.findIndex((id) => id.kind === 'agent' && sameDemoIdentity(id.address, sub[1]));
         if (idx === -1) return err(404, 'Agent not found');
         const [removed] = this.state.identities.splice(idx, 1);
-        for (const req of this.state.spawnRequests ?? []) {
-          if (req.status === 'pending' && sameDemoIdentity(req.requesterAddress, removed!.address)) {
-            req.status = 'cancelled';
-            req.updatedAt = nowIso();
-          }
-        }
         this.emitSse('agent_deleted', { agentAddress: removed!.address });
         return this.persistOk({ deleted: true, address: removed!.address });
       }
@@ -1478,84 +1468,6 @@ export class DemoVirtualServer {
     }
     this.emitSse('hold_decided', { hold, thread, approvalRecord: record }, hold.threadId);
     return ok({ hold, thread });
-  }
-
-  private handleSpawnRequestDecision(requestId: string, input: DecideSpawnRequestInput): VirtualHttpResponse {
-    const req = (this.state.spawnRequests ?? []).find((r) => r.id === requestId);
-    if (!req) return err(404, 'Spawn request not found');
-    if (req.status !== 'pending') return err(409, 'Spawn request already decided');
-    const thread = this.findThread(req.threadId);
-    const decidedAt = nowIso();
-    const isApprove = input.action === 'approve';
-    req.status = isApprove ? 'approved' : 'rejected';
-    req.decidedBy = this.state.viewer;
-    req.decidedAt = decidedAt;
-    req.decisionNote = input.note ?? null;
-    req.updatedAt = decidedAt;
-    if (!isApprove) {
-      this.emitSse('spawn_request_decided', { spawnRequest: req, thread }, req.threadId);
-      return this.persistOk({ spawnRequest: req, thread });
-    }
-
-    const worker =
-      (input.workerAddress ? this.state.workerResources.find((w) => w.address === input.workerAddress) : undefined) ??
-      (req.workerAddress ? this.state.workerResources.find((w) => w.address === req.workerAddress) : undefined) ??
-      this.state.workerResources.find((w) => w.harness.toLowerCase() === req.harness.toLowerCase()) ??
-      this.state.workerResources[0];
-    if (!worker) return err(400, 'Worker resource not found');
-    const baseName = input.name?.trim() || req.requestedName?.trim() || `${worker.harness}-${randomHex(3)}`;
-    const agent: Identity = {
-      address: `${baseName}@${worker.site}`,
-      name: baseName,
-      site: worker.site,
-      kind: 'agent',
-      displayName: baseName,
-      role: `由 @${this.state.viewer} 批准动态创建的 ${worker.harness} 智能体实例`,
-      harness: worker.harness,
-      model: input.model?.trim() || req.model || worker.defaultModel || 'gpt-6.3-astra',
-      contextWindow: 256_000,
-      sandboxMode: (input.sandboxMode || req.sandboxMode || 'workspace-write') as AgentPermission,
-      reasoningEffort: (input.reasoningEffort || req.reasoningEffort || 'high') as Identity['reasoningEffort'],
-      status: 'online',
-      workerAddress: worker.address,
-      creator: this.state.viewer,
-      archived: false,
-      originThreadId: thread?.id,
-      originThreadIid: thread?.iid,
-      originThreadTitle: thread?.title,
-    };
-    this.state.identities.push(agent);
-    req.spawnedAgentAddress = agent.address;
-    if (thread) {
-      if (!thread.participants.some((p) => sameDemoIdentity(p.address, agent.address))) {
-        thread.participants.push({ address: agent.address, subscribed: true, triggerPolicy: 'mention' });
-      }
-      if (req.initialPrompt?.trim()) {
-        const nextSeq = getMaxPostSeq(thread) + 1;
-        const createdAt = nowShortClock();
-        const postBody = `@${agent.address} ${req.initialPrompt.trim()}`;
-        const post: ThreadPostItem = {
-          type: 'post',
-          id: `msg-${thread.iid}-${nextSeq}`,
-          seq: nextSeq,
-          author: req.requesterAddress,
-          createdAt,
-          inReplyTo: req.triggeredBySeq ?? null,
-          body: postBody,
-          mentions: [agent.address],
-          attachments: [],
-          triggeredRuns: [],
-        };
-        req.initialPostSeq = nextSeq;
-        const run = this.createRunningItem(thread, agent.address, nextSeq);
-        post.triggeredRuns.push(run.runId);
-        thread.items.push(post, run);
-        thread.updatedAt = createdAt;
-        this.scheduleSimulatedAgentRun(thread.id, run.runId, agent.address, nextSeq, postBody);
-      }
-    }
-    this.emitSse('spawn_request_decided', { spawnRequest: req, agent, thread }, req.threadId);
-    return this.persistOk({ spawnRequest: req, agent, thread });
   }
 
   private handleSpawnAgent(input: SpawnAgentInput): VirtualHttpResponse {

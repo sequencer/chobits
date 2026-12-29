@@ -280,7 +280,7 @@ client requests. Their successful control requests used corrected JSON.
 | `GET /studio/events` | `openStudioEventStream` | `studio_events_sse` | 200 |
 | `POST /studio/predict/complete` | `completeWordPrediction` | `studio_predict_complete` | 200 |
 | `GET /studio/project-activity` | `apiGetProjectActivity` | `project_activity` | 200 |
-| `POST /studio/spawn-requests/{request_id}/decision` | `apiDecideSpawnRequest` | `decide_studio_spawn_request` | 422 |
+| `POST /gate/holds/{hold_id}/decision` | `apiDecideExecutionHold` | `decide_hold` | 200, 409 |
 | `POST /studio/teams` | `createStudioTeam` | `create_studio_team` | 200 |
 | `GET /studio/teams` | `fetchStudioTeams` | `list_studio_teams` | 200 |
 | `PATCH /studio/teams/{team_id}` | `updateStudioTeam` | `update_studio_team` | 200 |

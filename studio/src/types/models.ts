@@ -60,7 +60,10 @@ export interface SiteInfo {
 export interface Identity {
   address: string; name: string; site: string; kind: 'human' | 'agent'; displayName: string; role: string;
   harness?: string; model?: string; contextWindow?: number; sandboxMode?: string; reasoningEffort?: string;
-  status: 'online' | 'idle' | 'busy' | 'offline' | 'archived';
+  status: 'online' | 'idle' | 'busy' | 'offline' | 'archived' | 'reserved';
+  reserved?: boolean;
+  reservationId?: string;
+  reservationStatus?: string;
   workerAddress?: string; accountSlotId?: string; workspaceId?: string; permissionPolicyVersion?: number;
   creator?: string; archived?: boolean; archivedAt?: string; canManage?: boolean; canRename?: boolean;
   originThreadId?: string; originThreadIid?: number; originThreadTitle?: string;
@@ -166,6 +169,8 @@ export interface ParticipantSubscription {
   triggerPolicy?: AgentTriggerPolicy;
   role?: ThreadRole;
   membershipId?: string;
+  reserved?: boolean;
+  reservationStatus?: string;
 }
 
 export interface ThreadInvitation {
@@ -271,47 +276,21 @@ export interface ExecutionGateHold {
   decidedBy?: string;
   decidedAt?: string;
   approvers?: string[];
+  resourceKind?: 'agent' | 'worker' | 'spawn';
+  reservationId?: string;
+  spawnConfig?: {
+    workerAddress: string;
+    harness: string;
+    targetSite: string;
+    model?: string | null;
+    reasoningEffort?: string | null;
+    sandboxMode?: AgentPermission | string | null;
+    requestedName?: string | null;
+    reason?: string | null;
+  };
 }
-
-export type AgentSpawnRequestStatus = 'pending' | 'provisioning' | 'approved' | 'rejected' | 'cancelled' | 'failed';
 
 export type AgentPermission = 'read-only' | 'workspace-write' | 'full-access';
-
-export interface AgentSpawnRequest {
-  id: string;
-  siteId: string;
-  homeSite?: string;
-  threadId: string;
-  triggeredBySeq?: number | null;
-  requesterAddress: string;
-  workerAddress?: string | null;
-  targetSite?: string | null;
-  harness: string;
-  model?: string | null;
-  reasoningEffort?: string | null;
-  sandboxMode?: AgentPermission | string | null;
-  requestedName?: string | null;
-  reason?: string;
-  initialPrompt?: string | null;
-  status: AgentSpawnRequestStatus;
-  spawnedAgentAddress?: string | null;
-  initialPostSeq?: number | null;
-  decidedBy?: string | null;
-  decidedAt?: string | null;
-  decisionNote?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DecideSpawnRequestInput {
-  action: 'approve' | 'reject';
-  workerAddress?: string;
-  name?: string;
-  model?: string;
-  reasoningEffort?: string;
-  sandboxMode?: AgentPermission | string;
-  note?: string;
-}
 
 export interface ExecutionGatePolicy {
   policyVersion?: number;

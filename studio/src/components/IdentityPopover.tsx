@@ -23,7 +23,7 @@ const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'fai
   online: 'succeeded', degraded: 'caution-minor', offline: 'failed', unknown: 'unknown',
 };
 const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative' | 'not-started'> = {
-  online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative',
+  online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative', reserved: 'not-started',
 };
 const ROLE_TAG: Partial<Record<ThreadAccessInfo['roleLabel'], 'blue' | 'teal' | 'warm-gray'>> = {
   Creator: 'blue', 'Member · Talk': 'teal', 'Public · Talk': 'teal', 'Member · Read-only': 'warm-gray',

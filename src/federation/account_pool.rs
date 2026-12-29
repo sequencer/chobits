@@ -579,15 +579,6 @@ pub(crate) enum SlotAccessDecision {
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedSlot {
     pub slot_id: String,
-    pub custodian_address: Option<Address>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum OutboundSlotDecision {
-    NoSlotContext,
-    Allow { sponsor: Option<Address> },
-    Hold { approver: Address, reason: String },
-    Reject(String),
 }
 
 // ============================================================================
@@ -1120,13 +1111,8 @@ impl FederationEngine {
                     "Selected account slot is exhausted or unavailable",
                 ));
             }
-            let custodian = slot
-                .custodian_address
-                .as_deref()
-                .and_then(|s| Address::from_str(s).ok());
             return Ok(Some(SelectedSlot {
                 slot_id: slot.id,
-                custodian_address: custodian,
             }));
         }
 
@@ -1137,7 +1123,7 @@ impl FederationEngine {
         let mut any_borrowable = false;
         let mut any_loading_allowed = false;
         let mut any_exhausted_allowed = false;
-        let mut best: Option<(f64, usize, String, String, Option<Address>)> = None;
+        let mut best: Option<(f64, usize, String, String)> = None;
 
         for slot in candidates {
             match self
@@ -1163,14 +1149,10 @@ impl FederationEngine {
             let active_turns = *active_turns_map.get(&slot.id).unwrap_or(&0);
             let bound_agents = *bound_agents_map.get(&slot.id).unwrap_or(&0);
             let score = eff_pct / (1.0 + active_turns as f64);
-            let custodian = slot
-                .custodian_address
-                .as_deref()
-                .and_then(|s| Address::from_str(s).ok());
 
             let is_better = match &best {
                 None => true,
-                Some((best_score, best_bound, best_created, best_id, _)) => {
+                Some((best_score, best_bound, best_created, best_id)) => {
                     match score.total_cmp(best_score) {
                         std::cmp::Ordering::Greater => true,
                         std::cmp::Ordering::Less => false,
@@ -1180,15 +1162,12 @@ impl FederationEngine {
                 }
             };
             if is_better {
-                best = Some((score, bound_agents, slot.created_at, slot.id, custodian));
+                best = Some((score, bound_agents, slot.created_at, slot.id));
             }
         }
 
-        if let Some((_, _, _, slot_id, custodian_address)) = best {
-            return Ok(Some(SelectedSlot {
-                slot_id,
-                custodian_address,
-            }));
+        if let Some((_, _, _, slot_id)) = best {
+            return Ok(Some(SelectedSlot { slot_id }));
         }
         if any_exhausted_allowed {
             return Err(FedError::conflict(
@@ -1209,68 +1188,6 @@ impl FederationEngine {
         Err(FedError::Forbidden(
             "No authorized account slot available for this worker".into(),
         ))
-    }
-
-    /// Evaluate outbound delegated slot policy on `peer_site` (e.g. `siteB`) when sending a `JobRequest`
-    /// to a remote agent bound to a delegated slot on `origin_site` (e.g. `siteA`).
-    pub(crate) async fn evaluate_outbound_remote_slot_tx(
-        &self,
-        conn: &mut SqliteConnection,
-        caller: &Address,
-        remote_target: &Address,
-        now: DateTime<Utc>,
-    ) -> FedResult<OutboundSlotDecision> {
-        if remote_target.site == self.site_id() || caller.site != self.site_id() {
-            return Ok(OutboundSlotDecision::NoSlotContext);
-        }
-
-        // Look up cached `accountSlotId` for `remote_target` in `site_resources`.
-        let slot_id_opt: Option<String> = sqlx::query_scalar::<_, String>(
-            "SELECT capabilities FROM site_resources
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(remote_target.as_canonical())
-        .fetch_optional(&mut *conn)
-        .await?
-        .and_then(|caps_str| serde_json::from_str::<Value>(&caps_str).ok())
-        .and_then(|caps| {
-            caps.get("accountSlotId")
-                .or_else(|| caps.get("account_slot_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        });
-
-        let Some(slot_id) = slot_id_opt else {
-            return Ok(OutboundSlotDecision::NoSlotContext);
-        };
-
-        let Some(slot) = self.load_worker_account_row_tx(conn, &slot_id).await? else {
-            return Ok(OutboundSlotDecision::NoSlotContext);
-        };
-        if slot.origin_site != remote_target.site {
-            return Ok(OutboundSlotDecision::NoSlotContext);
-        }
-
-        match self
-            .evaluate_slot_access_tx(conn, &slot, caller, None, now)
-            .await?
-        {
-            SlotAccessDecision::Reject(reason) => Ok(OutboundSlotDecision::Reject(reason)),
-            SlotAccessDecision::Hold { approver, reason } => {
-                Ok(OutboundSlotDecision::Hold { approver, reason })
-            }
-            SlotAccessDecision::Allow => {
-                let sponsor = slot
-                    .custodian_address
-                    .as_deref()
-                    .and_then(|s| Address::from_str(s).ok())
-                    .filter(|cust| !same_account_id(cust, caller));
-                Ok(OutboundSlotDecision::Allow { sponsor })
-            }
-        }
     }
 
     async fn count_active_turns_by_slot_tx(

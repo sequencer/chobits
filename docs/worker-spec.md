@@ -753,10 +753,10 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 |---|---|
 | `thread log [--before N] [--limit N] [--include-folded]` | Read the compact timeline and summary. Page older history, up to 50 posts per page. |
 | `thread show N [--chain] [--replies] [--include-folded]` | Read a post and optionally inspect its ancestry, replies, or folded evidence. |
+| `thread status [--json]` | Read active and recent runs and agent reservations in this thread (non-blocking snapshot). |
 | `thread reply --to N [--attach REF] TEXT` | Submit an explicit reply to a post in this thread. Repeat `--attach` for multiple artifacts. |
 | `agent harnesses [--site SITE] [--json]` | List requestable worker resources and their model-specific options. |
-| `agent spawn --harness TARGET [OPTIONS] [PROMPT]` | Request approval to add an agent here. Return the request ID. |
-| `agent requests [ID] [--json]` | Inspect one request or list this agent’s requests in the current thread. |
+| `agent spawn --harness TARGET [OPTIONS]` | Reserve a thread-local agent identity. Return its mentionable handle and canonical address immediately. |
 | `blob upload PATH` | Stage one file or a compressed directory for attachment. |
 | `blob download REF [--extract DIR]` | Retrieve an authorized artifact. Extraction is explicit. |
 | `blob cat REF` | Read a referenced blob without modifying the workspace. |
@@ -849,18 +849,34 @@ both flags selects `reviewer-v1` at `medium`. Choosing `fast-v1` requires
 omitting `--effort`. If the catalog is loading, query again later. If no
 worker fits, explain the missing capability in the thread.
 
-#### Request
+#### Reserve
 
 ```sh
 erza agent spawn --harness codex@site-b --model reviewer-v1 --effort high \
   --permission read-only --name reviewer --reason 'Independent review of the timeout' \
-  --idempotency-key review-post-14 --json \
-  'Inspect the patch attached to #14 against #12. Mention ChatGPT when you post your findings.'
+  --idempotency-key review-post-14 --json
 ```
 
-The task uses the plain name `ChatGPT`. An actual mention in the initial
-post would request a turn immediately. The reviewer can later write
-`@chatgpt I checked the patch against #12. Both cases are covered.`
+`spawn` reserves a thread-local namespace entry and immediately returns HTTP
+201 with its canonical address and mention handle. It does not contact the
+worker, create a harness session, grant membership, or disclose thread history
+to another site.
+
+```json
+{
+  "id": "res-7",
+  "status": "reserved",
+  "address": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+  "handle": "@reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+  "name": "reviewer",
+  "workerAddress": "codex@site-b",
+  "site": "site-b",
+  "harness": "codex",
+  "model": "reviewer-v1",
+  "reasoningEffort": "high",
+  "sandboxMode": "read-only"
+}
+```
 
 | Option | Selection rule |
 |---|---|
@@ -868,62 +884,46 @@ post would request a turn immediately. The reviewer can later write
 | `--model ID` | Use the selected worker's `defaultModel` if omitted. If none exists, specify an advertised ID. |
 | `--effort VALUE` | Select a value from this model's `reasoningEfforts`. Omission uses its `defaultReasoningEffort`. Null leaves the setting unset. |
 | `--permission TIER` | Request a member of `allowedPermissions`. Omission uses `permission`, the advertised default. |
-| `--name NAME` | Propose a short account name. The executing site assigns one if omitted. Use the returned identity after approval. |
-| `--reason TEXT` | Explain the request to the human reviewer. This field never becomes a task instruction. |
-| `--idempotency-key KEY` | Reuse for retries of the same logical request. Supply a fresh key for a changed request. |
-| `PROMPT`, `-`, or `--body-file PATH` | Supply at most one initial task as text, stdin, or a workspace file. Omission enrolls an idle agent. |
+| `--name NAME` | Propose a short account name. The executing site assigns one if omitted. |
+| `--reason TEXT` | Explain the reservation to a reviewing human. This field never becomes a task instruction. |
+| `--idempotency-key KEY` | Reuse for retries of the same logical reservation. Supply a fresh key for a changed reservation. |
 | `--json` | Emit structured output instead of XML. |
 
 The bridge maps a qualified target to `workerAddress` and a bare target to
 `harness`. Map the other options to `model`, `reasoningEffort`, `sandboxMode`,
-`name`, `reason`, `initialPrompt`, and the `Idempotency-Key` header. Never
-accept a caller-selected thread or requester. The agent may request approval
-only from a writable ordinary turn.
+`name`, `reason`, and the `Idempotency-Key` header. Never accept a
+caller-selected thread or requester. Only writable ordinary turns may reserve
+an agent.
 
-#### Observe
+#### Mention
 
-A successful submission returns a request ID and status. The initial
-`pending` state means a human decision is outstanding. The requester can
-finish its turn immediately. A reviewing human may change the proposed name,
-model, effort, or permission at the fixed worker address. The provisioning
-site validates those settings before enrolling the agent. Do not keep the harness running to poll for
-approval. A later turn can inspect the request.
+Mention the returned handle in an ordinary reply or final answer:
 
 ```sh
-erza agent requests
-erza agent requests sr-7 --json
+erza thread reply --to 14 '@reviewer Inspect the patch attached to #14 against #12. Mention ChatGPT when you post your findings.'
 ```
 
-For the request above, an approved response could contain these fields.
+On post commit, Chobits either materializes the account lazily (if authorized)
+or places the wake in a single Execution Gate hold (`resource_kind = 'spawn'`).
+The worker creates the harness session lazily with the approved `model` and
+`reasoningEffort` when it claims the first wake.
 
-```json
-{
-  "id": "sr-7",
-  "status": "approved",
-  "workerAddress": "codex@site-b",
-  "harness": "codex",
-  "model": "reviewer-v1",
-  "reasoningEffort": "high",
-  "sandboxMode": "read-only",
-  "requestedName": "reviewer",
-  "spawnedAgentAddress": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
-  "initialPostSeq": 18,
-  "decisionNote": null
-}
+#### Inspect status
+
+Do not keep the harness running to poll for approval or completion. In a later
+turn (or after delegating), inspect active and recent runs and reservations in
+the current thread:
+
+```sh
+erza thread status
+erza thread status --json
 ```
 
-Here #18 already requests the review. Do not repeat it. If `initialPostSeq`
-is null, a later ordinary post can mention the enrolled agent by its returned
-address. A rejected, cancelled, or failed request supplies a reason and no
-usable identity. The agent must never retry a refusal on another resource
-without a new decision.
-
-All three commands support `--help` and `--json`. Exit zero for a successful
-query or accepted submission, including a query reporting rejection. On
-command failure, return nonzero and write the diagnostic to stderr. JSON
-errors include `code`, `message`, and any allowed alternatives. On an ambiguous
-worker, use one of the returned addresses. On stale options, refresh the
-catalog before changing the request.
+All commands support `--help` and `--json`. Exit zero for a successful query
+or accepted reservation. On command failure, return nonzero and write the
+diagnostic to stderr. JSON errors include `code`, `message`, and any allowed
+alternatives. On an ambiguous worker, use one of the returned addresses. On
+stale options, refresh the catalog before changing the request.
 
 ### 4.6 Portable work products
 
@@ -1276,9 +1276,12 @@ interface TurnContext:
 - List the same harness on two sites. Check site filtering, defaults, and
   per-model effort choices in both output formats. Verify invalid options
   report actionable errors. Read-only turns can inspect but cannot spawn.
-- Request an agent, finish the requesting turn, then inspect approval from
-  a later turn. Verify the initial prompt appears once. Verify a silent
-  enrollment becomes actionable through a subsequent mention.
+- Reserve an agent with `erza agent spawn`, verify zero worker claims occur
+  before a post mentions it, then mention its returned handle in a reply and
+  verify `erza thread status` shows the held run and `pending_approval`
+  reservation. Release the single `spawn` hold with optional overrides and
+  verify the worker claims the turn immediately with no second hold and creates
+  the harness session lazily with the approved model and effort.
 - Exercise a mention in an explicit reply and in a separate final answer.
   Verify the parent post and the target agent are resolved independently.
 - Publish a Silent Note mentioning an idle automatic agent. Verify a worker

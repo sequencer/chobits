@@ -3,10 +3,10 @@ import { threadAttention } from '../lib/threadActivity';
 import { isRemoteThread } from '../lib/studioRouter';
 import {
   matchesThreadIdentity, threadCanonicalId,
-  type AgentSpawnRequest, type ExecutionGateHold, type Identity, type Project, type Thread, type ThreadAccessInfo, type ThreadInvitation, type ThreadPostItem, type WakePlan,
+  type ExecutionGateHold, type Identity, type Project, type Thread, type ThreadAccessInfo, type ThreadInvitation, type ThreadPostItem, type WakePlan,
 } from '../types/models';
 import {
-  EMPTY_HOLDS, EMPTY_INVITATIONS, EMPTY_SPAWN_REQUESTS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
+  EMPTY_HOLDS, EMPTY_INVITATIONS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
 } from './studioHelpers';
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
@@ -20,7 +20,6 @@ export interface UseStudioDerivedInput {
   projects: readonly Project[];
   threads: readonly Thread[];
   executionHolds: readonly ExecutionGateHold[];
-  spawnRequests: readonly AgentSpawnRequest[];
   invitations: readonly ThreadInvitation[];
   viewer: string;
   isSiteAdmin: boolean;
@@ -33,7 +32,6 @@ export function useStudioDerived({
   projects,
   threads,
   executionHolds,
-  spawnRequests,
   invitations,
   viewer,
   isSiteAdmin,
@@ -94,22 +92,6 @@ export function useStudioDerived({
     }
     return { byThread, incomingForViewer };
   }, [invitations, viewer]);
-
-  const pendingSpawnRequestsIndex = useMemo(() => {
-    const byThread = new Map<string, AgentSpawnRequest[]>();
-    const pending: AgentSpawnRequest[] = [];
-    for (const req of spawnRequests) {
-      if (req.status !== 'pending') continue;
-      pending.push(req);
-      if (req.threadId) {
-        const k = canonicalThreadKey(req.homeSite, req.threadId);
-        const list = byThread.get(k);
-        if (list) list.push(req);
-        else byThread.set(k, [req]);
-      }
-    }
-    return { byThread, pending };
-  }, [spawnRequests]);
 
   const getIdentity = useCallback(
     (address: string): Identity | undefined => {
@@ -258,50 +240,6 @@ export function useStudioDerived({
     [computePendingHoldsFor, viewer, viewerPendingHolds],
   );
 
-  const getPendingSpawnRequestsForThread = useCallback(
-    (threadId: string) => {
-      const th = threadsById.get(threadId);
-      const k = th ? canonicalThreadKey(th.hostSite, threadCanonicalId(th)) : threadId;
-      return pendingSpawnRequestsIndex.byThread.get(k) ?? pendingSpawnRequestsIndex.byThread.get(threadId) ?? EMPTY_SPAWN_REQUESTS;
-    },
-    [pendingSpawnRequestsIndex, threadsById],
-  );
-
-  const computePendingSpawnRequestsFor = useCallback(
-    (target: string) => {
-      const targetIsAdmin = isTargetSiteAdmin(target);
-      const out: { request: AgentSpawnRequest; thread: Thread }[] = [];
-      for (const req of pendingSpawnRequestsIndex.pending) {
-        const thread = threads.find((t) => matchesThreadIdentity(t, req));
-        if (
-          thread &&
-          getThreadAccessHelper(
-            thread,
-            thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
-            target,
-            targetIsAdmin,
-          ).canRead
-        ) {
-          out.push({ request: req, thread });
-        }
-      }
-      return out;
-    },
-    [isTargetSiteAdmin, pendingSpawnRequestsIndex, projectsById, threads],
-  );
-
-  const viewerPendingSpawnRequests = useMemo(
-    () => computePendingSpawnRequestsFor(viewer),
-    [computePendingSpawnRequestsFor, viewer],
-  );
-  const getVisiblePendingSpawnRequests = useCallback(
-    (viewerAddr?: string) =>
-      viewerAddr === undefined || viewerAddr === viewer
-        ? viewerPendingSpawnRequests
-        : computePendingSpawnRequestsFor(viewerAddr),
-    [computePendingSpawnRequestsFor, viewer, viewerPendingSpawnRequests],
-  );
-
   const visibleProjectsForViewer = useMemo(
     () => projects.filter((p) => canViewProjectHelper(p, viewer, isSiteAdmin)),
     [isSiteAdmin, projects, viewer],
@@ -423,7 +361,6 @@ export function useStudioDerived({
 
   const viewerActionableCount =
     viewerPendingHolds.length +
-    viewerPendingSpawnRequests.length +
     pendingInvitationsIndex.incomingForViewer.length +
     viewerUnhandledMentions.length +
     viewerSubscribedUpdates.length;
@@ -432,7 +369,6 @@ export function useStudioDerived({
       if (viewerAddr === undefined || viewerAddr === viewer) return viewerActionableCount;
       return (
         computePendingHoldsFor(viewerAddr).length +
-        computePendingSpawnRequestsFor(viewerAddr).length +
         invitations.filter((inv) => inv.status === 'pending' && sameIdentity(inv.inviteeAddress, viewerAddr)).length +
         computeUnhandledMentionsFor(viewerAddr).length +
         computeSubscribedUpdatesFor(viewerAddr).length
@@ -440,7 +376,6 @@ export function useStudioDerived({
     },
     [
       computePendingHoldsFor,
-      computePendingSpawnRequestsFor,
       computeSubscribedUpdatesFor,
       computeUnhandledMentionsFor,
       invitations,
@@ -475,8 +410,6 @@ export function useStudioDerived({
     getVisiblePendingExecutionHolds,
     getPendingInvitationsForThread,
     getPendingInvitationsForViewer,
-    getPendingSpawnRequestsForThread,
-    getVisiblePendingSpawnRequests,
     getVisibleProjects,
     getVisibleThreads,
     openThreads,

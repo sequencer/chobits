@@ -403,32 +403,34 @@ CREATE UNIQUE INDEX idx_agents_provision_req
     ON agents (site_id, provision_request_id)
     WHERE provision_request_id IS NOT NULL;
 
-CREATE TABLE agent_spawn_requests (
+CREATE TABLE thread_agent_reservations (
     id TEXT NOT NULL,
     site_id TEXT NOT NULL,
     home_site TEXT NOT NULL,
     thread_id TEXT NOT NULL,
-    triggered_by_seq INTEGER,
-    source_wake_id TEXT,
-    source_hop_depth INTEGER NOT NULL DEFAULT 0,
-    requester_address TEXT NOT NULL,
-    requester_membership_id TEXT,
-    requester_turn_id TEXT,
+    agent_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    name TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
     worker_address TEXT NOT NULL,
     target_site TEXT NOT NULL,
     harness TEXT NOT NULL,
     model TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT,
     sandbox_mode TEXT NOT NULL DEFAULT '',
-    requested_name TEXT,
+    account_slot_id TEXT NOT NULL DEFAULT '',
+    trigger_policy TEXT NOT NULL DEFAULT 'mention' CHECK (trigger_policy IN ('mention', 'auto')),
     reason TEXT NOT NULL DEFAULT '',
-    initial_prompt TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'provisioning', 'approved', 'rejected', 'cancelled', 'failed')),
+    requester_address TEXT NOT NULL,
+    requester_membership_id TEXT,
+    requester_is_human INTEGER NOT NULL DEFAULT 0,
+    triggered_by_seq INTEGER,
+    source_wake_id TEXT,
+    source_hop_depth INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved', 'pending_approval', 'provisioning', 'materialized', 'rejected', 'cancelled', 'failed')),
     provision_operation_id TEXT,
     provision_payload_json TEXT,
-    spawned_agent_address TEXT,
-    spawned_membership_id TEXT,
-    initial_post_seq INTEGER,
+    materialized_membership_id TEXT,
     decided_by TEXT,
     decided_at TEXT,
     decision_note TEXT,
@@ -437,11 +439,18 @@ CREATE TABLE agent_spawn_requests (
     PRIMARY KEY (site_id, home_site, thread_id, id)
 );
 
-CREATE INDEX idx_spawn_req_site_status
-    ON agent_spawn_requests (site_id, status, created_at DESC);
+CREATE INDEX idx_agent_res_thread
+    ON thread_agent_reservations (site_id, home_site, thread_id, status, created_at ASC);
 
-CREATE INDEX idx_spawn_req_thread
-    ON agent_spawn_requests (site_id, home_site, thread_id, created_at ASC);
+CREATE INDEX idx_agent_res_addr
+    ON thread_agent_reservations (site_id, lower(address));
+
+CREATE UNIQUE INDEX idx_agent_res_active_name
+    ON thread_agent_reservations (site_id, home_site, thread_id, lower(name))
+    WHERE status IN ('reserved', 'pending_approval', 'provisioning');
+
+CREATE UNIQUE INDEX idx_agent_res_agent_id
+    ON thread_agent_reservations (site_id, home_site, thread_id, agent_id);
 
 -- First-class thread wakes (replacing v2 direct mail pending requests).
 CREATE TABLE thread_wakes (
@@ -451,6 +460,7 @@ CREATE TABLE thread_wakes (
     thread_id TEXT NOT NULL,
     target_membership_id TEXT NOT NULL,
     target_address TEXT NOT NULL,
+    reservation_id TEXT,
     executing_site TEXT NOT NULL,
     trigger_post_seq INTEGER,
     min_revision INTEGER NOT NULL DEFAULT 0,
@@ -478,7 +488,11 @@ CREATE TABLE thread_wakes (
 
 CREATE UNIQUE INDEX idx_thread_wakes_dedup
     ON thread_wakes (site_id, home_site, thread_id, trigger_post_seq, target_membership_id)
-    WHERE wake_mode = 'thread_wake' AND trigger_post_seq IS NOT NULL;
+    WHERE wake_mode = 'thread_wake' AND trigger_post_seq IS NOT NULL AND target_membership_id != '';
+
+CREATE UNIQUE INDEX idx_thread_wakes_dedup_reservation
+    ON thread_wakes (site_id, home_site, thread_id, trigger_post_seq, reservation_id)
+    WHERE wake_mode = 'thread_wake' AND trigger_post_seq IS NOT NULL AND reservation_id IS NOT NULL;
 
 CREATE INDEX idx_thread_wakes_admit
     ON thread_wakes (site_id, target_address, status, created_at);
@@ -497,7 +511,9 @@ CREATE TABLE execution_holds (
     target_membership_id TEXT NOT NULL,
     target_address TEXT NOT NULL,
     resource_address TEXT NOT NULL DEFAULT '',
-    resource_kind TEXT NOT NULL DEFAULT 'agent' CHECK (resource_kind IN ('agent', 'worker')),
+    resource_kind TEXT NOT NULL DEFAULT 'agent' CHECK (resource_kind IN ('agent', 'worker', 'spawn')),
+    reservation_id TEXT,
+    spawn_config_json TEXT NOT NULL DEFAULT '{}',
     policy_version INTEGER NOT NULL DEFAULT 1,
     requester_address TEXT NOT NULL,
     authorized_input_hash TEXT NOT NULL,

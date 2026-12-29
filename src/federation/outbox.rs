@@ -724,6 +724,20 @@ impl FederationEngine {
             self.settle_idempotency_key_tx(&mut *tx, item.operation_id, 200, &settled_resp)
                 .await?;
 
+            // Complete home-side membership creation & wake delivery after remote /threads/provision commits.
+            if op.kind == "provision"
+                && let Some(req_id) = op.body.get("request_id").and_then(Value::as_str)
+            {
+                self.complete_remote_provision_tx(
+                    &mut *tx,
+                    &op.thread,
+                    req_id,
+                    true,
+                    &receipt.payload.result,
+                )
+                .await?;
+            }
+
             // Reconcile /threads/decide invitation receipts.
             if op.kind == "decide"
                 && let Some(inv_id) = op.body.get("invitation_id").and_then(Value::as_str)
@@ -898,6 +912,18 @@ impl FederationEngine {
                 .unwrap_or("rejected by home");
             self.mark_pending_submission_rejected_tx(&mut *tx, item.operation_id, msg)
                 .await?;
+            if op.kind == "provision"
+                && let Some(req_id) = op.body.get("request_id").and_then(Value::as_str)
+            {
+                self.complete_remote_provision_tx(
+                    &mut *tx,
+                    &op.thread,
+                    req_id,
+                    false,
+                    &receipt.payload.result,
+                )
+                .await?;
+            }
             if op.kind == "run"
                 && let Some(wake_id) = op.body.get("wake_id").and_then(Value::as_str)
             {

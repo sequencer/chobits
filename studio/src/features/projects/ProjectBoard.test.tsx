@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it } from 'vitest';
 import {
-  INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_SPAWN_REQUESTS, INITIAL_THREADS,
+  INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_SPAWN_HOLDS, INITIAL_THREADS,
 } from '../../__tests__/fixtures';
 import { useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
@@ -29,7 +29,7 @@ async function render(viewer: string) {
     <I18nProvider>
       <StudioProvider initialBootstrap={{
         viewer, projects: [project], identities: INITIAL_IDENTITIES, threads: INITIAL_THREADS,
-        spawnRequests: INITIAL_SPAWN_REQUESTS, executionHolds: INITIAL_EXECUTION_HOLDS,
+        executionHolds: [...INITIAL_EXECUTION_HOLDS, ...INITIAL_SPAWN_HOLDS],
       }}>
         <Board />
       </StudioProvider>

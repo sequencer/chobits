@@ -1179,6 +1179,21 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .unwrap();
     let local_agent_addr: Address = local_agent["address"].as_str().unwrap().parse().unwrap();
 
+    // Materialize the lazy human reservation via a post mentioning it before evaluating access.
+    engine_a
+        .submit_studio_post(
+            &alice,
+            &th_a_id,
+            chobits::federation::studio_store::SubmitPostReq {
+                body: Some(format!("@{} initialize slot agent", local_agent_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
     let post_revoke = engine_a
         .evaluate_agent_access(
             &local_agent_addr,

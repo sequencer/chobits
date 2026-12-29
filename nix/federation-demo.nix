@@ -945,12 +945,9 @@ pkgs.testers.runNixOSTest {
     other = wait_for_reply(siteA, t_omp["id"], omp, in_reply_to=p_omp["seq"])["body"]
     assert "[omp-harness]" in other and "Rollout checklist" in other and "Personal task" not in other, other
 
-    print("=== Scene 4b: Provision on B from an agent turn at A and execute on B ===")
-    # No prior member or replica at B. The request must go through the
-    # sandbox's agent bridge, and approval must use the human's home API.
-    spawn_path = "/fed/v1/studio/spawn-requests"
-    approve = {"decision": "approve"}
-
+    print("=== Scene 4b: Lazy reserve on B from an agent turn at A and execute via unified gate ===")
+    # No prior member or replica at B. The reservation goes through the
+    # sandbox's agent bridge and holds at home until a human approves.
     def evidence(node, nonce):
         log = node.succeed(f"find /var/lib/chobits/workspaces -type f -name review-{nonce}.jsonl -exec cat {{}} +")
         return [json.loads(line) for line in log.splitlines()]
@@ -966,41 +963,23 @@ pkgs.testers.runNixOSTest {
         task = f"[REMOTE_TASK:{nonce}]" if mode == "task" else ""
         ask = post(siteA, remote_tid, f"@{coordinator} [REQUEST_REVIEW:{name}:{nonce}:{mode}]")
         ack = wait_for_reply(siteA, remote_tid, coordinator, ask["seq"])
-        requests = [r for r in api(siteA, "GET", spawn_path)[1] if r["threadId"] == remote_tid]
-        assert len(requests) == 1, (requests, ack)
-        pending = requests[0]
-        rid = pending["id"]
-        assert ack["body"] == f"Review requests {rid} {rid} pending", ack
-        expected = {
-            "homeSite": "site-a", "triggeredBySeq": ask["seq"], "requesterAddress": coordinator,
-            "workerAddress": review_worker, "targetSite": "site-b", "harness": "codex",
-            "model": "reviewer-v1", "reasoningEffort": "high", "sandboxMode": "workspace-write",
-            "requestedName": name, "reason": "Independent review", "initialPrompt": task,
-            "status": "pending", "spawnedAgentAddress": None, "initialPostSeq": None,
-        }
-        assert expected.items() <= pending.items(), pending
-        decide_path = f"{spawn_path}/{rid}/decision"
-        assert api(siteA, "POST", decide_path, approve, headers=observer_hdrs, expect_ok=False)[0] == 403
-        assert sorted(roster(remote_tid)) == sorted([alice, coordinator])
-        assert not any(task and task in p["body"] for p in thread_posts(siteA, remote_tid))
+        home_holds = [h for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1]
+                      if h["thread"]["thread_id"] == remote_tid and h.get("resourceKind") == "spawn"]
+        assert len(home_holds) == 1, (home_holds, ack)
+        pending = home_holds[0]
         assert not evidence(siteA, nonce) and not evidence(siteB, nonce)
+        return pending, nonce, ack
 
-        return pending, nonce, ack, decide_path
-
-    pending, nonce, ack, decide_path = pending_review("remote-reviewer")
-    remote_tid = pending["threadId"]
+    pending, nonce, ack = pending_review("remote-reviewer")
+    remote_tid = pending["thread"]["thread_id"]
     coordinator = pending["requesterAddress"]
-    task = pending["initialPrompt"]
-    approved = api(siteA, "POST", decide_path, approve)[1]
-    assert approved["status"] == "approved", approved
-    reviewer = approved["spawnedAgentAddress"]
-    seq = approved["initialPostSeq"]
-    assert reviewer.startswith("remote-reviewer@site-b~") and seq > ack["seq"], approved
-    assert sorted(roster(remote_tid)) == sorted([alice, coordinator, reviewer])
-    initial = next(p for p in thread_posts(siteA, remote_tid) if p["seq"] == seq)
-    assert initial["body"] == f"@{reviewer} {task}" and initial["author"] == coordinator, initial
-    assert initial["inReplyTo"] == pending["triggeredBySeq"] and initial["hopDepth"] == 1, initial
-    assert initial["sourceWakeId"] == ack["sourceWakeId"], initial
+    reviewer = pending["targetAddress"]
+    seq = pending["triggerPostSeq"]
+    api(siteA, "POST", f"/fed/v1/gate/holds/{pending['id']}/decision", {
+        "action": "release", "wakeId": pending["wakeId"],
+        "permissionCeiling": pending["permissionCeiling"],
+        "authorizedInputHash": pending["authorizedInputHash"],
+    })
 
     def reviewer_holds():
         pending_holds = api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1]
@@ -1017,15 +996,12 @@ pkgs.testers.runNixOSTest {
             "authorizedInputHash": h["authorizedInputHash"],
         })
     result = wait_for_reply(siteA, remote_tid, reviewer, seq)
-    replay = api(siteA, "POST", decide_path, approve)[1]
-    assert replay["spawnedAgentAddress"] == reviewer and replay["initialPostSeq"] == seq, replay
     records = evidence(siteB, nonce)
     assert len(records) == 1 and not evidence(siteA, nonce), records
     proof = records[0]["proof"]
     assert records[0] == {"proof": proof, "harness": "codex", "model": "reviewer-v1", "effort": "high"}, records
     assert result["body"] == f"Remote review {nonce} {proof}", result
     posts = thread_posts(siteA, remote_tid)
-    assert [p for p in posts if task in p["body"]] == [initial], posts
     assert [p for p in posts if p["author"] == reviewer] == [result], posts
     runs = [r for r in thread_runs(siteA, remote_tid) if r["agent"] == reviewer]
     assert len(runs) == 1 and runs[0]["executingSite"] == "site-b", runs

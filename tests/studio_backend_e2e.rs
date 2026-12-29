@@ -1214,6 +1214,9 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 wake_id: Some(h.wake_id),
                 authorized_input_hash: Some(h.authorized_input_hash.clone()),
                 permission_ceiling: Some(h.permission_ceiling.clone()),
+                model: None,
+                reasoning_effort: None,
+                name: None,
                 grant_policy: None,
                 confirm_related_holds: false,
                 confirmed_related_holds: vec![],
@@ -3611,9 +3614,30 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(catalog[0]["modelsLoading"], false);
     assert_eq!(catalog[0]["defaultModel"], "gpt-5.4");
 
-    // 3. Read-only agent cannot submit spawn request (403).
+    // 3. Retired spawn-requests routes return 404; read-only agent cannot reserve (403).
+    for retired in [
+        format!("{url}/fed/v1/agent/spawn-requests"),
+        format!("{url}/fed/v1/agent/spawn-requests/sr-1"),
+    ] {
+        let r = http
+            .get(&retired)
+            .bearer_auth(&alpha_claim.agent_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 404, "expected 404 for {retired}");
+    }
+    let retired_studio = http
+        .get(format!("{url}/fed/v1/studio/spawn-requests"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired_studio.status().as_u16(), 404);
+
     let ro_resp = http
-        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .post(format!("{url}/fed/v1/agent/spawn"))
         .bearer_auth(&beta_claim.agent_token)
         .json(&json!({ "harness": "codex", "reason": "forbidden" }))
         .send()
@@ -3621,31 +3645,43 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .unwrap();
     assert_eq!(ro_resp.status().as_u16(), 403);
 
-    // 4. Writable agent submits with Idempotency-Key -> 202 Accepted; exact replay returns same ID; conflict -> 409.
+    // 4. Writable agent reserves with Idempotency-Key -> 201 Created immediately with handle;
+    //    ZERO rows in `agents` or `thread_memberships` yet!
     let body1 = json!({
         "harness": "codex",
         "model": "gpt-5.4",
         "reasoningEffort": "high",
         "sandboxMode": "workspace-write",
         "name": "auditor-one",
-        "reason": "Audit auth flow",
-        "initialPrompt": "Please inspect src/auth.rs"
+        "reason": "Audit auth flow"
     });
     let r1_resp = http
-        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .post(format!("{url}/fed/v1/agent/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .header("Idempotency-Key", "spawn-key-1")
         .json(&body1)
         .send()
         .await
         .unwrap();
-    assert_eq!(r1_resp.status().as_u16(), 202);
-    let req1: Value = r1_resp.json().await.unwrap();
-    let req1_id = req1["id"].as_str().unwrap().to_owned();
-    assert_eq!(req1["status"], "pending");
+    assert_eq!(r1_resp.status().as_u16(), 201);
+    let res1: Value = r1_resp.json().await.unwrap();
+    let res1_id = res1["id"].as_str().unwrap().to_owned();
+    let res1_addr = res1["address"].as_str().unwrap().to_owned();
+    let res1_agent_id = res1["agentId"].as_str().unwrap().to_owned();
+    assert_eq!(res1["status"], "reserved");
+    assert_eq!(res1["handle"], format!("@{res1_addr}"));
+
+    let agents_for_res1: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE lower(agent_id) = lower($1)",
+    )
+    .bind(&res1_agent_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(agents_for_res1, 0, "spawn must NOT create an agents row before first mention");
 
     let r1_replay: Value = http
-        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .post(format!("{url}/fed/v1/agent/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .header("Idempotency-Key", "spawn-key-1")
         .json(&body1)
@@ -3655,10 +3691,10 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .json()
         .await
         .unwrap();
-    assert_eq!(r1_replay["id"], req1_id);
+    assert_eq!(r1_replay["id"], res1_id);
 
     let r1_conflict = http
-        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+        .post(format!("{url}/fed/v1/agent/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .header("Idempotency-Key", "spawn-key-1")
         .json(&json!({ "harness": "codex", "name": "different-name" }))
@@ -3667,8 +3703,8 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .unwrap();
     assert_eq!(r1_conflict.status().as_u16(), 409);
 
-    let req2: Value = http
-        .post(format!("{url}/fed/v1/agent/spawn-requests"))
+    let res2: Value = http
+        .post(format!("{url}/fed/v1/agent/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .json(&json!({
             "harness": "codex",
@@ -3681,61 +3717,63 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .json()
         .await
         .unwrap();
-    let req2_id = req2["id"].as_str().unwrap().to_owned();
+    let res2_addr = res2["address"].as_str().unwrap().to_owned();
+    let res2_agent_id = res2["agentId"].as_str().unwrap().to_owned();
+
+    // 4b. Single reply mentioning TWO reserved agents must create TWO distinct unified `spawn`
+    //     holds without any SQLite unique constraint collision!
+    let reply_resp: Value = http
+        .post(format!("{url}/fed/v1/agent/reply"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .json(&json!({
+            "inReplyTo": 1,
+            "body": format!("@{res1_addr} audit auth; @{res2_addr} double check")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply_resp["status"], "committed");
+
+    // Still ZERO rows in `agents` while both holds are pending!
+    let agents_still_zero: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE lower(agent_id) IN (lower($1), lower($2))",
+    )
+    .bind(&res1_agent_id)
+    .bind(&res2_agent_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(agents_still_zero, 0);
+
+    // `GET /fed/v1/agent/thread/status` reports both held runs and pending_approval reservations.
+    let status_view: Value = http
+        .get(format!("{url}/fed/v1/agent/thread/status"))
+        .bearer_auth(&alpha_claim.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let held_runs: Vec<_> = status_view["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["status"] == "held")
+        .collect();
+    assert_eq!(held_runs.len(), 2, "expected 2 held runs in status view: {status_view}");
 
     complete_turn(&worker_client, &alpha_claim, "sid-a", "Done", "Done").await;
     complete_turn(&worker_client, &beta_claim, "sid-b", "Done", "Done").await;
 
-    // 5. Approve req1 -> spawns auditor-one & publishes initial post waking it.
-    let dec1: Value = http
-        .post(format!("{url}/fed/v1/studio/spawn-requests/{req1_id}/decision"))
-        .header("x-auth-issuer", "idp")
-        .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "decision": "approve", "reasoningEffort": "medium", "name": "auditor-reviewed" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(dec1["status"], "approved");
-    assert_eq!(dec1["reasoningEffort"], "medium");
-    assert_eq!(dec1["requestedName"], "auditor-reviewed");
-    let spawned1 = dec1["spawnedAgentAddress"].as_str().unwrap().to_owned();
-    assert!(dec1["initialPostSeq"].as_i64().is_some());
-
-    let child_claim = worker_client
-        .claim(&ClaimTurnRequest {
-            worker_id: "w-codex".into(),
-            worker_instance_id: inst,
-            harness: "codex".into(),
-            supports_steer: true,
-            lease_seconds: 60,
-            wait_ms: 0,
-        })
-        .await
-        .unwrap()
-        .expect("spawned child with initialPrompt must wake");
-    assert_eq!(child_claim.conversation_address.as_canonical(), spawned1);
-
-    // 6. Reject req2 -> marked rejected without waking requester.
-    let dec2: Value = http
-        .post(format!("{url}/fed/v1/studio/spawn-requests/{req2_id}/decision"))
-        .header("x-auth-issuer", "idp")
-        .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "decision": "reject", "decisionNote": "use existing worker" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(dec2["status"], "rejected");
-    assert_eq!(dec2["decisionNote"], "use existing worker");
+    // No worker claim possible while spawn holds are pending.
     assert!(
         worker_client
             .claim(&ClaimTurnRequest {
@@ -3748,9 +3786,147 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
             })
             .await
             .unwrap()
-            .is_none(),
-        "spawn decision itself must never wake the requester"
+            .is_none()
     );
+
+    let pending_holds: Vec<Value> = http
+        .get(format!("{url}/fed/v1/gate/holds?status=pending"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let h1 = pending_holds
+        .iter()
+        .find(|h| h["targetAddress"] == res1_addr && h["resourceKind"] == "spawn")
+        .expect("spawn hold for res1");
+    let h2 = pending_holds
+        .iter()
+        .find(|h| h["targetAddress"] == res2_addr && h["resourceKind"] == "spawn")
+        .expect("spawn hold for res2");
+
+    // 5. Release h1 with overridden model/effort/name/permission -> SINGLE approval materializes
+    //    `agents` preserving immutable `agent_id`, NO second hold is created, and worker claims immediately!
+    let dec1: Value = http
+        .post(format!("{url}/fed/v1/gate/holds/{}/decision", h1["id"].as_str().unwrap()))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "action": "release",
+            "wakeId": h1["wakeId"],
+            "authorizedInputHash": h1["authorizedInputHash"],
+            "permissionCeiling": "read-only",
+            "model": "gpt-5.4-mini",
+            "reasoningEffort": "low",
+            "name": "auditor-reviewed"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec1["status"], "released");
+
+    let child_claim = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("released unified spawn hold must immediately wake with zero second hold");
+    assert_eq!(child_claim.conversation_address.short_name(), "auditor-reviewed");
+    assert_eq!(
+        child_claim.conversation_address.discriminator_id(),
+        Some(res1_agent_id.as_str())
+    );
+    assert_eq!(child_claim.harness_binding.session_id, "");
+    assert_eq!(child_claim.harness_binding.permission, "read-only");
+    assert_eq!(child_claim.input_snapshot.payload.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(child_claim.input_snapshot.payload.metadata["reasoning_effort"], "low");
+    let spawned1 = child_claim.conversation_address.as_canonical();
+    complete_turn(&worker_client, &child_claim, "sid-child", "Audited OK", "Audited OK").await;
+
+    // 6. Reject h2 -> reservation rejected, ZERO `agents` rows created, zero wake!
+    let dec2: Value = http
+        .post(format!("{url}/fed/v1/gate/holds/{}/decision", h2["id"].as_str().unwrap()))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "action": "reject",
+            "reason": "use existing worker"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec2["status"], "rejected");
+    let res2_agents: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agents WHERE lower(agent_id) = lower($1)",
+    )
+    .bind(&res2_agent_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(res2_agents, 0, "rejected spawn hold must leave zero agents rows");
+    assert!(
+        worker_client
+            .claim(&ClaimTurnRequest {
+                worker_id: "w-codex".into(),
+                worker_instance_id: inst,
+                harness: "codex".into(),
+                supports_steer: true,
+                lease_seconds: 60,
+                wait_ms: 0,
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 6b. Verify reservation cap (MAX_ACTIVE_RESERVATIONS_PER_THREAD = 10 -> 409 reservation_limit_exceeded).
+    for i in 0..10 {
+        let r = http
+            .post(format!("{url}/fed/v1/studio/agents"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .json(&json!({
+                "threadId": thread_b,
+                "harness": "codex",
+                "name": format!("cap-bot-{i}"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "reservation {i} failed");
+    }
+    let over_cap = http
+        .post(format!("{url}/fed/v1/studio/agents"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "threadId": thread_b,
+            "harness": "codex",
+            "name": "cap-bot-overflow",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_cap.status().as_u16(), 409);
 
     // Studio's mutation response and bootstrap use the same complete identity.
     let studio_agent_endpoint = format!("{url}/fed/v1/studio/agents/{alpha_addr}");
@@ -6500,6 +6676,9 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
                 wake_id: None,
                 authorized_input_hash: None,
                 permission_ceiling: None,
+                model: None,
+                reasoning_effort: None,
+                name: None,
                 grant_policy: None,
                 confirm_related_holds: false,
                 confirmed_related_holds: vec![],
@@ -6631,6 +6810,242 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
     let c_after_fail = claim(true).await.expect("unacked p_held must fall back after fail");
     let after_fail_seq = c_after_fail.input_snapshot.payload.metadata["post_seq"].as_u64();
     assert_eq!(after_fail_seq, Some(p_held));
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
+    use std::str::FromStr;
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "lazy-human", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    http.post(format!("{url}/fed/v1/worker/models"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "w-lazy",
+            "harness": "codex",
+            "default_model": "gpt-5.4",
+            "models": [
+                {
+                    "id": "gpt-5.4",
+                    "displayName": "GPT-5.4",
+                    "isDefault": true,
+                    "reasoningEfforts": ["medium", "high"],
+                    "defaultReasoningEffort": "medium"
+                },
+                {
+                    "id": "gpt-5.4-mini",
+                    "displayName": "GPT-5.4 Mini",
+                    "reasoningEfforts": ["low", "high"],
+                    "defaultReasoningEffort": "low"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Lazy human spawn".into(),
+                body: Some("Initial message".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["id"].as_str().unwrap().to_owned();
+
+    // 1. Human spawn reserves namespace only: 0 agents, 0 agent memberships, nothing claimable.
+    let res1: Value = http
+        .post(format!("{url}/fed/v1/studio/agents"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "threadId": tid,
+            "name": "draft-bot",
+            "harness": "codex",
+            "model": "gpt-5.4",
+            "reasoningEffort": "medium",
+            "sandboxMode": "workspace-write"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res1["status"], "reserved");
+    assert!(res1["membershipId"].is_null());
+    let addr1 = res1["address"].as_str().unwrap().to_owned();
+    let id1 = Address::from_str(&addr1).unwrap().discriminator_id().unwrap().to_owned();
+
+    let agents_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE site_id = 'lazy-human'")
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+    let mems_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_memberships WHERE site_id = 'lazy-human' AND thread_id = $1 AND member_kind = 'agent'",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(agents_before, 0, "human spawn must not create an agents row");
+    assert_eq!(mems_before, 0, "human spawn must not create a thread_memberships row");
+
+    let wc = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    assert!(
+        wc.claim(&ClaimTurnRequest {
+            worker_id: "w-lazy".into(),
+            worker_instance_id: Uuid::new_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "reserved agent must not produce a claimable turn"
+    );
+
+    // 2. Editing reservation before first mention updates name/model/effort/sandbox with still 0 rows.
+    let edited: Value = http
+        .patch(format!("{url}/fed/v1/studio/agents/{addr1}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "edited-bot",
+            "model": "gpt-5.4-mini",
+            "reasoningEffort": "high",
+            "sandboxMode": "read-only"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let edited_addr = edited["address"].as_str().unwrap().to_owned();
+    assert!(edited_addr.starts_with("edited-bot@lazy-human~"), "unexpected edited addr: {edited_addr}");
+    assert_eq!(
+        Address::from_str(&edited_addr).unwrap().discriminator_id(),
+        Some(id1.as_str()),
+        "editing a reservation must preserve immutable agent_id"
+    );
+    let agents_after_edit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE site_id = 'lazy-human'")
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(agents_after_edit, 0, "editing reservation must not materialize agent");
+
+    // 3. Spawning and deleting a second reserved agent removes it cleanly with 0 agents rows.
+    let res2: Value = http
+        .post(format!("{url}/fed/v1/studio/agents"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "threadId": tid,
+            "name": "throwaway",
+            "harness": "codex",
+            "model": "gpt-5.4"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let addr2 = res2["address"].as_str().unwrap().to_owned();
+    http.delete(format!("{url}/fed/v1/studio/agents/{addr2}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let res2_status: String = sqlx::query_scalar(
+        "SELECT status FROM thread_agent_reservations WHERE site_id = 'lazy-human' AND lower(address) = lower($1)",
+    )
+    .bind(&addr2)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(res2_status, "cancelled", "deleting unmaterialized reservation must soft-cancel it");
+    let agents_after_del: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE site_id = 'lazy-human'")
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(agents_after_del, 0, "deleting unmaterialized reservation must leave 0 agents rows");
+
+    // 4. First human mention materializes edited config with empty session_id and worker claims it.
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{edited_addr} start with edited config")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let (db_name, db_model, db_effort, db_sandbox, binding_json): (String, String, String, String, String) =
+        sqlx::query_as(
+            "SELECT name, model, reasoning_effort, sandbox_mode, harness_binding_json
+             FROM agents WHERE site_id = 'lazy-human' AND agent_id = $1",
+        )
+        .bind(&id1)
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(db_name, "edited-bot");
+    assert_eq!(db_model, "gpt-5.4-mini");
+    assert_eq!(db_effort, "high");
+    assert_eq!(db_sandbox, "read-only");
+    let binding: Value = serde_json::from_str(&binding_json).unwrap();
+    assert_eq!(binding["session_id"].as_str(), Some(""), "materialized agent must have empty session_id");
+
+    let claimed = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-lazy".into(),
+            worker_instance_id: Uuid::new_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("worker must claim materialized turn");
+    assert_eq!(claimed.conversation_address.discriminator_id(), Some(id1.as_str()));
+    assert_eq!(claimed.input_snapshot.payload.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(claimed.input_snapshot.payload.metadata["reasoning_effort"].as_str(), Some("high"));
+    assert_eq!(claimed.harness_binding.permission, "read-only");
 
     for h in handles {
         h.abort();

@@ -398,7 +398,6 @@ pub struct FederationEngine {
     outbox_notify: Arc<Notify>,
     wake_admit_notify: Arc<Notify>,
     sync_notify: Arc<Notify>,
-    spawn_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     harness_waiters: Arc<Mutex<HashMap<String, HarnessWaiterEntry>>>,
     seen_workers: Arc<Mutex<HashMap<String, std::time::Instant>>>,
@@ -527,7 +526,6 @@ impl FederationEngine {
             outbox_notify: Arc::new(Notify::new()),
             wake_admit_notify: Arc::new(Notify::new()),
             sync_notify: Arc::new(Notify::new()),
-            spawn_locks: Arc::new(Mutex::new(HashMap::new())),
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             harness_waiters: Arc::new(Mutex::new(HashMap::new())),
             seen_workers: Arc::new(Mutex::new(HashMap::new())),
@@ -1003,14 +1001,6 @@ impl FederationEngine {
         set.contains(&(tref.home_site.clone(), tref.thread_id.clone()))
     }
 
-    /// Core-only lock for serializing concurrent spawn decisions on `(ThreadRef, request_id)`
-    /// independently of whether Workspace is enabled (`docs/server-spec.md` §7.3).
-    pub(crate) fn spawn_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.spawn_locks.lock().unwrap();
-        map.entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
 
     /// Run offline garbage collection across core references and the Share Server.
     pub async fn run_offline_gc(&self) -> FedResult<gc::OfflineGcReport> {
@@ -1383,47 +1373,6 @@ impl FederationEngine {
         };
         for n in notifiers {
             n.notify_waiters();
-        }
-    }
-
-    pub(crate) async fn notify_turn_queued_for_agent(&self, addr: &Address) {
-        let harness = if let Some(id) = addr.discriminator_id() {
-            sqlx::query_scalar::<_, Option<String>>(
-                "SELECT harness FROM agents WHERE site_id = $1 AND agent_id = $2",
-            )
-            .bind(self.site_id())
-            .bind(id)
-            .fetch_optional(self.db.pool())
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-        } else {
-            None
-        };
-        if let Some(h) = harness.filter(|s| !s.trim().is_empty()) {
-            self.notify_turn_queued_for_harness(&h);
-        } else {
-            self.notify_turn_queued();
-        }
-    }
-
-    pub(crate) async fn notify_turn_queued_for_wake(&self, wake_id: Uuid) {
-        let target_raw: Option<String> = sqlx::query_scalar(
-            "SELECT target_address FROM thread_wakes WHERE site_id = $1 AND wake_id = $2",
-        )
-        .bind(self.site_id())
-        .bind(wake_id.hyphenated().to_string())
-        .fetch_optional(self.db.pool())
-        .await
-        .ok()
-        .flatten();
-        if let Some(raw) = target_raw
-            && let Ok(addr) = Address::from_str(&raw)
-        {
-            self.notify_turn_queued_for_agent(&addr).await;
-        } else {
-            self.notify_turn_queued();
         }
     }
 

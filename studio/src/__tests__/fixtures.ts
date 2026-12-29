@@ -1,5 +1,4 @@
 import type {
-  AgentSpawnRequest,
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
@@ -1013,25 +1012,36 @@ export const INITIAL_INVITATIONS: ThreadInvitation[] = [
   },
 ];
 
-export const INITIAL_SPAWN_REQUESTS: AgentSpawnRequest[] = [
+export const INITIAL_SPAWN_HOLDS: ExecutionGateHold[] = [
   {
-    id: 'spawn-req-42-01',
-    siteId: 'laptop',
+    id: 'hold-spawn-42-01',
+    wakeId: 'wake-spawn-42-01',
+    homeSite: 'laptop',
     threadId: 'th-42',
-    triggeredBySeq: 3,
+    triggerPostSeq: 3,
+    targetMembershipId: '',
+    targetAddress: 'rtl-reviewer@laptop~b4a50aba-f266-4397-8cb5-1ff366366405',
     requesterAddress: 'codex-5.3@laptop',
-    workerAddress: 'codex-runner@laptop',
-    targetSite: 'laptop',
-    harness: 'codex',
-    model: 'gpt-5.3-codex',
-    reasoningEffort: 'high',
-    sandboxMode: 'workspace-write',
-    requestedName: 'rtl-reviewer',
+    authorizedInputHash: 'spawn-hash-42-01',
+    permissionCeiling: 'workspace-write',
+    payloadPreview: '请复核补丁并通知 @bob@laptop 查看覆盖率报告。',
+    attachmentPaths: [],
+    revision: 0,
     reason: '需要专用审查智能体复核 AXI4-Lite 反压补丁并跑通 Verilator 覆盖率',
-    initialPrompt: '请复核补丁并通知 @bob@laptop 查看覆盖率报告。',
     status: 'pending',
     createdAt: '2026-12-25T09:15:00Z',
-    updatedAt: '2026-12-25T09:15:00Z',
+    resourceKind: 'spawn',
+    reservationId: 'res-42-01',
+    spawnConfig: {
+      workerAddress: 'codex-runner@laptop',
+      harness: 'codex',
+      targetSite: 'laptop',
+      model: 'gpt-5.3-codex',
+      reasoningEffort: 'high',
+      sandboxMode: 'workspace-write',
+      requestedName: 'rtl-reviewer',
+      reason: '需要专用审查智能体复核 AXI4-Lite 反压补丁并跑通 Verilator 覆盖率',
+    },
   },
 ];
 

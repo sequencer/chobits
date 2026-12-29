@@ -19,7 +19,7 @@ use chrono::{
 use reqwest::header::{ETAG, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Row, SqliteConnection};
+use sqlx::Row;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -1276,60 +1276,6 @@ fn compute_next_run_at_ms(
 impl FederationEngine {
     pub fn notify_cronjobs(&self) {
         self.cronjob_notify.notify_one();
-    }
-
-    pub(crate) async fn recover_cronjobs_on_startup_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        now: DateTime<Utc>,
-    ) -> FedResult<()> {
-        sqlx::query(
-            "UPDATE cronjobs
-             SET running = 0, running_since = NULL
-             WHERE site_id = $1 AND running <> 0",
-        )
-        .bind(self.site_id())
-        .execute(&mut *tx)
-        .await?;
-
-        let rows = sqlx::query(
-            "SELECT id, trigger_kind, cron_expr, timezone, interval_secs, next_run_at
-             FROM cronjobs
-             WHERE site_id = $1 AND enabled = 1",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let now_ms = dt_to_ms(now);
-        for row in rows {
-            let id: String = row.get(0);
-            let trigger_kind: String = row.get(1);
-            let cron_expr: String = row.get(2);
-            let timezone: String = row.get(3);
-            let interval_secs: i64 = row.get(4);
-            let next_run_at: Option<i64> = row.get(5);
-            if next_run_at.is_none() || next_run_at.is_some_and(|t| t < now_ms - 60_000) {
-                if let Ok(Some(next_ms)) = compute_next_run_at_ms(
-                    true,
-                    &trigger_kind,
-                    &cron_expr,
-                    &timezone,
-                    interval_secs,
-                    now,
-                ) {
-                    sqlx::query(
-                        "UPDATE cronjobs SET next_run_at = $2 WHERE site_id = $1 AND id = $3",
-                    )
-                    .bind(self.site_id())
-                    .bind(next_ms)
-                    .bind(&id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(crate) async fn next_cronjob_due_ms(&self) -> FedResult<Option<i64>> {
@@ -2833,6 +2779,20 @@ impl FederationEngine {
                     }
                     return Ok(row.get(0));
                 }
+                if let Some(addr) = sqlx::query_scalar::<_, String>(
+                    "SELECT address FROM thread_agent_reservations
+                     WHERE site_id = $1 AND lower(target_site) = lower($1)
+                       AND agent_id = $2
+                       AND status IN ('reserved', 'pending_approval', 'provisioning')
+                     LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(id)
+                .fetch_optional(self.db.pool())
+                .await?
+                {
+                    return Ok(addr);
+                }
             }
         }
         let short_name = trimmed.split('@').next().unwrap_or(trimmed);
@@ -2852,6 +2812,21 @@ impl FederationEngine {
                 )));
             }
             return Ok(row.get(0));
+        }
+        // Accept active local unmaterialized reservations without forcing premature materialization.
+        if let Some(addr) = sqlx::query_scalar::<_, String>(
+            "SELECT address FROM thread_agent_reservations
+             WHERE site_id = $1 AND lower(target_site) = lower($1)
+               AND LOWER(name) = LOWER($2)
+               AND status IN ('reserved', 'pending_approval', 'provisioning')
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(short_name)
+        .fetch_optional(self.db.pool())
+        .await?
+        {
+            return Ok(addr);
         }
         Err(FedError::NotFound(format!(
             "Active local agent '{raw_agent}' not found"

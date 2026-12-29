@@ -5,11 +5,11 @@ import {
   INITIAL_APPROVAL_HISTORY, INITIAL_EXECUTION_GATE_POLICY, INITIAL_EXECUTION_HOLDS,
   INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_IDENTITIES,
   INITIAL_INVITATIONS, INITIAL_PROJECTS, INITIAL_RESOURCE_SHARES,
-  INITIAL_SITES, INITIAL_SPAWN_REQUESTS, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
+  INITIAL_SITES, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
   INITIAL_WIKI_BY_PROJECT, INITIAL_WORKER_RESOURCES, REMOTE_JOINED_THREAD_SEED,
 } from '../__tests__/fixtures';
 import type {
-  AgentSpawnRequest, ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
+  ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
   Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretLease, SiteInfo, StudioTeam, Thread,
   ThreadInvitation, ThreadPlan, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
   WorkerResource, WorkspaceFile, WorkspaceGitRepo,
@@ -40,7 +40,6 @@ export interface DemoWorldState {
   wikiByProject: Record<string, ProjectWikiPage[]>;
   executionHolds: ExecutionGateHold[];
   invitations?: ThreadInvitation[];
-  spawnRequests?: AgentSpawnRequest[];
   executionGatePolicy: ExecutionGatePolicy;
   userPinnedByViewer: Record<string, string[]>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
@@ -283,7 +282,7 @@ export function createInitialDemoWorldState(): DemoWorldState {
     cronjobs: [], cronjobRunsByJob: {}, secrets: [], secretLeasesBySecret: {}, secretAccessesBySecret: {},
     projects: INITIAL_PROJECTS, threads: [...enrichSeedThreads(structuredClone(INITIAL_THREADS), identities), structuredClone(REMOTE_JOINED_THREAD_SEED)],
     wikiByProject: INITIAL_WIKI_BY_PROJECT, executionHolds: INITIAL_EXECUTION_HOLDS, invitations: INITIAL_INVITATIONS,
-    spawnRequests: INITIAL_SPAWN_REQUESTS, executionGatePolicy: INITIAL_EXECUTION_GATE_POLICY,
+    executionGatePolicy: INITIAL_EXECUTION_GATE_POLICY,
     userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
     resourceShares: INITIAL_RESOURCE_SHARES, approvalHistory: INITIAL_APPROVAL_HISTORY,
     preferencesByViewer: { 'alice@laptop': { ...DEFAULT_PREFS } },
@@ -312,7 +311,7 @@ export function buildBootstrapForWorld(
     sites: state.sites, identities: state.identities, workerResources: state.workerResources,
     workerAccounts: state.workerAccounts.map((s) => computeAccountSlotForViewer(s, viewer, teams, isSiteAdmin)),
     teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,
-    executionHolds: state.executionHolds, invitations: state.invitations ?? [], spawnRequests: state.spawnRequests ?? [], executionGatePolicy: state.executionGatePolicy,
+    executionHolds: state.executionHolds, invitations: state.invitations ?? [], executionGatePolicy: state.executionGatePolicy,
     userPinnedThreads: state.userPinnedByViewer[viewer] ?? [], userPinnedByViewer: state.userPinnedByViewer,
     userThreadDrafts: state.userThreadDraftsByViewer[viewer] ?? [], userThreadDraftsByViewer: state.userThreadDraftsByViewer,
     resourceShares: state.resourceShares, approvalHistory: state.approvalHistory,

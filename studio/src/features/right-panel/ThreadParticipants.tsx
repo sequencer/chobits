@@ -21,7 +21,7 @@ import { normalizeTriggerPolicy, type Identity, type ParticipantSubscription, ty
 import { ThreadActionModal } from '../modals/ThreadActionModal';
 
 const STATUS_KIND: Record<Identity['status'], RunIndicatorKind> = {
-  busy: 'in-progress', online: 'succeeded', idle: 'normal', offline: 'not-started', archived: 'not-started',
+  busy: 'in-progress', online: 'succeeded', idle: 'normal', offline: 'not-started', archived: 'not-started', reserved: 'not-started',
 };
 
 function RoleSelect({ id, value, disabled, onChange }: {

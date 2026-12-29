@@ -66,17 +66,6 @@ pub fn is_share_policy_currently_active(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutboundResourceDecision {
-    Allowed {
-        sponsor: Option<Address>,
-    },
-    NeedsApproval {
-        owners: Vec<Address>,
-        reason: String,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceShareRecord {
@@ -1061,105 +1050,6 @@ impl FederationEngine {
         Ok(true)
     }
 
-    /// Check whether an active standing sponsor share exists for `(resource, grantor, grantee)` at `now`.
-    pub(crate) async fn has_active_sponsor_share_tx(
-        &self,
-        conn: &mut SqliteConnection,
-        resource: &Address,
-        grantor: &Address,
-        grantee: &Address,
-        now: DateTime<Utc>,
-    ) -> FedResult<bool> {
-        if grantor.site != self.site_id() || grantee.site != self.site_id() {
-            return Ok(false);
-        }
-        let rows = sqlx::query(
-            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM resource_shares
-             WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *conn)
-        .await?;
-
-        for row in rows {
-            let row_res = Address::from_str(row.get::<&str, _>(0))?;
-            let row_grantor = Address::from_str(row.get::<&str, _>(1))?;
-            let row_grantee = Address::from_str(row.get::<&str, _>(2))?;
-            if !same_account_id(&row_res, resource)
-                || !same_account_id(&row_grantor, grantor)
-                || !same_account_id(&row_grantee, grantee)
-            {
-                continue;
-            }
-            let policy: String = row.get(3);
-            let expires_at: Option<String> = row.get(4);
-            if self
-                .is_share_row_active_tx(
-                    conn,
-                    &row_res,
-                    &row_grantor,
-                    &row_grantee,
-                    &policy,
-                    expires_at.as_deref(),
-                    now,
-                )
-                .await?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Check whether an active target-site local Execution Gate hold-bypass share exists for
-    /// `(resource, grantee)` at `now` (§3.3).
-    pub(crate) async fn has_active_local_gate_share_tx(
-        &self,
-        conn: &mut SqliteConnection,
-        resource: &Address,
-        grantee: &Address,
-        now: DateTime<Utc>,
-    ) -> FedResult<bool> {
-        if resource.site != self.site_id() || grantee.site != self.site_id() {
-            return Ok(false);
-        }
-        let rows = sqlx::query(
-            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM resource_shares
-             WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *conn)
-        .await?;
-
-        for row in rows {
-            let row_res = Address::from_str(row.get::<&str, _>(0))?;
-            let row_grantor = Address::from_str(row.get::<&str, _>(1))?;
-            let row_grantee = Address::from_str(row.get::<&str, _>(2))?;
-            if !same_account_id(&row_res, resource) || !same_account_id(&row_grantee, grantee) {
-                continue;
-            }
-            let policy: String = row.get(3);
-            let expires_at: Option<String> = row.get(4);
-            if self
-                .is_share_row_active_tx(
-                    conn,
-                    &row_res,
-                    &row_grantor,
-                    &row_grantee,
-                    &policy,
-                    expires_at.as_deref(),
-                    now,
-                )
-                .await?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Resolve a same-site 1-hop resource share sponsor for an outbound call from `caller` to `resource`.
     pub async fn resolve_outbound_sponsor(
         &self,
@@ -1219,77 +1109,6 @@ impl FederationEngine {
             }
         }
         Ok(None)
-    }
-
-    pub(crate) async fn evaluate_outbound_resource_access_tx(
-        &self,
-        conn: &mut SqliteConnection,
-        caller: &Address,
-        resource: &Address,
-    ) -> FedResult<OutboundResourceDecision> {
-        let owners = self.resolve_local_resource_owners_tx(conn, resource).await?;
-        let acl = self.load_effective_resource_acl_tx(conn, resource).await?;
-
-        let directly_allowed = match &acl {
-            Some(rule) => {
-                if rule.access_mode == "local"
-                    && (caller.site != self.site_id() || resource.site != self.site_id())
-                {
-                    false
-                } else if address_matches_any(caller, &rule.allow)
-                    || address_matches_any(caller, &rule.approvers)
-                {
-                    true
-                } else if address_matches_any(caller, &rule.hold) {
-                    false
-                } else {
-                    rule.unmatched_action == "allow" && owners.is_empty()
-                }
-            }
-            None => {
-                owners.is_empty() || owners.iter().any(|o| same_account_id(o, caller))
-            }
-        };
-
-        if directly_allowed {
-            return Ok(OutboundResourceDecision::Allowed { sponsor: None });
-        }
-
-        if let Some(sponsor) = self
-            .resolve_outbound_sponsor_tx(conn, caller, resource)
-            .await?
-        {
-            return Ok(OutboundResourceDecision::Allowed {
-                sponsor: Some(sponsor),
-            });
-        }
-
-        let effective_owners = if owners.is_empty() {
-            sqlx::query_scalar::<_, String>(
-                "SELECT address FROM users
-                 WHERE site_id = $1 AND archived = 0 AND is_admin = 1",
-            )
-            .bind(self.site_id())
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .filter_map(|s| Address::from_str(&s).ok())
-            .collect()
-        } else {
-            owners
-        };
-
-        if effective_owners.is_empty() {
-            return Ok(OutboundResourceDecision::Allowed { sponsor: None });
-        }
-
-        Ok(OutboundResourceDecision::NeedsApproval {
-            owners: effective_owners,
-            reason: format!(
-                "{} requests permission to use resource {}",
-                caller, resource
-            ),
-        })
     }
 
     #[allow(dead_code)]

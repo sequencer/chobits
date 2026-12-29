@@ -9,21 +9,20 @@ import { ThreadHeader } from '../features/thread/ThreadHeader';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
 import { ThreadTimeline } from '../features/thread/ThreadTimeline';
 import { ExecutionGateHoldCard } from '../features/thread/ExecutionGateHoldCard';
-import { AgentSpawnRequestCard } from '../features/thread/AgentSpawnRequestCard';
 import { parseChobitsThreadUri, resolveThreadFromRef } from '../lib/studioRouter';
 import {
   buildThreadStreamData,
   isValidFuseReplyChain,
   resolveLatestAgreementSeq,
 } from '../lib/threadStream';
-import type { AgentSpawnRequest, ExecutionGateHold, Thread, ThreadPostItem, WorkerResource } from '../types/models';
+import type { ExecutionGateHold, Thread, ThreadPostItem, WorkerResource } from '../types/models';
 import {
   INITIAL_EXECUTION_HOLDS,
   INITIAL_IDENTITIES,
   INITIAL_INVITATIONS,
   INITIAL_PROJECTS,
   INITIAL_SITES,
-  INITIAL_SPAWN_REQUESTS,
+  INITIAL_SPAWN_HOLDS,
   INITIAL_THREADS,
   INITIAL_WORKER_RESOURCES,
   REMOTE_JOINED_THREAD_SEED,
@@ -38,9 +37,8 @@ const V3_BOOTSTRAP = {
   workerResources: INITIAL_WORKER_RESOURCES,
   projects: INITIAL_PROJECTS,
   threads: [...INITIAL_THREADS, REMOTE_JOINED_THREAD_SEED],
-  executionHolds: INITIAL_EXECUTION_HOLDS,
+  executionHolds: [...INITIAL_EXECUTION_HOLDS, ...INITIAL_SPAWN_HOLDS],
   invitations: INITIAL_INVITATIONS,
-  spawnRequests: INITIAL_SPAWN_REQUESTS,
 };
 
 const wrap = (node: React.ReactNode, bootstrap: typeof V3_BOOTSTRAP = V3_BOOTSTRAP) =>
@@ -134,39 +132,34 @@ describe('Chobits v3 Studio features', () => {
     expect(isValidFuseReplyChain([3], stream.postsBySeq).valid).toBe(false);
   });
 
-  it('warns about @mentions in AgentSpawnRequestCard, disables approval when offline/loading, and renders provisioning/failed states', () => {
+  it('renders unified spawn ExecutionGateHoldCard with cross-site disclosure warning and offline/loading approval guard', () => {
     const offlineWorker: WorkerResource = {
       ...INITIAL_WORKER_RESOURCES[0]!,
-      address: 'codex-offline@laptop',
+      address: 'codex-offline@site-b',
+      site: 'site-b',
       status: 'offline',
       modelsLoading: true,
     };
-    const pendingReq: AgentSpawnRequest = {
-      ...INITIAL_SPAWN_REQUESTS[0]!,
-      id: 'spawn-warn-1',
-      workerAddress: offlineWorker.address,
-      initialPrompt: 'Please coordinate with @bob@laptop on this patch.',
+    const spawnHold: ExecutionGateHold = {
+      ...INITIAL_SPAWN_HOLDS[0]!,
+      id: 'hold-spawn-cross-1',
+      homeSite: 'laptop',
+      spawnConfig: {
+        ...INITIAL_SPAWN_HOLDS[0]!.spawnConfig!,
+        workerAddress: offlineWorker.address,
+        targetSite: 'site-b',
+      },
       status: 'pending',
     };
     const pendingHtml = wrap(
-      <AgentSpawnRequestCard request={pendingReq} canDecide variant="thread" />,
+      <ExecutionGateHoldCard hold={spawnHold} canDecide variant="thread" />,
       { ...V3_BOOTSTRAP, workerResources: [offlineWorker] },
     );
-    expect(pendingHtml).toContain('初始提示词包含 @提及');
-    expect(pendingHtml).toContain('@bob@laptop');
+    expect(pendingHtml).toContain('data-execution-hold-id="hold-spawn-cross-1"');
+    expect(pendingHtml).toContain('spawn');
+    expect(pendingHtml).toContain('Cross-site disclosure: releasing sends this thread to site-b');
     expect(pendingHtml).toContain('目标 Worker 当前离线');
     expect(pendingHtml).toContain('disabled=""');
-
-    const failedReq: AgentSpawnRequest = {
-      ...pendingReq,
-      id: 'spawn-failed-1',
-      status: 'failed',
-      decisionNote: 'Worker policy rejected full-access',
-      initialPostSeq: 12,
-    };
-    const failedHtml = wrap(<AgentSpawnRequestCard request={failedReq} canDecide variant="thread" />);
-    expect(failedHtml).toContain('status-failed');
-    expect(failedHtml).toContain('创建失败');
   });
 
   it('parses chobits-thread:// URIs and never resolves remote threads by bare #iid', () => {

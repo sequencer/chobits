@@ -3,7 +3,7 @@ import '../../lib/carbonSetup';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it } from 'vitest';
-import { INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_SPAWN_REQUESTS, INITIAL_THREADS } from '../../__tests__/fixtures';
+import { INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_SPAWN_HOLDS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import { useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
@@ -139,8 +139,8 @@ it('scopes attention to decisions and mentions for the viewer, links to posts an
         <I18nProvider>
           <StudioProvider initialBootstrap={{
             viewer: base.starter, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS,
-            threads: [first, running, mention, other], spawnRequests: INITIAL_SPAWN_REQUESTS,
-            executionHolds: [hold, { ...hold, id: 'other-hold', threadId: running.id, approvers: ['bob@laptop'], payloadPreview: 'Only Bob' }],
+            threads: [first, running, mention, other],
+            executionHolds: [hold, ...INITIAL_SPAWN_HOLDS, { ...hold, id: 'other-hold', threadId: running.id, approvers: ['bob@laptop'], payloadPreview: 'Only Bob' }],
           }}>
             <Workspace />
           </StudioProvider>
