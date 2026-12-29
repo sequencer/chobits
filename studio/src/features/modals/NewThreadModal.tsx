@@ -138,14 +138,29 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     if (lastAgentRename) setPrompt((p) => replaceAgentMentionHandles(p, lastAgentRename.fromAddress, lastAgentRename.toAddress));
   }, [lastAgentRename]);
 
+  const deleteEmptySavedDraftAndClose = useCallback(async (draftId: string) => {
+    setDraftActionBusy(true);
+    setSubmitError(null);
+    const res = await actions.deleteThreadDraft(draftId);
+    setDraftActionBusy(false);
+    if (res.error) {
+      setSubmitError(res.error);
+      return;
+    }
+    actions.closeNewThreadModal();
+  }, [actions]);
+
   const requestExit = useCallback((): boolean => {
-    if (submitting) return false;
+    if (submitting || draftActionBusy) return false;
     mentionWizard.closeReset(); slashWizard.closeReset();
     if (prompt.trim().length > 0) { setDraftError(null); setDraftConfirmOpen(true); return false; }
-    void actions.deleteThreadDraft(savedDraft?.id);
-    actions.closeNewThreadModal();
-    return true;
-  }, [actions, mentionWizard, prompt, savedDraft, slashWizard, submitting]);
+    if (!savedDraft?.id) {
+      actions.closeNewThreadModal();
+      return true;
+    }
+    void deleteEmptySavedDraftAndClose(savedDraft.id);
+    return false;
+  }, [actions, deleteEmptySavedDraftAndClose, draftActionBusy, mentionWizard, prompt, savedDraft, slashWizard, submitting]);
 
   const handleSelectAttachCopies = async (files: readonly File[] | FileList | null) => {
     const list = files ? Array.from(files) : [];
@@ -280,8 +295,8 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     <Theme theme={carbonTheme}>
       <ComposedModal
         open size="lg" isFullWidth className="cb-stacked-modal cb-nt-floating-modal" containerClassName="cb-nt-floating-container"
-        preventCloseOnClickOutside={blockingOverlay || attachingCopy || submitting}
-        onClose={() => (blockingOverlay || attachingCopy || submitting ? false : requestExit())} data-testid="new-thread-floating-modal"
+        preventCloseOnClickOutside={blockingOverlay || attachingCopy || submitting || draftActionBusy}
+        onClose={() => (blockingOverlay || attachingCopy || submitting || draftActionBusy ? false : requestExit())} data-testid="new-thread-floating-modal"
       >
         <ModalBody className="cb-nt-floating-body">
           {submitError && (
@@ -397,7 +412,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             options={[['', repository.baseRef], ...repository.branches.filter((b) => b !== repository.baseRef)
               .map((b): [string, string] => [b, b]), [':empty', git('empty')]]} />}
           <div className="cb-nt-actions-bar">
-            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy || submitting} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
+            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy || submitting || draftActionBusy} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
             <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
               {t('newThreadCreateBtn')}
             </Button>

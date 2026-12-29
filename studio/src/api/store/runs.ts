@@ -24,14 +24,41 @@ export function createRunActions({
       const v = read().viewer;
       const currentLoc = loc();
       const time = nowTime();
+      const existingRun = read().threadsById.get(threadId)?.items.find(
+        (item): item is ThreadRunItem => item.type === 'run' && item.runId === runId && item.status === 'running',
+      );
+      const prevPreview = existingRun?.streamPreview;
+      const optimisticPreview = tStore(currentLoc, 'evSteerPreview', { actor: formatMentionHandle(v), instruction: trimmed });
+      const optimisticEventId = `optimistic-steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const optimisticEvent = {
+        id: optimisticEventId,
+        time,
+        kind: 'response' as const,
+        label: 'steer_directive',
+        detail: `${formatMentionHandle(v)}: ${trimmed}`,
+      };
+      const revertOptimisticSteer = () => {
+        mapThread(threadId, (t) => ({
+          ...t,
+          items: t.items.map((item) => (
+            item.type === 'run' && item.runId === runId
+              ? {
+                  ...item,
+                  ...(item.streamPreview === optimisticPreview ? { streamPreview: prevPreview } : {}),
+                  events: item.events.filter((ev) => ev.id !== optimisticEventId),
+                }
+              : item
+          )),
+        }));
+      };
       mapThread(threadId, (t) => ({
         ...t,
         items: t.items.map((item) => (
           item.type === 'run' && item.runId === runId && item.status === 'running'
             ? {
                 ...item,
-                streamPreview: tStore(currentLoc, 'evSteerPreview', { actor: formatMentionHandle(v), instruction: trimmed }),
-                events: [...item.events, { time, kind: 'response', label: 'steer_directive', detail: `${formatMentionHandle(v)}: ${trimmed}` }],
+                streamPreview: optimisticPreview,
+                events: [...item.events, optimisticEvent],
               }
             : item
         )),
@@ -53,10 +80,14 @@ export function createRunActions({
             pseq = ownPosts.reduce((m, p) => Math.max(m, p.seq), 0) || undefined;
           }
         }
-        if (typeof pseq !== 'number') return {};
+        if (typeof pseq !== 'number') {
+          revertOptimisticSteer();
+          return { error: tStore(currentLoc, 'actionErrorFallback') };
+        }
         await api.apiSteerStudioRun(threadId, runId, trimmed, { postSeq: pseq });
         return {};
       } catch (err) {
+        revertOptimisticSteer();
         void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
         return { error: formatActionError(err) };
       }

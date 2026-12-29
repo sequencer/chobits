@@ -292,40 +292,38 @@ export const FileBrowser = memo(function FileBrowser({
     });
   }, [actions, canTalk, repoRoot, thread.id]);
 
-  const handleCreate = (parentAbs: string, name: string, isDir: boolean): boolean => {
+  const handleCreate = async (parentAbs: string, name: string, isDir: boolean): Promise<boolean> => {
     if (!isDir) { setCreating(undefined); return false; }
     const targetAbs = join(parentAbs, name);
     const relPath = canTalk ? relative(targetAbs, repoRoot) : undefined;
     if (!relPath) return false;
     setActionError(null);
-    setCreating(undefined);
-    void actions.createWorkspaceFolder(thread.id, relPath).then((res) => {
-      if (res.ok) {
-        setSelected(new Set([targetAbs]));
-        setFocused(targetAbs);
-      } else if (res.error) {
-        setActionError(res.error);
-      }
-    });
-    return true;
+    const res = await actions.createWorkspaceFolder(thread.id, relPath);
+    if (res.ok) {
+      setCreating(undefined);
+      setSelected(new Set([targetAbs]));
+      setFocused(targetAbs);
+      return true;
+    }
+    setActionError(res.error ?? t('workspaceActionErrorTitle'));
+    return false;
   };
 
-  const handleRename = (pathAbs: string, newName: string): boolean => {
+  const handleRename = async (pathAbs: string, newName: string): Promise<boolean> => {
     const targetAbs = join(parent(pathAbs), newName);
     const fromRel = canTalk ? relative(pathAbs, repoRoot) : undefined;
     const toRel = canTalk ? relative(targetAbs, repoRoot) : undefined;
     if (!fromRel || !toRel) return false;
     setActionError(null);
-    setRenaming(undefined);
-    void actions.renameWorkspaceEntry(thread.id, fromRel, toRel).then((res) => {
-      if (res.ok) {
-        setSelected(new Set([targetAbs]));
-        setFocused(targetAbs);
-      } else if (res.error) {
-        setActionError(res.error);
-      }
-    });
-    return true;
+    const res = await actions.renameWorkspaceEntry(thread.id, fromRel, toRel);
+    if (res.ok) {
+      setRenaming(undefined);
+      setSelected(new Set([targetAbs]));
+      setFocused(targetAbs);
+      return true;
+    }
+    setActionError(res.error ?? t('workspaceActionErrorTitle'));
+    return false;
   };
 
   const handleDrop = (intoAbs: string, e: DragEvent) => {
@@ -336,15 +334,22 @@ export const FileBrowser = memo(function FileBrowser({
       try {
         const items = JSON.parse(raw) as string[];
         setActionError(null);
+        const moves: Promise<{ ok: boolean; error?: string }>[] = [];
         for (const p of items) {
           if (parent(p) === intoAbs || within(intoAbs, p)) continue;
           const fromRel = relative(p, repoRoot);
           const toRel = relative(join(intoAbs, basename(p)), repoRoot);
           if (fromRel && toRel) {
-            void actions.renameWorkspaceEntry(thread.id, fromRel, toRel).then((res) => {
-              if (!res.ok && res.error) setActionError(res.error);
-            });
+            moves.push(actions.renameWorkspaceEntry(thread.id, fromRel, toRel));
           }
+        }
+        if (moves.length > 0) {
+          void Promise.all(moves).then((results) => {
+            const errors = Array.from(
+              new Set(results.filter((r) => !r.ok && r.error).map((r) => r.error!)),
+            );
+            if (errors.length > 0) setActionError(errors.join(' · '));
+          });
         }
         if (intoAbs !== folder) setOpenFolders((prev) => new Set([...prev, intoAbs]));
       } catch { /* ignore invalid drag payload */ }

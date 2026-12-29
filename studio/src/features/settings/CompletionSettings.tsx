@@ -107,6 +107,7 @@ export function CompletionSettings({ viewer, admin }: { viewer: string; admin: b
   const handleNotice = useCallback((next?: 'saved' | 'failed', detail?: string) => {
     setNotice(next);
     setErrorDetail(next === 'failed' ? detail : undefined);
+    if (next === 'saved') setLoadError(null);
   }, []);
   if (current === undefined || (!admin && !current)) return null;
   return (

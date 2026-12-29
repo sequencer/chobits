@@ -126,8 +126,8 @@ export interface FileTreeProps {
   onChoose: (path: string, how: Choosing) => void; onClear: () => void; onSelectAll: () => void;
   onFocus: (path: string) => void; onToggle: (path: string, open: boolean) => void;
   onOpen: (row: EntryRow, how: { preview: boolean }) => void; onStartRename: (path: string) => void;
-  onRename: (path: string, name: string) => boolean; onRenameDone: () => void;
-  onCreate: (parent: string, name: string, folder: boolean) => boolean; onCreateDone: () => void;
+  onRename: (path: string, name: string) => boolean | Promise<boolean>; onRenameDone: () => void;
+  onCreate: (parent: string, name: string, folder: boolean) => boolean | Promise<boolean>; onCreateDone: () => void;
   onDelete: (paths: string[]) => void; onDragPaths: (paths: string[] | undefined) => void;
   onDropTarget: (folder: string | undefined) => void; onDrop: (folder: string, event: DragEvent) => void;
   empty: ReactNode;
@@ -358,11 +358,13 @@ export const FileTree = memo(function FileTree(p: FileTreeProps) {
 });
 
 function NameInput({ depth, icon, label, initial, stem = false, onDone, onCancel }: {
-  depth: number; icon: string; label: string; initial: string; stem?: boolean; onDone: (name: string) => boolean; onCancel: () => void;
+  depth: number; icon: string; label: string; initial: string; stem?: boolean; onDone: (name: string) => boolean | Promise<boolean>; onCancel: () => void;
 }) {
   const [name, setName] = useState(initial);
+  const [submitting, setSubmitting] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const busy = useRef(false);
+  const skipBlurSubmitRef = useRef(false);
 
   useLayoutEffect(() => {
     const input = field.current;
@@ -372,12 +374,21 @@ function NameInput({ depth, icon, label, initial, stem = false, onDone, onCancel
     input.setSelectionRange(0, stem && dot > 0 ? dot : initial.length);
   }, [initial, stem]);
 
-  const finish = () => {
+  const finish = async (fromBlur: boolean) => {
     if (busy.current) return;
+    if (fromBlur && skipBlurSubmitRef.current) return;
     busy.current = true;
-    const taken = onDone(name.trim());
-    busy.current = false;
-    if (!taken) field.current?.focus();
+    setSubmitting(true);
+    try {
+      const taken = await onDone(name.trim());
+      if (!taken) {
+        skipBlurSubmitRef.current = true;
+        window.requestAnimationFrame(() => field.current?.focus());
+      }
+    } finally {
+      busy.current = false;
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -385,10 +396,14 @@ function NameInput({ depth, icon, label, initial, stem = false, onDone, onCancel
       <span className="cb-file-tree-twisty" aria-hidden="true" />
       <img className="cb-file-tree-icon" src={icon} alt="" />
       <input
-        ref={field} className="cb-file-tree-input" aria-label={label} value={name}
-        onChange={(e) => setName(e.target.value)}
-        onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); finish(); } else if (e.key === 'Escape') { e.preventDefault(); onCancel(); } }}
-        onBlur={finish} autoCapitalize="off" autoCorrect="off" spellCheck={false}
+        ref={field} className="cb-file-tree-input" aria-label={label} value={name} disabled={submitting}
+        onChange={(e) => { skipBlurSubmitRef.current = false; setName(e.target.value); }}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') { e.preventDefault(); void finish(false); }
+          else if (e.key === 'Escape' && !submitting) { e.preventDefault(); onCancel(); }
+        }}
+        onBlur={() => { void finish(true); }} autoCapitalize="off" autoCorrect="off" spellCheck={false}
       />
     </div>
   );

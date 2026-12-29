@@ -176,6 +176,51 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
   background: var(--cds-background);
   color: var(--cds-text-primary);
 }
+
+// iOS Home Screen PWA (standalone): 100dvh and visualViewport.height erroneously
+// reserve Safari's nonexistent URL bar space. Fill the full viewport (100vh / 100lvh
+// + top/bottom 0) unless the virtual keyboard or visual viewport pan is active.
+@media (display-mode: standalone) {
+  html, body, #root {
+    height: 100vh;
+    height: 100lvh;
+  }
+  .cb-shell-frame {
+    top: 0;
+    bottom: 0;
+    height: auto;
+  }
+  .cb-auth-screen {
+    min-height: 100vh;
+    min-height: 100lvh;
+  }
+}
+
+html[data-pwa-standalone='true'] {
+  --cb-vvh: 100vh;
+  --cb-vvh: 100lvh;
+
+  &, body, #root {
+    height: 100vh;
+    height: 100lvh;
+  }
+  .cb-shell-frame {
+    top: 0;
+    bottom: 0;
+    height: auto;
+  }
+  .cb-auth-screen {
+    min-height: 100vh;
+    min-height: 100lvh;
+  }
+}
+
+html[data-vv-keyboard='true'] .cb-shell-frame,
+html[data-vv-shifted='true'] .cb-shell-frame {
+  top: var(--cb-vv-top, 0px);
+  bottom: auto;
+  height: var(--cb-vvh, 100dvh);
+}
 .cb-auth-tile { width: 100%; max-width: 440px; padding: $spacing-06; }
 .cb-auth-boot { display: flex; flex-direction: column; align-items: center; gap: $spacing-05; text-align: center; }
 .cb-auth-heading { @include type.type-style('heading-03'); margin: 0; }
@@ -1079,8 +1124,8 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 
 .cb-action-toast {
   position: fixed;
-  top: calc(3rem + #{$spacing-04});
-  right: $spacing-05;
+  top: calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-04});
+  right: calc(#{$spacing-05} + env(safe-area-inset-right, 0px));
   z-index: 9500;
   display: flex;
   flex-direction: column;
@@ -1097,8 +1142,8 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 
 @media (max-width: 672px) {
   .cb-action-toast {
-    left: $spacing-04;
-    right: $spacing-04;
+    left: calc(#{$spacing-04} + env(safe-area-inset-left, 0px));
+    right: calc(#{$spacing-04} + env(safe-area-inset-right, 0px));
     max-width: none;
   }
 }

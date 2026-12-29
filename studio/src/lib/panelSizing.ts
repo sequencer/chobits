@@ -134,6 +134,7 @@ export interface VisualViewportInput {
   vvOffsetTop?: number;
   vvScale?: number;
   isEditableFocused: boolean;
+  isStandalone?: boolean;
 }
 
 export interface VisualViewportState {
@@ -142,6 +143,13 @@ export interface VisualViewportState {
   shifted: boolean;
   keyboardOpen: boolean;
   keyboardInset: number;
+  useDynamicHeight: boolean;
+}
+
+export function isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  return Boolean(nav?.standalone) || Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
 }
 
 export function isEditableElement(el: Element | null): boolean {
@@ -164,7 +172,8 @@ export function computeVisualViewportState(input: VisualViewportInput): VisualVi
   const rawInset = input.vvHeight != null ? Math.max(0, Math.round(input.innerHeight - input.vvHeight)) : 0;
   const keyboardOpen = scale <= 1.05 && rawInset >= 120 && (input.isEditableFocused || rawInset >= 150);
   const keyboardInset = keyboardOpen ? rawInset : 0;
-  return { height, offsetTop, shifted, keyboardOpen, keyboardInset };
+  const useDynamicHeight = !input.isStandalone || keyboardOpen || shifted;
+  return { height, offsetTop, shifted, keyboardOpen, keyboardInset, useDynamicHeight };
 }
 
 /**
@@ -178,12 +187,17 @@ export function useVisualViewportSync(): void {
     if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
     const root = document.documentElement;
     const vv = window.visualViewport;
+    const displayModeQuery = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(display-mode: standalone)')
+      : null;
     let rafId: number | null = null;
     let scrollResetRafId: number | null = null;
     let lastH = -1;
     let lastTop = -1;
     let lastKbInset = -1;
     let lastKeyboardOpen = false;
+    let lastStandalone: boolean | null = null;
+    let lastUseDynamicHeight: boolean | null = null;
 
     const scheduleScrollReset = () => {
       if (scrollResetRafId !== null) return;
@@ -197,6 +211,13 @@ export function useVisualViewportSync(): void {
 
     const apply = () => {
       rafId = null;
+      const standalone = isStandalonePwa();
+      if (standalone !== lastStandalone) {
+        lastStandalone = standalone;
+        if (standalone) root.setAttribute('data-pwa-standalone', 'true');
+        else root.removeAttribute('data-pwa-standalone');
+      }
+
       const isEditableFocused = isEditableElement(document.activeElement);
       const next = computeVisualViewportState({
         innerHeight: window.innerHeight,
@@ -204,12 +225,20 @@ export function useVisualViewportSync(): void {
         vvOffsetTop: vv?.offsetTop,
         vvScale: vv?.scale,
         isEditableFocused,
+        isStandalone: standalone,
       });
 
-      if (next.height !== lastH) {
-        lastH = next.height;
-        root.style.setProperty('--cb-vvh', `${next.height}px`);
+      if (next.useDynamicHeight) {
+        if (next.height !== lastH || lastUseDynamicHeight !== true) {
+          lastH = next.height;
+          root.style.setProperty('--cb-vvh', `${next.height}px`);
+        }
+      } else if (lastUseDynamicHeight !== false) {
+        lastH = -1;
+        root.style.removeProperty('--cb-vvh');
       }
+      lastUseDynamicHeight = next.useDynamicHeight;
+
       if (next.offsetTop !== lastTop) {
         lastTop = next.offsetTop;
         root.style.setProperty('--cb-vv-top', `${next.offsetTop}px`);
@@ -245,6 +274,9 @@ export function useVisualViewportSync(): void {
 
     apply();
     window.addEventListener('resize', schedule, { passive: true });
+    window.addEventListener('orientationchange', schedule, { passive: true });
+    window.addEventListener('pageshow', schedule, { passive: true });
+    displayModeQuery?.addEventListener?.('change', schedule);
     vv?.addEventListener('resize', schedule, { passive: true });
     vv?.addEventListener('scroll', schedule, { passive: true });
     document.addEventListener('focusin', schedule, { passive: true });
@@ -253,6 +285,9 @@ export function useVisualViewportSync(): void {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (scrollResetRafId !== null) window.cancelAnimationFrame(scrollResetRafId);
       window.removeEventListener('resize', schedule);
+      window.removeEventListener('orientationchange', schedule);
+      window.removeEventListener('pageshow', schedule);
+      displayModeQuery?.removeEventListener?.('change', schedule);
       vv?.removeEventListener('resize', schedule);
       vv?.removeEventListener('scroll', schedule);
       document.removeEventListener('focusin', schedule);
@@ -262,6 +297,7 @@ export function useVisualViewportSync(): void {
       root.style.removeProperty('--cb-vv-kb-inset');
       root.removeAttribute('data-vv-shifted');
       root.removeAttribute('data-vv-keyboard');
+      root.removeAttribute('data-pwa-standalone');
     };
   }, []);
 }

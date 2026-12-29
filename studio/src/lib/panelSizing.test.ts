@@ -110,17 +110,17 @@ describe('panelSizing helpers', () => {
     // Normal viewport
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 844, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false }),
-    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0 });
+    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
 
     // Address-bar resize (~70px inset) is not a keyboard
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 774, vvOffsetTop: 0, vvScale: 1, isEditableFocused: true }),
-    ).toEqual({ height: 774, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0 });
+    ).toEqual({ height: 774, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
 
     // iOS keyboard open with focused input (~300px inset + viewport pan)
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 544, vvOffsetTop: 120, vvScale: 1, isEditableFocused: true }),
-    ).toEqual({ height: 544, offsetTop: 120, shifted: true, keyboardOpen: true, keyboardInset: 300 });
+    ).toEqual({ height: 544, offsetTop: 120, shifted: true, keyboardOpen: true, keyboardInset: 300, useDynamicHeight: true });
 
     // Moderate 130px inset opens keyboard only when an editable control is focused
     expect(
@@ -133,11 +133,26 @@ describe('panelSizing helpers', () => {
     // Pinch-zoom should never be mistaken for a virtual keyboard
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 500, vvOffsetTop: 40, vvScale: 1.5, isEditableFocused: true }),
-    ).toEqual({ height: 500, offsetTop: 40, shifted: true, keyboardOpen: false, keyboardInset: 0 });
+    ).toEqual({ height: 500, offsetTop: 40, shifted: true, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
 
     // Keyboard dismissed
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 844, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false }),
-    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0 });
+    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
+
+    // iOS standalone PWA: ignore bogus URL-bar inset when keyboard is closed and viewport is unshifted
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 780, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false, isStandalone: true }),
+    ).toEqual({ height: 780, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: false });
+
+    // iOS standalone PWA: re-enable dynamic visual viewport height while keyboard is open
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 520, vvOffsetTop: 0, vvScale: 1, isEditableFocused: true, isStandalone: true }),
+    ).toEqual({ height: 520, offsetTop: 0, shifted: false, keyboardOpen: true, keyboardInset: 324, useDynamicHeight: true });
+
+    // iOS standalone PWA: re-enable dynamic visual viewport height when viewport is panned
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 780, vvOffsetTop: 24, vvScale: 1, isEditableFocused: false, isStandalone: true }),
+    ).toEqual({ height: 780, offsetTop: 24, shifted: true, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
   });
 });
