@@ -9,8 +9,11 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions,
+    SqliteSynchronous, SqliteTransactionManager,
+};
+use sqlx::{Connection, Sqlite, SqlitePool, Transaction, TransactionManager};
 use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
@@ -60,6 +63,34 @@ pub(crate) fn to_json(val: &impl Serialize) -> FedResult<String> {
     serde_json::to_string(val).map_err(|e| FedError::Internal(e.into()))
 }
 
+/// Roll back any uncommitted transaction left open when a connection returns to the pool.
+///
+/// In `sqlx-sqlite` 0.8, `Pool::begin_with("BEGIN IMMEDIATE")` has an `.await` point
+/// (`lock_handle()`) after `BEGIN IMMEDIATE` has already executed and incremented
+/// `transaction_depth`, before `Transaction` is constructed. Cancelling a task (e.g. a
+/// dropped HTTP/peer request) at that point skips `Transaction::drop`, returning a
+/// connection that still holds SQLite's WAL write lock.
+async fn rollback_leaked_sqlite_transaction(
+    conn: &mut SqliteConnection,
+) -> Result<bool, sqlx::Error> {
+    if SqliteTransactionManager::get_transaction_depth(conn) == 0 {
+        return Ok(true);
+    }
+    // Drain any asynchronous `start_rollback` already queued by a normal `Transaction::drop`
+    // on the connection's FIFO worker channel before inspecting depth again.
+    conn.ping().await?;
+    while SqliteTransactionManager::get_transaction_depth(conn) > 0 {
+        if let Err(err) = SqliteTransactionManager::rollback(conn).await {
+            tracing::warn!(
+                error = %err,
+                "Closing SQLite connection after failed rollback of leaked transaction"
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub async fn open_sqlite_pool(path_or_url: &str) -> Result<SqlitePool> {
     let trimmed = path_or_url.trim();
     if trimmed == ":memory:" || trimmed == "sqlite::memory:" {
@@ -69,6 +100,7 @@ pub async fn open_sqlite_pool(path_or_url: &str) -> Result<SqlitePool> {
             .busy_timeout(Duration::from_secs(10));
         return SqlitePoolOptions::new()
             .max_connections(1)
+            .after_release(|conn, _meta| Box::pin(rollback_leaked_sqlite_transaction(conn)))
             .connect_with(opts)
             .await
             .context("Opening in-memory SQLite database");
@@ -100,6 +132,7 @@ pub async fn open_sqlite_pool(path_or_url: &str) -> Result<SqlitePool> {
 
     SqlitePoolOptions::new()
         .max_connections(8)
+        .after_release(|conn, _meta| Box::pin(rollback_leaked_sqlite_transaction(conn)))
         .connect_with(opts)
         .await
         .with_context(|| format!("Opening SQLite database {}", path.display()))
@@ -666,5 +699,62 @@ mod tests {
         }
         db.pool().close().await;
         let _reopened = FedDb::open(url).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_begin_write_does_not_leak_sqlite_write_lock() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cancel_begin.db");
+        let url = db_path.to_str().unwrap();
+        let db = FedDb::open(url).await.unwrap();
+
+        let waker = Waker::noop();
+        for iter in 0..64 {
+            let max_polls = (iter % 4) + 1;
+            let mut fut = Box::pin(db.begin_write());
+            let mut acquired = None;
+            for _ in 0..max_polls {
+                let mut cx = Context::from_waker(waker);
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        acquired = Some(res.expect("begin_write should not hit leaked tx state"));
+                        break;
+                    }
+                    Poll::Pending => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            }
+            drop(fut);
+            if let Some(tx) = acquired {
+                tx.commit().await.unwrap();
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for i in 0..16 {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('cancel_test', $1)",
+                )
+                .bind(i.to_string())
+                .execute(db.pool())
+                .await
+                .expect("write after cancelled begin_write must not hit SQLITE_BUSY");
+            }
+            for _ in 0..8 {
+                let tx = db
+                    .begin_write()
+                    .await
+                    .expect("subsequent begin_write must not fail with InvalidSavePointStatement");
+                tx.commit().await.unwrap();
+            }
+        })
+        .await
+        .expect("writes and transactions after cancelled begin_write timed out");
+
+        db.pool().close().await;
     }
 }

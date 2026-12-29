@@ -288,6 +288,7 @@ mod linux_openat2 {
             newpath: *const std::ffi::c_char,
             flags: c_int,
         ) -> c_int;
+        fn geteuid() -> c_uint;
         fn getegid() -> c_uint;
         fn fchown(fd: c_int, owner: c_uint, group: c_uint) -> c_int;
         fn fchmod(fd: c_int, mode: c_uint) -> c_int;
@@ -307,12 +308,16 @@ mod linux_openat2 {
         ) -> isize;
     }
 
-    const DEFAULT_POSIX_ACL_RWX_RWX_NONE: [u8; 28] = [
+    pub(super) const DEFAULT_POSIX_ACL_RWX_RWX_NONE: [u8; 28] = [
         0x02, 0x00, 0x00, 0x00, // POSIX_ACL_XATTR_VERSION = 2
         0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ: rwx
         0x04, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_GROUP_OBJ: rwx
         0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER: ---
     ];
+
+    pub fn current_euid() -> u32 {
+        unsafe { geteuid() }
+    }
 
     pub fn current_egid() -> u32 {
         unsafe { getegid() }
@@ -334,7 +339,7 @@ mod linux_openat2 {
         Ok(())
     }
 
-    pub fn set_default_posix_acl_rwx_rwx_none(fd: RawFd) -> std::io::Result<()> {
+    pub fn try_set_default_posix_acl_rwx_rwx_none(fd: RawFd) -> std::io::Result<()> {
         let ret = unsafe {
             fsetxattr(
                 fd as c_int,
@@ -345,11 +350,7 @@ mod linux_openat2 {
             )
         };
         if ret < 0 {
-            let err = last_os_error();
-            if matches!(err.raw_os_error(), Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */)) {
-                return Ok(());
-            }
-            return Err(err);
+            return Err(last_os_error());
         }
         Ok(())
     }
@@ -746,6 +747,7 @@ pub(crate) fn prepare_published_workspace_permissions(
             return Ok(());
         }
         let root_gid = root_meta.gid();
+        let current_euid = linux_openat2::current_euid();
         let current_egid = linux_openat2::current_egid();
 
         let root_fd = linux_openat2::open_root_dir_nofollow(target_dir).map_err(|e| {
@@ -798,12 +800,28 @@ pub(crate) fn prepare_published_workspace_permissions(
                     )));
                 }
             }
-            linux_openat2::set_default_posix_acl_rwx_rwx_none(dir_raw_fd).map_err(|e| {
-                FedError::Internal(anyhow::anyhow!(
-                    "Setting workspace default POSIX ACL on '{}': {e}",
-                    target_dir.display()
-                ))
-            })?;
+            // In multi-account deployments (`root_gid != current_egid`), default POSIX ACLs are
+            // mandatory and `EPERM` must fail loudly. Only when `root_gid == current_egid` and the
+            // directory is owned by `current_euid` (single-group sandboxes with strict seccomp
+            // profiles that return `EPERM` for `fsetxattr`) may we skip the ACL write.
+            match linux_openat2::try_set_default_posix_acl_rwx_rwx_none(dir_raw_fd) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */)
+                    ) => {}
+                Err(err)
+                    if root_gid == current_egid
+                        && dir_meta.uid() == current_euid
+                        && err.raw_os_error() == Some(1 /* EPERM */) => {}
+                Err(err) => {
+                    return Err(FedError::Internal(anyhow::anyhow!(
+                        "Setting workspace default POSIX ACL on '{}': {err}",
+                        target_dir.display()
+                    )));
+                }
+            }
 
             let proc_dir = format!("/proc/self/fd/{dir_raw_fd}");
             let dir_iter = std::fs::read_dir(&proc_dir).map_err(|e| {
@@ -3521,10 +3539,29 @@ mod slug_tests {
         std::fs::create_dir(&setgid_probe).unwrap();
         let probe_fd = linux_openat2::open_root_dir_nofollow(&setgid_probe).unwrap();
         let expected_dir_mode = match linux_openat2::fchmod_mode(probe_fd.as_raw_fd(), 0o2770) {
-            Ok(()) => 0o2770,
+            Ok(()) => {
+                std::fs::symlink_metadata(&setgid_probe)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777
+            }
             Err(err) if err.raw_os_error() == Some(1 /* EPERM */) => 0o0770,
             Err(err) => panic!("unexpected setgid probe error: {err}"),
         };
+        let default_acl_supported =
+            match linux_openat2::try_set_default_posix_acl_rwx_rwx_none(probe_fd.as_raw_fd()) {
+                Ok(()) => true,
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */ | 1 /* EPERM */)
+                    ) =>
+                {
+                    false
+                }
+                Err(err) => panic!("unexpected default POSIX ACL probe error: {err}"),
+            };
 
         prepare_published_workspace_permissions(&shared_root, &stage_dir).unwrap();
 
@@ -3553,21 +3590,25 @@ mod slug_tests {
             0o600
         );
 
-        let stage_fd = linux_openat2::open_root_dir_nofollow(&stage_dir).unwrap();
-        match linux_openat2::get_default_posix_acl(stage_fd.as_raw_fd()) {
-            Ok(acl) => {
+        for dir_path in [&stage_dir, &nested_dir] {
+            let dir_fd = linux_openat2::open_root_dir_nofollow(dir_path).unwrap();
+            if default_acl_supported {
                 assert_eq!(
-                    acl,
-                    vec![
-                        0x02, 0x00, 0x00, 0x00,
-                        0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff,
-                        0x04, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff,
-                        0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-                    ]
+                    linux_openat2::get_default_posix_acl(dir_fd.as_raw_fd()).unwrap(),
+                    linux_openat2::DEFAULT_POSIX_ACL_RWX_RWX_NONE
                 );
+            } else {
+                match linux_openat2::get_default_posix_acl(dir_fd.as_raw_fd()) {
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */ | 61 /* ENODATA */)
+                        ) => {}
+                    other => panic!(
+                        "expected fgetxattr EOPNOTSUPP/ENOSYS/ENODATA when ACLs are unavailable, got {other:?}"
+                    ),
+                }
             }
-            Err(err) if matches!(err.raw_os_error(), Some(95 | 38)) => {}
-            Err(err) => panic!("unexpected fgetxattr error: {err}"),
         }
 
         // Private root (0700) -> stage stays 0700
