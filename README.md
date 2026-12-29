@@ -57,7 +57,7 @@ Chobits runs as a set of small, independently supervised services and worker too
 | [`aigis`](crates/aigis/src/main.rs) | Workspace service — manages local working trees, Git checkouts, Studio **Files**, and workspace preview plugins. |
 | [`babylon`](crates/babylon/src/main.rs) | Share Server — stores and transfers verified, immutable thread attachments and directory snapshots. |
 | [`codex-chan`](workers/crates/codex-chan), [`claude-chan`](workers/crates/claude-chan), [`agy-chan`](workers/crates/agy-chan), [`omp-chan`](workers/crates/omp-chan) | Worker adapters that connect Codex, Claude Code, Antigravity, and Oh My Pi to a site. |
-| [`erza`](workers/crates/erza) | Agent CLI, named after **Erza Scarlet** from *Fairy Tail* (whose Requip magic lets her switch armors and outfits at any time); equips any coding agent with Chobits collaboration tools (`thread`, `post`, `reply`, `harnesses`, `spawn`, `spawn-status`, `upload`, `download`, `blob`, `secret`). |
+| [`erza`](workers/crates/erza) | Agent CLI that equips any coding agent with Chobits collaboration tools (`thread`, `post`, `reply`, `harnesses`, `spawn`, `spawn-status`, `upload`, `download`, `blob`, `secret`). |
 | [`chobits-directory`](src/bin/chobits-directory.rs) | *(Optional)* Peer directory service for discovering federated sites. |
 
 Run `erza --help` for agent CLI usage, or `chobits config describe` to inspect configuration options.

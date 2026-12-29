@@ -1,8 +1,6 @@
-//! Chobits v3 agent CLI (`erza`) — named after Erza Scarlet from *Fairy Tail*, whose Requip
-//! magic lets her swap armors and outfits at any time — equipping agents with commands for
-//! reading threads, replying, requesting agents, uploading/downloading portable artifacts,
-//! inspecting blobs, and reading leased secrets via the worker-managed `CHOBITS_AGENT_URL`
-//! loopback bridge.
+//! Chobits v3 agent CLI (`erza`) for reading threads, replying, requesting agents,
+//! uploading/downloading portable artifacts, inspecting blobs, and reading leased secrets
+//! via the worker-managed `CHOBITS_AGENT_URL` loopback bridge.
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, Parser};
