@@ -540,6 +540,10 @@ impl WorkspaceService for LocalWorkspaceService {
                     )));
                 }
 
+                // Apply shared workspace group ownership, mode 2770, and default POSIX ACLs
+                // before atomic publication (leaves inode unchanged).
+                workspace_fs::prepare_published_workspace_permissions(&root, &stage_path)?;
+
                 // Atomically publish without replacing any destination entry (`RENAME_NOREPLACE`).
                 workspace_fs::rename_dir_noreplace(&root, &stage_name, &final_name)?;
 
@@ -783,7 +787,7 @@ impl WorkspaceService for LocalWorkspaceService {
             {
                 use std::os::unix::fs::PermissionsExt;
                 async_file
-                    .set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .set_permissions(std::fs::Permissions::from_mode(0o660))
                     .await
                     .map_err(|e| {
                         FedError::Internal(anyhow::anyhow!("Chmod workspace upload: {e}"))

@@ -263,6 +263,17 @@ pkgs.testers.runNixOSTest {
                 "listen_addr": "127.0.0.1:8789",
                 "trusted_ips": ["10.233.1.1"],
             },
+            "share": {
+                "listen_addr": "127.0.0.1:8791",
+                "internal_listen_addr": "127.0.0.1:18791",
+            },
+            "workspace": {
+                "listen_addr": "127.0.0.1:8790",
+                "internal_listen_addr": "127.0.0.1:18792",
+            },
+            "internal": {
+                "core_listen_addr": "127.0.0.1:18790",
+            },
         },
     }))
     site.succeed("systemctl restart chobits")
@@ -291,6 +302,17 @@ pkgs.testers.runNixOSTest {
         "site": {
             "id": "runtime.example.com",
             "worker_api": {"listen_addr": "127.0.0.1:18877"},
+            "share": {
+                "listen_addr": "127.0.0.1:8791",
+                "internal_listen_addr": "127.0.0.1:18791",
+            },
+            "workspace": {
+                "listen_addr": "127.0.0.1:8790",
+                "internal_listen_addr": "127.0.0.1:18792",
+            },
+            "internal": {
+                "core_listen_addr": "127.0.0.1:18790",
+            },
         },
     }))
     write(base + "/chobits.env", "CHOBITS_CONFIG_FILE=/etc/chobits/other.json\nCHOBITS_WORKER_TOKEN=dummy-env\n")

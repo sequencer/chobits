@@ -166,13 +166,6 @@ staging (`0700`, `chobits-workspace:chobits-workspace`) outside worker
 traversal. On Linux hosts that prefer `0700` trees, an optional persistent
 idmapped mount in the worker namespace may be used instead.
 
-**Multi-account limitation.** Aigis currently publishes scratch directories
-with their private staging permissions. Worker preflight also opens the
-root for reading, which a traversal-only group cannot do. Before deploying
-workers under a different account, verify that the worker can open a newly
-published tree and exchange files with Aigis while the root stays unlistable.
-The single-user development setup does not exercise this boundary.
-
 Configure OpenDAL only in `babylon.service`.
 The `site.blobs` settings select `fs` or `s3` (for example, Cloudflare R2 or
 Garage). Reserve `memory` for disposable tests. Before changing backends, pause

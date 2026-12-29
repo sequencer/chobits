@@ -1060,13 +1060,14 @@ pub fn resolve_turn_workspace(
         WorkerError::Preflight("workspace_id contains NUL byte".into())
     })?;
 
-    // Open root directory, then open <workspace_id> strictly beneath it without following symlinks.
-    let root_fd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    // Open root directory without requiring read/list permission (`0710` traverse-only
+    // workspaces roots on Linux), then open `<workspace_id>` strictly beneath it
+    // without following symlinks.
+    #[cfg(target_os = "linux")]
+    let root_open_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let root_open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let root_fd = unsafe { libc::open(root_c.as_ptr(), root_open_flags) };
     if root_fd < 0 {
         return Err(WorkerError::Preflight(format!(
             "Failed to open workspaces root '{}': {}",
@@ -1302,6 +1303,46 @@ mod tests {
         let sym_id = "22222222-3333-4444-9555-666666666666";
         std::os::unix::fs::symlink(&target, ws_root.join(sym_id)).unwrap();
         claimed.workspace_id = sym_id.into();
+        assert!(resolve_turn_workspace(&cfg, &claimed).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn turn_workspace_allows_traverse_only_root_and_rejects_symlink_or_missing() {
+        struct RestoreMode<'a>(&'a Path);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        let ws_id = "b243f03a-79a2-482b-8f88-93a5ecbfec81";
+        let ws_dir = ws_root.join(ws_id);
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target = dir.path().join("outside");
+        fs::create_dir_all(&target).unwrap();
+        let sym_id = "22222222-3333-4444-9555-666666666666";
+        std::os::unix::fs::symlink(&target, ws_root.join(sym_id)).unwrap();
+
+        let _restore = RestoreMode(&ws_root);
+        fs::set_permissions(&ws_root, fs::Permissions::from_mode(0o100)).unwrap();
+
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        cfg.workspaces_dir = Some(ws_root.to_string_lossy().into_owned());
+
+        let mut claimed = ClaimedTurn::default();
+        claimed.workspace_id = ws_id.into();
+        let resolved = resolve_turn_workspace(&cfg, &claimed).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&ws_dir).unwrap());
+
+        claimed.workspace_id = sym_id.into();
+        assert!(resolve_turn_workspace(&cfg, &claimed).is_err());
+
+        claimed.workspace_id = "11111111-2222-4333-8444-555555555555".into();
         assert!(resolve_turn_workspace(&cfg, &claimed).is_err());
     }
 
