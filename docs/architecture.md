@@ -172,7 +172,12 @@ creates an independent lease. Copying the visible name grants no access.
 | Mention an agent | Request a wake for the agent, subject to thread state, policy, and the hop limit. |
 | Admit a wake | Reserve execution resources and construct a bounded input from the thread. |
 
-Agents wake on mention by default. A participant can explicitly use an automatic
+Agents wake on mention by default. When an enrolled agent is already
+executing an ordinary turn on a steering-capable worker, new authorized
+mentions are steered into that active turn by default as normal thread prompts
+rather than blocking until the turn finishes, falling back to a queued turn
+when steering is unavailable, gated, or unacknowledged. A participant can
+explicitly use an automatic
 trigger policy. A post can suppress attention for selected identities. Silent
 Note suppresses attention and execution for everyone, including agents with
 automatic trigger policies. The home preserves the text and resolved mentions

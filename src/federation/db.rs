@@ -394,6 +394,35 @@ impl FedDb {
                 .execute(&mut *tx)
                 .await?;
         }
+
+        // `turn_steers` auto-steer metadata columns (ack-gated wake settlement + full InputSnapshot).
+        let steer_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('turn_steers')")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (col, ddl) in [
+            ("wake_id", "ALTER TABLE turn_steers ADD COLUMN wake_id TEXT"),
+            (
+                "input_snapshot_json",
+                "ALTER TABLE turn_steers ADD COLUMN input_snapshot_json TEXT",
+            ),
+            (
+                "context_cursor_after",
+                "ALTER TABLE turn_steers ADD COLUMN context_cursor_after INTEGER",
+            ),
+            (
+                "snapshot_revision",
+                "ALTER TABLE turn_steers ADD COLUMN snapshot_revision INTEGER",
+            ),
+            (
+                "hop_depth",
+                "ALTER TABLE turn_steers ADD COLUMN hop_depth INTEGER",
+            ),
+        ] {
+            if !steer_columns.iter().any(|name| name == col) {
+                sqlx::query(ddl).execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }

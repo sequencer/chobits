@@ -186,6 +186,7 @@ pub struct AttemptCheckpointer {
     config: WorkerConfig,
     client: Arc<dyn WorkerApi>,
     attempt_id: String,
+    claimed_turn: ClaimedTurn,
     claimed_binding: HarnessBinding,
     effective_permission: String,
     preserve_session: bool,
@@ -218,8 +219,9 @@ impl AttemptCheckpointer {
         Self {
             config,
             client,
-            attempt_id: claimed_turn.attempt_id,
-            claimed_binding: claimed_turn.harness_binding,
+            attempt_id: claimed_turn.attempt_id.clone(),
+            claimed_binding: claimed_turn.harness_binding.clone(),
+            claimed_turn,
             effective_permission,
             preserve_session,
             supports_per_attempt_abort,
@@ -1061,7 +1063,17 @@ impl AttemptCheckpointer {
                         cb(&leases);
                     }
                 }
-                let rewritten = crate::prompt::rewrite_secrets_for_cli(&s.instruction);
+                let rewritten = if let Some(ref snap) = s.input_snapshot {
+                    let mut steer_claimed = self.claimed_turn.clone();
+                    steer_claimed.input_snapshot = snap.clone();
+                    let cur_sid = st.pending_session_id.as_deref().unwrap_or(&st.session_id);
+                    if !cur_sid.trim().is_empty() {
+                        steer_claimed.harness_binding.session_id = cur_sid.to_owned();
+                    }
+                    crate::prompt::build_turn_prompt(&self.config.server_url, &steer_claimed)
+                } else {
+                    crate::prompt::rewrite_secrets_for_cli(&s.instruction)
+                };
                 self.controls.push(ControlEvent {
                     kind: ControlKind::Steer,
                     steer_seq: s.steer_seq,
@@ -2251,5 +2263,89 @@ mod tests {
         t.join().unwrap();
         assert!(elapsed < Duration::from_secs(2));
         assert_eq!(api.recorded().len(), 1);
+    }
+
+    #[test]
+    fn auto_steer_with_input_snapshot_renders_normal_turn_prompt() {
+        let cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        let base_claimed = make_claimed("att-auto-steer", "sess-existing");
+        let mut steer_snap = base_claimed.input_snapshot.clone();
+        steer_snap.from = "bob@site-a~11111111-1111-4111-8111-111111111111".to_owned();
+        steer_snap.payload.text = "@codex Please include this update too.".to_owned();
+        steer_snap.payload.metadata = serde_json::json!({
+            "thread_iid": 7,
+            "thread_title": "Auto steer thread",
+            "post_seq": 5,
+            "in_reply_to": 4,
+            "wake_mode": "thread_wake",
+            "permission": "workspace-write"
+        });
+        steer_snap.thread_context = vec![crate::types::ThreadContextPost {
+            seq: 4,
+            author: "bob@site-a~11111111-1111-4111-8111-111111111111".to_owned(),
+            in_reply_to: Some(1),
+            body: "Intermediate context post.".to_owned(),
+            fused_source_seqs: vec![],
+            attachments: vec![],
+            created_at: "2026-12-29T12:00:00Z".to_owned(),
+        }];
+        let mut expected_claimed = base_claimed.clone();
+        expected_claimed.input_snapshot = steer_snap.clone();
+        let expected_prompt = crate::prompt::build_turn_prompt(&cfg.server_url, &expected_claimed);
+
+        let api = MockApi::new();
+        let cp = AttemptCheckpointer::new(
+            cfg,
+            api,
+            base_claimed,
+            "workspace-write".into(),
+            false,
+            true,
+            None,
+            None,
+            CheckpointerOptions::default(),
+        );
+        let resp = CheckpointResponse {
+            attempt_id: "att-auto-steer".to_owned(),
+            last_checkpoint_seq: 1,
+            steers: vec![
+                TurnSteerDirective {
+                    steer_seq: 1,
+                    id: "s-auto".to_owned(),
+                    post_seq: 5,
+                    instruction: steer_snap.payload.text.clone(),
+                    requested_by: steer_snap.from.clone(),
+                    created_at: "2026-12-29T12:00:01Z".to_owned(),
+                    input_snapshot: Some(steer_snap),
+                },
+                TurnSteerDirective {
+                    steer_seq: 2,
+                    id: "s-manual".to_owned(),
+                    post_seq: 6,
+                    instruction: "Manual raw note".to_owned(),
+                    requested_by: "alice@site-a".to_owned(),
+                    created_at: "2026-12-29T12:00:02Z".to_owned(),
+                    input_snapshot: None,
+                },
+            ],
+            ..Default::default()
+        };
+        {
+            let mut st = lock_unpoisoned(&cp.state_mu);
+            cp.apply_ack_steers_locked(&mut st, &resp);
+        }
+        let ev1 = cp.poll_control(None).expect("expected auto-steer event");
+        assert_eq!(ev1.kind, ControlKind::Steer);
+        assert_eq!(ev1.steer_seq, 1);
+        assert_eq!(ev1.instruction, expected_prompt);
+        assert!(ev1.instruction.contains("<context>"));
+        assert!(ev1.instruction.contains("<thread_history"));
+        assert!(ev1.instruction.contains("Intermediate context post."));
+        assert!(ev1.instruction.contains("<message seq=\"5\""));
+
+        let ev2 = cp.poll_control(None).expect("expected manual steer event");
+        assert_eq!(ev2.kind, ControlKind::Steer);
+        assert_eq!(ev2.steer_seq, 2);
+        assert_eq!(ev2.instruction, "Manual raw note");
     }
 }

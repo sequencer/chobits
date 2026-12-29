@@ -1077,6 +1077,8 @@ pub struct TurnSteerDirective {
     pub instruction: String,
     pub requested_by: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot: Option<InputSnapshot>,
 }
 
 /// Worker checkpoint response (`worker-spec.md` §3.2).

@@ -657,6 +657,8 @@ pub struct TurnSteerDirective {
     pub requested_by: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot: Option<InputSnapshot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

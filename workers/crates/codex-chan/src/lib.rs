@@ -3695,6 +3695,7 @@ for line in sys.stdin:
                 instruction: "second".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "t".to_owned(),
+                input_snapshot: None,
             },
             chobits_core::TurnSteerDirective {
                 steer_seq: 1,
@@ -3703,6 +3704,7 @@ for line in sys.stdin:
                 instruction: "first".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "t".to_owned(),
+                input_snapshot: None,
             },
         ];
         let pool = Arc::new(WarmSessionPool::new_with_options(

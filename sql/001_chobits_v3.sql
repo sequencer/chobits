@@ -651,6 +651,11 @@ CREATE TABLE turn_steers (
     post_seq INTEGER NOT NULL,
     instruction TEXT NOT NULL,
     requested_by TEXT NOT NULL,
+    wake_id TEXT,
+    input_snapshot_json TEXT,
+    context_cursor_after INTEGER,
+    snapshot_revision INTEGER,
+    hop_depth INTEGER,
     delivered_at INTEGER,
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     UNIQUE (attempt_id, steer_seq)

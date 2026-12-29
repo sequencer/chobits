@@ -880,19 +880,80 @@ impl FederationEngine {
                 }
             };
 
-            // Skip if target agent already has an active nonterminal turn.
-            let busy: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM turns
-                 WHERE site_id = $1 AND conversation_address = $2
-                   AND status IN ('queued', 'claimed', 'running', 'reconciling')",
+            // Check if target agent already has an active nonterminal turn.
+            // If eligible, auto-steer this ordinary wake onto that turn's active attempt.
+            struct ActiveTurnForSteer {
+                turn_id: String,
+                attempt_id: String,
+                context_cursor_after: i64,
+                input_snapshot: InputSnapshot,
+            }
+            let active_row = sqlx::query(
+                "SELECT t.id, t.home_site, t.thread_id, t.status, t.cancel_requested_at,
+                        t.context_cursor_after, t.input_snapshot, t.current_attempt_id,
+                        a.status AS attempt_status, a.supports_steer,
+                        w.wake_mode AS active_wake_mode
+                 FROM turns t
+                 LEFT JOIN turn_attempts a ON a.id = t.current_attempt_id
+                 LEFT JOIN thread_wakes w
+                   ON w.site_id = t.site_id AND w.home_site = t.home_site
+                  AND w.thread_id = t.thread_id AND w.wake_id = t.wake_id
+                 WHERE t.site_id = $1 AND t.conversation_address = $2
+                   AND t.status IN ('queued', 'claimed', 'running', 'reconciling')
+                 LIMIT 1",
             )
             .bind(self.site_id())
             .bind(target_addr.as_canonical())
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            if busy > 0 {
-                continue;
-            }
+            let active_turn_for_steer: Option<ActiveTurnForSteer> = if let Some(ar_turn) = active_row {
+                let at_home: String = ar_turn.try_get("home_site")?;
+                let at_tid: String = ar_turn.try_get("thread_id")?;
+                let at_status: String = ar_turn.try_get("status")?;
+                let at_cancel: Option<i64> = ar_turn.try_get("cancel_requested_at")?;
+                let at_att_id: Option<String> = ar_turn.try_get("current_attempt_id")?;
+                let at_att_status: Option<String> = ar_turn.try_get("attempt_status")?;
+                let at_supports_steer: Option<i64> = ar_turn.try_get("supports_steer")?;
+                let at_wake_mode: Option<String> = ar_turn.try_get("active_wake_mode")?;
+                let eligible = wake_mode == "thread_wake"
+                    && at_wake_mode.as_deref() == Some("thread_wake")
+                    && at_home == thread.home_site
+                    && at_tid == thread.thread_id
+                    && matches!(at_status.as_str(), "claimed" | "running")
+                    && at_cancel.is_none()
+                    && at_att_id.is_some()
+                    && matches!(at_att_status.as_deref(), Some("claimed" | "running"))
+                    && at_supports_steer.unwrap_or(0) != 0;
+                if !eligible {
+                    continue;
+                }
+                let att_id = at_att_id.unwrap();
+                let dup_steer: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM turn_steers
+                     WHERE attempt_id = $1 AND (wake_id = $2 OR ($3 IS NOT NULL AND post_seq = $3))
+                     LIMIT 1",
+                )
+                .bind(&att_id)
+                .bind(&wake_id)
+                .bind(trigger_seq)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if dup_steer.is_some() {
+                    continue;
+                }
+                let at_snap_json: String = ar_turn.try_get("input_snapshot")?;
+                let Ok(at_snap) = serde_json::from_str::<InputSnapshot>(&at_snap_json) else {
+                    continue;
+                };
+                Some(ActiveTurnForSteer {
+                    turn_id: ar_turn.try_get("id")?,
+                    attempt_id: att_id,
+                    context_cursor_after: ar_turn.try_get("context_cursor_after")?,
+                    input_snapshot: at_snap,
+                })
+            } else {
+                None
+            };
 
             // Load target active agent bound to THIS ThreadRef.
             let agent_row = sqlx::query(
@@ -1356,6 +1417,33 @@ impl FederationEngine {
                 }
             }
 
+            if let Some(ref at) = active_turn_for_steer {
+                // Permission match guard: never steer a wake into a turn with a different tier.
+                let active_perm = crate::federation::types::normalize_permission_strict(
+                    &at.input_snapshot.permission_auth.authorized_perm,
+                )
+                .ok();
+                if active_perm != Some(effective_perm) {
+                    continue;
+                }
+                // Secret lease guard: fall back to a normal turn when this trigger carries secret leases.
+                let bound_leases = self
+                    .list_authorized_secret_leases_tx(
+                        &mut *tx,
+                        thread,
+                        &target_addr.as_canonical(),
+                        &wake_id,
+                        trigger_seq,
+                        &trigger_from.as_canonical(),
+                        None,
+                        now_ms,
+                    )
+                    .await?;
+                if !bound_leases.is_empty() {
+                    continue;
+                }
+            }
+
             let perm_auth = PermissionAuthorization {
                 requested_override: None,
                 authorized_perm: effective_perm.to_owned(),
@@ -1385,6 +1473,19 @@ impl FederationEngine {
 
             // Build bounded unseen thread context (Finding 26: bounded SQL, no cursor advance at admission).
             let cursor_seq: i64 = ar.try_get("context_cursor_seq")?;
+            let effective_cursor_seq: i64 = if let Some(ref at) = active_turn_for_steer {
+                let max_steer_cursor: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(context_cursor_after), 0) FROM turn_steers WHERE attempt_id = $1",
+                )
+                .bind(&at.attempt_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                cursor_seq
+                    .max(at.context_cursor_after)
+                    .max(max_steer_cursor)
+            } else {
+                cursor_seq
+            };
             let consumed_set: BTreeSet<i64> = serde_json::from_str::<Vec<i64>>(
                 &ar.try_get::<String, _>("context_consumed_seqs_json")?,
             )
@@ -1395,7 +1496,7 @@ impl FederationEngine {
             let mut thread_context: Vec<ThreadContextPost> = Vec::new();
             let mut omitted_count: u64 = 0;
             let mut unseen_agreement_seqs: Vec<u64> = Vec::new();
-            let mut cursor_after = cursor_seq;
+            let mut cursor_after = effective_cursor_seq;
 
             if !is_ephemeral {
                 let total_unseen: i64 = sqlx::query_scalar(
@@ -1407,7 +1508,7 @@ impl FederationEngine {
                 .bind(self.site_id())
                 .bind(&thread.home_site)
                 .bind(&thread.thread_id)
-                .bind(cursor_seq)
+                .bind(effective_cursor_seq)
                 .bind(trigger_seq)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1425,7 +1526,7 @@ impl FederationEngine {
                 .bind(self.site_id())
                 .bind(&thread.home_site)
                 .bind(&thread.thread_id)
-                .bind(cursor_seq)
+                .bind(effective_cursor_seq)
                 .bind(trigger_seq)
                 .fetch_all(&mut *tx)
                 .await?;
@@ -1479,7 +1580,7 @@ impl FederationEngine {
                 } else {
                     consumed_set
                         .iter()
-                        .filter(|&&s| s > cursor_seq && Some(s) != trigger_seq)
+                        .filter(|&&s| s > effective_cursor_seq && Some(s) != trigger_seq)
                         .count() as u64
                 };
                 let eligible_unseen = (total_unseen as u64).saturating_sub(consumed_unseen);
@@ -1495,7 +1596,7 @@ impl FederationEngine {
                 .bind(self.site_id())
                 .bind(&thread.home_site)
                 .bind(&thread.thread_id)
-                .bind(cursor_seq)
+                .bind(effective_cursor_seq)
                 .bind(trigger_seq)
                 .fetch_all(&mut *tx)
                 .await?;
@@ -1635,6 +1736,11 @@ impl FederationEngine {
                 },
             );
             meta.insert("permission".into(), json!(effective_perm));
+            if let Some(ref at) = active_turn_for_steer
+                && let Some(git_base) = at.input_snapshot.payload.metadata.get("git_base")
+            {
+                meta.insert("git_base".into(), git_base.clone());
+            }
             if wake_mode == "summary_refresh" {
                 meta.insert(
                     "base_summary_updated_at".into(),
@@ -1692,6 +1798,47 @@ impl FederationEngine {
                 permission_auth: perm_auth,
                 session_recovery_count: session_recovery_count as u32,
             };
+
+            if let Some(at) = active_turn_for_steer {
+                let steer_seq: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(steer_seq), 0) + 1 FROM turn_steers WHERE attempt_id = $1",
+                )
+                .bind(&at.attempt_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let steer_id = new_uuid_v4();
+                let tseq = trigger_seq.unwrap_or(0);
+                let req_by = snapshot.from.as_canonical();
+                let instr = snapshot.payload.text.clone();
+                let snap_json = to_json(&snapshot)?;
+                sqlx::query(
+                    "INSERT INTO turn_steers (
+                        id, site_id, turn_id, attempt_id, steer_seq, post_seq,
+                        instruction, requested_by, wake_id, input_snapshot_json,
+                        context_cursor_after, snapshot_revision, hop_depth, created_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                )
+                .bind(steer_id.hyphenated().to_string())
+                .bind(self.site_id())
+                .bind(&at.turn_id)
+                .bind(&at.attempt_id)
+                .bind(steer_seq)
+                .bind(tseq)
+                .bind(&instr)
+                .bind(&req_by)
+                .bind(&wake_id)
+                .bind(&snap_json)
+                .bind(cursor_after)
+                .bind(current_rev)
+                .bind(trigger_hop_depth)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                // Leave thread_wakes.status = 'waiting' until the worker acknowledges steer_seq,
+                // guaranteeing fallback to a normal turn if this attempt ends before delivery.
+                admitted += 1;
+                continue;
+            }
 
             let turn_id = new_uuid_v4();
             sqlx::query(
@@ -2371,6 +2518,11 @@ impl FederationEngine {
             for h in notify_harnesses {
                 self.notify_turn_queued_for_harness(&h);
             }
+            if req.supports_steer {
+                // Immediately auto-steer any wakes that arrived while this turn was still queued.
+                let _ = self.admit_waiting_wakes_for_thread(&thread).await;
+                self.notify_wake_admission();
+            }
             self.refresh_deadline_timer();
 
             return Ok(ClaimAttemptOutcome::Claimed(Box::new(ClaimedTurn {
@@ -2417,6 +2569,7 @@ impl FederationEngine {
 
         let mut wake_to_admit: Option<ThreadRef> = None;
         let mut notify_outbox = false;
+        let mut resolved_steered_wakes: Vec<String> = Vec::new();
         let mut remote_summary_submit: Option<(ThreadRef, String, String, Option<String>)> = None;
 
         let mut tx = self.db.begin_write().await?;
@@ -2469,19 +2622,6 @@ impl FederationEngine {
         let snapshot: InputSnapshot =
             serde_json::from_str(&arow.try_get::<String, _>("input_snapshot")?)
                 .map_err(|e| FedError::Internal(e.into()))?;
-
-        // Mark acknowledged steers as delivered.
-        if acked_steer_seq > 0 {
-            sqlx::query(
-                "UPDATE turn_steers SET delivered_at = COALESCE(delivered_at, $3)
-                 WHERE attempt_id = $1 AND steer_seq <= $2",
-            )
-            .bind(attempt_id.hyphenated().to_string())
-            .bind(acked_steer_seq as i64)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-        }
 
         let wake_mode = snapshot
             .payload
@@ -2598,6 +2738,147 @@ impl FederationEngine {
         let fsm_decision =
             crate::federation::checkpoint_fsm::evaluate_checkpoint(&att_snap, &owner_snap, &fsm_input)?;
 
+        // Settle newly acknowledged steers strictly after FSM validation succeeds so rejected
+        // checkpoints roll back cleanly, and before ReplayCommitted returns so replays settle too.
+        if acked_steer_seq > 0 {
+            let newly_acked = sqlx::query(
+                "SELECT steer_seq, wake_id, context_cursor_after, snapshot_revision, hop_depth
+                 FROM turn_steers
+                 WHERE attempt_id = $1 AND steer_seq <= $2 AND delivered_at IS NULL
+                 ORDER BY steer_seq ASC",
+            )
+            .bind(attempt_id.hyphenated().to_string())
+            .bind(acked_steer_seq as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE turn_steers SET delivered_at = $3
+                 WHERE attempt_id = $1 AND steer_seq <= $2 AND delivered_at IS NULL",
+            )
+            .bind(attempt_id.hyphenated().to_string())
+            .bind(acked_steer_seq as i64)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            let is_home = thread.home_site == self.site_id();
+            for sr in newly_acked {
+                let s_wake_id: Option<String> = sr.try_get("wake_id")?;
+                let s_cursor: Option<i64> = sr.try_get("context_cursor_after")?;
+                let s_rev: Option<i64> = sr.try_get("snapshot_revision")?;
+                let s_hop: Option<i64> = sr.try_get("hop_depth")?;
+                if !is_ephemeral
+                    && let Some(sc) = s_cursor
+                {
+                    sqlx::query(
+                        "UPDATE agents
+                         SET context_cursor_seq = MAX(context_cursor_seq, $2),
+                             context_cursor_revision = MAX(context_cursor_revision, $3)
+                         WHERE site_id = $1 AND address = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(sc)
+                    .bind(s_rev.unwrap_or(0))
+                    .bind(&conv_addr_str)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(sh) = s_hop {
+                    sqlx::query(
+                        "UPDATE thread_wakes SET hop_depth = MAX(hop_depth, $5)
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id_str)
+                    .bind(sh)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(steered_wake_id) = s_wake_id {
+                    let upd = sqlx::query(
+                        "UPDATE thread_wakes
+                         SET status = 'completed',
+                             final_publication_status = 'silent',
+                             final_summary = 'Delivered via mid-turn steer',
+                             updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND wake_id = $4 AND status IN ('waiting', 'held')",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&steered_wake_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    if upd.rows_affected() > 0 {
+                        sqlx::query(
+                            "UPDATE thread_runs
+                             SET status = 'completed',
+                                 publication_status = 'silent',
+                                 summary = 'Delivered via mid-turn steer',
+                                 finished_at = $5
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&steered_wake_id)
+                        .bind(&now_str)
+                        .execute(&mut *tx)
+                        .await?;
+                        if is_home {
+                            let _ = self
+                                .record_home_run_update_tx(&mut *tx, &thread, &steered_wake_id)
+                                .await?;
+                            notify_outbox = true;
+                        } else if !is_ephemeral {
+                            let wrow = sqlx::query(
+                                "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1, updated_at = $5
+                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                                 RETURNING last_run_seq, target_membership_id",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(&steered_wake_id)
+                            .bind(now_ms)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                            if let Some(wr) = wrow {
+                                let run_seq: i64 = wr.try_get("last_run_seq")?;
+                                let s_mid: String = wr.try_get("target_membership_id")?;
+                                let op = ThreadOpPayload {
+                                    version: PROTOCOL_VERSION,
+                                    operation_id: new_uuid_v4(),
+                                    origin_site: self.site_id().to_owned(),
+                                    destination_site: thread.home_site.clone(),
+                                    thread: thread.clone(),
+                                    actor: None,
+                                    membership_id: Uuid::parse_str(&s_mid).ok(),
+                                    kind: "run".into(),
+                                    issued_at: now,
+                                    body: json!({
+                                        "wake_id": steered_wake_id,
+                                        "run_seq": run_seq,
+                                        "final": true,
+                                        "status": "completed",
+                                        "final_text": "",
+                                        "summary": "Delivered via mid-turn steer",
+                                        "attachments": [],
+                                    }),
+                                };
+                                self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
+                                notify_outbox = true;
+                            }
+                        }
+                        resolved_steered_wakes.push(steered_wake_id);
+                    }
+                }
+            }
+        }
+
         // Handle exact replay early return (without renewing leases or replaying effects).
         if matches!(
             fsm_decision,
@@ -2607,6 +2888,13 @@ impl FederationEngine {
                 .load_unacked_steers_tx(&mut *tx, attempt_id, acked_steer_seq)
                 .await?;
             tx.commit().await?;
+            if notify_outbox {
+                self.notify_outbox();
+            }
+            if !resolved_steered_wakes.is_empty() {
+                self.publish_steered_wake_events(&thread, &resolved_steered_wakes)
+                    .await;
+            }
             for h in expired_harnesses {
                 self.notify_turn_queued_for_harness(&h);
             }
@@ -3759,6 +4047,10 @@ impl FederationEngine {
         if notify_outbox {
             self.notify_outbox();
         }
+        if !resolved_steered_wakes.is_empty() {
+            self.publish_steered_wake_events(&thread, &resolved_steered_wakes)
+                .await;
+        }
         if wake_to_admit.is_some() {
             self.notify_wake_admission();
         }
@@ -3881,6 +4173,51 @@ impl FederationEngine {
         Ok(first_seq)
     }
 
+    async fn publish_steered_wake_events(&self, thread: &ThreadRef, wake_ids: &[String]) {
+        let local_tid: String = sqlx::query_scalar(
+            "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| thread.thread_id.clone());
+        for wid in wake_ids {
+            let run_id: Option<String> = sqlx::query_scalar(
+                "SELECT run_id FROM thread_runs
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(wid)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten();
+            if let Some(rid) = run_id {
+                self.publish_studio_event_with_audience(
+                    "run_updated",
+                    Some(&local_tid),
+                    None,
+                    &json!({
+                        "runId": rid,
+                        "homeSite": thread.home_site,
+                        "threadId": thread.thread_id,
+                        "localThreadId": local_tid,
+                        "status": "completed",
+                        "publicationStatus": "silent",
+                        "summary": "Delivered via mid-turn steer",
+                    }),
+                    crate::federation::EventAudience::Thread(thread.clone()),
+                );
+            }
+        }
+    }
+
     async fn load_unacked_steers_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -3888,7 +4225,7 @@ impl FederationEngine {
         acked_steer_seq: u64,
     ) -> FedResult<Vec<TurnSteerDirective>> {
         let rows = sqlx::query(
-            "SELECT steer_seq, id, post_seq, instruction, requested_by, created_at
+            "SELECT steer_seq, id, post_seq, instruction, requested_by, created_at, input_snapshot_json
              FROM turn_steers
              WHERE attempt_id = $1 AND steer_seq > $2
              ORDER BY steer_seq ASC",
@@ -3899,6 +4236,10 @@ impl FederationEngine {
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let snap_raw: Option<String> = r.try_get("input_snapshot_json")?;
+            let input_snapshot = snap_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<InputSnapshot>(s).ok());
             out.push(TurnSteerDirective {
                 steer_seq: r.try_get::<i64, _>("steer_seq")? as u64,
                 id: parse_uuid(&r.try_get::<String, _>("id")?)?,
@@ -3906,6 +4247,7 @@ impl FederationEngine {
                 instruction: r.try_get("instruction")?,
                 requested_by: r.try_get("requested_by")?,
                 created_at: ms_to_dt(r.try_get("created_at")?),
+                input_snapshot,
             });
         }
         Ok(out)
@@ -4112,6 +4454,9 @@ impl FederationEngine {
         for h in expired_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
+        if new_status == "cancelled" {
+            self.notify_wake_admission();
+        }
 
         Ok(CancelTurnResponse {
             turn_id,
@@ -4245,6 +4590,7 @@ impl FederationEngine {
             instruction: post_body,
             requested_by: requested_by.to_owned(),
             created_at: now,
+            input_snapshot: None,
         })
     }
 
@@ -4320,6 +4666,7 @@ impl FederationEngine {
         for h in expired_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
+        self.notify_wake_admission();
 
         Ok(ReconcileTurnResponse {
             turn_id,

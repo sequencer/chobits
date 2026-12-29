@@ -6012,3 +6012,627 @@ exec git upload-pack "$(dirname "$0")/origin"
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_default_auto_steer_and_unacked_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _url, handles) = spawn_local_site(tmp.path(), "steer-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+
+    // Disable global cross-site/cross-harness hold defaults for deterministic testing.
+    sqlx::query(
+        "INSERT OR REPLACE INTO gate_policy (site_id, gate_cross_harness, gate_cross_site, updated_at)
+         VALUES ('steer-site', 0, 0, 0)",
+    )
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Auto steer E2E".into(),
+                body: Some("Initial opening post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = chobits::federation::types::ThreadRef::new("steer-site", &tid).unwrap();
+
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("coder".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+
+    // Invite bob as talk member so we can test Execution Gate holds and permissions cleanly.
+    let inv = engine
+        .create_invitation(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                disclose_history_confirmed: true,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let inv_id = inv["invitationId"].as_str().unwrap();
+    engine
+        .decide_invitation(&bob, inv_id, "accept")
+        .await
+        .unwrap();
+
+    // Helper closures.
+    let post = |actor: chobits::federation::types::Actor, body: String| {
+        let eng = engine.clone();
+        let tid = tid.clone();
+        async move {
+            let res = eng
+                .submit_studio_post(
+                    &actor,
+                    &tid,
+                    SubmitPostReq {
+                        body: Some(body),
+                        ..Default::default()
+                    },
+                    None,
+                    0,
+                )
+                .await
+                .unwrap();
+            res["seq"].as_u64().unwrap()
+        }
+    };
+    let inst = Uuid::new_v4();
+    let claim = |supports_steer: bool| {
+        let eng = engine.clone();
+        async move {
+            eng.claim_turn(ClaimTurnRequest {
+                worker_id: "w-steer".into(),
+                worker_instance_id: inst,
+                harness: "codex".into(),
+                supports_steer,
+                lease_seconds: 60,
+                wait_ms: 0,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let binding = HarnessBinding {
+        session_id: "sess-steer-1".into(),
+        harness: "codex".into(),
+        worker_id: "w-steer".into(),
+        permission: "workspace-write".into(),
+    };
+
+    // --- 1. Happy path + chained multiple steers ---
+    let p_t1 = post(alice.clone(), format!("@{ag_addr} Start task 1")).await;
+    let c1 = claim(true).await.expect("expected turn 1");
+    let cp0 = engine
+        .process_checkpoint(
+            c1.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cp0.steers.is_empty());
+
+    let p_mid1 = post(alice.clone(), "Intermediate context 1".into()).await;
+    let p_s1 = post(alice.clone(), format!("@{ag_addr} Steer 1 instruction")).await;
+    let p_mid2 = post(alice.clone(), "Intermediate context 2".into()).await;
+    let p_s2 = post(alice.clone(), format!("@{ag_addr} Steer 2 instruction")).await;
+
+    let cp1 = engine
+        .process_checkpoint(
+            c1.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 1,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-steer-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp1.steers.len(), 2, "both mentions should auto-steer immediately");
+    assert_eq!(cp1.steers[0].steer_seq, 1);
+    assert_eq!(cp1.steers[0].post_seq, p_s1);
+    let snap1 = cp1.steers[0]
+        .input_snapshot
+        .as_ref()
+        .expect("auto-steer must include input_snapshot");
+    assert_eq!(snap1.payload.metadata["post_seq"].as_u64(), Some(p_s1));
+    let ctx1_seqs: Vec<u64> = snap1.thread_context.iter().map(|p| p.seq).collect();
+    assert!(
+        ctx1_seqs.contains(&p_mid1) && !ctx1_seqs.contains(&p_t1) && !ctx1_seqs.contains(&p_s1),
+        "steer 1 context should include p_mid1 without overlapping trigger: {ctx1_seqs:?}"
+    );
+
+    assert_eq!(cp1.steers[1].steer_seq, 2);
+    assert_eq!(cp1.steers[1].post_seq, p_s2);
+    let snap2 = cp1.steers[1]
+        .input_snapshot
+        .as_ref()
+        .expect("steer 2 must include input_snapshot");
+    let ctx2_seqs: Vec<u64> = snap2.thread_context.iter().map(|p| p.seq).collect();
+    assert!(
+        ctx2_seqs.contains(&p_mid2) && !ctx2_seqs.contains(&p_mid1) && !ctx2_seqs.contains(&p_s1),
+        "steer 2 context should chain cleanly with zero overlap: {ctx2_seqs:?}"
+    );
+
+    // Before ack, wakes must still be 'waiting' (never prematurely cancelled/completed).
+    let pre_ack_statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM thread_wakes
+         WHERE site_id = 'steer-site' AND thread_id = $1 AND trigger_post_seq IN ($2, $3)
+         ORDER BY trigger_post_seq ASC",
+    )
+    .bind(&tid)
+    .bind(p_s1 as i64)
+    .bind(p_s2 as i64)
+    .fetch_all(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(pre_ack_statuses, vec!["waiting", "waiting"]);
+
+    // Ack steer 1 only; steer 2 remains unacked.
+    let cp2 = engine
+        .process_checkpoint(
+            c1.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 2,
+                lease_seconds: 60,
+                acked_steer_seq: 1,
+                session_id: "sess-steer-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp2.steers.len(), 1);
+    assert_eq!(cp2.steers[0].steer_seq, 2);
+
+    let (w1_status, w1_pub, w1_sum): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, final_publication_status, final_summary FROM thread_wakes
+         WHERE site_id = 'steer-site' AND thread_id = $1 AND trigger_post_seq = $2",
+    )
+    .bind(&tid)
+    .bind(p_s1 as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(w1_status, "completed");
+    assert_eq!(w1_pub.as_deref(), Some("silent"));
+    assert_eq!(w1_sum.as_deref(), Some("Delivered via mid-turn steer"));
+
+    let (r1_status, r1_pub): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, publication_status FROM thread_runs
+         WHERE site_id = 'steer-site' AND thread_id = $1 AND triggered_by_seq = $2",
+    )
+    .bind(&tid)
+    .bind(p_s1 as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(r1_status, "completed");
+    assert_eq!(r1_pub.as_deref(), Some("silent"));
+
+    let cursor_after_s1: i64 = sqlx::query_scalar(
+        "SELECT context_cursor_seq FROM agents WHERE site_id = 'steer-site' AND address = $1",
+    )
+    .bind(&ag_addr)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(cursor_after_s1 >= p_s1 as i64);
+
+    // Complete Turn 1 WITHOUT acking steer 2 -> steer 2 MUST fall back to a normal turn!
+    engine
+        .process_checkpoint(
+            c1.attempt_id,
+            CheckpointRequest::Completed {
+                checkpoint_seq: 3,
+                acked_steer_seq: 1,
+                harness_binding: binding.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "Done turn 1".into(),
+                summary: "done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // --- 2. Unacked steer 2 admitted as Turn 2, and next context excludes already-acked p_mid1 & p_s1 ---
+    let c2 = claim(true).await.expect("unacked steer 2 must fall back to turn 2");
+    assert_eq!(c2.input_snapshot.payload.metadata["post_seq"].as_u64(), Some(p_s2));
+    let c2_ctx_seqs: Vec<u64> = c2.input_snapshot.thread_context.iter().map(|p| p.seq).collect();
+    assert!(
+        !c2_ctx_seqs.contains(&p_mid1) && !c2_ctx_seqs.contains(&p_s1),
+        "turn 2 must not re-include already acked posts: {c2_ctx_seqs:?}"
+    );
+    assert!(c2_ctx_seqs.contains(&p_mid2));
+
+    // Also test hop_depth propagation on ack during Turn 2: raise steer's hop_depth and confirm final reply inherits max+1.
+    let p_hop = post(alice.clone(), format!("@{ag_addr} High hop steer")).await;
+    sqlx::query(
+        "UPDATE turn_steers SET hop_depth = 5 WHERE attempt_id = $1 AND post_seq = $2",
+    )
+    .bind(c2.attempt_id.hyphenated().to_string())
+    .bind(p_hop as i64)
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    // Claim seq=0, then ack hop steer on seq=1 (must be running first!).
+    let c2_cp0 = engine
+        .process_checkpoint(
+            c2.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-steer-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    let hop_steer_seq = c2_cp0
+        .steers
+        .iter()
+        .find(|s| s.post_seq == p_hop)
+        .map(|s| s.steer_seq)
+        .expect("hop steer should be returned on seq=0");
+    engine
+        .process_checkpoint(
+            c2.attempt_id,
+            CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: hop_steer_seq,
+                harness_binding: binding.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "Done turn 2".into(),
+                summary: "done".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let reply_hop: i64 = sqlx::query_scalar(
+        "SELECT hop_depth FROM thread_posts
+         WHERE site_id = 'steer-site' AND thread_id = $1 AND in_reply_to = $2 AND author = $3",
+    )
+    .bind(&tid)
+    .bind(p_s2 as i64)
+    .bind(&ag_addr)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(reply_hop, 6, "final reply must inherit max(active, steered) + 1");
+
+    // --- 3. Queued-then-claimed auto-steer ---
+    let _p_q1 = post(alice.clone(), format!("@{ag_addr} Queued turn A")).await;
+    let p_q2 = post(alice.clone(), format!("@{ag_addr} Arrived while A queued")).await;
+    let cq = claim(true).await.expect("expected turn A");
+    let cq_cp0 = engine
+        .process_checkpoint(
+            cq.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-steer-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        cq_cp0.steers.iter().any(|s| s.post_seq == p_q2),
+        "wake queued before claim must auto-steer onto newly claimed attempt"
+    );
+    // Cancel attempt without acking p_q2 -> p_q2 MUST fall back to a separate turn.
+    engine
+        .process_checkpoint(
+            cq.attempt_id,
+            CheckpointRequest::Cancelled {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: binding.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: String::new(),
+                summary: "cancelled".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let c_fallback = claim(false).await.expect("unacked p_q2 must fall back after cancel");
+    assert_eq!(c_fallback.input_snapshot.payload.metadata["post_seq"].as_u64(), Some(p_q2));
+
+    // --- 4. Guard: supports_steer = false keeps wake waiting ---
+    let p_nosteer = post(alice.clone(), format!("@{ag_addr} Wait for non-steer")).await;
+    let ns_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turn_steers WHERE attempt_id = $1 AND post_seq = $2",
+    )
+    .bind(c_fallback.attempt_id.hyphenated().to_string())
+    .bind(p_nosteer as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(ns_count, 0, "supports_steer=false must not auto-steer");
+    engine
+        .process_checkpoint(
+            c_fallback.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-steer-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .process_checkpoint(
+            c_fallback.attempt_id,
+            CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: binding.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "[NO_REPLY]".into(),
+                summary: "done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // --- 5. Guards: Execution Gate hold/release + Secret lease + Ephemeral side query ---
+    let cg = claim(true).await.expect("expected p_nosteer turn");
+    engine
+        .process_checkpoint(
+            cg.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-steer-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Configure agent policy to hold bob.
+    sqlx::query(
+        "INSERT OR REPLACE INTO agent_policies (site_id, agent_address, access_mode, allow_json, hold_json, approvers_json, sharable, unmatched_action, updated_at)
+         VALUES ('steer-site', $1, 'mesh', '[]', $2, $3, 1, 'allow', 0)",
+    )
+    .bind(&ag_addr)
+    .bind(serde_json::to_string(&vec![bob.address.as_canonical()]).unwrap())
+    .bind(serde_json::to_string(&vec![alice.address.as_canonical()]).unwrap())
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+
+    let p_held = post(bob.clone(), format!("@{ag_addr} Held mention")).await;
+    let held_steers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turn_steers WHERE attempt_id = $1 AND post_seq = $2",
+    )
+    .bind(cg.attempt_id.hyphenated().to_string())
+    .bind(p_held as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(held_steers, 0, "held mention must not steer before approval");
+
+    let hold_id: String = sqlx::query_scalar(
+        "SELECT id FROM execution_holds
+         WHERE site_id = 'steer-site' AND thread_id = $1 AND trigger_post_seq = $2 AND status = 'pending'",
+    )
+    .bind(&tid)
+    .bind(p_held as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    engine
+        .decide_execution_hold(
+            &alice,
+            Uuid::parse_str(&hold_id).unwrap(),
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                wake_id: None,
+                authorized_input_hash: None,
+                permission_ceiling: None,
+                grant_policy: None,
+                confirm_related_holds: false,
+                confirmed_related_holds: vec![],
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    let released_steers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turn_steers WHERE attempt_id = $1 AND post_seq = $2",
+    )
+    .bind(cg.attempt_id.hyphenated().to_string())
+    .bind(p_held as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(released_steers, 1, "releasing a hold while turn is running must auto-steer");
+
+    // Secret lease guard: mention with bound secret lease MUST wait for a separate turn.
+    let secret = engine
+        .create_user_secret(
+            &alice,
+            chobits::federation::secrets::CreateUserSecretReq {
+                name: "AUTO_STEER_TOK".into(),
+                description: String::new(),
+                value: "super-secret-value".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let leases = engine
+        .mint_secret_leases(
+            &alice,
+            chobits::federation::secrets::MintSecretLeasesReq {
+                secret_ids: vec![secret.id],
+                thread_id: Some(tid.clone()),
+                target_agent_address: Some(ag_addr.clone()),
+                ttl: "1h".into(),
+                max_uses: 1,
+                wake_id: None,
+                post_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+    let lease_id = leases[0].lease_id.clone();
+    let sec_res = engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} Use $AUTO_STEER_TOK")),
+                secret_lease_ids: vec![lease_id],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let p_sec = sec_res["seq"].as_u64().unwrap();
+    let sec_steers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turn_steers WHERE attempt_id = $1 AND post_seq = $2",
+    )
+    .bind(cg.attempt_id.hyphenated().to_string())
+    .bind(p_sec as i64)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(sec_steers, 0, "post with bound secret lease must wait for a separate turn");
+
+    // Ephemeral side query must not steer into an active ordinary turn.
+    let eph_wid = Uuid::new_v4().hyphenated().to_string();
+    let ag_mid: String = sqlx::query_scalar(
+        "SELECT membership_id FROM thread_memberships
+         WHERE site_id = 'steer-site' AND thread_id = $1 AND member_address = $2 AND active = 1",
+    )
+    .bind(&tid)
+    .bind(&ag_addr)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let eph_ts = chrono::Utc::now().timestamp_millis() + 10_000;
+    sqlx::query(
+        "INSERT INTO thread_wakes (
+            wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
+            executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
+            hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
+            status, created_at, updated_at
+         ) VALUES ($1, 'steer-site', 'steer-site', $2, $3, $4, 'steer-site', NULL, 0, 'summary_refresh', $5, 0, '{}', '', '{}', 'waiting', $6, $6)",
+    )
+    .bind(&eph_wid)
+    .bind(&tid)
+    .bind(&ag_mid)
+    .bind(&ag_addr)
+    .bind(alice.address.as_canonical())
+    .bind(eph_ts)
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    engine.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+    let eph_steers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turn_steers WHERE attempt_id = $1 AND wake_id = $2",
+    )
+    .bind(cg.attempt_id.hyphenated().to_string())
+    .bind(&eph_wid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(eph_steers, 0, "ephemeral side query must not auto-steer");
+
+    // Failed attempt without acking p_held -> p_held must still be waiting and admitted next!
+    engine
+        .process_checkpoint(
+            cg.attempt_id,
+            CheckpointRequest::Failed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: binding.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: String::new(),
+                summary: "boom".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let c_after_fail = claim(true).await.expect("unacked p_held must fall back after fail");
+    let after_fail_seq = c_after_fail.input_snapshot.payload.metadata["post_seq"].as_u64();
+    assert_eq!(after_fail_seq, Some(p_held));
+
+    for h in handles {
+        h.abort();
+    }
+}

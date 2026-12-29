@@ -321,6 +321,7 @@ mod tests {
                 instruction: "check edge case".into(),
                 requested_by: "alice".into(),
                 created_at: Utc::now(),
+                input_snapshot: None,
             }]
         } else {
             vec![]

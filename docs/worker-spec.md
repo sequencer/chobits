@@ -337,7 +337,8 @@ Retrying an acknowledged batch must not append duplicate activities or frames.
 Every 200 response includes `attempt_id`, `turn_id`, `state`,
 `last_checkpoint_seq`, `lease_expires_at`, `cancel_requested` (boolean),
 `cancel_reason` (nullable string), and `steers` (array). A steer contains
-`steer_seq`, `id`, `post_seq`, `instruction`, `requested_by`, and `created_at`.
+`steer_seq`, `id`, `post_seq`, `instruction`, `requested_by`, `created_at`,
+and optional `input_snapshot` (present on automatic mention steers).
 
 | Response | Required worker behavior |
 |---|---|
@@ -1012,9 +1013,14 @@ file or artifact protocol.
 
 ### 4.7 Control directives
 
-A steer carries the text of a committed correction and its `post_seq`. Resolve
-it within the claimed thread, deduplicate by steer sequence, and never turn a
-diagnostic or cancellation reason into an instruction.
+A steer carries the text of a committed post and its `post_seq`. When
+`input_snapshot` is present (automatic mention steering), render it with the
+same prompt builder used for ordinary turns (`<context>`, `<thread_history>`,
+`<message>`, `<attachments>`, and secret names without tokens) so the steered
+post behaves like a normal prompt. When `input_snapshot` is absent (explicit
+manual steer), forward `instruction` verbatim after rewriting secret URIs.
+Resolve it within the claimed thread, deduplicate by steer sequence, and never
+turn a diagnostic or cancellation reason into an instruction.
 
 When cancellation is requested, interrupt the active execution and commit
 `cancelled`. A 409 after forced cancellation requires immediate termination.
@@ -1304,3 +1310,10 @@ interface TurnContext:
 - Simulate a missing native session before first work. Verify bounded recovery,
   preserved workspace identity, and a fresh history view. A transport timeout
   must never trigger a replacement.
+- Publish an intermediate post and a follow-up mention while an agent runs on a
+  steering-capable worker (`supports_steer: true`). Verify the mention arrives
+  in `steers` with a full `input_snapshot` containing the intermediate post in
+  `thread_context`, renders identically to a normal turn prompt, and settles as
+  `completed`/`silent` only after `acked_steer_seq` acknowledges it. Repeat
+  with an attempt ending before acknowledgment and verify the wake falls back
+  to a normal queued turn without losing the post.

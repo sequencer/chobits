@@ -3508,6 +3508,7 @@ for raw in sys.stdin:
                 instruction: "first".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "x".to_owned(),
+                input_snapshot: None,
             },
             TurnSteerDirective {
                 steer_seq: 2,
@@ -3516,6 +3517,7 @@ for raw in sys.stdin:
                 instruction: "second".to_owned(),
                 requested_by: "a".to_owned(),
                 created_at: "x".to_owned(),
+                input_snapshot: None,
             },
         ]);
         let adapter_steer = Arc::new(OmpWorkerAdapter::with_warm_pool(

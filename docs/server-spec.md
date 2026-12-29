@@ -864,6 +864,27 @@ expiration, or eviction ends pending work. Process eligible wakes in durable
 arrival order. Admit at most one nonterminal turn per agent. Reconcile
 membership and lifecycle through the triggering revision before admission.
 
+By default, when an ordinary `thread_wake` targets an agent that already has
+an active `claimed` or `running` ordinary turn in the same thread with
+`supports_steer` enabled and no cancellation requested, the executing site
+automatically enqueues the wake as a mid-turn steer directive instead of
+blocking until the active turn finishes. Run the same membership, trigger, and
+Execution Gate checks first. Fall back to leaving the wake `waiting` for a
+separate turn if the active turn is `queued`, `reconciling`, cancelling,
+ephemeral, non-steerable, belongs to another thread, has a different authorized
+permission tier, or if the triggering post carries bound secret leases.
+Construct the steer's `input_snapshot` identically to an ordinary turn,
+chaining the context cursor after the active turn and any earlier steers on
+that attempt. Keep the steered wake `waiting` until the worker acknowledges
+its `steer_seq` so an attempt ending before acknowledgment automatically falls
+back to admitting the wake as a normal turn. Upon acknowledgment, advance the
+agent context cursor, raise the active wake's `hop_depth` to
+`max(active, steered)`, and settle the steered wake and run as `completed`
+(`silent`, summary `Delivered via mid-turn steer`), reporting the silent
+completion to the home for remote threads. When a turn is claimed with
+`supports_steer`, immediately run wake admission for that thread so wakes
+queued before claim steer promptly.
+
 For an ordinary turn, use the executing site's synchronized thread view.
 
 1. Take a consistent snapshot at revision R. Load the trigger separately.
@@ -927,9 +948,14 @@ Use database time or one consistent server timestamp for the transaction.
 - **Control.** Cancel queued and reconciling turns immediately. For a running
   turn signal the worker and let cancellation win a terminal race if recorded
   first. Internal eviction can fence immediately. A steer references an
-  authorized committed post in the same thread. Deliver its exact text once
-  by steer sequence to a supporting adapter, suppressing a duplicate ordinary
-  wake for that target. Otherwise schedule the ordinary wake.
+  authorized committed post in the same thread. An explicit manual steer
+  delivers its exact text once by steer sequence to a supporting adapter,
+  suppressing a duplicate ordinary wake for that target. An automatic
+  mention steer attaches a full `input_snapshot` rendered as a normal turn
+  prompt and settles the waiting wake as `completed`/`silent` only after the
+  worker acknowledges `steer_seq` (otherwise leaving it `waiting` for a normal
+  turn). If steering is unavailable or ineligible, keep the ordinary wake
+  queued.
 
 ### 6.4 Publication and recovery
 

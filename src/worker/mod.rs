@@ -481,7 +481,17 @@ impl AttemptCheckpointer {
             if steer.steer_seq > st.max_enqueued_steer_seq {
                 st.max_enqueued_steer_seq = steer.steer_seq;
                 let mut rewritten = steer.clone();
-                rewritten.instruction = rewrite_secrets_for_cli(&rewritten.instruction);
+                rewritten.instruction = if let Some(ref snap) = steer.input_snapshot {
+                    let mut steer_claimed = self.claimed.clone();
+                    steer_claimed.input_snapshot = snap.clone();
+                    let cur_sid = st.pending_session_id.as_deref().unwrap_or(&st.session_id);
+                    if !cur_sid.trim().is_empty() {
+                        steer_claimed.harness_binding.session_id = cur_sid.to_owned();
+                    }
+                    build_turn_prompt(self.client.base_url(), &steer_claimed)
+                } else {
+                    rewrite_secrets_for_cli(&rewritten.instruction)
+                };
                 let _ = self.ctrl_tx.try_send(ExecutionControl::Steer(rewritten));
             }
         }
@@ -2496,6 +2506,7 @@ mod tests {
                 instruction: format!("Use chobits-secret://{tok}/DEPLOY_KEY now"),
                 requested_by: "alice@site".into(),
                 created_at: Utc::now(),
+                input_snapshot: None,
             }],
         };
         {
@@ -2506,5 +2517,63 @@ mod tests {
             panic!("expected steer control event");
         };
         assert_eq!(delivered.instruction, "Use $DEPLOY_KEY now");
+    }
+
+    #[test]
+    fn apply_ack_steers_renders_input_snapshot_as_normal_prompt() {
+        let claimed = sample_claimed_turn("sess-steer");
+        let mut steer_snap = claimed.input_snapshot.clone();
+        steer_snap.payload.text = "@codex Auto steered prompt".into();
+        steer_snap.payload.metadata = serde_json::json!({
+            "thread_iid": 42,
+            "thread_title": "Test Thread",
+            "post_seq": 9,
+            "in_reply_to": 8,
+            "wake_mode": "thread_wake",
+            "permission": "workspace-write"
+        });
+        let mut expected_claimed = claimed.clone();
+        expected_claimed.input_snapshot = steer_snap.clone();
+        let expected_prompt = build_turn_prompt("http://127.0.0.1:8080", &expected_claimed);
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let (abort_tx, _abort_rx) = watch::channel(false);
+        let cp = AttemptCheckpointer::new(
+            "w-1",
+            WorkerClient::new("http://127.0.0.1:8080/", None).unwrap(),
+            claimed,
+            30,
+            ctrl_tx,
+            abort_tx,
+        );
+        let resp = CheckpointResponse {
+            attempt_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            state: "running".into(),
+            last_checkpoint_seq: 1,
+            lease_expires_at: Utc::now(),
+            cancel_requested: false,
+            cancel_reason: None,
+            steers: vec![TurnSteerDirective {
+                steer_seq: 1,
+                id: Uuid::new_v4(),
+                post_seq: 9,
+                instruction: steer_snap.payload.text.clone(),
+                requested_by: "alice@site".into(),
+                created_at: Utc::now(),
+                input_snapshot: Some(steer_snap),
+            }],
+        };
+        {
+            let mut st = cp.state_mu.lock().unwrap();
+            cp.apply_ack_steers_locked(&mut st, &resp);
+        }
+        let Some(ExecutionControl::Steer(delivered)) = ctrl_rx.try_recv().ok() else {
+            panic!("expected auto-steer control event");
+        };
+        assert_eq!(delivered.instruction, expected_prompt);
+        assert!(delivered.instruction.contains("<context>"));
+        assert!(delivered.instruction.contains("<message"));
+        assert!(delivered.instruction.contains("@codex Auto steered prompt"));
     }
 }

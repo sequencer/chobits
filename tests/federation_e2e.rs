@@ -4780,3 +4780,335 @@ async fn e2e_per_stream_outbox_fifo_head_of_line_blocking_and_stream_independenc
     abort_all(rec_handles);
     abort_all(hr);
 }
+
+#[tokio::test]
+async fn e2e_federated_auto_steer_silent_completion() {
+    let dir = EphemeralDir::start();
+    let (home, _url_h, _peer_h, hh) =
+        spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (exec, _url_e, peer_e, he) =
+        spawn_federation_site_split("exec", &dir, 2, None, |_| {}).await;
+    poll_idle_worker(&exec, "codex").await;
+    pair_spiffe_sites(&home, &exec, &peer_e).await;
+
+    let alice = home
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let exec_admin = exec
+        .ensure_human_user("idp", "sub-exec", "execadmin", "ExecAdmin")
+        .await
+        .unwrap();
+
+    // Disable global cross-site hold defaults on exec so wakes admit directly.
+    sqlx::query(
+        "INSERT OR REPLACE INTO gate_policy (site_id, gate_cross_harness, gate_cross_site, updated_at)
+         VALUES ('exec', 0, 0, 0)",
+    )
+    .execute(exec.db.pool())
+    .await
+    .unwrap();
+
+    let th = home
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Federated auto-steer".into(),
+                body: Some("Initial post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = ThreadRef::new("home", &tid).unwrap();
+
+    let agent_dto = exec
+        .spawn_direct_agent(
+            &exec_admin,
+            SpawnAgentDirectReq {
+                thread_id: {
+                    let seed = exec
+                        .create_studio_thread(
+                            &exec_admin,
+                            CreateThreadReq {
+                                title: "seed".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    seed["threadId"].as_str().unwrap().to_owned()
+                },
+                harness: Some("codex".into()),
+                name: Some("steerbot".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent_addr = Address::from_str(agent_dto["address"].as_str().unwrap()).unwrap();
+    let agent_id = agent_addr.discriminator_id().unwrap().to_owned();
+    sqlx::query(
+        "UPDATE agents SET home_site = $2, thread_id = $3 WHERE site_id = $1 AND address = $4",
+    )
+    .bind("exec")
+    .bind(&tref.home_site)
+    .bind(&tref.thread_id)
+    .bind(agent_addr.as_canonical())
+    .execute(exec.db.pool())
+    .await
+    .unwrap();
+
+    // Enroll agent directly on home & bootstrap replica on exec.
+    let mid = new_uuid_v4().to_string();
+    let now_s = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO thread_memberships (
+            membership_id, site_id, home_site, thread_id, member_address, member_site,
+            member_account_id, member_kind, role, trigger_policy, active, admitted_revision,
+            created_at, updated_at
+         ) VALUES ($1, 'home', 'home', $2, $3, 'exec', $4, 'agent', 'talk', 'mention', 1, 1, $5, $5)",
+    )
+    .bind(&mid)
+    .bind(&tid)
+    .bind(agent_addr.as_canonical())
+    .bind(&agent_id)
+    .bind(&now_s)
+    .execute(home.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE threads SET current_revision = 0 WHERE site_id = 'exec' AND home_site = 'home' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .execute(exec.db.pool())
+    .await
+    .unwrap();
+    exec.sync_remote_thread(&tref).await.unwrap();
+
+    // Allow alice@home to execute steerbot@exec (and its worker resource) so wakes admit directly.
+    exec.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: agent_addr.as_canonical(),
+        access_mode: "public".into(),
+        allow: vec![alice.address.as_canonical()],
+        hold: vec![],
+        approvers: vec![exec_admin.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "hold".into(),
+    })
+    .await
+    .unwrap();
+    exec.upsert_agent_policy(&AgentPolicyRule {
+        agent_address: "codex@exec".into(),
+        access_mode: "public".into(),
+        allow: vec![alice.address.as_canonical()],
+        hold: vec![],
+        approvers: vec![exec_admin.address.as_canonical()],
+        sharable: true,
+        unmatched_action: "hold".into(),
+    })
+    .await
+    .unwrap();
+
+    // Post #2 (first mention) and #3 (steered mention).
+    let p1 = home
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{} First remote task", agent_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let p1_seq = p1["seq"].as_u64().unwrap();
+    let w1_id = p1["wakes"][0].as_str().unwrap().to_owned();
+    let rev1: u64 = sqlx::query_scalar(
+        "SELECT current_revision FROM threads WHERE site_id = 'home' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    let op1 = ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id: new_uuid_v4(),
+        origin_site: "home".into(),
+        destination_site: "exec".into(),
+        thread: tref.clone(),
+        actor: None,
+        membership_id: None,
+        kind: "wake".into(),
+        issued_at: Utc::now(),
+        body: json!({
+            "wake_id": w1_id,
+            "target_membership_id": mid,
+            "target_address": agent_addr.as_canonical(),
+            "trigger_post_seq": p1_seq,
+            "min_revision": rev1,
+            "wake_mode": "thread_wake",
+            "requester_address": alice.address.as_canonical(),
+            "hop_depth": 0,
+        }),
+    };
+    let h1 = sha256_hex(serde_json::to_string(&op1).unwrap().as_bytes());
+    exec.handle_peer_thread_wake(op1, &h1).await.unwrap();
+    exec.sync_remote_thread(&tref).await.unwrap();
+    exec.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+
+    let claimed = exec
+        .claim_turn(ClaimTurnRequest {
+            worker_id: "w-exec".into(),
+            worker_instance_id: new_uuid_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    exec.process_checkpoint(
+        claimed.attempt_id,
+        CheckpointRequest::Running {
+            checkpoint_seq: 0,
+            lease_seconds: 60,
+            acked_steer_seq: 0,
+            session_id: String::new(),
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let p2 = home
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{} Second steered task", agent_addr.as_canonical())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let p2_seq = p2["seq"].as_u64().unwrap();
+    let w2_id = p2["wakes"][0].as_str().unwrap().to_owned();
+    let rev2: u64 = sqlx::query_scalar(
+        "SELECT current_revision FROM threads WHERE site_id = 'home' AND thread_id = $1",
+    )
+    .bind(&tid)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    let op2 = ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id: new_uuid_v4(),
+        origin_site: "home".into(),
+        destination_site: "exec".into(),
+        thread: tref.clone(),
+        actor: None,
+        membership_id: None,
+        kind: "wake".into(),
+        issued_at: Utc::now(),
+        body: json!({
+            "wake_id": w2_id,
+            "target_membership_id": mid,
+            "target_address": agent_addr.as_canonical(),
+            "trigger_post_seq": p2_seq,
+            "min_revision": rev2,
+            "wake_mode": "thread_wake",
+            "requester_address": alice.address.as_canonical(),
+            "hop_depth": 0,
+        }),
+    };
+    let h2 = sha256_hex(serde_json::to_string(&op2).unwrap().as_bytes());
+    exec.handle_peer_thread_wake(op2, &h2).await.unwrap();
+    exec.sync_remote_thread(&tref).await.unwrap();
+    exec.admit_waiting_wakes_for_thread(&tref).await.unwrap();
+
+    let cp1 = exec
+        .process_checkpoint(
+            claimed.attempt_id,
+            CheckpointRequest::Running {
+                checkpoint_seq: 1,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: "sess-fed-steer".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp1.steers.len(), 1);
+    assert_eq!(cp1.steers[0].post_seq, p2_seq);
+    assert!(cp1.steers[0].input_snapshot.is_some());
+
+    // Ack steer on exec -> must enqueue silent completion /threads/run to home.
+    exec.process_checkpoint(
+        claimed.attempt_id,
+        CheckpointRequest::Running {
+            checkpoint_seq: 2,
+            lease_seconds: 60,
+            acked_steer_seq: cp1.steers[0].steer_seq,
+            session_id: "sess-fed-steer".into(),
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: None,
+        },
+    )
+    .await
+    .unwrap();
+    exec.notify_outbox();
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM thread_wakes WHERE site_id = 'home' AND thread_id = $1 AND wake_id = $2",
+        )
+        .bind(&tid)
+        .bind(&w2_id)
+        .fetch_optional(home.db.pool())
+        .await
+        .unwrap();
+        st.as_deref() == Some("completed")
+    })
+    .await;
+
+    let (home_pub, home_sum): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT final_publication_status, final_summary FROM thread_wakes
+         WHERE site_id = 'home' AND thread_id = $1 AND wake_id = $2",
+    )
+    .bind(&tid)
+    .bind(&w2_id)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(home_pub.as_deref(), Some("silent"));
+    assert_eq!(home_sum.as_deref(), Some("Delivered via mid-turn steer"));
+
+    let (home_run_st, home_run_pub): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, publication_status FROM thread_runs
+         WHERE site_id = 'home' AND thread_id = $1 AND wake_id = $2",
+    )
+    .bind(&tid)
+    .bind(&w2_id)
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(home_run_st, "completed");
+    assert_eq!(home_run_pub.as_deref(), Some("silent"));
+
+    abort_all(hh);
+    abort_all(he);
+}

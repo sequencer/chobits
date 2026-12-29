@@ -5384,6 +5384,7 @@ finally:
                 instruction: "also mention tests".to_owned(),
                 requested_by: "alice".to_owned(),
                 created_at: "2026-12-25T00:00:00Z".to_owned(),
+                input_snapshot: None,
             });
 
         execute_claimed_attempt(
