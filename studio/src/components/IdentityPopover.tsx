@@ -72,13 +72,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const rawAddr = identityPopover.address.replace(/^@/, '');
   const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
   const addr = resolvedInfo?.address ?? rawAddr;
-  const [prevAddr, setPrevAddr] = useState(addr);
-
-  if (prevAddr !== addr) {
-    setPrevAddr(addr);
-    setActionError(null);
-    setArchiving(false);
-  }
 
   useEffect(() => {
     if (!copied) return;
@@ -331,6 +324,16 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
 });
 
 export const IdentityPopover = memo(function IdentityPopover(): JSX.Element | null {
-  const identityPopover = useStudioSelector((s) => s.identityPopover);
-  return identityPopover ? <IdentityPopoverBody key={identityPopover.address} identityPopover={identityPopover} /> : null;
+  const { identityPopover, resolvedAddr } = useStudioSelector(
+    (s) => {
+      const pop = s.identityPopover;
+      if (!pop) return { identityPopover: null, resolvedAddr: '' };
+      const raw = pop.address.replace(/^@/, '');
+      const resolved = raw ? s.getIdentity(raw)?.address : undefined;
+      return { identityPopover: pop, resolvedAddr: resolved ?? raw };
+    },
+    shallowEqual,
+  );
+  if (!identityPopover || !resolvedAddr) return null;
+  return <IdentityPopoverBody key={resolvedAddr} identityPopover={identityPopover} />;
 });
