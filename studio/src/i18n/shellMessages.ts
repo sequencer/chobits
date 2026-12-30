@@ -288,6 +288,8 @@ export const SHELL_MESSAGES = definePairs({
   newThreadSubmitTitle: ["发起话题 (Ctrl+Enter)", "Start thread (Ctrl+Enter)"], newThreadExitBtn: ["退出", "Exit"], newThreadCreateBtn: ["创建", "Create"],
   newThreadAttachCopyBtn: ["附加文件", "Attach file"],
   newThreadAttachingStatus: ["正在上传附件…", "Uploading attachment…"],
+  newThreadCreating: ["正在创建话题…", "Creating thread…"],
+  newThreadCloningRepo: ["正在克隆仓库并创建话题…", "Cloning repository and creating thread…"],
   newThreadAttachFailedTitle: ["附加文件失败", "Failed to attach file"],
   newThreadMentionCreateTitle: ["新建智能体", "Create new agent"],
   newThreadMentionCreateSub: ["选择 Harness · 模型 · 思考强度", "Choose harness · model · thinking effort"],

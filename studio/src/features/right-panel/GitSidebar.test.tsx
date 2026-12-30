@@ -418,4 +418,177 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     expect(container.querySelector('[data-testid="git-no-changes"]')).not.toBeNull();
     expect(container.querySelector('[data-git="deleted"]')).toBeNull();
   });
+
+  it('shows a determinate upload progress bar in FileBrowser while uploading workspace files', async () => {
+    let emitProgress: ((p: api.UploadProgress) => void) | undefined;
+    let resolveUpload!: (res: api.WorkspaceUploadResult) => void;
+    vi.spyOn(api, 'apiUploadWorkspaceFile').mockImplementation((_tid, _path, _file, options) => {
+      emitProgress = options?.onProgress;
+      return new Promise((resolve) => {
+        resolveUpload = resolve;
+      });
+    });
+
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={baseBootstrap}>
+            <FileBrowser
+              thread={th42}
+              files={INITIAL_FILES_BY_THREAD['th-42']!}
+              activeFile="rtl/cache_ctrl.sv"
+              canTalk={true}
+              fontSize={13}
+              onZoom={() => {}}
+            />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File([new Uint8Array(1000)], 'wave.vcd', { type: 'application/octet-stream' });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    await act(async () => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const progressEl = container.querySelector('[data-testid="workspace-upload-progress"]');
+    expect(progressEl).not.toBeNull();
+    expect(progressEl?.textContent).toContain('wave.vcd');
+
+    await act(async () => {
+      emitProgress?.({ phase: 'uploading', loaded: 600, total: 1000, percent: 60 });
+    });
+    expect(progressEl?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('60');
+    expect(progressEl?.textContent).toContain('60%');
+
+    await act(async () => {
+      resolveUpload({ path: 'wave.vcd', sizeBytes: 1000, etag: '"e1"' });
+    });
+    expect(container.querySelector('[data-testid="workspace-upload-progress"]')).toBeNull();
+  });
+
+  it('shows a Carbon spinner animation when a repository is cloning in GitSidebar and NewThreadModal', async () => {
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const cloningBootstrap = {
+      ...baseBootstrap,
+      threadRepositoriesByThread: {
+        ...baseBootstrap.threadRepositoriesByThread,
+        [th42.id]: [
+          {
+            dir: 'slow-repo',
+            repoUrl: 'https://git.chobits.internal/org/slow-repo.git',
+            baseRef: 'main',
+            resolvedRef: null,
+            headCommit: null,
+            shallow: true,
+            auth: 'none' as const,
+            hasCredential: false,
+            credentialHealthy: true,
+            ownerAddress: 'alice@laptop',
+            isCredentialOwner: true,
+            accessMode: 'readOnly' as const,
+            allowForcePush: false,
+            autoClone: true,
+            cloneStatus: 'cloning' as const,
+            lastError: null,
+            updatedAt: Date.now(),
+          },
+        ],
+      },
+    };
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={cloningBootstrap}>
+            <GitSidebar thread={th42} />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const spinner = container.querySelector('[data-testid="git-cloning-spinner-slow-repo"]');
+    expect(spinner).not.toBeNull();
+    expect(spinner?.textContent).toContain('Cloning repository');
+    expect(spinner?.querySelector('.cds--loading')).not.toBeNull();
+    const cloneBtn = container.querySelector<HTMLButtonElement>('[data-testid="git-clone-btn-slow-repo"]')!;
+    expect(cloneBtn.disabled).toBe(true);
+
+    let resolveCreate!: (res: { thread: typeof th42 }) => void;
+    vi.spyOn(api, 'apiCreateThread').mockImplementation(
+      () => new Promise((resolve) => {
+        resolveCreate = resolve;
+      }),
+    );
+    vi.spyOn(api, 'fetchThreadRepositories').mockResolvedValue([]);
+    vi.spyOn(api, 'fetchGitCloneHistory').mockResolvedValue([]);
+    vi.spyOn(api, 'apiListWorkspaceFiles').mockResolvedValue({ files: [], folders: [] });
+    vi.spyOn(api, 'apiGetWorkspaceGitStatus').mockResolvedValue({
+      isGitRepo: false,
+      branch: '',
+      commit: '',
+      headFiles: {},
+      repos: [],
+    });
+
+    function OpenNewThread() {
+      const actions = useStudioActions();
+      return (
+        <>
+          <button type="button" data-testid="open-nt-clone" onClick={() => actions.openNewThreadModal(null)}>Open</button>
+          <NewThreadModal />
+        </>
+      );
+    }
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            session={{
+              viewer: 'alice@laptop',
+              sessionKey: 'test-clone-spinner',
+              isSiteAdmin: false,
+              bootstrap: baseBootstrap,
+            }}
+          >
+            <OpenNewThread />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-nt-clone"]')!.click();
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="new-thread-add-repo-btn"]')!.click();
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-rtl"]')!.click();
+    });
+    const promptInput = document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(promptInput, 'Clone and inspect');
+      promptInput.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!.click();
+    });
+
+    const ntSpinner = document.querySelector('[data-testid="new-thread-submit-status"]');
+    expect(ntSpinner).not.toBeNull();
+    expect(ntSpinner?.textContent).toContain('Cloning repository');
+    expect(ntSpinner?.querySelector('.cds--loading')).not.toBeNull();
+
+    await act(async () => {
+      resolveCreate({ thread: th42 });
+    });
+  });
 });

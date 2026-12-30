@@ -4,6 +4,7 @@ import { ArrowUp, At, CollapseAll, Copy, Download, Edit, FolderAdd, FolderOpen, 
 import { ApiError, apiDownloadWorkspaceFile, apiUploadWorkspaceFile } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { buildBatchProgress, UploadProgressBar, type UploadBatchProgress } from '../../components/UploadProgressBar';
 import type { GitMark } from '../../files/git';
 import { basename, crumbs, join, parent, relative, within } from '../../files/paths';
 import { entryRows, rangeOf, shownFolders, treeRows } from '../../files/tree-model';
@@ -79,6 +80,7 @@ export const FileBrowser = memo(function FileBrowser({
   const [renaming, setRenaming] = useState<string | undefined>(undefined);
   const [dropTarget, setDropTarget] = useState<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadBatchProgress | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [failedUploads, setFailedUploads] = useState<{ file: File; destPath: string }[]>([]);
@@ -153,17 +155,42 @@ export const FileBrowser = memo(function FileBrowser({
     setUploading(true);
     let uploadedAny = false;
     const failed: { file: File; destPath: string }[] = [];
+    const totalBatchBytes = items.reduce((sum, item) => sum + item.file.size, 0);
+    let completedBytes = 0;
     try {
       for (let i = 0; i < items.length; i += 1) {
         const entry = items[i]!;
         const validPath = validateWorkspaceUploadPath(entry.destPath);
         if (!validPath) {
           setUploadError(`${entry.destPath}: ${t('uploadInvalidPath')}`);
+          completedBytes += entry.file.size;
           continue;
         }
+        const fileName = basename(validPath) || entry.file.name;
+        const baseCompleted = completedBytes;
+        setUploadProgress(buildBatchProgress({
+          fileName,
+          fileIndex: i + 1,
+          totalFiles: items.length,
+          completedBytes: baseCompleted,
+          totalBatchBytes,
+          fileProgress: { phase: 'hashing', loaded: 0, total: entry.file.size, percent: 0 },
+        }));
         try {
-          await apiUploadWorkspaceFile(thread.id, validPath, entry.file);
+          await apiUploadWorkspaceFile(thread.id, validPath, entry.file, {
+            onProgress: (fileProgress) => {
+              setUploadProgress(buildBatchProgress({
+                fileName,
+                fileIndex: i + 1,
+                totalFiles: items.length,
+                completedBytes: baseCompleted,
+                totalBatchBytes,
+                fileProgress,
+              }));
+            },
+          });
           uploadedAny = true;
+          completedBytes += entry.file.size;
         } catch (err) {
           if (err instanceof ApiError && err.status === 409) {
             if (uploadedAny) void actions.loadThreadWorkspace(thread.id, true);
@@ -176,6 +203,7 @@ export const FileBrowser = memo(function FileBrowser({
             return;
           }
           failed.push(entry);
+          completedBytes += entry.file.size;
           setUploadError(formatServiceErrorMessage(err, locale));
         }
       }
@@ -183,6 +211,7 @@ export const FileBrowser = memo(function FileBrowser({
       if (uploadedAny) void actions.loadThreadWorkspace(thread.id, true);
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       if (uploadInputRef.current) uploadInputRef.current.value = '';
     }
   }, [actions, canMutateWorkspace, locale, t, thread.id]);
@@ -211,13 +240,35 @@ export const FileBrowser = memo(function FileBrowser({
       return;
     }
     setUploading(true);
+    const fileName = basename(validPath) || collision.file.name;
+    const totalBatchBytes = collision.file.size;
+    setUploadProgress(buildBatchProgress({
+      fileName,
+      fileIndex: 1,
+      totalFiles: 1,
+      completedBytes: 0,
+      totalBatchBytes,
+      fileProgress: { phase: 'hashing', loaded: 0, total: totalBatchBytes, percent: 0 },
+    }));
     try {
-      await apiUploadWorkspaceFile(thread.id, validPath, collision.file);
+      await apiUploadWorkspaceFile(thread.id, validPath, collision.file, {
+        onProgress: (fileProgress) => {
+          setUploadProgress(buildBatchProgress({
+            fileName,
+            fileIndex: 1,
+            totalFiles: 1,
+            completedBytes: 0,
+            totalBatchBytes,
+            fileProgress,
+          }));
+        },
+      });
       const rest = collision.remaining;
       setCollision(null);
       void actions.loadThreadWorkspace(thread.id, true);
       if (rest.length > 0) {
         setUploading(false);
+        setUploadProgress(null);
         void uploadQueue(rest);
         return;
       }
@@ -229,6 +280,7 @@ export const FileBrowser = memo(function FileBrowser({
       }
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -434,6 +486,14 @@ export const FileBrowser = memo(function FileBrowser({
         <ToolBtn icon={CollapseAll} label={t('collapseFolders')} disabled={shownOpenCount <= 0} onClick={() => setOpenFolders(new Set())} />
       </div>
 
+      {uploadProgress && (
+        <UploadProgressBar
+          progress={uploadProgress}
+          variant="compact"
+          testId="workspace-upload-progress"
+        />
+      )}
+
       <FileTree
         rows={rows} marks={EMPTY_MARKS} dark={dark} fontSize={fontSize} onZoom={onZoom}
         root={folder} rootName={basename(folder) || s.slug}
@@ -473,6 +533,13 @@ export const FileBrowser = memo(function FileBrowser({
             invalidText={collision.error}
             onChange={(e) => setCollision((prev) => (prev ? { ...prev, draftPath: e.target.value, error: undefined } : null))}
           />
+          {uploading && uploadProgress && (
+            <UploadProgressBar
+              progress={uploadProgress}
+              variant="inline"
+              testId="workspace-collision-upload-progress"
+            />
+          )}
           <Button kind="ghost" size="sm" onClick={() => setCollision(null)}>{tc('cancel')}</Button>
         </Modal>
       )}

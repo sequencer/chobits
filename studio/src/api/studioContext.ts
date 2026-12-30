@@ -3,7 +3,7 @@ import type { ProjectRoleInfo } from './studioPermissions';
 import type {
   BorrowWorkerAccountResponse, HoldHashBinding, ProviderChange, RelatedHoldWarningDetails,
   SiteReadinessResponse, StartWorkerLoginSessionInput, SubmitWorkerLoginInput,
-  UpdateWorkerAccountSlotPatch, WorkspaceUploadResult,
+  UpdateWorkerAccountSlotPatch, UploadOptions, WorkspaceUploadResult,
 } from './httpClient';
 import type {
   AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
@@ -130,7 +130,7 @@ export interface StudioApi {
   openWorkspaceFile(threadId: string, filePath: string, options?: { preview?: boolean; compare?: boolean; line?: number }): void;
   clearWorkspaceFileError(threadId: string): void;
   refreshWorkspaceFile(threadId: string, filePath: string): Promise<{ error?: string }>;
-  uploadWorkspaceFile(threadId: string, relPath: string, file: Blob | File): Promise<WorkspaceUploadResult>;
+  uploadWorkspaceFile(threadId: string, relPath: string, file: Blob | File, options?: UploadOptions): Promise<WorkspaceUploadResult>;
   pinEditorTab(threadId: string, filePath: string): void; reorderEditorTabs(threadId: string, key: string, toIndex: number): void;
   closeEditorTab(threadId: string, filePath: string): void; closeEditorTabs(threadId: string, filePaths: string[]): void;
   createWorkspaceFolder(threadId: string, folderPath: string): Promise<{ ok: boolean; error?: string }>;

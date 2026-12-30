@@ -5,6 +5,7 @@ import {
   Checkbox,
   ComposedModal,
   IconButton,
+  InlineLoading,
   InlineNotification,
   ModalBody,
   ModalFooter,
@@ -19,6 +20,7 @@ import { MentionCompletionMenu, useMentionCompletionWizard } from '../../compone
 import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
 import { useDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
+import { buildBatchProgress, UploadProgressBar, type UploadBatchProgress } from '../../components/UploadProgressBar';
 import { useI18n, useSliceT } from '../../i18n';
 import { DropdownField } from '../../components/DropdownField';
 import { apiUploadBlob, testGitRepository } from '../../api/httpClient';
@@ -40,6 +42,7 @@ import type {
 import { ComposerAttachments } from '../thread/ComposerAttachments';
 import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
+import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-modal.scss';
 import '../../styles/carbon-tooltip.scss';
 
@@ -127,6 +130,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const grants = useDraftSecretGrants(null);
   const hasContent = Boolean(prompt.trim() || grants.length || attachedCopies.length || repositories.length);
   const [attachingCopy, setAttachingCopy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadBatchProgress | null>(null);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
 
@@ -283,16 +287,42 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     setAttachingCopy(true);
     const failed: File[] = [];
     let firstErr: unknown = null;
+    const totalBatchBytes = list.reduce((sum, file) => sum + file.size, 0);
+    let completedBytes = 0;
     try {
       const staged: Attachment[] = [];
-      for (const file of list) {
+      for (let i = 0; i < list.length; i += 1) {
+        const file = list[i]!;
+        const fileName = file.name || 'upload.bin';
+        const baseCompleted = completedBytes;
+        setUploadProgress(buildBatchProgress({
+          fileName,
+          fileIndex: i + 1,
+          totalFiles: list.length,
+          completedBytes: baseCompleted,
+          totalBatchBytes,
+          fileProgress: { phase: 'hashing', loaded: 0, total: file.size, percent: 0 },
+        }));
         try {
-          const uploaded = await apiUploadBlob(file);
+          const uploaded = await apiUploadBlob(file, undefined, {
+            onProgress: (fileProgress) => {
+              setUploadProgress(buildBatchProgress({
+                fileName,
+                fileIndex: i + 1,
+                totalFiles: list.length,
+                completedBytes: baseCompleted,
+                totalBatchBytes,
+                fileProgress,
+              }));
+            },
+          });
           if (uploaded.sha256) rememberStagedMediaBlob(uploaded.sha256, file);
           staged.push(uploaded);
         } catch (err) {
           if (!firstErr) firstErr = err;
           failed.push(file);
+        } finally {
+          completedBytes += file.size;
         }
       }
       if (staged.length > 0) {
@@ -307,6 +337,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       }
     } finally {
       setAttachingCopy(false);
+      setUploadProgress(null);
       if (copyFileInputRef.current) copyFileInputRef.current.value = '';
     }
   };
@@ -429,6 +460,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     ((customAuth !== 'token' && customAuth !== 'password') || customUsername.trim()),
   );
 
+  const hasAutoCloneRepos = repositories.some((r) => r.autoClone !== false);
   const repoSummary = repositories.length === 0
     ? git('noGitRepository')
     : repositories.length === 1
@@ -503,6 +535,13 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               onError={(err) => setAttachError(err.message)}
               onLightboxOpenChange={setImageLightboxOpen}
             />
+            {uploadProgress && (
+              <UploadProgressBar
+                progress={uploadProgress}
+                variant="inline"
+                testId="new-thread-upload-progress"
+              />
+            )}
             {attachError && (
               <div className="cb-nt-attach-error">
                 <InlineNotification
@@ -848,6 +887,14 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               <span className="cb-nt-repo-summary" role="status" title={repoSummary}>{repoSummary}</span>
             </div>
             <div className="cb-nt-toolbar-right">
+              {submitting && (
+                <InlineLoading
+                  status="active"
+                  className="cb-nt-submit-status"
+                  data-testid="new-thread-submit-status"
+                  description={hasAutoCloneRepos ? t('newThreadCloningRepo') : t('newThreadCreating')}
+                />
+              )}
               <IconButton
                 kind="primary"
                 size="md"

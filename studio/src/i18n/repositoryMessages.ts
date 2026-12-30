@@ -22,6 +22,8 @@ export const REPOSITORY_MESSAGES = definePairs({
   removeHint: ['仅从话题 Git 注册表移除该记录，不会删除工作区中已检出的文件。', 'Unregisters this repository from the thread registry. Existing files in the workspace stay intact.'],
   cloneNow: ['克隆', 'Clone'],
   cloning: ['克隆中…', 'Cloning…'],
+  cloningRepository: ['正在克隆仓库…', 'Cloning repository…'],
+  savingRepo: ['保存中…', 'Saving…'],
   fetchNow: ['拉取更新', 'Fetch'],
   fetching: ['拉取中…', 'Fetching…'],
   openInEditor: ['在编辑器中打开', 'Open in Editor'],

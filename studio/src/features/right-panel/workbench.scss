@@ -613,3 +613,8 @@
   &:hover span { text-decoration: underline; }
   &:focus-visible { @include focus-inset; }
 }
+
+.cb-git-inline-loading.cds--inline-loading {
+  inline-size: auto;
+  min-block-size: 0;
+}

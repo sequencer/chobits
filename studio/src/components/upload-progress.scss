@@ -1,0 +1,32 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/styles/scss/components/progress-bar';
+
+.cb-upload-progress {
+  min-inline-size: 0;
+  inline-size: 100%;
+  padding: $spacing-03 $spacing-04;
+  background: var(--cds-layer-01);
+  border-block-start: 1px solid var(--cds-border-subtle-01);
+
+  &--compact {
+    padding: $spacing-02 $spacing-03;
+    border-block-start: 0;
+    border-block-end: 1px solid var(--cds-border-subtle-01);
+  }
+
+  &--inline {
+    padding: $spacing-02 $spacing-03;
+    border: 1px solid var(--cds-border-subtle-01);
+  }
+
+  .cds--progress-bar {
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .cds--progress-bar__label-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

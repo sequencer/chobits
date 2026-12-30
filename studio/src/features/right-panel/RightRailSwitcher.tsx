@@ -5,9 +5,10 @@ import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/stu
 import { deriveWorkspaceGitRepos } from '../../files/workspaceGit';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
-import type { RightPanelMode, Thread, WorkspaceFile } from '../../types/models';
+import type { RightPanelMode, Thread, ThreadManagedRepository, WorkspaceFile } from '../../types/models';
 
 const EMPTY_FILES: WorkspaceFile[] = [];
+const EMPTY_REPOS: ThreadManagedRepository[] = [];
 
 export interface RightRailSwitcherProps {
   thread: Thread;
@@ -21,7 +22,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
 }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const actions = useStudioActions();
-  const { rightPanelOpen, rightPanelMode, openCount, files, gitRepo, slug } = useStudioSelector((s) => {
+  const { rightPanelOpen, rightPanelMode, openCount, files, gitRepo, managedRepos, slug } = useStudioSelector((s) => {
     const tabs = s.openTabsByThread[thread.id];
     return {
       rightPanelOpen: s.rightPanelOpen,
@@ -29,6 +30,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
       openCount: tabs ? tabs.length : 0,
       files: s.filesByThread[thread.id] ?? EMPTY_FILES,
       gitRepo: s.gitByThread[thread.id],
+      managedRepos: s.threadRepositoriesByThread[thread.id] ?? EMPTY_REPOS,
       slug: s.getThreadWorkspaceSlug(thread),
     };
   }, shallowEqual);
@@ -38,10 +40,15 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
   const gitActive = rightPanelOpen && rightPanelMode === 'git';
   const editorActive = rightPanelOpen && rightPanelMode === 'editor';
   const badgeNum = runningCount > 0 ? runningCount : runsCount;
+  const cloningRepoCount = useMemo(
+    () => managedRepos.filter((r) => r.cloneStatus === 'cloning').length,
+    [managedRepos],
+  );
   const gitChangeCount = useMemo(() => {
     const model = deriveWorkspaceGitRepos(`/workspaces/${slug}`, files, gitRepo);
     return model.repos.reduce((sum, r) => sum + r.status.changes.filter((c) => c.kind !== 'ignored').length, 0);
   }, [files, gitRepo, slug]);
+  const gitBadgeNum = cloningRepoCount > 0 ? cloningRepoCount : gitChangeCount;
 
   useEffect(() => {
     if (variant !== 'rail') return undefined;
@@ -81,9 +88,13 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
 
       {variant === 'rail' && <span className="session-rail-divider" aria-hidden="true" />}
 
-      <button type="button" className="session-rail-btn" aria-pressed={gitActive} aria-label={gitChangeCount > 0 ? `${t('tabGit')} (${gitChangeCount})` : t('tabGit')} title={t('railGitTitle')} data-testid="rail-git-btn" onClick={() => selectMode('git')}>
+      <button type="button" className="session-rail-btn" aria-pressed={gitActive} aria-label={gitBadgeNum > 0 ? `${t('tabGit')} (${gitBadgeNum})` : t('tabGit')} title={t('railGitTitle')} data-testid="rail-git-btn" onClick={() => selectMode('git')}>
         <Branch size={18} aria-hidden="true" />
-        {gitChangeCount > 0 && <span className="session-rail-count" aria-hidden="true">{gitChangeCount > 99 ? '99+' : gitChangeCount}</span>}
+        {gitBadgeNum > 0 && (
+          <span className={`session-rail-count${cloningRepoCount > 0 ? ' is-running' : ''}`} aria-hidden="true">
+            {gitBadgeNum > 99 ? '99+' : gitBadgeNum}
+          </span>
+        )}
       </button>
 
       <button type="button" className="session-rail-btn" aria-pressed={editorActive} aria-label={openCount > 0 ? `${t('tabStudioEditor')} (${openCount})` : t('tabStudioEditor')} title={t('railEditorTitle')} onClick={() => selectMode('editor')}>

@@ -23,6 +23,7 @@ import { MentionCompletionMenu, useMentionCompletionWizard } from '../../compone
 import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
 import { useDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
+import { buildBatchProgress, UploadProgressBar, type UploadBatchProgress } from '../../components/UploadProgressBar';
 import { formatSize } from '../../files/paths';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
@@ -89,6 +90,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [wsLinkOpen, setWsLinkOpen] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadBatchProgress | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -330,15 +332,41 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     setUploadingFiles(true);
     const failed: File[] = [];
     let firstErr: unknown = null;
+    const totalBatchBytes = list.reduce((sum, file) => sum + file.size, 0);
+    let completedBytes = 0;
     try {
-      for (const file of list) {
+      for (let i = 0; i < list.length; i += 1) {
+        const file = list[i]!;
+        const fileName = file.name || 'upload.bin';
+        const baseCompleted = completedBytes;
+        setUploadProgress(buildBatchProgress({
+          fileName,
+          fileIndex: i + 1,
+          totalFiles: list.length,
+          completedBytes: baseCompleted,
+          totalBatchBytes,
+          fileProgress: { phase: 'hashing', loaded: 0, total: file.size, percent: 0 },
+        }));
         try {
-          const uploaded = await apiUploadBlob(file, thread.id);
+          const uploaded = await apiUploadBlob(file, thread.id, {
+            onProgress: (fileProgress) => {
+              setUploadProgress(buildBatchProgress({
+                fileName,
+                fileIndex: i + 1,
+                totalFiles: list.length,
+                completedBytes: baseCompleted,
+                totalBatchBytes,
+                fileProgress,
+              }));
+            },
+          });
           if (uploaded.sha256) rememberStagedMediaBlob(uploaded.sha256, file);
           actions.addComposerAttachment(thread.id, uploaded);
         } catch (err) {
           if (!firstErr) firstErr = err;
           failed.push(file);
+        } finally {
+          completedBytes += file.size;
         }
       }
       if (failed.length > 0 && firstErr) {
@@ -347,6 +375,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       }
     } finally {
       setUploadingFiles(false);
+      setUploadProgress(null);
       if (attachDeviceInputRef.current) attachDeviceInputRef.current.value = '';
     }
   };
@@ -586,6 +615,12 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                     lowContrast
                     hideCloseButton
                     title={t('agentCrossThreadMentionBlocked', { agents: crossThreadMentionAgents.map((a) => `@${a.displayName}`).join(', ') })}
+                  />
+                )}
+                {uploadProgress && (
+                  <UploadProgressBar
+                    progress={uploadProgress}
+                    testId="composer-upload-progress"
                   />
                 )}
                 {uploadError && (

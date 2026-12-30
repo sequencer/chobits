@@ -381,7 +381,11 @@ it('stages device uploads as immutable Share Server attachments and inserts file
   const copyFile = new File(['abc'], 'copy.bin', { type: 'application/octet-stream' });
   Object.defineProperty(copyInput, 'files', { value: [copyFile], configurable: true });
   await act(async () => { copyInput.dispatchEvent(new Event('change', { bubbles: true })); });
-  expect(uploadBlob).toHaveBeenCalledWith(copyFile, thread.id);
+  expect(uploadBlob).toHaveBeenCalledWith(
+    copyFile,
+    thread.id,
+    expect.objectContaining({ onProgress: expect.any(Function) }),
+  );
   expect(uploadWs).not.toHaveBeenCalled();
   expect(container.querySelector('.cb-composer-atts')?.textContent).toContain('copy.bin');
 
@@ -634,4 +638,62 @@ it('renders inline image previews and stacked lightbox inside NewThreadModal wit
   });
   expect(document.querySelector('[data-testid="new-thread-floating-modal"]')).toBeTruthy();
   expect(document.querySelector('[data-testid="new-thread-draft-confirm-modal"]')).toBeNull();
+});
+
+it('renders a Carbon progress bar while uploading attachments in Composer and clears it on completion', async () => {
+  let emitProgress: ((p: api.UploadProgress) => void) | undefined;
+  let resolveUpload!: (att: {
+    name: string;
+    uri: string;
+    path: string;
+    size: string;
+    kind: 'binary';
+    isText: false;
+    sha256: string;
+    mediaType: string;
+    sizeBytes: number;
+  }) => void;
+
+  vi.spyOn(api, 'apiUploadBlob').mockImplementation((_file, _threadId, options) => {
+    emitProgress = options?.onProgress;
+    return new Promise((resolve) => {
+      resolveUpload = resolve;
+    });
+  });
+
+  await mount();
+  const copyInput = container.querySelector<HTMLInputElement>('[data-testid="composer-attach-copy-input"]')!;
+  const file = new File([new Uint8Array(2048)], 'dataset.tar', { type: 'application/x-tar' });
+  Object.defineProperty(copyInput, 'files', { value: [file], configurable: true });
+
+  await act(async () => {
+    copyInput.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+  const progressBox = container.querySelector('[data-testid="composer-upload-progress"]');
+  expect(progressBox).not.toBeNull();
+  expect(progressBox?.textContent).toContain('dataset.tar');
+  const bar = progressBox?.querySelector('[role="progressbar"]');
+  expect(bar?.getAttribute('aria-valuenow')).toBeNull();
+
+  await act(async () => {
+    emitProgress?.({ phase: 'uploading', loaded: 1024, total: 2048, percent: 50 });
+  });
+  expect(bar?.getAttribute('aria-valuenow')).toBe('50');
+  expect(progressBox?.textContent).toContain('50%');
+
+  await act(async () => {
+    resolveUpload({
+      name: 'dataset.tar',
+      uri: `/api/v1/blobs/${'f'.repeat(64)}`,
+      path: 'dataset.tar',
+      size: '2.0 KB',
+      kind: 'binary',
+      isText: false,
+      sha256: 'f'.repeat(64),
+      mediaType: 'application/x-tar',
+      sizeBytes: 2048,
+    });
+  });
+  expect(container.querySelector('[data-testid="composer-upload-progress"]')).toBeNull();
 });

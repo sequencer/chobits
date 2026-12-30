@@ -203,6 +203,14 @@ export function createWorkspaceActions({
         }));
         return { repo: updated };
       }
+      setThreadRepositoriesByThread((prev) => ({
+        ...prev,
+        [threadId]: (prev[threadId] ?? []).map((r) =>
+          r.dir.toLowerCase() === dir.toLowerCase()
+            ? { ...r, cloneStatus: 'cloning', lastError: null }
+            : r,
+        ),
+      }));
       try {
         const repo = await api.cloneThreadRepository(threadId, dir);
         upsertThreadRepo(threadId, repo);
@@ -373,7 +381,7 @@ export function createWorkspaceActions({
         return { error: formatActionError(err) };
       }
     },
-    async uploadWorkspaceFile(threadId, relPath, file) {
+    async uploadWorkspaceFile(threadId, relPath, file, options) {
       if (!withCanTalk(threadId)) {
         throw new api.ApiError(403, 'Workspace write permission required');
       }
@@ -381,7 +389,7 @@ export function createWorkspaceActions({
       if (!validPath) {
         throw new api.ApiError(400, 'Invalid workspace upload path');
       }
-      const result = await api.apiUploadWorkspaceFile(threadId, validPath, file);
+      const result = await api.apiUploadWorkspaceFile(threadId, validPath, file, options);
       void loadThreadWorkspace(threadId, true);
       return result;
     },

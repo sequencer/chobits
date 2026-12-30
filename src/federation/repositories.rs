@@ -704,6 +704,25 @@ impl FederationEngine {
             }
         };
 
+        {
+            let now_ms = dt_to_ms(Utc::now());
+            let mut tx = self.db.begin_write().await?;
+            sqlx::query(
+                "UPDATE thread_repositories
+                 SET clone_status = 'cloning', last_error = NULL, updated_at = $4
+                 WHERE site_id = $1 AND workspace_id = $2 AND dir_name = $3 COLLATE NOCASE
+                   AND clone_status != 'cloned'",
+            )
+            .bind(self.site_id())
+            .bind(ws_id)
+            .bind(&repo.dir_name)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        self.emit_thread_repositories_updated(tref, ws_id).await;
+
         let res = self
             .workspace
             .git_clone_repo(

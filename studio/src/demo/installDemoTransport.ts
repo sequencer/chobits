@@ -60,7 +60,7 @@ export function installDemoTransport(
   const releaseSwDisable = acquireMediaServiceWorkerDisable();
   const latencyMs = options?.latencyMs ?? 12;
 
-  globalThis.fetch = (async (input, init) => {
+  const demoFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (!fedPathname(rawUrl).includes('/api/v1/')) {
       if (typeof originalFetch === 'function') return originalFetch(input, init);
@@ -101,7 +101,9 @@ export function installDemoTransport(
     }
     if (!responseHeaders.has('Content-Type')) responseHeaders.set('Content-Type', 'application/json');
     return new Response(JSON.stringify(res.body), { status: res.status, headers: responseHeaders });
-  }) as typeof fetch;
+  }) as typeof fetch & { __chobitsDemoFetch?: boolean };
+  demoFetch.__chobitsDemoFetch = true;
+  globalThis.fetch = demoFetch;
 
   class PatchedEventSource {
     static readonly CONNECTING = 0;

@@ -8,6 +8,7 @@ import { apiUploadBlob } from '../../api/httpClient';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
+import { buildBatchProgress, UploadProgressBar, type UploadBatchProgress } from '../../components/UploadProgressBar';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { canonicalizeMentionsForWire, prettifyComposerText } from '../../lib/identityPrettifier';
@@ -50,6 +51,7 @@ export const PostEditForm = memo(function PostEditForm({
   const [silent, setSilent] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadBatchProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
@@ -100,12 +102,37 @@ export const PostEditForm = memo(function PostEditForm({
     if (uploading || list.length === 0) return;
     setError(null);
     setUploading(true);
+    const totalBatchBytes = list.reduce((sum, file) => sum + file.size, 0);
+    let completedBytes = 0;
     try {
       const added: Attachment[] = [];
-      for (const file of list) {
-        const uploaded = await apiUploadBlob(file, thread.id);
+      for (let i = 0; i < list.length; i += 1) {
+        const file = list[i]!;
+        const fileName = file.name || 'upload.bin';
+        const baseCompleted = completedBytes;
+        setUploadProgress(buildBatchProgress({
+          fileName,
+          fileIndex: i + 1,
+          totalFiles: list.length,
+          completedBytes: baseCompleted,
+          totalBatchBytes,
+          fileProgress: { phase: 'hashing', loaded: 0, total: file.size, percent: 0 },
+        }));
+        const uploaded = await apiUploadBlob(file, thread.id, {
+          onProgress: (fileProgress) => {
+            setUploadProgress(buildBatchProgress({
+              fileName,
+              fileIndex: i + 1,
+              totalFiles: list.length,
+              completedBytes: baseCompleted,
+              totalBatchBytes,
+              fileProgress,
+            }));
+          },
+        });
         if (uploaded.sha256) rememberStagedMediaBlob(uploaded.sha256, file);
         added.push(uploaded);
+        completedBytes += file.size;
       }
       if (added.length > 0) {
         setAttachments((prev) => {
@@ -117,6 +144,7 @@ export const PostEditForm = memo(function PostEditForm({
       setError(t('uploadFileError', { error: formatServiceErrorMessage(err, locale) }));
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   }, [locale, t, thread.id, uploading]);
 
@@ -223,6 +251,14 @@ export const PostEditForm = memo(function PostEditForm({
 
       {removedAnyOriginalAttachment && (
         <p className="cb-post-edit-note">{t('editRemoveAttachmentHint')}</p>
+      )}
+
+      {uploadProgress && (
+        <UploadProgressBar
+          progress={uploadProgress}
+          variant="inline"
+          testId={`post-edit-upload-progress-${post.seq}`}
+        />
       )}
 
       {error && (

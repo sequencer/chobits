@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Button,
   Checkbox,
+  InlineLoading,
   InlineNotification,
   Layer,
   Modal,
@@ -49,6 +50,7 @@ import type {
 import { GitBranchPopover } from '../editor/GitBranchPopover';
 import { LineCounts } from '../editor/LineCounts';
 import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-modal.scss';
 import '../editor/editor.scss';
 import './workbench.scss';
@@ -389,14 +391,28 @@ function RepoEditorForm({ mode, initialDraft, editingRepo, secrets, busy, onCanc
             onCloseButtonClick={() => setNotice(null)}
           />
         )}
+        {busy && (
+          <InlineLoading
+            status="active"
+            className="cb-git-inline-loading"
+            data-testid="git-repo-form-spinner"
+            description={mode === 'add' && draft.autoClone ? t('cloningRepository') : t('savingRepo')}
+          />
+        )}
         <div className="cb-wb-row-wrap">
           <Button kind="tertiary" size="sm" disabled={!canTest || disabled} onClick={() => void handleTest()}>
             {testing ? t('checking') : t('test')}
           </Button>
           <span className="cb-wb-form-grow" />
           <Button kind="ghost" size="sm" disabled={disabled} onClick={onCancel}>{t('cancel')}</Button>
-          <Button kind="primary" size="sm" renderIcon={Checkmark} disabled={!canSave || disabled} onClick={() => void handleSave()}>
-            {t('save')}
+          <Button
+            kind="primary"
+            size="sm"
+            renderIcon={busy ? undefined : Checkmark}
+            disabled={!canSave || disabled}
+            onClick={() => void handleSave()}
+          >
+            {mode === 'add' && busy && draft.autoClone ? t('cloning') : t('save')}
           </Button>
         </div>
       </div>
@@ -433,7 +449,7 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
   const [presetVersion, setPresetVersion] = useState(0);
   const [editingDir, setEditingDir] = useState<string | null>(null);
   const [confirmRemoveDir, setConfirmRemoveDir] = useState<string | null>(null);
-  const [busyDir, setBusyDir] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{ dir: string; kind: 'clone' | 'fetch' | 'remove' } | null>(null);
   const [formBusy, setFormBusy] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
 
@@ -522,26 +538,26 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
   };
 
   const handleClone = async (dir: string) => {
-    setBusyDir(dir);
+    setBusyAction({ dir, kind: 'clone' });
     setPanelError(null);
     const res = await actions.cloneThreadRepository(thread.id, dir);
-    setBusyDir(null);
+    setBusyAction((cur) => (cur?.dir === dir && cur.kind === 'clone' ? null : cur));
     if (res.error) setPanelError(res.error);
   };
 
   const handleFetch = async (dir: string) => {
-    setBusyDir(dir);
+    setBusyAction({ dir, kind: 'fetch' });
     setPanelError(null);
     const res = await actions.fetchThreadRepositoryRemote(thread.id, dir);
-    setBusyDir(null);
+    setBusyAction((cur) => (cur?.dir === dir && cur.kind === 'fetch' ? null : cur));
     if (res.error) setPanelError(res.error);
   };
 
   const handleRemove = async (dir: string) => {
-    setBusyDir(dir);
+    setBusyAction({ dir, kind: 'remove' });
     setPanelError(null);
     const res = await actions.removeThreadRepository(thread.id, dir);
-    setBusyDir(null);
+    setBusyAction((cur) => (cur?.dir === dir && cur.kind === 'remove' ? null : cur));
     setConfirmRemoveDir(null);
     if (res.error) setPanelError(res.error);
   };
@@ -652,7 +668,9 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
           <ul className="cb-wb-list" data-testid="git-managed-repo-list">
             {s.managedRepos.map((repo) => {
               const liveGit = gitRepoByRoot.get(repo.dir.toLowerCase());
-              const isBusy = busyDir === repo.dir;
+              const isCloning = repo.cloneStatus === 'cloning' || (busyAction?.dir === repo.dir && busyAction.kind === 'clone');
+              const isFetching = busyAction?.dir === repo.dir && busyAction.kind === 'fetch';
+              const isBusy = busyAction?.dir === repo.dir || isCloning;
               const isEditing = editingDir === repo.dir;
               const isConfirmingRemove = confirmRemoveDir === repo.dir;
               return (
@@ -667,8 +685,26 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
                       <tr>
                         <th scope="row">{t('status')}</th>
                         <td>
-                          {t(CLONE_STATUS_LABELS[repo.cloneStatus])}
-                          {!repo.autoClone && repo.cloneStatus !== 'cloned' && ` · ${t('onDemandTag')}`}
+                          {isCloning ? (
+                            <InlineLoading
+                              status="active"
+                              className="cb-git-inline-loading"
+                              data-testid={`git-cloning-spinner-${repo.dir}`}
+                              description={t('cloningRepository')}
+                            />
+                          ) : isFetching ? (
+                            <InlineLoading
+                              status="active"
+                              className="cb-git-inline-loading"
+                              data-testid={`git-fetching-spinner-${repo.dir}`}
+                              description={t('fetching')}
+                            />
+                          ) : (
+                            <>
+                              {t(CLONE_STATUS_LABELS[repo.cloneStatus])}
+                              {!repo.autoClone && repo.cloneStatus !== 'cloned' && ` · ${t('onDemandTag')}`}
+                            </>
+                          )}
                         </td>
                       </tr>
                       {liveGit && (liveGit.status.branch || liveGit.status.commit) && (
@@ -710,24 +746,24 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
                       <Button
                         kind="primary"
                         size="sm"
-                        renderIcon={Download}
+                        renderIcon={isCloning ? undefined : Download}
                         disabled={isBusy}
                         data-testid={`git-clone-btn-${repo.dir}`}
                         onClick={() => void handleClone(repo.dir)}
                       >
-                        {isBusy ? t('cloning') : t('cloneNow')}
+                        {isCloning ? t('cloning') : t('cloneNow')}
                       </Button>
                     )}
                     {canMutate && repo.cloneStatus === 'cloned' && (
                       <Button
                         kind="tertiary"
                         size="sm"
-                        renderIcon={Renew}
+                        renderIcon={isFetching ? undefined : Renew}
                         disabled={isBusy}
                         data-testid={`git-fetch-btn-${repo.dir}`}
                         onClick={() => void handleFetch(repo.dir)}
                       >
-                        {isBusy ? t('fetching') : t('fetchNow')}
+                        {isFetching ? t('fetching') : t('fetchNow')}
                       </Button>
                     )}
                     {repo.cloneStatus === 'cloned' && (

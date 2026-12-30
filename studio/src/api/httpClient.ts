@@ -1304,6 +1304,115 @@ export const apiGetWorkspaceFile = async (threadId: string, filePath: string): P
   });
 };
 
+export interface UploadProgress {
+  phase: 'hashing' | 'uploading';
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
+export interface UploadOptions {
+  onProgress?: (progress: UploadProgress) => void;
+  signal?: AbortSignal;
+}
+
+interface BinaryUploadResponse {
+  status: number;
+  ok: boolean;
+  text: string;
+  etag: string | null;
+}
+
+function isDemoPatchedFetch(): boolean {
+  return Boolean((globalThis.fetch as ({ __chobitsDemoFetch?: boolean } | undefined))?.__chobitsDemoFetch);
+}
+
+async function sendBinaryUpload(params: {
+  method: 'POST' | 'PUT';
+  url: string;
+  origin: string;
+  headers: Record<string, string>;
+  body: Uint8Array<ArrayBuffer>;
+  options?: UploadOptions;
+}): Promise<BinaryUploadResponse> {
+  const { method, url, origin, headers, body, options } = params;
+  const totalBytes = body.byteLength;
+  const onProgress = options?.onProgress;
+  const signal = options?.signal;
+
+  if (onProgress && typeof XMLHttpRequest === 'function' && !isDemoPatchedFetch()) {
+    onProgress({ phase: 'uploading', loaded: 0, total: totalBytes, percent: 0 });
+    return new Promise<BinaryUploadResponse>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, url, true);
+      // XHR always sends cookies for same-origin and omits them cross-origin when withCredentials is false,
+      // matching `directCredentials(origin)` (`same-origin` vs `omit`).
+      xhr.withCredentials = false;
+      for (const [key, value] of Object.entries(headers)) {
+        xhr.setRequestHeader(key, value);
+      }
+      const onAbortSignal = () => xhr.abort();
+      if (signal) signal.addEventListener('abort', onAbortSignal, { once: true });
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbortSignal);
+      };
+      if (xhr.upload) {
+        xhr.upload.addEventListener('progress', (ev) => {
+          const total = ev.lengthComputable && ev.total > 0 ? ev.total : totalBytes;
+          const loaded = total > 0 ? Math.min(ev.loaded, total) : ev.loaded;
+          const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 100;
+          onProgress({ phase: 'uploading', loaded, total, percent });
+        });
+      }
+      xhr.addEventListener('load', () => {
+        cleanup();
+        const ok = xhr.status >= 200 && xhr.status < 300;
+        if (ok) {
+          onProgress({ phase: 'uploading', loaded: totalBytes, total: totalBytes, percent: 100 });
+        }
+        resolve({
+          status: xhr.status,
+          ok,
+          text: xhr.responseText ?? '',
+          etag: xhr.getResponseHeader('ETag'),
+        });
+      });
+      xhr.addEventListener('error', () => {
+        cleanup();
+        reject(new TypeError('Failed to upload file'));
+      });
+      xhr.addEventListener('abort', () => {
+        cleanup();
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      });
+      xhr.send(body);
+    });
+  }
+
+  onProgress?.({ phase: 'uploading', loaded: 0, total: totalBytes, percent: 0 });
+  const res = await fetch(url, {
+    method,
+    credentials: directCredentials(origin),
+    headers,
+    body,
+    ...(signal ? { signal } : {}),
+  });
+  const text = await res.text();
+  if (res.ok) {
+    onProgress?.({ phase: 'uploading', loaded: totalBytes, total: totalBytes, percent: 100 });
+  }
+  return {
+    status: res.status,
+    ok: res.ok,
+    text,
+    etag: res.headers.get('ETag'),
+  };
+}
+
 /**
  * Create-only raw workspace file upload (`PUT /api/v1/threads/{id}/files/{*path}` with
  * `application/octet-stream`, `If-None-Match: *`, and a single-use core grant).
@@ -1313,8 +1422,10 @@ export async function apiUploadWorkspaceFile(
   threadId: string,
   relPath: string,
   file: Blob | File,
+  options?: UploadOptions,
 ): Promise<WorkspaceUploadResult> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  options?.onProgress?.({ phase: 'hashing', loaded: 0, total: file.size, percent: 0 });
   const bytes = await blobToBytes(file);
   const sha256 = await sha256Hex(bytes);
   const path = `/api/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
@@ -1338,27 +1449,20 @@ export async function apiUploadWorkspaceFile(
     Authorization: `Bearer ${granted.grant}`,
   };
   const captureId = recordHttpStart({ method: 'PUT', url, requestHeaders: headers });
-  let res: Response;
+  let res: BinaryUploadResponse;
   try {
-    res = await fetch(url, {
-      method: 'PUT',
-      credentials: directCredentials(origin),
-      headers,
-      body: bytes,
-    });
+    res = await sendBinaryUpload({ method: 'PUT', url, origin, headers, body: bytes, options });
   } catch (err) {
     recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
     throw err;
   }
   if (!res.ok) {
-    const apiErr = await parseApiErrorResponse(res, `Upload failed (HTTP ${res.status})`, {
-      notifyAuthOn401: false,
-    });
+    const { message, details } = extractApiErrorFromText(res.text, `Upload failed (HTTP ${res.status})`);
+    const apiErr = new ApiError(res.status, message, details);
     recordHttpFailure(captureId, res.status, apiErr.message);
     throw apiErr;
   }
-  const text = await res.text();
-  const parsed = (text ? JSON.parse(text) : {}) as {
+  const parsed = (res.text ? JSON.parse(res.text) : {}) as {
     path?: string;
     size_bytes?: number;
     sizeBytes?: number;
@@ -1373,7 +1477,7 @@ export async function apiUploadWorkspaceFile(
   const result: WorkspaceUploadResult = {
     path: parsed.path ?? relPath,
     sizeBytes: parsed.size_bytes ?? parsed.sizeBytes ?? bytes.byteLength,
-    etag: res.headers.get('ETag') ?? parsed.etag ?? '',
+    etag: res.etag ?? parsed.etag ?? '',
     ...(parsed.updatedAt ?? parsed.updated_at ? { updatedAt: parsed.updatedAt ?? parsed.updated_at } : {}),
     ...(parsed.isBinary !== undefined || parsed.is_binary !== undefined
       ? { isBinary: Boolean(parsed.isBinary ?? parsed.is_binary) }
@@ -1606,8 +1710,13 @@ export const apiRevokeSecretLease = (leaseId: string) =>
 export const apiUpdateGatePolicy = (p: { gateCrossHarness?: boolean; defaultUnmatchedAction?: 'allow' | 'hold' | 'deny' }) =>
   patch<ExecutionGatePolicy>('/api/v1/gate/policy', p);
 
-export async function apiUploadBlob(file: File, threadId?: string): Promise<Attachment> {
+export async function apiUploadBlob(
+  file: File,
+  threadId?: string,
+  options?: UploadOptions,
+): Promise<Attachment> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  options?.onProgress?.({ phase: 'hashing', loaded: 0, total: file.size, percent: 0 });
   const bytes = await blobToBytes(file);
   const sha256 = await sha256Hex(bytes);
   const name = file.name || 'upload.bin';
@@ -1633,27 +1742,20 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
     Authorization: `Bearer ${granted.grant}`,
   };
   const captureId = recordHttpStart({ method: 'POST', url, requestHeaders: headers });
-  let res: Response;
+  let res: BinaryUploadResponse;
   try {
-    res = await fetch(url, {
-      method: 'POST',
-      credentials: directCredentials(origin),
-      headers,
-      body: bytes,
-    });
+    res = await sendBinaryUpload({ method: 'POST', url, origin, headers, body: bytes, options });
   } catch (err) {
     recordHttpFailure(captureId, null, err instanceof Error ? err.message : String(err));
     throw err;
   }
   if (!res.ok) {
-    const apiErr = await parseApiErrorResponse(res, `Upload failed (HTTP ${res.status})`, {
-      notifyAuthOn401: false,
-    });
+    const { message, details } = extractApiErrorFromText(res.text, `Upload failed (HTTP ${res.status})`);
+    const apiErr = new ApiError(res.status, message, details);
     recordHttpFailure(captureId, res.status, apiErr.message);
     throw apiErr;
   }
-  const text = await res.text();
-  const manifest = JSON.parse(text) as Record<string, unknown>;
+  const manifest = JSON.parse(res.text) as Record<string, unknown>;
   recordHttpSuccess(captureId, res.status, manifest);
   const normalized = normalizeAttachmentFromWire({ ...manifest, uri: undefined });
   rememberStagedMediaBlob(normalized.sha256 ?? sha256, file);

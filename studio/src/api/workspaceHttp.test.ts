@@ -419,4 +419,139 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     expect(isBabylonUnavailableError(new ApiError(503, 'Babylon down', { code: 'babylon_unavailable' }))).toBe(true);
     expect(isStageExpiredError(new ApiError(409, 'Stage expired', { code: 'stage_expired' }))).toBe(true);
   });
+
+  it('reports real-time upload progress via XMLHttpRequest for workspace and blob uploads', async () => {
+    setStudioServiceOrigins({
+      aigisOrigin: 'https://ws.example.org',
+      babylonOrigin: 'https://babylon.example.org',
+    });
+    const payload = new TextEncoder().encode('abcdefghij');
+    const sha256 = await sha256Hex(payload);
+
+    interface RecordedXhr {
+      method: string;
+      url: string;
+      headers: Record<string, string>;
+      withCredentials: boolean;
+    }
+    const recorded: RecordedXhr[] = [];
+    const responses: Array<{ status: number; body: string; etag?: string }> = [
+      { status: 201, body: JSON.stringify({ path: 'uploads/big.bin', size_bytes: 10, etag: `"${sha256}"` }), etag: `"${sha256}"` },
+      { status: 200, body: JSON.stringify({ name: 'report.bin', media_type: 'application/octet-stream', size_bytes: 10, sha256 }) },
+      { status: 409, body: JSON.stringify({ error: 'already exists' }) },
+    ];
+
+    class MockXhr extends EventTarget {
+      upload = new EventTarget();
+      withCredentials = true;
+      status = 0;
+      responseText = '';
+      private reqMethod = '';
+      private reqUrl = '';
+      private reqHeaders: Record<string, string> = {};
+      private resEtag: string | null = null;
+
+      open(method: string, url: string) {
+        this.reqMethod = method;
+        this.reqUrl = url;
+      }
+
+      setRequestHeader(name: string, value: string) {
+        this.reqHeaders[name] = value;
+      }
+
+      getResponseHeader(name: string) {
+        return name.toLowerCase() === 'etag' ? this.resEtag : null;
+      }
+
+      send() {
+        recorded.push({
+          method: this.reqMethod,
+          url: this.reqUrl,
+          headers: { ...this.reqHeaders },
+          withCredentials: this.withCredentials,
+        });
+        const next = responses.shift()!;
+        const progressEvt = new Event('progress') as ProgressEvent;
+        Object.defineProperties(progressEvt, {
+          lengthComputable: { value: true },
+          loaded: { value: 5 },
+          total: { value: 10 },
+        });
+        this.upload.dispatchEvent(progressEvt);
+        this.status = next.status;
+        this.responseText = next.body;
+        this.resEtag = next.etag ?? null;
+        this.dispatchEvent(new Event('load'));
+      }
+
+      abort() {
+        this.dispatchEvent(new Event('abort'));
+      }
+    }
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(grantResponse('ws-xhr-1', 'https://ws.example.org'))
+      .mockResolvedValueOnce(grantResponse('babylon-xhr-1', 'https://babylon.example.org'))
+      .mockResolvedValueOnce(grantResponse('ws-xhr-2', 'https://ws.example.org'));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('XMLHttpRequest', MockXhr);
+
+    const wsEvents: Array<{ phase: string; percent: number; loaded: number; total: number }> = [];
+    const wsResult = await apiUploadWorkspaceFile(
+      'th',
+      'uploads/big.bin',
+      new File([payload], 'big.bin', { type: 'application/octet-stream' }),
+      { onProgress: (p) => wsEvents.push(p) },
+    );
+    expect(wsResult).toEqual({ path: 'uploads/big.bin', sizeBytes: 10, etag: `"${sha256}"` });
+    expect(wsEvents).toEqual([
+      { phase: 'hashing', loaded: 0, total: 10, percent: 0 },
+      { phase: 'uploading', loaded: 0, total: 10, percent: 0 },
+      { phase: 'uploading', loaded: 5, total: 10, percent: 50 },
+      { phase: 'uploading', loaded: 10, total: 10, percent: 100 },
+    ]);
+    expect(recorded[0]).toMatchObject({
+      method: 'PUT',
+      url: 'https://ws.example.org/api/v1/threads/th/files/uploads/big.bin',
+      withCredentials: false,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'If-None-Match': '*',
+        Authorization: 'Bearer ws-xhr-1',
+      },
+    });
+
+    const blobEvents: Array<{ phase: string; percent: number; loaded: number; total: number }> = [];
+    const blobResult = await apiUploadBlob(
+      new File([payload], 'report.bin', { type: 'application/octet-stream' }),
+      'th',
+      { onProgress: (p) => blobEvents.push(p) },
+    );
+    expect(blobResult.sha256).toBe(sha256);
+    expect(blobEvents.map((e) => `${e.phase}:${e.percent}`)).toEqual([
+      'hashing:0',
+      'uploading:0',
+      'uploading:50',
+      'uploading:100',
+    ]);
+    expect(recorded[1]).toMatchObject({
+      method: 'POST',
+      url: 'https://babylon.example.org/api/v1/blobs?name=report.bin&thread_id=th',
+      withCredentials: false,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        Authorization: 'Bearer babylon-xhr-1',
+      },
+    });
+
+    await expect(
+      apiUploadWorkspaceFile(
+        'th',
+        'uploads/big.bin',
+        new File([payload], 'big.bin', { type: 'application/octet-stream' }),
+        { onProgress: () => {} },
+      ),
+    ).rejects.toMatchObject({ status: 409, message: 'already exists' });
+  });
 });
