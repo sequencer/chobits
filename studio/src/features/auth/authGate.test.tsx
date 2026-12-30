@@ -199,6 +199,31 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     expect(consoleErr).not.toHaveBeenCalled();
   });
 
+  it('offers only OAuth sign-in on a plain 401 and preserves the Studio deep link', async () => {
+    const previous = window.location.href;
+    const returnTo = '/threads/thread-1?view=files&path=a%2Bb#post-3';
+    window.history.replaceState(null, '', returnTo);
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 401 }));
+
+    try {
+      root = createRoot(container);
+      await act(async () => root!.render(<App />));
+      await flushAsync();
+
+      const screen = container.querySelector('.cb-sign-in')!;
+      expect(screen.querySelector('input, form')).toBeNull();
+      expect(screen.textContent).not.toContain('HTTP 401');
+      const links = screen.querySelectorAll('a');
+      expect(links).toHaveLength(1);
+      const url = new URL(links[0]!.href);
+      expect(url.origin).toBe(window.location.origin);
+      expect(url.pathname).toBe('/oauth2/start');
+      expect(url.searchParams.get('rd')).toBe(returnTo);
+    } finally {
+      window.history.replaceState(null, '', previous);
+    }
+  });
+
   it('intercepts mid-session 401 errors globally and transitions out of the workspace', async () => {
     globalThis.fetch = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;

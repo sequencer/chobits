@@ -1,0 +1,158 @@
+@use 'sass:color';
+@use 'sass:list';
+@use '@carbon/react/scss/breakpoint' as *;
+@use '@carbon/react/scss/colors' as *;
+@use '@carbon/react/scss/motion' as *;
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+.cb-auth-screen.cb-sign-in {
+  display: block;
+  block-size: 100%;
+  overflow: auto;
+  padding: 0;
+  color-scheme: light dark;
+}
+
+.cb-sign-in {
+  .cb-sign-in__grid {
+    min-block-size: 100%;
+    padding-inline: 0;
+    --cds-grid-gutter: 0rem;
+  }
+
+  // Both columns occupy the same grid cells until the 16-column breakpoint.
+  &__panel, &__relief {
+    grid-row: 1;
+    grid-column-start: 1;
+
+    @include breakpoint(lg) { grid-column-start: auto; }
+  }
+
+  &__panel {
+    z-index: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    place-items: center;
+    padding-block: max($spacing-05, env(safe-area-inset-top)) max($spacing-05, env(safe-area-inset-bottom));
+    padding-inline: max($spacing-05, env(safe-area-inset-left)) max($spacing-05, env(safe-area-inset-right));
+
+    @include breakpoint(lg) {
+      padding: $spacing-08;
+      background: var(--cds-layer-01);
+    }
+  }
+
+  .cb-sign-in__tile {
+    inline-size: 100%;
+    max-inline-size: 25rem;
+    min-inline-size: 0;
+    padding: $spacing-06;
+    box-shadow: 0 $spacing-03 $spacing-08 var(--cds-shadow);
+    overflow-wrap: anywhere;
+
+    @include breakpoint(md) { padding: $spacing-07; }
+    @include breakpoint(lg) {
+      max-inline-size: 22rem;
+      padding: 0;
+      box-shadow: none;
+    }
+
+    h1 {
+      @include type.type-style('heading-04');
+      @include breakpoint(md) { @include type.type-style('heading-05'); }
+    }
+
+    p {
+      @include type.type-style('body-01');
+      color: var(--cds-text-secondary);
+      text-wrap: pretty;
+    }
+
+    a { inline-size: 100%; max-inline-size: none; }
+  }
+}
+
+// Each row is its own size container. A disc stays round as the viewport
+// changes, while the longer pieces absorb any extra space on wide screens.
+.cb-sign-in__relief {
+  --relief-shadow: #{rgba($blue-100, 0.48)};
+  display: grid;
+  grid-auto-rows: 1fr;
+  overflow: hidden;
+  background: linear-gradient($blue-20, $blue-90);
+
+  @media (prefers-color-scheme: dark) {
+    --relief-shadow: #{rgba($black, 0.8)};
+    background: linear-gradient($cool-gray-90, $black);
+  }
+}
+
+$cobalt: $blue-10, $blue-20, $blue-30, $blue-40, $blue-50, $blue-60;
+$obsidian: $cool-gray-70, $cool-gray-80, $cool-gray-90, $cool-gray-100,
+  color.mix($cool-gray-100, $black, 80%), color.mix($cool-gray-100, $black, 60%);
+
+.cb-sign-in__row {
+  container-type: size;
+  display: flex;
+  justify-content: center;
+  margin-inline: -10%;
+  gap: 1px;
+
+  @for $i from 1 through 6 {
+    &:nth-child(#{$i}) {
+      color: color.mix(list.nth($cobalt, $i), $purple-70, 90%);
+
+      @media (prefers-color-scheme: dark) {
+        color: color.mix(list.nth($obsidian, $i), $blue-90, 85%);
+      }
+    }
+  }
+
+  &:nth-child(2), &:nth-child(3), &:nth-child(5) {
+    display: none;
+    @include breakpoint(lg) { display: flex; }
+  }
+
+  > span {
+    flex: 1 0 195cqh;
+    margin-block: 0.6cqh;
+    border-radius: 50cqh;
+    background: linear-gradient(165deg, #{rgba($white, 0.09)}, transparent 65%, #{rgba($blue-100, 0.1)}), currentColor;
+    box-shadow:
+      inset 0.6cqh 1cqh 1.5cqh #{rgba($white, 0.26)},
+      inset -0.8cqh -1cqh 1.4cqh #{rgba($blue-100, 0.35)},
+      8cqh 11cqh 3cqh var(--relief-shadow);
+  }
+
+  .cb-sign-in__disc { flex: 0 0 99cqh; }
+
+  .cb-sign-in__bar {
+    flex-basis: 250cqh;
+    @include breakpoint(lg) { border-radius: 16cqh; }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: cb-relief-slide ($duration-slow-02 * 6) motion(entrance, expressive);
+    &:nth-child(even) { --slide: -7%; }
+    .cb-sign-in__pill {
+      animation: cb-relief-expand ($duration-slow-02 * 6) motion(standard, expressive);
+    }
+
+    @media (hover: hover) {
+      > span {
+        transition: filter $duration-moderate-02 motion(standard, productive),
+          transform $duration-moderate-02 motion(standard, productive);
+        &:hover { filter: brightness(0.88); transform: scale(0.98); }
+      }
+    }
+  }
+}
+
+@keyframes cb-relief-slide {
+  from { transform: translateX(var(--slide, 7%)); }
+}
+
+@keyframes cb-relief-expand {
+  from { flex-basis: 110cqh; }
+}

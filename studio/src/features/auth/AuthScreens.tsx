@@ -1,16 +1,22 @@
 import { useState, type FormEvent, type JSX } from 'react';
 import {
   Button,
+  Column,
   Form,
   GlobalTheme,
+  Grid,
   InlineNotification,
   Loading,
   Stack,
   TextInput,
+  Theme,
   Tile,
+  usePrefersDarkScheme,
 } from '@carbon/react';
+import { ArrowRight } from '@carbon/icons-react';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import './sign-in.scss';
 
 export const USER_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -150,21 +156,62 @@ export interface UnauthorizedScreenProps {
   message?: string;
 }
 
+const reliefRows = [
+  ['bar', 'pill', 'disc', 'pill', 'disc'],
+  ['disc', 'bar', 'pill', 'disc', 'pill'],
+  ['pill', 'disc', 'disc', 'bar', 'pill'],
+  ['bar', 'disc', 'pill', 'disc', 'bar'],
+  ['pill', 'bar', 'disc', 'pill', 'disc'],
+  ['disc', 'pill', 'disc', 'pill', 'bar'],
+];
+
+function oauthStartUrl(): string {
+  if (typeof window === 'undefined') return '/oauth2/start';
+  const { pathname, search, hash } = window.location;
+  const returnTo = pathname.startsWith('//') ? '/' : pathname + search + hash;
+  return `/oauth2/start?rd=${encodeURIComponent(returnTo)}`;
+}
+
 export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
+  const dark = usePrefersDarkScheme();
+  // A plain challenge is the normal entry point. Keep specific session errors visible.
+  const showMessage =
+    message && message !== 'HTTP 401' && message !== 'Missing X-Auth-Issuer / X-Auth-Subject';
+
   return (
-    <GlobalTheme theme={resolveAuthTheme()}>
-      <div className="gl-auth-screen cb-auth-screen" data-studio-settled="true">
-        <Tile className="cb-auth-tile">
-          <Stack gap={5}>
-            <h1 className="cb-auth-heading">{ts('authUnauthorizedTitle')}</h1>
-            <p className="cb-auth-subtitle">{message || ts('authUnauthorizedDefaultMsg')}</p>
-            <Button type="button" onClick={() => window.location.reload()}>
-              {ts('authReloadBtn')}
-            </Button>
-          </Stack>
-        </Tile>
-      </div>
-    </GlobalTheme>
+    <Theme
+      as="main"
+      theme={dark ? 'g100' : 'g10'}
+      className="cb-auth-screen cb-sign-in"
+      data-studio-settled="true"
+    >
+      <Grid fullWidth className="cb-sign-in__grid">
+        <Column sm={4} md={8} lg={6} className="cb-sign-in__panel">
+          <Tile className="cb-sign-in__tile">
+            <Stack gap={7}>
+              <img src="/icon.svg" alt="" width="48" height="48" />
+              <Stack gap={4}>
+                <h1>{ts('authUnauthorizedTitle')}</h1>
+                <p>{ts('authUnauthorizedDefaultMsg')}</p>
+                {showMessage && <p role="status">{message}</p>}
+              </Stack>
+              <Button as="a" href={oauthStartUrl()} kind="primary" size="xl" renderIcon={ArrowRight}>
+                {ts('authSignInBtn')}
+              </Button>
+            </Stack>
+          </Tile>
+        </Column>
+        <Column sm={4} md={8} lg={10} className="cb-sign-in__relief" aria-hidden="true">
+          {reliefRows.map((row, index) => (
+            <div className="cb-sign-in__row" key={index}>
+              {row.map((shape, i) => (
+                <span className={`cb-sign-in__${shape}`} key={i} />
+              ))}
+            </div>
+          ))}
+        </Column>
+      </Grid>
+    </Theme>
   );
 }
