@@ -1,4 +1,5 @@
 import '@carbon/charts-react/styles.css';
+import treemapColors from './treemap.module.scss';
 import { useEffect, useMemo, useRef } from 'react';
 import {
   ChartTheme,
@@ -168,6 +169,8 @@ function useChartResize(ref: React.RefObject<RawTreemapChart | RawSimpleBarChart
   }, [ref]);
 }
 
+const treemapHues = ['teal', 'blue', 'purple', 'red', 'green', 'neutral'];
+
 export function CarbonTreemapImpl({ data, height = '132px' }: CarbonTreemapProps) {
   const chartTheme = useCarbonChartTheme();
   const ref = useRef<RawTreemapChart>(null);
@@ -184,6 +187,13 @@ export function CarbonTreemapImpl({ data, height = '132px' }: CarbonTreemapProps
   })), [data]);
   const byGroup = useMemo(() => new Map(data.map((d) => [d.group ?? d.name, d])), [data]);
   const options = useMemo<TreemapChartOptions>(() => ({
+    color: {
+      scale: Object.fromEntries(groups.map(({ name }, index) => {
+        const hue = treemapHues[index % treemapHues.length];
+        const theme = chartTheme === ChartTheme.G100 ? 'dark' : 'light';
+        return [name, treemapColors[`${theme}-${hue}`]];
+      })),
+    },
     theme: chartTheme,
     height,
     resizable: false,
@@ -201,7 +211,7 @@ export function CarbonTreemapImpl({ data, height = '132px' }: CarbonTreemapProps
         return label.innerHTML;
       },
     },
-  }), [byGroup, chartTheme, height]);
+  }), [byGroup, chartTheme, groups, height]);
   return <TreemapChart ref={ref} data={groups} options={options} />;
 }
 

@@ -294,6 +294,9 @@
   li span:first-child { @include mono-code; overflow-wrap: anywhere; }
   li span:last-child { flex: none; }
 }
+// Override Carbon Charts’ inline black/white labels with the panel’s theme color.
+.cb-run-breakdown .cds--cc--treemap text { fill: var(--cds-text-primary) !important; }
+.cb-run-breakdown .cds--cc--treemap rect.leaf:hover { stroke: var(--cds-focus); }
 .cb-run-rank { margin-inline-end: $spacing-03; color: var(--cds-text-secondary); }
 .cb-run-details > summary {
   @include type.type-style('label-01');
