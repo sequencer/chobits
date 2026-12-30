@@ -34,7 +34,7 @@ export const PANEL_MESSAGES = definePairs({
   wikiPageSectionsCount: ["{count} 个章节", "{count} sections"],
   noProjectOpen: ["未分类（直接参与者）", "Uncategorized"],
   membersLabel: ["成员", "Members"], projectSharedHint: ["权限共享给此项目下的所有话题", "shared across all project threads"],
-  unassignedThreadHint: ["未归属任何项目，对参与者公开。", "This thread is shared with its participants."], moveToProject: ["移至项目", "Move to project"],
+  unassignedThreadHint: ["未归属任何项目，对参与者公开。", "This thread is shared with its participants."],
   newProjectBtn: ["+ 新建项目", "+ New"],
   statusUnknown: ["状态未知", "Unknown"], you: ["你", "You"],
   pendingInvites: ["待接受的邀请 ({count})", "Pending invitations ({count})"],

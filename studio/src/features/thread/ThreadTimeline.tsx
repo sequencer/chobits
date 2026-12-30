@@ -1233,18 +1233,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         <div className="cb-activity-bar">
           <h2 className="cb-activity-heading">{t('activityHeading')}</h2>
           <div className="cb-activity-controls">
-            {canTalk && streamData.posts.length >= 2 && (
-              <Button
-                kind={mainFuse.selectMode ? 'tertiary' : 'ghost'}
-                size="sm"
-                renderIcon={ListChecked}
-                aria-pressed={mainFuse.selectMode}
-                data-testid="enter-fuse-select-btn"
-                onClick={() => (mainFuse.selectMode ? mainFuse.exitSelectMode() : mainFuse.enterSelectMode())}
-              >
-                {t('fuseSelectModeBtn')}
-              </Button>
-            )}
             {!detached && range.newer === 0 && canFoldBack && (
               <Button kind="ghost" size="sm" onClick={jumpLatest}>
                 {t('foldEarlierTurns')}
