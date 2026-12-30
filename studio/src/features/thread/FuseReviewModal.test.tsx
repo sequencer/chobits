@@ -254,6 +254,7 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     expect(container.querySelector('[data-post-seq="2"]')).toBeNull();
     expect(container.querySelector('[data-post-seq="3"]')).toBeNull();
     expect(container.querySelector('[data-post-seq="4"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="toggle-include-folded"]')).toBeNull();
     expect(container.querySelector('[data-testid="folded-posts-4"]')).toBeNull();
 
     // Expand folded posts disclosure on #4

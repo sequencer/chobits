@@ -1,4 +1,4 @@
-import { HISTORY_LIMIT, POST_PAGE_SIZE, latestPage, mergeHistoryPage, postsOf, timelineThread } from '../../lib/threadHistory';
+import { POST_PAGE_SIZE, latestPage, mergeHistoryPage, postsOf, timelineThread } from '../../lib/threadHistory';
 import { threadCanonicalId, type ThreadPostItem } from '../../types/models';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
@@ -53,24 +53,17 @@ export function createPostHistoryActions({ read, connected, mapThread }: Depende
       mapThread(threadId, latestPage);
     },
     async loadThreadPostSources(threadId, seqs) {
-      if (!connected || seqs.length === 0) return { loaded: 0 };
+      if (!connected || !seqs.length) return { posts: [] };
+      // Keep an agreement's originals separate from the paginated timeline.
       return runCatch(async () => {
         const fetched = new Map<number, ThreadPostItem>();
-        for (const seq of new Set(seqs)) {
-          if (fetched.size >= HISTORY_LIMIT) break;
-          try {
-            const res = await api.apiGetThreadPost(threadId, seq, { chain: true, replies: false, includeFolded: true });
-            fetched.set(seq, res.post);
-            for (const post of res.chain) {
-              if (fetched.size >= HISTORY_LIMIT) break;
-              fetched.set(post.seq, post);
-            }
-          } catch { /* skip unavailable source */ }
+        for (const seq of [...seqs].reverse()) {
+          if (fetched.has(seq)) continue;
+          const { post, chain } = await api.apiGetThreadPost(threadId, seq, { chain: true, includeFolded: true });
+          fetched.set(post.seq, post);
+          for (const ancestor of chain) fetched.set(ancestor.seq, ancestor);
         }
-        if (fetched.size > 0) {
-          mapThread(threadId, (t) => mergeHistoryPage(t, [...fetched.values()].sort((a, b) => a.seq - b.seq), 'replace', true));
-        }
-        return { loaded: fetched.size };
+        return { posts: seqs.flatMap((seq) => fetched.get(seq) ?? []) };
       });
     },
   } satisfies Partial<StudioApi>;

@@ -127,6 +127,7 @@ export const INITIAL_IDENTITIES: Identity[] = [
 export const INITIAL_WORKER_RESOURCES: WorkerResource[] = [
   {
     id: 'wrk-codex-laptop', address: 'codex-runner@laptop', name: 'codex-runner', site: 'laptop', harness: 'codex', defaultModel: 'gpt-6.3-astra', status: 'online',
+    allowedPermissions: ['read-only', 'workspace-write'],
     models: [
       { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', isDefault: true, reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultReasoningEffort: 'medium' },
       { id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
@@ -135,6 +136,7 @@ export const INITIAL_WORKER_RESOURCES: WorkerResource[] = [
   },
   {
     id: 'wrk-opencode-laptop', address: 'opencode-runner@laptop', name: 'opencode-runner', site: 'laptop', harness: 'opencode', defaultModel: 'qwen3-coder-480b', status: 'online',
+    allowedPermissions: ['read-only', 'workspace-write'],
     models: [
       { id: 'qwen3-coder-480b', displayName: 'Qwen3-Coder 480B', isDefault: true, reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
     ],

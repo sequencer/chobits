@@ -57,7 +57,7 @@ export function resolveEffectiveSummaryAgent(thread: Thread, identities: readonl
 }
 
 export function isThreadSummaryRefreshing(thread: Thread): boolean {
-  return threadActivity(thread.items).refreshing;
+  return threadActivity(thread.items).summaryRun !== null;
 }
 
 export function hasActiveThreadTurn(thread: Thread, executionHolds: readonly ExecutionGateHold[] = []): boolean {

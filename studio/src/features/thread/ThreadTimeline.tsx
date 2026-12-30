@@ -24,7 +24,7 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
-  formatVisibleAddress, formatVisibleName, prettifyComposerText, prettifyPlainTextMentions,
+  formatVisibleAddress, prettifyComposerText, prettifyPlainTextMentions, stripAddressUuids,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
@@ -240,7 +240,7 @@ const RunActivityItem = memo(function RunActivityItem({
           title={hasSteps ? (isExpanded ? t('collapseToolCalls') : t('expandToolCalls')) : t('inspectRun')}
           onClick={() => (hasSteps ? setIsExpanded((v) => !v) : actions.openRunInspector(run.runId, threadId))}
         >
-          <IconIndicator kind="in-progress" label={translateRunStatus(run.status, tc)} compact />
+          <IconIndicator kind="in-progress" label={translateRunStatus(run.status, tc)} />
           <Avatar address={run.agent} size="xs" disablePopover />
           <IdentityBadge address={run.agent} disablePopover />
           <span className="cb-live-run-text">{stageText}</span>
@@ -315,6 +315,83 @@ interface TimelineTurnProps {
   handlers: TimelineTurnHandlers;
 }
 
+function FoldedSources({ threadId, post, loaded, localSite, onError }: {
+  threadId: string; post: ThreadPostItem; loaded: ThreadPostItem[]; localSite: string | null;
+  onError: TimelineTurnHandlers['onError'];
+}) {
+  const actions = useStudioActions();
+  const t = useSliceT(THREAD_MESSAGES);
+  const [foldedOpen, setFoldedOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [fetched, setFetched] = useState<ThreadPostItem[]>([]);
+  const seqs = [...new Set(post.fusedSourceSeqs)].sort((a, b) => a - b);
+  const bySeq = new Map([...fetched, ...loaded].map((source) => [source.seq, source]));
+  const foldedPosts = seqs.flatMap((seq) => bySeq.get(seq) ?? []);
+
+  const toggleSources = async () => {
+    setFoldedOpen(!foldedOpen);
+    if (foldedOpen || loading || foldedPosts.length === seqs.length) return;
+    setLoading(true);
+    const { posts } = await actions.loadThreadPostSources(threadId, seqs.filter((seq) => !bySeq.has(seq)));
+    if (posts) setFetched((prev) => [...prev, ...posts]);
+    setLoading(false);
+  };
+
+  return (
+    <div className="cb-fused-section" data-testid={`fused-section-${post.seq}`}>
+      <div className="cb-fused-bar">
+        <Tag type="teal" size="sm">
+          {t('fuseAgreementTag', { count: seqs.length })}
+        </Tag>
+        <button
+          type="button"
+          className="cb-fused-toggle-btn"
+          aria-expanded={foldedOpen}
+          data-testid={`fused-toggle-${post.seq}`}
+          onClick={toggleSources}
+        >
+          {foldedOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+          <span>
+            {foldedOpen
+              ? t('fuseHideFoldedBtn')
+              : t('fuseShowFoldedBtn', {
+                  count: seqs.length,
+                  start: seqs[0]!,
+                  end: seqs[seqs.length - 1]!,
+                })}
+          </span>
+        </button>
+      </div>
+      {foldedOpen && (
+        <div className="cb-folded-posts-box" data-testid={`folded-posts-${post.seq}`}>
+          {loading && <InlineLoading description={t('fuseLoadingSources')} />}
+          {!loading && foldedPosts.length < seqs.length && <span role="alert">{t('fuseMissingSources')}</span>}
+          {foldedPosts.map((fp) => (
+            <div key={`folded-${fp.id}`} className="cb-folded-post-item" data-testid={`folded-post-${fp.seq}`}>
+              <div className="cb-folded-post-head">
+                <Avatar address={fp.author} size="sm" disablePopover />
+                <IdentityBadge address={fp.author} localSite={localSite} hideAt />
+                <span className="dl-meta-time">#{fp.seq} &middot; {formatLocalDateTime(fp.createdAt)}</span>
+              </div>
+              <div className="cb-folded-post-body">
+                <MarkdownBody
+                  text={fp.body}
+                  mentions={fp.mentions}
+                  attachments={fp.attachments}
+                  authorSite={extractSiteFromAddress(fp.author)}
+                  localSite={localSite}
+                  onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
+                />
+                <PostAttachments attachments={fp.attachments} threadId={threadId} onError={onError} />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const TimelineTurn = memo(
   function TimelineTurn({
     mode, threadId, localSite, entry, referenceRows, timelineFilter, canTalk, turnClass,
@@ -326,8 +403,6 @@ const TimelineTurn = memo(
     const t = useSliceT(THREAD_MESSAGES);
     const { post, extracted, runs, events, holds, nonAdjacentChildSeqs, foldedPosts } = entry;
     const isChain = mode === 'chain';
-    const [foldedOpen, setFoldedOpen] = useState(false);
-
     const handleDoubleClick = (e: ReactMouseEvent<HTMLElement>) => {
       if (selectMode || !canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code, img, audio, video')) return;
       const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
@@ -364,7 +439,7 @@ const TimelineTurn = memo(
               <div key={`ref-${idx}-${ref.seq}`} className={`dl-ref-row ${idx === 0 ? 'is-first-ref' : 'is-mid-ref'}${ref.isOriginCollapsed ? ' is-collapsed-origin' : ''}`}>
                 <button type="button" className="dl-ref-trigger" onClick={() => handlers.openChain(ref.seq)} title={`${t('viewChain')} (#${ref.seq} @${formatVisibleAddress(ref.author)})`}>
                   <Avatar address={ref.author} size="xs" disablePopover />
-                  <span className="dl-ref-author">{formatVisibleName(ref.author)}</span>
+                  <span className="dl-ref-author"><IdentityBadge address={ref.author} localSite={localSite} hideAt disablePopover /></span>
                   <span className="dl-ref-seq mono">#{ref.seq}</span>
                   <span className="dl-ref-quote-pill">
                     {ref.isExplicitQuote && <span className="dl-ref-quote-mark" aria-hidden="true">&ldquo;</span>}
@@ -424,13 +499,13 @@ const TimelineTurn = memo(
             </button>
           )}
           <div className="dl-avatar-col">
-            {isSameSpeaker ? <span className="dl-gutter-seq">#{post.seq}</span> : <Avatar address={post.author} size="sm" />}
+            {isSameSpeaker ? <span className="dl-gutter-seq">#{post.seq}</span> : <Avatar address={post.author} size="md" />}
           </div>
           <div className="dl-main-col">
             {!isSameSpeaker && (
               <div className="dl-head">
                 <div className="dl-author-line">
-                  <IdentityBadge address={post.author} />
+                  <IdentityBadge address={post.author} localSite={localSite} />
                   <span className="dl-meta-time">#{post.seq} &middot; {formatLocalDateTime(post.createdAt)}</span>
                   {isAdjacentReply && typeof post.inReplyTo === 'number' && (
                     isChain ? (
@@ -458,6 +533,7 @@ const TimelineTurn = memo(
             <div className="dl-turn-prose">
               <MarkdownBody
                 text={extracted.displayBody}
+                mentions={post.mentions}
                 attachments={post.attachments}
                 authorSite={extractSiteFromAddress(post.author)}
                 localSite={localSite}
@@ -468,55 +544,8 @@ const TimelineTurn = memo(
               />
             </div>
 
-            {foldedPosts.length > 0 && (
-              <div className="cb-fused-section" data-testid={`fused-section-${post.seq}`}>
-                <div className="cb-fused-bar">
-                  <Tag type="teal" size="sm">
-                    {t('fuseAgreementTag', { count: foldedPosts.length })}
-                  </Tag>
-                  <button
-                    type="button"
-                    className="cb-fused-toggle-btn"
-                    aria-expanded={foldedOpen}
-                    data-testid={`fused-toggle-${post.seq}`}
-                    onClick={() => setFoldedOpen((v) => !v)}
-                  >
-                    {foldedOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-                    <span>
-                      {foldedOpen
-                        ? t('fuseHideFoldedBtn')
-                        : t('fuseShowFoldedBtn', {
-                            count: foldedPosts.length,
-                            start: foldedPosts[0]!.seq,
-                            end: foldedPosts[foldedPosts.length - 1]!.seq,
-                          })}
-                    </span>
-                  </button>
-                </div>
-                {foldedOpen && (
-                  <div className="cb-folded-posts-box" data-testid={`folded-posts-${post.seq}`}>
-                    {foldedPosts.map((fp) => (
-                      <div key={`folded-${fp.id}`} className="cb-folded-post-item" data-testid={`folded-post-${fp.seq}`}>
-                        <div className="cb-folded-post-head">
-                          <Avatar address={fp.author} size="xs" disablePopover />
-                          <IdentityBadge address={fp.author} />
-                          <span className="dl-meta-time">#{fp.seq} &middot; {formatLocalDateTime(fp.createdAt)}</span>
-                        </div>
-                        <div className="cb-folded-post-body">
-                          <MarkdownBody
-                            text={fp.body}
-                            attachments={fp.attachments}
-                            authorSite={extractSiteFromAddress(fp.author)}
-                            localSite={localSite}
-                            onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
-                          />
-                          <PostAttachments attachments={fp.attachments} threadId={threadId} onError={handlers.onError} />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+            {Boolean(post.fusedSourceSeqs?.length) && (
+              <FoldedSources threadId={threadId} post={post} loaded={foldedPosts} localSite={localSite} onError={handlers.onError} />
             )}
 
             <PostAttachments attachments={post.attachments} threadId={threadId} onError={handlers.onError} />
@@ -636,10 +665,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const [selectionQuote, setSelectionQuote] = useState<PendingSelectionQuote | null>(null);
   const [returningFromChain, setReturningFromChain] = useState(false);
   const [mainContextMenu, setMainContextMenu] = useState<PostContextMenuState | null>(null);
-  const [includeFolded, setIncludeFolded] = useState(thread.postHistory?.includeFolded ?? false);
   const [pageError, setPageError] = useState<{
     message: string;
-    retry: { direction: 'earlier' | 'newer' | 'replace'; folded: boolean; target?: number };
+    retry: { direction: 'earlier' | 'newer' | 'replace'; target?: number };
   } | null>(null);
   const [timelineError, setTimelineError] = useState<TimelineError | null>(null);
   const [paging, setPaging] = useState(false);
@@ -655,8 +683,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
   const [buildStream] = useState(createThreadStreamBuilder);
   const streamData = useMemo(
-    () => buildStream(timelineThread(thread), threadHolds, includeFolded),
-    [buildStream, thread, threadHolds, includeFolded],
+    () => buildStream(timelineThread(thread), threadHolds, false),
+    [buildStream, thread, threadHolds],
   );
   // The store subscription can publish the page one render after the
   // request resolves. Move the fold only once the new posts are indexed.
@@ -753,21 +781,20 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   });
 
   const fetchPage = useCallback(async (
-    direction: 'earlier' | 'newer' | 'replace', folded: boolean, target?: number,
+    direction: 'earlier' | 'newer' | 'replace', target?: number,
   ) => {
     const request = ++pageRequest.current;
     wasNearBottomRef.current = false;
     setPaging(true);
     setPageError(null);
-    const result = await actions.loadThreadPage(thread.id, direction, folded, target);
+    const result = await actions.loadThreadPage(thread.id, direction, false, target);
     if (pageRequest.current !== request) return;
     setPaging(false);
     if (result.error || (target !== undefined && !result.loaded)) {
-      setPageError({ message: result.error ?? '', retry: { direction, folded, target } });
+      setPageError({ message: result.error ?? '', retry: { direction, target } });
       return;
     }
     if (direction === 'replace') {
-      setIncludeFolded(folded);
       setReplyWindow({ ...LATEST_REPLIES });
       setPendingScrollSeq(target ?? null);
     } else if (result.loaded && windowEnd) {
@@ -778,12 +805,12 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const moveWindow = useCallback((direction: 'earlier' | 'newer') => {
     if (paging) return;
     if (direction === 'earlier' ? canLoadEarlier : detached && range.newer === 0) {
-      void fetchPage(direction, includeFolded);
+      void fetchPage(direction);
       return;
     }
     setWindowAnchorNonce((n) => n + 1);
     setReplyWindow((prev) => moveReplyWindow(streamData, prev, direction));
-  }, [canLoadEarlier, detached, fetchPage, includeFolded, paging, range.newer, streamData]);
+  }, [canLoadEarlier, detached, fetchPage, paging, range.newer, streamData]);
 
   const jumpLatest = () => {
     pageRequest.current++;
@@ -841,7 +868,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     const data = streamDataRef.current;
     if (!data.entryBySeq.has(seq)) seq = data.resolvedAgreementBySeq.get(seq) ?? seq;
     if (!data.entryBySeq.has(seq)) {
-      if (backendConnected) void fetchPage('replace', includeFolded, seq);
+      if (backendConnected) void fetchPage('replace', seq);
       return;
     }
     setReplyWindow(windowAroundPost(data, seq));
@@ -849,7 +876,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     setFlashingSeq(seq);
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => setFlashingSeq((cur) => (cur === seq ? null : cur)), 1600);
-  }, [backendConnected, fetchPage, includeFolded]);
+  }, [backendConnected, fetchPage]);
 
   useEffect(() => {
     if (!scrollTargetSeq || handledScrollNonceRef.current === scrollTargetSeq.nonce) return;
@@ -1120,20 +1147,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                 {t('fuseSelectModeBtn')}
               </Button>
             )}
-            <Button
-              kind={includeFolded ? 'tertiary' : 'ghost'}
-              size="sm"
-              disabled={paging}
-              aria-pressed={includeFolded}
-              data-testid="toggle-include-folded"
-              onClick={() => {
-                const next = !includeFolded;
-                if (backendConnected) void fetchPage('replace', next, detached || range.newer ? windowEnd : undefined);
-                else setIncludeFolded(next);
-              }}
-            >
-              {t('fuseIncludeFoldedLabel')}
-            </Button>
             {!detached && range.newer === 0 && canFoldBack && (
               <Button kind="ghost" size="sm" onClick={jumpLatest}>
                 {t('foldEarlierTurns')}
@@ -1274,7 +1287,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                   kind="ghost"
                   size="sm"
                   disabled={paging}
-                  onClick={() => void fetchPage(pageError.retry.direction, pageError.retry.folded, pageError.retry.target)}
+                  onClick={() => void fetchPage(pageError.retry.direction, pageError.retry.target)}
                 >
                   {git('retry')}
                 </Button>
@@ -1376,8 +1389,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                           <Tag size="sm" type={sub.status === 'rejected' ? 'red' : 'purple'}>
                             {sub.status === 'rejected' ? t('remotePendingRejectedBadge') : t('remotePendingBadge')}
                           </Tag>
-                          <IdentityBadge address={sub.author} />
-                          <span className="cb-run-meta">{sub.body || sub.kind}</span>
+                          <IdentityBadge address={sub.author} localSite={localSite} hideAt />
+                          <span className="cb-run-meta">{stripAddressUuids(sub.body || sub.kind)}</span>
                         </div>
                         {sub.error && <span className="cb-run-meta">{sub.error}</span>}
                       </div>

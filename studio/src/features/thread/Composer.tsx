@@ -534,7 +534,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
           ) : null}
 
           <div className="dl-row">
-            <div className="dl-avatar-col"><Avatar address={viewer} size="sm" disablePopover /></div>
+            <div className="dl-avatar-col"><Avatar address={viewer} size="md" disablePopover /></div>
             <div className="dl-main-col">
               <div
                 ref={capsuleRef}

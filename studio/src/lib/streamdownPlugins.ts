@@ -99,6 +99,7 @@ export function isAllowedRenderedLinkHref(href: string): boolean {
 
 interface MdastNode {
   type: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
   value?: string;
   url?: string;
   alt?: string | null;
@@ -163,11 +164,32 @@ function stripUuidsInSubtree(nodes: MdastNode[]): void {
   }
 }
 
+// GFM splits @agent@site.example~uuid into text, an email link, and text.
+// Rejoin literal autolinks before matching accounts, including quote headers.
+// Explicit links and angle-bracket autolinks have extra source delimiters.
+function restoreAccountText(nodes: MdastNode[]): void {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]!;
+    if (node.type !== 'link' || !node.url?.startsWith('mailto:')) continue;
+    const label = flattenMdastText(node);
+    const start = node.position?.start.offset;
+    if (node.url !== 'mailto:' + label || start === undefined || node.position?.end.offset !== start + label.length) continue;
+    const prev = nodes[i - 1], next = nodes[i + 1];
+    const before = prev?.type === 'text' ? prev.value ?? '' : '';
+    const after = next?.type === 'text' ? next.value ?? '' : '';
+    const first = prev?.type === 'text' ? i - 1 : i;
+    const last = next?.type === 'text' ? i + 1 : i;
+    nodes.splice(first, last - first + 1, { type: 'text', value: before + label + after });
+    i = first;
+  }
+}
+
 function transformMdastChildren(
   nodes: MdastNode[],
   defs: Map<string, RefDef>,
   enableStructuredQuotes?: boolean,
 ): void {
+  restoreAccountText(nodes);
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     if (!node) continue;
@@ -202,7 +224,11 @@ function transformMdastChildren(
       continue;
     }
 
-    if (node.type === 'blockquote' && enableStructuredQuotes) extractQuoteHeader(node);
+    if (node.type === 'blockquote' && enableStructuredQuotes) {
+      const header = node.children?.[0]?.children;
+      if (header) restoreAccountText(header);
+      extractQuoteHeader(node);
+    }
 
     if (node.type === 'image' || node.type === 'imageReference' || node.type === 'link' || node.type === 'linkReference') {
       const isImg = node.type === 'image' || node.type === 'imageReference';

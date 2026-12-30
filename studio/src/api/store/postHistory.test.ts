@@ -74,6 +74,20 @@ function historyFixture(items: Thread['items']) {
   };
 }
 
+it('fetches missing originals in order without replacing the timeline or including unrelated ancestors', async () => {
+  const state = historyFixture(page(100));
+  const before = state.read();
+  const posts = page(5, 5);
+  const fetchPost = vi.spyOn(api, 'apiGetThreadPost').mockResolvedValue({
+    post: posts[4]!, chain: posts.slice(0, 4), replies: [],
+  });
+  const result = await state.loadThreadPostSources(state.id, [4, 5]);
+  expect(result).toEqual({ posts: posts.slice(3) });
+  expect(fetchPost).toHaveBeenCalledTimes(1);
+  expect(fetchPost).toHaveBeenCalledWith(state.id, 5, { chain: true, includeFolded: true });
+  expect(state.read()).toBe(before);
+});
+
 it('pages both ways across gaps and holds at most four pages plus the live tail', async () => {
   const newest = 1_000_001;
   const state = historyFixture(page(newest, 50, 2));

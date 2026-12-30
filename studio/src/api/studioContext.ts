@@ -91,7 +91,7 @@ export interface StudioApi {
   loadOlderThreadPosts(threadId: string): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
   loadThreadPage(threadId: string, direction: 'earlier' | 'newer' | 'replace', includeFolded: boolean, target?: number): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
   returnToLatest(threadId: string): void;
-  loadThreadPostSources(threadId: string, seqs: number[]): Promise<{ loaded?: number; error?: string }>;
+  loadThreadPostSources(threadId: string, seqs: number[]): Promise<{ posts?: ThreadPostItem[]; error?: string }>;
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): Promise<{ error?: string }>;
   updateParticipant(threadId: string, address: string, change: { triggerPolicy: AgentTriggerPolicy } | { role: ThreadRole }): Promise<{ error?: string }>;
   leaveThread(threadId: string): Promise<{ error?: string }>;

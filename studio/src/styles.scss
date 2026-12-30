@@ -712,7 +712,7 @@ $proj-colors: (
   background: var(--cds-layer-02);
 
   &.agent { border-radius: 2px; }
-  &.is-clickable {
+  &.is-interactive {
     cursor: pointer;
     &:hover, &:focus-visible { @include focus-inset(1px); }
   }
@@ -740,28 +740,20 @@ $proj-colors: (
     &:focus-visible { @include focus-inset(2px); }
   }
 
-  &.gl-mention-chip, &.gl-mention-chip.agent {
-    padding: 0;
-    background: transparent;
-    border: none;
+  &.gl-mention-chip {
+    display: inline;
+    padding-inline: $spacing-01;
     font-family: var(--sans);
     font-size: inherit;
     line-height: inherit;
+    overflow-wrap: anywhere;
     color: var(--cds-text-primary);
-  }
-  &.gl-mention-chip {
-    .id-at { font-family: var(--mono); font-size: 0.88em; color: var(--cds-text-secondary); margin-right: 0.03em; }
-    .id-name {
-      font-weight: 600;
-      color: var(--cds-text-primary);
-      text-decoration: underline;
-      text-decoration-color: var(--cds-border-strong-01);
-      text-decoration-thickness: 1px;
-      text-underline-offset: 0.2em;
-      transition: color $duration-fast-01 motion(standard, productive), text-decoration-color $duration-fast-01 motion(standard, productive);
-    }
-    &:not(.is-full) .id-site { display: none; }
-    &:hover .id-name, &.is-popover-open .id-name { color: var(--cds-link-primary); text-decoration-color: var(--cds-link-primary); }
+    background: var(--cds-highlight);
+    box-decoration-break: clone;
+    .id-at, .id-name, .id-site { color: inherit; }
+    .id-name { font-weight: 600; }
+    &.agent { font-family: var(--mono); @include type.type-style('code-02'); }
+    &[role='button']:hover .id-name, &.is-popover-open .id-name { color: inherit; text-decoration: underline; }
   }
   &.is-deleted { color: var(--cds-text-disabled); font-style: italic; }
 }
@@ -997,7 +989,6 @@ $proj-colors: (
   border: none;
   color: var(--cds-text-primary);
 }
-.cb-summary-body .chobits-streamdown-root [data-streamdown='inline-code'], .cb-summary-body code.md-inline-code { background: var(--cds-layer-02); }
 html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-body'] pre > code > span > span { color: var(--shiki-dark, var(--sdm-c, inherit)); }
 
 // 8. Responsive Shell & Reduced Motion

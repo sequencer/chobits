@@ -183,7 +183,7 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
         <span className="cb-thread-starter-byline">
           {t('startedByBefore') ? <span>{t('startedByBefore')}</span> : null}
           <span className="cb-thread-author-inline">
-            <Avatar address={thread.starter} size="xs" />
+            <Avatar address={thread.starter} size="sm" />
             <IdentityBadge address={thread.starter} />
           </span>
           {t('startedByAfter') ? <span>{t('startedByAfter')}</span> : null}

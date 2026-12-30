@@ -8,6 +8,8 @@ export interface IdentityBadgeProps {
   alwaysFull?: boolean;
   disablePopover?: boolean;
   asMentionChip?: boolean;
+  localSite?: string | null;
+  hideAt?: boolean;
   className?: string;
 }
 
@@ -16,13 +18,15 @@ export const IdentityBadge = memo(function IdentityBadge({
   alwaysFull = false,
   disablePopover = false,
   asMentionChip = false,
+  localSite,
+  hideAt = false,
   className,
 }: IdentityBadgeProps): JSX.Element {
   const parsed = parseIdentityAddress(address);
   const isDeleted = isDeletedSentinelAddress(address);
   const raw = parsed.canonical;
   const name = parsed.name;
-  const site = parsed.site;
+  const site = !alwaysFull && localSite && parsed.site.toLowerCase() === localSite.toLowerCase() ? '' : parsed.site;
   const displayName = isDeleted ? DELETED_ACCOUNT_LABEL : name;
 
   const interactive =
@@ -97,13 +101,13 @@ export const IdentityBadge = memo(function IdentityBadge({
   return (
     <span
       className={cls}
-      data-identity-addr={interactive ? raw : undefined}
+      data-identity-trigger={interactive ? '' : undefined}
       role={interactive ? 'button' : undefined}
       tabIndex={interactive ? 0 : undefined}
       onClick={interactive ? handleClick : undefined}
       onKeyDown={interactive ? handleKeyDown : undefined}
     >
-      <span className="id-at">@</span>
+      {!hideAt && <span className="id-at">@</span>}
       <span className="id-name">{displayName}</span>
       {site ? <span className="id-site">@{site}</span> : null}
     </span>

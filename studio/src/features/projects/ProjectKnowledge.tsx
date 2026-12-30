@@ -178,7 +178,7 @@ function ArtifactList({ artifacts }: { artifacts: ReturnType<typeof recentArtifa
                 </div>
                 <SourceLink thread={thread} seq={agreement ?? post.seq} />
                 {agreement && <div className="cb-knowledge-meta">
-                  {t('folded', { seq: post.seq, action: threadText('fuseIncludeFoldedLabel') })}
+                  {t('folded', { seq: post.seq, agreement })}
                 </div>}
               </div>
             </li>

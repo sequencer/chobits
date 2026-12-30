@@ -46,7 +46,7 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
     expect(html).toContain('自动');
   });
 
-  it('displays pinned summary agent in bottom-right footer button without duplicating in header', () => {
+  it('shows the pinned agent in the summary header without metadata or a footer', () => {
     const configured: Thread = {
       ...INITIAL_THREADS[0]!,
       summaryAgent: 'claude-opus@idc',
@@ -61,14 +61,42 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
       </I18nProvider>,
     );
 
-    expect(html).toContain('cb-summary-footer');
+    expect(html).not.toContain('cb-summary-footer');
     expect(html).toContain('cb-summary-agent-trigger is-selected');
     expect(html).toContain('claude-opus');
     const bodyStart = html.indexOf('<div class="cb-summary-body">');
     expect(bodyStart).toBeGreaterThan(0);
     const headHtml = html.slice(0, bodyStart);
-    expect(headHtml).not.toContain('claude-opus');
+    expect(headHtml).toContain('claude-opus');
+    expect(headHtml).not.toContain('cb-summary-badge');
     expect(headHtml).not.toContain('2026-12-11T09:39:44');
+  });
+
+  it('shows the current summary event and time only while the refresh is running', () => {
+    const render = (status: 'running' | 'completed') => {
+      const thread: Thread = {
+        ...INITIAL_THREADS[0]!,
+        summary: 'Previous summary',
+        items: [{
+          type: 'run', kind: 'summary_refresh', id: 'summary', runId: 'summary', status,
+          agent: 'codex-5.3@laptop', triggeredBySeq: 0, startedAt: '10:00:00', summary: '', duration: '',
+          events: [
+            { kind: 'tool', status: 'done', time: '10:00:02', label: 'Previous event', detail: '' },
+            { kind: 'thought', status: 'running', time: '10:00:05', label: 'Reviewing', detail: 'open questions' },
+          ],
+        }],
+      };
+      return renderToStaticMarkup(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={TEST_BOOTSTRAP}><ThreadSummaryBox thread={thread} /></StudioProvider>
+        </I18nProvider>,
+      );
+    };
+    const active = render('running');
+    expect(active).toContain('10:00:05 · Reviewing: open questions');
+    expect(active).toContain('Previous summary');
+    expect(active).not.toContain('Previous event');
+    expect(render('completed')).not.toContain('cb-summary-progress');
   });
 
   it('resolves the latest speaking local active agent and waits for running turns / holds to settle', () => {

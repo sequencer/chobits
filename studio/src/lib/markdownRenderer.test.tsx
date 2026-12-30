@@ -108,6 +108,18 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(remoteHtml).not.toContain('is-clickable');
   });
 
+  it('styles agent mentions and shortens only local accounts in post prose', () => {
+    const uuid = 'af17423b-5499-86f2-b35c-80ee61dd2617';
+    const html = renderBody(
+      `@codex-5.3@laptop~${uuid}, @claude-opus and @alice@remote.example~${uuid}. Owner alice@laptop~${uuid}, carol@idc.`,
+      { localSite: 'LAPTOP' },
+    );
+    expect(html.replace(/<[^>]+>/g, '')).toContain('@codex-5.3, @claude-opus@idc and @alice@remote.example. Owner alice, carol@idc.');
+    expect(html.match(/gl-mention-chip agent/g)).toHaveLength(2);
+    expect(html).not.toContain(uuid);
+    expect(html).not.toContain('mailto:');
+  });
+
   it('prettifies v2 @name@site~uuid, deleted sentinels, @name@site, and unique bare @name mentions without exposing UUIDs', () => {
     const uuid = 'af17423b-5499-86f2-b35c-80ee61dd2617';
     const md = [

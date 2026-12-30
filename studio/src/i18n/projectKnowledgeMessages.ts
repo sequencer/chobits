@@ -14,7 +14,7 @@ export const PROJECT_KNOWLEDGE_MESSAGES = definePairs({
   resources: ['项目资源', 'Project resources'],
   recentArtifacts: ['最近的产物', 'Recent artifacts'],
   post: ['第 {seq} 帖', 'Post #{seq}'],
-  folded: ['在话题中选择“{action}”查看第 {seq} 帖。', 'Choose “{action}” in the thread to see post #{seq}.'],
+  folded: ['展开第 {agreement} 帖下的原文查看第 {seq} 帖。', 'Expand the original posts under agreement #{agreement} to see post #{seq}.'],
   scope: ['来自进行中话题最近 100 条含附件的帖子', 'From the latest 100 posts with attachments in open threads'],
   search: ['搜索文件名、话题或作者', 'Search by file, thread or author'],
   clear: ['清除搜索', 'Clear search'],

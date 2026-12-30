@@ -1,6 +1,6 @@
 import { sameIdentity } from '../api/studioPermissions';
 import { parseIdentityAddress } from '../api/wakePlan';
-import type { Thread, ThreadEventItem, ThreadPostItem, ThreadTimelineItem } from '../types/models';
+import type { Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem, ThreadTimelineItem } from '../types/models';
 
 interface ViewerAttention {
   viewer: string;
@@ -15,7 +15,7 @@ interface ThreadActivity {
   runningCount: number;
   runningAgents: string[];
   activeTurn: boolean;
-  refreshing: boolean;
+  summaryRun: ThreadRunItem | null;
   completedTurn: boolean;
   // The last position preserves the order used to choose an automatic summary agent.
   authors: Map<string, number>;
@@ -39,7 +39,7 @@ export function threadActivity(items: readonly ThreadTimelineItem[]): ThreadActi
   const cached = snapshots.get(items);
   if (cached) return cached;
   const activity: ThreadActivity = {
-    maxPostSeq: 0, postCount: 0, runIndexes: [], runningCount: 0, runningAgents: [], activeTurn: false, refreshing: false, completedTurn: false,
+    maxPostSeq: 0, postCount: 0, runIndexes: [], runningCount: 0, runningAgents: [], activeTurn: false, summaryRun: null, completedTurn: false,
     authors: new Map(), runAgents: new Map(), flagged: [],
   };
   for (let i = 0; i < items.length; i++) {
@@ -55,7 +55,7 @@ export function threadActivity(items: readonly ThreadTimelineItem[]): ThreadActi
       }
     }
     if (item.kind === 'summary_refresh') {
-      if (item.status === 'running') activity.refreshing = true;
+      if (item.status === 'running') activity.summaryRun = item;
     } else {
       activity.runAgents.set(item.agent, i);
       if (item.status === 'completed') activity.completedTurn = true;

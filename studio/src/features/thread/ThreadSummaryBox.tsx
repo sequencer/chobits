@@ -1,20 +1,23 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, InlineNotification, Layer, TextArea, Tile } from '@carbon/react';
-import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
-import { AiGenerate, Checkmark, ChevronDown, ChevronUp, Edit, Renew } from '@carbon/icons-react';
+import { Button, InlineLoading, InlineNotification, TextArea } from '@carbon/react';
+import { FastIconButton as IconButton } from '../../components/FastCarbon';
+import { AiGenerate, Checkmark, ChevronDown, Edit, Renew } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { formatVisibleAddress, formatVisibleName, prettifyComposerChange, prettifyComposerText } from '../../lib/identityPrettifier';
-import { formatLocalDateTime } from '../../lib/localTime';
+import { formatVisibleAddress, formatVisibleName, prettifyComposerChange, prettifyComposerText, stripAddressUuids } from '../../lib/identityPrettifier';
+import { formatLocalTime } from '../../lib/localTime';
+import { summarizeRunActivity } from '../../lib/runStatus';
+import { threadActivity } from '../../lib/threadActivity';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
 import {
-  AUTO_SUMMARY_SETTLE_MS, computeSummaryRefreshAnchor, hasActiveThreadTurn,
-  isThreadSummaryRefreshing, resolveEffectiveSummaryAgent,
+  AUTO_SUMMARY_SETTLE_MS, computeSummaryRefreshAnchor,
+  resolveEffectiveSummaryAgent,
 } from '../../lib/threadSummaryController';
 import type { Thread } from '../../types/models';
 import './thread.scss';
+import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-form-controls.scss';
 
 export interface ThreadSummaryBoxProps { thread: Thread; }
@@ -39,14 +42,12 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
     [thread, identities],
   );
   const effectiveName = summaryAddr ? getIdentity(summaryAddr)?.name || formatVisibleName(summaryAddr) : '';
-  const isTurnActive = useMemo(() => hasActiveThreadTurn(thread, executionHolds), [thread, executionHolds]);
   const refreshAnchorSeq = useMemo(
     () => computeSummaryRefreshAnchor(thread, identities, executionHolds),
     [thread, identities, executionHolds],
   );
 
   const [isEditing, setIsEditing] = useState(false);
-  const [isCollapsed, setIsCollapsed] = useState(false);
   const [draftSummary, setDraftSummary] = useState(() => prettifyComposerText(thread.summary));
   const [pickerOpen, setPickerOpen] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
@@ -72,7 +73,15 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
         (!id.originThreadId || id.originThreadId === thread.id),
     );
   }, [identities, thread.hostSite, thread.id]);
-  const isRefreshing = useMemo(() => isThreadSummaryRefreshing(thread), [thread]);
+  const { summaryRun } = threadActivity(thread.items);
+  const isRefreshing = summaryRun !== null;
+  const activity = summaryRun && summarizeRunActivity(summaryRun);
+  const eventTime = formatLocalTime(activity?.activeStep?.time || summaryRun?.startedAt);
+  const currentEvent = activity?.activeSummary || activity?.activeStep?.detail ||
+    (summaryRun?.deliveryStage === 'queued' ? t('silentStageQueued')
+      : summaryRun?.deliveryStage === 'claimed' ? t('silentStageClaimed')
+      : summaryRun?.deliveryStage === 'reconciling' ? t('silentStageReconciling')
+      : summaryRun?.summary || t('summaryWaitingForEvent'));
 
   useEffect(() => {
     if (!canTalk || isEditing || isRefreshing || refreshAnchorSeq === null) return;
@@ -94,12 +103,6 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const isAuto = summaryMode === 'auto';
   const pillLabel = isAuto ? (effectiveName ? t('summaryAutoAgentPill', { agent: effectiveName }) : t('summaryAutoIdlePill')) : effectiveName;
   const canConfigure = canAdmin && localActiveAgents.length > 0;
-  const updatedLabel = thread.summaryUpdatedAt ? formatLocalDateTime(thread.summaryUpdatedAt) : '';
-  const summaryIsStale =
-    typeof thread.summaryRevision === 'number' &&
-    typeof thread.revision === 'number' &&
-    thread.revision > thread.summaryRevision;
-
   const handleManualRefresh = async () => {
     const reqThreadId = thread.id;
     setSummaryError(null);
@@ -135,119 +138,102 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   };
 
   return (
-    <Layer className="cb-summary-layer">
-      <Tile className={`cb-summary-box${!isEditing && isCollapsed ? ' is-collapsed' : ''}`}>
-        <div className="cb-summary-head">
-          <div className="cb-summary-head-left">
-            <strong className="cb-summary-heading">{t('summaryTitle')}</strong>
-            <span className="cb-summary-badge">{isRefreshing ? t('summaryRefreshingBadge') : t('summaryAutoBadge')}</span>
-            {typeof thread.summaryRevision === 'number' && (
-              <Tag type="cool-gray" size="sm">{t('summaryRevisionLabel', { rev: thread.summaryRevision })}</Tag>
+    <section className="cb-summary-box">
+      <div className="cb-summary-head">
+        <h2 className="cb-summary-heading">{t('summaryTitle')}</h2>
+        <div className="cb-summary-head-actions">
+          {canTalk && (
+            <>
+              <IconButton kind="ghost" size="sm" disabled={isRefreshing} label={t('summaryRefresh')} onClick={() => void handleManualRefresh()}><Renew size={16} /></IconButton>
+              <IconButton
+                kind={isEditing ? 'tertiary' : 'ghost'} size="sm" disabled={savingSummary} label={isEditing ? t('summaryEditing') : t('summaryEdit')} aria-pressed={isEditing}
+                onClick={() => { setSummaryError(null); if (!isEditing) setDraftSummary(prettifyComposerText(thread.summary)); setIsEditing((prev) => !prev); }}
+              ><Edit size={16} /></IconButton>
+            </>
+          )}
+          <div className="cb-summary-agent-picker" ref={pickerRef}>
+            <button
+              type="button" className={`cb-summary-agent-trigger is-selected${isAuto ? ' is-auto' : ''}`} disabled={!canConfigure}
+              title={canConfigure ? t('summaryChangeAgentTitle') : summaryAddr ? formatVisibleAddress(summaryAddr) : pillLabel}
+              aria-haspopup={canConfigure ? 'listbox' : undefined} aria-expanded={canConfigure ? pickerOpen : undefined}
+              aria-label={canConfigure ? t('summaryPickerAria') : pillLabel} onClick={() => canConfigure && setPickerOpen((prev) => !prev)}
+            >
+              {summaryAddr ? <Avatar address={summaryAddr} size="xs" disablePopover /> : <AiGenerate size={16} aria-hidden="true" />}
+              <span className="cb-summary-agent-name">{pillLabel}</span>
+              {canConfigure && <ChevronDown size={16} aria-hidden="true" />}
+            </button>
+
+            {pickerOpen && canConfigure && (
+              <div className="cb-summary-agent-menu" role="listbox" aria-label={t('summaryPickerAria')}>
+                <button type="button" role="option" aria-selected={isAuto} className={`cb-summary-agent-option${isAuto ? ' is-active' : ''}`} onClick={() => { if (!isAuto) void handleSelectSummaryAgent(null); else setPickerOpen(false); }}>
+                  <AiGenerate size={16} aria-hidden="true" />
+                  <span className="cb-summary-agent-name">{t('summaryAutoFollowOption')}</span>
+                  {isAuto && <Checkmark size={16} aria-hidden="true" />}
+                </button>
+                <div className="cb-summary-agent-sep" role="separator" />
+                {localActiveAgents.map((agent) => {
+                  const isCurrent = !isAuto && agent.address === thread.summaryAgent;
+                  return (
+                    <button key={agent.address} type="button" role="option" aria-selected={isCurrent} className={`cb-summary-agent-option${isCurrent ? ' is-active' : ''}`} title={formatVisibleAddress(agent.address)} onClick={() => void handleSelectSummaryAgent(agent.address)}>
+                      <Avatar address={agent.address} size="xs" disablePopover />
+                      <span className="cb-summary-agent-name">{agent.name || formatVisibleName(agent.address)}</span>
+                      {agent.model && !isCurrent && <span className="cb-summary-agent-meta">{agent.model}</span>}
+                      {isCurrent && <Checkmark size={16} aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
             )}
-            {summaryIsStale && (
-              <Tag type="warm-gray" size="sm">{t('summaryStaleTag')}</Tag>
-            )}
-            {updatedLabel && <span className="cb-summary-updated">{t('summaryUpdatedAt', { time: updatedLabel })}</span>}
-          </div>
-          <div className="cb-summary-head-actions">
-            {canTalk && (
-              <>
-                <IconButton kind="ghost" size="sm" disabled={isRefreshing} label={t('summaryRefresh')} onClick={() => void handleManualRefresh()}><Renew size={16} /></IconButton>
-                <IconButton
-                  kind={isEditing ? 'tertiary' : 'ghost'} size="sm" disabled={savingSummary} label={isEditing ? t('summaryEditing') : t('summaryEdit')} aria-pressed={isEditing}
-                  onClick={() => { setSummaryError(null); if (!isEditing) { setDraftSummary(prettifyComposerText(thread.summary)); setIsCollapsed(false); } setIsEditing((prev) => !prev); }}
-                ><Edit size={16} /></IconButton>
-              </>
-            )}
-            <IconButton kind="ghost" size="sm" label={isCollapsed ? t('summaryExpand') : t('summaryCollapse')} aria-expanded={!isCollapsed} onClick={() => setIsCollapsed((prev) => !prev)}>
-              {isCollapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
-            </IconButton>
           </div>
         </div>
+      </div>
 
-        {summaryError && (
-          <InlineNotification
-            kind="error"
-            lowContrast
-            title={tc('errorTitle')}
-            subtitle={summaryError}
-            onCloseButtonClick={() => setSummaryError(null)}
+      {summaryRun && (
+        <div className="cb-summary-progress" role="status">
+          <InlineLoading description={t('summaryRefreshing')} />
+          <span>{eventTime && `${eventTime} · `}{stripAddressUuids(currentEvent)}</span>
+        </div>
+      )}
+
+      {summaryError && (
+        <InlineNotification
+          kind="error"
+          lowContrast
+          title={tc('errorTitle')}
+          subtitle={summaryError}
+          onCloseButtonClick={() => setSummaryError(null)}
+        />
+      )}
+
+      {isEditing && canTalk ? (
+        <div className="cb-summary-editor">
+          <TextArea
+            id={`thread-summary-${thread.id}`} labelText={t('summaryTitle')} hideLabel rows={5}
+            disabled={savingSummary}
+            value={draftSummary} placeholder={t('summaryPlaceholder')}
+            onChange={(e) => {
+              const el = e.currentTarget;
+              const p = prettifyComposerChange(e.target.value, el.selectionStart ?? e.target.value.length);
+              setDraftSummary(p.value);
+              if (p.value !== e.target.value) window.requestAnimationFrame(() => el.setSelectionRange(p.cursor, p.cursor));
+            }}
           />
-        )}
-
-        {isEditing && canTalk ? (
-          <div className="cb-summary-editor">
-            <TextArea
-              id={`thread-summary-${thread.id}`} labelText={t('summaryTitle')} hideLabel rows={5}
-              disabled={savingSummary}
-              value={draftSummary} placeholder={t('summaryPlaceholder')}
-              onChange={(e) => {
-                const el = e.currentTarget;
-                const p = prettifyComposerChange(e.target.value, el.selectionStart ?? e.target.value.length);
-                setDraftSummary(p.value);
-                if (p.value !== e.target.value) window.requestAnimationFrame(() => el.setSelectionRange(p.cursor, p.cursor));
-              }}
-            />
-            <div className="cb-summary-editor-actions">
-              <Button kind="secondary" size="sm" disabled={savingSummary} onClick={() => { setSummaryError(null); setIsEditing(false); }}>{tc('cancel')}</Button>
-              <Button kind="primary" size="sm" disabled={savingSummary} onClick={() => void handleSaveSummary()}>{t('summarySaveContext')}</Button>
-            </div>
+          <div className="cb-summary-editor-actions">
+            <Button kind="secondary" size="sm" disabled={savingSummary} onClick={() => { setSummaryError(null); setIsEditing(false); }}>{tc('cancel')}</Button>
+            <Button kind="primary" size="sm" disabled={savingSummary} onClick={() => void handleSaveSummary()}>{t('summarySaveContext')}</Button>
           </div>
-        ) : !isCollapsed && (
-          <div className="cb-summary-body">
-            {thread.summary.trim() ? (
-              <MarkdownBody
-                text={thread.summary}
-                authorSite={thread.summaryAuthor ? (getIdentity(thread.summaryAuthor)?.site ?? extractSiteFromAddress(thread.summaryAuthor)) : null}
-                localSite={localSite}
-                onOpenFile={(path) => actions.openAttachmentInEditor(thread.id, path)}
-                onJumpSeq={(seq) => actions.openThread(thread.id, seq)}
-              />
-            ) : (
-              <span className="cb-summary-empty">{isTurnActive || isRefreshing ? t('summaryWaitingForTurn') : t('summaryAutoEmptyHint')}</span>
-            )}
-          </div>
-        )}
-
-        {(isEditing || !isCollapsed) && (
-          <div className="cb-summary-footer">
-            <div className="cb-summary-agent-picker" ref={pickerRef}>
-              <button
-                type="button" className={`cb-summary-agent-trigger is-selected${isAuto ? ' is-auto' : ''}`} disabled={!canConfigure}
-                title={canConfigure ? t('summaryChangeAgentTitle') : summaryAddr ? formatVisibleAddress(summaryAddr) : pillLabel}
-                aria-haspopup={canConfigure ? 'listbox' : undefined} aria-expanded={canConfigure ? pickerOpen : undefined}
-                aria-label={canConfigure ? t('summaryPickerAria') : pillLabel} onClick={() => canConfigure && setPickerOpen((prev) => !prev)}
-              >
-                {summaryAddr ? <Avatar address={summaryAddr} size="xs" disablePopover /> : <AiGenerate size={16} aria-hidden="true" />}
-                <span className="cb-summary-agent-name">{pillLabel}</span>
-                {canConfigure && <ChevronDown size={16} aria-hidden="true" />}
-              </button>
-
-              {pickerOpen && canConfigure && (
-                <div className="cb-summary-agent-menu" role="listbox" aria-label={t('summaryPickerAria')}>
-                  <button type="button" role="option" aria-selected={isAuto} className={`cb-summary-agent-option${isAuto ? ' is-active' : ''}`} onClick={() => { if (!isAuto) void handleSelectSummaryAgent(null); else setPickerOpen(false); }}>
-                    <AiGenerate size={16} aria-hidden="true" />
-                    <span className="cb-summary-agent-name">{t('summaryAutoFollowOption')}</span>
-                    {isAuto && <Checkmark size={16} aria-hidden="true" />}
-                  </button>
-                  <div className="cb-summary-agent-sep" role="separator" />
-                  {localActiveAgents.map((agent) => {
-                    const isCurrent = !isAuto && agent.address === thread.summaryAgent;
-                    return (
-                      <button key={agent.address} type="button" role="option" aria-selected={isCurrent} className={`cb-summary-agent-option${isCurrent ? ' is-active' : ''}`} title={formatVisibleAddress(agent.address)} onClick={() => void handleSelectSummaryAgent(agent.address)}>
-                        <Avatar address={agent.address} size="xs" disablePopover />
-                        <span className="cb-summary-agent-name">{agent.name || formatVisibleName(agent.address)}</span>
-                        {agent.model && !isCurrent && <span className="cb-summary-agent-meta">{agent.model}</span>}
-                        {isCurrent && <Checkmark size={16} aria-hidden="true" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </Tile>
-    </Layer>
+        </div>
+      ) : thread.summary.trim() && (
+        <div className="cb-summary-body">
+          <MarkdownBody
+            text={thread.summary}
+            authorSite={thread.summaryAuthor ? (getIdentity(thread.summaryAuthor)?.site ?? extractSiteFromAddress(thread.summaryAuthor)) : null}
+            localSite={localSite}
+            onOpenFile={(path) => actions.openAttachmentInEditor(thread.id, path)}
+            onJumpSeq={(seq) => actions.openThread(thread.id, seq)}
+          />
+        </div>
+      )}
+    </section>
   );
 });

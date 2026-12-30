@@ -16,11 +16,13 @@ import { durationModerate01 } from '@carbon/motion';
 import 'streamdown/styles.css';
 import { Streamdown, defaultComponents, type Components } from 'streamdown/core';
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
+import { parseIdentityAddress } from '../api/wakePlan';
 import { Avatar } from '../components/Avatar';
 import type { Attachment, Identity } from '../types/models';
 import { parseChobitsThreadUri, resolveThreadFromRef } from './studioRouter';
 import { stripAddressUuids } from './identityPrettifier';
 import {
+  ACCOUNT_PART,
   EMPTY_IDENTITIES,
   FAST_SKIP_RE,
   InlineMentionText,
@@ -46,6 +48,7 @@ export { InlineMentionText, renderMentionNode, extractSiteFromAddress };
 export interface MarkdownBodyProps {
   text: string;
   attachments?: readonly Attachment[];
+  mentions?: readonly string[];
   authorSite?: string | null;
   localSite?: string | null;
   mode?: 'static' | 'streaming';
@@ -67,6 +70,7 @@ const FULL_ENRICH_RE = new RegExp(
     'chobits-thread:\\/\\/(?<threadHome>[a-z0-9._-]+)\\/(?<threadId>[^/#?\\s)]+)(?:#post-(?<threadSeq>\\d+))?',
     '(?<![A-Za-z0-9._~:/-])(?<fileUri>file:\\/\\/[^\\s<>"\'`]+)',
     ...MENTION_PARTS,
+    ACCOUNT_PART,
     '(?<seqPrefix>^|[\\s(（])#(?<seqNum>\\d+)\\b',
   ].join('|'),
   'g',
@@ -84,6 +88,7 @@ interface MarkdownCallbacks {
 
 export interface MarkdownRenderContextValue {
   identities: readonly Identity[];
+  mentions?: readonly string[];
   hasStudio: boolean;
   authorSite?: string | null;
   localSite?: string | null;
@@ -211,12 +216,21 @@ function enrichTextSegment(
         nodes.push(g.fileUri);
       }
     } else if (g.mention !== undefined) {
-      nodes.push(renderMentionNode(g.mention, tokenKey, ctx.hasStudio));
+      nodes.push(renderMentionNode(g.mention, tokenKey, ctx.hasStudio, ctx.localSite));
     } else if (g.uuidMention !== undefined) {
-      nodes.push(renderMentionNode(g.uuidMention, tokenKey, ctx.hasStudio));
+      nodes.push(renderMentionNode(g.uuidMention, tokenKey, ctx.hasStudio, ctx.localSite));
     } else if (g.bareMention !== undefined) {
-      const resolved = resolveBareCached(g.bareMention, ctx.identities);
-      nodes.push(resolved ? renderMentionNode(resolved.address, tokenKey, ctx.hasStudio) : `@${g.bareMention}`);
+      const name = g.bareMention.toLowerCase();
+      const mentioned = ctx.mentions?.filter((address) => parseIdentityAddress(address).name.toLowerCase() === name);
+      const address = mentioned?.length === 1 ? mentioned[0] : resolveBareCached(g.bareMention, ctx.identities)?.address;
+      nodes.push(address ? renderMentionNode(address, tokenKey, ctx.hasStudio, ctx.localSite) : `@${g.bareMention}`);
+    } else if (g.account !== undefined) {
+      // An ordinary email address is not a Chobits identity.
+      const account = g.account;
+      const { site, uuid } = parseIdentityAddress(account);
+      const known = uuid || site.toLowerCase() === ctx.localSite || ctx.identities.some((id) =>
+        parseIdentityAddress(id.address).shortAtSite.toLowerCase() === account.toLowerCase());
+      nodes.push(known ? renderMentionNode(account, tokenKey, ctx.hasStudio, ctx.localSite, true) : account);
     } else if (g.seqNum !== undefined) {
       const seqNum = Number(g.seqNum);
       if (g.seqPrefix) nodes.push(g.seqPrefix);
@@ -482,7 +496,7 @@ const MarkdownBlockquote: Components['blockquote'] = function MarkdownBlockquote
         <div className="dl-inline-quote-head">
           <span className="dl-inline-quote-meta">
             {ctx.hasStudio && <Avatar address={rawAuthor} size="xs" disablePopover />}
-            {renderMentionNode(rawAuthor, `qh-${seq}`, ctx.hasStudio)}
+            {renderMentionNode(rawAuthor, `qh-${seq}`, ctx.hasStudio, ctx.localSite)}
             <a
               href={`#post-${seq}`}
               className="gl-reply-pill mono"
@@ -540,6 +554,7 @@ export const SHARED_MARKDOWN_COMPONENTS: Components = {
 
 export const MarkdownBody = memo(function MarkdownBody({
   text,
+  mentions,
   authorSite,
   localSite,
   mode,
@@ -573,6 +588,7 @@ export const MarkdownBody = memo(function MarkdownBody({
   const renderCtxValue = useMemo<MarkdownRenderContextValue>(
     () => ({
       identities,
+      mentions,
       hasStudio,
       authorSite: normalizedAuthorSite,
       localSite: normalizedLocalSite,
@@ -582,7 +598,7 @@ export const MarkdownBody = memo(function MarkdownBody({
       wrapImagesInLinks: true,
       fullEnrich: true,
     }),
-    [identities, hasStudio, normalizedAuthorSite, normalizedLocalSite, openChainLabel, hasOpenChain],
+    [identities, mentions, hasStudio, normalizedAuthorSite, normalizedLocalSite, openChainLabel, hasOpenChain],
   );
 
   const normalized = (text || '').replace(/\r\n/g, '\n');

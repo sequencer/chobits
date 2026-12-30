@@ -13,6 +13,7 @@ vi.mock('../features/editor/MonacoCompareSurface', () => ({
 import { StudioContext, useStudio } from '../api/studioContext';
 import { StudioProvider } from '../api/studioStore';
 import { Avatar } from '../components/Avatar';
+import { IdentityPopover } from '../components/IdentityPopover';
 import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { CronjobsPage } from '../features/cronjobs/CronjobsPage';
 import { I18nProvider } from '../i18n';
@@ -67,6 +68,40 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
     expect(renderAvatar({ ...agent, harness: 'claude' })).toContain('/harnesses/claude.svg');
     expect(renderAvatar({ ...agent, harness: 'custom' })).toContain('data:image/svg+xml');
     expect(renderAvatar({ ...agent, kind: 'human', harness: 'codex' })).toContain('data:image/svg+xml');
+  });
+
+  it('shows identity details in rows and limits the inline editors to manageable agents', () => {
+    const uuid = 'af17423b-5499-86f2-b35c-80ee61dd2617';
+    function Profile({ address }: { address: string }) {
+      const ctx = useStudio();
+      const identityPopover = { address, anchorRect: { top: 0, bottom: 0, left: 0, right: 0 } };
+      return (
+        <StudioContext.Provider value={{ ...ctx, centerView: 'thread', activeThreadId: 'th-42', identityPopover }}>
+          <IdentityPopover />
+        </StudioContext.Provider>
+      );
+    }
+    const profile = (identity: Identity) => {
+      const address = identity.address + '~' + uuid;
+      return renderToStaticMarkup(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={{ ...FULL_BOOTSTRAP, identities: [{ ...identity, address }] }}>
+            <Profile address={address} />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    };
+    const agent = INITIAL_IDENTITIES.find((id) => id.address === 'codex-5.3@laptop')!;
+    const html = profile(agent);
+    expect(html.split(uuid)).toHaveLength(2);
+    expect(html).toContain('>UUID</dt>');
+    expect(html).toContain('>@codex-5.3@laptop</span>');
+    expect(html).toContain('>#42<');
+    expect(html).not.toContain(agent.originThreadTitle);
+    expect(html).not.toContain('cds--tag');
+    expect(html.match(/aria-label="编辑/g)).toHaveLength(4);
+    expect(profile({ ...agent, canManage: false })).not.toContain('aria-label="编辑');
+    expect(profile(INITIAL_IDENTITIES[0]!)).not.toContain('aria-label="编辑');
   });
 
   it('renders booting auth screen when App has no initialBootstrap without mounting workspace shell', () => {

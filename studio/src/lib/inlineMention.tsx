@@ -1,11 +1,10 @@
 import { memo, useContext, type ReactNode } from 'react';
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
-import { isDeletedSentinelAddress } from '../api/wakePlan';
+import { isDeletedSentinelAddress, parseIdentityAddress } from '../api/wakePlan';
 import { IdentityBadge } from '../components/IdentityBadge';
 import type { Identity } from '../types/models';
 import {
   DELETED_ACCOUNT_LABEL,
-  formatVisibleName,
   resolveUniqueBareMention,
   stripAddressUuids,
 } from './identityPrettifier';
@@ -14,8 +13,10 @@ const MENTION_LOCAL_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
 const MENTION_SITE_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
 const HEX_UUID_PART = '[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]{4,}){0,4}';
 
+export const ACCOUNT_PART = `(?<![A-Za-z0-9._~@:/-])(?<account>${MENTION_LOCAL_PART}@${MENTION_SITE_PART}(?:~[A-Za-z0-9_-]+)?)`;
+
 export const MENTION_PARTS = [
-  `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
+  `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~${MENTION_LOCAL_PART})?)`,
   `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
   `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
 ];
@@ -39,8 +40,11 @@ export function resolveBareCached(bare: string, identities: readonly Identity[])
   return resolved;
 }
 
-export function renderMentionNode(rawAddress: string, key: string, hasStudio: boolean): ReactNode {
-  if (hasStudio) return <IdentityBadge key={key} asMentionChip address={rawAddress} />;
+export function renderMentionNode(
+  rawAddress: string, key: string, hasStudio: boolean, localSite?: string | null, hideAt = false,
+): ReactNode {
+  if (hasStudio) return <IdentityBadge key={key} asMentionChip address={rawAddress} localSite={localSite} hideAt={hideAt} />;
+  const { name, site } = parseIdentityAddress(rawAddress);
   if (isDeletedSentinelAddress(rawAddress)) {
     return (
       <span key={key} className="gl-id gl-mention-chip is-deleted">
@@ -50,8 +54,9 @@ export function renderMentionNode(rawAddress: string, key: string, hasStudio: bo
   }
   return (
     <span key={key} className="gl-id gl-mention-chip">
-      <span className="id-at">@</span>
-      <span className="id-name">{formatVisibleName(rawAddress)}</span>
+      {!hideAt && <span className="id-at">@</span>}
+      <span className="id-name">{name}</span>
+      {site && site.toLowerCase() !== localSite?.toLowerCase() && <span className="id-site">@{site}</span>}
     </span>
   );
 }
