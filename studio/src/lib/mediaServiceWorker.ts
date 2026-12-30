@@ -27,7 +27,7 @@ const MEDIA_PREFIX = `${BASE_PREFIX}/_studio_media/`;
 let initialized = false;
 let disabledCount = 0;
 let activeRegistration: ServiceWorkerRegistration | null = null;
-let configuredGrantResolver: MediaGrantResolver | null = null;
+let activeSession: { resolve: MediaGrantResolver } | null = null;
 const swListeners = new Set<() => void>();
 
 function notifySwListeners(): void {
@@ -52,8 +52,18 @@ function extractErrorStatus(err: unknown): number {
   return 503;
 }
 
-export function configureMediaGrantResolver(resolver: MediaGrantResolver | null): void {
-  configuredGrantResolver = resolver;
+// Registration survives account changes. Grant requests belong to one session only.
+export function startMediaSession(resolve: MediaGrantResolver): () => void {
+  const session = { resolve };
+  activeSession = session;
+  ensureMediaServiceWorker();
+  notifySwListeners();
+  return () => {
+    if (activeSession !== session) return;
+    activeSession = null;
+    releaseClientMediaGrants();
+    notifySwListeners();
+  };
 }
 
 /**
@@ -73,7 +83,7 @@ export function acquireMediaServiceWorkerDisable(): () => void {
 }
 
 export function isMediaServiceWorkerReady(): boolean {
-  if (disabledCount > 0 || isDemoBuild()) return false;
+  if (!activeSession || disabledCount > 0 || isDemoBuild()) return false;
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
   if (!('serviceWorker' in navigator)) return false;
   const controller = navigator.serviceWorker?.controller;
@@ -138,7 +148,11 @@ export function releaseClientMediaGrants(): void {
   postToMediaServiceWorker({ type: 'CHOBITS_RELEASE_CLIENT_GRANTS' });
 }
 
-registerSessionCleanup(clearMediaServiceWorkerGrants);
+registerSessionCleanup(() => {
+  activeSession = null;
+  clearMediaServiceWorkerGrants();
+  notifySwListeners();
+});
 
 interface SwGrantRequestMessage {
   type?: unknown;
@@ -148,10 +162,7 @@ interface SwGrantRequestMessage {
   forceRefresh?: unknown;
 }
 
-export async function handleMediaServiceWorkerMessage(
-  event: MessageEvent<unknown>,
-  resolverOverride?: MediaGrantResolver | null,
-): Promise<void> {
+export async function handleMediaServiceWorkerMessage(event: MessageEvent<unknown>): Promise<void> {
   const data = event.data as SwGrantRequestMessage | null;
   if (!data || data.type !== 'CHOBITS_REQUEST_MEDIA_GRANT') return;
   const replyPort = event.ports?.[0];
@@ -167,14 +178,18 @@ export async function handleMediaServiceWorkerMessage(
     return;
   }
 
-  const resolver = resolverOverride ?? configuredGrantResolver;
-  if (!resolver) {
+  const session = activeSession;
+  if (!session) {
     replyPort.postMessage({ ok: false, status: 503, error: 'Media grant resolver is not configured' });
     return;
   }
 
   try {
-    const granted = await resolver({ kind, threadId, target, forceRefresh });
+    const granted = await session.resolve({ kind, threadId, target, forceRefresh });
+    if (session !== activeSession) {
+      replyPort.postMessage({ ok: false, status: 401, error: 'Media session ended' });
+      return;
+    }
     replyPort.postMessage({
       ok: true,
       grant: granted.grant,
@@ -191,8 +206,7 @@ export async function handleMediaServiceWorkerMessage(
 /**
  * Register `/media-sw.js` once per page lifecycle in connected Studio builds (skipped in demo/SSR/test).
  */
-export function ensureMediaServiceWorker(resolver?: MediaGrantResolver): void {
-  if (resolver) configureMediaGrantResolver(resolver);
+function ensureMediaServiceWorker(): void {
   if (initialized || disabledCount > 0 || isDemoBuild() || import.meta.env.MODE === 'test') return;
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return;
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return;

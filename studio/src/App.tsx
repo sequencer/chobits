@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, JSX } from 'react';
 import {
   Content,
@@ -8,6 +8,7 @@ import {
 } from '@carbon/react';
 import { Close } from '@carbon/icons-react';
 import { previewApi, type StudioBootstrapResponse } from './api/httpClient';
+import { initStudioMediaStreaming } from './api/mediaStreaming';
 import { SessionProvider, useSession } from './api/sessionStore';
 import { StudioProvider } from './api/studioStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
@@ -111,6 +112,9 @@ const ThreadTimeline = lazy(() =>
 );
 
 function StudioWorkspaceShell(): JSX.Element {
+  // AuthGate remounts this shell for each authenticated session.
+  useLayoutEffect(initStudioMediaStreaming, []);
+
   const {
     theme,
     bootstrapSettled,

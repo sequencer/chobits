@@ -11,6 +11,7 @@ import {
   recordHttpStart,
 } from '../../api/devtoolsRecorder';
 import { fetchStudioTeams, type StudioBootstrapResponse } from '../../api/httpClient';
+import * as mediaStreaming from '../../api/mediaStreaming';
 import { registerSessionCleanup } from '../../api/sessionCleanup';
 import { SessionProvider, useSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -98,6 +99,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
   });
 
   it('transitions booting -> unmapped -> authenticated without React hook errors and validates ID rules', async () => {
+    const startMedia = vi.spyOn(mediaStreaming, 'initStudioMediaStreaming');
     const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
     const calls: { url: string; method: string; body?: unknown }[] = [];
     let mapped = false;
@@ -149,6 +151,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     await flushAsync();
 
     // Verify OnboardingScreen rendered cleanly with ID label & character-rule hint
+    expect(startMedia).not.toHaveBeenCalled();
     const idInput = container.querySelector('#chobits-onboard-id') as HTMLInputElement | null;
     const displayInput = container.querySelector('#chobits-onboard-display') as HTMLInputElement | null;
     const form = container.querySelector('form');
@@ -195,11 +198,13 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       },
     ]);
     expect(container.querySelector('#chobits-onboard-id')).toBeNull();
+    expect(startMedia).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.cds--header')).not.toBeNull();
     expect(consoleErr).not.toHaveBeenCalled();
   });
 
   it('offers only OAuth sign-in on a plain 401 and preserves the Studio deep link', async () => {
+    const startMedia = vi.spyOn(mediaStreaming, 'initStudioMediaStreaming');
     const previous = window.location.href;
     const returnTo = '/threads/thread-1?view=files&path=a%2Bb#post-3';
     window.history.replaceState(null, '', returnTo);
@@ -211,6 +216,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       await flushAsync();
 
       const screen = container.querySelector('.cb-sign-in')!;
+      expect(startMedia).not.toHaveBeenCalled();
       expect(screen.querySelector('input, form')).toBeNull();
       expect(screen.textContent).not.toContain('HTTP 401');
       const links = screen.querySelectorAll('a');
@@ -225,6 +231,8 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
   });
 
   it('intercepts mid-session 401 errors globally and transitions out of the workspace', async () => {
+    const stopMedia = vi.fn();
+    const startMedia = vi.spyOn(mediaStreaming, 'initStudioMediaStreaming').mockReturnValue(stopMedia);
     globalThis.fetch = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url === '/fed/v1/studio/bootstrap') {
@@ -247,6 +255,8 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     expect(container.querySelector('.cds--header')).not.toBeNull();
 
     // Any downstream API call returning 401 moves AuthGate to UnauthorizedScreen
+    expect(startMedia).toHaveBeenCalledTimes(1);
+    expect(stopMedia).not.toHaveBeenCalled();
     await act(async () => {
       await expect(fetchStudioTeams()).rejects.toThrow('Session expired');
     });
@@ -254,6 +264,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
 
     expect(container.querySelector('.cds--header')).toBeNull();
     expect(container.querySelector('.cb-auth-screen')?.textContent).toContain('Session expired');
+    expect(stopMedia).toHaveBeenCalledTimes(1);
   });
 
   it('remounts StudioProvider subtree on account switch via key={sessionKey} to prevent state leaks', async () => {

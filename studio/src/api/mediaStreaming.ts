@@ -1,9 +1,5 @@
 import { getWorkspaceReadGrant, requestBlobReadGrant } from './httpClient';
-import {
-  configureMediaGrantResolver,
-  ensureMediaServiceWorker,
-  type MediaGrantResolver,
-} from '../lib/mediaServiceWorker';
+import { startMediaSession, type MediaGrantResolver } from '../lib/mediaServiceWorker';
 
 /**
  * Concrete Studio grant resolver wired into the media Service Worker bridge at the
@@ -19,7 +15,6 @@ export const studioMediaGrantResolver: MediaGrantResolver = ({
     ? getWorkspaceReadGrant(threadId, forceRefresh)
     : requestBlobReadGrant(target, threadId);
 
-export function initStudioMediaStreaming(): void {
-  configureMediaGrantResolver(studioMediaGrantResolver);
-  ensureMediaServiceWorker(studioMediaGrantResolver);
+export function initStudioMediaStreaming(): () => void {
+  return startMediaSession(studioMediaGrantResolver);
 }

@@ -12,9 +12,9 @@ import { AUTO_INLINE_MEDIA_MAX_BYTES, listAllowlistedStreamMimes, useMediaObject
 import {
   acquireMediaServiceWorkerDisable,
   buildMediaStreamUrl,
-  configureMediaGrantResolver,
   handleMediaServiceWorkerMessage,
   isMediaServiceWorkerReady,
+  startMediaSession,
 } from './mediaServiceWorker';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -112,7 +112,7 @@ function createSwHarness(options: {
 }
 
 afterEach(() => {
-  configureMediaGrantResolver(null);
+  runSessionCleanups();
   restoreNavigatorServiceWorker();
   vi.restoreAllMocks();
 });
@@ -267,6 +267,41 @@ describe('Studio media Service Worker (/media-sw.js) and client bridge', () => {
     expect(tabRequests).toHaveLength(5);
   });
 
+  it('rejects late grants across sessions even when the worker and resolver are reused', async () => {
+    const { controllerPostMessage } = stubNavigatorServiceWorker(`${window.location.origin}/media-sw.js`);
+    const resolve = vi.fn(async () => ({
+      grant: 'previous-session',
+      origin: 'https://share.example.org',
+      expiresAtMs: Date.now() + 60_000,
+    }));
+    const postMessage = vi.fn();
+    const request = {
+      data: { type: 'CHOBITS_REQUEST_MEDIA_GRANT', kind: 'blob', threadId: 'th-42', target: 'a'.repeat(64) },
+      ports: [{ postMessage }],
+    } as unknown as MessageEvent;
+
+    expect(isMediaServiceWorkerReady()).toBe(false);
+    const stopFirst = startMediaSession(resolve);
+    expect(isMediaServiceWorkerReady()).toBe(true);
+    const pending = handleMediaServiceWorkerMessage(request);
+    runSessionCleanups();
+    expect(isMediaServiceWorkerReady()).toBe(false);
+    expect(controllerPostMessage).toHaveBeenCalledWith({ type: 'CHOBITS_CLEAR_MEDIA_GRANTS' });
+    const signedOut = handleMediaServiceWorkerMessage(request);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ ok: false }));
+
+    const stopSecond = startMediaSession(resolve);
+    stopFirst();
+    await Promise.all([signedOut, pending]);
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ ok: false, status: 401 }));
+    expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+    expect(isMediaServiceWorkerReady()).toBe(true);
+    stopSecond();
+    expect(isMediaServiceWorkerReady()).toBe(false);
+    expect(controllerPostMessage).toHaveBeenCalledWith({ type: 'CHOBITS_RELEASE_CLIENT_GRANTS' });
+  });
+
   it('wires studioMediaGrantResolver, preserves 32 MiB OOM guard on SW error fallback, and auto-falls back for normal media', async () => {
     const sha = 'b'.repeat(64);
     const blobGrantSpy = vi.spyOn(httpClient, 'requestBlobReadGrant').mockResolvedValue({
@@ -280,7 +315,7 @@ describe('Studio media Service Worker (/media-sw.js) and client bridge', () => {
       expiresAtMs: Date.now() + 60_000,
     });
 
-    configureMediaGrantResolver(studioMediaGrantResolver);
+    startMediaSession(studioMediaGrantResolver);
 
     const ch1 = new MessageChannel();
     const reply1 = new Promise<Record<string, unknown>>((resolvePromise) => {
