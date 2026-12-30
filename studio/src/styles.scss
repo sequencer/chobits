@@ -906,6 +906,133 @@ $proj-colors: (
     pre, code { font-family: var(--mono); }
   }
 
+  .cb-mermaid-block {
+    margin: $spacing-05 0;
+    border: 1px solid var(--cds-border-subtle-01);
+    background: var(--cds-layer-01);
+    overflow: visible;
+  }
+
+  .cb-mermaid-stage {
+    padding: $spacing-05;
+    overflow-x: auto;
+    overflow-y: auto;
+    max-height: min(65vh, 36rem);
+    background: var(--cds-layer-01);
+  }
+
+  .cb-mermaid-svg {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin-inline: auto;
+  }
+
+  .cb-mermaid-source-wrap {
+    padding: $spacing-04;
+    overflow: auto;
+    max-height: 420px;
+    background: var(--cds-layer-01);
+  }
+
+  .cb-mermaid-source {
+    margin: 0;
+    font-family: var(--mono);
+    @include type.type-style('code-02');
+    color: var(--cds-text-primary);
+    white-space: pre;
+    overflow-x: auto;
+    &.is-preview {
+      margin-top: $spacing-03;
+      padding-top: $spacing-03;
+      border-top: 1px solid var(--cds-border-subtle-00);
+      color: var(--cds-text-secondary);
+      max-height: 12rem;
+    }
+  }
+
+  .cb-mermaid-placeholder {
+    padding: $spacing-04;
+    background: var(--cds-layer-01);
+  }
+
+  .cb-mermaid-status {
+    display: inline-flex;
+    align-items: center;
+    gap: $spacing-03;
+    @include type.type-style('body-compact-01');
+    color: var(--cds-text-secondary);
+  }
+
+  .cb-mermaid-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid var(--cds-border-subtle-01);
+    border-top-color: var(--cds-interactive);
+    animation: cb-mermaid-spin $duration-slow-02 linear infinite;
+  }
+
+  .cb-mermaid-error {
+    padding: $spacing-04;
+    background: var(--cds-layer-01);
+    border-inline-start: 3px solid var(--cds-support-error);
+  }
+
+  .cb-mermaid-error-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: $spacing-03;
+    margin-bottom: $spacing-02;
+  }
+
+  .cb-mermaid-error-title {
+    display: inline-flex;
+    align-items: center;
+    gap: $spacing-02;
+    @include type.type-style('heading-compact-01');
+    color: var(--cds-support-error);
+  }
+
+  .cb-mermaid-error-detail {
+    margin: 0 0 $spacing-03;
+    font-family: var(--mono);
+    @include type.type-style('code-01');
+    color: var(--cds-text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .cb-mermaid-retry-btn {
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: $spacing-02;
+    padding: $spacing-01 $spacing-03;
+    border: 1px solid var(--cds-border-strong-01);
+    background: var(--cds-layer-02);
+    color: var(--cds-text-primary);
+    font-family: var(--sans);
+    @include type.type-style('body-compact-01');
+    cursor: pointer;
+    transition: background-color $duration-fast-01 motion(standard, productive);
+    &:hover { background: var(--cds-layer-hover-02); }
+    &:focus-visible { @include focus-inset; }
+  }
+
+  .cb-mermaid-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   [data-streamdown='code-block-header'] {
     display: flex;
     align-items: center;
@@ -1043,6 +1170,184 @@ $proj-colors: (
   color: var(--cds-text-primary);
 }
 html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-body'] pre > code > span > span { color: var(--shiki-dark, var(--sdm-c, inherit)); }
+
+@keyframes cb-mermaid-spin {
+  to { transform: rotate(360deg); }
+}
+
+.cb-mermaid-block, .cb-mermaid-fullscreen {
+  .cb-mermaid-title {
+    font-family: var(--mono);
+    @include type.type-style('code-01');
+    color: var(--cds-text-secondary);
+  }
+
+  .cb-mermaid-menu-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .cb-mermaid-menu {
+    position: absolute;
+    top: calc(100% + 2px);
+    right: 0;
+    z-index: 40;
+    min-width: 10rem;
+    display: flex;
+    flex-direction: column;
+    padding: $spacing-01 0;
+    background: var(--cds-layer-02);
+    border: 1px solid var(--cds-border-strong-01);
+    box-shadow: var(--cds-shadow);
+  }
+
+  .cb-mermaid-menu-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding: $spacing-02 $spacing-04;
+    border: none;
+    background: transparent;
+    color: var(--cds-text-primary);
+    font-family: var(--sans);
+    @include type.type-style('body-compact-01');
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color $duration-fast-01 motion(standard, productive);
+    &:hover:not(:disabled) { background: var(--cds-layer-hover-02); }
+    &:focus-visible { @include focus-inset; }
+    &:disabled {
+      color: var(--cds-text-disabled);
+      cursor: not-allowed;
+    }
+  }
+
+  .cb-mermaid-action-btn {
+    min-width: 24px;
+    min-height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: $spacing-01;
+    border: none;
+    background: transparent;
+    color: var(--cds-icon-secondary);
+    cursor: pointer;
+    transition: background-color $duration-fast-01 motion(standard, productive), color $duration-fast-01 motion(standard, productive);
+    &:hover:not(:disabled) { background: var(--cds-layer-hover-02); color: var(--cds-icon-primary); }
+    &:focus-visible { @include focus-inset; }
+    &:disabled {
+      color: var(--cds-icon-disabled);
+      cursor: not-allowed;
+    }
+    &[aria-pressed='true'] {
+      background: var(--cds-layer-selected-02);
+      color: var(--cds-icon-primary);
+    }
+  }
+}
+
+.cb-mermaid-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: $spacing-05;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-primary);
+  overscroll-behavior: contain;
+  &[open] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  &::backdrop { background: var(--cds-overlay); }
+}
+
+.cb-mermaid-fullscreen-panel {
+  width: min(100%, 88rem);
+  height: min(100%, 56rem);
+  display: flex;
+  flex-direction: column;
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-strong-01);
+  box-shadow: var(--cds-shadow);
+  overflow: hidden;
+}
+
+.cb-mermaid-fullscreen-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  padding: $spacing-03 $spacing-04;
+  background: var(--cds-layer-02);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  flex-wrap: wrap;
+}
+
+.cb-mermaid-fullscreen-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: $spacing-02;
+
+  .cb-mermaid-action-btn {
+    min-width: 28px;
+    min-height: 28px;
+  }
+}
+
+.cb-mermaid-zoom-readout {
+  min-width: 3rem;
+  text-align: center;
+  font-family: var(--mono);
+  @include type.type-style('code-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-mermaid-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--cds-border-subtle-01);
+  margin: 0 $spacing-01;
+}
+
+.cb-mermaid-fullscreen-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-05;
+  background: var(--cds-layer-01);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  &.is-dragging {
+    cursor: grabbing;
+    .cb-mermaid-fullscreen-canvas { transition: none; }
+  }
+}
+
+.cb-mermaid-fullscreen-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform-origin: center center;
+  transition: transform $duration-fast-01 motion(standard, productive);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chobits-streamdown-root .cb-mermaid-spinner { animation: none; }
+  .cb-mermaid-fullscreen-canvas { transition: none; }
+}
 
 // 8. Responsive Shell & Reduced Motion
 @media (max-width: 920px) {

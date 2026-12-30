@@ -1,13 +1,20 @@
 import { useSyncExternalStore } from 'react';
 import { createCjkPlugin } from '@streamdown/cjk';
 import { defaultRehypePlugins, defaultRemarkPlugins, type MathPlugin, type PluginConfig, type StreamdownProps } from 'streamdown/core';
+import { MermaidCodeBlock } from '../components/MermaidCodeBlock';
 import { resolveMarkdownImageSrc } from './blobUri';
 import { stripAddressUuids } from './identityPrettifier';
+import {
+  isAllowedRenderedImageSrc,
+  isAllowedRenderedLinkHref,
+  isSafeExternalLinkUrl,
+} from './markdownUrlPolicy';
 import { studioCodePlugin } from './streamdownShiki';
 import { parseStructuredQuoteHeader } from './threadStream';
 import { parseWorkspaceLink } from './workspaceLink';
 
-const SAFE_EXTERNAL_LINK_RE = /^(?:https?:\/\/|mailto:|chobits-thread:\/\/|#)/i;
+export { isAllowedRenderedImageSrc, isAllowedRenderedLinkHref, isSafeExternalLinkUrl };
+
 const MATH_ESCAPED_TILDE_RE = /\\~(?=[0-9a-fA-F]{6,})/g;
 const CODE_OR_MATH_TYPES: Record<string, true> = { code: true, inlineCode: true, math: true, inlineMath: true };
 
@@ -18,6 +25,12 @@ export function hasMathSyntax(text: string): boolean {
 const baseStreamdownPlugins: PluginConfig = {
   code: studioCodePlugin,
   cjk: createCjkPlugin({ singleTilde: false }),
+  renderers: [
+    {
+      language: ['mermaid', 'Mermaid', 'MERMAID'],
+      component: MermaidCodeBlock,
+    },
+  ],
 };
 
 let loadedMathPlugin: MathPlugin | null = null;
@@ -86,16 +99,6 @@ export const STUDIO_CONTROLS = {
   table: { copy: true, download: true, fullscreen: true },
 } as const;
 export const STUDIO_DISABLED_AUTOLINKS = ['mailto'];
-
-export const isSafeExternalLinkUrl = (url: string): boolean => SAFE_EXTERNAL_LINK_RE.test(url.trim());
-
-export function isAllowedRenderedImageSrc(src: string): { allowed: boolean; isExternal: boolean } {
-  return src.startsWith('https://') ? { allowed: true, isExternal: true } : { allowed: false, isExternal: false };
-}
-
-export function isAllowedRenderedLinkHref(href: string): boolean {
-  return isSafeExternalLinkUrl(href);
-}
 
 interface MdastNode {
   type: string;

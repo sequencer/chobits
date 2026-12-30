@@ -289,4 +289,27 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
       expect(html).toContain('md-task-item');
     }
   });
+
+  it('dispatches mermaid fenced code blocks to MermaidCodeBlock in both MarkdownBody and GfmMarkdown while stripping UUIDs', () => {
+    const uuid = 'af17423b-5499-86f2-b35c-80ee61dd2617';
+    const md = [
+      '```mermaid',
+      `flowchart TD`,
+      `  A[alice@laptop~${uuid}] --> B[Done]`,
+      '```',
+      '',
+      '```rust',
+      'fn main() {}',
+      '```',
+    ].join('\n');
+
+    for (const html of [renderBody(md), renderGfm(md)]) {
+      expect(html).toContain('data-streamdown="mermaid-block"');
+      expect(html).toContain('data-language="mermaid"');
+      expect(html).toContain('alice@laptop');
+      expect(html).not.toContain(uuid);
+      expect(html).toContain('data-streamdown="code-block"');
+      expect(html).toContain('data-language="rust"');
+    }
+  });
 });

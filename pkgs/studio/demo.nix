@@ -23,7 +23,7 @@ buildNpmPackage {
     ];
   };
 
-  npmDepsHash = "sha256-fSaF69VIYeRfIrGmso8STZlpHMLvJa8uXieAn8Zillo=";
+  npmDepsHash = "sha256-1E7XumVXc1N/NNYylwUCGH1cSJc/2zYqyK52i/i0pcc=";
   npmBuildScript = "build:demo";
 
   env.CHOBITS_DEMO_PUBLIC_DIR = chobits-studio-demo-assets;

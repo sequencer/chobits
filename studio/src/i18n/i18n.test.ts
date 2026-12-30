@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { COMMON_MESSAGES, interpolate, type SliceCatalog } from './common';
 import { CRONJOB_MESSAGES } from './cronjobMessages';
 import { IDENTITY_MESSAGES } from './identityMessages';
+import { MARKDOWN_MESSAGES } from './markdownMessages';
 import { PANEL_MESSAGES } from './panelMessages';
 import { SHELL_MESSAGES } from './shellMessages';
 import { THREAD_MESSAGES } from './threadMessages';
@@ -40,6 +41,7 @@ describe('studio i18n catalogs', () => {
     assertCatalogParity('PANEL_MESSAGES', PANEL_MESSAGES);
     assertCatalogParity('CRONJOB_MESSAGES', CRONJOB_MESSAGES);
     assertCatalogParity('IDENTITY_MESSAGES', IDENTITY_MESSAGES);
+    assertCatalogParity('MARKDOWN_MESSAGES', MARKDOWN_MESSAGES);
   });
 
   it('interpolates template placeholders cleanly', () => {

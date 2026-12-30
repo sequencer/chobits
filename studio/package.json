@@ -32,6 +32,7 @@
     "@streamdown/cjk": "^1.0.8",
     "@streamdown/math": "^1.1.0",
     "katex": "^0.19.1",
+    "mermaid": "^13.0.0",
     "monaco-editor": "0.57.0",
     "react": "19.3.0",
     "react-dom": "19.3.0",
