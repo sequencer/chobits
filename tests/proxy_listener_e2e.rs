@@ -65,6 +65,7 @@ async fn spawn_split_site(
     let proxy_tcp_app = chobits::federation::http::restrict_gateway_peers(proxy_app, trusted);
     let static_app = chobits::federation::http::studio_static_routes(
         studio_dist.map(|d| (d.to_path_buf(), d.join("index.html"))),
+        Some("Lab East".into()),
     );
     let worker_app = chobits::federation::http::worker_agent_routes(engine.clone());
     let peer_app = chobits::federation::http::peer_routes(engine.clone());
@@ -822,6 +823,16 @@ async fn studio_static_listener_serves_spa_and_rejects_api_prefixes_with_404() {
         let body = resp.text().await.unwrap();
         assert!(body.contains("Studio SPA"), "path={path} body={body}");
     }
+    let banner = client
+        .get(format!("http://{}/studio-banner.json", mounted.studio_static_addr))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(banner, serde_json::json!({"studioBanner": "Lab East"}));
+
     let js_resp = client
         .get(format!("http://{}/app.js", mounted.studio_static_addr))
         .send()

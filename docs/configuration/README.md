@@ -75,8 +75,9 @@ chobits serve --check
 `chobits serve --check` checks the site's startup settings and credentials
 without starting listeners. Workers have their own startup checks.
 
-`site.studio_banner` sets the text of the dashboard link in the signed-in
-Studio header for everyone on the site. Restart the site and reload Studio
+`site.studio_banner` sets the sign-in heading and the dashboard link in the
+Studio header. Visitors can read this text before signing in at
+`/studio-banner.json`. Restart the site and reload Studio
 to see changes. Leave the value blank or run `chobits config unset site.studio_banner`
 to restore “Chobits Studio”.
 

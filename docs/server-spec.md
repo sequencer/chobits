@@ -138,7 +138,9 @@ The auth gateway authenticates humans through the site's OIDC frontend and
 serves exclusively `/api/v1/*` human APIs (returning JSON 404 on `/` and any
 non-`/api/v1/*` path). Static Studio SPA assets are served on the separate
 `site.studio_static` listener, which holds no database or engine state and
-never accepts cookies or identity headers. Resolve `site.auth_gateway` and
+never accepts cookies or identity headers. Its public `/studio-banner.json`
+returns only `studioBanner`, the configured sign-in heading or `null`.
+Resolve `site.auth_gateway` and
 `site.studio_static` each to one mode after environment and CLI overrides.
 Omission selects the local Unix sockets (`<runtime_dir>/proxy/http.sock` and
 `<runtime_dir>/studio/http.sock`, with `studio_static` disabled by default when

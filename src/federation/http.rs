@@ -76,8 +76,15 @@ async fn static_surface_not_found() -> impl IntoResponse {
 /// Public static asset router for `site.studio_static`.
 /// Holds zero `FederationEngine` or database state and refuses all API/protocol
 /// prefixes with a plain 404 instead of SPA `index.html` fallback.
-pub fn studio_static_routes(studio_dist: Option<(PathBuf, PathBuf)>) -> Router {
+pub fn studio_static_routes(
+    studio_dist: Option<(PathBuf, PathBuf)>,
+    studio_banner: Option<String>,
+) -> Router {
     let mut router = Router::new()
+        .route(
+            "/studio-banner.json",
+            get(move || async move { Json(json!({ "studioBanner": studio_banner })) }),
+        )
         .route("/api", any(static_surface_not_found))
         .route("/api/{*rest}", any(static_surface_not_found))
         .route("/oauth2", any(static_surface_not_found))

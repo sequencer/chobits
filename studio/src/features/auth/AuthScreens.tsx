@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type JSX } from 'react';
+import { useEffect, useState, type FormEvent, type JSX } from 'react';
 import {
   Button,
   Column,
@@ -179,6 +179,19 @@ function isPlainAuthChallenge(message?: string): boolean {
 export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
   const theme = useAuthTheme();
+  const [banner, setBanner] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    // Keep the sign-in link usable even if an older server lacks this endpoint.
+    void fetch('/studio-banner.json', { signal: controller.signal, cache: 'no-store' })
+      .then((response) => response.ok ? response.json() : null)
+      .then((data) => {
+        if (typeof data?.studioBanner === 'string') setBanner(data.studioBanner.trim());
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
   // A plain challenge is the normal entry point. Keep specific session errors visible.
   const trimmedMessage = message?.trim() ?? '';
   const showMessage = !isPlainAuthChallenge(trimmedMessage);
@@ -196,7 +209,7 @@ export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.El
             <Stack gap={7}>
               <img src="/icon.svg" alt="" width="48" height="48" />
               <Stack gap={4}>
-                <h1>{ts('authUnauthorizedTitle')}</h1>
+                <h1>{banner || ts('authUnauthorizedTitle')}</h1>
                 <p>{ts('authUnauthorizedDefaultMsg')}</p>
                 {showMessage && <p role="status">{trimmedMessage}</p>}
               </Stack>

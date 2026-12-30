@@ -39,7 +39,7 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
    ```sh
    nix develop -c sh -c 'cd studio && npm run dev'
    ```
-   [`studio/vite.config.ts`](../studio/vite.config.ts) proxies `/fed` and `/api` (including SSE and WebSockets) to `CHOBITS_GATEWAY` (default `http://127.0.0.1:8080`).
+   [`studio/vite.config.ts`](../studio/vite.config.ts) proxies `/studio-banner.json` and `/api` (including SSE and WebSockets) to `CHOBITS_GATEWAY` (default `http://127.0.0.1:8080`).
 
 3. **Multi-user testing for thread membership, spawn approvals, and execution holds**
    ```sh

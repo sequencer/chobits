@@ -281,7 +281,10 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             StudioStatic::Disabled => Box::pin(std::future::ready(Ok(()))),
             StudioStatic::Tcp { listen_addr } => {
                 let dist = resolve_studio_dist(site.studio_dist.as_deref());
-                let app = chobits::federation::http::studio_static_routes(dist);
+                let app = chobits::federation::http::studio_static_routes(
+                    dist,
+                    site.studio_banner.clone(),
+                );
                 let listener = tokio::net::TcpListener::bind(listen_addr)
                     .await
                     .with_context(|| format!("Binding TCP studio_static at {listen_addr}"))?;
@@ -294,7 +297,10 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             #[cfg(unix)]
             StudioStatic::Unix { socket_path } => {
                 let dist = resolve_studio_dist(site.studio_dist.as_deref());
-                let app = chobits::federation::http::studio_static_routes(dist);
+                let app = chobits::federation::http::studio_static_routes(
+                    dist,
+                    site.studio_banner.clone(),
+                );
                 let listener = bind_unix_socket_with_mode(socket_path, 0o750, 0o660)?;
                 Box::pin(serve_axum_unix_until(
                     listener,

@@ -299,6 +299,7 @@ export default defineConfig(({ mode }) => {
       proxy: isDemo
         ? undefined
         : {
+            '/studio-banner.json': { target: gateway },
             '/api': { target: gateway, ws: true },
           },
     },

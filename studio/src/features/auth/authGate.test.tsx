@@ -203,6 +203,22 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     expect(consoleErr).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['  Lab <East>  ', 'Lab <East>'],
+    ['   ', 'Chobits Studio'],
+    [null, 'Chobits Studio'],
+  ])('uses the public Studio banner %j on the login page', async (studioBanner, expected) => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
+      String(input) === '/studio-banner.json'
+        ? Response.json({ studioBanner })
+        : new Response(null, { status: 401 }),
+    );
+    root = createRoot(container);
+    await act(async () => root!.render(<App />));
+    await flushAsync();
+    expect(container.querySelector('.cb-sign-in h1')?.textContent).toBe(expected);
+  });
+
   it('offers only OAuth sign-in on a plain 401 and preserves the Studio deep link', async () => {
     const startMedia = vi.spyOn(mediaStreaming, 'initStudioMediaStreaming');
     const previous = window.location.href;
@@ -217,6 +233,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
 
       const screen = container.querySelector('.cb-sign-in')!;
       expect(startMedia).not.toHaveBeenCalled();
+      expect(screen.querySelector('h1')?.textContent).toBe('Chobits Studio');
       expect(screen.querySelector('input, form')).toBeNull();
       expect(screen.textContent).not.toContain('HTTP 401');
       const links = screen.querySelectorAll('a');
