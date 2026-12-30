@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore } from 'react';
 import type { ProjectRoleInfo } from './studioPermissions';
+import type { ViewerAttentionSummary } from './studioDerived';
 import type {
   BorrowWorkerAccountResponse, HoldHashBinding, ProviderChange, RelatedHoldWarningDetails,
   SiteReadinessResponse, StartWorkerLoginSessionInput, SubmitWorkerLoginInput,
@@ -8,7 +9,7 @@ import type {
 import type {
   AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
-  CronjobTriggerKind, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, GitCloneHistoryEntry, Identity, IdentityPopoverState,
+  CronjobTriggerKind, DashboardExpandedPane, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, GitCloneHistoryEntry, Identity, IdentityPopoverState,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectSection, ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
@@ -32,7 +33,11 @@ export type ExecutionGateDecisionResult =
   | { ok: false; error: string };
 
 export interface StudioApi {
-  setTheme(theme: UserPreferences['theme']): void; openDashboard(): void; openGlobalWiki(): void; openCronjobsPage(): void;
+  setTheme(theme: UserPreferences['theme']): void;
+  openDashboard(expandPane?: DashboardExpandedPane): void;
+  setDashboardExpandedPane(pane: DashboardExpandedPane): void;
+  openDashboardAttention(): void;
+  openGlobalWiki(): void; openCronjobsPage(): void;
   openCronjobModal(options?: { editJob?: Cronjob | null; defaultKind?: CronjobTriggerKind; defaultThreadId?: string | null }): void;
   closeCronjobModal(): void;
   createCronjob(input: CronjobInput): Promise<{ job?: Cronjob; error?: string }>;
@@ -179,7 +184,7 @@ export interface StudioContextValue extends StudioApi {
   threadRepositoriesByThread: Record<string, ThreadManagedRepository[]>;
   theme: ThemeMode; themePreference: UserPreferences['theme']; viewer: string;
   sites: SiteInfo[]; identities: Identity[]; projects: Project[]; threads: Thread[];
-  centerView: CenterViewMode; projectSection?: ProjectSection; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
+  centerView: CenterViewMode; dashboardExpandedPane: DashboardExpandedPane; projectSection?: ProjectSection; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null; threadFocusSeq: number | null;
   sidebarSearch: string; timelineFilter: TimelineFilter;
   rightPanelOpen: boolean; rightPanelMode: RightPanelMode; fileBrowserOpen: boolean;
@@ -231,6 +236,7 @@ export interface StudioContextValue extends StudioApi {
   getUnreadCountForThread(thread: Thread, viewerAddr?: string): number;
   getUnhandledMentionsForViewer(viewerAddr?: string): { thread: Thread; post: ThreadPostItem }[];
   getSubscribedUpdatesForViewer(viewerAddr?: string): { thread: Thread; unreadCount: number }[];
+  getViewerAttention(viewerAddr?: string): ViewerAttentionSummary;
   getDashboardActionableCount(viewerAddr?: string): number;
   computeThreadWakePlan(thread: Thread, draftText: string): WakePlan;
   getThreadWorkspaceSlug(thread: Thread): string;

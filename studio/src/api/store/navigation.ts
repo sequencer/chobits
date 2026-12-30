@@ -5,20 +5,45 @@ import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'navigate' | 'showThread' | 'focusThread' | 'nextScrollNonce'
-  | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
+  | 'setDashboardExpandedPane' | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
   | 'setRightPanelMode' | 'setSelectedRunIdByThread' | 'setActiveWikiSlugByProject' | 'setWikiDraftMode'
 > & ReadState<
-  | 'activeThreadId' | 'getThreadAccess' | 'isSiteAdmin' | 'projectsById' | 'rightPanelMode'
+  | 'activeThreadId' | 'centerView' | 'dashboardExpandedPane'
+  | 'getThreadAccess' | 'getViewerAttention'
+  | 'isSiteAdmin' | 'projectsById' | 'rightPanelMode'
   | 'rightPanelOpen' | 'threads' | 'threadsById' | 'viewer'
 >;
 
 export function createNavigationActions({
   read, connected, loadThreadWorkspace, loadThreadRepositories, navigate, showThread, focusThread, nextScrollNonce,
-  setSettingsSection, setScrollTargetSeq, setThreadFocusSeqState, setRightPanelOpen, setRightPanelMode,
+  setDashboardExpandedPane, setSettingsSection, setScrollTargetSeq, setThreadFocusSeqState, setRightPanelOpen, setRightPanelMode,
   setSelectedRunIdByThread, setActiveWikiSlugByProject, setWikiDraftMode,
 }: Dependencies) {
   return {
-    openDashboard() { navigate({ type: 'navigate', view: 'dashboard' }); },
+    openDashboard(expandPane) {
+      navigate({ type: 'navigate', view: 'dashboard' });
+      setDashboardExpandedPane(expandPane ?? 'none');
+    },
+    setDashboardExpandedPane(pane) {
+      setDashboardExpandedPane(pane);
+    },
+    openDashboardAttention() {
+      const cur = read();
+      const { actionableApprovalsCount, unhandledMentionsCount } = cur.getViewerAttention();
+      let nextPane: 'none' | 'approvals' | 'mentions' = 'none';
+      if (cur.centerView === 'dashboard') {
+        if (cur.dashboardExpandedPane === 'approvals' && unhandledMentionsCount > 0) nextPane = 'mentions';
+        else if (cur.dashboardExpandedPane === 'mentions' && actionableApprovalsCount > 0) nextPane = 'approvals';
+        else if (actionableApprovalsCount > 0) nextPane = 'approvals';
+        else if (unhandledMentionsCount > 0) nextPane = 'mentions';
+      } else if (actionableApprovalsCount > 0) {
+        nextPane = 'approvals';
+      } else if (unhandledMentionsCount > 0) {
+        nextPane = 'mentions';
+      }
+      navigate({ type: 'navigate', view: 'dashboard' });
+      setDashboardExpandedPane(nextPane);
+    },
     openGlobalWiki() { navigate({ type: 'navigate', view: 'wiki' }); setWikiDraftMode('view'); },
     openCronjobsPage() { navigate({ type: 'navigate', view: 'cronjobs' }); },
     openUserSettings(section = 'general') { setSettingsSection(section); navigate({ type: 'navigate', view: 'settings' }); },

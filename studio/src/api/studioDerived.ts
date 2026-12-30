@@ -15,6 +15,17 @@ import {
 } from './studioPermissions';
 import { computeWakePlan, parseIdentityAddress } from './wakePlan';
 
+export interface ViewerAttentionSummary {
+  visiblePendingHolds: { hold: ExecutionGateHold; thread?: Thread }[];
+  actionablePendingHolds: { hold: ExecutionGateHold; thread?: Thread }[];
+  pendingInvitations: ThreadInvitation[];
+  unhandledMentions: { thread: Thread; post: ThreadPostItem }[];
+  subscribedUpdates: { thread: Thread; unreadCount: number }[];
+  actionableApprovalsCount: number;
+  unhandledMentionsCount: number;
+  totalAttentionCount: number;
+}
+
 export interface UseStudioDerivedInput {
   identities: Identity[];
   projects: readonly Project[];
@@ -234,6 +245,40 @@ export function useStudioDerived({
     [isTargetSiteAdmin, pendingHoldsIndex, projectsById, threads],
   );
 
+  const canDecideExecutionHold = useCallback(
+    (hold: ExecutionGateHold, viewerAddr?: string) => {
+      const target = viewerAddr ?? viewer;
+      if (hold.status !== 'pending') return false;
+      if (isTargetSiteAdmin(viewerAddr)) return true;
+      if (hold.resourceKind === 'spawn') {
+        const thread = threads.find((t) => matchesThreadIdentity(t, hold));
+        if (
+          thread &&
+          getThreadAccessHelper(
+            thread,
+            thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+            target,
+            false,
+          ).canAdmin
+        ) {
+          return true;
+        }
+      }
+      if (hold.approvers?.length) return hold.approvers.some((a) => sameIdentity(a, target));
+      const thread = threads.find((t) => matchesThreadIdentity(t, hold));
+      return Boolean(
+        thread &&
+        getThreadAccessHelper(
+          thread,
+          thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+          target,
+          false,
+        ).canAdmin,
+      );
+    },
+    [isTargetSiteAdmin, projectsById, threads, viewer],
+  );
+
   const viewerPendingHolds = useMemo(() => computePendingHoldsFor(viewer), [computePendingHoldsFor, viewer]);
   const getVisiblePendingExecutionHolds = useCallback(
     (viewerAddr?: string) => (viewerAddr === undefined || viewerAddr === viewer ? viewerPendingHolds : computePendingHoldsFor(viewerAddr)),
@@ -359,29 +404,52 @@ export function useStudioDerived({
     [computeSubscribedUpdatesFor, viewer, viewerSubscribedUpdates],
   );
 
-  const viewerActionableCount =
-    viewerPendingHolds.length +
-    pendingInvitationsIndex.incomingForViewer.length +
-    viewerUnhandledMentions.length +
-    viewerSubscribedUpdates.length;
-  const getDashboardActionableCount = useCallback(
-    (viewerAddr?: string) => {
-      if (viewerAddr === undefined || viewerAddr === viewer) return viewerActionableCount;
-      return (
-        computePendingHoldsFor(viewerAddr).length +
-        invitations.filter((inv) => inv.status === 'pending' && sameIdentity(inv.inviteeAddress, viewerAddr)).length +
-        computeUnhandledMentionsFor(viewerAddr).length +
-        computeSubscribedUpdatesFor(viewerAddr).length
-      );
+  const buildViewerAttention = useCallback(
+    (target: string): ViewerAttentionSummary => {
+      const visiblePendingHolds = target === viewer ? viewerPendingHolds : computePendingHoldsFor(target);
+      const actionablePendingHolds = visiblePendingHolds.filter(({ hold }) => canDecideExecutionHold(hold, target));
+      const pendingInvitations = sameIdentity(target, viewer)
+        ? pendingInvitationsIndex.incomingForViewer
+        : invitations.filter((inv) => inv.status === 'pending' && sameIdentity(inv.inviteeAddress, target));
+      const unhandledMentions = target === viewer ? viewerUnhandledMentions : computeUnhandledMentionsFor(target);
+      const subscribedUpdates = target === viewer ? viewerSubscribedUpdates : computeSubscribedUpdatesFor(target);
+      const actionableApprovalsCount = actionablePendingHolds.length + pendingInvitations.length;
+      const unhandledMentionsCount = unhandledMentions.length;
+      return {
+        visiblePendingHolds,
+        actionablePendingHolds,
+        pendingInvitations,
+        unhandledMentions,
+        subscribedUpdates,
+        actionableApprovalsCount,
+        unhandledMentionsCount,
+        totalAttentionCount: actionableApprovalsCount + unhandledMentionsCount,
+      };
     },
     [
+      canDecideExecutionHold,
       computePendingHoldsFor,
       computeSubscribedUpdatesFor,
       computeUnhandledMentionsFor,
       invitations,
+      pendingInvitationsIndex.incomingForViewer,
       viewer,
-      viewerActionableCount,
+      viewerPendingHolds,
+      viewerSubscribedUpdates,
+      viewerUnhandledMentions,
     ],
+  );
+
+  const viewerAttention = useMemo(() => buildViewerAttention(viewer), [buildViewerAttention, viewer]);
+  const getViewerAttention = useCallback(
+    (viewerAddr?: string) =>
+      viewerAddr === undefined || viewerAddr === viewer ? viewerAttention : buildViewerAttention(viewerAddr),
+    [buildViewerAttention, viewer, viewerAttention],
+  );
+
+  const getDashboardActionableCount = useCallback(
+    (viewerAddr?: string) => getViewerAttention(viewerAddr).totalAttentionCount,
+    [getViewerAttention],
   );
 
   const computeThreadWakePlan = useCallback(
@@ -408,6 +476,7 @@ export function useStudioDerived({
     isThreadUserPinned,
     getPendingExecutionHoldsForThread,
     getVisiblePendingExecutionHolds,
+    canDecideExecutionHold,
     getPendingInvitationsForThread,
     getPendingInvitationsForViewer,
     getVisibleProjects,
@@ -416,6 +485,7 @@ export function useStudioDerived({
     getUnreadCountForThread,
     getUnhandledMentionsForViewer,
     getSubscribedUpdatesForViewer,
+    getViewerAttention,
     getDashboardActionableCount,
     computeThreadWakePlan,
     getThreadWorkspaceSlug,

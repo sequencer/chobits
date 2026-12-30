@@ -20,10 +20,8 @@ import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { isRemoteThread } from '../../lib/studioRouter';
-import type { Identity, SiteInfo, Thread } from '../../types/models';
+import type { DashboardExpandedPane, Identity, SiteInfo, Thread } from '../../types/models';
 import './dashboard.scss';
-
-type ExpandedPane = 'none' | 'approvals' | 'mentions';
 
 const VERTICAL_POSTER_BARS = Array.from({ length: 24 }, (_, idx) => 10 + idx * 10.5);
 const HORIZONTAL_BANNER_BARS = Array.from({ length: 8 }, (_, idx) => 10 + idx * 10.5);
@@ -148,27 +146,25 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const tt = useSliceT(THREAD_MESSAGES);
   const {
     theme, viewer, sites, identities, openThreads, workerAccounts,
-    wikiByProject, centerView,
+    wikiByProject, centerView, dashboardExpandedPane, viewerAttention,
     getIdentity, getProject, getProjectRole,
-    getVisibleProjects, getVisiblePendingExecutionHolds, getPendingInvitationsForViewer,
-    getUnreadCountForThread, getUnhandledMentionsForViewer,
+    getVisibleProjects, getUnreadCountForThread,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
       openThreads: s.openThreads, workerAccounts: s.workerAccounts,
       wikiByProject: s.wikiByProject, centerView: s.centerView,
+      dashboardExpandedPane: s.dashboardExpandedPane,
+      viewerAttention: s.getViewerAttention(),
       getIdentity: s.getIdentity, getProject: s.getProject, getProjectRole: s.getProjectRole,
       getVisibleProjects: s.getVisibleProjects,
-      getVisiblePendingExecutionHolds: s.getVisiblePendingExecutionHolds,
-      getPendingInvitationsForViewer: s.getPendingInvitationsForViewer,
       getUnreadCountForThread: s.getUnreadCountForThread,
-      getUnhandledMentionsForViewer: s.getUnhandledMentionsForViewer,
     }),
     shallowEqual,
   );
   const {
     openThread, openProjectDashboard, openProjectWiki, openNewThreadModal, setNewProjectModalOpen,
-    setSiteConsoleOpen, decideExecutionHold, canDecideExecutionHold,
+    setSiteConsoleOpen, setDashboardExpandedPane, decideExecutionHold, canDecideExecutionHold,
     decideInvitation, markMentionHandled, markAllMentionsHandled,
   } = useStudioActions();
 
@@ -179,7 +175,9 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const [mentionBatchBusy, setMentionBatchBusy] = useState(false);
   const [exitingHoldDelays, setExitingHoldDelays] = useState<Record<string, number>>({});
   const [exitingMentionDelays, setExitingMentionDelays] = useState<Record<string, number>>({});
-  const [expandedPane, setExpandedPane] = useState<ExpandedPane>('none');
+  const expandedPane: DashboardExpandedPane = dashboardExpandedPane;
+  const approvalsSectionRef = useRef<HTMLElement | null>(null);
+  const mentionsSectionRef = useRef<HTMLElement | null>(null);
   const timersRef = useRef<number[]>([]);
 
   useEffect(() => () => {
@@ -189,10 +187,19 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
 
   useEffect(() => {
     if (expandedPane === 'none') return undefined;
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setExpandedPane('none'); };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setDashboardExpandedPane('none'); };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [expandedPane]);
+  }, [expandedPane, setDashboardExpandedPane]);
+
+  useEffect(() => {
+    if (centerView !== 'dashboard' || expandedPane === 'none') return;
+    const targetEl = expandedPane === 'approvals' ? approvalsSectionRef.current : mentionsSectionRef.current;
+    if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+      const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      targetEl.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+    }
+  }, [centerView, expandedPane]);
 
   const waitForAnimation = (ms: number): Promise<void> => {
     const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -209,10 +216,10 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const isDash = centerView === 'dashboard';
   const derived = useMemo(() => {
     if (!isDash) return null;
-    const pendingExecutionHolds = getVisiblePendingExecutionHolds();
-    const decidableHolds = pendingExecutionHolds.filter(({ hold }) => !hold.accountBorrow && hold.resourceKind !== 'spawn' && canDecideExecutionHold(hold));
-    const pendingInvitations = getPendingInvitationsForViewer();
-    const unhandledMentions = getUnhandledMentionsForViewer();
+    const pendingExecutionHolds = viewerAttention.visiblePendingHolds;
+    const decidableHolds = viewerAttention.actionablePendingHolds.filter(({ hold }) => !hold.accountBorrow && hold.resourceKind !== 'spawn');
+    const pendingInvitations = viewerAttention.pendingInvitations;
+    const unhandledMentions = viewerAttention.unhandledMentions;
     const visibleProjects = getVisibleProjects();
     const threadCountByProject = new Map<string, number>();
     const runningThreadByAgent = new Map<string, Thread>();
@@ -235,24 +242,24 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     );
     const onlineAgentsCount = activeAgents.length;
     const totalPendingCount = pendingExecutionHolds.length + pendingInvitations.length;
+    const actionableApprovalsCount = viewerAttention.actionableApprovalsCount;
+    const waitingApprovalsCount = Math.max(0, totalPendingCount - actionableApprovalsCount);
     const totalDecidableCount = decidableHolds.length;
     return {
       pendingExecutionHolds, decidableHolds, pendingInvitations,
-      totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
+      totalPendingCount, actionableApprovalsCount, waitingApprovalsCount, totalDecidableCount, unhandledMentions, visibleProjects,
       openThreadsCount: openThreads.length, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount,
-      attentionCount: totalPendingCount + unhandledMentions.length,
+      attentionCount: viewerAttention.totalAttentionCount,
     };
   }, [
-    isDash, openThreads, identities,
-    getVisiblePendingExecutionHolds, canDecideExecutionHold,
-    getPendingInvitationsForViewer, getUnhandledMentionsForViewer, getVisibleProjects,
+    isDash, openThreads, identities, viewerAttention, getVisibleProjects,
   ]);
 
   if (!derived) return null;
 
   const {
     pendingExecutionHolds, decidableHolds, pendingInvitations,
-    totalPendingCount, totalDecidableCount, unhandledMentions, visibleProjects,
+    totalPendingCount, actionableApprovalsCount, waitingApprovalsCount, totalDecidableCount, unhandledMentions, visibleProjects,
     openThreadsCount, threadCountByProject, runningThreadByAgent, recentThreads, activeAgents, onlineAgentsCount, attentionCount,
   } = derived;
   const dashboardTheme = theme === 'dark' ? 'g100' : 'g10';
@@ -261,7 +268,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const viewerDisplayName = viewerIdentity?.displayName?.trim() || formatVisibleName(viewer);
   const viewerSite = sites.find((s) => s.id === (viewerIdentity?.site ?? viewerParsed.site));
 
-  const toggleExpanded = (target: 'approvals' | 'mentions') => setExpandedPane((prev) => (prev === target ? 'none' : target));
+  const toggleExpanded = (target: 'approvals' | 'mentions') => setDashboardExpandedPane(expandedPane === target ? 'none' : target);
 
   const handleDecideInvitation = async (threadId: string, invitationId: string, decision: 'accept' | 'decline') => {
     if (busyInvitationId === invitationId) return;
@@ -437,12 +444,21 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                 </Theme>
               </div>
 
-              <section className={`cb-central-cell cb-central-cell--approvals${isApprovalsExpanded ? ' is-expanded' : ''}`} aria-labelledby="home-approvals-heading">
+              <section ref={approvalsSectionRef} className={`cb-central-cell cb-central-cell--approvals${isApprovalsExpanded ? ' is-expanded' : ''}`} aria-labelledby="home-approvals-heading">
                 <div className="cb-fluid-pane">
                   <div className="cb-fluid-pane-head">
                     <div className="cb-2x-head-left">
                       <h2 id="home-approvals-heading" className="cb-2x-title">{t('homePendingApprovalTitle')}</h2>
-                      <Tag size="sm" type={totalPendingCount > 0 ? 'red' : 'cool-gray'}>{totalPendingCount}</Tag>
+                      {actionableApprovalsCount > 0 ? (
+                        <Tag size="sm" type="red" data-testid="dashboard-approvals-actionable-tag">{actionableApprovalsCount}</Tag>
+                      ) : waitingApprovalsCount === 0 ? (
+                        <Tag size="sm" type="cool-gray">0</Tag>
+                      ) : null}
+                      {waitingApprovalsCount > 0 && (
+                        <Tag size="sm" type="cool-gray" data-testid="dashboard-approvals-waiting-tag">
+                          {t('homePendingWaitingCount', { count: waitingApprovalsCount })}
+                        </Tag>
+                      )}
                     </div>
                     <IconButton kind="ghost" size="sm" label={approvalsToggleLabel} onClick={() => toggleExpanded('approvals')}>
                       {isApprovalsExpanded ? <Minimize size={16} /> : <Maximize size={16} />}
@@ -574,7 +590,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                 {!isMentionsExpanded && <PaneEdgeHandle side="bottom" expanded={isApprovalsExpanded} label={approvalsToggleLabel} onClick={() => toggleExpanded('approvals')} />}
               </section>
 
-              <section className={`cb-central-cell cb-central-cell--mentions${isMentionsExpanded ? ' is-expanded' : ''}`} aria-labelledby="home-mentions-heading">
+              <section ref={mentionsSectionRef} className={`cb-central-cell cb-central-cell--mentions${isMentionsExpanded ? ' is-expanded' : ''}`} aria-labelledby="home-mentions-heading">
                 <div className="cb-fluid-pane">
                   <div className="cb-fluid-pane-head">
                     <div className="cb-2x-head-left">

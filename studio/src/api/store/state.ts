@@ -1,7 +1,7 @@
 import { useBrowserTheme } from '../../lib/browserPreferences';
 import { useMemo, useReducer, useState } from 'react';
 import type {
-  ApprovalHistoryItem, Attachment, ComposerQuoteItem, Cronjob, CronjobModalState,
+  ApprovalHistoryItem, Attachment, ComposerQuoteItem, Cronjob, CronjobModalState, DashboardExpandedPane,
   ExecutionGateHold, ExecutionGatePolicy, GitCloneHistoryEntry, Identity, IdentityPopoverState, MultiQuoteMode, NewThreadDraft,
   Project, ProjectWikiPage, ReplyTarget, ResourceShare, RightPanelMode, SettingsSection, SiteInfo, StudioTeam,
   UserPreferences, Thread, ThreadInvitation, ThreadManagedRepository, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
@@ -74,6 +74,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     activeProjectId: reconciledInit.projectId,
     projectSection: reconciledInit.centerView === 'project' ? initialRoute.projectSection : undefined,
   });
+  const [dashboardExpandedPane, setDashboardExpandedPane] = useState<DashboardExpandedPane>('none');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => initialRoute.settingsSection ?? 'general');
   const [activeThreadId, setActiveThreadId] = useState(reconciledInit.threadId);
   const [scrollTargetSeq, setScrollTargetSeq] = useState<{ seq: number; nonce: number } | null>(() =>
@@ -151,7 +152,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setStreamReconnecting, setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
     setApprovalHistory, setWorkerResources, setWorkerAccounts, setTeams, setCronjobs, setCronjobModalState,
     setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
-    dispatchNavigation, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
+    dispatchNavigation, setDashboardExpandedPane, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
     setTimelineFilterState, setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState,
     setSelectedRunIdByThread, dispatchTabs, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad,
     setCompareFileByThread, setLanguageOverridesByThread, setMarkdownPreviewByThread, setRevealFileRequest,
@@ -172,7 +173,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
       previewsConfigured: seedBootstrap.previewsConfigured,
       isLiveSession, streamReconnecting, peeringEnabled, aigisOrigin, babylonOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, gitCloneHistory, threadRepositoriesByThread, theme, themePreference, viewer, sites,
-      identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
+      identities, projects, threads, centerView, dashboardExpandedPane, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,
       foldersByThread, gitByThread, workspaceLoad, compareFileByThread, languageOverridesByThread, markdownPreviewByThread,

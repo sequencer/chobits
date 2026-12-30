@@ -1,6 +1,5 @@
 import { matchesThreadIdentity } from '../../types/models';
 import type { ExecutionGateDecisionResult, StudioApi } from '../studioContext';
-import { sameIdentity } from '../studioPermissions';
 import { errMessage, isRelatedHoldWarningDetails } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { ReadState, ActionServices } from './services';
@@ -9,7 +8,7 @@ type Dependencies = Pick<ActionServices,
   | 'connected' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'syncThread'
   | 'setExecutionHolds' | 'setExecutionGatePolicy'
 > & ReadState<
-  | 'executionHolds' | 'getThreadAccess' | 'isSiteAdmin' | 'threads' | 'viewer'
+  | 'canDecideExecutionHold' | 'executionHolds' | 'threads' | 'viewer'
 >;
 
 type Actions = Pick<StudioApi,
@@ -22,17 +21,7 @@ export function createApprovalActions({
 }: Dependencies): Actions {
   const actions: Actions = {
     canDecideExecutionHold(hold, viewerAddr) {
-      const cur = read();
-      const target = viewerAddr ?? cur.viewer;
-      if (hold.status !== 'pending') return false;
-      if (cur.isSiteAdmin && sameIdentity(target, cur.viewer)) return true;
-      if (hold.resourceKind === 'spawn') {
-        const thread = cur.threads.find((t) => matchesThreadIdentity(t, hold));
-        if (thread && cur.getThreadAccess(thread, target).canAdmin) return true;
-      }
-      if (hold.approvers?.length) return hold.approvers.some((a) => sameIdentity(a, target));
-      const thread = cur.threads.find((t) => matchesThreadIdentity(t, hold));
-      return Boolean(thread && cur.getThreadAccess(thread, target).canAdmin);
+      return read().canDecideExecutionHold(hold, viewerAddr);
     },
     async decideExecutionHold(holdId, action, grantPolicy, options): Promise<ExecutionGateDecisionResult> {
       const cur = read();

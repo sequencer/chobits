@@ -1,0 +1,359 @@
+@use '@carbon/react/scss/motion' as *;
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+// Topbar Bell Indicator & Global Carbon Notification Stack
+
+.cb-header-bell {
+  position: relative;
+}
+
+.cb-header-bell-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cb-header-bell-badge {
+  position: absolute;
+  top: -0.4375rem;
+  right: -0.5rem;
+  min-width: 1.0625rem;
+  height: 1.0625rem;
+  padding-inline: 0.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  background: var(--cds-interactive);
+  color: var(--cds-text-on-color);
+  border: 1.5px solid var(--cds-background);
+  @include type.type-style('legal-01');
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+
+  &.is-urgent {
+    background: var(--cds-support-error);
+  }
+}
+
+.cb-global-notif-tray {
+  position: fixed;
+  top: calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-03});
+  right: calc(#{$spacing-04} + env(safe-area-inset-right, 0px));
+  z-index: 9450;
+  width: min(19rem, calc(100vw - 1rem));
+  max-height: calc(100vh - var(--cb-notif-top, calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-03})) - #{$spacing-03});
+  max-height: calc(var(--cb-vvh, 100dvh) - var(--cb-notif-top, calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-03})) - #{$spacing-03});
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  pointer-events: none;
+
+  > * {
+    pointer-events: auto;
+  }
+
+  &.is-clearing {
+    .cb-global-notif-slot,
+    .cb-global-notif-stack-toggle,
+    .cb-global-notif-clear-bar {
+      opacity: 0;
+      transform: translate3d(0, -10px, 0) scale(0.97);
+      transition:
+        opacity $duration-fast-02 motion(exit, productive),
+        transform $duration-moderate-01 motion(exit, productive);
+    }
+  }
+}
+
+.cb-global-notif-list {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  min-width: 0;
+
+  &:not(.is-stacked) {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-inline-end: 2px;
+  }
+
+  &.is-stacked {
+    position: relative;
+    display: block;
+    flex-shrink: 0;
+    margin-block-end: 1.625rem;
+    cursor: pointer;
+
+    &:hover {
+      .cb-global-notif-slot[data-stack-depth='1'] {
+        transform: translate3d(0, 10px, 0) scale(0.965);
+      }
+
+      .cb-global-notif-slot[data-stack-depth='2'] {
+        transform: translate3d(0, 20px, 0) scale(0.93);
+      }
+
+      .cb-global-notif-slot[data-stack-depth='3'] {
+        transform: translate3d(0, 28px, 0) scale(0.895);
+      }
+    }
+  }
+}
+
+@keyframes cb-notif-slot-enter {
+  0% {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transform: translate3d(0, -12px, 0);
+  }
+
+  100% {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.cb-global-notif-slot {
+  display: grid;
+  grid-template-rows: 1fr;
+  flex-shrink: 0;
+  transform-origin: top center;
+  animation: cb-notif-slot-enter $duration-moderate-02 motion(entrance, expressive);
+  transition:
+    transform $duration-moderate-02 motion(standard, expressive),
+    opacity $duration-moderate-01 motion(standard, productive),
+    grid-template-rows $duration-moderate-01 motion(standard, productive);
+
+  &.is-exiting {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+    pointer-events: none;
+    transition:
+      transform $duration-fast-02 motion(exit, productive),
+      opacity $duration-fast-02 motion(exit, productive),
+      grid-template-rows $duration-moderate-01 motion(standard, productive) $duration-fast-01;
+  }
+
+  &[data-stack-depth='0'] {
+    position: relative;
+    z-index: 5;
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+
+  &[data-stack-depth='1'],
+  &[data-stack-depth='2'],
+  &[data-stack-depth='3'],
+  &[data-stack-depth='4'] {
+    position: absolute;
+    inset: 0;
+    transform-origin: bottom center;
+    pointer-events: none;
+    animation: none;
+  }
+
+  &[data-stack-depth='1'] {
+    z-index: 4;
+    transform: translate3d(0, 8px, 0) scale(0.96);
+    opacity: 0.94;
+  }
+
+  &[data-stack-depth='2'] {
+    z-index: 3;
+    transform: translate3d(0, 16px, 0) scale(0.92);
+    opacity: 0.84;
+  }
+
+  &[data-stack-depth='3'] {
+    z-index: 2;
+    transform: translate3d(0, 24px, 0) scale(0.88);
+    opacity: 0.72;
+  }
+
+  &[data-stack-depth='4'] {
+    z-index: 1;
+    transform: translate3d(0, 24px, 0) scale(0.86);
+    opacity: 0;
+  }
+}
+
+.cb-global-notif-slot-clip {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.cb-global-notif-card {
+  position: relative;
+
+  .cb-global-notif-card-hit {
+    appearance: none;
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--cds-focus);
+      outline-offset: -2px;
+    }
+  }
+
+  .cds--toast-notification {
+    inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    margin: 0;
+    padding-inline-start: $spacing-04;
+    box-shadow: 0 4px 12px var(--cds-shadow);
+    transition: box-shadow $duration-fast-01 motion(standard, productive);
+  }
+
+  &:hover .cds--toast-notification {
+    box-shadow: inset 0 0 0 1px var(--cds-border-strong-01), 0 6px 16px var(--cds-shadow);
+  }
+
+  .cds--toast-notification__icon {
+    margin-block-start: $spacing-04;
+    margin-inline-end: $spacing-03;
+  }
+
+  .cds--toast-notification__details {
+    flex: 1;
+    min-width: 0;
+    margin-block-end: $spacing-03;
+    margin-inline-end: $spacing-03;
+  }
+
+  .cds--toast-notification__title {
+    margin-block-start: $spacing-03;
+    @include type.type-style('heading-compact-01');
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cds--toast-notification__subtitle {
+    margin-block: $spacing-01 $spacing-02;
+    @include type.type-style('body-compact-01');
+    color: var(--cds-text-secondary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .cds--toast-notification__caption {
+    padding-block-start: 0;
+    @include type.type-style('code-01');
+    color: var(--cds-text-helper);
+  }
+
+  .cds--toast-notification__close-button {
+    position: relative;
+    z-index: 2;
+    block-size: 2.25rem;
+    inline-size: 2.25rem;
+    min-block-size: 2.25rem;
+    min-inline-size: 2.25rem;
+  }
+}
+
+.cb-global-notif-stack-toggle,
+.cb-global-notif-clear-bar {
+  appearance: none;
+  flex-shrink: 0;
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: $spacing-02;
+  padding-inline: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+  box-shadow: 0 2px 6px var(--cds-shadow);
+  cursor: pointer;
+  @include type.type-style('label-01');
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    border-color $duration-fast-01 motion(standard, productive),
+    color $duration-fast-01 motion(standard, productive);
+
+  &:focus-visible {
+    outline: 2px solid var(--cds-focus);
+    outline-offset: -2px;
+  }
+}
+
+.cb-global-notif-stack-toggle {
+  height: 1.875rem;
+  background: var(--cds-layer-02);
+  color: var(--cds-link-primary);
+  font-weight: 600;
+
+  &:hover {
+    background: var(--cds-layer-hover-02);
+    border-color: var(--cds-border-strong-01);
+    color: var(--cds-link-primary-hover);
+  }
+
+  &:active {
+    background: var(--cds-layer-active-02);
+  }
+}
+
+.cb-global-notif-clear-bar {
+  height: 1.625rem;
+  background: var(--cds-layer-01);
+  color: var(--cds-text-secondary);
+
+  &:hover:not(:disabled) {
+    background: var(--cds-layer-hover-01);
+    border-color: var(--cds-border-strong-01);
+    color: var(--cds-text-primary);
+  }
+
+  &:active:not(:disabled) {
+    background: var(--cds-layer-active-01);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-global-notif-tray.is-clearing {
+    .cb-global-notif-slot,
+    .cb-global-notif-stack-toggle,
+    .cb-global-notif-clear-bar {
+      transition: none;
+    }
+  }
+
+  .cb-global-notif-slot {
+    animation: none;
+    transition: none;
+
+    &.is-exiting {
+      transition: none;
+    }
+  }
+
+  .cb-global-notif-stack-toggle,
+  .cb-global-notif-clear-bar,
+  .cb-global-notif-card .cds--toast-notification {
+    transition: none;
+  }
+}

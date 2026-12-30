@@ -8,7 +8,7 @@ import {
 } from '@carbon/react';
 import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Book, ChevronDown, Earth, EventSchedule, Logout, Settings, SidePanelClose, SidePanelOpen, WifiOff,
+  Book, ChevronDown, EventSchedule, Logout, Notification, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';
 import { useOptionalSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -18,6 +18,7 @@ import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { navigateToSignOut } from '../auth/oauth';
+import { GlobalNotifications } from './GlobalNotifications';
 
 export interface TopbarProps {
   mobileNavAvailable?: boolean;
@@ -46,12 +47,14 @@ export const Topbar = memo(function Topbar({
   const session = useOptionalSession();
   const banner = useStudioSelector((s) => s.studioBanner?.trim());
   const accountMenuId = useId();
+  const bellBtnRef = useRef<HTMLButtonElement | null>(null);
   const viewerBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLUListElement | null>(null);
   const wasOpenOnTriggerDownRef = useRef(false);
   const [menuOpenForViewer, setMenuOpenForViewer] = useState<string | null>(null);
   const {
-    viewer, streamReconnecting, serviceReadiness, centerView, siteConsoleOpen,
+    viewer, streamReconnecting, serviceReadiness, centerView, dashboardExpandedPane,
+    viewerAttention,
     enabledCronjobsCount, totalWikiPages,
   } = useStudioSelector(
     (s) => ({
@@ -59,12 +62,19 @@ export const Topbar = memo(function Topbar({
       streamReconnecting: s.streamReconnecting,
       serviceReadiness: s.serviceReadiness,
       centerView: s.centerView,
-      siteConsoleOpen: s.siteConsoleOpen,
+      dashboardExpandedPane: s.dashboardExpandedPane,
+      viewerAttention: s.getViewerAttention(),
       enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
       totalWikiPages: s.getVisibleProjects().reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
     }),
     shallowEqual,
   );
+  const pendingApprovalsCount = viewerAttention.actionableApprovalsCount;
+  const unhandledCount = viewerAttention.totalAttentionCount;
+  const bellLabel = unhandledCount > 0
+    ? t('topbarNotificationsCount', { count: unhandledCount })
+    : t('topbarNotificationsEmpty');
+  const isBellActive = centerView === 'dashboard' && dashboardExpandedPane !== 'none';
   const accountMenuOpen = Boolean(viewer) && menuOpenForViewer === viewer;
 
   const closeAccountMenu = useCallback(() => {
@@ -187,104 +197,127 @@ export const Topbar = memo(function Topbar({
           : null;
 
   return (
-    <Theme theme="g100">
-      <Header aria-label={banner || 'Chobits Studio'}>
-        {mobileNavAvailable && onToggleMobileNav && (
-          <HeaderMenuButton aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')} isActive={mobileNavOpen} onClick={onToggleMobileNav} isCollapsible />
-        )}
-
-        <HeaderName
-          className={banner ? 'cb-header-brand cb-header-brand--custom' : 'cb-header-brand'}
-          href="#"
-          prefix={banner ? '' : 'Chobits'}
-          title={banner ? `${banner} — ${t('topbarBrandTooltip')}` : t('topbarBrandTooltip')}
-          onClick={navClick(() => actions.openDashboard())}
-        >
-          {banner || 'Studio'}
-        </HeaderName>
-
-        <HeaderNavigation aria-label={t('topbarNavAria')}>
-          <HeaderMenuItem href="#" isActive={centerView === 'dashboard'} onClick={navClick(() => actions.openDashboard())}>
-            <span>{t('topbarDashboard')}</span>
-          </HeaderMenuItem>
-
-          <HeaderMenuItem href="#" isActive={centerView === 'wiki'} title={t('topbarWikiTitle')} onClick={navClick(() => actions.openGlobalWiki())}>
-            <span className="cb-header-inline-icon"><Book size={16} aria-hidden="true" /><span>{t('topbarWiki')}</span></span>
-            {totalWikiPages > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{totalWikiPages}</Tag>}
-          </HeaderMenuItem>
-
-          <HeaderMenuItem href="#" isActive={centerView === 'cronjobs'} title={t('topbarCronjobsTitle')} onClick={navClick(() => actions.openCronjobsPage())}>
-            <span className="cb-header-inline-icon"><EventSchedule size={16} aria-hidden="true" /><span>{t('topbarCronjobs')}</span></span>
-            {enabledCronjobsCount > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{enabledCronjobsCount}</Tag>}
-          </HeaderMenuItem>
-        </HeaderNavigation>
-
-        <HeaderGlobalBar>
-          {degradedLabel && (
-            <div className="cb-header-degraded" role="status" data-testid="topbar-service-degraded">
-              <Tag size="sm" type="warm-gray" title={degradedLabel}>{degradedLabel}</Tag>
-            </div>
+    <>
+      <Theme theme="g100">
+        <Header aria-label={banner || 'Chobits Studio'}>
+          {mobileNavAvailable && onToggleMobileNav && (
+            <HeaderMenuButton aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')} isActive={mobileNavOpen} onClick={onToggleMobileNav} isCollapsible />
           )}
 
-          {streamReconnecting && (
-            <div className="cb-header-reconnecting" role="status" aria-label={t('topbarReconnecting')} title={t('topbarReconnecting')}>
-              <WifiOff size={16} aria-hidden="true" />
-              <span className="cb-hide-mobile">{t('topbarReconnecting')}</span>
-            </div>
-          )}
+          <HeaderName
+            className={banner ? 'cb-header-brand cb-header-brand--custom' : 'cb-header-brand'}
+            href="#"
+            prefix={banner ? '' : 'Chobits'}
+            title={banner ? `${banner} — ${t('topbarBrandTooltip')}` : t('topbarBrandTooltip')}
+            onClick={navClick(() => actions.openDashboard())}
+          >
+            {banner || 'Studio'}
+          </HeaderName>
 
-          {viewer && (
-            <>
-              <button
-                ref={viewerBtnRef}
-                type="button"
-                className="cb-header-viewer"
-                aria-label={t('topbarAccountMenuAria', { viewer })}
-                aria-haspopup="menu"
-                aria-expanded={accountMenuOpen}
-                aria-controls={accountMenuOpen ? accountMenuId : undefined}
-                onPointerDown={handleViewerPointerDown}
-                onMouseDown={handleViewerMouseDown}
-                onClick={handleViewerClick}
-                onKeyDown={handleViewerKeyDown}
-              >
-                <Avatar address={viewer} size="sm" disablePopover />
-                <span className="cb-hide-mobile"><IdentityBadge address={viewer} disablePopover /></span>
-                <ChevronDown size={16} aria-hidden="true" className="cb-header-viewer-chevron cb-hide-mobile" />
-              </button>
-              <Menu
-                ref={menuRef}
-                id={accountMenuId}
-                className="cb-topbar-account-menu"
-                label={t('topbarAccountMenuLabel')}
-                open={accountMenuOpen}
-                onClose={closeAccountMenu}
-                legacyAutoalign={false}
-                size="md"
-                border
-              >
-                <MenuItem
-                  label={t('topbarSignOut')}
-                  renderIcon={Logout}
-                  onClick={handleSignOut}
-                />
-              </Menu>
-            </>
-          )}
+          <HeaderNavigation aria-label={t('topbarNavAria')}>
+            <HeaderMenuItem href="#" isActive={centerView === 'dashboard'} onClick={navClick(() => actions.openDashboard())}>
+              <span>{t('topbarDashboard')}</span>
+            </HeaderMenuItem>
 
-          <HeaderGlobalAction className="cb-hide-phone" aria-label={t('topbarSiteConsole')} isActive={siteConsoleOpen} onClick={() => actions.setSiteConsoleOpen(!siteConsoleOpen)} tooltipAlignment="end">
-            <Earth size={20} />
-          </HeaderGlobalAction>
-          <HeaderGlobalAction aria-label={t('topbarSettings')} isActive={centerView === 'settings'} onClick={() => actions.openUserSettings()} tooltipAlignment="end">
-            <Settings size={20} />
-          </HeaderGlobalAction>
-          {mobileRightAvailable && onToggleMobileRight && (
-            <HeaderGlobalAction aria-label={t('topbarMobileRightAria')} isActive={mobileRightOpen} onClick={onToggleMobileRight} tooltipAlignment="end">
-              {mobileRightOpen ? <SidePanelClose size={20} /> : <SidePanelOpen size={20} />}
+            <HeaderMenuItem href="#" isActive={centerView === 'wiki'} title={t('topbarWikiTitle')} onClick={navClick(() => actions.openGlobalWiki())}>
+              <span className="cb-header-inline-icon"><Book size={16} aria-hidden="true" /><span>{t('topbarWiki')}</span></span>
+              {totalWikiPages > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{totalWikiPages}</Tag>}
+            </HeaderMenuItem>
+
+            <HeaderMenuItem href="#" isActive={centerView === 'cronjobs'} title={t('topbarCronjobsTitle')} onClick={navClick(() => actions.openCronjobsPage())}>
+              <span className="cb-header-inline-icon"><EventSchedule size={16} aria-hidden="true" /><span>{t('topbarCronjobs')}</span></span>
+              {enabledCronjobsCount > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{enabledCronjobsCount}</Tag>}
+            </HeaderMenuItem>
+          </HeaderNavigation>
+
+          <HeaderGlobalBar>
+            {degradedLabel && (
+              <div className="cb-header-degraded" role="status" data-testid="topbar-service-degraded">
+                <Tag size="sm" type="warm-gray" title={degradedLabel}>{degradedLabel}</Tag>
+              </div>
+            )}
+
+            {streamReconnecting && (
+              <div className="cb-header-reconnecting" role="status" aria-label={t('topbarReconnecting')} title={t('topbarReconnecting')}>
+                <WifiOff size={16} aria-hidden="true" />
+                <span className="cb-hide-mobile">{t('topbarReconnecting')}</span>
+              </div>
+            )}
+
+            <HeaderGlobalAction
+              ref={bellBtnRef}
+              className="cb-header-bell"
+              aria-label={bellLabel}
+              isActive={isBellActive}
+              onClick={() => actions.openDashboardAttention()}
+              tooltipAlignment="center"
+              data-testid="topbar-notifications-btn"
+            >
+              <span className="cb-header-bell-icon-wrap">
+                <Notification size={20} aria-hidden="true" />
+                {unhandledCount > 0 && (
+                  <span
+                    className={`cb-header-bell-badge${pendingApprovalsCount > 0 ? ' is-urgent' : ''}`}
+                    aria-hidden="true"
+                    data-testid="topbar-notifications-badge"
+                  >
+                    {unhandledCount > 99 ? '99+' : unhandledCount}
+                  </span>
+                )}
+              </span>
             </HeaderGlobalAction>
-          )}
-        </HeaderGlobalBar>
-      </Header>
-    </Theme>
+
+            {viewer && (
+              <>
+                <button
+                  ref={viewerBtnRef}
+                  type="button"
+                  className="cb-header-viewer"
+                  aria-label={t('topbarAccountMenuAria', { viewer })}
+                  aria-haspopup="menu"
+                  aria-expanded={accountMenuOpen}
+                  aria-controls={accountMenuOpen ? accountMenuId : undefined}
+                  onPointerDown={handleViewerPointerDown}
+                  onMouseDown={handleViewerMouseDown}
+                  onClick={handleViewerClick}
+                  onKeyDown={handleViewerKeyDown}
+                >
+                  <Avatar address={viewer} size="sm" disablePopover />
+                  <span className="cb-hide-mobile"><IdentityBadge address={viewer} disablePopover /></span>
+                  <ChevronDown size={16} aria-hidden="true" className="cb-header-viewer-chevron cb-hide-mobile" />
+                </button>
+                <Menu
+                  ref={menuRef}
+                  id={accountMenuId}
+                  className="cb-topbar-account-menu"
+                  label={t('topbarAccountMenuLabel')}
+                  open={accountMenuOpen}
+                  onClose={closeAccountMenu}
+                  legacyAutoalign={false}
+                  size="md"
+                  border
+                >
+                  <MenuItem
+                    label={t('topbarSignOut')}
+                    renderIcon={Logout}
+                    onClick={handleSignOut}
+                  />
+                </Menu>
+              </>
+            )}
+
+            <HeaderGlobalAction aria-label={t('topbarSettings')} isActive={centerView === 'settings'} onClick={() => actions.openUserSettings()} tooltipAlignment="end">
+              <Settings size={20} />
+            </HeaderGlobalAction>
+            {mobileRightAvailable && onToggleMobileRight && (
+              <HeaderGlobalAction aria-label={t('topbarMobileRightAria')} isActive={mobileRightOpen} onClick={onToggleMobileRight} tooltipAlignment="end">
+                {mobileRightOpen ? <SidePanelClose size={20} /> : <SidePanelOpen size={20} />}
+              </HeaderGlobalAction>
+            )}
+          </HeaderGlobalBar>
+        </Header>
+      </Theme>
+      <GlobalNotifications anchorRef={bellBtnRef} />
+    </>
   );
 });
