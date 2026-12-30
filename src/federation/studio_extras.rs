@@ -2851,7 +2851,7 @@ impl FederationEngine {
     pub async fn list_approval_history(&self, actor: &Actor) -> FedResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id, hold_id, home_site, thread_id, resource_address, requester_address,
-                    approver_address, decision, policy_applied, reason, created_at
+                    approver_address, decision, policy_applied, reason, created_at, grant_expires_at
              FROM approval_history
              WHERE site_id = $1 AND approver_address = $2
              ORDER BY created_at DESC LIMIT 100",
@@ -2873,6 +2873,7 @@ impl FederationEngine {
                     "approverAddress": r.get::<String, _>(6),
                     "decision": r.get::<String, _>(7),
                     "policyApplied": r.get::<Option<String>, _>(8),
+                    "expiresAt": r.get::<Option<String>, _>(11),
                     "reason": r.get::<Option<String>, _>(9),
                     "createdAt": r.get::<String, _>(10),
                 })

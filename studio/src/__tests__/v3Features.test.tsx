@@ -1,6 +1,7 @@
 import '../lib/carbonSetup';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { normalizeExecutionHold } from '../api/wireAdapters';
 import { StudioProvider } from '../api/studioStore';
 import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { I18nProvider } from '../i18n';
@@ -51,6 +52,30 @@ const wrap = (node: React.ReactNode, bootstrap: typeof V3_BOOTSTRAP = V3_BOOTSTR
   );
 
 describe('Chobits v3 Studio features', () => {
+  it('shows the actual resource and explains why a standing grant is unavailable', () => {
+    const hold = normalizeExecutionHold({
+      ...INITIAL_EXECUTION_HOLDS[0],
+      status: 'pending',
+      resourceKind: 'worker',
+      resourceAddress: 'worker@laptop',
+      grantUnavailableReason: 'Sharing disabled',
+    });
+    const html = wrap(<ExecutionGateHoldCard hold={hold} canDecide variant="thread" />);
+    expect(html).toContain('worker@laptop');
+    expect(html).toContain('只能批准本次（Sharing disabled）');
+  });
+
+  it('displays the recorded policy and expiration on a released card', () => {
+    const hold: ExecutionGateHold = { ...INITIAL_EXECUTION_HOLDS[0]!, status: 'released' };
+    const bootstrap = {
+      ...V3_BOOTSTRAP,
+      approvalHistory: [{ holdId: hold.id, decision: 'approved', policyApplied: '1w', expiresAt: '2027-02-01T01:00:00Z' }],
+    };
+    const html = wrap(<ExecutionGateHoldCard hold={hold} canDecide variant="thread" />, bootstrap);
+    expect(html).toContain('1 周内免审批');
+    expect(html).toContain('有效期至');
+  });
+
   it('renders ExecutionGateHoldCard with data-execution-hold-id and expired status', () => {
     const expiredHold: ExecutionGateHold = {
       ...INITIAL_EXECUTION_HOLDS[0]!,

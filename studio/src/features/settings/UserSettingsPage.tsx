@@ -736,8 +736,10 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                           </div>
                                         </StructuredListCell>
                                         <StructuredListCell>
-                                          {share.expiresAt ? (
-                                            <IconIndicator kind={expired ? 'failed' : 'succeeded'} label={expired ? t('settingsResExpiredBadge') : t('settingsResExpiresAt', { time: formatLocalDateTime(share.expiresAt) })} />
+                                          {expired || share.active === false ? (
+                                            <IconIndicator kind="failed" label={expired ? t('settingsResExpiredBadge') : share.inactiveReason || t('settingsResInactive')} />
+                                          ) : share.expiresAt ? (
+                                            <IconIndicator kind="succeeded" label={t('settingsResExpiresAt', { time: formatLocalDateTime(share.expiresAt) })} />
                                           ) : <IconIndicator kind="normal" label={policyLabel(share.policy)} />}
                                         </StructuredListCell>
                                         <StructuredListCell>
@@ -834,8 +836,13 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                     ) : <span className="cb-text-helper">—</span>}
                                   </StructuredListCell>
                                   <StructuredListCell>
-                                    {rec.policyApplied ? (
-                                      <span className="cb-text-secondary">{t('settingsApprovalPolicyMeta', { policy: policyLabel(rec.policyApplied) })}</span>
+                                    {rec.decision === 'approved' ? (
+                                      <div className="cb-profile-info">
+                                        <span className="cb-text-secondary">{rec.policyApplied && rec.policyApplied !== 'always_ask'
+                                          ? t('settingsApprovalPolicyMeta', { policy: policyLabel(rec.policyApplied) })
+                                          : t('inboxGateApproveOnce')}</span>
+                                        {rec.expiresAt && <span className="cb-text-helper">{t('settingsResExpiresAt', { time: formatLocalDateTime(rec.expiresAt) })}</span>}
+                                      </div>
                                     ) : <span className="cb-text-helper">—</span>}
                                   </StructuredListCell>
                                 </StructuredListRow>

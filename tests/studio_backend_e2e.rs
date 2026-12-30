@@ -5597,6 +5597,239 @@ async fn e2e_r03_r04_checkpoint_fencing_heartbeats_and_waiter_ownership() {
 }
 
 #[tokio::test]
+async fn e2e_cross_harness_mentions_share_only_the_target_agent_for_one_week() {
+    use chobits::federation::types::Actor;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "weekly", |_| {}).await;
+    let owner = engine
+        .ensure_human_user("idp", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&owner.address.as_canonical())
+        .await
+        .unwrap();
+    let thread = engine
+        .create_studio_thread(
+            &owner,
+            CreateThreadReq {
+                title: "Weekly approvals".into(),
+                body: Some("Start".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = thread["id"].as_str().unwrap();
+    let worker = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    let codex = Uuid::new_v4();
+    let agy = Uuid::new_v4();
+    let claim = async |harness: &str| {
+        worker
+            .claim(&ClaimTurnRequest {
+                worker_id: format!("worker-{harness}"),
+                worker_instance_id: if harness == "codex" { codex } else { agy },
+                harness: harness.into(),
+                supports_steer: false,
+                lease_seconds: 60,
+                wait_ms: 0,
+            })
+            .await
+            .unwrap()
+    };
+    let mention = async |author: &Actor, target: &str| {
+        engine
+            .submit_studio_post(
+                author,
+                tid,
+                SubmitPostReq {
+                    body: Some(format!("@{target} review")),
+                    ..Default::default()
+                },
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+    };
+    // Materialize each reservation first. Subsequent mentions must use the
+    // ordinary execution gate, not the one-time spawn path.
+    let materialize = async |harness: &str, name: &str| {
+        let reserved = engine
+            .spawn_direct_agent(
+                &owner,
+                SpawnAgentDirectReq {
+                    thread_id: tid.to_owned(),
+                    harness: Some(harness.to_owned()),
+                    name: Some(name.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let address = reserved["address"].as_str().unwrap();
+        mention(&owner, address).await;
+        let turn = claim(harness).await.unwrap();
+        assert_eq!(turn.conversation_address.as_canonical(), address);
+        complete_turn(&worker, &turn, name, "[NO_REPLY]", "Ready").await;
+        Actor {
+            address: turn.conversation_address,
+            is_human: false,
+            user_id: None,
+        }
+    };
+    poll_idle_worker(&engine, "codex").await;
+    poll_idle_worker(&engine, "agy").await;
+    let a = materialize("codex", "caller").await;
+    let other = materialize("codex", "another").await;
+    let b = materialize("agy", "reviewer").await.address.as_canonical();
+    let c = materialize("agy", "second").await.address.as_canonical();
+
+    mention(&a, &b).await;
+    let pending = engine
+        .list_execution_holds(&owner, Some("pending"))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let hold = &pending[0];
+    assert_eq!(hold.resource_kind, "agent");
+    assert_eq!(hold.target_address.as_canonical(), b);
+    assert_eq!(hold.resource_address.as_canonical(), b);
+    assert!(hold.grant_unavailable_reason.is_none());
+    assert_eq!(hold.requester_address, a.address);
+    assert!(claim("agy").await.is_none());
+    let weekly: HoldDecisionRequest = serde_json::from_value(json!({
+        "action": "release", "wakeId": hold.wake_id, "authorizedInputHash": hold.authorized_input_hash,
+        "permissionCeiling": hold.permission_ceiling, "grant_policy": "1w"
+    }))
+    .unwrap();
+    let decision = engine.decide_execution_hold(&owner, hold.id, weekly).await.unwrap();
+
+    let shares = engine.list_resource_shares(&owner).await.unwrap();
+    assert_eq!(
+        shares.len(),
+        1,
+        "an agent invocation must not grant worker access"
+    );
+    let share = &shares[0];
+    assert_eq!(share.resource_address.as_canonical(), b);
+    assert_eq!(share.grantee_address, a.address);
+    assert!(share.active);
+    assert_eq!(share.policy, "1w");
+    assert_eq!(decision.grant_expires_at, share.expires_at);
+    let history = engine.list_approval_history(&owner).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["resourceAddress"], b);
+    assert_eq!(history[0]["policyApplied"], "1w");
+    assert_eq!(history[0]["expiresAt"], share.expires_at.as_deref().unwrap());
+    let expiry = chrono::DateTime::parse_from_rfc3339(share.expires_at.as_deref().unwrap()).unwrap();
+    let approved = decision.hold.decided_at.unwrap();
+    assert_eq!(
+        expiry.timestamp_millis() - approved.timestamp_millis(),
+        168 * 3600 * 1000
+    );
+
+    let finish = async || {
+        let turn = claim("agy").await.expect("approved wake should be claimable");
+        assert_eq!(turn.conversation_address.as_canonical(), b);
+        complete_turn(&worker, &turn, "reviewer", "[NO_REPLY]", "Reviewed").await;
+    };
+    finish().await;
+    mention(&a, &b).await;
+    assert!(
+        engine
+            .list_execution_holds(&owner, Some("pending"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    finish().await;
+    let after = engine.list_resource_shares(&owner).await.unwrap();
+    assert_eq!(
+        after[0].expires_at, share.expires_at,
+        "reuse must not renew expiry"
+    );
+
+    mention(&other, &b).await;
+    mention(&a, &c).await;
+    let isolated = engine
+        .list_execution_holds(&owner, Some("pending"))
+        .await
+        .unwrap();
+    assert_eq!(isolated.len(), 2);
+    assert!(
+        isolated
+            .iter()
+            .any(|h| h.requester_address == other.address && h.target_address.as_canonical() == b)
+    );
+    assert!(
+        isolated
+            .iter()
+            .any(|h| h.requester_address == a.address && h.target_address.as_canonical() == c)
+    );
+    sqlx::query("UPDATE resource_shares SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1")
+        .bind(&share.id)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    // Confirm a related request by another caller along with the renewed
+    // grant. Only the primary request may create a standing share.
+    let related = isolated.iter().find(|h| h.requester_address == other.address).unwrap();
+    engine
+        .submit_studio_post(
+            &a,
+            tid,
+            SubmitPostReq {
+                body: Some(format!("@{b} review again")),
+                in_reply_to: Some(related.trigger_post_seq.unwrap() as i64),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let expired = engine.list_execution_holds(&owner, Some("pending")).await.unwrap();
+    assert_eq!(expired.len(), 3);
+    let primary = expired.iter()
+        .find(|h| h.requester_address == a.address && h.target_address.as_canonical() == b)
+        .expect("expiry must restore the approval requirement");
+    assert!(claim("agy").await.is_none());
+    let batch: HoldDecisionRequest = serde_json::from_value(json!({
+        "action": "release", "wakeId": primary.wake_id,
+        "authorizedInputHash": primary.authorized_input_hash,
+        "permissionCeiling": primary.permission_ceiling,
+        "grantPolicy": "1w", "confirm_related_holds": true,
+        "confirmed_related_holds": [{
+            "hold_id": related.id, "wake_id": related.wake_id,
+            "authorized_input_hash": related.authorized_input_hash,
+            "permission_ceiling": related.permission_ceiling
+        }]
+    })).unwrap();
+    let result = engine.decide_execution_hold(&owner, primary.id, batch).await.unwrap();
+    assert_eq!(result.released_hold_ids.len(), 2);
+    let history = engine.list_approval_history(&owner).await.unwrap();
+    let once = history.iter().find(|r| r["holdId"] == related.id.to_string()).unwrap();
+    assert!(once["policyApplied"].is_null() && once["expiresAt"].is_null());
+    let renewed = engine.list_resource_shares(&owner).await.unwrap();
+    assert_eq!(renewed.len(), 1);
+    assert_eq!(renewed[0].grantee_address, a.address);
+    assert!(renewed[0].active);
+    finish().await;
+    finish().await;
+
+    engine.revoke_resource_share(&owner, &renewed[0].id).await.unwrap();
+    mention(&a, &b).await;
+    let revoked = engine.list_execution_holds(&owner, Some("pending")).await.unwrap();
+    assert!(revoked.iter().any(|h| h.requester_address == a.address && h.target_address.as_canonical() == b));
+    assert!(claim("agy").await.is_none());
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
 async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "r05-site", |_| {}).await;
@@ -5732,16 +5965,24 @@ async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
     .unwrap();
     assert_eq!(bob_status, "reviewing");
 
-    // Alice triggers summary_refresh -> held on BOTH agent and worker.
+    // Both policies ask for review. Only the existing agent requires approval.
     let _ = engine.refresh_thread_summary(&alice, &tid).await.unwrap();
-    let hold_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM execution_holds WHERE site_id = 'r05-site' AND thread_id = $1 AND status = 'pending'",
-    )
-    .bind(&tid)
-    .fetch_one(engine.db.pool())
-    .await
-    .unwrap();
-    assert!(hold_count >= 2, "expected holds on both agent and worker, got {hold_count}");
+    let pending = engine.list_execution_holds(&alice, Some("pending")).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let hold = &pending[0];
+    assert_eq!(hold.resource_kind, "agent");
+    assert_eq!(hold.target_address.as_canonical(), ag_addr);
+    assert!(hold.grant_unavailable_reason.is_some());
+    // A non-shareable resource cannot silently downgrade a weekly grant.
+    let weekly: HoldDecisionRequest = serde_json::from_value(json!({
+        "action": "release", "wakeId": hold.wake_id,
+        "authorizedInputHash": hold.authorized_input_hash,
+        "permissionCeiling": hold.permission_ceiling, "grantPolicy": "1w"
+    })).unwrap();
+    assert!(engine.decide_execution_hold(&alice, hold.id, weekly).await.is_err());
+    assert!(engine.list_resource_shares(&alice).await.unwrap().is_empty());
+    assert!(engine.list_approval_history(&alice).await.unwrap().is_empty());
+    assert_eq!(engine.list_execution_holds(&alice, Some("pending")).await.unwrap()[0].id, hold.id);
     assert!(
         wc.claim(&ClaimTurnRequest {
             worker_id: "w-r05".into(),

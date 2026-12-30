@@ -66,10 +66,11 @@ function ExecutionGateHoldCardInner({
 }: ExecutionGateHoldCardProps) {
   const uid = useId();
   const actions = useStudioActions();
-  const { allowedToDecide, workerResources } = useStudioSelector(
+  const { allowedToDecide, workerResources, approval } = useStudioSelector(
     (s) => ({
       allowedToDecide: canDecide && s.canDecideExecutionHold(hold),
       workerResources: s.workerResources,
+      approval: hold.status === 'released' ? s.approvalHistory.find((rec) => rec.holdId === hold.id) : undefined,
     }),
     shallowEqual,
   );
@@ -79,6 +80,8 @@ function ExecutionGateHoldCardInner({
 
   const isSpawn = hold.resourceKind === 'spawn' || Boolean(hold.spawnConfig);
   const spawnCfg = hold.spawnConfig;
+  const resourceAddress = hold.resourceAddress ?? spawnCfg?.workerAddress ?? hold.targetAddress;
+  const policyLabel = POLICY_OPTIONS.find(([value]) => value === approval?.policyApplied)?.[1];
   const selectedWorker = spawnCfg ? workerResources.find((w) => w.address === spawnCfg.workerAddress) ?? null : null;
   const isCrossSiteSpawn = Boolean(spawnCfg && hold.homeSite && spawnCfg.targetSite && spawnCfg.targetSite.toLowerCase() !== hold.homeSite.toLowerCase());
   const isWorkerOffline = isSpawn && selectedWorker?.status === 'offline';
@@ -185,7 +188,9 @@ function ExecutionGateHoldCardInner({
         <span className="cb-hold-verb">{ts('inboxGateWantsToAccess')}</span>
         <IdentityBadge address={hold.targetAddress} />
         {isSpawn && <Tag type="purple" size="sm">spawn</Tag>}
-        {isSpawn && spawnCfg?.workerAddress && <Tag type="cool-gray" size="sm">{spawnCfg.workerAddress}</Tag>}
+        {resourceAddress !== hold.targetAddress && <Tag type="cool-gray" size="sm">{resourceAddress}</Tag>}
+        {approval && <Tag type="gray" size="sm">{ts(policyLabel ?? 'inboxGateApproveOnce')}</Tag>}
+        {approval?.expiresAt && <span className="cb-hold-time mono">{ts('settingsResExpiresAt', { time: formatLocalDateTime(approval.expiresAt) })}</span>}
         {isSpawn && spawnCfg?.model && <Tag type="gray" size="sm">{spawnCfg.model}{spawnCfg.reasoningEffort ? ` · ${spawnCfg.reasoningEffort}` : ''}</Tag>}
         <Tag type="cool-gray" size="sm">{hold.permissionCeiling}</Tag>
       </div>
@@ -200,6 +205,9 @@ function ExecutionGateHoldCardInner({
               kind="warning" lowContrast hideCloseButton
               title={tt('crossSiteDisclosureWarning', { homeSite: hold.homeSite, targetSite: spawnCfg!.targetSite })}
             />
+          )}
+          {hold.status === 'pending' && hold.grantUnavailableReason && (
+            <InlineNotification kind="info" lowContrast hideCloseButton title={ts('inboxGateOnceOnly', { reason: hold.grantUnavailableReason })} />
           )}
           {isSpawn && approvalBlockedReason && hold.status === 'pending' && (
             <InlineNotification kind="warning" lowContrast hideCloseButton title={approvalBlockedReason} />
@@ -289,7 +297,7 @@ function ExecutionGateHoldCardInner({
       {hold.status === 'pending' && allowedToDecide && activeConfirm !== null && !pendingConflict && (
         <div className="cb-hold-confirm-bar" role="group" aria-label={activeConfirm === 'release' ? ts('inboxGateConfirmApprovePrompt') : ts('inboxGateConfirmRejectPrompt')} onClick={stop()}>
           <span className="cb-hold-confirm-text">{activeConfirm === 'release' ? ts('inboxGateConfirmApprovePrompt') : ts('inboxGateConfirmRejectPrompt')}</span>
-          {activeConfirm === 'release' && (
+          {activeConfirm === 'release' && !hold.grantUnavailableReason && (
             <Layer>
               <div className="cb-hold-policy-select">
                 <DropdownField id={`hold-policy-${hold.id}`} label={ts('inboxGateApprovePolicyAria')} hideLabel size="sm" type="inline" value={grantPolicy} onChange={setGrantPolicy}
@@ -300,7 +308,7 @@ function ExecutionGateHoldCardInner({
           )}
           <div className="cb-hold-btn-row">
             <Button kind="ghost" size="sm" disabled={submitting} onClick={stop(() => setConfirmAction(null))}>{ts('inboxGateCancelBtn')}</Button>
-            <Button kind={activeConfirm === 'release' ? 'primary' : 'danger'} size="sm" disabled={submitting || (activeConfirm === 'release' && Boolean(approvalBlockedReason))} onClick={stop(() => { void submitDecision(activeConfirm, activeConfirm === 'release' && grantPolicy ? grantPolicy : undefined); })}>
+            <Button kind={activeConfirm === 'release' ? 'primary' : 'danger'} size="sm" disabled={submitting || (activeConfirm === 'release' && Boolean(approvalBlockedReason))} onClick={stop(() => { void submitDecision(activeConfirm, activeConfirm === 'release' && !hold.grantUnavailableReason && grantPolicy ? grantPolicy : undefined); })}>
               {activeConfirm === 'release' ? ts('inboxGateConfirmApproveBtn') : ts('inboxGateConfirmRejectBtn')}
             </Button>
           </div>
@@ -314,6 +322,7 @@ function ExecutionGateHoldCardInner({
             title={tt('mailGateAncestorUnapprovedTitle')}
             subtitle={tt('mailGateAncestorDesc', { count: pendingConflict.related_holds.length })}
           />
+          {pendingDecision?.grantPolicy && <p>{ts('inboxGateRelatedOnce')}</p>}
           <ul className="cb-hold-conflict-list">
             {pendingConflict.related_holds.map((rel) => (
               <li key={rel.hold_id}>

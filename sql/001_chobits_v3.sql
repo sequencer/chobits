@@ -587,6 +587,7 @@ CREATE TABLE approval_history (
     approver_address TEXT NOT NULL,
     decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
     policy_applied TEXT,
+    grant_expires_at TEXT,
     reason TEXT,
     created_at TEXT NOT NULL
 );

@@ -7,7 +7,6 @@ use crate::federation::crypto::{
 };
 use crate::federation::db::{dt_to_ms, parse_json, to_json};
 use crate::federation::site_registry::UpsertSiteResource;
-use crate::federation::peering::is_share_policy_currently_active;
 use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
     Actor, Address, ResourceKind, PROTOCOL_VERSION, FedError, FedResult, HarnessModelSpec,
@@ -849,44 +848,10 @@ impl FederationEngine {
         grantee: &Address,
         now: DateTime<Utc>,
     ) -> FedResult<bool> {
-        if grantee.site != self.site_id() {
-            return Ok(false);
-        }
-        let rows = sqlx::query(
-            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM resource_shares
-             WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *conn)
-        .await?;
-        for row in rows {
-            let Ok(row_res) = Address::from_str(row.get::<&str, _>(0)) else {
-                continue;
-            };
-            let Ok(row_grantor) = Address::from_str(row.get::<&str, _>(1)) else {
-                continue;
-            };
-            let Ok(row_grantee) = Address::from_str(row.get::<&str, _>(2)) else {
-                continue;
-            };
-            if !same_account_id(&row_res, slot_resource) || !same_account_id(&row_grantee, grantee)
-            {
-                continue;
-            }
-            let policy: String = row.get(3);
-            let expires_at: Option<String> = row.get(4);
-            if !is_share_policy_currently_active(&policy, expires_at.as_deref(), now) {
-                continue;
-            }
-            if row_grantor.site == self.site_id()
-                && self.is_account_active_tx(conn, &row_grantor).await?
-                && self.is_account_active_tx(conn, &row_grantee).await?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self
+            .active_share_grantor_tx(conn, grantee, slot_resource, now)
+            .await?
+            .is_some())
     }
 
     /// Check whether `caller` belongs to any team listed in `team_ids` on `self.site_id()`

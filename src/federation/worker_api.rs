@@ -1206,7 +1206,7 @@ impl FederationEngine {
 
             // Evaluate Execution Gate independently per resource for ALL wake modes (R05, S §6.1).
             let eval = self
-                .evaluate_wake_gate_detailed_tx(&mut *tx, &target_addr, &worker_addr, &trigger_from)
+                .evaluate_wake_gate_tx(&mut *tx, &target_addr, &worker_addr, &trigger_from)
                 .await?;
 
             let mut gate_approved = false;
@@ -1241,7 +1241,6 @@ impl FederationEngine {
                 let mut released_ceiling = hold_perm_ceiling;
                 let mut released_count = 0usize;
                 let mut released_agent_ok = false;
-                let mut released_worker_ok = false;
 
                 for hr in &hold_rows {
                     let st: String = hr.try_get("status")?;
@@ -1271,21 +1270,12 @@ impl FederationEngine {
                                 blocked_reason = Some(("cancelled", "Hold input hash mismatch"));
                                 break;
                             }
-                            if h_kind == "spawn" {
-                                // Unified spawn approval satisfies both agent and worker gate policies for this wake/input hash.
-                                released_agent_ok = true;
-                                released_worker_ok = true;
-                            } else if h_kind == "agent" {
-                                if h_res.eq_ignore_ascii_case(&eval.agent_address.as_canonical())
-                                    && h_pver as u64 == eval.agent_policy_version
-                                {
-                                    released_agent_ok = true;
-                                }
-                            } else if h_kind == "worker"
-                                && h_res.eq_ignore_ascii_case(&eval.worker_address.as_canonical())
-                                && h_pver as u64 == eval.worker_policy_version
+                            if h_kind == "spawn"
+                                || (h_kind == "agent"
+                                    && h_res.eq_ignore_ascii_case(&target_addr.as_canonical())
+                                    && h_pver as u64 == eval.agent_policy_version)
                             {
-                                released_worker_ok = true;
+                                released_agent_ok = true;
                             }
                             let norm_ceil = crate::federation::types::normalize_permission_strict(&h_ceil)
                                 .unwrap_or(PERM_READ_ONLY);
@@ -1344,13 +1334,7 @@ impl FederationEngine {
                     continue;
                 }
 
-                // Rejection beats hold.
-                let reject_reason = match (&eval.agent_decision, &eval.worker_decision) {
-                    (AgentAccessDecision::Reject { reason }, _) => Some(reason.clone()),
-                    (_, AgentAccessDecision::Reject { reason }) => Some(reason.clone()),
-                    _ => None,
-                };
-                if let Some(reason) = reject_reason {
+                if let AgentAccessDecision::Reject { reason } = &eval.decision {
                     sqlx::query(
                         "UPDATE thread_wakes SET status = 'rejected', final_summary = $5, updated_at = $6
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
@@ -1359,7 +1343,7 @@ impl FederationEngine {
                     .bind(&thread.home_site)
                     .bind(&thread.thread_id)
                     .bind(&wake_id)
-                    .bind(&reason)
+                    .bind(reason)
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
@@ -1371,7 +1355,7 @@ impl FederationEngine {
                     .bind(&thread.home_site)
                     .bind(&thread.thread_id)
                     .bind(&wake_id)
-                    .bind(&reason)
+                    .bind(reason)
                     .bind(&now_str)
                     .execute(&mut *tx)
                     .await?;
@@ -1386,7 +1370,7 @@ impl FederationEngine {
                         .bind(&thread.home_site)
                         .bind(&thread.thread_id)
                         .bind(did)
-                        .bind(&reason)
+                        .bind(reason)
                         .bind(&now_str)
                         .execute(&mut *tx)
                         .await?;
@@ -1394,67 +1378,43 @@ impl FederationEngine {
                     continue;
                 }
 
-                let mut new_holds: Vec<(&str, &Address, u64, String, Vec<String>)> = Vec::new();
-                if let AgentAccessDecision::Hold { reason, approvers } = &eval.agent_decision {
-                    if !released_agent_ok {
-                        new_holds.push((
-                            "agent",
-                            &eval.agent_address,
-                            eval.agent_policy_version,
-                            reason.clone(),
-                            approvers.clone(),
-                        ));
-                    }
-                }
-                if let AgentAccessDecision::Hold { reason, approvers } = &eval.worker_decision {
-                    if !released_worker_ok {
-                        new_holds.push((
-                            "worker",
-                            &eval.worker_address,
-                            eval.worker_policy_version,
-                            reason.clone(),
-                            approvers.clone(),
-                        ));
-                    }
-                }
-
-                if !new_holds.is_empty() {
+                if let AgentAccessDecision::Hold { reason, approvers } = &eval.decision
+                    && !released_agent_ok
+                {
                     let hold_exp = now_ms + EXECUTION_HOLD_TTL_MS;
-                    for (rkind, raddr, rpver, reason, approvers) in new_holds {
-                        let hold_id = new_uuid_v4().hyphenated().to_string();
-                        sqlx::query(
-                            "INSERT INTO execution_holds (
-                                id, site_id, wake_id, home_site, thread_id, trigger_post_seq,
-                                trigger_edit_seq, target_membership_id, target_address,
-                                resource_address, resource_kind, policy_version, requester_address,
-                                authorized_input_hash, permission_ceiling, approvers_json, reason,
-                                payload_preview, attachments_json, status, expires_at, created_at
-                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'pending', $20, $21)",
-                        )
-                        .bind(&hold_id)
-                        .bind(self.site_id())
-                        .bind(&wake_id)
-                        .bind(&thread.home_site)
-                        .bind(&thread.thread_id)
-                        .bind(trigger_seq)
-                        .bind(trigger_edit_seq)
-                        .bind(&target_mid)
-                        .bind(target_addr.as_canonical())
-                        .bind(raddr.as_canonical())
-                        .bind(rkind)
-                        .bind(rpver as i64)
-                        .bind(trigger_from.as_canonical())
-                        .bind(&input_hash)
-                        .bind(hold_perm_ceiling)
-                        .bind(to_json(&approvers)?)
-                        .bind(&reason)
-                        .bind(truncate_valid_utf8(&trigger_text, 280))
-                        .bind(to_json(&trigger_attachments)?)
-                        .bind(hold_exp)
-                        .bind(now_ms)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
+                    let hold_id = new_uuid_v4().hyphenated().to_string();
+                    sqlx::query(
+                        "INSERT INTO execution_holds (
+                            id, site_id, wake_id, home_site, thread_id, trigger_post_seq,
+                            trigger_edit_seq, target_membership_id, target_address,
+                            resource_address, resource_kind, policy_version, requester_address,
+                            authorized_input_hash, permission_ceiling, approvers_json, reason,
+                            payload_preview, attachments_json, status, expires_at, created_at
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'pending', $20, $21)",
+                    )
+                    .bind(&hold_id)
+                    .bind(self.site_id())
+                    .bind(&wake_id)
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(trigger_seq)
+                    .bind(trigger_edit_seq)
+                    .bind(&target_mid)
+                    .bind(target_addr.as_canonical())
+                    .bind(target_addr.as_canonical())
+                    .bind("agent")
+                    .bind(eval.agent_policy_version as i64)
+                    .bind(trigger_from.as_canonical())
+                    .bind(&input_hash)
+                    .bind(hold_perm_ceiling)
+                    .bind(to_json(approvers)?)
+                    .bind(reason)
+                    .bind(truncate_valid_utf8(&trigger_text, 280))
+                    .bind(to_json(&trigger_attachments)?)
+                    .bind(hold_exp)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
                     sqlx::query(
                         "UPDATE thread_wakes SET status = 'held', authorized_input_hash = $5, updated_at = $6
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
@@ -2414,16 +2374,14 @@ impl FederationEngine {
 
             let eff_perm = {
                 let eval = self
-                    .evaluate_wake_gate_detailed_tx(
+                    .evaluate_wake_gate_tx(
                         &mut *tx,
                         &conv_addr,
                         &worker_addr,
                         &snapshot.permission_auth.requester,
                     )
                     .await?;
-                if matches!(eval.agent_decision, AgentAccessDecision::Reject { .. })
-                    || matches!(eval.worker_decision, AgentAccessDecision::Reject { .. })
-                {
+                if matches!(eval.decision, AgentAccessDecision::Reject { .. }) {
                     sqlx::query(
                         "UPDATE turns SET status = 'cancelled', outcome_summary = 'Policy rejected before claim',
                              finished_at = $2, updated_at = $2 WHERE id = $1",
@@ -2467,7 +2425,6 @@ impl FederationEngine {
                     configured_perm
                 };
                 let mut released_agent = false;
-                let mut released_worker = false;
                 let hold_rows = sqlx::query(
                     "SELECT resource_address, resource_kind, policy_version, permission_ceiling, status
                      FROM execution_holds
@@ -2490,19 +2447,15 @@ impl FederationEngine {
                     let ra: String = hr.try_get("resource_address")?;
                     let pv: i64 = hr.try_get("policy_version")?;
                     let ceil: String = hr.try_get("permission_ceiling")?;
-                    // Admission checked the spawn hold's input hash for this wake.
-                    // A unified release also covers both gates at claim, subject
-                    // to fresh rejection checks above and the ceiling below.
-                    if rk == "spawn" && snapshot.permission_auth.gate_approved
+                    // Admission checked the spawn input for this wake. Keep the
+                    // claim-time version checks and all historical ceilings.
+                    if (rk == "spawn" && snapshot.permission_auth.gate_approved
                         && snapshot.permission_auth.agent_policy_version == agent_pol_ver
-                        && snapshot.permission_auth.worker_policy_version == worker_pol_ver
+                        && snapshot.permission_auth.worker_policy_version == worker_pol_ver)
+                        || (rk == "agent" && ra.eq_ignore_ascii_case(&conv_addr.as_canonical())
+                            && pv as u64 == agent_pol_ver)
                     {
                         released_agent = true;
-                        released_worker = true;
-                    } else if rk == "agent" && ra.eq_ignore_ascii_case(&conv_addr.as_canonical()) && pv as u64 == agent_pol_ver {
-                        released_agent = true;
-                    } else if rk == "worker" && ra.eq_ignore_ascii_case(&worker_addr.as_canonical()) && pv as u64 == worker_pol_ver {
-                        released_worker = true;
                     }
                     hold_ceiling = min_perm(
                         hold_ceiling,
@@ -2510,8 +2463,8 @@ impl FederationEngine {
                             .unwrap_or(PERM_READ_ONLY),
                     );
                 }
-                let still_held = (matches!(eval.agent_decision, AgentAccessDecision::Hold { .. }) && !released_agent)
-                    || (matches!(eval.worker_decision, AgentAccessDecision::Hold { .. }) && !released_worker);
+                let still_held = matches!(eval.decision, AgentAccessDecision::Hold { .. })
+                    && !released_agent;
                 if bad_hold || still_held {
                     // Return wake to waiting so admission re-evaluates holds cleanly.
                     sqlx::query(

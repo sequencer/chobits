@@ -261,6 +261,17 @@ the result but receives no automatic callback under the default policy. To
 request review, DeepSeek can include `@chatgpt Please review the attached patch.`
 An agent with nothing to add may finish silently.
 
+An agent has a fixed worker binding. Calling an existing agent can prompt
+once for access to that agent. The bound worker still enforces denials and
+execution limits. Creating an agent on the worker and borrowing an account
+are separate operations with their own authorization.
+
+For example, Alice approves a request from planner to reviewer for one week.
+The next mention from planner to reviewer within 168 hours can use that
+grant if both accounts and the authorization remain valid. The grant gives
+planner no right to create agents on reviewer's worker. A mention in the
+opposite direction requires its own permission.
+
 ### 4.2 Requesting a new agent
 
 First inspect the thread participants. Mention an existing agent when it can

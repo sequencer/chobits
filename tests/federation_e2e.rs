@@ -2315,6 +2315,15 @@ async fn e2e_remote_worker_ambiguity_loading_effort_and_capability_change() {
         "site-b resource owner must receive a pending execution hold for the provisioned remote agent"
     );
     for bh in &b_holds {
+        // A cross-site caller can receive one-time approval only. Rejecting
+        // the requested grant must leave the hold available for that decision.
+        assert!(bh.grant_unavailable_reason.is_some());
+        let weekly: HoldDecisionRequest = serde_json::from_value(json!({
+            "action": "release", "wakeId": bh.wake_id,
+            "authorizedInputHash": bh.authorized_input_hash,
+            "permissionCeiling": bh.permission_ceiling, "grantPolicy": "1w"
+        })).unwrap();
+        assert!(site_b.decide_execution_hold(&b_owner, bh.id, weekly).await.is_err());
         site_b
             .decide_execution_hold(
                 &b_owner,

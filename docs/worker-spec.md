@@ -1353,6 +1353,11 @@ interface TurnContext:
 - List the same harness on two sites. Check site filtering, defaults, and
   per-model effort choices in both output formats. Verify invalid options
   report actionable errors. Read-only turns can inspect but cannot spawn.
+- Mention an existing agent from a different harness with both policies set
+  to request approval. Verify a single agent hold, then approve for one week.
+  Claim the turn and repeat the mention. Verify a second claim without a
+  prompt or worker grant. A worker denial must still prevent the claim.
+  Repeat after grant expiry and verify the agent prompt returns.
 - Reserve an agent with `erza agent spawn`, verify zero worker claims occur
   before a post mentions it, then mention its returned handle in a reply and
   verify `erza thread status` shows the held run and `pending_approval`

@@ -988,10 +988,19 @@ never treat the relaying home as the caller. A membership grants reading
 rights even when execution is denied. Holds pause computation and cannot
 create a second, selectively visible history.
 
-Evaluate agent and worker policies independently. For each, reject a remote
-caller when access is local-only. Otherwise evaluate explicit allow, permitted
-sponsorship, explicit hold, then the configured unmatched action. A rejection
-wins over any hold. All required holds must clear before execution.
+Evaluate agent and bound worker policies at admission and claim. For each,
+reject a remote caller when access is local-only. Otherwise evaluate explicit
+allow, permitted sponsorship, explicit hold, then the configured unmatched
+action. Either rejection blocks execution. For an existing agent, only the
+agent policy can request interactive execution approval. Ignore a worker
+hold for this operation and keep its execution ceiling and version checks.
+Apply this rule to ordinary wakes, automatic steering and ephemeral requests.
+A release grants access only to the requested agent. Spawn authorization
+remains scoped to the worker and account borrowing is separate.
+
+On upgrade retire unexpired pending worker prompts for existing agents.
+Return affected held wakes to admission only when no other blocking hold
+remains. Preserve prior decisions and expiry handling.
 A standing resource share requires an active grantor and grantee at the same
 site, a specific resource, and a valid expiry. It cannot be delegated again,
 create membership, bypass a denial, or elevate sandbox permissions.
@@ -1005,6 +1014,15 @@ create membership, bypass a denial, or elevate sandbox permissions.
 | `"3m"` | `T + 90 days` (RFC 3339) | `true` while `now < expires_at` |
 | `"1y"` | `T + 365 days` (RFC 3339) | `true` while `now < expires_at` |
 | `"permanent"` | `null` | `true` |
+
+Compute expiry from server approval time in UTC. Using a share does not
+extend it. For a standing grant validate eligibility again at decision time.
+If unavailable, return an error and leave the hold pending for an explicit
+one-time decision. Expose the resource address and any grant restriction to
+the approver. Only the primary hold receives the requested grant. Explicitly
+confirmed related holds receive one-time decisions. Record the actual resource
+and applied policy per decision. Use the same eligibility checks when showing
+and consuming a share.
 
 A hold records wake, ThreadRef, triggering post, target membership, requester,
 authorized input hash, permission ceiling, approvers, and expiry. Bind approval
@@ -1972,6 +1990,14 @@ It excludes permanently retired agents. Approval of a `spawn` hold uses
 optional `model`, `reasoningEffort`, `permissionCeiling`, `name`, `grantPolicy`,
 and `reason`. Reviewed changes are validated against the catalog while keeping
 the worker address and pre-allocated `agent_id` fixed.
+
+Hold responses identify the authorization target with `resourceAddress`.
+When a pending hold includes `grantUnavailableReason`, show that reason and
+offer one-time approval only. The server checks eligibility again in the
+decision transaction. A successful timed grant returns `grantExpiresAt`.
+Approval history records `policyApplied` and `expiresAt` for each actual grant.
+Older history may lack the original expiry. For current authorization, use
+the resource share's `active`, `inactiveReason` and `expiresAt` fields.
 
 Studio's Site Console lists the authorized local catalog and mirrored
 remote service advertisements. A mirrored model inventory is cached

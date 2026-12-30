@@ -86,7 +86,7 @@ export interface WorkerResource {
 export interface ApprovalHistoryItem {
   id: string; holdId: string; homeSite?: string; threadId?: string; threadIid?: number; threadTitle?: string;
   resourceAddress: string; requesterAddress: string; approverAddress: string;
-  decision: 'approved' | 'rejected'; policyApplied?: string; reason?: string; createdAt: string;
+  decision: 'approved' | 'rejected'; policyApplied?: string | null; expiresAt?: string | null; reason?: string; createdAt: string;
 }
 
 export interface SpawnAgentInput {
@@ -284,6 +284,8 @@ export interface ExecutionGateHold {
   runId?: string;
   targetMembershipId: string;
   targetAddress: string;
+  resourceAddress?: string;
+  grantUnavailableReason?: string;
   targetHarness?: string;
   targetSite?: string;
   requesterAddress: string;
@@ -453,7 +455,7 @@ export interface NewThreadDraft {
 
 export interface ResourceShare {
   id: string; resourceAddress: string; grantorAddress: string; granteeAddress: string; policy: ResourceSharePolicy;
-  expiresAt?: string; lastRequestedAt?: string; requestCount?: number; active?: boolean;
+  expiresAt?: string; lastRequestedAt?: string; requestCount?: number; active?: boolean; inactiveReason?: string | null;
   createdAt: string; updatedAt?: string;
 }
 

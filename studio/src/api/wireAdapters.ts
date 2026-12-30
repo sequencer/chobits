@@ -570,6 +570,8 @@ export function normalizeExecutionHold(raw: unknown): ExecutionGateHold {
     ...(typeof obj.runId === 'string' ? { runId: obj.runId } : {}),
     targetMembershipId: typeof obj.targetMembershipId === 'string' ? obj.targetMembershipId : '',
     targetAddress: typeof obj.targetAddress === 'string' ? obj.targetAddress : '',
+    ...(typeof obj.resourceAddress === 'string' && obj.resourceAddress ? { resourceAddress: obj.resourceAddress } : {}),
+    ...(typeof obj.grantUnavailableReason === 'string' && obj.grantUnavailableReason ? { grantUnavailableReason: obj.grantUnavailableReason } : {}),
     ...(typeof obj.targetHarness === 'string' ? { targetHarness: obj.targetHarness } : {}),
     ...(typeof obj.targetSite === 'string' ? { targetSite: obj.targetSite } : {}),
     requesterAddress: typeof obj.requesterAddress === 'string' ? obj.requesterAddress : '',

@@ -553,11 +553,14 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                                         <Avatar address={hold.requesterAddress} size="xs" disablePopover />
                                         <span className="cb-2x-actor-name">{formatVisibleName(hold.requesterAddress)}</span>
                                         <ArrowRight size={12} aria-hidden="true" />
-                                        <span className="cb-2x-actor-target">{slot?.label || formatVisibleName(hold.targetAddress)}</span>
+                                        <span className="cb-2x-actor-target">{slot?.label || formatVisibleName(hold.resourceAddress ?? hold.targetAddress)}</span>
                                       </span>
                                       <span className="cb-2x-mono">{holdThread ? `#${holdThread.iid}` : t('inboxBorrowRequest')}</span>
                                     </div>
                                     <p className="cb-fluid-card-excerpt" title={summary}>{summary}</p>
+                                    {hold.accountBorrow && hold.grantUnavailableReason && (
+                                      <p className="cb-text-helper">{hold.grantUnavailableReason}</p>
+                                    )}
                                   </button>
                                   <div className="cb-fluid-card-footer">
                                     <span className="cb-2x-mono">{formatLocalDateTime(hold.createdAt)}</span>
@@ -566,8 +569,8 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                                         <Button kind="ghost" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, holdThread?.id ?? hold.threadId, hold.triggerPostSeq, 'reject')}>
                                           {t('inboxGateRejectBtn')}
                                         </Button>
-                                        <Button kind="tertiary" size="sm" disabled={isBusy} onClick={() => void handleQuickHoldDecision(hold.id, holdThread?.id ?? hold.threadId, hold.triggerPostSeq, 'release')}>
-                                          {t(hold.accountBorrow ? 'inboxApproveBorrowDay' : 'inboxGateApproveBtn')}
+                                        <Button kind="tertiary" size="sm" disabled={isBusy || Boolean(hold.accountBorrow && hold.grantUnavailableReason)} onClick={() => void handleQuickHoldDecision(hold.id, holdThread?.id ?? hold.threadId, hold.triggerPostSeq, 'release')}>
+                                          {t(hold.accountBorrow ? 'inboxApproveBorrowDay' : 'inboxGateApproveOnce')}
                                         </Button>
                                       </div>
                                     ) : (

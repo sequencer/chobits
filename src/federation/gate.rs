@@ -6,7 +6,7 @@
 
 use crate::federation::FederationEngine;
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid};
-use crate::federation::peering::{address_matches_any, is_valid_share_policy};
+use crate::federation::peering::{ShareSource, address_matches_any, is_valid_share_policy};
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, FedError, FedResult, HoldHashBinding,
     PERM_READ_ONLY, PermissionAuthorization, RelatedHoldSummary, RelatedHoldWarningDetails,
@@ -43,6 +43,9 @@ pub struct ExecutionHoldRecord {
     pub trigger_post_seq: Option<u64>,
     pub target_membership_id: String,
     pub resource_kind: String,
+    pub resource_address: Address,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_unavailable_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reservation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,6 +110,7 @@ pub struct HoldDecisionResponse {
     pub hold_id: Uuid,
     pub status: String,
     pub released_hold_ids: Vec<Uuid>,
+    pub grant_expires_at: Option<String>,
 }
 
 pub fn resolve_worker_ceiling(
@@ -221,6 +225,14 @@ fn row_to_hold_record(row: &sqlx::sqlite::SqliteRow) -> FedResult<ExecutionHoldR
         .flatten()
         .and_then(|s| parse_json(&s).ok())
         .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
+    let target_address = Address::from_str(&row.try_get::<String, _>("target_address")?)?;
+    let raw_resource: String = row.try_get("resource_address")?;
+    let resource_address = if raw_resource.trim().is_empty() {
+        // Account borrowing and legacy holds store the resource in the target.
+        target_address.clone()
+    } else {
+        Address::from_str(&raw_resource)?
+    };
     Ok(ExecutionHoldRecord {
         id: parse_uuid(&row.try_get::<String, _>("id")?)?,
         wake_id: parse_uuid(&row.try_get::<String, _>("wake_id")?)?,
@@ -233,7 +245,9 @@ fn row_to_hold_record(row: &sqlx::sqlite::SqliteRow) -> FedResult<ExecutionHoldR
         resource_kind,
         reservation_id,
         spawn_config,
-        target_address: Address::from_str(&row.try_get::<String, _>("target_address")?)?,
+        target_address,
+        resource_address,
+        grant_unavailable_reason: None,
         requester_address: Address::from_str(&row.try_get::<String, _>("requester_address")?)?,
         authorized_input_hash: row.try_get("authorized_input_hash")?,
         permission_ceiling: row.try_get("permission_ceiling")?,
@@ -318,15 +332,15 @@ impl FederationEngine {
         Ok(1)
     }
 
-    /// Evaluate agent and worker Execution Gate policies independently (Finding 6).
-    /// Returns separate decisions, policy versions, and resource addresses without merging approvers.
-    pub(crate) async fn evaluate_wake_gate_detailed_tx(
+    /// Existing agents require one interactive approval. The bound worker's
+    /// rejection and policy version still apply at admission and claim.
+    pub(crate) async fn evaluate_wake_gate_tx(
         &self,
         tx: &mut SqliteConnection,
         target_agent: &Address,
         worker_address: &Address,
         requester: &Address,
-    ) -> FedResult<DetailedGateEvaluation> {
+    ) -> FedResult<WakeGateEvaluation> {
         let is_same_site = requester.site == self.site_id();
         let (agent_decision, agent_policy_version) = self
             .evaluate_single_resource_policy_tx(tx, target_agent, requester, is_same_site)
@@ -334,12 +348,16 @@ impl FederationEngine {
         let (worker_decision, worker_policy_version) = self
             .evaluate_single_resource_policy_tx(tx, worker_address, requester, is_same_site)
             .await?;
-        Ok(DetailedGateEvaluation {
-            agent_address: target_agent.clone(),
-            agent_decision,
+        // Only a denial on the bound worker overrides the agent decision.
+        // Admission and claim must apply exactly the same rule.
+        let decision = match (agent_decision, worker_decision) {
+            (deny @ AgentAccessDecision::Reject { .. }, _)
+            | (_, deny @ AgentAccessDecision::Reject { .. }) => deny,
+            (agent, _) => agent,
+        };
+        Ok(WakeGateEvaluation {
+            decision,
             agent_policy_version,
-            worker_address: worker_address.clone(),
-            worker_decision,
             worker_policy_version,
         })
     }
@@ -473,73 +491,7 @@ impl FederationEngine {
         resource: &Address,
         grantee: &Address,
     ) -> FedResult<Option<Address>> {
-        let now = Utc::now();
-        let rows = sqlx::query(
-            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
-             FROM resource_shares WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *tx)
-        .await?;
-        for r in rows {
-            let res_str: String = r.try_get("resource_address")?;
-            let granter_str: String = r.try_get("grantor_address")?;
-            let grantee_str: String = r.try_get("grantee_address")?;
-            let policy: String = r.try_get("policy")?;
-            let expires_at: Option<String> = r.try_get("expires_at")?;
-            let Ok(res_addr) = Address::from_str(&res_str) else { continue };
-            let Ok(gr_addr) = Address::from_str(&grantee_str) else { continue };
-            let Ok(grantor_addr) = Address::from_str(&granter_str) else { continue };
-            if !same_account_id(&res_addr, resource) || !same_account_id(&gr_addr, grantee) {
-                continue;
-            }
-            if !crate::federation::peering::is_share_policy_currently_active(
-                &policy,
-                expires_at.as_deref(),
-                now,
-            ) {
-                continue;
-            }
-            // Enforce same-site active grantor and grantee accounts (server-spec §6.1, Finding 6).
-            if grantor_addr.site != self.site_id() || grantee.site != self.site_id() {
-                continue;
-            }
-            let grantor_active: i64 = sqlx::query_scalar(
-                "SELECT (SELECT COUNT(*) FROM users WHERE site_id = $1 AND lower(address) = lower($2) AND archived = 0 AND retired = 0)
-                      + (SELECT COUNT(*) FROM agents WHERE site_id = $1 AND lower(address) = lower($2) AND archived = 0 AND retired = 0)",
-            )
-            .bind(self.site_id())
-            .bind(grantor_addr.as_canonical())
-            .fetch_one(&mut *tx)
-            .await?;
-            let grantee_active: i64 = sqlx::query_scalar(
-                "SELECT (SELECT COUNT(*) FROM users WHERE site_id = $1 AND lower(address) = lower($2) AND archived = 0 AND retired = 0)
-                      + (SELECT COUNT(*) FROM agents WHERE site_id = $1 AND lower(address) = lower($2) AND archived = 0 AND retired = 0)",
-            )
-            .bind(self.site_id())
-            .bind(grantee.as_canonical())
-            .fetch_one(&mut *tx)
-            .await?;
-            if grantor_active == 0 || grantee_active == 0 {
-                continue;
-            }
-            // Verify grantor is currently allowed to sponsor this resource.
-            let owners = self.resolve_local_resource_owners_tx(tx, resource).await?;
-            if !owners.is_empty() && !owners.iter().any(|o| same_account_id(o, &grantor_addr)) {
-                let grantor_is_admin: Option<i64> = sqlx::query_scalar(
-                    "SELECT is_admin FROM users WHERE site_id = $1 AND lower(address) = lower($2) AND archived = 0 AND retired = 0",
-                )
-                .bind(self.site_id())
-                .bind(grantor_addr.as_canonical())
-                .fetch_optional(&mut *tx)
-                .await?;
-                if grantor_is_admin != Some(1) {
-                    continue;
-                }
-            }
-            return Ok(Some(grantor_addr));
-        }
-        Ok(None)
+        self.active_share_grantor_tx(tx, grantee, resource, Utc::now()).await
     }
 
     /// List execution holds visible to `actor`.
@@ -572,7 +524,7 @@ impl FederationEngine {
         let mut out = Vec::new();
         let mut conn = self.db.pool().acquire().await?;
         for r in rows {
-            let rec = row_to_hold_record(&r)?;
+            let mut rec = row_to_hold_record(&r)?;
             let visible = if is_admin
                 || address_matches_any(&actor.address, &rec.approvers)
                 || same_account_id(&actor.address, &rec.requester_address)
@@ -595,6 +547,16 @@ impl FederationEngine {
                 false
             };
             if visible {
+                if rec.status == "pending" {
+                    rec.grant_unavailable_reason = self
+                        .grant_unavailable_reason_tx(
+                            &mut conn,
+                            &rec.resource_address,
+                            &actor.address,
+                            &rec.requester_address,
+                        )
+                        .await?;
+                }
                 out.push(rec);
             }
         }
@@ -656,14 +618,6 @@ impl FederationEngine {
         .ok_or_else(|| FedError::NotFound(format!("Hold '{hold_id}' not found")))?;
 
         let hold = row_to_hold_record(&row)?;
-        let hold_resource_str: String = row
-            .try_get::<String, _>("resource_address")
-            .unwrap_or_default();
-        let hold_resource_addr = if !hold_resource_str.trim().is_empty() {
-            Address::from_str(&hold_resource_str).unwrap_or_else(|_| hold.target_address.clone())
-        } else {
-            hold.target_address.clone()
-        };
         if hold.status != "pending" {
             return Err(FedError::conflict(format!(
                 "Hold '{hold_id}' already decided with status '{}'",
@@ -1102,6 +1056,27 @@ impl FederationEngine {
         };
         let mut released_ids = Vec::with_capacity(decided_ids.len());
 
+        // A related hold confirmation authorizes its current input only.
+        // Never propagate standing access across requesters or resources.
+        let grant_policy = req.grant_policy.as_deref().filter(|policy| {
+            req.action == HoldDecisionAction::Release && *policy != "always_ask"
+        });
+        let grant_expires_at = if let Some(policy) = grant_policy {
+            self.write_resource_share_tx(
+                &mut tx,
+                actor,
+                &hold.resource_address,
+                &hold.requester_address,
+                policy,
+                now,
+                ShareSource::Approval,
+            )
+            .await?
+            .expires_at
+        } else {
+            None
+        };
+
         for (hid, hrec, hceil) in &decided_ids {
             released_ids.push(*hid);
             let upd = sqlx::query(
@@ -1127,21 +1102,22 @@ impl FederationEngine {
             sqlx::query(
                 "INSERT INTO approval_history (
                     id, site_id, hold_id, home_site, thread_id, resource_address,
-                    requester_address, approver_address, decision, policy_applied, reason, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    requester_address, approver_address, decision, policy_applied, reason, created_at, grant_expires_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
             )
             .bind(Uuid::new_v4().hyphenated().to_string())
             .bind(self.site_id())
             .bind(hid.hyphenated().to_string())
             .bind(&hrec.thread.home_site)
             .bind(&hrec.thread.thread_id)
-            .bind(hrec.target_address.as_canonical())
+            .bind(hrec.resource_address.as_canonical())
             .bind(hrec.requester_address.as_canonical())
             .bind(actor.address.as_canonical())
             .bind(if req.action == HoldDecisionAction::Release { "approved" } else { "rejected" })
-            .bind(req.grant_policy.as_deref())
+            .bind(grant_policy.filter(|_| *hid == hold_id))
             .bind(req.reason.as_deref())
             .bind(&now_str)
+            .bind(grant_expires_at.as_deref().filter(|_| *hid == hold_id))
             .execute(&mut *tx)
             .await?;
 
@@ -1296,41 +1272,6 @@ impl FederationEngine {
             }
         }
 
-        // Persist optional standing resource share grant when releasing (only if sharable & same-site).
-        if req.action == HoldDecisionAction::Release
-            && let Some(policy) = req.grant_policy.as_deref()
-            && policy != "always_ask"
-            && actor.address.site == self.site_id()
-            && hold.requester_address.site == self.site_id()
-        {
-            let res_policy = self.load_agent_policy_tx(&mut tx, &hold_resource_addr).await?;
-            let is_sharable = res_policy.as_ref().map(|p| p.sharable).unwrap_or(true);
-            if is_sharable {
-                let expires_at = crate::federation::peering::compute_share_expiry(policy, now)?;
-                sqlx::query(
-                    "INSERT INTO resource_shares (
-                        id, site_id, resource_address, grantor_address, grantee_address,
-                        policy, expires_at, request_count, created_at, updated_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $8)
-                     ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
-                        policy = excluded.policy,
-                        expires_at = excluded.expires_at,
-                        request_count = resource_shares.request_count + 1,
-                        updated_at = excluded.updated_at",
-                )
-                .bind(Uuid::new_v4().hyphenated().to_string())
-                .bind(self.site_id())
-                .bind(hold_resource_addr.as_canonical())
-                .bind(actor.address.as_canonical())
-                .bind(hold.requester_address.as_canonical())
-                .bind(policy)
-                .bind(&expires_at)
-                .bind(&now_str)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
         let updated_row = sqlx::query(
             "SELECT * FROM execution_holds WHERE site_id = $1 AND id = $2",
         )
@@ -1373,6 +1314,7 @@ impl FederationEngine {
             hold_id,
             status: new_status.to_owned(),
             released_hold_ids: released_ids,
+            grant_expires_at,
         })
     }
 
@@ -1445,13 +1387,10 @@ impl FederationEngine {
     }
 }
 
-/// Separate per-resource Execution Gate evaluation results (Finding 6).
+/// One execution decision, with independent policy versions for revalidation.
 #[derive(Debug, Clone)]
-pub(crate) struct DetailedGateEvaluation {
-    pub agent_address: Address,
-    pub agent_decision: AgentAccessDecision,
+pub(crate) struct WakeGateEvaluation {
+    pub decision: AgentAccessDecision,
     pub agent_policy_version: u64,
-    pub worker_address: Address,
-    pub worker_decision: AgentAccessDecision,
     pub worker_policy_version: u64,
 }

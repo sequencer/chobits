@@ -25,6 +25,13 @@ use std::str::FromStr;
 use std::time::Duration;
 use uuid::Uuid;
 
+const ALWAYS_ASK_REASON: &str = "Approval required for every request";
+
+pub(super) enum ShareSource {
+    Settings,
+    Approval,
+}
+
 fn default_share_policy() -> String {
     "always_ask".to_owned()
 }
@@ -86,6 +93,8 @@ pub struct ResourceShareRecord {
     pub request_count: i64,
     #[serde(default)]
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_reason: Option<String>,
     #[serde(alias = "created_at")]
     pub created_at: String,
     #[serde(default, alias = "updated_at")]
@@ -470,7 +479,7 @@ impl FederationEngine {
         if let Some(id) = addr.discriminator_id() {
             // Check agents by immutable (site_id, agent_id)
             let agent_archived: Option<i64> = sqlx::query_scalar(
-                "SELECT archived FROM agents WHERE site_id = $1 AND agent_id = $2",
+                "SELECT archived OR retired FROM agents WHERE site_id = $1 AND agent_id = $2",
             )
             .bind(self.site_id())
             .bind(id)
@@ -482,7 +491,7 @@ impl FederationEngine {
 
             // Check users by address / id
             let user_rows = sqlx::query(
-                "SELECT address, archived FROM users WHERE site_id = $1",
+                "SELECT address, archived OR retired FROM users WHERE site_id = $1",
             )
             .bind(self.site_id())
             .fetch_all(&mut *conn)
@@ -958,9 +967,8 @@ impl FederationEngine {
             }
         }
 
-        if matches!(worker_decision, AgentAccessDecision::Hold { .. }) {
-            return Ok(worker_decision);
-        }
+        // The bound worker can veto execution, but only the existing
+        // agent and its account slot require interactive approval.
         if matches!(agent_decision, AgentAccessDecision::Hold { .. }) {
             return Ok(agent_decision);
         }
@@ -1010,10 +1018,54 @@ impl FederationEngine {
         .await
     }
 
-    /// Check whether a `ResourceShare` row is active at `now`:
-    /// - `policy != "always_ask"` and `(expires_at is null or now < expires_at)`
-    /// - `grantor`, `grantee`, and (if local) `resource` are all `Active`.
-    pub(crate) async fn is_share_row_active_tx(
+    /// The same checks govern granting a share, displaying it and reusing it.
+    pub(crate) async fn grant_unavailable_reason_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        resource: &Address,
+        grantor: &Address,
+        grantee: &Address,
+    ) -> FedResult<Option<String>> {
+        if grantor.site != self.site_id() || grantee.site != self.site_id() {
+            return Ok(Some("Standing grants require two accounts on this site".into()));
+        }
+        if !self.is_account_active_tx(conn, grantor).await?
+            || !self.is_account_active_tx(conn, grantee).await?
+        {
+            return Ok(Some("The grantor or requester is inactive".into()));
+        }
+        if let Some((slot_id, origin_site)) =
+            crate::federation::account_pool::parse_slot_resource_address(resource)
+        {
+            if !self.is_slot_resource_active_tx(conn, slot_id, origin_site).await? {
+                return Ok(Some("The account slot is inactive".into()));
+            }
+        } else if resource.site == self.site_id() && resource.is_account()
+            && !self.is_account_active_tx(conn, resource).await?
+        {
+            return Ok(Some("The target agent is inactive".into()));
+        }
+        if self.load_agent_policy_tx(conn, resource).await?.is_some_and(|p| !p.sharable) {
+            return Ok(Some("This resource does not allow standing grants".into()));
+        }
+        let owners = self.resolve_local_resource_owners_tx(conn, resource).await?;
+        if !owners.is_empty() && !owners.iter().any(|o| same_account_id(o, grantor)) {
+            let admin: Option<i64> = sqlx::query_scalar(
+                "SELECT is_admin FROM users WHERE site_id = $1 AND lower(address) = lower($2)
+                 AND archived = 0 AND retired = 0",
+            )
+            .bind(self.site_id())
+            .bind(grantor.as_canonical())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if admin != Some(1) {
+                return Ok(Some("The grantor cannot sponsor this resource".into()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn share_inactive_reason_tx(
         &self,
         conn: &mut SqliteConnection,
         resource: &Address,
@@ -1022,32 +1074,14 @@ impl FederationEngine {
         policy: &str,
         expires_at: Option<&str>,
         now: DateTime<Utc>,
-    ) -> FedResult<bool> {
+    ) -> FedResult<Option<String>> {
+        if policy == "always_ask" {
+            return Ok(Some(ALWAYS_ASK_REASON.into()));
+        }
         if !is_share_policy_currently_active(policy, expires_at, now) {
-            return Ok(false);
+            return Ok(Some("The grant has expired or has an invalid expiry".into()));
         }
-        if grantor.site != self.site_id() || grantee.site != self.site_id() {
-            return Ok(false);
-        }
-        if !self.is_account_active_tx(conn, grantor).await? {
-            return Ok(false);
-        }
-        if !self.is_account_active_tx(conn, grantee).await? {
-            return Ok(false);
-        }
-        if let Some((slot_id, origin_site)) =
-            crate::federation::account_pool::parse_slot_resource_address(resource)
-        {
-            if !self
-                .is_slot_resource_active_tx(conn, slot_id, origin_site)
-                .await?
-            {
-                return Ok(false);
-            }
-        } else if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
-            return Ok(false);
-        }
-        Ok(true)
+        self.grant_unavailable_reason_tx(conn, resource, grantor, grantee).await
     }
 
     /// Resolve a same-site 1-hop resource share sponsor for an outbound call from `caller` to `resource`.
@@ -1057,20 +1091,20 @@ impl FederationEngine {
         resource: &Address,
     ) -> FedResult<Option<Address>> {
         let mut conn = self.db.pool().acquire().await?;
-        self.resolve_outbound_sponsor_tx(&mut conn, caller, resource)
+        self.active_share_grantor_tx(&mut conn, caller, resource, Utc::now())
             .await
     }
 
-    pub(crate) async fn resolve_outbound_sponsor_tx(
+    pub(crate) async fn active_share_grantor_tx(
         &self,
         conn: &mut SqliteConnection,
         caller: &Address,
         resource: &Address,
+        now: DateTime<Utc>,
     ) -> FedResult<Option<Address>> {
         if caller.site != self.site_id() {
             return Ok(None);
         }
-        let now = Utc::now();
         let rows = sqlx::query(
             "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
              FROM resource_shares
@@ -1082,19 +1116,25 @@ impl FederationEngine {
         .await?;
 
         for row in rows {
-            let row_res = Address::from_str(row.get::<&str, _>(0))?;
+            let Ok(row_res) = Address::from_str(row.get::<&str, _>(0)) else {
+                continue;
+            };
             if !same_account_id(&row_res, resource) {
                 continue;
             }
-            let grantor = Address::from_str(row.get::<&str, _>(1))?;
-            let grantee = Address::from_str(row.get::<&str, _>(2))?;
+            let Ok(grantor) = Address::from_str(row.get::<&str, _>(1)) else {
+                continue;
+            };
+            let Ok(grantee) = Address::from_str(row.get::<&str, _>(2)) else {
+                continue;
+            };
             if !same_account_id(&grantee, caller) {
                 continue;
             }
             let policy: String = row.get(3);
             let expires_at: Option<String> = row.get(4);
             if self
-                .is_share_row_active_tx(
+                .share_inactive_reason_tx(
                     conn,
                     &row_res,
                     &grantor,
@@ -1104,70 +1144,12 @@ impl FederationEngine {
                     now,
                 )
                 .await?
+                .is_none()
             {
                 return Ok(Some(grantor));
             }
         }
         Ok(None)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn record_resource_request_tx(
-        &self,
-        conn: &mut SqliteConnection,
-        resource: &Address,
-        grantor: &Address,
-        grantee: &Address,
-    ) -> FedResult<ResourceShareRecord> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let id = Uuid::new_v4().to_string();
-        let row = sqlx::query(
-            "INSERT INTO resource_shares
-                (id, site_id, resource_address, grantor_address, grantee_address,
-                 policy, expires_at, last_requested_at, request_count, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, 'always_ask', NULL, $6, 1, $6, $6)
-             ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
-                last_requested_at = excluded.last_requested_at,
-                request_count = resource_shares.request_count + 1,
-                updated_at = excluded.updated_at
-             RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
-        )
-        .bind(&id)
-        .bind(self.site_id())
-        .bind(resource.as_canonical())
-        .bind(grantor.as_canonical())
-        .bind(grantee.as_canonical())
-        .bind(&now_str)
-        .fetch_one(&mut *conn)
-        .await?;
-
-        let policy: String = row.get(1);
-        let expires_at: Option<String> = row.get(2);
-        let active = self
-            .is_share_row_active_tx(
-                conn,
-                resource,
-                grantor,
-                grantee,
-                &policy,
-                expires_at.as_deref(),
-                now,
-            )
-            .await?;
-        Ok(ResourceShareRecord {
-            id: row.get(0),
-            resource_address: resource.clone(),
-            grantor_address: grantor.clone(),
-            grantee_address: grantee.clone(),
-            policy,
-            expires_at,
-            last_requested_at: row.get(3),
-            request_count: row.get(4),
-            active,
-            created_at: row.get(5),
-            updated_at: row.get(6),
-        })
     }
 
     /// Update or create the owner's standing share policy (`always_ask`, `1d`, `1w`, `1m`, `3m`, `1y`,
@@ -1262,10 +1244,6 @@ impl FederationEngine {
             }
         }
 
-        let expires_at = compute_share_expiry(policy, now)?;
-        let now_str = now.to_rfc3339();
-        let id = Uuid::new_v4().to_string();
-
         let owners = self.resolve_local_resource_owners_tx(conn, resource).await?;
         let existing_grantor = sqlx::query_scalar::<_, String>(
             "SELECT grantor_address FROM resource_shares
@@ -1311,14 +1289,40 @@ impl FederationEngine {
             )));
         }
 
+        self.write_resource_share_tx(conn, actor, resource, grantee, policy, now, ShareSource::Settings)
+            .await
+    }
+
+    /// Callers authorize the settings edit or hold decision in this transaction.
+    /// Both paths enforce the same grant eligibility and expiry at write time.
+    pub(super) async fn write_resource_share_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        actor: &Actor,
+        resource: &Address,
+        grantee: &Address,
+        policy: &str,
+        now: DateTime<Utc>,
+        source: ShareSource,
+    ) -> FedResult<ResourceShareRecord> {
+        if policy != "always_ask"
+            && let Some(reason) = self.grant_unavailable_reason_tx(conn, resource, &actor.address, grantee).await?
+        {
+            return Err(FedError::Forbidden(reason));
+        }
+        let expires_at = compute_share_expiry(policy, now)?;
+        let now_str = now.to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+
         let row = sqlx::query(
             "INSERT INTO resource_shares
                 (id, site_id, resource_address, grantor_address, grantee_address,
                  policy, expires_at, last_requested_at, request_count, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 0, $8, $8)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $9, $8, $8)
              ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
                 policy = excluded.policy,
                 expires_at = excluded.expires_at,
+                request_count = resource_shares.request_count + excluded.request_count,
                 updated_at = excluded.updated_at
              RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
         )
@@ -1330,22 +1334,16 @@ impl FederationEngine {
         .bind(policy)
         .bind(&expires_at)
         .bind(&now_str)
+        .bind(i64::from(matches!(source, ShareSource::Approval)))
         .fetch_one(&mut *conn)
         .await?;
 
         let stored_policy: String = row.get(1);
         let stored_exp: Option<String> = row.get(2);
-        let active = self
-            .is_share_row_active_tx(
-                conn,
-                resource,
-                &actor.address,
-                grantee,
-                &stored_policy,
-                stored_exp.as_deref(),
-                now,
-            )
-            .await?;
+        // Eligible grants are active at issuance. An always-ask setting
+        // deliberately disables reuse, even for an otherwise eligible pair.
+        let inactive_reason = (stored_policy == "always_ask")
+            .then(|| ALWAYS_ASK_REASON.to_owned());
         Ok(ResourceShareRecord {
             id: row.get(0),
             resource_address: resource.clone(),
@@ -1355,7 +1353,8 @@ impl FederationEngine {
             expires_at: stored_exp,
             last_requested_at: row.get(3),
             request_count: row.get(4),
-            active,
+            active: inactive_reason.is_none(),
+            inactive_reason,
             created_at: row.get(5),
             updated_at: row.get(6),
         })
@@ -1445,8 +1444,8 @@ impl FederationEngine {
             }
             let policy: String = row.get(4);
             let expires_at: Option<String> = row.get(5);
-            let active = self
-                .is_share_row_active_tx(
+            let inactive_reason = self
+                .share_inactive_reason_tx(
                     &mut conn,
                     &res_addr,
                     &grantor_addr,
@@ -1465,7 +1464,8 @@ impl FederationEngine {
                 expires_at,
                 last_requested_at: row.get(6),
                 request_count: row.get(7),
-                active,
+                active: inactive_reason.is_none(),
+                inactive_reason,
                 created_at: row.get(8),
                 updated_at: row.get(9),
             });

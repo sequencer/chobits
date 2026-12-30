@@ -578,7 +578,66 @@ impl FedDb {
                 .execute(&mut *tx)
                 .await?;
         }
+        let has_grant_expiry: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('approval_history') WHERE name = 'grant_expires_at')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_grant_expiry {
+            sqlx::query("ALTER TABLE approval_history ADD COLUMN grant_expires_at TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        Self::retire_worker_prompts(&mut tx).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn retire_worker_prompts(conn: &mut SqliteConnection) -> Result<()> {
+        // Retire only undecided worker prompts from the old two-hold gate.
+        // Preserve decisions and let the normal expiry sweep handle overdue rows.
+        // Re-admission still checks both denials and may request agent approval.
+        let now = Utc::now().timestamp_millis();
+        let obsolete: Vec<(String, String, String, String)> = sqlx::query_as(
+            "DELETE FROM execution_holds
+             WHERE resource_kind = 'worker' AND status = 'pending' AND thread_id != '_slot_borrow'
+               AND (expires_at IS NULL OR expires_at > $1)
+             RETURNING site_id, home_site, thread_id, wake_id",
+        )
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (site, home, thread, wake) in obsolete {
+            let changed = sqlx::query(
+                "UPDATE thread_wakes SET status = 'waiting', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                   AND status = 'held' AND NOT EXISTS (
+                     SELECT 1 FROM execution_holds
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                       AND status != 'released')",
+            )
+            .bind(&site)
+            .bind(&home)
+            .bind(&thread)
+            .bind(&wake)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+            if changed.rows_affected() == 1 {
+                sqlx::query(
+                    "UPDATE thread_runs SET status = 'waiting'
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                       AND status = 'held'",
+                )
+                .bind(site)
+                .bind(home)
+                .bind(thread)
+                .bind(wake)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
         Ok(())
     }
 }
@@ -586,6 +645,41 @@ impl FedDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reopen_retires_only_pending_worker_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.db");
+        let url = path.to_str().unwrap();
+        let db = FedDb::open(url).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO thread_wakes (site_id, home_site, thread_id, wake_id, target_membership_id,
+                 target_address, executing_site, requester_address, status)
+             VALUES ('s','s','t','one','m','a','s','r','held'),
+                    ('s','s','t','two','m','a','s','r','held');
+             INSERT INTO thread_runs (site_id,home_site,thread_id,wake_id,id,run_id,agent,executing_site,status,started_at)
+             SELECT site_id,home_site,thread_id,wake_id,wake_id,wake_id,'a','s','held','' FROM thread_wakes;
+             INSERT INTO execution_holds (site_id,home_site,thread_id,wake_id,id,target_membership_id,
+                 target_address,requester_address,authorized_input_hash,permission_ceiling,resource_kind,status)
+             VALUES ('s','s','t','one','1','m','a','r','','read-only','worker','pending'),
+                    ('s','s','t','two','2','m','a','r','','read-only','worker','pending'),
+                    ('s','s','t','two','3','m','a','r','','read-only','agent','pending'),
+                    ('s','s','t','one','4','m','a','r','','read-only','agent','released');",
+        )
+        .execute(db.pool()).await.unwrap();
+        db.pool().close().await;
+        let db = FedDb::open(url).await.unwrap();
+        let states: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT w.status, r.status, h.status FROM thread_wakes w
+             JOIN thread_runs r USING(wake_id) JOIN execution_holds h USING(wake_id)
+             ORDER BY w.wake_id",
+        )
+        .fetch_all(db.pool()).await.unwrap();
+        assert_eq!(states, vec![
+            ("waiting".into(), "waiting".into(), "released".into()),
+            ("held".into(), "held".into(), "pending".into()),
+        ]);
+    }
 
     #[tokio::test]
     async fn fresh_db_initializes_v3_and_reopens_cleanly() {

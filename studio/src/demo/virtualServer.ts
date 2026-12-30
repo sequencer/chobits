@@ -1395,9 +1395,11 @@ export class DemoVirtualServer {
   }
 
   private upsertResourceShare(resourceAddress: string, granteeAddress: string, policy: ResourceSharePolicy): ResourceShare {
+    const days = { '1d': 1, '1w': 7, '1m': 30, '3m': 90, '1y': 365, always_ask: 0, permanent: 0 }[policy];
+    const expiresAt = days ? new Date(Date.now() + days * 86_400_000).toISOString() : undefined;
     let matched = this.state.resourceShares.find((s) => sameDemoIdentity(s.resourceAddress, resourceAddress) && sameDemoIdentity(s.granteeAddress, granteeAddress));
-    if (matched) { matched.policy = policy; matched.active = policy !== 'always_ask'; matched.updatedAt = nowIso(); return matched; }
-    matched = { id: `share-${randomHex(6)}`, resourceAddress, grantorAddress: this.state.viewer, granteeAddress, policy, active: policy !== 'always_ask', createdAt: nowIso(), updatedAt: nowIso() };
+    if (matched) { matched.policy = policy; matched.expiresAt = expiresAt; matched.active = policy !== 'always_ask'; matched.updatedAt = nowIso(); return matched; }
+    matched = { id: `share-${randomHex(6)}`, resourceAddress, grantorAddress: this.state.viewer, granteeAddress, policy, expiresAt, active: policy !== 'always_ask', createdAt: nowIso(), updatedAt: nowIso() };
     this.state.resourceShares.push(matched); return matched;
   }
 
@@ -1659,13 +1661,14 @@ export class DemoVirtualServer {
     const thread = this.findThread(hold.threadId), decidedAt = nowShortClock(), isRelease = req.action === 'release';
     Object.assign(hold, { status: isRelease ? 'released' : 'rejected', decidedBy: this.state.viewer, decidedAt });
     const policyApplied: ResourceSharePolicy = isRelease ? (req.grant_policy ?? 'always_ask') : 'always_ask';
+    const resourceAddress = hold.resourceAddress ?? hold.spawnConfig?.workerAddress ?? hold.targetAddress;
+    const share = policyApplied !== 'always_ask' ? this.upsertResourceShare(resourceAddress, hold.requesterAddress, policyApplied) : undefined;
     const record: ApprovalHistoryItem = {
       id: `aph-${randomHex(6)}`, holdId: hold.id, threadId: hold.threadId, threadIid: thread?.iid, threadTitle: thread?.title,
-      resourceAddress: hold.targetAddress, requesterAddress: hold.requesterAddress, approverAddress: this.state.viewer,
-      decision: isRelease ? 'approved' : 'rejected', policyApplied: isRelease ? policyApplied : undefined, reason: hold.reason, createdAt: nowIso(),
+      resourceAddress, requesterAddress: hold.requesterAddress, approverAddress: this.state.viewer,
+      decision: isRelease ? 'approved' : 'rejected', policyApplied: share?.policy, expiresAt: share?.expiresAt, reason: hold.reason, createdAt: nowIso(),
     };
     this.state.approvalHistory.unshift(record);
-    if (isRelease && policyApplied !== 'always_ask') this.upsertResourceShare(hold.targetAddress, hold.requesterAddress, policyApplied);
     if (thread) {
       thread.items.push({ type: 'event', id: `ev-hold-${randomHex(5)}`, createdAt: decidedAt, actor: this.state.viewer, action: isRelease ? `Released Execution Gate hold (@${hold.targetAddress} · policy: ${policyApplied})` : `Rejected Execution Gate hold (@${hold.targetAddress})` });
       thread.updatedAt = decidedAt;

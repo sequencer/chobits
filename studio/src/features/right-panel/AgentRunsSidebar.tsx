@@ -632,7 +632,7 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
               {linkedHolds.map((hold) => (
                 <li key={hold.id} className="cb-wb-event-card">
                   <div className="cb-wb-row-between">
-                    <span className="cb-wb-mono">{formatVisibleAddress(hold.requesterAddress)} → {formatVisibleAddress(hold.targetAddress)}</span>
+                    <span className="cb-wb-mono">{formatVisibleAddress(hold.requesterAddress)} → {formatVisibleAddress(hold.resourceAddress ?? hold.targetAddress)}</span>
                     <Tag type={hold.status === 'pending' ? 'magenta' : hold.status === 'released' ? 'green' : 'cool-gray'} size="sm">{hold.status}</Tag>
                   </div>
                   <span className="cb-wb-helper">{hold.scope}{hold.reason ? ` · ${hold.reason}` : ''}</span>
