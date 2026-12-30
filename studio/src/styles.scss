@@ -237,7 +237,33 @@ html[data-vv-shifted='true'] .cb-shell-frame {
   padding: 0 $spacing-04;
   @include type.type-style('label-01');
 }
-.cb-header-viewer { color: var(--cds-text-primary); border-left: 1px solid var(--cds-border-subtle-00); }
+.cb-header-viewer {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-left: 1px solid var(--cds-border-subtle-00);
+  color: var(--cds-text-primary);
+  cursor: pointer;
+  transition: background-color $duration-fast-02 motion(standard, productive);
+
+  &:hover { background: var(--cds-background-hover); }
+  &:active, &[aria-expanded='true'] { background: var(--cds-background-active); }
+  &:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: -2px; }
+
+  .cb-header-viewer-chevron {
+    color: var(--cds-icon-secondary);
+    flex-shrink: 0;
+    transition: transform $duration-fast-02 motion(standard, productive), color $duration-fast-02 motion(standard, productive);
+  }
+
+  &:hover .cb-header-viewer-chevron, &[aria-expanded='true'] .cb-header-viewer-chevron {
+    color: var(--cds-icon-primary);
+  }
+
+  &[aria-expanded='true'] .cb-header-viewer-chevron {
+    transform: rotate(180deg);
+  }
+}
 .cb-header-reconnecting { color: var(--cds-support-warning); }
 
 .gl-shell {

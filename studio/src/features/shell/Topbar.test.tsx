@@ -1,0 +1,138 @@
+// @vitest-environment happy-dom
+import '../../lib/carbonSetup';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerSessionCleanup } from '../../api/sessionCleanup';
+import { useStudioSelector } from '../../api/studioContext';
+import { StudioProvider } from '../../api/studioStore';
+import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
+import { I18nProvider } from '../../i18n';
+import {
+  INITIAL_IDENTITIES,
+  INITIAL_PROJECTS,
+  INITIAL_SITES,
+  INITIAL_THREADS,
+} from '../../__tests__/fixtures';
+import { navigateToSignOut, oauthSignOutUrl } from '../auth/oauth';
+import { Topbar } from './Topbar';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeBootstrap(viewer: string) {
+  return {
+    bootId: 'boot-topbar-test',
+    currentSeq: 1,
+    peeringEnabled: false,
+    viewer,
+    isSiteAdmin: false,
+    sites: INITIAL_SITES,
+    identities: INITIAL_IDENTITIES,
+    projects: INITIAL_PROJECTS,
+    threads: INITIAL_THREADS,
+  };
+}
+
+function IdentityPopoverProbe() {
+  const open = useStudioSelector((s) => s.identityPopover !== null);
+  return <span data-testid="identity-popover-open">{String(open)}</span>;
+}
+
+describe('Topbar account menu and sign-out', () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('opens a menu with a sign-out item from the top-right account trigger without opening IdentityPopover', async () => {
+    const onSignOut = vi.fn();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={makeBootstrap('alice@laptop')}>
+              <Topbar onSignOut={onSignOut} />
+              <IdentityPopoverProbe />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      );
+    });
+
+    const trigger = container.querySelector('button.cb-header-viewer') as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+    expect(trigger!.getAttribute('aria-haspopup')).toBe('menu');
+    expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+    // Clicking the badge inside the button opens the account menu instead of IdentityPopover.
+    const badge = trigger!.querySelector('.gl-id') as HTMLElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge!.getAttribute('role')).toBeNull();
+    await act(async () => {
+      badge!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      badge!.click();
+    });
+
+    expect(trigger!.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-testid="identity-popover-open"]')?.textContent).toBe('false');
+
+    const menu = document.body.querySelector('[role="menu"]');
+    expect(menu).not.toBeNull();
+    const items = menu!.querySelectorAll('[role="menuitem"]');
+    expect(items).toHaveLength(1);
+    expect(items[0]!.textContent).toMatch(/登出|Sign out/);
+
+    // Clicking the trigger again toggles the menu closed.
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      trigger!.click();
+    });
+    expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+    // ArrowDown opens the menu and clicking the sign-out item closes it and calls onSignOut.
+    await act(async () => {
+      trigger!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    });
+    const signOutItem = document.body.querySelector('[role="menuitem"]') as HTMLElement | null;
+    expect(signOutItem).not.toBeNull();
+
+    await act(async () => {
+      signOutItem!.click();
+    });
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+    expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it('cleans up session state and navigates to /oauth2/sign_out?rd=%2F on sign-out', () => {
+    const cleanup = vi.fn();
+    const navigate = vi.fn();
+    const unregister = registerSessionCleanup(cleanup);
+    try {
+      expect(oauthSignOutUrl()).toBe('/oauth2/sign_out?rd=%2F');
+      navigateToSignOut(navigate);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith('/oauth2/sign_out?rd=%2F');
+      expect(cleanup.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]!);
+    } finally {
+      unregister();
+    }
+  });
+});

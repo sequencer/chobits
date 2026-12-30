@@ -16,6 +16,7 @@ import {
 import { ArrowRight } from '@carbon/icons-react';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { oauthStartUrl } from './oauth';
 import './sign-in.scss';
 
 export const USER_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -164,13 +165,6 @@ const reliefRows = [
   ['pill', 'bar', 'disc', 'pill', 'disc'],
   ['disc', 'pill', 'disc', 'pill', 'bar'],
 ];
-
-function oauthStartUrl(): string {
-  if (typeof window === 'undefined') return '/oauth2/start';
-  const { pathname, search, hash } = window.location;
-  const returnTo = pathname.startsWith('//') ? '/' : pathname + search + hash;
-  return `/oauth2/start?rd=${encodeURIComponent(returnTo)}`;
-}
 
 export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);

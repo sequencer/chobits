@@ -1,11 +1,11 @@
-import { memo, type MouseEvent } from 'react';
+import { memo, useCallback, useId, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   Header, HeaderGlobalBar, HeaderMenuButton,
-  HeaderMenuItem, HeaderName, HeaderNavigation, Theme,
+  HeaderMenuItem, HeaderName, HeaderNavigation, Menu, MenuItem, Theme,
 } from '@carbon/react';
 import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Book, Earth, EventSchedule, Settings, SidePanelClose, SidePanelOpen, WifiOff,
+  Book, ChevronDown, Earth, EventSchedule, Logout, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
@@ -13,6 +13,7 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
+import { navigateToSignOut } from '../auth/oauth';
 
 export interface TopbarProps {
   mobileNavAvailable?: boolean;
@@ -21,6 +22,7 @@ export interface TopbarProps {
   mobileRightAvailable?: boolean;
   mobileRightOpen?: boolean;
   onToggleMobileRight?: () => void;
+  onSignOut?: () => void;
 }
 
 const navClick = (fn: () => void) => (e: MouseEvent) => { e.preventDefault(); fn(); };
@@ -32,10 +34,15 @@ export const Topbar = memo(function Topbar({
   mobileRightAvailable = false,
   mobileRightOpen = false,
   onToggleMobileRight,
+  onSignOut,
 }: TopbarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
+  const accountMenuId = useId();
+  const viewerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [menuOpenForViewer, setMenuOpenForViewer] = useState<string | null>(null);
+  const [accountMenuPos, setAccountMenuPos] = useState<[[number, number], [number, number]]>([[-1, -1], [-1, -1]]);
   const {
     viewer, streamReconnecting, serviceReadiness, centerView, siteConsoleOpen,
     enabledCronjobsCount, totalWikiPages,
@@ -51,6 +58,44 @@ export const Topbar = memo(function Topbar({
     }),
     shallowEqual,
   );
+  const accountMenuOpen = Boolean(viewer) && menuOpenForViewer === viewer;
+
+  const closeAccountMenu = useCallback(() => {
+    setMenuOpenForViewer(null);
+  }, []);
+
+  const openAccountMenu = useCallback(() => {
+    if (!viewer) return;
+    const el = viewerBtnRef.current;
+    if (el) {
+      const { left, top, right, bottom } = el.getBoundingClientRect();
+      setAccountMenuPos([[left, right], [top, bottom]]);
+    }
+    setMenuOpenForViewer(viewer);
+  }, [viewer]);
+
+  const handleViewerMouseDown = useCallback((e: MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    if (!accountMenuOpen && e.button === 0) e.currentTarget.focus();
+  }, [accountMenuOpen]);
+
+  const handleViewerClick = useCallback(() => {
+    if (accountMenuOpen) closeAccountMenu();
+    else openAccountMenu();
+  }, [accountMenuOpen, closeAccountMenu, openAccountMenu]);
+
+  const handleViewerKeyDown = useCallback((e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowDown' && !accountMenuOpen) {
+      e.preventDefault();
+      openAccountMenu();
+    }
+  }, [accountMenuOpen, openAccountMenu]);
+
+  const handleSignOut = useCallback(() => {
+    closeAccountMenu();
+    (onSignOut ?? navigateToSignOut)();
+  }, [closeAccountMenu, onSignOut]);
+
   const wsUnavailable = serviceReadiness?.aigis === 'unavailable';
   const shareUnavailable = serviceReadiness?.babylon === 'unavailable';
   const degradedLabel =
@@ -104,10 +149,40 @@ export const Topbar = memo(function Topbar({
           )}
 
           {viewer && (
-            <div className="cb-header-viewer" aria-label={viewer}>
-              <Avatar address={viewer} size="sm" />
-              <span className="cb-hide-mobile"><IdentityBadge address={viewer} /></span>
-            </div>
+            <>
+              <button
+                ref={viewerBtnRef}
+                type="button"
+                className="cb-header-viewer"
+                aria-label={t('topbarAccountMenuAria', { viewer })}
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                aria-controls={accountMenuOpen ? accountMenuId : undefined}
+                onMouseDown={handleViewerMouseDown}
+                onClick={handleViewerClick}
+                onKeyDown={handleViewerKeyDown}
+              >
+                <Avatar address={viewer} size="sm" disablePopover />
+                <span className="cb-hide-mobile"><IdentityBadge address={viewer} disablePopover /></span>
+                <ChevronDown size={16} aria-hidden="true" className="cb-header-viewer-chevron cb-hide-mobile" />
+              </button>
+              <Menu
+                id={accountMenuId}
+                label={t('topbarAccountMenuLabel')}
+                open={accountMenuOpen}
+                onClose={closeAccountMenu}
+                x={accountMenuPos[0]}
+                y={accountMenuPos[1]}
+                size="md"
+                border
+              >
+                <MenuItem
+                  label={t('topbarSignOut')}
+                  renderIcon={Logout}
+                  onClick={handleSignOut}
+                />
+              </Menu>
+            </>
           )}
 
           <HeaderGlobalAction className="cb-hide-phone" aria-label={t('topbarSiteConsole')} isActive={siteConsoleOpen} onClick={() => actions.setSiteConsoleOpen(!siteConsoleOpen)} tooltipAlignment="end">
