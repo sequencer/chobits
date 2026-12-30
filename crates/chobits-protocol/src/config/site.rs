@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-/// Resolved Share Server runtime settings (`site.share`).
+/// Resolved Babylon runtime settings (`site.babylon`).
 #[derive(Debug, Clone)]
-pub struct ResolvedShareSettings {
+pub struct ResolvedBabylonSettings {
     pub listen_addr: SocketAddr,
     pub public_origin: Option<String>,
     pub peer_listen_addr: Option<SocketAddr>,
@@ -19,9 +19,9 @@ pub struct ResolvedShareSettings {
     pub studio_origin: Option<String>,
 }
 
-/// Resolved Workspace + Preview runtime settings (`site.workspace`).
+/// Resolved Aigis runtime settings (`site.aigis`).
 #[derive(Debug, Clone)]
-pub struct ResolvedWorkspaceSettings {
+pub struct ResolvedAigisSettings {
     pub enabled: bool,
     pub listen_addr: SocketAddr,
     pub public_origin: Option<String>,
@@ -41,10 +41,10 @@ pub struct ResolvedInternalSettings {
     pub key_file: Option<PathBuf>,
     pub core_cert: Option<PathBuf>,
     pub core_key: Option<PathBuf>,
-    pub share_cert: Option<PathBuf>,
-    pub share_key: Option<PathBuf>,
-    pub workspace_cert: Option<PathBuf>,
-    pub workspace_key: Option<PathBuf>,
+    pub babylon_cert: Option<PathBuf>,
+    pub babylon_key: Option<PathBuf>,
+    pub aigis_cert: Option<PathBuf>,
+    pub aigis_key: Option<PathBuf>,
     pub trust_domain: Option<String>,
 }
 
@@ -58,13 +58,13 @@ impl ResolvedInternalSettings {
                 self.core_cert.as_deref().or(self.cert_file.as_deref()),
                 self.core_key.as_deref().or(self.key_file.as_deref()),
             ),
-            "share" => (
-                self.share_cert.as_deref().or(self.cert_file.as_deref()),
-                self.share_key.as_deref().or(self.key_file.as_deref()),
+            "babylon" => (
+                self.babylon_cert.as_deref().or(self.cert_file.as_deref()),
+                self.babylon_key.as_deref().or(self.key_file.as_deref()),
             ),
-            "workspace" => (
-                self.workspace_cert.as_deref().or(self.cert_file.as_deref()),
-                self.workspace_key.as_deref().or(self.key_file.as_deref()),
+            "aigis" => (
+                self.aigis_cert.as_deref().or(self.cert_file.as_deref()),
+                self.aigis_key.as_deref().or(self.key_file.as_deref()),
             ),
             _ => (self.cert_file.as_deref(), self.key_file.as_deref()),
         }
@@ -87,19 +87,19 @@ fn socket_addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {
 }
 
 /// Aigis has no access to resolved worker credentials, database settings or storage.
-pub struct WorkspaceSiteSettings {
+pub struct AigisSiteSettings {
     pub site_id: String,
     pub state_dir: PathBuf,
     pub internal: ResolvedInternalSettings,
-    pub workspace: ResolvedWorkspaceSettings,
+    pub aigis: ResolvedAigisSettings,
 }
 
 /// Babylon needs only the preview suffix for browser origin checks.
-pub struct ShareSiteSettings {
+pub struct BabylonSiteSettings {
     pub site_id: String,
     pub state_dir: PathBuf,
     pub internal: ResolvedInternalSettings,
-    pub share: ResolvedShareSettings,
+    pub babylon: ResolvedBabylonSettings,
     pub storage: BlobStorageConfig,
     pub max_blob_bytes: u64,
     pub preview_domain: Option<String>,
@@ -130,8 +130,8 @@ pub struct SiteSettings {
     pub endpoint: Option<String>,
     pub database_url: String,
     pub require_peers: bool,
-    pub share: ResolvedShareSettings,
-    pub workspace: ResolvedWorkspaceSettings,
+    pub babylon: ResolvedBabylonSettings,
+    pub aigis: ResolvedAigisSettings,
     pub internal: ResolvedInternalSettings,
 }
 
@@ -323,8 +323,8 @@ impl Settings {
             None => detected_features,
         };
 
-        let share = self.share_settings()?;
-        let workspace = self.workspace_settings(&state_dir)?;
+        let babylon = self.babylon_settings()?;
+        let aigis = self.aigis_settings(&state_dir)?;
         let internal = self.internal_settings()?;
         Ok(SiteSettings {
             listen_addr,
@@ -336,7 +336,7 @@ impl Settings {
             max_blob_bytes: self.max_blob_bytes(),
             state_dir,
             runtime_dir,
-            workspaces_dir: workspace.workspaces_dir.clone(),
+            workspaces_dir: aigis.workspaces_dir.clone(),
             secrets_key_file: self
                 .site
                 .secrets_key_file
@@ -355,66 +355,66 @@ impl Settings {
             endpoint: self.site.http.public_url.clone(),
             database_url,
             require_peers: self.site.require_spiffe_peers.unwrap_or(true),
-            share,
-            workspace,
+            babylon,
+            aigis,
             internal,
         })
     }
 
-    pub fn apply_workspace_overrides(
+    pub fn apply_aigis_overrides(
         &mut self,
         listen: Option<String>,
         internal: Option<String>,
         dir: Option<PathBuf>,
     ) {
-        if let Some(ws) = self
+        if let Some(aigis) = self
             .site
-            .workspace
+            .aigis
             .get_or_insert_with(|| Some(Default::default()))
         {
             if let Some(addr) = listen {
-                ws.listen_addr = Some(addr);
+                aigis.listen_addr = Some(addr);
             }
             if let Some(addr) = internal {
-                ws.internal_listen_addr = Some(addr);
+                aigis.internal_listen_addr = Some(addr);
             }
             if let Some(dir) = dir {
                 self.site.workspaces_dir = Some(dir);
-                ws.dir = None;
-                ws.workspaces_dir = None;
+                aigis.dir = None;
+                aigis.workspaces_dir = None;
             }
         }
     }
 
-    pub fn apply_share_overrides(
+    pub fn apply_babylon_overrides(
         &mut self,
         listen: Option<String>,
         internal: Option<String>,
         peer: Option<String>,
     ) {
-        let share = self.site.share.get_or_insert_with(Default::default);
+        let babylon = self.site.babylon.get_or_insert_with(Default::default);
         if let Some(addr) = listen {
-            share.listen_addr = Some(addr);
+            babylon.listen_addr = Some(addr);
         }
         if let Some(addr) = internal {
-            share.internal_listen_addr = Some(addr);
+            babylon.internal_listen_addr = Some(addr);
         }
         if let Some(addr) = peer {
-            share.peer_listen_addr = Some(addr);
+            babylon.peer_listen_addr = Some(addr);
         }
     }
 
-    pub fn workspace_site(&self) -> Result<WorkspaceSiteSettings> {
+    pub fn aigis_site(&self) -> Result<AigisSiteSettings> {
         let (state_dir, _) = self.site_paths();
-        Ok(WorkspaceSiteSettings {
+        Ok(AigisSiteSettings {
             site_id: self.site_id()?,
-            workspace: self.workspace_settings(&state_dir)?,
+            aigis: self.aigis_settings(&state_dir)?,
             internal: self.internal_settings()?,
             state_dir,
         })
     }
 
-    pub fn share_site(&self) -> Result<ShareSiteSettings> {
+    pub fn babylon_site(&self) -> Result<BabylonSiteSettings> {
         let (state_dir, _) = self.site_paths();
         let storage_backend = self
             .site
@@ -454,20 +454,20 @@ impl Settings {
             }
         };
 
-        Ok(ShareSiteSettings {
+        Ok(BabylonSiteSettings {
             site_id: self.site_id()?,
-            share: self.share_settings()?,
+            babylon: self.babylon_settings()?,
             internal: self.internal_settings()?,
             max_blob_bytes: self.max_blob_bytes(),
             storage,
             state_dir,
             preview_domain: self
                 .site
-                .workspace
+                .aigis
                 .as_ref()
                 .and_then(Option::as_ref)
-                .filter(|ws| ws.enabled != Some(false))
-                .and_then(|ws| ws.preview.as_ref())
+                .filter(|aigis| aigis.enabled != Some(false))
+                .and_then(|aigis| aigis.preview.as_ref())
                 .and_then(|preview| preview.domain.clone()),
         })
     }
@@ -479,128 +479,126 @@ impl Settings {
             .unwrap_or(crate::blobs::DEFAULT_MAX_BLOB_BYTES)
     }
 
-    fn share_settings(&self) -> Result<ResolvedShareSettings> {
+    fn babylon_settings(&self) -> Result<ResolvedBabylonSettings> {
         let allow_loopback_peers = self.site.allow_loopback_peers.unwrap_or(false);
-        // Resolve `site.share`.
-        let share_raw = self.site.share.as_ref();
-        let share_listen_addr: SocketAddr = share_raw
+        // Resolve `site.babylon`.
+        let babylon_raw = self.site.babylon.as_ref();
+        let babylon_listen_addr: SocketAddr = babylon_raw
             .and_then(|s| s.listen_addr.as_deref())
             .unwrap_or("127.0.0.1:8791")
             .parse()
-            .with_context(|| "site.share.listen_addr must be an IP address and port")?;
+            .with_context(|| "site.babylon.listen_addr must be an IP address and port")?;
         anyhow::ensure!(
-            share_listen_addr.ip().is_loopback()
-                || share_raw
+            babylon_listen_addr.ip().is_loopback()
+                || babylon_raw
                     .and_then(|s| s.allow_non_loopback)
                     .unwrap_or(false),
-            "site.share.listen_addr must be loopback unless allow_non_loopback is true"
+            "site.babylon.listen_addr must be loopback unless allow_non_loopback is true"
         );
-        let share_internal_listen_addr: SocketAddr = share_raw
+        let babylon_internal_listen_addr: SocketAddr = babylon_raw
             .and_then(|s| s.internal_listen_addr.as_deref())
             .unwrap_or("127.0.0.1:8792")
             .parse()
-            .with_context(|| "site.share.internal_listen_addr must be an IP address and port")?;
+            .with_context(|| "site.babylon.internal_listen_addr must be an IP address and port")?;
         anyhow::ensure!(
-            share_internal_listen_addr.ip().is_loopback(),
-            "site.share.internal_listen_addr must be a loopback address"
+            babylon_internal_listen_addr.ip().is_loopback(),
+            "site.babylon.internal_listen_addr must be a loopback address"
         );
-        let share_peer_listen_addr = share_raw
+        let babylon_peer_listen_addr = babylon_raw
             .and_then(|s| s.peer_listen_addr.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|raw| {
                 raw.parse::<SocketAddr>()
-                    .with_context(|| "site.share.peer_listen_addr must be an IP address and port")
+                    .with_context(|| "site.babylon.peer_listen_addr must be an IP address and port")
             })
             .transpose()?;
-        let share_peer_origin = share_raw
+        let babylon_peer_origin = babylon_raw
             .and_then(|s| s.peer_origin.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|origin| {
                 crate::validate_peer_endpoint_url(origin, allow_loopback_peers)
-                    .map_err(|e| anyhow::anyhow!("Invalid site.share.peer_origin: {e}"))
+                    .map_err(|e| anyhow::anyhow!("Invalid site.babylon.peer_origin: {e}"))
             })
             .transpose()?;
-        let share_public_origin = share_raw
+        let babylon_public_origin = babylon_raw
             .and_then(|s| s.public_origin.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_owned());
-        let share_studio_origin = share_raw
+        let babylon_studio_origin = babylon_raw
             .and_then(|s| s.studio_origin.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_owned());
-        Ok(ResolvedShareSettings {
-            listen_addr: share_listen_addr,
-            public_origin: share_public_origin,
-            peer_listen_addr: share_peer_listen_addr,
-            peer_origin: share_peer_origin,
-            internal_listen_addr: share_internal_listen_addr,
-            studio_origin: share_studio_origin,
+        Ok(ResolvedBabylonSettings {
+            listen_addr: babylon_listen_addr,
+            public_origin: babylon_public_origin,
+            peer_listen_addr: babylon_peer_listen_addr,
+            peer_origin: babylon_peer_origin,
+            internal_listen_addr: babylon_internal_listen_addr,
+            studio_origin: babylon_studio_origin,
         })
     }
 
-    fn workspace_settings(&self, state_dir: &std::path::Path) -> Result<ResolvedWorkspaceSettings> {
+    fn aigis_settings(&self, state_dir: &std::path::Path) -> Result<ResolvedAigisSettings> {
         let workspaces_dir: PathBuf = self
             .site
             .workspaces_dir
             .clone()
             .unwrap_or_else(|| state_dir.join("workspaces"));
-        // Resolve `site.workspace` (nullable: `Some(None)` or `enabled: false` disables workspace).
-        let (ws_enabled, ws_raw) = match &self.site.workspace {
+        // Resolve `site.aigis` (nullable: `Some(None)` or `enabled: false` disables Aigis).
+        let (aigis_enabled, aigis_raw) = match &self.site.aigis {
             Some(None) => (false, None),
             Some(Some(cfg)) => (cfg.enabled.unwrap_or(true), Some(cfg)),
             None => (true, None),
         };
-        let ws_listen_addr: SocketAddr = ws_raw
+        let aigis_listen_addr: SocketAddr = aigis_raw
             .and_then(|w| w.listen_addr.as_deref())
             .unwrap_or("127.0.0.1:8793")
             .parse()
-            .with_context(|| "site.workspace.listen_addr must be an IP address and port")?;
+            .with_context(|| "site.aigis.listen_addr must be an IP address and port")?;
         anyhow::ensure!(
-            ws_listen_addr.ip().is_loopback()
-                || ws_raw.and_then(|w| w.allow_non_loopback).unwrap_or(false),
-            "site.workspace.listen_addr must be loopback unless allow_non_loopback is true"
+            aigis_listen_addr.ip().is_loopback()
+                || aigis_raw.and_then(|w| w.allow_non_loopback).unwrap_or(false),
+            "site.aigis.listen_addr must be loopback unless allow_non_loopback is true"
         );
-        let ws_internal_listen_addr: SocketAddr = ws_raw
+        let aigis_internal_listen_addr: SocketAddr = aigis_raw
             .and_then(|w| w.internal_listen_addr.as_deref())
             .unwrap_or("127.0.0.1:8794")
             .parse()
-            .with_context(
-                || "site.workspace.internal_listen_addr must be an IP address and port",
-            )?;
+            .with_context(|| "site.aigis.internal_listen_addr must be an IP address and port")?;
         anyhow::ensure!(
-            ws_internal_listen_addr.ip().is_loopback(),
-            "site.workspace.internal_listen_addr must be a loopback address"
+            aigis_internal_listen_addr.ip().is_loopback(),
+            "site.aigis.internal_listen_addr must be a loopback address"
         );
-        let effective_ws_dir = ws_raw
+        let effective_ws_dir = aigis_raw
             .and_then(|w| w.dir.as_deref().or(w.workspaces_dir.as_deref()))
             .map(PathBuf::from)
             .unwrap_or(workspaces_dir);
-        let ws_public_origin = ws_raw
+        let aigis_public_origin = aigis_raw
             .and_then(|w| w.public_origin.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_owned());
-        let ws_studio_origin = ws_raw
+        let aigis_studio_origin = aigis_raw
             .and_then(|w| w.studio_origin.as_deref())
-            .or_else(|| ws_raw.and_then(|w| w.preview.as_ref()?.studio_origin.as_deref()))
+            .or_else(|| aigis_raw.and_then(|w| w.preview.as_ref()?.studio_origin.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_owned());
-        Ok(ResolvedWorkspaceSettings {
-            enabled: ws_enabled,
-            listen_addr: ws_listen_addr,
-            public_origin: ws_public_origin,
-            internal_listen_addr: ws_internal_listen_addr,
+        Ok(ResolvedAigisSettings {
+            enabled: aigis_enabled,
+            listen_addr: aigis_listen_addr,
+            public_origin: aigis_public_origin,
+            internal_listen_addr: aigis_internal_listen_addr,
             workspaces_dir: effective_ws_dir,
-            max_upload_bytes: ws_raw
+            max_upload_bytes: aigis_raw
                 .and_then(|w| w.max_upload_bytes)
                 .unwrap_or(512 * 1024 * 1024),
-            studio_origin: ws_studio_origin,
-            preview: ws_raw.and_then(|w| w.preview.clone()),
+            studio_origin: aigis_studio_origin,
+            preview: aigis_raw.and_then(|w| w.preview.clone()),
         })
     }
 
@@ -633,17 +631,17 @@ impl Settings {
             core_key: internal_raw
                 .and_then(|i| i.core_key.as_deref())
                 .map(PathBuf::from),
-            share_cert: internal_raw
-                .and_then(|i| i.share_cert.as_deref())
+            babylon_cert: internal_raw
+                .and_then(|i| i.babylon_cert.as_deref())
                 .map(PathBuf::from),
-            share_key: internal_raw
-                .and_then(|i| i.share_key.as_deref())
+            babylon_key: internal_raw
+                .and_then(|i| i.babylon_key.as_deref())
                 .map(PathBuf::from),
-            workspace_cert: internal_raw
-                .and_then(|i| i.workspace_cert.as_deref())
+            aigis_cert: internal_raw
+                .and_then(|i| i.aigis_cert.as_deref())
                 .map(PathBuf::from),
-            workspace_key: internal_raw
-                .and_then(|i| i.workspace_key.as_deref())
+            aigis_key: internal_raw
+                .and_then(|i| i.aigis_key.as_deref())
                 .map(PathBuf::from),
             trust_domain: internal_raw
                 .and_then(|i| i.trust_domain.as_deref())

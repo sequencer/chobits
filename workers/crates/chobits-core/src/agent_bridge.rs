@@ -1943,12 +1943,12 @@ fn handle_get_status(
 // Direct Share Server grant helper (`server-spec.md` §7.3, `worker-spec.md` §4.6)
 // ---------------------------------------------------------------------------
 
-struct ShareTransferGrant {
+struct BabylonTransferGrant {
     grant: String,
-    share_origin: String,
+    babylon_origin: String,
 }
 
-fn validate_share_origin(raw: &str) -> Option<String> {
+fn validate_babylon_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let url = Url::parse(trimmed).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -1966,9 +1966,9 @@ fn validate_share_origin(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Request a short-lived Share Server transfer grant from core (`POST /fed/v1/agent/grants`)
+/// Request a short-lived Babylon transfer grant from core (`POST /fed/v1/agent/grants`)
 /// authenticated with the live attempt `agent_token`. Core derives the thread from the attempt
-/// (so `threadId` is intentionally omitted) and returns `{ grant, shareOrigin }`.
+/// (so `threadId` is intentionally omitted) and returns `{ grant, babylonOrigin }`.
 fn request_share_grant(
     inner: &ServerInner,
     agent_token: &str,
@@ -1977,10 +1977,10 @@ fn request_share_grant(
     query: Map<String, Value>,
     intent: Option<Map<String, Value>>,
     as_json_err: bool,
-) -> Result<ShareTransferGrant, BridgeResponse> {
+) -> Result<BabylonTransferGrant, BridgeResponse> {
     let grant_url = format!("{}/fed/v1/agent/grants", inner.server_url);
     let mut payload = Map::new();
-    payload.insert("service".into(), Value::String("share".to_owned()));
+    payload.insert("service".into(), Value::String("babylon".to_owned()));
     payload.insert("method".into(), Value::String(method.to_owned()));
     payload.insert("path".into(), Value::String(path.to_owned()));
     payload.insert("query".into(), Value::Object(query));
@@ -2055,8 +2055,8 @@ fn request_share_grant(
         })?
         .to_owned();
     let raw_origin = val
-        .get("shareOrigin")
-        .or_else(|| val.get("share_origin"))
+        .get("babylonOrigin")
+        .or_else(|| val.get("babylon_origin"))
         .or_else(|| val.get("origin"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -2065,26 +2065,26 @@ fn request_share_grant(
             BridgeResponse::err_json_or_text(
                 502,
                 "invalid_response",
-                "Core grant response missing non-empty 'shareOrigin'",
+                "Core grant response missing non-empty 'babylonOrigin'",
                 as_json_err,
             )
         })?;
-    let share_origin = validate_share_origin(raw_origin).ok_or_else(|| {
+    let babylon_origin = validate_babylon_origin(raw_origin).ok_or_else(|| {
         BridgeResponse::err_json_or_text(
             502,
             "invalid_response",
-            format!("Core grant response returned invalid shareOrigin: '{raw_origin}'"),
+            format!("Core grant response returned invalid babylonOrigin: '{raw_origin}'"),
             as_json_err,
         )
     })?;
-    Ok(ShareTransferGrant {
+    Ok(BabylonTransferGrant {
         grant,
-        share_origin,
+        babylon_origin,
     })
 }
 
 // ---------------------------------------------------------------------------
-// 7. `POST /upload` -> grant from core + direct streaming `POST {shareOrigin}/fed/v1/blobs`
+// 7. `POST /upload` -> grant from core + direct streaming `POST {babylonOrigin}/fed/v1/blobs`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -2156,8 +2156,8 @@ fn stream_blob_upload_upstream(
         as_json_err,
     )?;
 
-    // Step 2: Stream bytes directly to {shareOrigin}/fed/v1/blobs?... authenticated ONLY with Bearer <grant>.
-    let url = format!("{}/fed/v1/blobs?name={encoded_name}", transfer.share_origin);
+    // Step 2: Stream bytes directly to {babylonOrigin}/fed/v1/blobs?... authenticated ONLY with Bearer <grant>.
+    let url = format!("{}/fed/v1/blobs?name={encoded_name}", transfer.babylon_origin);
     let mut builder = inner
         .http
         .post(&url)
@@ -2177,8 +2177,8 @@ fn stream_blob_upload_upstream(
     let resp = builder.send().map_err(|e| {
         BridgeResponse::err_json_or_text(
             503,
-            "share_unavailable",
-            format!("Share Server blob upload failed: {e}"),
+            "babylon_unavailable",
+            format!("Babylon blob upload failed: {e}"),
             as_json_err,
         )
     })?;
@@ -2186,8 +2186,8 @@ fn stream_blob_upload_upstream(
     let body = resp.bytes().map_err(|e| {
         BridgeResponse::err_json_or_text(
             503,
-            "share_unavailable",
-            format!("Failed reading Share Server upload response: {e}"),
+            "babylon_unavailable",
+            format!("Failed reading Babylon upload response: {e}"),
             as_json_err,
         )
     })?;
@@ -2195,7 +2195,7 @@ fn stream_blob_upload_upstream(
         return Err(BridgeResponse::err_json_or_text(
             502,
             "redirect_rejected",
-            format!("Share Server returned disallowed redirect HTTP {status}"),
+            format!("Babylon returned disallowed redirect HTTP {status}"),
             as_json_err,
         ));
     }
@@ -2527,8 +2527,8 @@ fn stream_blob_to_temp_file(
         as_json_err,
     )?;
 
-    // Step 2: Stream bytes directly from {shareOrigin}/fed/v1/blobs/<sha256> with ONLY Bearer <grant>.
-    let url = format!("{}{blob_path}", transfer.share_origin);
+    // Step 2: Stream bytes directly from {babylonOrigin}/fed/v1/blobs/<sha256> with ONLY Bearer <grant>.
+    let url = format!("{}{blob_path}", transfer.babylon_origin);
     let mut resp = match inner
         .http
         .get(&url)
@@ -2539,8 +2539,8 @@ fn stream_blob_to_temp_file(
         Err(e) => {
             return Err(BridgeResponse::err_json_or_text(
                 503,
-                "share_unavailable",
-                format!("Share Server blob fetch failed: {e}"),
+                "babylon_unavailable",
+                format!("Babylon blob fetch failed: {e}"),
                 as_json_err,
             ));
         }
@@ -2550,7 +2550,7 @@ fn stream_blob_to_temp_file(
         return Err(BridgeResponse::err_json_or_text(
             502,
             "redirect_rejected",
-            format!("Share Server returned disallowed redirect HTTP {status}"),
+            format!("Babylon returned disallowed redirect HTTP {status}"),
             as_json_err,
         ));
     }
@@ -3314,7 +3314,7 @@ mod tests {
                     Vec::new(),
                     serde_json::to_vec(&json!({
                         "grant": "share-grant-dl",
-                        "shareOrigin": share_origin,
+                        "babylonOrigin": share_origin,
                         "expiresAt": "2026-12-29T12:00:00Z"
                     }))
                     .unwrap(),
@@ -3459,7 +3459,7 @@ mod tests {
                         Vec::new(),
                         serde_json::to_vec(&json!({
                             "grant": "share-grant-upload",
-                            "shareOrigin": share_origin,
+                            "babylonOrigin": share_origin,
                             "expiresAt": "2026-12-29T12:00:00Z"
                         }))
                         .unwrap(),
@@ -3740,7 +3740,7 @@ mod tests {
             assert_eq!(auth, format!("Bearer {agent_tok}"));
             if method == "POST" && target == "/fed/v1/agent/grants" {
                 let req: Value = serde_json::from_slice(body).unwrap();
-                assert_eq!(req["service"], "share");
+                assert_eq!(req["service"], "babylon");
                 assert!(
                     req.get("threadId").is_none(),
                     "Agent grant request must omit threadId: {req}"
@@ -3774,7 +3774,7 @@ mod tests {
                 } else {
                     json!({
                         "grant": grant_val,
-                        "shareOrigin": share_origin,
+                        "babylonOrigin": share_origin,
                         "expiresAt": "2026-12-29T12:00:00Z"
                     })
                 };
@@ -3888,7 +3888,7 @@ mod tests {
                 Vec::new(),
                 serde_json::to_vec(&json!({
                     "grant": "grant-redir",
-                    "shareOrigin": redir_origin,
+                    "babylonOrigin": redir_origin,
                 }))
                 .unwrap(),
             )
@@ -3919,7 +3919,7 @@ mod tests {
         let redir_err: Value = serde_json::from_slice(&redir_res.bytes().unwrap()).unwrap();
         assert_eq!(redir_err["code"], "redirect_rejected");
 
-        // 5. Core error codes (`503 share_unavailable`, `403 attempt_fenced`, `409 stage_expired`) surface cleanly
+        // 5. Core error codes (`503 babylon_unavailable`, `403 attempt_fenced`, `409 stage_expired`) surface cleanly
         let err_core = MockUpstream::start_full(|method, target, _h, body| {
             if method == "POST" && target == "/fed/v1/agent/grants" {
                 let req: Value = serde_json::from_slice(body).unwrap();
@@ -3929,9 +3929,9 @@ mod tests {
                         "application/json",
                         Vec::new(),
                         serde_json::to_vec(&json!({
-                            "error": "Share Server is offline",
+                            "error": "Babylon is offline",
                             "status": 503,
-                            "details": { "code": "share_unavailable" }
+                            "details": { "code": "babylon_unavailable" }
                         }))
                         .unwrap(),
                     )
@@ -3983,7 +3983,7 @@ mod tests {
             secret_leases: HashMap::new(),
         });
 
-        // 503 share_unavailable on upload (JSON + text)
+        // 503 babylon_unavailable on upload (JSON + text)
         let r503_json = client
             .post(format!("{}/upload", err_guard.url()))
             .header(CONTENT_TYPE, "application/json")
@@ -3992,7 +3992,7 @@ mod tests {
             .unwrap();
         assert_eq!(r503_json.status().as_u16(), 503);
         let v503: Value = serde_json::from_slice(&r503_json.bytes().unwrap()).unwrap();
-        assert_eq!(v503["code"], "share_unavailable");
+        assert_eq!(v503["code"], "babylon_unavailable");
 
         let r503_text = client
             .post(format!("{}/upload", err_guard.url()))
@@ -4001,7 +4001,7 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(r503_text.status().as_u16(), 503);
-        assert!(r503_text.text().unwrap().contains("share_unavailable"));
+        assert!(r503_text.text().unwrap().contains("babylon_unavailable"));
 
         // 403 attempt_fenced on download grant rejection
         let r403 = client

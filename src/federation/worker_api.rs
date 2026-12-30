@@ -1957,7 +1957,7 @@ impl FederationEngine {
                         .bind(&tref.thread_id)
                         .fetch_one(self.db.pool())
                         .await?;
-                        if error.is_workspace_unavailable() || is_checkout_failed || is_conflict {
+                        if error.is_aigis_unavailable() || is_checkout_failed || is_conflict {
                             // Queue blocked uninitialized turn and continue scanning for ready initialized turns (`worker-spec.md` §3.1).
                             skipped_uninit_threads
                                 .insert((tref.home_site.clone(), tref.thread_id.clone()));

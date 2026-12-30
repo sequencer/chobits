@@ -504,7 +504,7 @@ EOF
 
               @workspace path_regexp ^/fed/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
               handle @workspace {
-                reverse_proxy 127.0.0.1:${toString config.services.chobits.workspace.ingressPort} {
+                reverse_proxy 127.0.0.1:${toString config.services.chobits.aigis.ingressPort} {
                   header_up -Cookie
                   flush_interval -1
                 }
@@ -512,7 +512,7 @@ EOF
 
               @blobs path /fed/v1/blobs /fed/v1/blobs/*
               handle @blobs {
-                reverse_proxy 127.0.0.1:${toString config.services.chobits.share.ingressPort} {
+                reverse_proxy 127.0.0.1:${toString config.services.chobits.babylon.ingressPort} {
                   header_up -Cookie
                   flush_interval -1
                 }
@@ -538,13 +538,13 @@ EOF
           };
         };
 
-        # 4. Decoupled Chobits application services (core + Share Server + Workspace)
+        # 4. Decoupled Chobits application services (core + Babylon + Aigis)
         services.chobits = {
           enable = true;
           siteId = "test-site";
           workerTokenFile = "/etc/chobits/credentials/worker-token";
-          share.publicOrigin = "https://${domain}";
-          workspace.publicOrigin = "https://${domain}";
+          babylon.publicOrigin = "https://${domain}";
+          aigis.publicOrigin = "https://${domain}";
         };
 
         systemd.services = {
@@ -626,7 +626,7 @@ EOF
     # 3. Verify `chobits status --json`, 3-service readiness, and listener isolation (TCP vs. Unix proxy socket).
     site.succeed("chobits status --json | jq -e '.healthy'")
     site.wait_until_succeeds(
-        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
         timeout=30,
     )
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/health").strip() == "200"

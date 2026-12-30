@@ -17,9 +17,9 @@ import {
   fetchSiteReadiness,
   fetchStudioBootstrap,
   getStudioServiceOrigins,
-  isShareUnavailableError,
+  isAigisUnavailableError,
+  isBabylonUnavailableError,
   isStageExpiredError,
-  isWorkspaceUnavailableError,
   resetStudioServiceClient,
   setStudioServiceOrigins,
   subscribeHttpAuthErrors,
@@ -75,15 +75,15 @@ describe('SHA-256 digest helper', () => {
   });
 });
 
-describe('workspace & share direct grant HTTP contracts', () => {
+describe('aigis & babylon direct grant HTTP contracts', () => {
   it('caches a thread-scoped read grant across workspace reads and refreshes once on 401 without logging out Studio', async () => {
-    setStudioServiceOrigins({ workspaceOrigin: 'https://workspace.example.org' });
+    setStudioServiceOrigins({ aigisOrigin: 'https://aigis.example.org' });
     const authErrors: unknown[] = [];
     const unsubscribe = subscribeHttpAuthErrors((err) => authErrors.push(err));
 
     const fetchMock = vi.fn()
       // 1. Mint read grant #1
-      .mockResolvedValueOnce(grantResponse('ws-read-1', 'https://workspace.example.org'))
+      .mockResolvedValueOnce(grantResponse('ws-read-1', 'https://aigis.example.org'))
       // 2. GET /files
       .mockResolvedValueOnce(
         new Response(JSON.stringify({
@@ -101,7 +101,7 @@ describe('workspace & share direct grant HTTP contracts', () => {
       // 4. GET /git/status -> 401 expired grant
       .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Grant expired' }), { status: 401 }))
       // 5. Mint refreshed read grant #2
-      .mockResolvedValueOnce(grantResponse('ws-read-2', 'https://workspace.example.org'))
+      .mockResolvedValueOnce(grantResponse('ws-read-2', 'https://aigis.example.org'))
       // 6. Retry GET /git/status -> 200
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ isGitRepo: true, branch: 'main', commit: 'abc1234', headFiles: {} })),
@@ -125,23 +125,23 @@ describe('workspace & share direct grant HTTP contracts', () => {
       // Grant request #1 omitted intent and used files* wildcard
       expect(fetchMock.mock.calls[0]?.[0]).toBe('/fed/v1/studio/grants');
       expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
-        service: 'workspace',
+        service: 'aigis',
         method: 'GET',
         path: '/fed/v1/threads/th/files*',
         query: {},
         threadId: 'th',
       });
-      // Direct reads targeted workspaceOrigin with Bearer grant and credentials: 'omit'
-      expect(fetchMock.mock.calls[1]?.[0]).toBe('https://workspace.example.org/fed/v1/threads/th/files');
+      // Direct reads targeted aigisOrigin with Bearer grant and credentials: 'omit'
+      expect(fetchMock.mock.calls[1]?.[0]).toBe('https://aigis.example.org/fed/v1/threads/th/files');
       expect((fetchMock.mock.calls[1]?.[1] as RequestInit).credentials).toBe('omit');
       expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-read-1');
 
-      expect(fetchMock.mock.calls[2]?.[0]).toBe('https://workspace.example.org/fed/v1/threads/th/files/src/a.txt');
+      expect(fetchMock.mock.calls[2]?.[0]).toBe('https://aigis.example.org/fed/v1/threads/th/files/src/a.txt');
       expect(new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-read-1');
 
       // Refresh happened after 401 and retried with ws-read-2
       expect(fetchMock.mock.calls[4]?.[0]).toBe('/fed/v1/studio/grants');
-      expect(fetchMock.mock.calls[5]?.[0]).toBe('https://workspace.example.org/fed/v1/threads/th/git/status');
+      expect(fetchMock.mock.calls[5]?.[0]).toBe('https://aigis.example.org/fed/v1/threads/th/git/status');
       expect(new Headers(fetchMock.mock.calls[5]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-read-2');
       // Direct workspace 401 did NOT trigger Studio OIDC logout
       expect(authErrors).toEqual([]);
@@ -156,7 +156,7 @@ describe('workspace & share direct grant HTTP contracts', () => {
   });
 
   it('requests single-use write grants with SHA-256 + size_bytes + ifNoneMatch="*" on PUT and never reuses write grants', async () => {
-    setStudioServiceOrigins({ workspaceOrigin: 'https://ws.example.org' });
+    setStudioServiceOrigins({ aigisOrigin: 'https://ws.example.org' });
     const payload = new TextEncoder().encode('abc');
     const expectedSha = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
     const file = new File([payload], 'sample.txt', { type: 'text/plain' });
@@ -183,7 +183,7 @@ describe('workspace & share direct grant HTTP contracts', () => {
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/fed/v1/studio/grants');
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
-      service: 'workspace',
+      service: 'aigis',
       method: 'PUT',
       path: '/fed/v1/threads/th/files/uploads/sample.txt',
       query: {},
@@ -220,7 +220,7 @@ describe('workspace & share direct grant HTTP contracts', () => {
   });
 
   it('mints single-use grants for folders, rename, batch delete, and single-path delete (omitting intent)', async () => {
-    setStudioServiceOrigins({ workspaceOrigin: 'https://ws.example.org' });
+    setStudioServiceOrigins({ aigisOrigin: 'https://ws.example.org' });
     let seq = 0;
     const fetchMock = vi.fn().mockImplementation(async (input) => {
       const url = String(input);
@@ -243,7 +243,7 @@ describe('workspace & share direct grant HTTP contracts', () => {
 
     expect(grantCalls).toEqual([
       {
-        service: 'workspace',
+        service: 'aigis',
         method: 'POST',
         path: '/fed/v1/threads/th/folders',
         query: {},
@@ -251,7 +251,7 @@ describe('workspace & share direct grant HTTP contracts', () => {
         intent: { path: 'docs' },
       },
       {
-        service: 'workspace',
+        service: 'aigis',
         method: 'POST',
         path: '/fed/v1/threads/th/files-rename',
         query: {},
@@ -259,14 +259,14 @@ describe('workspace & share direct grant HTTP contracts', () => {
         intent: { from: 'docs/a.md', to: 'docs/b.md' },
       },
       {
-        service: 'workspace',
+        service: 'aigis',
         method: 'DELETE',
         path: '/fed/v1/threads/th/files/docs/b.md',
         query: {},
         threadId: 'th',
       },
       {
-        service: 'workspace',
+        service: 'aigis',
         method: 'DELETE',
         path: '/fed/v1/threads/th/files',
         query: {},
@@ -277,38 +277,38 @@ describe('workspace & share direct grant HTTP contracts', () => {
     expect('intent' in grantCalls[2]).toBe(false);
   });
 
-  it('stages immutable blobs directly to shareOrigin (in-thread and pre-thread) and downloads blobs with Share read grant', async () => {
-    setStudioServiceOrigins({ shareOrigin: 'https://share.example.org' });
+  it('stages immutable blobs directly to babylonOrigin (in-thread and pre-thread) and downloads blobs with Babylon read grant', async () => {
+    setStudioServiceOrigins({ babylonOrigin: 'https://babylon.example.org' });
     const bytes = new TextEncoder().encode('hello');
     const sha256 = await sha256Hex(bytes);
     const size = bytes.byteLength;
 
     const fetchMock = vi.fn()
       // In-thread blob upload: grant + POST
-      .mockResolvedValueOnce(grantResponse('share-up-1', 'https://share.example.org'))
+      .mockResolvedValueOnce(grantResponse('babylon-up-1', 'https://babylon.example.org'))
       .mockResolvedValueOnce(new Response(JSON.stringify({ name: 'report.txt', media_type: 'text/plain', size_bytes: size, sha256 })))
       // Pre-thread blob upload: grant + POST
-      .mockResolvedValueOnce(grantResponse('share-up-2', 'https://share.example.org'))
+      .mockResolvedValueOnce(grantResponse('babylon-up-2', 'https://babylon.example.org'))
       .mockResolvedValueOnce(new Response(JSON.stringify({ name: 'intro.txt', media_type: 'text/plain', size_bytes: size, sha256 })))
       // Post creation on core
       .mockResolvedValueOnce(new Response('{}'))
       // Blob download: grant + GET
-      .mockResolvedValueOnce(grantResponse('share-dl-1', 'https://share.example.org'))
+      .mockResolvedValueOnce(grantResponse('babylon-dl-1', 'https://babylon.example.org'))
       .mockResolvedValueOnce(new Response(bytes, { status: 200, headers: { 'Content-Type': 'text/plain' } }));
     vi.stubGlobal('fetch', fetchMock);
 
     const threadBlob = await apiUploadBlob(new File(['hello'], 'report.txt', { type: 'text/plain' }), 'th');
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
-      service: 'share',
+      service: 'babylon',
       method: 'POST',
       path: '/fed/v1/blobs',
       query: { name: 'report.txt', thread_id: 'th' },
       threadId: 'th',
       intent: { media_type: 'text/plain', size_bytes: size, sha256 },
     });
-    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://share.example.org/fed/v1/blobs?name=report.txt&thread_id=th');
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://babylon.example.org/fed/v1/blobs?name=report.txt&thread_id=th');
     expect((fetchMock.mock.calls[1]?.[1] as RequestInit).credentials).toBe('omit');
-    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBe('Bearer share-up-1');
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBe('Bearer babylon-up-1');
     expect(threadBlob).toMatchObject({
       name: 'report.txt',
       uri: `/fed/v1/blobs/${sha256}`,
@@ -318,14 +318,14 @@ describe('workspace & share direct grant HTTP contracts', () => {
 
     const preThreadBlob = await apiUploadBlob(new File(['hello'], 'intro.txt', { type: 'text/plain' }));
     expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({
-      service: 'share',
+      service: 'babylon',
       method: 'POST',
       path: '/fed/v1/blobs',
       query: { name: 'intro.txt' },
       threadId: null,
       intent: { media_type: 'text/plain', size_bytes: size, sha256 },
     });
-    expect(fetchMock.mock.calls[3]?.[0]).toBe('https://share.example.org/fed/v1/blobs?name=intro.txt');
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('https://babylon.example.org/fed/v1/blobs?name=intro.txt');
     expect(preThreadBlob.uri).toBe(`/fed/v1/blobs/${sha256}`);
 
     await apiCreatePost('th', { body: 'Here is the file', inReplyTo: null, attachments: [threadBlob] });
@@ -339,25 +339,25 @@ describe('workspace & share direct grant HTTP contracts', () => {
     expect(downloaded.size).toBe(size);
     const dlGrantBody = JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body));
     expect(dlGrantBody).toEqual({
-      service: 'share',
+      service: 'babylon',
       method: 'GET',
       path: `/fed/v1/blobs/${sha256}`,
       query: {},
       threadId: 'th',
     });
     expect('intent' in dlGrantBody).toBe(false);
-    expect(fetchMock.mock.calls[6]?.[0]).toBe(`https://share.example.org/fed/v1/blobs/${sha256}`);
+    expect(fetchMock.mock.calls[6]?.[0]).toBe(`https://babylon.example.org/fed/v1/blobs/${sha256}`);
     expect((fetchMock.mock.calls[6]?.[1] as RequestInit).credentials).toBe('omit');
-    expect(new Headers(fetchMock.mock.calls[6]?.[1]?.headers).get('Authorization')).toBe('Bearer share-dl-1');
+    expect(new Headers(fetchMock.mock.calls[6]?.[1]?.headers).get('Authorization')).toBe('Bearer babylon-dl-1');
   });
 
-  it('parses bootstrap origins, blocks workspace calls when workspaceOrigin is null, and parses readiness payloads', async () => {
+  it('parses bootstrap origins, blocks workspace calls when aigisOrigin is null, and parses readiness payloads', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(
         new Response(JSON.stringify({
           viewer: 'alice@laptop',
-          workspaceOrigin: null,
-          shareOrigin: 'https://share.example.org/',
+          aigisOrigin: null,
+          babylonOrigin: 'https://babylon.example.org/',
           sites: [],
           identities: [],
           projects: [],
@@ -369,8 +369,8 @@ describe('workspace & share direct grant HTTP contracts', () => {
           ready: true,
           status: 'degraded',
           database: 'ok',
-          share: 'unavailable',
-          workspace: 'disabled',
+          babylon: 'unavailable',
+          aigis: 'disabled',
         }), { status: 200 }),
       )
       .mockResolvedValueOnce(
@@ -378,23 +378,23 @@ describe('workspace & share direct grant HTTP contracts', () => {
           ready: false,
           status: 'degraded',
           database: 'unavailable',
-          share: 'ok',
-          workspace: 'ok',
+          babylon: 'ok',
+          aigis: 'ok',
         }), { status: 503 }),
       );
     vi.stubGlobal('fetch', fetchMock);
 
     const bootstrap = await fetchStudioBootstrap();
-    expect(bootstrap.workspaceOrigin).toBeNull();
-    expect(bootstrap.shareOrigin).toBe('https://share.example.org');
+    expect(bootstrap.aigisOrigin).toBeNull();
+    expect(bootstrap.babylonOrigin).toBe('https://babylon.example.org');
     expect(getStudioServiceOrigins()).toEqual({
-      workspaceOrigin: null,
-      shareOrigin: 'https://share.example.org',
+      aigisOrigin: null,
+      babylonOrigin: 'https://babylon.example.org',
     });
 
-    // Workspace is explicitly disabled -> rejects with 503 workspace_unavailable without hitting fetch
+    // Aigis is explicitly disabled -> rejects with 503 aigis_unavailable without hitting fetch
     await expect(apiListWorkspaceFiles('th')).rejects.toSatisfy(
-      (e: unknown) => isWorkspaceUnavailableError(e) && (e as ApiError).status === 503,
+      (e: unknown) => isAigisUnavailableError(e) && (e as ApiError).status === 503,
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -403,8 +403,8 @@ describe('workspace & share direct grant HTTP contracts', () => {
       ready: true,
       status: 'degraded',
       database: 'ok',
-      share: 'unavailable',
-      workspace: 'disabled',
+      babylon: 'unavailable',
+      aigis: 'disabled',
     });
 
     const dbDown = await fetchSiteReadiness();
@@ -412,11 +412,11 @@ describe('workspace & share direct grant HTTP contracts', () => {
       ready: false,
       status: 'degraded',
       database: 'unavailable',
-      share: 'ok',
-      workspace: 'ok',
+      babylon: 'ok',
+      aigis: 'ok',
     });
 
-    expect(isShareUnavailableError(new ApiError(503, 'Share down', { code: 'share_unavailable' }))).toBe(true);
+    expect(isBabylonUnavailableError(new ApiError(503, 'Babylon down', { code: 'babylon_unavailable' }))).toBe(true);
     expect(isStageExpiredError(new ApiError(409, 'Stage expired', { code: 'stage_expired' }))).toBe(true);
   });
 });

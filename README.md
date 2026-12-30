@@ -31,7 +31,7 @@ Inside `nix develop`:
 # Once, to create the local administrator account
 just dev-bootstrap
 
-# Build and start core, workspace, share server, and dev auth proxy
+# Build and start core, Aigis, Babylon, and dev auth proxy
 just dev
 ```
 

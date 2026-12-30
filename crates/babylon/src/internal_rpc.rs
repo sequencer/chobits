@@ -178,7 +178,7 @@ async fn share_int_fetch_peer(
         .fetch_from_peer(
             SharePeerFetchReq {
                 source_site: req.source_site,
-                peer_share_origin: req.peer_share_origin,
+                peer_babylon_origin: req.peer_babylon_origin,
                 peer_trust_domain: req.peer_trust_domain,
                 thread: req.thread,
                 operation_id: req.operation_id,

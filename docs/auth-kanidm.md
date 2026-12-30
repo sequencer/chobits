@@ -127,14 +127,14 @@ in
       # Direct grants authorize these requests at Aigis and Babylon.
       @workspace path_regexp ^/fed/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
       handle @workspace {
-        reverse_proxy 127.0.0.1:${toString config.services.chobits.workspace.ingressPort} {
+        reverse_proxy 127.0.0.1:${toString config.services.chobits.aigis.ingressPort} {
           header_up -Cookie
           flush_interval -1
         }
       }
       @blobs path /fed/v1/blobs /fed/v1/blobs/*
       handle @blobs {
-        reverse_proxy 127.0.0.1:${toString config.services.chobits.share.ingressPort} {
+        reverse_proxy 127.0.0.1:${toString config.services.chobits.babylon.ingressPort} {
           header_up -Cookie
           flush_interval -1
         }
@@ -163,8 +163,8 @@ in
   services.chobits = {
     enable = true;
     siteId = "team-a.example.com";
-    workspace.publicOrigin = "https://${domain}";
-    share.publicOrigin = "https://${domain}";
+    aigis.publicOrigin = "https://${domain}";
+    babylon.publicOrigin = "https://${domain}";
     workerTokenFile = "/run/secrets/chobits-worker-token";
   };
 }

@@ -76,8 +76,8 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   plugins = "${inputs.chobits}/preview-plugins";
 in {
-  services.chobits.workspace.ingressPort = 8790;
-  services.chobits.workspace.publicOrigin = "https://studio.example.org";
+  services.chobits.aigis.ingressPort = 8790;
+  services.chobits.aigis.publicOrigin = "https://studio.example.org";
   services.chobits.preview = {
     enable = true;
     studioOrigin = "https://studio.example.org";
@@ -97,7 +97,7 @@ in {
 }
 ```
 
-For other installations, merge this example into `site.workspace` in the
+For other installations, merge this example into `site.aigis` in the
 shared JSON configuration. Set `site.internal.core_listen_addr` to
 `127.0.0.1:18790` to free port 8790 for workspace, as in the
 [NixOS layout](configuration/README.md#choose-a-listener).

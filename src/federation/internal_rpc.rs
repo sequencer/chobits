@@ -31,7 +31,7 @@ pub fn core_internal_routes(engine: FederationEngine, allowed_domains: Vec<Strin
     let auth_cfg = InternalAuthConfig {
         site_id: engine.site_id().to_owned(),
         allowed_domains,
-        allowed_services: vec!["share", "workspace"],
+        allowed_services: vec!["babylon", "aigis"],
     };
     Router::new()
         .route("/internal/v1/ready", get(core_internal_ready))
@@ -111,7 +111,7 @@ async fn core_cb_verify_grant(
     Json(req): Json<VerifyGrantRequest>,
 ) -> FedResult<Json<VerifiedGrant>> {
     let _permit = acquire_callback_permit(&engine).await?;
-    require_caller(&caller, &["share", "workspace"])?;
+    require_caller(&caller, &["babylon", "aigis"])?;
     if req.service != caller.0 {
         return Err(FedError::Forbidden(format!(
             "Caller '{}' cannot verify grant for service '{}'",
@@ -133,7 +133,7 @@ async fn core_cb_commit_blob_stage(
     Json(req): Json<CommitBlobStageRequest>,
 ) -> FedResult<Json<Value>> {
     let _permit = acquire_callback_permit(&engine).await?;
-    require_caller(&caller, &["share", "workspace"])?;
+    require_caller(&caller, &["babylon", "aigis"])?;
     let manifest = tokio::time::timeout(
         INTERNAL_CALLBACK_TIMEOUT,
         commit_blob_stage_callback(&engine, req),
@@ -149,7 +149,7 @@ async fn core_cb_peer_blob_auth(
     Json(req): Json<PeerBlobAuthReq>,
 ) -> FedResult<Json<PeerBlobAuthResp>> {
     let _permit = acquire_callback_permit(&engine).await?;
-    require_caller(&caller, &["share"])?;
+    require_caller(&caller, &["babylon"])?;
     let sha = req.sha256.trim().to_ascii_lowercase();
     let authorized = tokio::time::timeout(INTERNAL_CALLBACK_TIMEOUT, async {
         let paired = engine
@@ -200,7 +200,7 @@ async fn core_cb_preview_access(
     Json(req): Json<PreviewAccessReq>,
 ) -> FedResult<Json<PreviewAccessResp>> {
     let _permit = acquire_callback_permit(&engine).await?;
-    require_caller(&caller, &["workspace"])?;
+    require_caller(&caller, &["aigis"])?;
     let allowed = tokio::time::timeout(
         INTERNAL_CALLBACK_TIMEOUT,
         engine.check_preview_access_from_db(
@@ -230,7 +230,7 @@ async fn core_cb_preview_ticket_consume(
     Json(req): Json<PreviewTicketConsumeReq>,
 ) -> FedResult<Json<PreviewTicketConsumeResp>> {
     let _permit = acquire_callback_permit(&engine).await?;
-    require_caller(&caller, &["workspace"])?;
+    require_caller(&caller, &["aigis"])?;
     let allowed = tokio::time::timeout(
         INTERNAL_CALLBACK_TIMEOUT,
         engine.check_preview_access_from_db(
@@ -280,10 +280,10 @@ impl HttpShareClient {
             "Share internal endpoint must be loopback (got {addr})"
         );
         let probe_client =
-            mtls.build_client_for_service(site_id, "share", INTERNAL_PROBE_TIMEOUT)?;
+            mtls.build_client_for_service(site_id, "babylon", INTERNAL_PROBE_TIMEOUT)?;
         let rpc_client =
-            mtls.build_client_for_service(site_id, "share", Duration::from_secs(60))?;
-        let tls_cfg = mtls.build_tls_client_config_for_service(site_id, "share")?;
+            mtls.build_client_for_service(site_id, "babylon", Duration::from_secs(60))?;
+        let tls_cfg = mtls.build_tls_client_config_for_service(site_id, "babylon")?;
         Ok(Self {
             addr,
             base_url: format!("https://{addr}"),
@@ -301,18 +301,18 @@ impl HttpShareClient {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| FedError::share_unavailable("Share RPC semaphore closed"))?;
+            .map_err(|_| FedError::babylon_unavailable("Share RPC semaphore closed"))?;
         let resp = self
             .rpc_client
             .get(format!("{}/internal/v1/blobs/inventory", self.base_url))
             .send()
             .await
-            .map_err(|e| FedError::share_unavailable(format!("Share inventory RPC failed: {e}")))?;
+            .map_err(|e| FedError::babylon_unavailable(format!("Share inventory RPC failed: {e}")))?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::share_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::babylon_unavailable).await);
         }
         resp.json().await.map_err(|e| {
-            FedError::share_unavailable(format!("Invalid share inventory response: {e}"))
+            FedError::babylon_unavailable(format!("Invalid share inventory response: {e}"))
         })
     }
 }
@@ -352,7 +352,7 @@ impl ShareService for HttpShareClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::share_unavailable("Share RPC semaphore closed"))?;
+                .map_err(|_| FedError::babylon_unavailable("Share RPC semaphore closed"))?;
             let mut headers = vec![(
                 header::HeaderName::from_static("x-chobits-max-bytes"),
                 req.max_bytes.to_string(),
@@ -377,18 +377,18 @@ impl ShareService for HttpShareClient {
                 headers,
                 req.chunks,
                 Duration::from_secs(300),
-                FedError::share_unavailable,
+                FedError::babylon_unavailable,
             )
             .await?;
             if !status.is_success() {
                 return Err(parse_raw_error_response(
                     status,
                     &bytes,
-                    FedError::share_unavailable,
+                    FedError::babylon_unavailable,
                 ));
             }
             serde_json::from_slice(&bytes).map_err(|e| {
-                FedError::share_unavailable(format!("Invalid share ingest response: {e}"))
+                FedError::babylon_unavailable(format!("Invalid share ingest response: {e}"))
             })
         })
     }
@@ -423,7 +423,7 @@ impl ShareService for HttpShareClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::share_unavailable("Share RPC semaphore closed"))?;
+                .map_err(|_| FedError::babylon_unavailable("Share RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .get(format!(
@@ -433,13 +433,13 @@ impl ShareService for HttpShareClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::share_unavailable(format!("Share exists RPC failed: {e}"))
+                    FedError::babylon_unavailable(format!("Share exists RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::share_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::babylon_unavailable).await);
             }
             let body: Value = resp.json().await.map_err(|e| {
-                FedError::share_unavailable(format!("Invalid exists response: {e}"))
+                FedError::babylon_unavailable(format!("Invalid exists response: {e}"))
             })?;
             Ok(body.get("exists").and_then(Value::as_bool).unwrap_or(false))
         })
@@ -457,15 +457,15 @@ impl ShareService for HttpShareClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::share_unavailable("Share RPC semaphore closed"))?;
+                .map_err(|_| FedError::babylon_unavailable("Share RPC semaphore closed"))?;
             let mut resp = self
                 .rpc_client
                 .get(format!("{}/internal/v1/blobs/{sha256}", self.base_url))
                 .send()
                 .await
-                .map_err(|e| FedError::share_unavailable(format!("Share get RPC failed: {e}")))?;
+                .map_err(|e| FedError::babylon_unavailable(format!("Share get RPC failed: {e}")))?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::share_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::babylon_unavailable).await);
             }
             let size_bytes = resp
                 .headers()
@@ -518,10 +518,10 @@ impl ShareService for HttpShareClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::share_unavailable("Share RPC semaphore closed"))?;
+                .map_err(|_| FedError::babylon_unavailable("Share RPC semaphore closed"))?;
             let wire = InternalPeerFetchWireReq {
                 source_site: req.source_site,
-                peer_share_origin: req.peer_share_origin,
+                peer_babylon_origin: req.peer_babylon_origin,
                 peer_trust_domain: req.peer_trust_domain,
                 thread: req.thread,
                 operation_id: req.operation_id,
@@ -537,13 +537,13 @@ impl ShareService for HttpShareClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::share_unavailable(format!("Share fetch-peer RPC failed: {e}"))
+                    FedError::babylon_unavailable(format!("Share fetch-peer RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::share_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::babylon_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::share_unavailable(format!("Invalid fetch-peer response: {e}"))
+                FedError::babylon_unavailable(format!("Invalid fetch-peer response: {e}"))
             })
         })
     }
@@ -569,17 +569,17 @@ impl ShareService for HttpShareClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::share_unavailable("Share RPC semaphore closed"))?;
+                .map_err(|_| FedError::babylon_unavailable("Share RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .delete(format!("{}/internal/v1/blobs/{sha256}", self.base_url))
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::share_unavailable(format!("Share delete RPC failed: {e}"))
+                    FedError::babylon_unavailable(format!("Share delete RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::share_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::babylon_unavailable).await);
             }
             Ok(())
         })
@@ -626,12 +626,12 @@ impl HttpWorkspaceClient {
             "Workspace internal endpoint must be loopback (got {addr})"
         );
         let probe_client =
-            mtls.build_client_for_service(site_id, "workspace", INTERNAL_PROBE_TIMEOUT)?;
+            mtls.build_client_for_service(site_id, "aigis", INTERNAL_PROBE_TIMEOUT)?;
         let rpc_client =
-            mtls.build_client_for_service(site_id, "workspace", INTERNAL_RPC_TIMEOUT)?;
+            mtls.build_client_for_service(site_id, "aigis", INTERNAL_RPC_TIMEOUT)?;
         let checkout_client =
-            mtls.build_client_for_service(site_id, "workspace", INTERNAL_CHECKOUT_TIMEOUT)?;
-        let tls_cfg = mtls.build_tls_client_config_for_service(site_id, "workspace")?;
+            mtls.build_client_for_service(site_id, "aigis", INTERNAL_CHECKOUT_TIMEOUT)?;
+        let tls_cfg = mtls.build_tls_client_config_for_service(site_id, "aigis")?;
         Ok(Self {
             addr,
             base_url: format!("https://{addr}"),
@@ -650,20 +650,20 @@ impl HttpWorkspaceClient {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+            .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
         let resp = self
             .rpc_client
             .get(format!("{}/internal/v1/previews/catalog", self.base_url))
             .send()
             .await
             .map_err(|e| {
-                FedError::workspace_unavailable(format!("Workspace preview catalog failed: {e}"))
+                FedError::aigis_unavailable(format!("Workspace preview catalog failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
         }
         resp.json().await.map_err(|e| {
-            FedError::workspace_unavailable(format!("Invalid preview catalog response: {e}"))
+            FedError::aigis_unavailable(format!("Invalid preview catalog response: {e}"))
         })
     }
 
@@ -678,7 +678,7 @@ impl HttpWorkspaceClient {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+            .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
         let resp = self
             .rpc_client
             .post(format!("{}/internal/v1/previews/instances", self.base_url))
@@ -689,13 +689,13 @@ impl HttpWorkspaceClient {
             .send()
             .await
             .map_err(|e| {
-                FedError::workspace_unavailable(format!("Workspace preview list failed: {e}"))
+                FedError::aigis_unavailable(format!("Workspace preview list failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
         }
         resp.json().await.map_err(|e| {
-            FedError::workspace_unavailable(format!("Invalid preview list response: {e}"))
+            FedError::aigis_unavailable(format!("Invalid preview list response: {e}"))
         })
     }
 
@@ -706,7 +706,7 @@ impl HttpWorkspaceClient {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+            .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
         let resp = self
             .checkout_client
             .post(format!("{}/internal/v1/previews/start", self.base_url))
@@ -714,13 +714,13 @@ impl HttpWorkspaceClient {
             .send()
             .await
             .map_err(|e| {
-                FedError::workspace_unavailable(format!("Workspace preview start failed: {e}"))
+                FedError::aigis_unavailable(format!("Workspace preview start failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
         }
         resp.json().await.map_err(|e| {
-            FedError::workspace_unavailable(format!("Invalid preview start response: {e}"))
+            FedError::aigis_unavailable(format!("Invalid preview start response: {e}"))
         })
     }
 
@@ -731,7 +731,7 @@ impl HttpWorkspaceClient {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+            .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
         let resp = self
             .rpc_client
             .post(format!("{}/internal/v1/previews/stop", self.base_url))
@@ -739,13 +739,13 @@ impl HttpWorkspaceClient {
             .send()
             .await
             .map_err(|e| {
-                FedError::workspace_unavailable(format!("Workspace preview stop failed: {e}"))
+                FedError::aigis_unavailable(format!("Workspace preview stop failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
         }
         resp.json().await.map_err(|e| {
-            FedError::workspace_unavailable(format!("Invalid preview stop response: {e}"))
+            FedError::aigis_unavailable(format!("Invalid preview stop response: {e}"))
         })
     }
 
@@ -765,7 +765,7 @@ impl HttpWorkspaceClient {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+            .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
         let resp = self
             .rpc_client
             .post(format!("{}/internal/v1/previews/ticket", self.base_url))
@@ -773,13 +773,13 @@ impl HttpWorkspaceClient {
             .send()
             .await
             .map_err(|e| {
-                FedError::workspace_unavailable(format!("Workspace preview ticket failed: {e}"))
+                FedError::aigis_unavailable(format!("Workspace preview ticket failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
         }
         resp.json().await.map_err(|e| {
-            FedError::workspace_unavailable(format!("Invalid preview ticket response: {e}"))
+            FedError::aigis_unavailable(format!("Invalid preview ticket response: {e}"))
         })
     }
 }
@@ -820,7 +820,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .checkout_client
                 .post(format!("{}/internal/v1/workspaces/prepare", self.base_url))
@@ -831,13 +831,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace prepare RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace prepare RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid prepare response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid prepare response: {e}"))
             })
         })
     }
@@ -855,7 +855,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .post(format!("{}/internal/v1/workspaces/publish", self.base_url))
@@ -867,13 +867,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace publish RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace publish RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid publish response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid publish response: {e}"))
             })
         })
     }
@@ -889,7 +889,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .post(format!("{}/internal/v1/workspaces/inspect", self.base_url))
@@ -897,13 +897,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace inspect RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace inspect RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             let out: InternalInspectResp = resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid inspect response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid inspect response: {e}"))
             })?;
             Ok(out.identity)
         })
@@ -921,7 +921,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .checkout_client
                 .post(format!("{}/internal/v1/repositories/probe", self.base_url))
@@ -932,13 +932,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace probe RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace probe RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid probe response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid probe response: {e}"))
             })
         })
     }
@@ -951,7 +951,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .get(format!(
@@ -961,13 +961,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace list_tree RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace list_tree RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid list_tree response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid list_tree response: {e}"))
             })
         })
     }
@@ -980,7 +980,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .get(format!(
@@ -990,13 +990,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace list_paths RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace list_paths RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid list_paths response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid list_paths response: {e}"))
             })
         })
     }
@@ -1013,7 +1013,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .get(format!(
@@ -1024,13 +1024,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace read_text RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace read_text RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid read_text response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid read_text response: {e}"))
             })
         })
     }
@@ -1047,7 +1047,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let mut resp = self
                 .rpc_client
                 .get(format!(
@@ -1058,12 +1058,12 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!(
+                    FedError::aigis_unavailable(format!(
                         "Workspace read_binary RPC failed: {e}"
                     ))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             let size_bytes = resp
                 .headers()
@@ -1125,7 +1125,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let mut url = reqwest::Url::parse(&format!(
                 "https://127.0.0.1/internal/v1/workspaces/{workspace_id}/binary"
             ))
@@ -1159,18 +1159,18 @@ impl WorkspaceService for HttpWorkspaceClient {
                 headers,
                 chunks,
                 Duration::from_secs(300),
-                FedError::workspace_unavailable,
+                FedError::aigis_unavailable,
             )
             .await?;
             if !status.is_success() {
                 return Err(parse_raw_error_response(
                     status,
                     &bytes,
-                    FedError::workspace_unavailable,
+                    FedError::aigis_unavailable,
                 ));
             }
             serde_json::from_slice(&bytes).map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid create_binary response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid create_binary response: {e}"))
             })
         })
     }
@@ -1187,7 +1187,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .post(format!(
@@ -1198,10 +1198,10 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace folder RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace folder RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             Ok(())
         })
@@ -1220,7 +1220,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .post(format!(
@@ -1231,10 +1231,10 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace rename RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace rename RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             Ok(())
         })
@@ -1252,7 +1252,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .post(format!(
@@ -1263,10 +1263,10 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace delete RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace delete RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             Ok(())
         })
@@ -1280,7 +1280,7 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| FedError::workspace_unavailable("Workspace RPC semaphore closed"))?;
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
             let resp = self
                 .rpc_client
                 .get(format!(
@@ -1290,13 +1290,13 @@ impl WorkspaceService for HttpWorkspaceClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::workspace_unavailable(format!("Workspace git_status RPC failed: {e}"))
+                    FedError::aigis_unavailable(format!("Workspace git_status RPC failed: {e}"))
                 })?;
             if !resp.status().is_success() {
-                return Err(decode_remote_error(resp, FedError::workspace_unavailable).await);
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
             }
             resp.json().await.map_err(|e| {
-                FedError::workspace_unavailable(format!("Invalid git_status response: {e}"))
+                FedError::aigis_unavailable(format!("Invalid git_status response: {e}"))
             })
         })
     }

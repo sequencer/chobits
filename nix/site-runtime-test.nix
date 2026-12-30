@@ -36,7 +36,6 @@ pkgs.testers.runNixOSTest {
       networking.hostName = lib.mkForce "site";
 
       environment.systemPackages = [
-        pkgs.acl
         pkgs.curl
         pkgs.jq
       ];
@@ -98,17 +97,12 @@ pkgs.testers.runNixOSTest {
     site.succeed("chobits status --json | jq -e '.healthy'")
     assert site.succeed("id -u chobits").strip() == "974"
     assert site.succeed("id -g chobits").strip() == "974"
-    assert site.succeed("id -u chobits-share").strip() == "975"
-    assert site.succeed("id -g chobits-share").strip() == "975"
-    assert site.succeed("id -u chobits-workspace").strip() == "976"
-    assert site.succeed("id -g chobits-workspace").strip() == "976"
-    assert site.succeed("id -u chobits-worker").strip() == "977"
-    assert site.succeed("id -g chobits-worker").strip() == "977"
-    assert site.succeed("getent group chobits-worktree | cut -d: -f3").strip() == "978"
-    assert "chobits-worktree" in site.succeed("id -Gn chobits-workspace").split()
-    assert "chobits-worktree" in site.succeed("id -Gn chobits-worker").split()
-    assert "chobits-worktree" not in site.succeed("id -Gn chobits").split()
-    assert "chobits-worktree" not in site.succeed("id -Gn chobits-share").split()
+    assert site.succeed("id -u babylon").strip() == "975"
+    assert site.succeed("id -g babylon").strip() == "975"
+    assert site.succeed("id -u aigis").strip() == "976"
+    assert site.succeed("id -g aigis").strip() == "976"
+    site.fail("getent group chobits-worktree")
+    assert site.succeed("stat -c '%a %U:%G' /var/lib/chobits/workspaces").strip() == "700 aigis:aigis"
 
     # Verify zero Requires/BindsTo coupling between core and companion services.
     core_deps = site.succeed("systemctl show -p Requires -p BindsTo chobits.service")
@@ -137,85 +131,79 @@ pkgs.testers.runNixOSTest {
     ws_env = site.succeed("systemctl show -p Environment --value aigis.service")
     assert "git-minimal" in ws_env and "openssh" in ws_env, ws_env
 
-    # Verify /etc/chobits/config.json includes site.share, site.workspace, and site.internal.
+    # Verify /etc/chobits/config.json includes site.babylon, site.aigis, and site.internal.
     site.succeed(
         "jq -e '"
         ".site.auth_gateway.listen_addr == \"127.0.0.1:8789\" and "
         ".site.worker_api.listen_addr == \"127.0.0.1:8787\" and "
-        ".site.share.listen_addr == \"127.0.0.1:8791\" and "
-        ".site.share.internal_listen_addr == \"127.0.0.1:18791\" and "
-        ".site.workspace.listen_addr == \"127.0.0.1:8790\" and "
-        ".site.workspace.internal_listen_addr == \"127.0.0.1:18792\" and "
+        ".site.babylon.listen_addr == \"127.0.0.1:8791\" and "
+        ".site.babylon.internal_listen_addr == \"127.0.0.1:18791\" and "
+        ".site.aigis.listen_addr == \"127.0.0.1:8790\" and "
+        ".site.aigis.internal_listen_addr == \"127.0.0.1:18792\" and "
         ".site.internal.core_listen_addr == \"127.0.0.1:18790\""
         "' " + native
     )
     assert proxy_status() == "200"
 
-    # 2. Readiness reports database, share, and workspace independently without taking core down.
+    # 2. Readiness reports database, babylon, and aigis independently without taking core down.
     site.wait_until_succeeds(
-        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
         timeout=30,
     )
     site.succeed("systemctl stop babylon.service")
     site.wait_until_succeeds(
-        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .share == \"unavailable\" and .workspace == \"ok\"'",
+        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .babylon == \"unavailable\" and .aigis == \"ok\"'",
         timeout=20,
     )
     site.succeed("systemctl is-active chobits.service")
     site.succeed("systemctl start babylon.service")
     site.wait_for_unit("babylon.service")
     site.wait_until_succeeds(
-        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"ready\" and .share == \"ok\"'",
+        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"ready\" and .babylon == \"ok\"'",
         timeout=20,
     )
 
-    # 3. Dedicated chobits-worker isolation (even with --fs-isolate off) and persistent workspace access.
+    # 3. Unified aigis account isolation (even with --fs-isolate off) and persistent workspace access.
     test_ws = "/var/lib/chobits/workspaces/11111111-2222-4333-8444-555555555555"
-    site.succeed(
-        f"install -d -m 2770 -o chobits-workspace -g chobits-worktree {test_ws} && "
-        f"setfacl -d -m u::rwx,g::rwx,o::--- {test_ws}"
-    )
+    site.succeed(f"install -d -m 0700 -o aigis -g aigis {test_ws}")
     site.succeed("systemctl stop aigis.service")
     site.wait_until_succeeds(
-        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"unavailable\"'",
+        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"unavailable\"'",
         timeout=20,
     )
-    # Worker retains read/write access inside a known workspace UUID while Aigis is stopped.
+    # Worker (running as aigis) retains read/write access inside a known workspace UUID while aigis.service is stopped.
     site.succeed(
-        f"runuser -u chobits-worker -- sh -c 'echo ok > {test_ws}/worker-edit.txt && test \"$(cat {test_ws}/worker-edit.txt)\" = ok'"
+        f"runuser -u aigis -- sh -c 'echo ok > {test_ws}/worker-edit.txt && test \"$(cat {test_ws}/worker-edit.txt)\" = ok'"
     )
-    # Worker cannot list /var/lib/chobits or /var/lib/chobits/workspaces, nor access site.db, blobs, or keys.
+    # aigis cannot list /var/lib/chobits or access site.db, blobs, babylon state, or any internal mTLS private key on disk.
     for denied_cmd in [
         "ls /var/lib/chobits",
-        "ls /var/lib/chobits/workspaces",
         "test -r /var/lib/chobits/site.db",
         "test -w /var/lib/chobits/site.db",
         "ls /var/lib/chobits/blobs",
         "test -r /var/lib/chobits/credentials/site-ml-dsa-44.key",
         "test -r /var/lib/chobits/credentials/internal-mtls/core/key.pem",
-        "test -r /var/lib/chobits/credentials/internal-mtls/share/key.pem",
-        "test -r /var/lib/chobits/credentials/internal-mtls/workspace/key.pem",
-        "ls /var/lib/chobits-workspace",
-        "ls /var/lib/chobits-share",
+        "test -r /var/lib/chobits/credentials/internal-mtls/babylon/key.pem",
+        "test -r /var/lib/chobits/credentials/internal-mtls/aigis/key.pem",
+        "ls /var/lib/babylon",
     ]:
-        site.fail(f"runuser -u chobits-worker -- sh -c {quote(denied_cmd)}")
+        site.fail(f"runuser -u aigis -- sh -c {quote(denied_cmd)}")
 
-    # Cross-service boundary checks between core, share, and workspace.
+    # Cross-service boundary checks between chobits (core), babylon, and aigis.
     site.fail("runuser -u chobits -- ls /var/lib/chobits/blobs")
     site.fail("runuser -u chobits -- ls /var/lib/chobits/workspaces")
-    site.fail("runuser -u chobits -- test -r /var/lib/chobits/credentials/internal-mtls/share/key.pem")
-    site.fail("runuser -u chobits-share -- test -r /var/lib/chobits/site.db")
-    site.fail("runuser -u chobits-share -- ls /var/lib/chobits/workspaces")
-    site.fail("runuser -u chobits-share -- test -r /var/lib/chobits/credentials/internal-mtls/core/key.pem")
-    site.fail("runuser -u chobits-workspace -- test -r /var/lib/chobits/site.db")
-    site.fail("runuser -u chobits-workspace -- ls /var/lib/chobits/blobs")
-    site.fail("runuser -u chobits-workspace -- test -r /var/lib/chobits/credentials/internal-mtls/core/key.pem")
+    site.fail("runuser -u chobits -- test -r /var/lib/chobits/credentials/internal-mtls/babylon/key.pem")
+    site.fail("runuser -u chobits -- test -r /var/lib/chobits/credentials/internal-mtls/aigis/key.pem")
+    site.fail("runuser -u babylon -- test -r /var/lib/chobits/site.db")
+    site.fail("runuser -u babylon -- ls /var/lib/chobits/workspaces")
+    site.fail("runuser -u babylon -- test -r /var/lib/chobits/credentials/internal-mtls/core/key.pem")
+    site.fail("runuser -u babylon -- test -r /var/lib/chobits/credentials/internal-mtls/aigis/key.pem")
 
     site.succeed(f"rm -rf {test_ws}")
     site.succeed("systemctl start aigis.service")
     site.wait_for_unit("aigis.service")
     site.wait_until_succeeds(
-        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"ready\" and .workspace == \"ok\"'",
+        f"curl -fsS {worker_ready} | jq -e '.ready == true and .status == \"ready\" and .aigis == \"ok\"'",
         timeout=20,
     )
 
@@ -246,10 +234,10 @@ pkgs.testers.runNixOSTest {
     assert claim_status("wrong-token") == "401"
     assert claim_status("dummy-worker") == "204"
 
-    # 5. Worker module bundles default harnesses, uses chobits-worker account, and allows harnessPackages override.
+    # 5. Worker module bundles default harnesses, uses unified aigis account, and allows harnessPackages override.
     assert site.succeed("codex").strip() == "host-override-codex"
     assert site.succeed("omp").strip() == "bundled-default-omp"
-    assert site.succeed("systemctl show -p User --value chobits-worker@codex.service").strip() == "chobits-worker"
+    assert site.succeed("systemctl show -p User --value chobits-worker@codex.service").strip() == "aigis"
     worker_env = site.succeed("systemctl show -p Environment --value chobits-worker@codex.service")
     assert "${overrideDummyCodex}/bin:${testWorkerBundle}/bin:" in worker_env, worker_env
     assert "CHOBITS_STATE_DIR=/var/lib/chobits-worker" in worker_env, worker_env
@@ -263,11 +251,11 @@ pkgs.testers.runNixOSTest {
                 "listen_addr": "127.0.0.1:8789",
                 "trusted_ips": ["10.233.1.1"],
             },
-            "share": {
+            "babylon": {
                 "listen_addr": "127.0.0.1:8791",
                 "internal_listen_addr": "127.0.0.1:18791",
             },
-            "workspace": {
+            "aigis": {
                 "listen_addr": "127.0.0.1:8790",
                 "internal_listen_addr": "127.0.0.1:18792",
             },
@@ -302,11 +290,11 @@ pkgs.testers.runNixOSTest {
         "site": {
             "id": "runtime.example.com",
             "worker_api": {"listen_addr": "127.0.0.1:18877"},
-            "share": {
+            "babylon": {
                 "listen_addr": "127.0.0.1:8791",
                 "internal_listen_addr": "127.0.0.1:18791",
             },
-            "workspace": {
+            "aigis": {
                 "listen_addr": "127.0.0.1:8790",
                 "internal_listen_addr": "127.0.0.1:18792",
             },

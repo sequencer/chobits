@@ -65,25 +65,25 @@ export const STORE_MESSAGES = definePairs({
   actionErrorFallback: ['无法保存更改，已同步最新状态。', 'Could not save changes; synced latest state.'],
   workspaceVersionChanged: ['{path} 的文件版本已更改。你的编辑已保留，请检查后重试。', 'The file version of {path} has changed. Your edits are retained. Review them before retrying.'],
   workspaceUnavailableError: [
-    '工作区服务暂时不可用，普通文本协作不受影响。你的草稿和文件选择已保留，请稍后重试。',
-    'Workspace service is temporarily unavailable. Text collaboration continues normally; your draft and file selection are preserved—please retry later.',
+    '工作区服务 (Aigis) 暂时不可用，普通文本协作不受影响。你的草稿和文件选择已保留，请稍后重试。',
+    'Aigis workspace service is temporarily unavailable. Text collaboration continues normally; your draft and file selection are preserved—please retry later.',
   ],
   workspaceDisabledError: [
-    '当前站点已禁用工作区服务，文本协作和附件分享仍可正常使用。',
-    'Workspace service is disabled on this site. Text collaboration and attachments remain available.',
+    '当前站点已禁用工作区服务 (Aigis)，文本协作和附件分享仍可正常使用。',
+    'Aigis workspace service is disabled on this site. Text collaboration and attachments remain available.',
   ],
   shareUnavailableError: [
-    '文件分享服务 (Share Server) 暂时不可用，普通文本发帖不受影响。你的草稿和文件选择已保留，请稍后重试。',
-    'Share Server is temporarily unavailable. Ordinary text posts still work; your draft and file selection are preserved—please retry later.',
+    '附件存储服务 (Babylon) 暂时不可用，普通文本发帖不受影响。你的草稿和文件选择已保留，请稍后重试。',
+    'Babylon storage service is temporarily unavailable. Ordinary text posts still work; your draft and file selection are preserved—please retry later.',
   ],
   stageExpiredError: [
     '暂存的附件已超过 24 小时并失效。草稿内容已保留，请移除并重新附加文件后再发送。',
     'A staged attachment expired after 24 hours. Your draft is preserved—remove and re-attach the file before sending.',
   ],
-  serviceDegradedWorkspace: ['工作区服务不可用', 'Workspace unavailable'],
-  serviceDegradedShare: ['分享服务不可用', 'Share unavailable'],
-  serviceDegradedBoth: ['工作区与分享服务不可用', 'Workspace & Share unavailable'],
-  serviceDisabledWorkspace: ['工作区已禁用', 'Workspace disabled'],
+  serviceDegradedWorkspace: ['Aigis 不可用', 'Aigis unavailable'],
+  serviceDegradedShare: ['Babylon 不可用', 'Babylon unavailable'],
+  serviceDegradedBoth: ['Aigis 与 Babylon 不可用', 'Aigis & Babylon unavailable'],
+  serviceDisabledWorkspace: ['Aigis 已禁用', 'Aigis disabled'],
   retryUploadBtn: ['重试上传', 'Retry upload'],
 });
 

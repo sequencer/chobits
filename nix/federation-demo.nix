@@ -38,15 +38,15 @@ EOF
         -CAcreateserial -out "$out/$site.pem" -extfile ext
 
       openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-        -subj "/CN=$site-share" -keyout "$out/$site-share.key" -out request
+        -subj "/CN=$site-babylon" -keyout "$out/$site-babylon.key" -out request
       cat > ext <<EOF
 basicConstraints=critical,CA:FALSE
-subjectAltName=URI:spiffe://demo.test/site/$site/share
+subjectAltName=URI:spiffe://demo.test/site/$site/babylon
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth,clientAuth
 EOF
       openssl x509 -req -in request -days 3650 -CA "$out/ca.pem" -CAkey ca.key \
-        -CAcreateserial -out "$out/$site-share.pem" -extfile ext
+        -CAcreateserial -out "$out/$site-babylon.pem" -extfile ext
     done
   '';
 
@@ -360,14 +360,14 @@ EOF
       siteEndpoint = "https://${hostName}:8788";
       peerListenAddress = "0.0.0.0";
       openPeerFirewall = true;
-      share = {
+      babylon = {
         peerListenAddress = "0.0.0.0";
         peerPort = 8793;
         openPeerFirewall = true;
         peerOrigin = "https://${hostName}:8793";
         extraEnvironment = {
-          CHOBITS_TLS_CERT = "${testCerts}/${siteId}-share.pem";
-          CHOBITS_TLS_KEY = "${testCerts}/${siteId}-share.key";
+          CHOBITS_TLS_CERT = "${testCerts}/${siteId}-babylon.pem";
+          CHOBITS_TLS_KEY = "${testCerts}/${siteId}-babylon.key";
           CHOBITS_TLS_BUNDLE = "${testCerts}/ca.pem";
           CHOBITS_SPIFFE_TRUST_DOMAINS = "demo.test";
         };
@@ -684,12 +684,12 @@ pkgs.testers.runNixOSTest {
         node.wait_for_file("/run/chobits/proxy/http.sock")
         node.wait_for_file("/run/chobits/admin.sock")
         node.wait_until_succeeds(
-            "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+            "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
             timeout=30,
         )
-        # Verify co-located workers run under dedicated chobits-worker without site DB or blob access.
-        node.fail("runuser -u chobits-worker -- test -r /var/lib/chobits/site.db")
-        node.fail("runuser -u chobits-worker -- ls /var/lib/chobits/blobs")
+        # Verify co-located workers run under unified aigis account without site DB or blob access.
+        node.fail("runuser -u aigis -- test -r /var/lib/chobits/site.db")
+        node.fail("runuser -u aigis -- ls /var/lib/chobits/blobs")
 
     def account(node, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"name": name, "displayName": name})
@@ -773,7 +773,7 @@ pkgs.testers.runNixOSTest {
         path = "/fed/v1/blobs"
         query = {"name": name}
         _, grant = api(node, "POST", "/fed/v1/studio/grants", {
-            "service": "share", "method": "POST", "path": path, "query": query,
+            "service": "babylon", "method": "POST", "path": path, "query": query,
             "threadId": thread_id, "intent": {"media_type": media_type,
                 "size_bytes": len(data_bytes), "sha256": hashlib.sha256(data_bytes).hexdigest()},
         })
@@ -781,7 +781,7 @@ pkgs.testers.runNixOSTest {
             "curl", "-fsS", "-X", "POST",
             "-H", "Authorization: Bearer " + grant["grant"],
             "-H", f"Content-Type: {media_type}", "--data-binary", "@-",
-            grant["shareOrigin"] + path + "?" + urlencode(query),
+            grant["babylonOrigin"] + path + "?" + urlencode(query),
         ]
         py = (
             f"import base64, subprocess, sys; "
@@ -868,14 +868,14 @@ pkgs.testers.runNixOSTest {
     home_posts = thread_posts(siteB, t1["id"])
     assert [shared_post(p, observer) for p in observed] == [shared_post(p, admin_b) for p in home_posts]
 
-    # The uploader site (core and Share Server) is offline. The home must serve the actual bytes including binary data.
+    # The uploader site (core and Babylon) is offline. The home must serve the actual bytes including binary data.
     siteA.succeed("systemctl stop chobits.service babylon.service")
     path = f"/fed/v1/blobs/{digest}"
     _, download = api(siteB, "POST", "/fed/v1/studio/grants", {
-        "service": "share", "method": "GET", "path": path, "query": {}, "threadId": t1["id"],
+        "service": "babylon", "method": "GET", "path": path, "query": {}, "threadId": t1["id"],
     })
     siteB.succeed(shlex.join(["curl", "-fsS", "-H", "Authorization: Bearer " + download["grant"],
-                             download["shareOrigin"] + path, "-o", "/tmp/download"]))
+                             download["babylonOrigin"] + path, "-o", "/tmp/download"]))
     assert siteB.succeed("sha256sum /tmp/download").split()[0] == digest
     siteA.succeed("systemctl start chobits.service babylon.service")
     siteA.wait_for_unit("chobits.service")
@@ -1055,7 +1055,7 @@ pkgs.testers.runNixOSTest {
     siteC.wait_for_file("/run/chobits/proxy/http.sock")
     siteC.wait_for_file("/run/chobits/admin.sock")
     siteC.wait_until_succeeds(
-        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
         timeout=30,
     )
     account(siteC, "carol")

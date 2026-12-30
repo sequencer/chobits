@@ -312,8 +312,8 @@ class LiveSite:
                 status == 200
                 and isinstance(payload, dict)
                 and bool(payload.get("ready"))
-                and payload.get("share") == "ok"
-                and payload.get("workspace") in ("ok", "disabled")
+                and payload.get("babylon") == "ok"
+                and payload.get("aigis") in ("ok", "disabled")
             )
 
         self.wait_for(f"{self.site_id} separated services ready", _services_ready, timeout=15.0)
@@ -528,7 +528,7 @@ class LiveSite:
     ) -> dict[str, Any]:
         sha256 = hashlib.sha256(data).hexdigest()
         grant_resp = self.request_studio_grant(
-            "share",
+            "babylon",
             "POST",
             "/fed/v1/blobs",
             query={"name": name},
@@ -543,7 +543,7 @@ class LiveSite:
         )
         grant = str(grant_resp["grant"])
         origin = str(
-            grant_resp.get("shareOrigin")
+            grant_resp.get("babylonOrigin")
             or grant_resp.get("origin")
             or self.share_origin
         )
@@ -573,7 +573,7 @@ class LiveSite:
         sha256 = hashlib.sha256(data).hexdigest()
         grant_resp = self.request_agent_grant(
             agent_token,
-            "share",
+            "babylon",
             "POST",
             "/fed/v1/blobs",
             query={"name": name},
@@ -584,7 +584,7 @@ class LiveSite:
             },
         )
         grant = str(grant_resp["grant"])
-        origin = str(grant_resp.get("shareOrigin") or grant_resp.get("origin"))
+        origin = str(grant_resp.get("babylonOrigin") or grant_resp.get("origin"))
         encoded_name = urllib.parse.quote(name, safe="")
         status, raw = self.share_raw_api(
             "POST",
@@ -607,13 +607,13 @@ class LiveSite:
     ) -> tuple[int, bytes]:
         grant_resp = self.request_agent_grant(
             agent_token,
-            "share",
+            "babylon",
             "GET",
             f"/fed/v1/blobs/{sha256}",
             query={},
         )
         grant = str(grant_resp["grant"])
-        origin = str(grant_resp.get("shareOrigin") or grant_resp.get("origin"))
+        origin = str(grant_resp.get("babylonOrigin") or grant_resp.get("origin"))
         return self.share_raw_api(
             "GET",
             f"/fed/v1/blobs/{sha256}",
@@ -843,12 +843,12 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
             "internal": {
                 "core_listen_addr": f"127.0.0.1:{core_internal_port}",
             },
-            "share": {
+            "babylon": {
                 "internal_listen_addr": f"127.0.0.1:{share_internal_port}",
                 "listen_addr": f"127.0.0.1:{share_ingress_port}",
                 "public_origin": share_origin,
             },
-            "workspace": {
+            "aigis": {
                 "enabled": True,
                 "internal_listen_addr": f"127.0.0.1:{workspace_internal_port}",
                 "listen_addr": f"127.0.0.1:{workspace_ingress_port}",

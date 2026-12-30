@@ -2,8 +2,8 @@
 use crate::types::SiteFeatures;
 use anyhow::{Context, Result};
 use chobits_config::{
-    AuthGatewayConfig, InternalMtlsConfig, McpServerConfig, ShareServiceConfig,
-    WorkspaceServiceConfig, deserialize_nullable,
+    AigisServiceConfig, AuthGatewayConfig, BabylonServiceConfig, InternalMtlsConfig,
+    McpServerConfig, deserialize_nullable,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -81,12 +81,12 @@ pub(crate) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) require_spiffe_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) share: Option<ShareServiceConfig>,
+    pub(crate) babylon: Option<BabylonServiceConfig>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_nullable"
     )]
-    pub(crate) workspace: Option<Option<WorkspaceServiceConfig>>,
+    pub(crate) aigis: Option<Option<AigisServiceConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) internal: Option<InternalMtlsConfig>,
 }
@@ -110,8 +110,8 @@ impl SiteOptions {
             && self.harness_permission_limits.is_empty()
             && self.storage.is_empty()
             && self.require_spiffe_peers.is_none()
-            && self.share.is_none()
-            && self.workspace.is_none()
+            && self.babylon.is_none()
+            && self.aigis.is_none()
             && self.internal.is_none()
     }
 }
@@ -584,86 +584,86 @@ impl Settings {
         env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
         env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
-        // Share, Workspace, and Internal mTLS environment overrides.
-        if let Some(v) = env.text("CHOBITS_SHARE_LISTEN_ADDR") {
+        // Babylon, Aigis, and Internal mTLS environment overrides.
+        if let Some(v) = env.text("CHOBITS_BABYLON_LISTEN_ADDR") {
             self.site
-                .share
+                .babylon
                 .get_or_insert_with(Default::default)
                 .listen_addr = Some(v);
         }
-        if let Some(v) = env.text("CHOBITS_SHARE_PUBLIC_ORIGIN") {
+        if let Some(v) = env.text("CHOBITS_BABYLON_PUBLIC_ORIGIN") {
             self.site
-                .share
+                .babylon
                 .get_or_insert_with(Default::default)
                 .public_origin = Some(v);
         }
-        if let Some(v) = env.text("CHOBITS_SHARE_PEER_LISTEN_ADDR") {
+        if let Some(v) = env.text("CHOBITS_BABYLON_PEER_LISTEN_ADDR") {
             self.site
-                .share
+                .babylon
                 .get_or_insert_with(Default::default)
                 .peer_listen_addr = Some(v);
         }
-        if let Some(v) = env.text("CHOBITS_SHARE_PEER_ORIGIN") {
+        if let Some(v) = env.text("CHOBITS_BABYLON_PEER_ORIGIN") {
             self.site
-                .share
+                .babylon
                 .get_or_insert_with(Default::default)
                 .peer_origin = Some(v);
         }
-        if let Some(v) = env.text("CHOBITS_SHARE_INTERNAL_LISTEN_ADDR") {
+        if let Some(v) = env.text("CHOBITS_BABYLON_INTERNAL_LISTEN_ADDR") {
             self.site
-                .share
+                .babylon
                 .get_or_insert_with(Default::default)
                 .internal_listen_addr = Some(v);
         }
-        let mut ws_enabled_override = None;
-        env.flag("CHOBITS_WORKSPACE_ENABLED", &mut ws_enabled_override)?;
-        if let Some(enabled) = ws_enabled_override {
+        let mut aigis_enabled_override = None;
+        env.flag("CHOBITS_AIGIS_ENABLED", &mut aigis_enabled_override)?;
+        if let Some(enabled) = aigis_enabled_override {
             if !enabled {
-                self.site.workspace = Some(None);
+                self.site.aigis = Some(None);
             } else {
-                let ws = self
+                let aigis = self
                     .site
-                    .workspace
+                    .aigis
                     .get_or_insert_with(|| Some(Default::default()))
                     .get_or_insert_with(Default::default);
-                ws.enabled = Some(true);
+                aigis.enabled = Some(true);
             }
         }
-        if let Some(v) = env.text("CHOBITS_WORKSPACE_LISTEN_ADDR") {
-            let ws = self
+        if let Some(v) = env.text("CHOBITS_AIGIS_LISTEN_ADDR") {
+            let aigis = self
                 .site
-                .workspace
+                .aigis
                 .get_or_insert_with(|| Some(Default::default()))
                 .get_or_insert_with(Default::default);
-            ws.listen_addr = Some(v);
+            aigis.listen_addr = Some(v);
         }
-        if let Some(v) = env.text("CHOBITS_WORKSPACE_PUBLIC_ORIGIN") {
-            let ws = self
+        if let Some(v) = env.text("CHOBITS_AIGIS_PUBLIC_ORIGIN") {
+            let aigis = self
                 .site
-                .workspace
+                .aigis
                 .get_or_insert_with(|| Some(Default::default()))
                 .get_or_insert_with(Default::default);
-            ws.public_origin = Some(v);
+            aigis.public_origin = Some(v);
         }
-        if let Some(v) = env.text("CHOBITS_WORKSPACE_INTERNAL_LISTEN_ADDR") {
-            let ws = self
+        if let Some(v) = env.text("CHOBITS_AIGIS_INTERNAL_LISTEN_ADDR") {
+            let aigis = self
                 .site
-                .workspace
+                .aigis
                 .get_or_insert_with(|| Some(Default::default()))
                 .get_or_insert_with(Default::default);
-            ws.internal_listen_addr = Some(v);
+            aigis.internal_listen_addr = Some(v);
         }
         if let Some(v) = env.text("CHOBITS_STUDIO_ORIGIN") {
             self.site
-                .share
+                .babylon
                 .get_or_insert_with(Default::default)
                 .studio_origin = Some(v.clone());
-            if let Some(ws) = self
+            if let Some(aigis) = self
                 .site
-                .workspace
+                .aigis
                 .get_or_insert_with(|| Some(Default::default()))
             {
-                ws.studio_origin = Some(v);
+                aigis.studio_origin = Some(v);
             }
         }
         if let Some(v) = env.text("CHOBITS_INTERNAL_CORE_LISTEN_ADDR") {

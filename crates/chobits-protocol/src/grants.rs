@@ -27,9 +27,9 @@ pub struct GrantResponse {
     pub expires_at: String,
     pub origin: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_origin: Option<String>,
+    pub aigis_origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_origin: Option<String>,
+    pub babylon_origin: Option<String>,
 }
 
 /// Internal callback request sent by Workspace or Share Server to Core (`POST /internal/v1/callbacks/verify-grant`).

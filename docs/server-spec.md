@@ -208,7 +208,7 @@ cannot reset the deadline and completed decisions keep their status.
 3. Pin the trust domain, UUID, and key to the site ID. Reject mismatches
    with 409. An authenticated repeat with the identical tuple may refresh
    the endpoint and features. Sites that accept peer artifact fetches advertise
-   an optional `features.share_origin` HTTPS origin validated under the same
+   an optional `features.babylon_origin` HTTPS origin validated under the same
    endpoint restrictions and persisted in `peer_sites.features`.
 
 On the admin socket, `POST /admin/v1/peers/pair` starts a request.
@@ -1009,12 +1009,12 @@ recovery repeats. An ordinary delete never triggers inheritance.
 
 Persist a unique random UUIDv4 as `workspace_id` for each locally materialized
 ThreadRef. All workers on that site use `<workspaces_dir>/<workspace_id>`.
-In multi-account deployments, `<workspaces_dir>` is `0710` owned by the
-workspace account and shared worktree group (`chobits-workspace:chobits-worktree`),
-each published `<workspace_id>` directory is `2770` with default POSIX ACLs
-(`d:u::rwx,d:g::rwx,d:o::---`) for that group, and private staging stays `0700`
-outside worker traversal (single-account development setups may use `0700`;
-Linux hosts may alternatively use `0700` trees with an idmapped worker mount).
+In multi-account NixOS deployments, `aigis.service` and co-located
+`chobits-worker@` instances share the `aigis` Unix account (`UID/GID 976`):
+`<workspaces_dir>` and each published `<workspace_id>` directory are `0700`
+owned by `aigis:aigis` (with `UMask=0077`), while `chobits` (`974`) and
+`babylon` (`975`) have no access to workspaces, and Bubblewrap (`--fs-isolate`)
+masks `/var/lib/aigis` and `/var/lib/chobits/credentials` from worker harnesses.
 Only the local server allocates the ID. The same remote thread ID
 at another home cannot collide. Inviting someone creates no filesystem mount.
 Initialize on first authorized local use from an empty scratchpad or a clean
@@ -1126,7 +1126,7 @@ List binary and large files with metadata even when the text editor cannot
 open them. Offer a direct workspace download using the authorized file GET with
 `Accept: application/octet-stream` (or the streaming form-`POST` download grant
 in [§7.2](#share-server-access)). Serve it as a download.
-Use a separate workspace upload limit (`site.workspace.max_upload_bytes`,
+Use a separate workspace upload limit (`site.aigis.max_upload_bytes`,
 default 512 MiB) for raw writes. The text limit applies only to the JSON
 viewing response. The artifact limit applies only to
 [thread attachments](#72-sharing-artifacts).
@@ -1253,8 +1253,8 @@ selection, download and extraction.
 - **Agents.** Show the [attachment metadata and CLI commands](worker-spec.md#46-portable-work-products).
   Keep service credentials and endpoint selection in the worker bridge.
 - **HTTP clients and streaming browser downloads.** After obtaining a
-  [grant](#direct-studio-requests), send `POST {shareOrigin}/fed/v1/blobs` with
-  raw bytes to stage a copy or `GET {shareOrigin}/fed/v1/blobs/{sha256}` to
+  [grant](#direct-studio-requests), send `POST {babylonOrigin}/fed/v1/blobs` with
+  raw bytes to stage a copy or `GET {babylonOrigin}/fed/v1/blobs/{sha256}` to
   download one. Include the display basename as the `name` query parameter on
   the upload and in its grant request. Download grants may carry optional
   `intent.name` and `intent.media_type` from the committed manifest so
@@ -1264,8 +1264,8 @@ selection, download and extraction.
   large browser downloads (up to 512 MiB) without buffering the full response
   in JavaScript memory or placing credentials in URLs, Studio may submit a
   single-use, 30-second grant in a form `POST` body to
-  `POST {shareOrigin}/fed/v1/blobs/{sha256}/download` (or
-  `POST {workspaceOrigin}/fed/v1/threads/{id}/files/{path}/download` for raw
+  `POST {babylonOrigin}/fed/v1/blobs/{sha256}/download` (or
+  `POST {aigisOrigin}/fed/v1/threads/{id}/files/{path}/download` for raw
   workspace files), returning a streamed attachment download. Use HTTPS for
   public origins. Plain HTTP is limited to explicit loopback development
   deployments. Never embed a credential in a URL.
@@ -1294,19 +1294,21 @@ It cannot proxy other services, parse posts, resolve workspace paths or
 decide membership. Workspace and the Share Server never communicate with each
 other directly. Give each caller only the operations it needs.
 
-Workspace and workers access the trees directly. Core and the Share Server
-cannot. Only the Share Server opens its backend or staging area. Never share
+Aigis and workers access the trees directly. Core and Babylon
+cannot. Only Babylon opens its backend or staging area. Never share
 descriptors, staging paths or backend URLs. Use distinct OS identities for
-core (`chobits`), the Share Server (`chobits-share`), workspace
-(`chobits-workspace`) and workers (`chobits-worker`), with a shared worktree
-group (`chobits-worktree`) containing only `chobits-workspace` and
-`chobits-worker` (or an optional Linux idmapped mount). Give workers a
-persistent view of the same trees at the same absolute root across service
-restarts. Only workspace can create, remove or replace UUID directories. Keep
-private checkout and upload staging (`0700`, `chobits-workspace` only) outside
-worker traversal. Deny harness access to the database, backend, service keys
-and temporary Git credentials even without `--fs-isolate`. See
-[deployment](deployment-and-ci.md#share-server-and-workspace-rollout).
+core (`chobits`, `974`), Babylon (`babylon`, `975`), and Aigis + co-located
+workers (`aigis`, `976`). `<workspaces_dir>` and each published `<workspace_id>`
+directory are `0700 aigis:aigis`, giving workers a persistent view of the same
+trees at the same absolute root across service restarts without shared groups
+or POSIX ACLs. Keep internal mTLS private keys under
+`<state_dir>/credentials/internal-mtls/` owned by `root:root` (`0700` dir,
+`0600` key) and injected exclusively via systemd `LoadCredential` into each
+service's private mount namespace (`PrivateTmp=true`). Deny harness access to
+the database, blob backend, and site/service keys even without `--fs-isolate`,
+and mask `/var/lib/aigis` and `/var/lib/chobits/credentials` when `--fs-isolate`
+is enabled. See
+[deployment](deployment-and-ci.md#babylon-and-aigis-rollout).
 
 #### Transport and routing
 
@@ -1317,12 +1319,13 @@ defaults. Core always uses service clients. It never falls back to local
 storage or workspace execution. Use HTTP over mutually authenticated TLS
 on separate loopback TCP listeners for internal calls. With SPIFFE enabled,
 verify exact service identities `spiffe://<trust_domain>/site/<site_id>`
-(core), `spiffe://<trust_domain>/site/<site_id>/share` (Share Server), and
-`spiffe://<trust_domain>/site/<site_id>/workspace` (workspace). On local or
+(core), `spiffe://<trust_domain>/site/<site_id>/babylon` (Babylon), and
+`spiffe://<trust_domain>/site/<site_id>/aigis` (Aigis). On local or
 non-SPIRE deployments, provision a local internal CA and per-service leaf
-certificates (`core`, `share`, `workspace`) under
-`<state_dir>/credentials/internal-mtls/` readable only by each service's OS
-account (mode `0600` or systemd `LoadCredential`). Allow only the caller and
+certificates (`core`, `babylon`, `aigis`) under
+`<state_dir>/credentials/internal-mtls/` owned by `root:root` (`0600` key)
+and delivered to each service via systemd `LoadCredential` (or `0600` per-user
+files in single-user development setups). Allow only the caller and
 operations below. Reject incompatible versions, untrusted service identities
 and redirects. Never expose internal routes through ingress. Bound deadlines,
 body sizes and concurrency separately for each dependency. Reserve separate
@@ -1352,10 +1355,10 @@ where authentication ends and which process carries each body.
 | Traffic | Request path |
 |---|---|
 | Studio control and preview lifecycle | The authenticated Studio gateway calls core. Core authorizes and coordinates workspace preparation and preview operations. |
-| Studio Files actions, reads and Git status | Studio calls `workspaceOrigin` directly with a core grant. Workspace checks the grant before opening the tree. |
-| Studio composer attachments and artifact downloads | Studio streams directly to or from `shareOrigin` with a core grant. |
-| Agent artifacts | The worker bridge obtains a grant from core and streams directly to or from the Share Server. |
-| Peer blob GET | The receiving Share Server pulls bytes directly from the source Share Server. The two cores authorize their own sides of the transfer. |
+| Studio Files actions, reads and Git status | Studio calls `aigisOrigin` directly with a core grant. Aigis checks the grant before opening the tree. |
+| Studio composer attachments and artifact downloads | Studio streams directly to or from `babylonOrigin` with a core grant. |
+| Agent artifacts | The worker bridge obtains a grant from core and streams directly to or from Babylon. |
+| Peer blob GET | The receiving Babylon pulls bytes directly from the source Babylon. The two cores authorize their own sides of the transfer. |
 
 #### Direct artifact transfers
 
@@ -1365,16 +1368,16 @@ and keep external credentials out of internal requests.
 
 - **Worker.** The bridge calls `POST /fed/v1/agent/grants` on worker TCP with
   its attempt token. Use the [Studio grant schema](#direct-studio-requests)
-  restricted to `share` and derive the thread from the attempt. Omit
+  restricted to `babylon` and derive the thread from the attempt. Omit
   `threadId`. Bind the grant to the live attempt and return the configured
-  `shareOrigin` with the grant. The bridge uses only the grant on the
-  Share Server blob route. Reject expired, cancelled or fenced attempts on use.
-- **Peer.** Advertise each site's optional HTTPS Share Server origin via
-  `site.share.peer_origin` (`features.share_origin` in signed pairing and
+  `babylonOrigin` with the grant. The bridge uses only the grant on the
+  Babylon blob route. Reject expired, cancelled or fenced attempts on use.
+- **Peer.** Advertise each site's optional HTTPS Babylon origin via
+  `site.babylon.peer_origin` (`features.babylon_origin` in signed pairing and
   authenticated refreshes, validated under the [peer endpoint restrictions](#23-pairing-and-discovery)).
-  On the Share Server peer listener require mutual TLS with the pinned trust
+  On the Babylon peer listener require mutual TLS with the pinned trust
   domain and one transfer identity
-  `spiffe://<trust_domain>/site/<site_id>/share` per side. Check the site
+  `spiffe://<trust_domain>/site/<site_id>/babylon` per side. Check the site
   against the current pairing. The transfer identity cannot authenticate
   peer control routes. Keep site signing keys in core.
 - **Fetch.** For missing bytes the receiving core authorizes the source site,
@@ -1394,12 +1397,12 @@ and keep external credentials out of internal requests.
 Configure each ingress independently of its [public origin](#share-server-access).
 Bind TCP to loopback by default. Explicit non-loopback ingress must leave
 internal listeners on loopback. Keep OAuth cookies host-only on Studio.
-Bootstrap returns `workspaceOrigin` (null when disabled) and `shareOrigin`.
-Operators may either route `workspaceOrigin` and `shareOrigin` on the same
+Bootstrap returns `aigisOrigin` (null when disabled) and `babylonOrigin`.
+Operators may either route `aigisOrigin` and `babylonOrigin` on the same
 origin as Studio by path at the reverse proxy (forwarding `/fed/v1/blobs*` to
-the Share Server and `/fed/v1/threads/*/files*`, `/fed/v1/threads/*/folders`,
+Babylon and `/fed/v1/threads/*/files*`, `/fed/v1/threads/*/folders`,
 `/fed/v1/threads/*/files-rename`, `/fed/v1/threads/*/git/status` directly to
-workspace, bypassing core and eliminating CORS preflights) or expose dedicated
+Aigis, bypassing core and eliminating CORS preflights) or expose dedicated
 origins. Direct transfers always bypass the Studio listener on core.
 
 Before a direct request, Studio sends the intended operation to the core
@@ -1408,7 +1411,7 @@ with an authenticated `POST /fed/v1/studio/grants`. For example, to create
 
 ```json
 {
-  "service": "workspace",
+  "service": "aigis",
   "method": "PUT",
   "path": "/fed/v1/threads/th-42/files/uploads/sample.txt",
   "query": {},
@@ -1421,13 +1424,13 @@ with an authenticated `POST /fed/v1/studio/grants`. For example, to create
 }
 ```
 
-Send the bytes to `workspaceOrigin` only. The digest checks the write and
+Send the bytes to `aigisOrigin` only. The digest checks the write and
 confers no artifact rights. A separate request to download an already
 published artifact uses the following form.
 
 ```json
 {
-  "service": "share",
+  "service": "babylon",
   "method": "GET",
   "path": "/fed/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "query": {},
@@ -1435,7 +1438,7 @@ published artifact uses the following form.
 }
 ```
 
-- Require `service` (`workspace` or `share`), HTTP method, route path,
+- Require `service` (`aigis` or `babylon`), HTTP method, route path,
   query object of string values and local thread ID. Permit null `threadId`
   only for a human's private upload before thread creation. Reject conflicting
   thread IDs and paths outside the selected service's route allowlist.
@@ -1472,7 +1475,7 @@ published artifact uses the following form.
 - Use `Authorization: Bearer <grant>` (or the single-use form-`POST` download
   body in [§7.2](#share-server-access)) only at the selected origin. Keep
   grant secrets out of URLs, logs, persistent state and child environments.
-  When `workspaceOrigin` or `shareOrigin` differs from Studio's origin, allow
+  When `aigisOrigin` or `babylonOrigin` differs from Studio's origin, allow
   CORS and preflight only for the exact Studio origin, supported methods and
   required headers (`Authorization`, `Content-Type`, `If-None-Match`,
   `Accept`), and expose `ETag`, `Content-Disposition`, and `Content-Length`.
@@ -1843,7 +1846,7 @@ Only core and workers read the worker token.
 | **Config** | `--config` / `CHOBITS_CONFIG_FILE` | `$XDG_CONFIG_HOME/chobits/config.json` | `/etc/chobits/config.json` | Non-secret site/worker JSON configuration (`deny_unknown_fields`). |
 | **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `paths.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with private `blobs/.staging/` when `site.blobs.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
 | **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/chobits/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`). |
-| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `paths.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `2770` + default POSIX ACLs for `chobits-worktree`, or `0700` single-user). |
+| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `paths.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Site-local thread working trees (`<workspaces_dir>/<workspace_id>`, `0700 aigis:aigis` on NixOS or `0700` single-user). |
 | **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `paths.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_AUTH_GATEWAY_SOCKET` / `site.auth_gateway.socket_path`). |
 
 - **System vs. user path rule:** Dot-prefixed XDG paths (`.config`, `.local`) are strictly for regular non-system user homes (or explicit `XDG_*` overrides) and MUST never be placed under system paths (such as `/var/lib`, `/var`, `/run`, `/etc`, `/root`, `/`) or used when running as a system account.
@@ -1892,14 +1895,14 @@ dependency degradation.
 | An enabled service is unavailable | 200 | true | `degraded` |
 | Otherwise | 200 | true | `ready` |
 
-Always include `database`, `share` and `workspace`. Use `ok` or `unavailable`.
-Only an explicitly disabled workspace reports `disabled` and skips probes. Show
+Always include `database`, `babylon` and `aigis`. Use `ok` or `unavailable`.
+Only an explicitly disabled Aigis reports `disabled` and skips probes. Show
 dependency states in Studio and `chobits status --json` without paths or
 credentials. For example, an unreachable object store yields HTTP 200
-with a healthy core and workspace.
+with a healthy core and Aigis.
 
 ```json
-{"ready":true,"status":"degraded","database":"ok","share":"unavailable","workspace":"ok"}
+{"ready":true,"status":"degraded","database":"ok","babylon":"unavailable","aigis":"ok"}
 ```
 
 Allow two seconds for the database probe. Probe each enabled service in
@@ -1940,7 +1943,7 @@ claim timeout if none qualify. After recovery signal waiting pollers to
 retry preparation and wake them again on success. Keep worker preflight.
 
 **503** fails immediately for a known outage. Use the [error envelope](#21-listeners-and-authentication)
-with `share_unavailable` or `workspace_unavailable`, preferring workspace
+with `babylon_unavailable` or `aigis_unavailable`, preferring Aigis
 when both are required and unavailable. Configure ingress to map unreachable
 upstreams accordingly. Abort an already started stream and discard partial
 staging. Preserve authorization errors. Never turn outages into missing
@@ -2018,7 +2021,7 @@ cases both locally and across a peer link.
   artifact records or wakes. Upload to an occupied path and verify 409 preserves
   the existing file. Test lost replies, symlinks, overflow and interruption
   without partial destination files. Verify dropping a device file in Composer
-  reports `share_unavailable` (503) without falling back to the workspace.
+  reports `babylon_unavailable` (503) without falling back to the workspace.
 - Reverse the outage. With workspace offline or disabled, **Files** uploads fail
   without contacting the Share Server, while dropping/attaching a device file in
   Studio Composer (including in an opening post before thread creation) still

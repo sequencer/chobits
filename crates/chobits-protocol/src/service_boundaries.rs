@@ -158,7 +158,7 @@ pub struct ShareIngestStreamReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharePeerFetchReq {
     pub source_site: String,
-    pub peer_share_origin: String,
+    pub peer_babylon_origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_trust_domain: Option<String>,
     pub thread: ThreadRef,
@@ -336,7 +336,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _credentials: Option<GitCredentials>,
     ) -> BoxFuture<'_, FedResult<PrepareWorkspaceOutcome>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -349,7 +349,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _expected_identity: DirIdentity,
     ) -> BoxFuture<'_, FedResult<DirIdentity>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -360,7 +360,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _workspace_id: String,
     ) -> BoxFuture<'_, FedResult<Option<DirIdentity>>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -372,7 +372,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _credentials: Option<GitCredentials>,
     ) -> BoxFuture<'_, FedResult<ProbeRepositoryResp>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -380,7 +380,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
 
     fn list_tree(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<WorkspaceTreeDto>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -388,7 +388,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
 
     fn list_paths(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<Vec<String>>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -400,7 +400,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _rel_path: String,
     ) -> BoxFuture<'_, FedResult<WorkspaceFileDto>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -412,7 +412,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _rel_path: String,
     ) -> BoxFuture<'_, FedResult<WorkspaceBinaryReadStream>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -428,7 +428,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _chunks: mpsc::Receiver<std::result::Result<Bytes, String>>,
     ) -> BoxFuture<'_, FedResult<WorkspaceBinaryCreateResp>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -440,7 +440,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _rel_path: String,
     ) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -453,7 +453,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _to: String,
     ) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -465,7 +465,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
         _paths: Vec<String>,
     ) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -473,7 +473,7 @@ impl WorkspaceService for UnavailableWorkspaceService {
 
     fn git_status(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<WorkspaceGitRepoDto>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is unavailable",
             ))
         })
@@ -503,7 +503,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _credentials: Option<GitCredentials>,
     ) -> BoxFuture<'_, FedResult<PrepareWorkspaceOutcome>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -516,7 +516,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _expected_identity: DirIdentity,
     ) -> BoxFuture<'_, FedResult<DirIdentity>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -527,7 +527,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _workspace_id: String,
     ) -> BoxFuture<'_, FedResult<Option<DirIdentity>>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -539,7 +539,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _credentials: Option<GitCredentials>,
     ) -> BoxFuture<'_, FedResult<ProbeRepositoryResp>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -547,7 +547,7 @@ impl WorkspaceService for DisabledWorkspaceService {
 
     fn list_tree(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<WorkspaceTreeDto>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -555,7 +555,7 @@ impl WorkspaceService for DisabledWorkspaceService {
 
     fn list_paths(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<Vec<String>>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -567,7 +567,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _rel_path: String,
     ) -> BoxFuture<'_, FedResult<WorkspaceFileDto>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -579,7 +579,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _rel_path: String,
     ) -> BoxFuture<'_, FedResult<WorkspaceBinaryReadStream>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -595,7 +595,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _chunks: mpsc::Receiver<std::result::Result<Bytes, String>>,
     ) -> BoxFuture<'_, FedResult<WorkspaceBinaryCreateResp>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -607,7 +607,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _rel_path: String,
     ) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -620,7 +620,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _to: String,
     ) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -632,7 +632,7 @@ impl WorkspaceService for DisabledWorkspaceService {
         _paths: Vec<String>,
     ) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -640,7 +640,7 @@ impl WorkspaceService for DisabledWorkspaceService {
 
     fn git_status(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<WorkspaceGitRepoDto>> {
         Box::pin(async {
-            Err(FedError::workspace_unavailable(
+            Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ))
         })
@@ -664,7 +664,7 @@ impl ShareService for UnavailableShareService {
         &self,
         _req: ShareIngestStreamReq,
     ) -> BoxFuture<'_, FedResult<StoredBlobResult>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn put_verified_bytes(
@@ -672,11 +672,11 @@ impl ShareService for UnavailableShareService {
         _expected_sha256: String,
         _bytes: Vec<u8>,
     ) -> BoxFuture<'_, FedResult<()>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn exists(&self, _sha256: String) -> BoxFuture<'_, FedResult<bool>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn open_stream(
@@ -684,7 +684,7 @@ impl ShareService for UnavailableShareService {
         _sha256: String,
         _expected_size: Option<u64>,
     ) -> BoxFuture<'_, FedResult<ShareObjectStream>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn fetch_from_peer(
@@ -692,15 +692,15 @@ impl ShareService for UnavailableShareService {
         _req: SharePeerFetchReq,
         _local_site_id: String,
     ) -> BoxFuture<'_, FedResult<StoredBlobResult>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn list_complete_digests(&self) -> BoxFuture<'_, FedResult<Vec<String>>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn delete_object(&self, _sha256: String) -> BoxFuture<'_, FedResult<()>> {
-        Box::pin(async { Err(FedError::share_unavailable("Share Server is unavailable")) })
+        Box::pin(async { Err(FedError::babylon_unavailable("Share Server is unavailable")) })
     }
 
     fn cleanup_abandoned_staging(&self) -> BoxFuture<'_, ()> {

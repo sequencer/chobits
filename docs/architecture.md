@@ -90,6 +90,7 @@ federated work. Renaming a private channel does not make it a thread.
 | Mail Gate | Execution Gate |
 | Mailbox cursor | Per-agent thread context cursor |
 | Direct conversation | Thread with explicit membership |
+| `chobits-share`, `chobits-workspace`, `chobits-worktree`, `site.share`, `site.workspace` | `babylon`, `aigis`, unified `aigis` account (`0700`), `site.babylon`, `site.aigis` |
 
 Transport code may use envelopes, outboxes, delivery receipts, and retry
 queues. These records carry protocol operations and never form a separate
@@ -288,8 +289,8 @@ service identities.
 | Binary | Role | Owns |
 |---|---|---|
 | `chobits` | Core | Site database, authorization, publication, federation, scheduling and retention decisions |
-| `aigis` | `workspace` | Mutable working trees, Git, Files operations and preview execution |
-| `babylon` | `share` (Share Server) | Immutable bytes, verification, storage credentials, transfers and physical deletion |
+| `aigis` | `aigis` (workspace & previews) | Mutable working trees, Git, Files operations and preview execution |
+| `babylon` | `babylon` (artifact storage) | Immutable bytes, verification, storage credentials, transfers and physical deletion |
 
 Each binary has its own Rust package. Production dependencies flow from
 the three packages to shared contracts, configuration and transport.

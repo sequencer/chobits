@@ -728,13 +728,13 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
             assert_eq!(ready_json["ready"], true);
             assert_eq!(ready_json["status"], "ready");
             assert_eq!(ready_json["database"], "ok");
-            assert_eq!(ready_json["share"], "ok");
-            assert_eq!(ready_json["workspace"], "ok");
+            assert_eq!(ready_json["babylon"], "ok");
+            assert_eq!(ready_json["aigis"], "ok");
         }
     }
 
     // Break blob storage directory -> /fed/v1/ready must stay HTTP 200 ready:true, status:"degraded"
-    // with database:"ok", share:"unavailable" without taking core down or leaking paths (`server-spec.md` §8.4).
+    // with database:"ok", babylon:"unavailable" without taking core down or leaking paths (`server-spec.md` §8.4).
     std::fs::remove_dir_all(state_dir.join("blobs")).unwrap();
     site.engine.run_coalesced_readiness_probe().await;
     let degraded_resp = client
@@ -749,8 +749,8 @@ async fn operator_health_readiness_and_version_report_status_without_leaking_int
     assert_eq!(degraded_json["ready"], true);
     assert_eq!(degraded_json["status"], "degraded");
     assert_eq!(degraded_json["database"], "ok");
-    assert_eq!(degraded_json["share"], "unavailable");
-    assert_eq!(degraded_json["workspace"], "ok");
+    assert_eq!(degraded_json["babylon"], "unavailable");
+    assert_eq!(degraded_json["aigis"], "ok");
 
     // Mark shutting down -> /fed/v1/ready returns 503 shutting_down.
     site.engine.mark_shutting_down();
@@ -1480,8 +1480,8 @@ async fn headless_site_keeps_worker_and_admin_interfaces_without_studio() {
     let (status, _, body) = raw_http_from_ip("127.0.0.1", worker, "GET", "/readyz", &[], "").await;
     assert_eq!(status, 200);
     let ready: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(ready["share"], "unavailable");
-    assert_eq!(ready["workspace"], "unavailable");
+    assert_eq!(ready["babylon"], "unavailable");
+    assert_eq!(ready["aigis"], "unavailable");
     assert!(!dir.path().join("blobs").exists());
     assert!(!dir.path().join("workspaces").exists());
     let (status, _, _) = raw_http_from_ip(

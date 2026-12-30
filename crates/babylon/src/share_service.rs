@@ -51,7 +51,7 @@ impl TempStageFile {
                 .mode(0o700)
                 .create(staging_root)
                 .map_err(|e| {
-                    FedError::share_unavailable(format!(
+                    FedError::babylon_unavailable(format!(
                         "Failed creating Share Server staging directory: {e}"
                     ))
                 })?;
@@ -59,7 +59,7 @@ impl TempStageFile {
         #[cfg(not(unix))]
         {
             std::fs::create_dir_all(staging_root).map_err(|e| {
-                FedError::share_unavailable(format!(
+                FedError::babylon_unavailable(format!(
                     "Failed creating Share Server staging directory: {e}"
                 ))
             })?;
@@ -76,7 +76,7 @@ impl Drop for TempStageFile {
     }
 }
 
-/// Map backend storage I/O/availability errors to `503 share_unavailable`, preserving
+/// Map backend storage I/O/availability errors to `503 babylon_unavailable`, preserving
 /// validation, authorization, conflict, not-found, and payload-size errors.
 fn map_share_storage_err(err: FedError, blobs: &BlobStore) -> FedError {
     match err {
@@ -90,14 +90,14 @@ fn map_share_storage_err(err: FedError, blobs: &BlobStore) -> FedError {
         | FedError::Gone(_)
         | FedError::Conflict { .. }
         | FedError::PayloadTooLarge(_) => err,
-        FedError::UnavailableWithDetails { .. } if err.is_share_unavailable() => err,
+        FedError::UnavailableWithDetails { .. } if err.is_babylon_unavailable() => err,
         other => {
             let reason = if !blobs.is_fs_root_available() {
                 "Share Server storage root is unavailable".to_owned()
             } else {
                 format!("Share Server storage backend unavailable: {other}")
             };
-            FedError::share_unavailable(reason)
+            FedError::babylon_unavailable(reason)
         }
     }
 }
@@ -120,7 +120,7 @@ impl LocalShareService {
         Self {
             blobs,
             peer_client: Arc::new(|_| {
-                Err(FedError::share_unavailable(
+                Err(FedError::babylon_unavailable(
                     "Peer transfers require a Share Server identity",
                 ))
             }),
@@ -186,14 +186,14 @@ impl ShareService for LocalShareService {
             }
 
             if !self.blobs.is_fs_root_available() {
-                return Err(FedError::share_unavailable(
+                return Err(FedError::babylon_unavailable(
                     "Share Server storage root is unavailable",
                 ));
             }
 
             let stage = TempStageFile::new(self.blobs.staging_root())?;
             let mut file = tokio::fs::File::create(&stage.path).await.map_err(|e| {
-                FedError::share_unavailable(format!("Failed creating Share Server stage file: {e}"))
+                FedError::babylon_unavailable(format!("Failed creating Share Server stage file: {e}"))
             })?;
 
             let mut hasher = Sha256::new();
@@ -201,7 +201,7 @@ impl ShareService for LocalShareService {
 
             while let Some(chunk_res) = req.chunks.recv().await {
                 let chunk = chunk_res.map_err(|e| {
-                    FedError::share_unavailable(format!("Artifact ingest stream interrupted: {e}"))
+                    FedError::babylon_unavailable(format!("Artifact ingest stream interrupted: {e}"))
                 })?;
                 for slice in chunk.chunks(BLOB_STREAM_CHUNK_BYTES) {
                     total_bytes = total_bytes
@@ -215,7 +215,7 @@ impl ShareService for LocalShareService {
                     }
                     hasher.update(slice);
                     file.write_all(slice).await.map_err(|e| {
-                        FedError::share_unavailable(format!(
+                        FedError::babylon_unavailable(format!(
                             "Failed writing Share Server stage file: {e}"
                         ))
                     })?;
@@ -223,7 +223,7 @@ impl ShareService for LocalShareService {
             }
 
             file.flush().await.map_err(|e| {
-                FedError::share_unavailable(format!("Failed flushing Share Server stage file: {e}"))
+                FedError::babylon_unavailable(format!("Failed flushing Share Server stage file: {e}"))
             })?;
             drop(file);
 
@@ -265,7 +265,7 @@ impl ShareService for LocalShareService {
         Box::pin(async move {
             let _writer_guard = ActiveWriterGuard::new(&self.active_writers);
             if !self.blobs.is_fs_root_available() {
-                return Err(FedError::share_unavailable(
+                return Err(FedError::babylon_unavailable(
                     "Share Server storage root is unavailable",
                 ));
             }
@@ -279,7 +279,7 @@ impl ShareService for LocalShareService {
     fn exists(&self, sha256: String) -> BoxFuture<'_, FedResult<bool>> {
         Box::pin(async move {
             if !self.blobs.is_fs_root_available() {
-                return Err(FedError::share_unavailable(
+                return Err(FedError::babylon_unavailable(
                     "Share Server storage root is unavailable",
                 ));
             }
@@ -299,7 +299,7 @@ impl ShareService for LocalShareService {
             let normalized = sha256.trim().to_ascii_lowercase();
             let _ = BlobStore::blob_key(&normalized)?;
             if !self.blobs.is_fs_root_available() {
-                return Err(FedError::share_unavailable(
+                return Err(FedError::babylon_unavailable(
                     "Share Server storage root is unavailable",
                 ));
             }
@@ -341,14 +341,14 @@ impl ShareService for LocalShareService {
                 )));
             }
             if !self.blobs.is_fs_root_available() {
-                return Err(FedError::share_unavailable(
+                return Err(FedError::babylon_unavailable(
                     "Share Server storage root is unavailable",
                 ));
             }
 
-            let origin = req.peer_share_origin.trim_end_matches('/');
+            let origin = req.peer_babylon_origin.trim_end_matches('/');
             if origin.is_empty() {
-                return Err(FedError::share_unavailable(format!(
+                return Err(FedError::babylon_unavailable(format!(
                     "Peer '{}' has empty share origin",
                     req.source_site
                 )));
@@ -372,7 +372,7 @@ impl ShareService for LocalShareService {
                 .send()
                 .await
                 .map_err(|e| {
-                    FedError::share_unavailable(format!("Peer blob fetch from {url} failed: {e}"))
+                    FedError::babylon_unavailable(format!("Peer blob fetch from {url} failed: {e}"))
                 })?;
 
             let status = resp.status();
@@ -390,7 +390,7 @@ impl ShareService for LocalShareService {
                     reqwest::StatusCode::BAD_REQUEST => FedError::BadRequest(msg),
                     reqwest::StatusCode::CONFLICT => FedError::conflict(msg),
                     reqwest::StatusCode::PAYLOAD_TOO_LARGE => FedError::PayloadTooLarge(msg),
-                    _ => FedError::share_unavailable(msg),
+                    _ => FedError::babylon_unavailable(msg),
                 });
             }
 
@@ -436,7 +436,7 @@ impl ShareService for LocalShareService {
     fn delete_object(&self, sha256: String) -> BoxFuture<'_, FedResult<()>> {
         Box::pin(async move {
             if !self.blobs.is_fs_root_available() {
-                return Err(FedError::share_unavailable(
+                return Err(FedError::babylon_unavailable(
                     "Share Server storage root is unavailable",
                 ));
             }
@@ -488,7 +488,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use tokio_stream::wrappers::ReceiverStream;
 
-/// State for the standalone Share Server client ingress (`site.share.listen_addr`).
+/// State for the standalone Babylon client ingress (`site.babylon.listen_addr`).
 #[derive(Clone)]
 pub struct ShareIngressState {
     pub share: Arc<LocalShareService>,
@@ -497,7 +497,7 @@ pub struct ShareIngressState {
     pub cors: StudioCorsConfig,
 }
 
-/// State for the standalone Share Server peer mTLS transfer listener (`site.share.peer_listen_addr`).
+/// State for the standalone Babylon peer mTLS transfer listener (`site.babylon.peer_listen_addr`).
 #[derive(Clone)]
 pub struct SharePeerIngressState {
     pub share: Arc<LocalShareService>,
@@ -572,7 +572,7 @@ async fn share_ingress_upload_blob(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "share".to_owned(),
+            service: "babylon".to_owned(),
             method: "POST".to_owned(),
             path: "/fed/v1/blobs".to_owned(),
             query: query.clone(),
@@ -701,7 +701,7 @@ async fn share_ingress_download_blob(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "share".to_owned(),
+            service: "babylon".to_owned(),
             method: "GET".to_owned(),
             path: format!("/fed/v1/blobs/{sha}"),
             query,
@@ -729,7 +729,7 @@ async fn share_ingress_download_blob_form(
         .core
         .verify_grant(VerifyGrantRequest {
             token: form.grant,
-            service: "share".to_owned(),
+            service: "babylon".to_owned(),
             method: "POST".to_owned(),
             path: format!("/fed/v1/blobs/{sha}/download"),
             query,
@@ -770,12 +770,12 @@ async fn share_peer_download_blob(
 ) -> FedResult<Response> {
     let Some(Extension(PeerSpiffeId(spiffe_id))) = peer_svid else {
         return Err(FedError::Forbidden(
-            "Verified SPIFFE /site/<id>/share mTLS certificate required".into(),
+            "Verified SPIFFE /site/<id>/babylon mTLS certificate required".into(),
         ));
     };
-    let Some(peer_site) = spiffe_id.share_site_id_in(&state.allowed_trust_domains) else {
+    let Some(peer_site) = spiffe_id.babylon_site_id_in(&state.allowed_trust_domains) else {
         return Err(FedError::Forbidden(format!(
-            "SPIFFE identity '{}' is not authorized for Share Server peer transfers (expected /site/<id>/share)",
+            "SPIFFE identity '{}' is not authorized for Babylon peer transfers (expected /site/<id>/babylon)",
             spiffe_id
         )));
     };
@@ -837,13 +837,13 @@ pub struct ServeShareArgs {
     /// Path to JSON config file.
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Client ingress IP:port (overrides `site.share.listen_addr`).
+    /// Client ingress IP:port (overrides `site.babylon.listen_addr`).
     #[arg(long)]
     pub listen: Option<String>,
-    /// Loopback internal mTLS IP:port (overrides `site.share.internal_listen_addr`).
+    /// Loopback internal mTLS IP:port (overrides `site.babylon.internal_listen_addr`).
     #[arg(long)]
     pub internal_listen: Option<String>,
-    /// Optional peer mTLS IP:port (overrides `site.share.peer_listen_addr`).
+    /// Optional peer mTLS IP:port (overrides `site.babylon.peer_listen_addr`).
     #[arg(long)]
     pub peer_listen: Option<String>,
     /// State directory override.
@@ -887,17 +887,17 @@ pub async fn run_share_server(args: ServeShareArgs) -> anyhow::Result<()> {
         None,
         args.site_id.as_deref(),
     );
-    settings.apply_share_overrides(args.listen, args.internal_listen, args.peer_listen);
+    settings.apply_babylon_overrides(args.listen, args.internal_listen, args.peer_listen);
     crate::init_logging(settings.log_filter())?;
-    let site = settings.share_site()?;
+    let site = settings.babylon_site()?;
     let transport = SpiffeTransport::initialize(&settings).await?;
-    if site.share.peer_listen_addr.is_some() && transport.svid.is_none() {
+    if site.babylon.peer_listen_addr.is_some() && transport.svid.is_none() {
         anyhow::bail!(
-            "site.share.peer_listen_addr requires an active SPIFFE X.509-SVID (/site/<id>/share)"
+            "site.babylon.peer_listen_addr requires an active SPIFFE X.509-SVID (/site/<id>/babylon)"
         );
     }
     if args.check {
-        configured_internal_mtls(&site.internal, &site.site_id, "share", &transport)?;
+        configured_internal_mtls(&site.internal, &site.site_id, "babylon", &transport)?;
         println!("Babylon storage for site {} configuration OK", site.site_id);
         return Ok(());
     }
@@ -905,7 +905,7 @@ pub async fn run_share_server(args: ServeShareArgs) -> anyhow::Result<()> {
     let mtls = load_or_provision_internal_mtls(
         &site.internal,
         &site.site_id,
-        "share",
+        "babylon",
         &transport,
         &site.state_dir,
     )?;
@@ -920,16 +920,16 @@ pub async fn run_share_server(args: ServeShareArgs) -> anyhow::Result<()> {
                 .as_ref()
                 .ok_or_else(|| FedError::Forbidden("Missing pinned peer trust domain".into()))?;
             if !domains.contains(domain) {
-                return Err(FedError::Forbidden("Untrusted Share Server domain".into()));
+                return Err(FedError::Forbidden("Untrusted Babylon domain".into()));
             }
             crate::spiffe::build_reqwest_client(
                 &svid,
                 vec![domain.clone()],
-                Some(format!("/site/{}/share", req.source_site)),
+                Some(format!("/site/{}/babylon", req.source_site)),
                 std::time::Duration::from_secs(60),
             )
             .map_err(|e| {
-                FedError::share_unavailable(format!("Building peer share TLS client: {e}"))
+                FedError::babylon_unavailable(format!("Building peer share TLS client: {e}"))
             })
         });
     }
@@ -939,9 +939,10 @@ pub async fn run_share_server(args: ServeShareArgs) -> anyhow::Result<()> {
     let core_cb =
         InternalCoreCallbackClient::new(site.internal.core_listen_addr, &site.site_id, &mtls)?;
 
-    let client_listener = tokio::net::TcpListener::bind(site.share.listen_addr).await?;
-    let internal_listener = tokio::net::TcpListener::bind(site.share.internal_listen_addr).await?;
-    let peer_listener = match site.share.peer_listen_addr {
+    let client_listener = tokio::net::TcpListener::bind(site.babylon.listen_addr).await?;
+    let internal_listener =
+        tokio::net::TcpListener::bind(site.babylon.internal_listen_addr).await?;
+    let peer_listener = match site.babylon.peer_listen_addr {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
     };
@@ -953,12 +954,12 @@ pub async fn run_share_server(args: ServeShareArgs) -> anyhow::Result<()> {
     });
 
     let cors = StudioCorsConfig {
-        studio_origin: site.share.studio_origin.clone(),
+        studio_origin: site.babylon.studio_origin.clone(),
         self_origin: site
-            .share
+            .babylon
             .public_origin
             .clone()
-            .or_else(|| Some(format!("http://{}", site.share.listen_addr))),
+            .or_else(|| Some(format!("http://{}", site.babylon.listen_addr))),
         preview_domain: site.preview_domain.clone(),
     };
 
@@ -1037,9 +1038,9 @@ pub async fn run_share_server(args: ServeShareArgs) -> anyhow::Result<()> {
 
     tracing::info!(
         site = %site.site_id,
-        ingress = %site.share.listen_addr,
-        internal = %site.share.internal_listen_addr,
-        "Share Server ready"
+        ingress = %site.babylon.listen_addr,
+        internal = %site.babylon.internal_listen_addr,
+        "Babylon service ready"
     );
     tokio::try_join!(client_fut, internal_fut, peer_fut)?;
     Ok(())

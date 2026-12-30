@@ -135,7 +135,7 @@ impl BlobStore {
     /// stored under `sha256/<aa>/<bb>/<digest>` (ignoring `.staging`, `.ready`, or partial files).
     pub async fn list_complete_digests(&self) -> FedResult<Vec<String>> {
         if !self.is_fs_root_available() {
-            return Err(FedError::share_unavailable(
+            return Err(FedError::babylon_unavailable(
                 "Blob storage root directory is unavailable",
             ));
         }
@@ -143,7 +143,7 @@ impl BlobStore {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => {
-                return Err(FedError::share_unavailable(format!(
+                return Err(FedError::babylon_unavailable(format!(
                     "Listing blob storage failed: {err}"
                 )));
             }

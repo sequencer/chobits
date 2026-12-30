@@ -1107,7 +1107,7 @@ pub struct SiteFeatures {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_origin: Option<String>,
+    pub babylon_origin: Option<String>,
 }
 
 impl SiteFeatures {
@@ -1124,7 +1124,7 @@ impl SiteFeatures {
                 overrides.harnesses.clone()
             },
             protocol_version: overrides.protocol_version.or(self.protocol_version),
-            share_origin: self.share_origin.clone(),
+            babylon_origin: self.babylon_origin.clone(),
         }
     }
 }
@@ -1418,12 +1418,12 @@ impl FedError {
         }
     }
 
-    pub fn share_unavailable(message: impl Into<String>) -> Self {
-        Self::with_code(503, "share_unavailable", message, None)
+    pub fn babylon_unavailable(message: impl Into<String>) -> Self {
+        Self::with_code(503, "babylon_unavailable", message, None)
     }
 
-    pub fn workspace_unavailable(message: impl Into<String>) -> Self {
-        Self::with_code(503, "workspace_unavailable", message, None)
+    pub fn aigis_unavailable(message: impl Into<String>) -> Self {
+        Self::with_code(503, "aigis_unavailable", message, None)
     }
 
     pub fn error_code(&self) -> Option<&str> {
@@ -1438,12 +1438,12 @@ impl FedError {
         details.and_then(|d| d.get("code")).and_then(Value::as_str)
     }
 
-    pub fn is_share_unavailable(&self) -> bool {
-        self.error_code() == Some("share_unavailable")
+    pub fn is_babylon_unavailable(&self) -> bool {
+        self.error_code() == Some("babylon_unavailable")
     }
 
-    pub fn is_workspace_unavailable(&self) -> bool {
-        self.error_code() == Some("workspace_unavailable")
+    pub fn is_aigis_unavailable(&self) -> bool {
+        self.error_code() == Some("aigis_unavailable")
     }
 
     pub fn with_code(

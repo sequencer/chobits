@@ -167,7 +167,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         )?;
         let budgets = InternalRpcBudgets::default();
         let share_client: Arc<dyn ShareService> = Arc::new(HttpShareClient::new(
-            site.share.internal_listen_addr,
+            site.babylon.internal_listen_addr,
             &site.site_id,
             &mtls,
             budgets.clone(),
@@ -175,9 +175,9 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         let (workspace_client, workspace_rpc): (
             Arc<dyn WorkspaceService>,
             Option<Arc<HttpWorkspaceClient>>,
-        ) = if site.workspace.enabled {
+        ) = if site.aigis.enabled {
             let client = Arc::new(HttpWorkspaceClient::new(
-                site.workspace.internal_listen_addr,
+                site.aigis.internal_listen_addr,
                 &site.site_id,
                 &mtls,
                 budgets,

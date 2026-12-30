@@ -1828,7 +1828,7 @@ impl FederationEngine {
 
         let uuid_str = payload.site_uuid.to_string();
         let nonce_str = payload.pair_nonce.to_string();
-        if let Some(origin) = &payload.features.share_origin {
+        if let Some(origin) = &payload.features.babylon_origin {
             validate_peer_endpoint_url(origin, self.config.allow_loopback_peers)?;
         }
         let features_json = to_json(&payload.features)?;
@@ -2596,7 +2596,7 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         entry: &SiteProfile,
     ) -> FedResult<()> {
-        if let Some(origin) = &entry.features.share_origin {
+        if let Some(origin) = &entry.features.babylon_origin {
             validate_peer_endpoint_url(origin, self.config.allow_loopback_peers)?;
         }
         let features_str = to_json(&entry.features)?;

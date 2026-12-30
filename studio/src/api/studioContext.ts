@@ -155,8 +155,8 @@ export interface StudioApi {
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
-  workspaceOrigin?: string | null;
-  shareOrigin?: string | null;
+  aigisOrigin?: string | null;
+  babylonOrigin?: string | null;
   serviceReadiness: SiteReadinessResponse | null;
   previewsConfigured?: boolean;
   completionModel?: string | null;

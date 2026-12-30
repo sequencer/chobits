@@ -51,8 +51,8 @@ export const Topbar = memo(function Topbar({
     }),
     shallowEqual,
   );
-  const wsUnavailable = serviceReadiness?.workspace === 'unavailable';
-  const shareUnavailable = serviceReadiness?.share === 'unavailable';
+  const wsUnavailable = serviceReadiness?.aigis === 'unavailable';
+  const shareUnavailable = serviceReadiness?.babylon === 'unavailable';
   const degradedLabel =
     wsUnavailable && shareUnavailable
       ? tStore('serviceDegradedBoth')

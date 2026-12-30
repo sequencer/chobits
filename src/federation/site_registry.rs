@@ -47,8 +47,8 @@ pub struct PeerSiteInfo {
 }
 
 impl FederationEngine {
-    /// Read a peer's advertised `features.share_origin` from `peer_sites`, if present.
-    pub async fn peer_share_origin(&self, peer_site_id: &str) -> FedResult<Option<String>> {
+    /// Read a peer's advertised `features.babylon_origin` from `peer_sites`, if present.
+    pub async fn peer_babylon_origin(&self, peer_site_id: &str) -> FedResult<Option<String>> {
         let raw: Option<String> = sqlx::query_scalar(
             "SELECT features FROM peer_sites WHERE site_id = $1 AND remote_site_id = $2",
         )
@@ -63,7 +63,7 @@ impl FederationEngine {
             return Ok(None);
         };
         Ok(val
-            .get("share_origin")
+            .get("babylon_origin")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -113,8 +113,8 @@ impl FederationEngine {
             // Pinned peer: NEVER overwrite endpoint, trust_domain, site_uuid, or public_key_b64.
             // Only authenticated pairing may set or clear a pinned transfer origin.
             let mut features = entry.features.clone();
-            features.share_origin = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT json_extract(features, '$.share_origin') FROM peer_sites
+            features.babylon_origin = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT json_extract(features, '$.babylon_origin') FROM peer_sites
                  WHERE site_id = $1 AND remote_site_id = $2",
             )
             .bind(self.site_id())

@@ -6400,8 +6400,8 @@ impl FederationEngine {
             "isSiteAdmin": is_admin,
             "peeringEnabled": self.config.spiffe_svid.is_some(),
             "previewsConfigured": self.config.previews_configured_hint,
-            "workspaceOrigin": self.effective_workspace_origin(),
-            "shareOrigin": self.effective_share_origin(),
+            "aigisOrigin": self.effective_aigis_origin(),
+            "babylonOrigin": self.effective_babylon_origin(),
             "me": {
                 "address": actor.address.as_canonical(),
                 "name": actor.address.short_name(),

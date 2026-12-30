@@ -676,16 +676,16 @@ export function normalizeSiteReadiness(raw: unknown): SiteReadinessResponse | nu
   if (status !== 'ready' && status !== 'degraded' && status !== 'shutting_down') return null;
   const database = raw.database;
   if (database !== 'ok' && database !== 'unavailable') return null;
-  const share = raw.share;
-  if (share !== 'ok' && share !== 'unavailable') return null;
-  const workspace = raw.workspace;
-  if (workspace !== 'ok' && workspace !== 'unavailable' && workspace !== 'disabled') return null;
+  const babylon = raw.babylon;
+  if (babylon !== 'ok' && babylon !== 'unavailable') return null;
+  const aigis = raw.aigis;
+  if (aigis !== 'ok' && aigis !== 'unavailable' && aigis !== 'disabled') return null;
   return {
     ready: raw.ready,
     status,
     database,
-    share,
-    workspace,
+    babylon,
+    aigis,
   };
 }
 
@@ -711,20 +711,20 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     : Array.isArray(obj.workers)
       ? obj.workers
       : [];
-  const hasWorkspaceOrigin = Object.prototype.hasOwnProperty.call(obj, 'workspaceOrigin');
-  const workspaceOrigin = hasWorkspaceOrigin
-    ? obj.workspaceOrigin === null
+  const hasAigisOrigin = Object.prototype.hasOwnProperty.call(obj, 'aigisOrigin');
+  const aigisOrigin = hasAigisOrigin
+    ? obj.aigisOrigin === null
       ? null
-      : typeof obj.workspaceOrigin === 'string'
-        ? obj.workspaceOrigin.trim().replace(/\/+$/, '')
+      : typeof obj.aigisOrigin === 'string'
+        ? obj.aigisOrigin.trim().replace(/\/+$/, '')
         : undefined
     : undefined;
-  const hasShareOrigin = Object.prototype.hasOwnProperty.call(obj, 'shareOrigin');
-  const shareOrigin = hasShareOrigin
-    ? obj.shareOrigin === null
+  const hasBabylonOrigin = Object.prototype.hasOwnProperty.call(obj, 'babylonOrigin');
+  const babylonOrigin = hasBabylonOrigin
+    ? obj.babylonOrigin === null
       ? null
-      : typeof obj.shareOrigin === 'string'
-        ? obj.shareOrigin.trim().replace(/\/+$/, '')
+      : typeof obj.babylonOrigin === 'string'
+        ? obj.babylonOrigin.trim().replace(/\/+$/, '')
         : undefined
     : undefined;
   const readiness = normalizeSiteReadiness(obj.readiness);
@@ -734,11 +734,11 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     currentSeq,
     ...(obj.previewsConfigured === true ? { previewsConfigured: true } : {}),
     ...(typeof obj.peeringEnabled === 'boolean' ? { peeringEnabled: obj.peeringEnabled } : {}),
-    ...(hasWorkspaceOrigin && (workspaceOrigin === null || typeof workspaceOrigin === 'string')
-      ? { workspaceOrigin }
+    ...(hasAigisOrigin && (aigisOrigin === null || typeof aigisOrigin === 'string')
+      ? { aigisOrigin }
       : {}),
-    ...(hasShareOrigin && (shareOrigin === null || typeof shareOrigin === 'string')
-      ? { shareOrigin }
+    ...(hasBabylonOrigin && (babylonOrigin === null || typeof babylonOrigin === 'string')
+      ? { babylonOrigin }
       : {}),
     ...(readiness ? { readiness } : {}),
     viewer,

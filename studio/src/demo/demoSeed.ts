@@ -292,20 +292,20 @@ export function createInitialDemoWorldState(): DemoWorldState {
 
 export function buildBootstrapForWorld(
   state: DemoWorldState,
-  origins?: { workspaceOrigin?: string | null; shareOrigin?: string | null },
+  origins?: { aigisOrigin?: string | null; babylonOrigin?: string | null },
 ): StudioBootstrapResponse {
   const { viewer } = state;
   const isSiteAdmin = isDemoViewerSiteAdmin(viewer);
   const teams = state.teams.map((tm) => computeTeamForViewer(tm, viewer, isSiteAdmin));
-  const workspaceOrigin = origins && 'workspaceOrigin' in origins ? origins.workspaceOrigin : '';
-  const shareOrigin = origins && 'shareOrigin' in origins ? origins.shareOrigin : '';
+  const aigisOrigin = origins && 'aigisOrigin' in origins ? origins.aigisOrigin : '';
+  const babylonOrigin = origins && 'babylonOrigin' in origins ? origins.babylonOrigin : '';
   return structuredClone({
-    previewsConfigured: workspaceOrigin !== null,
+    previewsConfigured: aigisOrigin !== null,
     bootId: state.bootId,
     currentSeq: state.currentSeq,
     peeringEnabled: state.peeringEnabled,
-    workspaceOrigin,
-    shareOrigin,
+    aigisOrigin,
+    babylonOrigin,
     viewer,
     isSiteAdmin,
     sites: state.sites, identities: state.identities, workerResources: state.workerResources,

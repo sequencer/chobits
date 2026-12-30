@@ -58,7 +58,7 @@ impl Default for InternalRpcBudgets {
     }
 }
 
-/// Verified internal caller service name (`"core"`, `"share"`, or `"workspace"`).
+/// Verified internal caller service name (`"core"`, `"babylon"`, or `"aigis"`).
 #[derive(Debug, Clone)]
 pub struct InternalCallerService(pub String);
 
@@ -310,7 +310,7 @@ pub struct InternalPreviewRevokeReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalPeerFetchWireReq {
     pub source_site: String,
-    pub peer_share_origin: String,
+    pub peer_babylon_origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_trust_domain: Option<String>,
     pub thread: ThreadRef,
@@ -619,7 +619,7 @@ pub struct StudioCorsConfig {
     pub preview_domain: Option<String>,
 }
 
-/// Exact Studio-origin CORS middleware for dedicated `workspaceOrigin` / `shareOrigin` listeners.
+/// Exact Studio-origin CORS middleware for dedicated `aigisOrigin` / `babylonOrigin` listeners.
 /// Rejects browser requests from preview origins and unauthorized cross-origins.
 pub async fn studio_cors_middleware(
     State(cfg): State<StudioCorsConfig>,

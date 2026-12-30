@@ -10,13 +10,13 @@
 //!    zero `Workspace <-> Share Server` communication (retired `files-import` rejected,
 //!    Share Server internal mTLS rejects Workspace client cert), single-use write grant
 //!    consumption & mismatch rejections, and direct Studio/Share upload + download.
-//! 3. Outage & disabled Operation Matrix (Share down, Workspace down, both down preferring
-//!    `workspace_unavailable`, Workspace disabled with `workspaceOrigin: null`).
+//! 3. Outage & disabled Operation Matrix (Babylon down, Aigis down, both down preferring
+//!    `aigis_unavailable`, Aigis disabled with `aigisOrigin: null`).
 //! 4. Unified Workspace + Preview host ingress authority dispatch (`400` malformed/conflicting
 //!    `Host`, ignores `X-Forwarded-Host`, exact workspace host + exact Studio-origin CORS
 //!    rejecting preview/arbitrary origins, `<32-hex>.<preview_domain>` preview dispatch, `404`
 //!    unknown host/instance).
-//! 5. Peer `/site/<id>/share` SPIFFE transfer identity isolation (accepted on Share Server
+//! 5. Peer `/site/<id>/babylon` SPIFFE transfer identity isolation (accepted on Babylon
 //!    peer listener; rejected on Core peer control listener).
 
 use aigis::internal_rpc::{WorkspaceInternalState, workspace_internal_routes};
@@ -175,8 +175,8 @@ async fn spawn_split_site(dir: &std::path::Path, site_id: &str) -> SplitSiteHarn
         .workspaces_dir(Some(workspaces_dir.clone()))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
         .worker_token(Some(WORKER_TOKEN.into()))
-        .share_public_origin(Some(format!("http://{share_ingress_addr}")))
-        .workspace_public_origin(Some(format!("http://{ws_ingress_addr}")))
+        .babylon_public_origin(Some(format!("http://{share_ingress_addr}")))
+        .aigis_public_origin(Some(format!("http://{ws_ingress_addr}")))
         .build();
 
     let engine = FederationEngine::open_with_services(cfg, ws_client, share_client)
@@ -348,7 +348,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .build()
         .unwrap();
 
-    // 1. Readiness reports healthy across database, share, workspace; bootstrap advertises separated origins.
+    // 1. Readiness reports healthy across database, babylon, aigis; bootstrap advertises separated origins.
     let ready: Value = http
         .get(format!("{}/readyz", site.auth_url()))
         .send()
@@ -362,8 +362,8 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(ready["ready"], true);
     assert_eq!(ready["status"], "ready");
     assert_eq!(ready["database"], "ok");
-    assert_eq!(ready["share"], "ok");
-    assert_eq!(ready["workspace"], "ok");
+    assert_eq!(ready["babylon"], "ok");
+    assert_eq!(ready["aigis"], "ok");
 
     let alice = site
         .engine
@@ -383,11 +383,11 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .await
         .unwrap();
     assert_eq!(
-        boot["shareOrigin"].as_str(),
+        boot["babylonOrigin"].as_str(),
         Some(site.share_url().as_str())
     );
     assert_eq!(
-        boot["workspaceOrigin"].as_str(),
+        boot["aigisOrigin"].as_str(),
         Some(site.ws_url().as_str())
     );
 
@@ -435,7 +435,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "workspace",
+            "service": "aigis",
             "method": "PUT",
             "path": format!("/fed/v1/threads/{tid}/files/src/lib.rs"),
             "query": {},
@@ -497,7 +497,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "workspace",
+            "service": "aigis",
             "method": "GET",
             "path": format!("/fed/v1/threads/{tid}/files*"),
             "query": {},
@@ -579,7 +579,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "workspace",
+            "service": "aigis",
             "method": "POST",
             "path": format!("/fed/v1/threads/{tid}/files-import"),
             "query": {},
@@ -609,10 +609,10 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         "retired files-import route must not exist on Workspace"
     );
 
-    // Share Server's internal loopback mTLS listener MUST reject Workspace's client certificate (403)!
+    // Babylon's internal loopback mTLS listener MUST reject Aigis's client certificate (403)!
     let ws_to_share_client = site
         .ws_mtls
-        .build_client_for_service("split-site", "share", std::time::Duration::from_secs(5))
+        .build_client_for_service("split-site", "babylon", std::time::Duration::from_secs(5))
         .unwrap();
     let forbidden_ws_call = ws_to_share_client
         .get(format!("https://{}/internal/v1/ready", site.share_int_addr))
@@ -622,10 +622,10 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(
         forbidden_ws_call.status().as_u16(),
         403,
-        "Workspace and Share Server must never communicate directly"
+        "Aigis and Babylon must never communicate directly"
     );
 
-    // Direct Studio upload to Share Server (`POST /fed/v1/blobs?name=patch.diff`) using a single-use share grant.
+    // Direct Studio upload to Babylon (`POST /fed/v1/blobs?name=patch.diff`) using a single-use Babylon grant.
     let patch_bytes = b"--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
     let patch_sha = sha256_hex(patch_bytes);
     let upload_grant: Value = request_studio_grant(
@@ -633,7 +633,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "share",
+            "service": "babylon",
             "method": "POST",
             "path": "/fed/v1/blobs",
             "query": { "name": "patch.diff" },
@@ -679,13 +679,13 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .unwrap();
     assert!(matches!(upload_replay.status().as_u16(), 401 | 403));
 
-    // Download the staged/published artifact directly from Share Server using a Share read grant.
+    // Download the staged/published artifact directly from Babylon using a Babylon read grant.
     let dl_grant: Value = request_studio_grant(
         &http,
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "share",
+            "service": "babylon",
             "method": "GET",
             "path": format!("/fed/v1/blobs/{patch_sha}"),
             "query": {},
@@ -780,7 +780,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(unknown_host.status().as_u16(), 404);
 
     // 6. Outage Operation Matrix:
-    // 6a. Stop Share Server -> core stays ready:true, status:"degraded", share:"unavailable", workspace:"ok".
+    // 6a. Stop Babylon -> core stays ready:true, status:"degraded", babylon:"unavailable", aigis:"ok".
     site.stop_share().await;
     let deg_share: Value = http
         .get(format!("{}/readyz", site.auth_url()))
@@ -795,16 +795,16 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(deg_share["ready"], true);
     assert_eq!(deg_share["status"], "degraded");
     assert_eq!(deg_share["database"], "ok");
-    assert_eq!(deg_share["share"], "unavailable");
-    assert_eq!(deg_share["workspace"], "ok");
+    assert_eq!(deg_share["babylon"], "unavailable");
+    assert_eq!(deg_share["aigis"], "ok");
 
-    // Share grant fails with 503 `share_unavailable`, while workspace reads STILL work!
+    // Babylon grant fails with 503 `babylon_unavailable`, while workspace reads STILL work!
     let share_grant_down = request_studio_grant(
         &http,
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "share",
+            "service": "babylon",
             "method": "GET",
             "path": format!("/fed/v1/blobs/{file_sha}"),
             "query": {},
@@ -814,7 +814,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     .await;
     assert_eq!(share_grant_down.status().as_u16(), 503);
     let share_down_body: Value = share_grant_down.json().await.unwrap();
-    assert_eq!(share_down_body["details"]["code"], "share_unavailable");
+    assert_eq!(share_down_body["details"]["code"], "babylon_unavailable");
 
     let ws_still_ok = http
         .get(format!("{}/fed/v1/threads/{tid}/files", site.ws_url()))
@@ -824,7 +824,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .unwrap();
     assert_eq!(ws_still_ok.status().as_u16(), 200);
 
-    // 6b. Stop Workspace too -> workspace grants return `503 workspace_unavailable` and share grants `503 share_unavailable`!
+    // 6b. Stop Aigis too -> Aigis grants return `503 aigis_unavailable` and Babylon grants `503 babylon_unavailable`!
     site.stop_workspace().await;
     let deg_both: Value = http
         .get(format!("{}/readyz", site.auth_url()))
@@ -838,15 +838,15 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .unwrap();
     assert_eq!(deg_both["ready"], true);
     assert_eq!(deg_both["status"], "degraded");
-    assert_eq!(deg_both["share"], "unavailable");
-    assert_eq!(deg_both["workspace"], "unavailable");
+    assert_eq!(deg_both["babylon"], "unavailable");
+    assert_eq!(deg_both["aigis"], "unavailable");
 
     let ws_both_down = request_studio_grant(
         &http,
         &site.auth_url(),
         "sub-alice",
         json!({
-            "service": "workspace",
+            "service": "aigis",
             "method": "GET",
             "path": format!("/fed/v1/threads/{tid}/files*"),
             "query": {},
@@ -856,7 +856,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     .await;
     assert_eq!(ws_both_down.status().as_u16(), 503);
     let ws_down_body: Value = ws_both_down.json().await.unwrap();
-    assert_eq!(ws_down_body["details"]["code"], "workspace_unavailable");
+    assert_eq!(ws_down_body["details"]["code"], "aigis_unavailable");
 
     // Ordinary text collaboration STILL works with BOTH Share and Workspace down!
     let text_ok = site
@@ -915,7 +915,7 @@ async fn transfer_grant_requires_the_paired_trust_domain() {
     // Both domains pass the transfer listener's allowlist. Only one is pinned for site-a.
     let app = share_peer_router(site.share_peer.clone());
     for (domain, status) in [("other.test", 403), ("chobits.test", 200)] {
-        let identity = SpiffeId::parse(&format!("spiffe://{domain}/site/site-a/share")).unwrap();
+        let identity = SpiffeId::parse(&format!("spiffe://{domain}/site/site-a/babylon")).unwrap();
         let request = Request::builder()
             .uri(format!(
                 "/fed/v1/peer/blobs/{sha}?home_site=site-a&thread_id=thread&operation_id=op"
@@ -935,7 +935,7 @@ async fn disabled_workspace_and_share_peer_spiffe_identity_isolation() {
     let state_dir = tmp.path().join("disabled-ws-state");
     std::fs::create_dir_all(&state_dir).unwrap();
 
-    // 1. Disabled workspace reports `workspace: "disabled"`, `ready: true`, `workspaceOrigin: null`.
+    // 1. Disabled Aigis reports `aigis: "disabled"`, `ready: true`, `aigisOrigin: null`.
     let blobs = BlobStore::from_config(&BlobStorageConfig::Fs {
         root: state_dir.join("blobs"),
     })
@@ -958,30 +958,30 @@ async fn disabled_workspace_and_share_peer_spiffe_identity_isolation() {
     let ready = engine.check_readiness().await;
     assert!(ready.ready);
     assert_eq!(ready.status, "ready");
-    assert_eq!(ready.workspace, "disabled");
+    assert_eq!(ready.aigis, "disabled");
     let alice = engine
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
         .unwrap();
     let boot = engine.get_studio_bootstrap(&alice).await.unwrap();
-    assert!(boot["workspaceOrigin"].is_null());
+    assert!(boot["aigisOrigin"].is_null());
 
-    // 2. SPIFFE `/site/<id>/share` transfer identity is accepted by `share_site_id_in`
+    // 2. SPIFFE `/site/<id>/babylon` transfer identity is accepted by `babylon_site_id_in`
     //    and strictly REJECTED by `site_id_in` (core peer control routes)!
-    let share_id = SpiffeId::parse("spiffe://chobits.test/site/peer-a/share").unwrap();
+    let babylon_id = SpiffeId::parse("spiffe://chobits.test/site/peer-a/babylon").unwrap();
     let control_id = SpiffeId::parse("spiffe://chobits.test/site/peer-a").unwrap();
     let tds = vec!["chobits.test".to_owned()];
-    assert_eq!(share_id.share_site_id_in(&tds), Some("peer-a"));
+    assert_eq!(babylon_id.babylon_site_id_in(&tds), Some("peer-a"));
     assert_eq!(
-        share_id.site_id_in(&tds),
+        babylon_id.site_id_in(&tds),
         None,
-        "core control MUST reject /share identity"
+        "core control MUST reject /babylon identity"
     );
     assert_eq!(control_id.site_id_in(&tds), Some("peer-a"));
     assert_eq!(
-        control_id.share_site_id_in(&tds),
+        control_id.babylon_site_id_in(&tds),
         None,
-        "Share Server peer listener MUST reject non-/share control identity"
+        "Babylon peer listener MUST reject non-/babylon control identity"
     );
 
     // Unused type checks kept linked cleanly.

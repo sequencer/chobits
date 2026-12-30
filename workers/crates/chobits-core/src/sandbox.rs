@@ -291,6 +291,8 @@ where
     raw_masks.push(PathBuf::from("/run/openbao"));
     raw_masks.push(PathBuf::from("/run/chobits"));
     raw_masks.push(PathBuf::from("/run/credentials"));
+    raw_masks.push(PathBuf::from("/var/lib/aigis"));
+    raw_masks.push(PathBuf::from("/var/lib/chobits/credentials"));
     raw_masks.push(expand_user(&path_to_string(workspaces_root)));
     raw_masks.push(cwd_real.join(".chobits"));
 

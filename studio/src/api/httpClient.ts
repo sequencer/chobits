@@ -117,7 +117,7 @@ export function subscribeHttpAuthErrors(listener: (err: HttpAuthError) => void):
   };
 }
 
-export type StudioGrantService = 'workspace' | 'share';
+export type StudioGrantService = 'aigis' | 'babylon';
 
 export interface StudioGrantRequest {
   service: StudioGrantService;
@@ -135,19 +135,19 @@ export interface StudioGrantResponse {
 }
 
 export type ServiceDependencyState = 'ok' | 'unavailable';
-export type WorkspaceDependencyState = 'ok' | 'unavailable' | 'disabled';
+export type AigisDependencyState = 'ok' | 'unavailable' | 'disabled';
 
 export interface SiteReadinessResponse {
   ready: boolean;
   status: 'ready' | 'degraded' | 'shutting_down';
   database: ServiceDependencyState;
-  share: ServiceDependencyState;
-  workspace: WorkspaceDependencyState;
+  babylon: ServiceDependencyState;
+  aigis: AigisDependencyState;
 }
 
 export interface StudioServiceOrigins {
-  workspaceOrigin?: string | null;
-  shareOrigin?: string | null;
+  aigisOrigin?: string | null;
+  babylonOrigin?: string | null;
 }
 
 export function getApiErrorCode(err: unknown): string | null {
@@ -157,18 +157,18 @@ export function getApiErrorCode(err: unknown): string | null {
     if (typeof code === 'string' && code) return code;
   }
   const msg = err.message.trim();
-  if (msg === 'workspace_unavailable' || msg === 'share_unavailable' || msg === 'stage_expired') {
+  if (msg === 'aigis_unavailable' || msg === 'babylon_unavailable' || msg === 'stage_expired') {
     return msg;
   }
   return null;
 }
 
-export function isWorkspaceUnavailableError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 503 && getApiErrorCode(err) === 'workspace_unavailable';
+export function isAigisUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 503 && getApiErrorCode(err) === 'aigis_unavailable';
 }
 
-export function isShareUnavailableError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 503 && getApiErrorCode(err) === 'share_unavailable';
+export function isBabylonUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 503 && getApiErrorCode(err) === 'babylon_unavailable';
 }
 
 export function isStageExpiredError(err: unknown): boolean {
@@ -179,8 +179,8 @@ export interface StudioBootstrapResponse {
   bootId?: string;
   currentSeq?: number;
   peeringEnabled?: boolean;
-  workspaceOrigin?: string | null;
-  shareOrigin?: string | null;
+  aigisOrigin?: string | null;
+  babylonOrigin?: string | null;
   readiness?: SiteReadinessResponse;
   viewer: string;
   isSiteAdmin?: boolean;
@@ -338,8 +338,8 @@ const SSE_EVENTS = [
 export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> => {
   const bootstrap = normalizeStudioBootstrap(await get<unknown>('/fed/v1/studio/bootstrap'));
   setStudioServiceOrigins({
-    workspaceOrigin: bootstrap.workspaceOrigin,
-    shareOrigin: bootstrap.shareOrigin,
+    aigisOrigin: bootstrap.aigisOrigin,
+    babylonOrigin: bootstrap.babylonOrigin,
   });
   return bootstrap;
 };
@@ -855,8 +855,8 @@ const READ_GRANT_FALLBACK_TTL_MS = 55_000;
 const READ_GRANT_EXPIRY_SKEW_MS = 2_000;
 
 let studioServiceOrigins: StudioServiceOrigins = {
-  workspaceOrigin: undefined,
-  shareOrigin: undefined,
+  aigisOrigin: undefined,
+  babylonOrigin: undefined,
 };
 const workspaceReadGrantCache = new Map<string, CachedWorkspaceReadGrant>();
 const inFlightWorkspaceReadGrants = new Map<string, Promise<CachedWorkspaceReadGrant>>();
@@ -867,19 +867,19 @@ function normalizeConfiguredOrigin(value: string | null | undefined): string | n
 }
 
 export function setStudioServiceOrigins(origins: StudioServiceOrigins): void {
-  const nextWorkspace = 'workspaceOrigin' in origins
-    ? normalizeConfiguredOrigin(origins.workspaceOrigin)
-    : studioServiceOrigins.workspaceOrigin;
-  const nextShare = 'shareOrigin' in origins
-    ? normalizeConfiguredOrigin(origins.shareOrigin)
-    : studioServiceOrigins.shareOrigin;
-  if (nextWorkspace !== studioServiceOrigins.workspaceOrigin) {
+  const nextAigis = 'aigisOrigin' in origins
+    ? normalizeConfiguredOrigin(origins.aigisOrigin)
+    : studioServiceOrigins.aigisOrigin;
+  const nextBabylon = 'babylonOrigin' in origins
+    ? normalizeConfiguredOrigin(origins.babylonOrigin)
+    : studioServiceOrigins.babylonOrigin;
+  if (nextAigis !== studioServiceOrigins.aigisOrigin) {
     workspaceReadGrantCache.clear();
     inFlightWorkspaceReadGrants.clear();
   }
   studioServiceOrigins = {
-    workspaceOrigin: nextWorkspace,
-    shareOrigin: nextShare,
+    aigisOrigin: nextAigis,
+    babylonOrigin: nextBabylon,
   };
 }
 
@@ -900,8 +900,8 @@ export function clearStudioGrantCache(threadId?: string): void {
 export function resetStudioServiceClient(): void {
   clearStudioGrantCache();
   studioServiceOrigins = {
-    workspaceOrigin: undefined,
-    shareOrigin: undefined,
+    aigisOrigin: undefined,
+    babylonOrigin: undefined,
   };
 }
 
@@ -928,25 +928,25 @@ function isCrossOriginUrl(origin: string): boolean {
 }
 
 function resolveDirectOrigin(service: StudioGrantService, grantOrigin?: string | null): string {
-  if (service === 'workspace') {
-    if (studioServiceOrigins.workspaceOrigin === null) {
-      throw new ApiError(503, 'Workspace service is disabled on this site', {
-        code: 'workspace_unavailable',
+  if (service === 'aigis') {
+    if (studioServiceOrigins.aigisOrigin === null) {
+      throw new ApiError(503, 'Aigis service is disabled on this site', {
+        code: 'aigis_unavailable',
       });
     }
     const candidate =
       typeof grantOrigin === 'string' && grantOrigin.trim()
         ? grantOrigin
-        : typeof studioServiceOrigins.workspaceOrigin === 'string'
-          ? studioServiceOrigins.workspaceOrigin
+        : typeof studioServiceOrigins.aigisOrigin === 'string'
+          ? studioServiceOrigins.aigisOrigin
           : '';
     return candidate.trim().replace(/\/+$/, '');
   }
   const candidate =
     typeof grantOrigin === 'string' && grantOrigin.trim()
       ? grantOrigin
-      : typeof studioServiceOrigins.shareOrigin === 'string'
-        ? studioServiceOrigins.shareOrigin
+      : typeof studioServiceOrigins.babylonOrigin === 'string'
+        ? studioServiceOrigins.babylonOrigin
         : '';
   return candidate.trim().replace(/\/+$/, '');
 }
@@ -995,9 +995,9 @@ async function parseApiErrorResponse(
  */
 export async function requestStudioGrant(req: StudioGrantRequest): Promise<StudioGrantResponse> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
-  if (req.service === 'workspace' && studioServiceOrigins.workspaceOrigin === null) {
-    throw new ApiError(503, 'Workspace service is disabled on this site', {
-      code: 'workspace_unavailable',
+  if (req.service === 'aigis' && studioServiceOrigins.aigisOrigin === null) {
+    throw new ApiError(503, 'Aigis service is disabled on this site', {
+      code: 'aigis_unavailable',
     });
   }
   const payload = {
@@ -1052,9 +1052,9 @@ function parseGrantExpiryMs(expiresAt: string): number {
 }
 
 async function getWorkspaceReadGrant(threadId: string, forceRefresh = false): Promise<CachedWorkspaceReadGrant> {
-  if (studioServiceOrigins.workspaceOrigin === null) {
-    throw new ApiError(503, 'Workspace service is disabled on this site', {
-      code: 'workspace_unavailable',
+  if (studioServiceOrigins.aigisOrigin === null) {
+    throw new ApiError(503, 'Aigis service is disabled on this site', {
+      code: 'aigis_unavailable',
     });
   }
   if (!forceRefresh) {
@@ -1070,13 +1070,13 @@ async function getWorkspaceReadGrant(threadId: string, forceRefresh = false): Pr
 
   const mintPromise = (async () => {
     const granted = await requestStudioGrant({
-      service: 'workspace',
+      service: 'aigis',
       method: 'GET',
       path: `/fed/v1/threads/${enc(threadId)}/files*`,
       query: {},
       threadId,
     });
-    const origin = resolveDirectOrigin('workspace', granted.origin);
+    const origin = resolveDirectOrigin('aigis', granted.origin);
     const entry: CachedWorkspaceReadGrant = {
       grant: granted.grant,
       expiresAtMs: parseGrantExpiryMs(granted.expiresAt),
@@ -1143,14 +1143,14 @@ async function requestWorkspaceWriteJson<T>(
 ): Promise<T> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
   const granted = await requestStudioGrant({
-    service: 'workspace',
+    service: 'aigis',
     method,
     path,
     query: {},
     threadId,
     ...(intent !== undefined ? { intent } : {}),
   });
-  const origin = resolveDirectOrigin('workspace', granted.origin);
+  const origin = resolveDirectOrigin('aigis', granted.origin);
   const url = `${origin}${path}`;
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -1247,7 +1247,7 @@ export async function apiUploadWorkspaceFile(
   const sha256 = await sha256Hex(bytes);
   const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
   const granted = await requestStudioGrant({
-    service: 'workspace',
+    service: 'aigis',
     method: 'PUT',
     path,
     query: {},
@@ -1258,7 +1258,7 @@ export async function apiUploadWorkspaceFile(
       ifNoneMatch: '*',
     },
   });
-  const origin = resolveDirectOrigin('workspace', granted.origin);
+  const origin = resolveDirectOrigin('aigis', granted.origin);
   const url = `${origin}${path}`;
   const headers: Record<string, string> = {
     'Content-Type': 'application/octet-stream',
@@ -1538,7 +1538,7 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
   const mediaType = file.type || 'application/octet-stream';
   const query: Record<string, string> = threadId ? { name, thread_id: threadId } : { name };
   const granted = await requestStudioGrant({
-    service: 'share',
+    service: 'babylon',
     method: 'POST',
     path: '/fed/v1/blobs',
     query,
@@ -1549,7 +1549,7 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
       sha256,
     },
   });
-  const origin = resolveDirectOrigin('share', granted.origin);
+  const origin = resolveDirectOrigin('babylon', granted.origin);
   const params = new URLSearchParams(query);
   const url = `${origin}/fed/v1/blobs?${params.toString()}`;
   const headers: Record<string, string> = {
@@ -1587,13 +1587,13 @@ export async function apiDownloadBlob(sha256: string, threadId: string): Promise
   const sha = sha256.trim().toLowerCase();
   const path = `/fed/v1/blobs/${enc(sha)}`;
   const granted = await requestStudioGrant({
-    service: 'share',
+    service: 'babylon',
     method: 'GET',
     path,
     query: {},
     threadId,
   });
-  const origin = resolveDirectOrigin('share', granted.origin);
+  const origin = resolveDirectOrigin('babylon', granted.origin);
   const url = `${origin}${path}`;
   const headers: Record<string, string> = {
     Authorization: `Bearer ${granted.grant}`,

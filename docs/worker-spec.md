@@ -927,14 +927,15 @@ stale options, refresh the catalog before changing the request.
 
 ### 4.6 Portable work products
 
-Use [Babylon, the Share Server](server-spec.md#when-to-use-the-share-server), for
+Use [Babylon](server-spec.md#when-to-use-the-share-server) for
 explicit artifact transfers. The bridge obtains [object grants](server-spec.md#direct-artifact-transfers)
-from core with the live attempt token. Stream directly between the bridge
-and the Share Server. On an interrupted or uncertain upload, report the
-failure. An explicit retry uses a fresh grant and starts at byte zero under
-[object storage rules](server-spec.md#75-object-storage-and-garbage-collection).
+(`service: "babylon"`, returning `babylonOrigin`) from core with the live attempt
+token. Stream directly between the bridge and Babylon, surfacing
+`503 babylon_unavailable` when Babylon is offline. On an interrupted or uncertain
+upload, report the failure. An explicit retry uses a fresh grant and starts at
+byte zero under [object storage rules](server-spec.md#75-object-storage-and-garbage-collection).
 Keep the original operation ID when retrying a submitted reply. Keep
-grants inside the bridge and backend credentials on the Share Server.
+grants inside the bridge and backend credentials on Babylon.
 Commands that read thread text or list attachment metadata never fetch bytes.
 After [local cache eviction](server-spec.md#manual-garbage-collection),
 obtain a fresh grant and use the ordinary download flow. The site retrieves
@@ -1071,7 +1072,8 @@ isolation, prevent reading home files, or prevent access via host processes.
 1. Start with `--ro-bind / / --tmpfs /tmp --dev-bind /dev /dev`.
 2. Without an account slot, bind existing harness state directories writable.
    Skip broad roots and directories inside a masked path.
-3. Hide sibling workspaces, worker and account state, configuration, credentials,
+3. Hide sibling workspaces, worker and account state, configuration, credentials
+   (`/var/lib/chobits/credentials`), Aigis private state (`/var/lib/aigis`),
    configured masks, and [site runtime paths](server-spec.md#82-startup-and-recovery).
    Use temporary mounts for directories and bind `/dev/null` read-only over files.
    Use a dedicated subdirectory for runtime paths that name a shared root.

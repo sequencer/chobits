@@ -40,7 +40,7 @@ function useWorkspaceLoader(
   const requestByThread = useRef(new Map<string, number>());
   return useCallback(async (threadId: string, force = false) => {
     if (!connected || !threadId) return;
-    if (api.getStudioServiceOrigins().workspaceOrigin === null) {
+    if (api.getStudioServiceOrigins().aigisOrigin === null) {
       setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false, error: tStore(loc(), 'workspaceDisabledError') } }));
       return;
     }
@@ -92,13 +92,13 @@ export function useStudioBackend(
   }, [initialLocale, syncLocale]);
 
   useEffect(() => {
-    if ('workspaceOrigin' in seedBootstrap || 'shareOrigin' in seedBootstrap) {
+    if ('aigisOrigin' in seedBootstrap || 'babylonOrigin' in seedBootstrap) {
       api.setStudioServiceOrigins({
-        workspaceOrigin: seedBootstrap.workspaceOrigin,
-        shareOrigin: seedBootstrap.shareOrigin,
+        aigisOrigin: seedBootstrap.aigisOrigin,
+        babylonOrigin: seedBootstrap.babylonOrigin,
       });
     }
-  }, [seedBootstrap.workspaceOrigin, seedBootstrap.shareOrigin, seedBootstrap]);
+  }, [seedBootstrap.aigisOrigin, seedBootstrap.babylonOrigin, seedBootstrap]);
 
   const refreshServiceReadiness = useCallback(async (signal?: AbortSignal): Promise<SiteReadinessResponse | null> => {
     const next = await api.fetchSiteReadiness(signal);
@@ -122,25 +122,25 @@ export function useStudioBackend(
   }, [connected, refreshServiceReadiness]);
 
   const observeServiceError = useCallback((err: unknown) => {
-    if (api.isWorkspaceUnavailableError(err)) {
+    if (api.isAigisUnavailableError(err)) {
       const disabled =
-        api.getStudioServiceOrigins().workspaceOrigin === null ||
+        api.getStudioServiceOrigins().aigisOrigin === null ||
         (err instanceof Error && err.message.toLowerCase().includes('disabled'));
       updates.setServiceReadiness((prev) => ({
         ready: prev?.ready ?? true,
-        status: disabled ? (prev?.share === 'unavailable' ? 'degraded' : 'ready') : 'degraded',
+        status: disabled ? (prev?.babylon === 'unavailable' ? 'degraded' : 'ready') : 'degraded',
         database: prev?.database ?? 'ok',
-        share: prev?.share ?? 'ok',
-        workspace: disabled ? 'disabled' : 'unavailable',
+        babylon: prev?.babylon ?? 'ok',
+        aigis: disabled ? 'disabled' : 'unavailable',
       }));
       if (connected) void refreshServiceReadiness();
-    } else if (api.isShareUnavailableError(err)) {
+    } else if (api.isBabylonUnavailableError(err)) {
       updates.setServiceReadiness((prev) => ({
         ready: prev?.ready ?? true,
         status: 'degraded',
         database: prev?.database ?? 'ok',
-        share: 'unavailable',
-        workspace: prev?.workspace ?? (api.getStudioServiceOrigins().workspaceOrigin === null ? 'disabled' : 'ok'),
+        babylon: 'unavailable',
+        aigis: prev?.aigis ?? (api.getStudioServiceOrigins().aigisOrigin === null ? 'disabled' : 'ok'),
       }));
       if (connected) void refreshServiceReadiness();
     }
@@ -150,7 +150,7 @@ export function useStudioBackend(
 
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
     const {
-      setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin,
+      setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin,
       setResourceShares, setApprovalHistory, setWorkerResources,
       setWorkerAccounts, setTeams, setCronjobs, setSecrets, setThemeState, setViewerState, setSites,
       setIdentities, setProjects, setThreads, dispatchNavigation, setActiveThreadId, setFilesByThread,
@@ -159,23 +159,23 @@ export function useStudioBackend(
       setCompletionModel, setExecutionGatePolicy,
     } = updates;
     if (typeof data.peeringEnabled === 'boolean') setPeeringEnabled(data.peeringEnabled);
-    if ('workspaceOrigin' in data || 'shareOrigin' in data) {
+    if ('aigisOrigin' in data || 'babylonOrigin' in data) {
       api.setStudioServiceOrigins({
-        workspaceOrigin: data.workspaceOrigin,
-        shareOrigin: data.shareOrigin,
+        aigisOrigin: data.aigisOrigin,
+        babylonOrigin: data.babylonOrigin,
       });
     }
-    if ('workspaceOrigin' in data) setWorkspaceOrigin(data.workspaceOrigin);
-    if ('shareOrigin' in data) setShareOrigin(data.shareOrigin);
+    if ('aigisOrigin' in data) setAigisOrigin(data.aigisOrigin);
+    if ('babylonOrigin' in data) setBabylonOrigin(data.babylonOrigin);
     if (data.readiness) {
       setServiceReadiness(data.readiness);
-    } else if (data.workspaceOrigin === null) {
+    } else if (data.aigisOrigin === null) {
       setServiceReadiness((prev) => ({
         ready: prev?.ready ?? true,
-        status: prev?.share === 'unavailable' ? 'degraded' : 'ready',
+        status: prev?.babylon === 'unavailable' ? 'degraded' : 'ready',
         database: prev?.database ?? 'ok',
-        share: prev?.share ?? 'ok',
-        workspace: 'disabled',
+        babylon: prev?.babylon ?? 'ok',
+        aigis: 'disabled',
       }));
     }
     const nextAdmin = typeof data.isSiteAdmin === 'boolean' ? data.isSiteAdmin : adminRef.current;

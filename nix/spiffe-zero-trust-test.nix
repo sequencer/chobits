@@ -202,7 +202,7 @@ let
       };
 
       systemd.tmpfiles.rules = [
-        "d /var/tmp/mock-codex 0700 chobits-worker chobits-worker -"
+        "d /var/tmp/mock-codex 0700 aigis aigis -"
       ];
 
       systemd.services.spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
@@ -219,7 +219,7 @@ let
         siteEndpoint = "https://${hostName}:8788";
         workerTokenFile = "/etc/chobits/worker-token";
 
-        share = {
+        babylon = {
           peerListenAddress = "0.0.0.0";
           peerPort = 8793;
           openPeerFirewall = true;
@@ -468,12 +468,12 @@ pkgs.testers.runNixOSTest {
           )
 
       register_entry(sitea_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
-      register_entry(sitea_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-a/share", ["site-a.internal", "siteA", "localhost"])
-      register_entry(sitea_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-a/workspace", ["site-a.internal", "siteA", "localhost"])
+      register_entry(sitea_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-a/babylon", ["site-a.internal", "siteA", "localhost"])
+      register_entry(sitea_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-a/aigis", ["site-a.internal", "siteA", "localhost"])
       register_entry(sitea_agent_id, ["unix:user:roguesite"], "spiffe://${trustDomain}/site/site-a", ["roguesite.site-a"])
       register_entry(siteb_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
-      register_entry(siteb_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-b/share", ["site-b.internal", "siteB", "localhost"])
-      register_entry(siteb_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-b/workspace", ["site-b.internal", "siteB", "localhost"])
+      register_entry(siteb_agent_id, ["systemd:id:babylon.service"], "spiffe://${trustDomain}/site/site-b/babylon", ["site-b.internal", "siteB", "localhost"])
+      register_entry(siteb_agent_id, ["systemd:id:aigis.service"], "spiffe://${trustDomain}/site/site-b/aigis", ["site-b.internal", "siteB", "localhost"])
 
       for vm, units in [
           (siteA, ["chobits.service", "babylon.service", "aigis.service", "chobits-worker@codex.service"]),
@@ -488,7 +488,7 @@ pkgs.testers.runNixOSTest {
           vm.wait_for_file("/run/chobits/proxy/http.sock")
           vm.wait_for_file("/run/chobits/admin.sock")
           vm.wait_until_succeeds(
-              "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+              "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
               timeout=30,
           )
       print("  [ok] All SPIFFE-authenticated services came up")
@@ -537,12 +537,12 @@ pkgs.testers.runNixOSTest {
       # Positive controls in the same VM as the harness. A missing executable or an
       # unrelated exception must never count as evidence of a masked socket.
       siteB.succeed("test -S ${agentSocket} && test ${agentSocket} = /run/spire/agent/public/api.sock")
-      siteB.succeed("mkdir -p /run/openbao && touch /run/openbao/probe && runuser -u chobits-worker -- test -r /run/openbao/probe")
-      # Verify dedicated chobits-worker account has zero access to core DB, blobs, or keys even outside bwrap.
-      assert siteB.succeed("systemctl show -p User --value chobits-worker@codex.service").strip() == "chobits-worker"
-      siteB.fail("runuser -u chobits-worker -- test -r /var/lib/chobits/site.db")
-      siteB.fail("runuser -u chobits-worker -- ls /var/lib/chobits/blobs")
-      siteB.fail("runuser -u chobits-worker -- test -r /var/lib/chobits/credentials/site-ml-dsa-44.key")
+      siteB.succeed("mkdir -p /run/openbao && touch /run/openbao/probe && runuser -u aigis -- test -r /run/openbao/probe")
+      # Verify unified aigis account has zero access to core DB, blobs, or keys even outside bwrap.
+      assert siteB.succeed("systemctl show -p User --value chobits-worker@codex.service").strip() == "aigis"
+      siteB.fail("runuser -u aigis -- test -r /var/lib/chobits/site.db")
+      siteB.fail("runuser -u aigis -- ls /var/lib/chobits/blobs")
+      siteB.fail("runuser -u aigis -- test -r /var/lib/chobits/credentials/site-ml-dsa-44.key")
       siteB.succeed("pid=$(systemctl show -p MainPID --value chobits-worker@codex) && "
                     "grep -zqx BAO_TOKEN=test-only-canary /proc/$pid/environ")
 

@@ -114,8 +114,8 @@ it('marks remote 200 pending response cleanly with durable operationId without e
 it.each([
   ['stage_expired', 409, 'Staged attachment expired', false],
   ['stage_expired', 409, 'Staged attachment expired', true],
-  ['share_unavailable', 503, 'Share Server is unavailable', false],
-  ['share_unavailable', 503, 'Share Server is unavailable', true],
+  ['babylon_unavailable', 503, 'Babylon service is unavailable', false],
+  ['babylon_unavailable', 503, 'Babylon service is unavailable', true],
 ])('restores composer draft and attachments on %s (%i, remote=%s)', async (code, status, message, remote) => {
   const att: Attachment = {
     name: 'design.patch',

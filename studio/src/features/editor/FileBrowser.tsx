@@ -55,16 +55,16 @@ export const FileBrowser = memo(function FileBrowser({
     (st) => ({
       load: st.workspaceLoad?.[thread.id],
       backendConnected: st.backendConnected,
-      workspaceOrigin: st.workspaceOrigin,
-      workspaceReadiness: st.serviceReadiness?.workspace,
+      aigisOrigin: st.aigisOrigin,
+      aigisReadiness: st.serviceReadiness?.aigis,
       theme: st.theme, extraFolders: st.foldersByThread[thread.id] ?? EMPTY_FOLDERS,
       repo: st.gitByThread[thread.id], slug: st.getThreadWorkspaceSlug(thread),
       revealFileRequest: st.revealFileRequest?.threadId === thread.id ? st.revealFileRequest : null,
     }),
     shallowEqual,
   );
-  const workspaceDisabled = s.workspaceOrigin === null || s.workspaceReadiness === 'disabled';
-  const workspaceUnavailable = !workspaceDisabled && s.workspaceReadiness === 'unavailable';
+  const workspaceDisabled = s.aigisOrigin === null || s.aigisReadiness === 'disabled';
+  const workspaceUnavailable = !workspaceDisabled && s.aigisReadiness === 'unavailable';
   const canMutateWorkspace = canTalk && !workspaceDisabled;
   const actions = useStudioActions();
   const dark = s.theme === 'dark';

@@ -288,89 +288,6 @@ mod linux_openat2 {
             newpath: *const std::ffi::c_char,
             flags: c_int,
         ) -> c_int;
-        fn geteuid() -> c_uint;
-        fn getegid() -> c_uint;
-        fn fchown(fd: c_int, owner: c_uint, group: c_uint) -> c_int;
-        fn fchmod(fd: c_int, mode: c_uint) -> c_int;
-        fn fsetxattr(
-            fd: c_int,
-            name: *const std::ffi::c_char,
-            value: *const std::ffi::c_void,
-            size: usize,
-            flags: c_int,
-        ) -> c_int;
-        #[cfg(test)]
-        fn fgetxattr(
-            fd: c_int,
-            name: *const std::ffi::c_char,
-            value: *mut std::ffi::c_void,
-            size: usize,
-        ) -> isize;
-    }
-
-    pub(super) const DEFAULT_POSIX_ACL_RWX_RWX_NONE: [u8; 28] = [
-        0x02, 0x00, 0x00, 0x00, // POSIX_ACL_XATTR_VERSION = 2
-        0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ: rwx
-        0x04, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_GROUP_OBJ: rwx
-        0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER: ---
-    ];
-
-    pub fn current_euid() -> u32 {
-        unsafe { geteuid() }
-    }
-
-    pub fn current_egid() -> u32 {
-        unsafe { getegid() }
-    }
-
-    pub fn fchown_group(fd: RawFd, gid: u32) -> std::io::Result<()> {
-        let ret = unsafe { fchown(fd as c_int, u32::MAX, gid) };
-        if ret < 0 {
-            return Err(last_os_error());
-        }
-        Ok(())
-    }
-
-    pub fn fchmod_mode(fd: RawFd, mode: u32) -> std::io::Result<()> {
-        let ret = unsafe { fchmod(fd as c_int, mode) };
-        if ret < 0 {
-            return Err(last_os_error());
-        }
-        Ok(())
-    }
-
-    pub fn try_set_default_posix_acl_rwx_rwx_none(fd: RawFd) -> std::io::Result<()> {
-        let ret = unsafe {
-            fsetxattr(
-                fd as c_int,
-                c"system.posix_acl_default".as_ptr(),
-                DEFAULT_POSIX_ACL_RWX_RWX_NONE.as_ptr().cast(),
-                DEFAULT_POSIX_ACL_RWX_RWX_NONE.len(),
-                0,
-            )
-        };
-        if ret < 0 {
-            return Err(last_os_error());
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn get_default_posix_acl(fd: RawFd) -> std::io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; 64];
-        let ret = unsafe {
-            fgetxattr(
-                fd as c_int,
-                c"system.posix_acl_default".as_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-            )
-        };
-        if ret < 0 {
-            return Err(last_os_error());
-        }
-        buf.truncate(ret as usize);
-        Ok(buf)
     }
 
     fn last_os_error() -> std::io::Error {
@@ -564,7 +481,7 @@ pub(crate) fn create_dir_0700_single(path: &Path) -> FedResult<()> {
             .create(path)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    FedError::workspace_unavailable("Workspace root directory is unavailable")
+                    FedError::aigis_unavailable("Workspace root directory is unavailable")
                 } else if e.kind() == std::io::ErrorKind::AlreadyExists {
                     FedError::conflict(format!(
                         "Staging directory '{}' already exists",
@@ -582,7 +499,7 @@ pub(crate) fn create_dir_0700_single(path: &Path) -> FedResult<()> {
     {
         std::fs::create_dir(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                FedError::workspace_unavailable("Workspace root directory is unavailable")
+                FedError::aigis_unavailable("Workspace root directory is unavailable")
             } else if e.kind() == std::io::ErrorKind::AlreadyExists {
                 FedError::conflict(format!(
                     "Staging directory '{}' already exists",
@@ -658,7 +575,7 @@ pub(crate) fn rename_dir_noreplace(
     {
         let parent_fd = linux_openat2::open_root_dir_nofollow(parent_dir).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                FedError::workspace_unavailable("Workspace root directory is unavailable")
+                FedError::aigis_unavailable("Workspace root directory is unavailable")
             } else {
                 FedError::Internal(anyhow::anyhow!(
                     "Opening workspace root '{}' for publication: {err}",
@@ -726,187 +643,6 @@ pub(crate) fn rename_dir_noreplace(
     }
 }
 
-/// Apply group ownership, mode `2770`, and minimal default POSIX ACLs (`d:u::rwx,d:g::rwx,d:o::---`)
-/// to a published workspace tree when `workspaces_dir` grants group access (e.g. `0710 chobits-workspace:chobits-worktree`).
-/// Leaves private single-user roots (such as `0700`) untouched. Never follows symlinks.
-pub(crate) fn prepare_published_workspace_permissions(
-    workspaces_dir: &Path,
-    target_dir: &Path,
-) -> FedResult<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let root_meta = std::fs::symlink_metadata(workspaces_dir).map_err(|e| {
-            FedError::Internal(anyhow::anyhow!(
-                "Inspecting workspaces root '{}': {e}",
-                workspaces_dir.display()
-            ))
-        })?;
-        if (root_meta.mode() & 0o070) == 0 {
-            return Ok(());
-        }
-        let root_gid = root_meta.gid();
-        let current_euid = linux_openat2::current_euid();
-        let current_egid = linux_openat2::current_egid();
-
-        let root_fd = linux_openat2::open_root_dir_nofollow(target_dir).map_err(|e| {
-            FedError::Internal(anyhow::anyhow!(
-                "Opening workspace directory '{}' for publication: {e}",
-                target_dir.display()
-            ))
-        })?;
-
-        let mut queue: VecDeque<OwnedFd> = VecDeque::new();
-        queue.push_back(root_fd);
-
-        while let Some(dir_fd) = queue.pop_front() {
-            let dir_file = std::fs::File::from(dir_fd);
-            let dir_raw_fd = dir_file.as_raw_fd();
-            let dir_meta = dir_file.metadata().map_err(|e| {
-                FedError::Internal(anyhow::anyhow!(
-                    "Inspecting workspace directory '{}' metadata: {e}",
-                    target_dir.display()
-                ))
-            })?;
-            if dir_meta.gid() != root_gid {
-                linux_openat2::fchown_group(dir_raw_fd, root_gid).map_err(|e| {
-                    FedError::Internal(anyhow::anyhow!(
-                        "Setting workspace directory group on '{}': {e}",
-                        target_dir.display()
-                    ))
-                })?;
-            }
-            // Set mode 2770 AFTER fchown because Linux fchown clears setgid for non-root callers.
-            // When `root_gid != current_egid` (multi-account shared group such as `chobits-worktree`),
-            // setgid is mandatory and must fail loudly. Only when `root_gid == current_egid` (single-group
-            // sandboxes such as Nix builders that forbid `S_ISGID` via seccomp) may we fall back to `0770`.
-            match linux_openat2::fchmod_mode(dir_raw_fd, 0o2770) {
-                Ok(()) => {}
-                Err(err)
-                    if root_gid == current_egid && err.raw_os_error() == Some(1 /* EPERM */) =>
-                {
-                    linux_openat2::fchmod_mode(dir_raw_fd, 0o0770).map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Setting workspace directory mode 0770 on '{}': {e}",
-                            target_dir.display()
-                        ))
-                    })?;
-                }
-                Err(err) => {
-                    return Err(FedError::Internal(anyhow::anyhow!(
-                        "Setting workspace directory mode 2770 on '{}': {err}",
-                        target_dir.display()
-                    )));
-                }
-            }
-            // In multi-account deployments (`root_gid != current_egid`), default POSIX ACLs are
-            // mandatory and `EPERM` must fail loudly. Only when `root_gid == current_egid` and the
-            // directory is owned by `current_euid` (single-group sandboxes with strict seccomp
-            // profiles that return `EPERM` for `fsetxattr`) may we skip the ACL write.
-            match linux_openat2::try_set_default_posix_acl_rwx_rwx_none(dir_raw_fd) {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */)
-                    ) => {}
-                Err(err)
-                    if root_gid == current_egid
-                        && dir_meta.uid() == current_euid
-                        && err.raw_os_error() == Some(1 /* EPERM */) => {}
-                Err(err) => {
-                    return Err(FedError::Internal(anyhow::anyhow!(
-                        "Setting workspace default POSIX ACL on '{}': {err}",
-                        target_dir.display()
-                    )));
-                }
-            }
-
-            let proc_dir = format!("/proc/self/fd/{dir_raw_fd}");
-            let dir_iter = std::fs::read_dir(&proc_dir).map_err(|e| {
-                FedError::Internal(anyhow::anyhow!(
-                    "Reading workspace directory '{}' during publication: {e}",
-                    target_dir.display()
-                ))
-            })?;
-            for entry_res in dir_iter {
-                let entry = entry_res.map_err(|e| FedError::Internal(e.into()))?;
-                let ft = entry
-                    .file_type()
-                    .map_err(|e| FedError::Internal(e.into()))?;
-                if ft.is_symlink() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let Ok(name_cstr) = CString::new(name.as_os_str().as_encoded_bytes()) else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    let sub_fd = linux_openat2::openat2_beneath(
-                        dir_raw_fd,
-                        &name_cstr,
-                        linux_openat2::O_RDONLY | linux_openat2::O_DIRECTORY,
-                        0,
-                    )
-                    .map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Opening workspace subdirectory '{}' during publication: {e}",
-                            name.to_string_lossy()
-                        ))
-                    })?;
-                    queue.push_back(sub_fd);
-                } else if ft.is_file() {
-                    let file_fd = linux_openat2::openat2_beneath(
-                        dir_raw_fd,
-                        &name_cstr,
-                        linux_openat2::O_RDONLY | linux_openat2::O_NONBLOCK,
-                        0,
-                    )
-                    .map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Opening workspace file '{}' during publication: {e}",
-                            name.to_string_lossy()
-                        ))
-                    })?;
-                    let file = std::fs::File::from(file_fd);
-                    let fmeta = file.metadata().map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Inspecting workspace file '{}' metadata: {e}",
-                            name.to_string_lossy()
-                        ))
-                    })?;
-                    if !fmeta.is_file() {
-                        continue;
-                    }
-                    if fmeta.gid() != root_gid {
-                        linux_openat2::fchown_group(file.as_raw_fd(), root_gid).map_err(|e| {
-                            FedError::Internal(anyhow::anyhow!(
-                                "Setting workspace file group on '{}': {e}",
-                                name.to_string_lossy()
-                            ))
-                        })?;
-                    }
-                    let owner_bits = fmeta.mode() & 0o700;
-                    let shared_mode = owner_bits | (owner_bits >> 3);
-                    linux_openat2::fchmod_mode(file.as_raw_fd(), shared_mode).map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Setting workspace file mode {shared_mode:#o} on '{}': {e}",
-                            name.to_string_lossy()
-                        ))
-                    })?;
-                }
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (workspaces_dir, target_dir);
-        Ok(())
-    }
-}
-
 /// Open `<workspaces_dir>/<slugify_workspace_key(workspace_key)>` with `O_DIRECTORY | O_NOFOLLOW`.
 pub fn open_contained_workspace_dir(
     workspaces_dir: &Path,
@@ -916,7 +652,6 @@ pub fn open_contained_workspace_dir(
     let ws_dir = thread_workspace_dir(workspaces_dir, workspace_key)?;
     if create && !ws_dir.exists() {
         ensure_dir_0700(&ws_dir)?;
-        prepare_published_workspace_permissions(workspaces_dir, &ws_dir)?;
     }
     let fd = open_root_fd(&ws_dir)?;
     Ok((ws_dir, fd))
@@ -976,7 +711,7 @@ fn openat2_parent_dirs(
         ) {
             Ok(fd) => fd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && create_missing => {
-                match linux_openat2::mkdirat_rel(cur_fd.as_raw_fd(), &comp_cstr, 0o770) {
+                match linux_openat2::mkdirat_rel(cur_fd.as_raw_fd(), &comp_cstr, 0o700) {
                     Ok(()) => {}
                     Err(mk_err) if mk_err.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(mk_err) => return Err(map_openat2_err(mk_err, display_rel)),
@@ -1101,7 +836,7 @@ fn open_contained_fd_write(
                 | linux_openat2::O_CREAT
                 | write_mode
                 | linux_openat2::O_NOFOLLOW,
-            0o660,
+            0o600,
         )
         .map_err(|e| {
             if create_only && e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -1155,11 +890,9 @@ pub async fn ensure_thread_workspace_dir(
     let starter_owned = starter.map(str::to_owned);
     let title_owned = title.map(str::to_owned);
     let ws_clone = ws_dir.clone();
-    let workspaces_dir_clone = workspaces_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> FedResult<()> {
         if !ws_clone.exists() {
             ensure_dir_0700(&ws_clone)?;
-            prepare_published_workspace_permissions(&workspaces_dir_clone, &ws_clone)?;
         }
         let root_fd = open_root_fd(&ws_clone)?;
         let is_empty = std::fs::read_dir(&ws_clone)
@@ -3498,131 +3231,5 @@ mod slug_tests {
         assert!(slugify_workspace_key("").is_err());
         assert!(slugify_workspace_key(".").is_err());
         assert!(slugify_workspace_key("..").is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn prepare_published_workspace_permissions_sets_2770_acl_and_skips_symlinks_and_private_roots() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let outside_file = outside.join("secret.txt");
-        std::fs::write(&outside_file, b"keep-private").unwrap();
-        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        // Group-traversable root (0710) -> stage published as 2770 + group mirrors + default ACL
-        let shared_root = dir.path().join("shared-ws");
-        std::fs::create_dir_all(&shared_root).unwrap();
-        std::fs::set_permissions(&shared_root, std::fs::Permissions::from_mode(0o710)).unwrap();
-
-        let stage_dir = shared_root.join(".stage-test");
-        let nested_dir = stage_dir.join("sub");
-        std::fs::create_dir_all(&nested_dir).unwrap();
-        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&nested_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let f_priv = stage_dir.join("priv.txt");
-        let f_exec = nested_dir.join("run.sh");
-        let f_ro = nested_dir.join("pack.idx");
-        std::fs::write(&f_priv, b"a").unwrap();
-        std::fs::write(&f_exec, b"#!/bin/sh\n").unwrap();
-        std::fs::write(&f_ro, b"ro").unwrap();
-        std::fs::set_permissions(&f_priv, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(&f_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&f_ro, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-        std::os::unix::fs::symlink(&outside_file, stage_dir.join("escape.txt")).unwrap();
-
-        let setgid_probe = dir.path().join("setgid-probe");
-        std::fs::create_dir(&setgid_probe).unwrap();
-        let probe_fd = linux_openat2::open_root_dir_nofollow(&setgid_probe).unwrap();
-        let expected_dir_mode = match linux_openat2::fchmod_mode(probe_fd.as_raw_fd(), 0o2770) {
-            Ok(()) => {
-                std::fs::symlink_metadata(&setgid_probe)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o7777
-            }
-            Err(err) if err.raw_os_error() == Some(1 /* EPERM */) => 0o0770,
-            Err(err) => panic!("unexpected setgid probe error: {err}"),
-        };
-        let default_acl_supported =
-            match linux_openat2::try_set_default_posix_acl_rwx_rwx_none(probe_fd.as_raw_fd()) {
-                Ok(()) => true,
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */ | 1 /* EPERM */)
-                    ) =>
-                {
-                    false
-                }
-                Err(err) => panic!("unexpected default POSIX ACL probe error: {err}"),
-            };
-
-        prepare_published_workspace_permissions(&shared_root, &stage_dir).unwrap();
-
-        assert_eq!(
-            std::fs::symlink_metadata(&stage_dir).unwrap().permissions().mode() & 0o7777,
-            expected_dir_mode
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&nested_dir).unwrap().permissions().mode() & 0o7777,
-            expected_dir_mode
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&f_priv).unwrap().permissions().mode() & 0o7777,
-            0o660
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&f_exec).unwrap().permissions().mode() & 0o7777,
-            0o770
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&f_ro).unwrap().permissions().mode() & 0o7777,
-            0o440
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&outside_file).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
-
-        for dir_path in [&stage_dir, &nested_dir] {
-            let dir_fd = linux_openat2::open_root_dir_nofollow(dir_path).unwrap();
-            if default_acl_supported {
-                assert_eq!(
-                    linux_openat2::get_default_posix_acl(dir_fd.as_raw_fd()).unwrap(),
-                    linux_openat2::DEFAULT_POSIX_ACL_RWX_RWX_NONE
-                );
-            } else {
-                match linux_openat2::get_default_posix_acl(dir_fd.as_raw_fd()) {
-                    Err(err)
-                        if matches!(
-                            err.raw_os_error(),
-                            Some(95 /* EOPNOTSUPP */ | 38 /* ENOSYS */ | 61 /* ENODATA */)
-                        ) => {}
-                    other => panic!(
-                        "expected fgetxattr EOPNOTSUPP/ENOSYS/ENODATA when ACLs are unavailable, got {other:?}"
-                    ),
-                }
-            }
-        }
-
-        // Private root (0700) -> stage stays 0700
-        let private_root = dir.path().join("private-ws");
-        std::fs::create_dir_all(&private_root).unwrap();
-        std::fs::set_permissions(&private_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let private_stage = private_root.join(".stage-private");
-        std::fs::create_dir(&private_stage).unwrap();
-        std::fs::set_permissions(&private_stage, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        prepare_published_workspace_permissions(&private_root, &private_stage).unwrap();
-        assert_eq!(
-            std::fs::symlink_metadata(&private_stage).unwrap().permissions().mode() & 0o7777,
-            0o700
-        );
     }
 }

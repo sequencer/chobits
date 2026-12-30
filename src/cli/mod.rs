@@ -617,16 +617,16 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         .and_then(|v| v.get("database"))
         .and_then(Value::as_str)
         .unwrap_or("unavailable");
-    let share_state = readiness_detail
+    let babylon_state = readiness_detail
         .as_ref()
-        .and_then(|v| v.get("share"))
+        .and_then(|v| v.get("babylon"))
         .and_then(Value::as_str)
         .unwrap_or("unavailable");
-    let workspace_state = readiness_detail
+    let aigis_state = readiness_detail
         .as_ref()
-        .and_then(|v| v.get("workspace"))
+        .and_then(|v| v.get("aigis"))
         .and_then(Value::as_str)
-        .unwrap_or(if site.workspace.enabled {
+        .unwrap_or(if site.aigis.enabled {
             "unavailable"
         } else {
             "disabled"
@@ -641,8 +641,8 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         "healthy": healthy,
         "status": readiness_status,
         "database": db_state,
-        "share": share_state,
-        "workspace": workspace_state,
+        "babylon": babylon_state,
+        "aigis": aigis_state,
         "site_id": site.site_id,
         "config_path": active_cfg_path.as_ref().map(|p| p.display().to_string()),
         "listen_addr": site.listen_addr.to_string(),
@@ -654,13 +654,13 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "site={} healthy={} status={} database={} share={} workspace={} config={}",
+            "site={} healthy={} status={} database={} babylon={} aigis={} config={}",
             site.site_id,
             healthy,
             readiness_status,
             db_state,
-            share_state,
-            workspace_state,
+            babylon_state,
+            aigis_state,
             active_cfg_path
                 .as_ref()
                 .map(|p| p.display().to_string())

@@ -43,15 +43,15 @@ export interface DemoInspectorSnapshot {
 }
 export interface DemoServiceAvailability {
   database: 'ok' | 'unavailable';
-  share: 'ok' | 'unavailable';
-  workspace: 'ok' | 'unavailable' | 'disabled';
+  babylon: 'ok' | 'unavailable';
+  aigis: 'ok' | 'unavailable' | 'disabled';
 }
 
 export interface DemoVirtualServerOptions {
   storageKey?: string | null;
   stepDelayMs?: number;
-  workspaceOrigin?: string | null;
-  shareOrigin?: string | null;
+  aigisOrigin?: string | null;
+  babylonOrigin?: string | null;
   availability?: Partial<DemoServiceAvailability>;
 }
 
@@ -159,40 +159,40 @@ export class DemoVirtualServer {
   private readonly binaryWorkspaceFiles = new Map<string, Uint8Array>();
   private readonly grants = new Map<string, IssuedDemoGrant>();
   private readonly predictRuntime = new DemoPredictRuntime();
-  private workspaceOrigin: string | null;
-  private shareOrigin: string | null;
+  private aigisOrigin: string | null;
+  private babylonOrigin: string | null;
   private availability: DemoServiceAvailability;
   constructor(options?: DemoVirtualServerOptions) {
     this.storageKey = options?.storageKey === undefined ? DEFAULT_STORAGE_KEY : options.storageKey;
     this.stepDelayMs = options?.stepDelayMs ?? 650;
     this.availability = {
       database: options?.availability?.database ?? 'ok',
-      share: options?.availability?.share ?? 'ok',
-      workspace: options?.availability?.workspace ?? (options?.workspaceOrigin === null ? 'disabled' : 'ok'),
+      babylon: options?.availability?.babylon ?? 'ok',
+      aigis: options?.availability?.aigis ?? (options?.aigisOrigin === null ? 'disabled' : 'ok'),
     };
-    this.workspaceOrigin =
-      this.availability.workspace === 'disabled'
+    this.aigisOrigin =
+      this.availability.aigis === 'disabled'
         ? null
-        : options?.workspaceOrigin !== undefined
-          ? options.workspaceOrigin
+        : options?.aigisOrigin !== undefined
+          ? options.aigisOrigin
           : '';
-    this.shareOrigin = options?.shareOrigin !== undefined ? options.shareOrigin : '';
+    this.babylonOrigin = options?.babylonOrigin !== undefined ? options.babylonOrigin : '';
     this.state = this.loadInitialState();
   }
 
   private buildBootstrap() {
     return buildBootstrapForWorld(this.state, {
-      workspaceOrigin: this.availability.workspace === 'disabled' ? null : this.workspaceOrigin,
-      shareOrigin: this.shareOrigin,
+      aigisOrigin: this.availability.aigis === 'disabled' ? null : this.aigisOrigin,
+      babylonOrigin: this.babylonOrigin,
     });
   }
 
   setServiceAvailability(patch: Partial<DemoServiceAvailability>): void {
     this.availability = { ...this.availability, ...patch };
-    if (patch.workspace === 'disabled') {
-      this.workspaceOrigin = null;
-    } else if (patch.workspace && this.workspaceOrigin === null) {
-      this.workspaceOrigin = '';
+    if (patch.aigis === 'disabled') {
+      this.aigisOrigin = null;
+    } else if (patch.aigis && this.aigisOrigin === null) {
+      this.aigisOrigin = '';
     }
   }
 
@@ -202,19 +202,19 @@ export class DemoVirtualServer {
         ready: false,
         status: 'degraded',
         database: 'unavailable',
-        share: this.availability.share,
-        workspace: this.availability.workspace,
+        babylon: this.availability.babylon,
+        aigis: this.availability.aigis,
       };
     }
     const degraded =
-      this.availability.share === 'unavailable' ||
-      this.availability.workspace === 'unavailable';
+      this.availability.babylon === 'unavailable' ||
+      this.availability.aigis === 'unavailable';
     return {
       ready: true,
       status: degraded ? 'degraded' : 'ready',
       database: 'ok',
-      share: this.availability.share,
-      workspace: this.availability.workspace,
+      babylon: this.availability.babylon,
+      aigis: this.availability.aigis,
     };
   }
 
@@ -423,15 +423,15 @@ export class DemoVirtualServer {
   }
 
   private serviceUnavailableResponse(service: StudioGrantService): VirtualHttpResponse | null {
-    if (service === 'workspace' && this.availability.workspace !== 'ok') {
+    if (service === 'aigis' && this.availability.aigis !== 'ok') {
       const msg =
-        this.availability.workspace === 'disabled'
-          ? 'Workspace service is disabled on this site'
-          : 'Workspace service is unavailable';
-      return err(503, msg, { code: 'workspace_unavailable' });
+        this.availability.aigis === 'disabled'
+          ? 'Aigis service is disabled on this site'
+          : 'Aigis service is unavailable';
+      return err(503, msg, { code: 'aigis_unavailable' });
     }
-    if (service === 'share' && this.availability.share !== 'ok') {
-      return err(503, 'Share Server is unavailable', { code: 'share_unavailable' });
+    if (service === 'babylon' && this.availability.babylon !== 'ok') {
+      return err(503, 'Babylon service is unavailable', { code: 'babylon_unavailable' });
     }
     return null;
   }
@@ -448,7 +448,7 @@ export class DemoVirtualServer {
   }
 
   private handleMintGrant(body: Record<string, unknown>): VirtualHttpResponse {
-    const service = body.service === 'workspace' || body.service === 'share' ? body.service : null;
+    const service = body.service === 'aigis' || body.service === 'babylon' ? body.service : null;
     if (!service) return err(400, 'Invalid grant service');
     const unavailable = this.serviceUnavailableResponse(service);
     if (unavailable) return unavailable;
@@ -481,14 +481,14 @@ export class DemoVirtualServer {
       if (method === 'GET' ? !access.canRead : !access.canTalk) {
         return err(403, 'Insufficient thread permissions for requested grant');
       }
-    } else if (!(service === 'share' && method === 'POST' && path === '/fed/v1/blobs')) {
-      return err(400, 'threadId may only be null for pre-thread Share Server blob uploads');
+    } else if (!(service === 'babylon' && method === 'POST' && path === '/fed/v1/blobs')) {
+      return err(400, 'threadId may only be null for pre-thread Babylon blob uploads');
     }
 
     const decodedPath = this.normalizeGrantPath(path);
     let singleUse = true;
 
-    if (service === 'workspace') {
+    if (service === 'aigis') {
       if (!threadId) return err(400, 'Workspace grant requires threadId');
       const threadPrefix = `/fed/v1/threads/${threadId}/`;
       if (!decodedPath.startsWith(threadPrefix)) {
@@ -543,7 +543,7 @@ export class DemoVirtualServer {
       used: false,
       expiresAtMs,
     });
-    const origin = service === 'workspace' ? this.workspaceOrigin : this.shareOrigin;
+    const origin = service === 'aigis' ? this.aigisOrigin : this.babylonOrigin;
     return ok({
       grant: token,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -585,12 +585,12 @@ export class DemoVirtualServer {
     if (threadId !== null && grant.threadId !== threadId) {
       return { error: err(403, 'Grant thread mismatch') };
     }
-    if (threadId === null && grant.threadId !== null && service === 'share' && method === 'POST') {
+    if (threadId === null && grant.threadId !== null && service === 'babylon' && method === 'POST') {
       return { error: err(403, 'Grant thread mismatch') };
     }
 
     const decodedPathname = this.normalizeGrantPath(pathname);
-    if (service === 'workspace' && method === 'GET' && grant.path === `/fed/v1/threads/${grant.threadId}/files*`) {
+    if (service === 'aigis' && method === 'GET' && grant.path === `/fed/v1/threads/${grant.threadId}/files*`) {
       const filesPrefix = `/fed/v1/threads/${grant.threadId}/files`;
       const gitPath = `/fed/v1/threads/${grant.threadId}/git/status`;
       const allowed =
@@ -635,7 +635,7 @@ export class DemoVirtualServer {
     if (root === 'blobs') {
       if (upper === 'POST') {
         const threadId = parsedUrl.searchParams.get('thread_id');
-        const verified = this.verifyAndConsumeGrant('share', 'POST', parsedUrl.pathname, parsedUrl.searchParams, threadId, headers);
+        const verified = this.verifyAndConsumeGrant('babylon', 'POST', parsedUrl.pathname, parsedUrl.searchParams, threadId, headers);
         if (verified.error) return verified.error;
         const name = parsedUrl.searchParams.get('name') || 'upload.bin';
         const bytes = await rawBodyToBytes(rawBody);
@@ -652,7 +652,7 @@ export class DemoVirtualServer {
         return ok({ name, media_type: mediaType, size_bytes: bytes.byteLength, sha256 });
       }
       if (upper === 'GET' && sub[0]) {
-        const verified = this.verifyAndConsumeGrant('share', 'GET', parsedUrl.pathname, parsedUrl.searchParams, null, headers);
+        const verified = this.verifyAndConsumeGrant('babylon', 'GET', parsedUrl.pathname, parsedUrl.searchParams, null, headers);
         if (verified.error) return verified.error;
         const sha = sub[0].toLowerCase();
         const stored = this.blobStore.get(sha);
@@ -1080,7 +1080,7 @@ export class DemoVirtualServer {
       if (sub[3] === 'reconcile') { this.clearRunTimer(run.runId); run.status = (body.outcome as ThreadRunItem['status']) || 'completed'; run.deliveryStage = undefined; if (typeof body.summary === 'string' && body.summary.trim()) run.summary = body.summary.trim(); return this.persistOk(); }
     }
     if (sub[1] === 'files' && method === 'GET') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'GET', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'GET', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       const files = this.state.filesByThread[thread.id] ?? [];
       for (const file of files) {
@@ -1141,7 +1141,7 @@ export class DemoVirtualServer {
       };
     }
     if (sub[1] === 'files' && sub[2] && method === 'PUT') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'PUT', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'PUT', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       if (!isOctetStreamContentType(headers)) {
         return err(415, 'Unsupported Media Type: workspace PUT accepts application/octet-stream only');
@@ -1207,14 +1207,14 @@ export class DemoVirtualServer {
       };
     }
     if (sub[1] === 'folders' && method === 'POST') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'POST', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'POST', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       const folderPath = String(body.path ?? '').trim(), cur = this.state.foldersByThread[thread.id] ?? [];
       if (folderPath && !cur.includes(folderPath)) this.state.foldersByThread[thread.id] = [...cur, folderPath].sort();
       return this.persistOk({ path: folderPath });
     }
     if (sub[1] === 'files-rename' && method === 'POST') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'POST', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'POST', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       const fromPath = String(body.from ?? ''), toPath = String(body.to ?? '');
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).map((f) => f.path === fromPath ? { ...f, path: toPath } : f.path.startsWith(`${fromPath}/`) ? { ...f, path: `${toPath}${f.path.slice(fromPath.length)}` } : f);
@@ -1222,7 +1222,7 @@ export class DemoVirtualServer {
       return this.persistOk();
     }
     if (sub[1] === 'files' && sub.length >= 3 && method === 'DELETE') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'DELETE', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'DELETE', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       const targetPath = sub.slice(2).join('/');
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => f.path !== targetPath && !f.path.startsWith(`${targetPath}/`));
@@ -1230,7 +1230,7 @@ export class DemoVirtualServer {
       return this.persistNoContent();
     }
     if (sub[1] === 'files' && sub.length === 2 && method === 'DELETE') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'DELETE', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'DELETE', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       const paths = Array.isArray(body.paths) ? body.paths.map(String) : [];
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => !paths.some((p) => f.path === p || f.path.startsWith(`${p}/`)));
@@ -1238,7 +1238,7 @@ export class DemoVirtualServer {
       return this.persistNoContent();
     }
     if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') {
-      const verified = this.verifyAndConsumeGrant('workspace', 'GET', pathname, query, thread.id, headers);
+      const verified = this.verifyAndConsumeGrant('aigis', 'GET', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
       return ok(this.state.gitByThread[thread.id] ?? ({ isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] } satisfies WorkspaceGitRepo));
     }

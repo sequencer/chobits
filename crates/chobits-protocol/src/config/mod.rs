@@ -4,8 +4,8 @@ mod site;
 
 pub use chobits_config::{AuthGateway, parse_gateway_net};
 pub use site::{
-    ResolvedInternalSettings, ResolvedShareSettings, ResolvedWorkspaceSettings, ShareSiteSettings,
-    SiteSettings, WorkspaceSiteSettings, is_trusted_gateway_peer,
+    AigisSiteSettings, BabylonSiteSettings, ResolvedAigisSettings, ResolvedBabylonSettings,
+    ResolvedInternalSettings, SiteSettings, is_trusted_gateway_peer,
 };
 
 use anyhow::{Context, Result};
@@ -517,7 +517,7 @@ pub fn detect_site_features() -> crate::types::SiteFeatures {
         memory_gb,
         harnesses: Vec::new(),
         protocol_version: Some(crate::types::PROTOCOL_VERSION),
-        share_origin: None,
+        babylon_origin: None,
     }
 }
 
@@ -540,10 +540,10 @@ mod tests {
                     "id":"dev",
                     "internal": {
                         "ca_cert_file": pki.join("ca.crt"),
-                        "workspace_cert": pki.join("workspace.crt"),
-                        "workspace_key": pki.join("workspace.key"),
-                        "share_cert": pki.join("share.crt"),
-                        "share_key": pki.join("missing.key")
+                        "aigis_cert": pki.join("aigis.crt"),
+                        "aigis_key": pki.join("aigis.key"),
+                        "babylon_cert": pki.join("babylon.crt"),
+                        "babylon_key": pki.join("missing.key")
                     }
                 },
                 "worker": {"token_file": dir.path().join("missing-token")}
@@ -557,18 +557,20 @@ mod tests {
         })
         .unwrap();
         assert!(settings.site().is_err());
-        let ws = settings.workspace_site().unwrap();
+        let aigis = settings.aigis_site().unwrap();
         use crate::spiffe::internal_pki::configured_internal_mtls;
         let transport = crate::spiffe::SpiffeTransport::default();
-        configured_internal_mtls(&ws.internal, "dev", "workspace", &transport).unwrap();
-        assert!(configured_internal_mtls(&ws.internal, "other", "workspace", &transport).is_err());
-        let share = settings.share_site().unwrap();
-        assert!(configured_internal_mtls(&share.internal, "dev", "share", &transport).is_err());
+        configured_internal_mtls(&aigis.internal, "dev", "aigis", &transport).unwrap();
+        assert!(configured_internal_mtls(&aigis.internal, "other", "aigis", &transport).is_err());
+        let babylon = settings.babylon_site().unwrap();
+        assert!(
+            configured_internal_mtls(&babylon.internal, "dev", "babylon", &transport).is_err()
+        );
         assert_eq!(
-            ws.workspace.studio_origin.as_deref(),
+            aigis.aigis.studio_origin.as_deref(),
             Some("http://127.0.0.1:8080")
         );
-        assert_eq!(ws.workspace.studio_origin, share.share.studio_origin);
+        assert_eq!(aigis.aigis.studio_origin, babylon.babylon.studio_origin);
     }
 
     #[test]
@@ -769,7 +771,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let default_site = default_settings.share_site().unwrap();
+        let default_site = default_settings.babylon_site().unwrap();
         assert_eq!(default_site.site_id, "fs.example.org");
         assert_eq!(
             default_site.storage,
@@ -788,7 +790,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            s3_settings.share_site().unwrap().storage,
+            s3_settings.babylon_site().unwrap().storage,
             crate::blobs::BlobStorageConfig::S3 {
                 bucket: "chobits-blobs".into(),
                 root: Some("prod/".into()),
@@ -806,7 +808,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert!(bad_settings.share_site().is_err());
+        assert!(bad_settings.babylon_site().is_err());
         assert!(bad_settings.site().is_ok());
     }
 

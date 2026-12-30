@@ -5384,19 +5384,19 @@ impl FederationEngine {
             .await?
             .filter(|pin| !pin.blocked)
             .ok_or_else(|| FedError::Forbidden(format!("No active pairing with '{peer_site}'")))?;
-        let origin = self.peer_share_origin(peer_site).await?.ok_or_else(|| {
-            FedError::share_unavailable(format!(
+        let origin = self.peer_babylon_origin(peer_site).await?.ok_or_else(|| {
+            FedError::babylon_unavailable(format!(
                 "Peer '{peer_site}' has no configured Share Server origin"
             ))
         })?;
-        let peer_share_origin =
+        let peer_babylon_origin =
             super::peering::validate_peer_endpoint_url(&origin, self.config.allow_loopback_peers)?;
         let share = self.share_service_for_sync();
         let stored = share
             .fetch_from_peer(
                 SharePeerFetchReq {
                     source_site: peer_site.to_owned(),
-                    peer_share_origin,
+                    peer_babylon_origin,
                     peer_trust_domain: peer.trust_domain,
                     thread: thread.clone(),
                     operation_id,

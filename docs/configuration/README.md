@@ -96,10 +96,10 @@ of the Nix store and restrict access to the account running the process.
 | Studio and human APIs behind an auth gateway | `site.auth_gateway` | Unix socket at `<runtime_dir>/proxy/http.sock` |
 | Local administrative commands | `site.admin_socket_path` | `<runtime_dir>/admin.sock` |
 | Site peering | `site.federation` | Off |
-| Share Server artifact ingress | `site.share.listen_addr` | `127.0.0.1:8791` |
-| Share Server peer blob mTLS | `site.share.peer_listen_addr` | Off. NixOS uses port `8793` when `peer_origin` is set. |
-| Workspace + preview unified ingress | `site.workspace.listen_addr` | `127.0.0.1:8793` (NixOS uses `8790`) |
-| Internal loopback mTLS (core / share / workspace) | `site.internal.core_listen_addr`, `site.share.internal_listen_addr`, `site.workspace.internal_listen_addr` | Loopback ports `8790` / `8792` / `8794` (NixOS uses `18790` / `18791` / `18792`) |
+| Babylon artifact ingress | `site.babylon.listen_addr` | `127.0.0.1:8791` |
+| Babylon peer blob mTLS | `site.babylon.peer_listen_addr` | Off. NixOS uses port `8793` when `peer_origin` is set. |
+| Aigis + preview unified ingress | `site.aigis.listen_addr` | `127.0.0.1:8793` (NixOS uses `8790`) |
+| Internal loopback mTLS (core / babylon / aigis) | `site.internal.core_listen_addr`, `site.babylon.internal_listen_addr`, `site.aigis.internal_listen_addr` | Loopback ports `8790` / `8792` / `8794` (NixOS uses `18790` / `18791` / `18792`) |
 
 ### Auth gateway
 
@@ -165,7 +165,7 @@ server URL overrides `CHOBITS_SERVER_URL` and the configured API URL. The
 worker and site must agree on the token. Workspace and workers mount the
 same working trees at the same absolute root. Keep them inaccessible to
 core and the Share Server. See
-[deployment](../deployment-and-ci.md#share-server-and-workspace-rollout).
+[deployment](../deployment-and-ci.md#babylon-and-aigis-rollout).
 
 ```sh
 codex-chan connect --config /etc/chobits/config.json --check
@@ -254,28 +254,27 @@ In the multi-service layout ([architecture](../architecture.md#44-site-services)
 configuration defines three service-boundary sections while keeping `site.blobs` and
 `paths.workspaces_dir` unchanged:
 
-- `site.share`: `internal_listen_addr` (loopback-only), `listen_addr`,
-  `peer_listen_addr`, `public_origin` (`shareOrigin`), and `peer_origin`
-  (advertised to peers as `features.share_origin`).
-- `site.workspace`: set to `null` (or `services.chobits.workspace.enable = false`
-  in NixOS) to disable workspace and report `"workspace": "disabled"`. When
+- `site.babylon`: `internal_listen_addr` (loopback-only), `listen_addr`,
+  `peer_listen_addr`, `public_origin` (`babylonOrigin`), and `peer_origin`
+  (advertised to peers as `features.babylon_origin`).
+- `site.aigis`: set to `null` (or `services.chobits.aigis.enable = false`
+  in NixOS) to disable Aigis and report `"aigis": "disabled"`. When
   enabled, configures `internal_listen_addr` (loopback-only),
   `listen_addr` (unified host ingress for workspace APIs and previews),
-  `public_origin` (`workspaceOrigin`), `max_upload_bytes` (default 512 MiB),
+  `public_origin` (`aigisOrigin`), `max_upload_bytes` (default 512 MiB),
   and `preview` (`domain`, `studio_origin`, `plugins`, replacing the retired
   `CHOBITS_PREVIEW_CONFIG` `listen_addr` and NixOS `services.chobits.preview.port`).
 - `site.internal`: `core_listen_addr` (loopback-only internal callback mTLS
-  listener) plus optional `ca_cert_file`, `core_cert`, `core_key`, `share_cert`,
-  `share_key`, `workspace_cert`, and `workspace_key` when not using SPIFFE.
+  listener) plus optional `ca_cert_file`, `core_cert`, `core_key`, `babylon_cert`,
+  `babylon_key`, `aigis_cert`, and `aigis_key` when not using SPIFFE.
 
-On NixOS, `nixosModules.chobits` packages `chobits.service` (`chobits`),
-`babylon.service` (`babylon`), and optional
-`aigis.service` (`aigis`) as independently supervised
-units without `Requires=`/`BindsTo=` coupling core to companion services.
-`nixosModules.worker` always runs `chobits-worker@.service` under the dedicated
-`chobits-worker` account (even when co-located), sharing only `paths.workspaces_dir`
-via the `chobits-worktree` group (`services.chobits.workspaceGroup`). Each
-service binary (`chobits serve`, `babylon`, `aigis`) supports `--check`.
+On NixOS, `nixosModules.chobits` packages `chobits.service` (`chobits`, `974`),
+`babylon.service` (`babylon`, `975`), and optional `aigis.service` (`aigis`, `976`)
+as independently supervised units without `Requires=`/`BindsTo=` coupling core to
+companion services. `nixosModules.worker` runs `chobits-worker@.service` under the
+unified `aigis` account (`0700 aigis:aigis` on `paths.workspaces_dir`), keeping
+`site.db`, `blobs/`, and `root`-owned internal mTLS keys isolated from worker
+harnesses. Each service binary (`chobits serve`, `babylon`, `aigis`) supports `--check`.
 Run each check under its own account. Set `ca_cert_file` and a distinct
 certificate and key pair per enabled role when providing explicit internal
 TLS files. Keep private keys separate. The single-user development setup

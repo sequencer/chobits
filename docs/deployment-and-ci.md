@@ -16,7 +16,7 @@ nix build .#chobits-site-package .#chobits-worker-package
 | Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `aigis`, `babylon`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
 | Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, `claude-chan`, and `erza` (`chobits-workers`), `zstd` (for `.tar.zst` directory snapshots), and default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
 
-See [service accounts and permissions](#share-server-and-workspace-rollout)
+See [service accounts and permissions](#babylon-and-aigis-rollout)
 before switching an existing installation to separate units.
 
 ### Overriding bundled harnesses on a host
@@ -140,31 +140,28 @@ identity key and workspaces. `/run/chobits` is ephemeral.
 
 Check the running site with `chobits status --json`. The worker listener (default `http://127.0.0.1:8787`) provides `/healthz` for liveness, `/readyz` for readiness, and `/version` for the build version and Git revision.
 
-### Share Server and workspace rollout
+### Babylon and Aigis rollout
 
 Run each [site binary](architecture.md#44-site-services) in its own
-systemd unit. Replace the previous workspace and storage units with
-`aigis.service` and `babylon.service` in the same deployment. Update
-SPIRE systemd selectors, monitoring and unit overrides. Keep `site.workspace`,
-`site.share`, the corresponding SPIFFE paths, account IDs and data paths.
+systemd unit (`chobits.service`, `babylon.service`, and optional
+`aigis.service`). Update SPIRE systemd selectors, monitoring, `site.aigis` /
+`site.babylon` config keys, SPIFFE paths (`/site/<id>/aigis`, `/site/<id>/babylon`),
+and Unix accounts together.
 Stop old processes before starting replacements on the same listeners.
 Use `chobits serve --check`, `aigis --check` and `babylon --check` with
 the same configuration and role credentials as the units.
 
-Provision separate core (`chobits`), Share Server (`chobits-share`),
-workspace (`chobits-workspace`) and worker (`chobits-worker`) accounts, plus a
-shared `chobits-worktree` group containing only `chobits-workspace` and
-`chobits-worker`. Keep service keys private to their unit. Set `<workspaces_dir>`
-to `0710` (`chobits-workspace:chobits-worktree`) so workers can traverse known
-`<workspace_id>` UUID directories without listing, creating, renaming or
-replacing top-level UUID entries. Publish each `<workspaces_dir>/<workspace_id>`
-with `2770` (`chobits-workspace:chobits-worktree`) and default POSIX ACLs
-(`d:u::rwx,d:g::rwx,d:o::---`) so worker edits and create-only Studio **Files**
-uploads are readable and writable in both directions, including under
-`--fs-isolate` and across service restarts. Keep private checkout and upload
-staging (`0700`, `chobits-workspace:chobits-workspace`) outside worker
-traversal. On Linux hosts that prefer `0700` trees, an optional persistent
-idmapped mount in the worker namespace may be used instead.
+Provision three site accounts: core (`chobits`, `974`), Babylon (`babylon`, `975`),
+and Aigis (`aigis`, `976`, also used by co-located `chobits-worker@` instances).
+Keep `<state_dir>/credentials/internal-mtls/` owned by `root:root` (`0700` dir,
+`0600` private keys) and inject each unit's certificate and key exclusively via
+systemd `LoadCredential` so co-located worker harnesses cannot read service keys
+from disk. Set `<workspaces_dir>` and each published `<workspaces_dir>/<workspace_id>`
+to `0700` (`aigis:aigis`, `UMask=0077`) so Aigis and co-located workers read and
+write workspace trees directly without shared groups or POSIX ACLs, while core
+(`chobits`) and Babylon (`babylon`) have no workspace access. When `--fs-isolate`
+is enabled on workers, Bubblewrap also masks `/var/lib/aigis` and
+`/var/lib/chobits/credentials`.
 
 Configure OpenDAL only in `babylon.service`.
 The `site.blobs` settings select `fs` or `s3` (for example, Cloudflare R2 or
@@ -197,7 +194,7 @@ lifecycle rule for complete objects. It cannot see the site's references.
 1. Schedule the change with affected peer operators and workers. Prepare
    matched local units (`chobits.service`, `babylon.service`, optional
    `aigis.service`), Studio and adapters. Configure each site's
-   `site.share.peer_origin` so peers advertise `features.share_origin` during
+   `site.babylon.peer_origin` so peers advertise `features.babylon_origin` during
    pairing/refresh, alongside separate [transfer identities](server-spec.md#direct-artifact-transfers)
    on both sides. Verify worker reachability and peer authentication in
    both directions. Do not switch a pair with an incompatible endpoint.
@@ -213,7 +210,7 @@ lifecycle rule for complete objects. It cannot see the site's references.
    and edits. Route the workspace host and preview wildcard to the new
    [workspace listener](workspace-previews.md#install-on-a-site). Retire
    the separate preview port. Check loopback-only internal APIs. Switch
-   dashboards from `storage` to `share` and route core traffic by
+   dashboards to track `babylon` and `aigis` and route core traffic by
    [readiness](server-spec.md#84-service-availability).
 4. Before reopening access, check an existing edited tree, a new checkout,
    a preview and a worker edit visible on refresh in read-only Monaco.

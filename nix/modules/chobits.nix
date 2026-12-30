@@ -65,10 +65,10 @@ let
     else
       null;
 
-  effectiveSharePeerListenAddress =
-    if cfg.share.peerListenAddress != null then
-      cfg.share.peerListenAddress
-    else if cfg.share.peerOrigin != null then
+  effectiveBabylonPeerListenAddress =
+    if cfg.babylon.peerListenAddress != null then
+      cfg.babylon.peerListenAddress
+    else if cfg.babylon.peerOrigin != null then
       "0.0.0.0"
     else
       null;
@@ -77,10 +77,10 @@ let
     cfg.internal.caBundleFile != null
     || cfg.internal.coreCertFile != null
     || cfg.internal.coreKeyFile != null
-    || cfg.internal.shareCertFile != null
-    || cfg.internal.shareKeyFile != null
-    || cfg.internal.workspaceCertFile != null
-    || cfg.internal.workspaceKeyFile != null;
+    || cfg.internal.babylonCertFile != null
+    || cfg.internal.babylonKeyFile != null
+    || cfg.internal.aigisCertFile != null
+    || cfg.internal.aigisKeyFile != null;
 
   autoInternalMtls = !cfg.spiffe.enable && !hasExplicitInternalTls;
 
@@ -110,35 +110,35 @@ let
     else
       null;
 
-  effectiveInternalShareCert =
-    if cfg.internal.shareCertFile != null then
-      cfg.internal.shareCertFile
+  effectiveInternalBabylonCert =
+    if cfg.internal.babylonCertFile != null then
+      cfg.internal.babylonCertFile
     else if autoInternalMtls then
-      "${internalMtlsDir}/share/cert.pem"
+      "${internalMtlsDir}/babylon/cert.pem"
     else
       null;
 
-  effectiveInternalShareKey =
-    if cfg.internal.shareKeyFile != null then
-      cfg.internal.shareKeyFile
+  effectiveInternalBabylonKey =
+    if cfg.internal.babylonKeyFile != null then
+      cfg.internal.babylonKeyFile
     else if autoInternalMtls then
-      "${internalMtlsDir}/share/key.pem"
+      "${internalMtlsDir}/babylon/key.pem"
     else
       null;
 
-  effectiveInternalWorkspaceCert =
-    if cfg.internal.workspaceCertFile != null then
-      cfg.internal.workspaceCertFile
+  effectiveInternalAigisCert =
+    if cfg.internal.aigisCertFile != null then
+      cfg.internal.aigisCertFile
     else if autoInternalMtls then
-      "${internalMtlsDir}/workspace/cert.pem"
+      "${internalMtlsDir}/aigis/cert.pem"
     else
       null;
 
-  effectiveInternalWorkspaceKey =
-    if cfg.internal.workspaceKeyFile != null then
-      cfg.internal.workspaceKeyFile
+  effectiveInternalAigisKey =
+    if cfg.internal.aigisKeyFile != null then
+      cfg.internal.aigisKeyFile
     else if autoInternalMtls then
-      "${internalMtlsDir}/workspace/key.pem"
+      "${internalMtlsDir}/aigis/key.pem"
     else
       null;
 
@@ -150,16 +150,16 @@ let
       "internal-mtls-key:${effectiveInternalCoreKey}"
     ];
 
-  shareCredentials = lib.optionals (effectiveInternalCa != null) [
+  babylonCredentials = lib.optionals (effectiveInternalCa != null) [
     "internal-mtls-ca:${effectiveInternalCa}"
-    "internal-mtls-cert:${effectiveInternalShareCert}"
-    "internal-mtls-key:${effectiveInternalShareKey}"
+    "internal-mtls-cert:${effectiveInternalBabylonCert}"
+    "internal-mtls-key:${effectiveInternalBabylonKey}"
   ];
 
-  workspaceCredentials = lib.optionals (effectiveInternalCa != null) [
+  aigisCredentials = lib.optionals (effectiveInternalCa != null) [
     "internal-mtls-ca:${effectiveInternalCa}"
-    "internal-mtls-cert:${effectiveInternalWorkspaceCert}"
-    "internal-mtls-key:${effectiveInternalWorkspaceKey}"
+    "internal-mtls-cert:${effectiveInternalAigisCert}"
+    "internal-mtls-key:${effectiveInternalAigisKey}"
   ];
 
   tcpListeners =
@@ -175,14 +175,14 @@ let
         port = cfg.internal.corePort;
       }
       {
-        name = "share ingress (share.ingressListenAddress/ingressPort)";
-        addr = cfg.share.ingressListenAddress;
-        port = cfg.share.ingressPort;
+        name = "babylon ingress (babylon.ingressListenAddress/ingressPort)";
+        addr = cfg.babylon.ingressListenAddress;
+        port = cfg.babylon.ingressPort;
       }
       {
-        name = "share internal (share.internalListenAddress/internalPort)";
-        addr = cfg.share.internalListenAddress;
-        port = cfg.share.internalPort;
+        name = "babylon internal (babylon.internalListenAddress/internalPort)";
+        addr = cfg.babylon.internalListenAddress;
+        port = cfg.babylon.internalPort;
       }
     ]
     ++ lib.optional (cfg.authGatewayListenAddress != null) {
@@ -195,21 +195,21 @@ let
       addr = effectivePeerListenAddress;
       port = cfg.peerPort;
     }
-    ++ lib.optional (effectiveSharePeerListenAddress != null) {
-      name = "share peer mTLS (share.peerListenAddress/peerPort)";
-      addr = effectiveSharePeerListenAddress;
-      port = cfg.share.peerPort;
+    ++ lib.optional (effectiveBabylonPeerListenAddress != null) {
+      name = "babylon peer mTLS (babylon.peerListenAddress/peerPort)";
+      addr = effectiveBabylonPeerListenAddress;
+      port = cfg.babylon.peerPort;
     }
-    ++ lib.optionals cfg.workspace.enable [
+    ++ lib.optionals cfg.aigis.enable [
       {
-        name = "workspace ingress (workspace.ingressListenAddress/ingressPort)";
-        addr = cfg.workspace.ingressListenAddress;
-        port = cfg.workspace.ingressPort;
+        name = "aigis ingress (aigis.ingressListenAddress/ingressPort)";
+        addr = cfg.aigis.ingressListenAddress;
+        port = cfg.aigis.ingressPort;
       }
       {
-        name = "workspace internal (workspace.internalListenAddress/internalPort)";
-        addr = cfg.workspace.internalListenAddress;
-        port = cfg.workspace.internalPort;
+        name = "aigis internal (aigis.internalListenAddress/internalPort)";
+        addr = cfg.aigis.internalListenAddress;
+        port = cfg.aigis.internalPort;
       }
     ];
 
@@ -232,13 +232,13 @@ in
     (lib.mkRemovedOptionModule [ "services" "chobits" "preview" "port" ] ''
       The standalone preview port has been retired. Workspace previews now share
       aigis.service's unified host ingress listener configured via
-      `services.chobits.workspace.ingressListenAddress` and
-      `services.chobits.workspace.ingressPort`.
+      `services.chobits.aigis.ingressListenAddress` and
+      `services.chobits.aigis.ingressPort`.
     '')
   ];
 
   options.services.chobits = {
-    enable = lib.mkEnableOption "Chobits federation site services (core, Share Server, and optional workspace)";
+    enable = lib.mkEnableOption "Chobits federation site services (core, Babylon, and optional Aigis)";
 
     package = lib.mkPackageOption pkgs "chobits" {
       extraDescription = "Must provide `chobits`, `babylon`, `aigis`, and wrapped `share/chobits/studio`.";
@@ -363,16 +363,6 @@ in
       description = "Whether to create `services.chobits.authGatewayGroup` automatically.";
     };
 
-    workspaceGroup = lib.mkOption {
-      type = lib.types.str;
-      default = "chobits-worktree";
-      description = ''
-        Shared Unix group granted traversal access to `workspacesDir` (`0710`) and
-        read/write access to published `<workspace_id>` directories (`2770` + default POSIX ACLs).
-        Contains only `chobits-workspace` and `chobits-worker`.
-      '';
-    };
-
     peerListenAddress = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -425,7 +415,7 @@ in
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/chobits";
-      description = "Persistent state directory storing core's `site.db` and `credentials/`, plus `blobs/` (owned by `chobits-share`) and `workspaces/` (owned by `chobits-workspace`) (`paths.state_dir`).";
+      description = "Persistent state directory storing core's `site.db` and `credentials/`, plus `blobs/` (owned by `babylon`) and `workspaces/` (owned by `aigis`) (`paths.state_dir`).";
     };
 
     runtimeDir = lib.mkOption {
@@ -438,7 +428,7 @@ in
       type = lib.types.str;
       default = "${cfg.stateDir}/workspaces";
       defaultText = lib.literalExpression ''"''${config.services.chobits.stateDir}/workspaces"'';
-      description = "Shared per-ThreadRef workspaces root directory (`paths.workspaces_dir`, `<workspaces_dir>/<workspace_id>`, `0710 chobits-workspace:chobits-worktree`).";
+      description = "Per-ThreadRef workspaces root directory (`paths.workspaces_dir`, `<workspaces_dir>/<workspace_id>`, `0700 aigis:aigis`).";
     };
 
     workingDirectory = lib.mkOption {
@@ -472,7 +462,7 @@ in
       description = ''
         Runtime path to a file containing the raw bearer token shared between the Chobits core
         server and its HTTP workers. Loaded via systemd `LoadCredential` (`worker-token`) so
-        secrets are never written into `/nix/store` or exposed to `chobits-share`/`chobits-workspace`.
+        secrets are never written into `/nix/store` or exposed to `babylon`/`aigis`.
       '';
     };
 
@@ -509,22 +499,22 @@ in
       description = "Systemd `TasksMax` resource limit for `chobits.service`.";
     };
 
-    share = {
+    babylon = {
       user = lib.mkOption {
         type = lib.types.str;
-        default = "chobits-share";
+        default = "babylon";
         description = "Unix user account running `babylon.service`.";
       };
 
       group = lib.mkOption {
         type = lib.types.str;
-        default = "chobits-share";
+        default = "babylon";
         description = "Unix group running `babylon.service`.";
       };
 
       stateDir = lib.mkOption {
         type = lib.types.str;
-        default = "/var/lib/chobits-share";
+        default = "/var/lib/babylon";
         description = "Private persistent state directory owned exclusively by `babylon.service` (`0700`).";
       };
 
@@ -538,72 +528,72 @@ in
       ingressListenAddress = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1";
-        description = "IP address for the Share Server client artifact ingress listener (`site.share.listen_addr`).";
+        description = "IP address for the Babylon client artifact ingress listener (`site.babylon.listen_addr`).";
       };
 
       ingressPort = lib.mkOption {
         type = lib.types.port;
         default = 8791;
-        description = "TCP port for the Share Server client artifact ingress listener.";
+        description = "TCP port for the Babylon client artifact ingress listener.";
       };
 
       allowNonLoopbackIngress = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Allow binding the Share Server client ingress listener outside loopback.";
+        description = "Allow binding the Babylon client ingress listener outside loopback.";
       };
 
       openIngressFirewall = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Whether to open `services.chobits.share.ingressPort` in the NixOS firewall.";
+        description = "Whether to open `services.chobits.babylon.ingressPort` in the NixOS firewall.";
       };
 
       publicOrigin = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "https://share.example.org";
-        description = "Public origin advertised to Studio and workers (`site.share.public_origin`, `shareOrigin`).";
+        example = "https://babylon.example.org";
+        description = "Public origin advertised to Studio and workers (`site.babylon.public_origin`, `babylonOrigin`).";
       };
 
       peerListenAddress = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          Optional IP address for the Share Server peer blob mTLS listener (`site.share.peer_listen_addr`).
-          Defaults to `0.0.0.0` when `services.chobits.share.peerOrigin` is set.
+          Optional IP address for the Babylon peer blob mTLS listener (`site.babylon.peer_listen_addr`).
+          Defaults to `0.0.0.0` when `services.chobits.babylon.peerOrigin` is set.
         '';
       };
 
       peerPort = lib.mkOption {
         type = lib.types.port;
         default = 8793;
-        description = "TCP port for the Share Server peer blob mTLS listener.";
+        description = "TCP port for the Babylon peer blob mTLS listener.";
       };
 
       openPeerFirewall = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Whether to open `services.chobits.share.peerPort` in the NixOS firewall.";
+        description = "Whether to open `services.chobits.babylon.peerPort` in the NixOS firewall.";
       };
 
       peerOrigin = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         example = "https://site-a.internal:8793";
-        description = "Reachable HTTPS Share Server peer origin advertised to federated peers as `features.share_origin` (`site.share.peer_origin`).";
+        description = "Reachable HTTPS Babylon peer origin advertised to federated peers as `features.babylon_origin` (`site.babylon.peer_origin`).";
       };
 
       internalListenAddress = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1";
-        description = "Loopback IP address for the Share Server internal mTLS listener (`site.share.internal_listen_addr`). Must be loopback.";
+        description = "Loopback IP address for the Babylon internal mTLS listener (`site.babylon.internal_listen_addr`). Must be loopback.";
       };
 
       internalPort = lib.mkOption {
         type = lib.types.port;
         default = 18791;
-        description = "Loopback TCP port for the Share Server internal mTLS listener.";
+        description = "Loopback TCP port for the Babylon internal mTLS listener.";
       };
 
       environmentFile = lib.mkOption {
@@ -637,82 +627,82 @@ in
       };
     };
 
-    workspace = {
+    aigis = {
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
         description = ''
           Whether to enable `aigis.service` (workspace file APIs, Git operations,
-          and unified preview gateway). When `false`, `site.workspace` is emitted as `null`
-          (disabled), no workspace service is started, and core reports `"workspace": "disabled"`.
+          and unified preview gateway). When `false`, `site.aigis` is emitted as `null`
+          (disabled), no Aigis service is started, and core reports `"aigis": "disabled"`.
         '';
       };
 
       user = lib.mkOption {
         type = lib.types.str;
-        default = "chobits-workspace";
-        description = "Unix user account running `aigis.service`.";
+        default = "aigis";
+        description = "Unix user account running `aigis.service` (also shared by co-located `chobits-worker@` instances).";
       };
 
       group = lib.mkOption {
         type = lib.types.str;
-        default = "chobits-workspace";
-        description = "Unix group running `aigis.service`.";
+        default = "aigis";
+        description = "Unix group running `aigis.service` (also shared by co-located `chobits-worker@` instances).";
       };
 
       stateDir = lib.mkOption {
         type = lib.types.str;
-        default = "/var/lib/chobits-workspace";
+        default = "/var/lib/aigis";
         description = "Private persistent state and temporary staging/Git credential directory owned exclusively by `aigis.service` (`0700`).";
       };
 
       ingressListenAddress = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1";
-        description = "IP address for the unified Workspace + Preview host ingress listener (`site.workspace.listen_addr`).";
+        description = "IP address for the unified Aigis + Preview host ingress listener (`site.aigis.listen_addr`).";
       };
 
       ingressPort = lib.mkOption {
         type = lib.types.port;
         default = 8790;
-        description = "TCP port for the unified Workspace + Preview host ingress listener.";
+        description = "TCP port for the unified Aigis + Preview host ingress listener.";
       };
 
       allowNonLoopbackIngress = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Allow binding the Workspace ingress listener outside loopback.";
+        description = "Allow binding the Aigis ingress listener outside loopback.";
       };
 
       openIngressFirewall = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Whether to open `services.chobits.workspace.ingressPort` in the NixOS firewall.";
+        description = "Whether to open `services.chobits.aigis.ingressPort` in the NixOS firewall.";
       };
 
       publicOrigin = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "https://workspace.example.org";
-        description = "Public origin advertised to Studio (`site.workspace.public_origin`, `workspaceOrigin`).";
+        example = "https://aigis.example.org";
+        description = "Public origin advertised to Studio (`site.aigis.public_origin`, `aigisOrigin`).";
       };
 
       maxUploadBytes = lib.mkOption {
         type = lib.types.nullOr lib.types.int;
         default = null;
-        description = "Optional maximum workspace file upload size in bytes (`site.workspace.max_upload_bytes`, default 512 MiB).";
+        description = "Optional maximum workspace file upload size in bytes (`site.aigis.max_upload_bytes`, default 512 MiB).";
       };
 
       internalListenAddress = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1";
-        description = "Loopback IP address for the Workspace internal mTLS listener (`site.workspace.internal_listen_addr`). Must be loopback.";
+        description = "Loopback IP address for the Aigis internal mTLS listener (`site.aigis.internal_listen_addr`). Must be loopback.";
       };
 
       internalPort = lib.mkOption {
         type = lib.types.port;
         default = 18792;
-        description = "Loopback TCP port for the Workspace internal mTLS listener.";
+        description = "Loopback TCP port for the Aigis internal mTLS listener.";
       };
 
       environmentFile = lib.mkOption {
@@ -781,28 +771,28 @@ in
         description = "Optional path to core's internal mTLS private key PEM (loaded via systemd `LoadCredential`).";
       };
 
-      shareCertFile = lib.mkOption {
+      babylonCertFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional path to Share Server's internal mTLS leaf certificate PEM (loaded via systemd `LoadCredential`).";
+        description = "Optional path to Babylon's internal mTLS leaf certificate PEM (loaded via systemd `LoadCredential`).";
       };
 
-      shareKeyFile = lib.mkOption {
+      babylonKeyFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional path to Share Server's internal mTLS private key PEM (loaded via systemd `LoadCredential`).";
+        description = "Optional path to Babylon's internal mTLS private key PEM (loaded via systemd `LoadCredential`).";
       };
 
-      workspaceCertFile = lib.mkOption {
+      aigisCertFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional path to Workspace's internal mTLS leaf certificate PEM (loaded via systemd `LoadCredential`).";
+        description = "Optional path to Aigis's internal mTLS leaf certificate PEM (loaded via systemd `LoadCredential`).";
       };
 
-      workspaceKeyFile = lib.mkOption {
+      aigisKeyFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional path to Workspace's internal mTLS private key PEM (loaded via systemd `LoadCredential`).";
+        description = "Optional path to Aigis's internal mTLS private key PEM (loaded via systemd `LoadCredential`).";
       };
     };
 
@@ -851,8 +841,8 @@ in
       }
       {
         assertion =
-          (cfg.enable && effectiveSharePeerListenAddress != null) -> cfg.share.peerOrigin != null;
-        message = "Share Server peer mTLS requires services.chobits.share.peerOrigin (the advertised HTTPS origin).";
+          (cfg.enable && effectiveBabylonPeerListenAddress != null) -> cfg.babylon.peerOrigin != null;
+        message = "Babylon peer mTLS requires services.chobits.babylon.peerOrigin (the advertised HTTPS origin).";
       }
       {
         assertion = cfg.enable -> (isLoopback cfg.listenAddress || cfg.allowNonLoopback);
@@ -863,19 +853,19 @@ in
       }
       {
         assertion =
-          cfg.enable -> (isLoopback cfg.share.ingressListenAddress || cfg.share.allowNonLoopbackIngress);
+          cfg.enable -> (isLoopback cfg.babylon.ingressListenAddress || cfg.babylon.allowNonLoopbackIngress);
         message = ''
-          services.chobits.share.ingressListenAddress (${cfg.share.ingressListenAddress}) is not a loopback address.
-          Set services.chobits.share.allowNonLoopbackIngress = true to expose Share Server ingress outside localhost.
+          services.chobits.babylon.ingressListenAddress (${cfg.babylon.ingressListenAddress}) is not a loopback address.
+          Set services.chobits.babylon.allowNonLoopbackIngress = true to expose Babylon ingress outside localhost.
         '';
       }
       {
         assertion =
-          (cfg.enable && cfg.workspace.enable)
-          -> (isLoopback cfg.workspace.ingressListenAddress || cfg.workspace.allowNonLoopbackIngress);
+          (cfg.enable && cfg.aigis.enable)
+          -> (isLoopback cfg.aigis.ingressListenAddress || cfg.aigis.allowNonLoopbackIngress);
         message = ''
-          services.chobits.workspace.ingressListenAddress (${cfg.workspace.ingressListenAddress}) is not a loopback address.
-          Set services.chobits.workspace.allowNonLoopbackIngress = true to expose Workspace ingress outside localhost.
+          services.chobits.aigis.ingressListenAddress (${cfg.aigis.ingressListenAddress}) is not a loopback address.
+          Set services.chobits.aigis.allowNonLoopbackIngress = true to expose Aigis ingress outside localhost.
         '';
       }
       {
@@ -883,16 +873,16 @@ in
         message = "services.chobits.internal.coreListenAddress (${cfg.internal.coreListenAddress}) must be a loopback address.";
       }
       {
-        assertion = cfg.enable -> isLoopback cfg.share.internalListenAddress;
-        message = "services.chobits.share.internalListenAddress (${cfg.share.internalListenAddress}) must be a loopback address.";
+        assertion = cfg.enable -> isLoopback cfg.babylon.internalListenAddress;
+        message = "services.chobits.babylon.internalListenAddress (${cfg.babylon.internalListenAddress}) must be a loopback address.";
       }
       {
-        assertion = (cfg.enable && cfg.workspace.enable) -> isLoopback cfg.workspace.internalListenAddress;
-        message = "services.chobits.workspace.internalListenAddress (${cfg.workspace.internalListenAddress}) must be a loopback address.";
+        assertion = (cfg.enable && cfg.aigis.enable) -> isLoopback cfg.aigis.internalListenAddress;
+        message = "services.chobits.aigis.internalListenAddress (${cfg.aigis.internalListenAddress}) must be a loopback address.";
       }
       {
-        assertion = (cfg.enable && cfg.preview.enable) -> cfg.workspace.enable;
-        message = "services.chobits.preview.enable requires services.chobits.workspace.enable = true.";
+        assertion = (cfg.enable && cfg.preview.enable) -> cfg.aigis.enable;
+        message = "services.chobits.preview.enable requires services.chobits.aigis.enable = true.";
       }
       {
         assertion =
@@ -901,9 +891,9 @@ in
             cfg.internal.caBundleFile != null
             && cfg.internal.coreCertFile != null
             && cfg.internal.coreKeyFile != null
-            && cfg.internal.shareCertFile != null
-            && cfg.internal.shareKeyFile != null
-            && (!cfg.workspace.enable || (cfg.internal.workspaceCertFile != null && cfg.internal.workspaceKeyFile != null))
+            && cfg.internal.babylonCertFile != null
+            && cfg.internal.babylonKeyFile != null
+            && (!cfg.aigis.enable || (cfg.internal.aigisCertFile != null && cfg.internal.aigisKeyFile != null))
           );
         message = "When specifying explicit services.chobits.internal TLS files, set caBundleFile and matching cert/key files for every enabled site service.";
       }
@@ -925,36 +915,31 @@ in
       gid = lib.mkDefault 974;
     };
 
-    users.users.chobits-share = lib.mkIf (cfg.enable && cfg.share.user == "chobits-share") {
+    users.users.babylon = lib.mkIf (cfg.enable && cfg.babylon.user == "babylon") {
       isSystemUser = true;
       uid = lib.mkDefault 975;
-      group = cfg.share.group;
-      home = cfg.share.stateDir;
+      group = cfg.babylon.group;
+      home = cfg.babylon.stateDir;
       createHome = false;
     };
 
-    users.groups.chobits-share = lib.mkIf (cfg.enable && cfg.share.group == "chobits-share") {
+    users.groups.babylon = lib.mkIf (cfg.enable && cfg.babylon.group == "babylon") {
       gid = lib.mkDefault 975;
     };
 
-    users.users.chobits-workspace =
-      lib.mkIf (cfg.enable && cfg.workspace.enable && cfg.workspace.user == "chobits-workspace") {
+    users.users.aigis =
+      lib.mkIf (cfg.enable && cfg.aigis.enable && cfg.aigis.user == "aigis") {
         isSystemUser = true;
         uid = lib.mkDefault 976;
-        group = cfg.workspace.group;
-        extraGroups = [ cfg.workspaceGroup ];
-        home = cfg.workspace.stateDir;
+        group = cfg.aigis.group;
+        home = lib.mkDefault cfg.aigis.stateDir;
         createHome = false;
       };
 
-    users.groups.chobits-workspace =
-      lib.mkIf (cfg.enable && cfg.workspace.enable && cfg.workspace.group == "chobits-workspace") {
+    users.groups.aigis =
+      lib.mkIf (cfg.enable && cfg.aigis.enable && cfg.aigis.group == "aigis") {
         gid = lib.mkDefault 976;
       };
-
-    users.groups.${cfg.workspaceGroup} = lib.mkIf (cfg.enable && cfg.workspace.enable) {
-      gid = lib.mkDefault 978;
-    };
 
     users.groups.${cfg.authGatewayGroup} = lib.mkIf (
       cfg.enable && cfg.authGatewaySocket != null && cfg.createAuthGatewayGroup
@@ -994,33 +979,33 @@ in
               else
                 null
             );
-            share =
+            babylon =
               {
-                internal_listen_addr = lib.mkDefault "${formatHost cfg.share.internalListenAddress}:${toString cfg.share.internalPort}";
-                listen_addr = lib.mkDefault "${formatHost cfg.share.ingressListenAddress}:${toString cfg.share.ingressPort}";
-                allow_non_loopback = lib.mkDefault cfg.share.allowNonLoopbackIngress;
+                internal_listen_addr = lib.mkDefault "${formatHost cfg.babylon.internalListenAddress}:${toString cfg.babylon.internalPort}";
+                listen_addr = lib.mkDefault "${formatHost cfg.babylon.ingressListenAddress}:${toString cfg.babylon.ingressPort}";
+                allow_non_loopback = lib.mkDefault cfg.babylon.allowNonLoopbackIngress;
               }
-              // lib.optionalAttrs (cfg.share.publicOrigin != null) {
-                public_origin = lib.mkDefault cfg.share.publicOrigin;
+              // lib.optionalAttrs (cfg.babylon.publicOrigin != null) {
+                public_origin = lib.mkDefault cfg.babylon.publicOrigin;
               }
-              // lib.optionalAttrs (effectiveSharePeerListenAddress != null) {
-                peer_listen_addr = lib.mkDefault "${formatHost effectiveSharePeerListenAddress}:${toString cfg.share.peerPort}";
+              // lib.optionalAttrs (effectiveBabylonPeerListenAddress != null) {
+                peer_listen_addr = lib.mkDefault "${formatHost effectiveBabylonPeerListenAddress}:${toString cfg.babylon.peerPort}";
               }
-              // lib.optionalAttrs (cfg.share.peerOrigin != null) {
-                peer_origin = lib.mkDefault cfg.share.peerOrigin;
+              // lib.optionalAttrs (cfg.babylon.peerOrigin != null) {
+                peer_origin = lib.mkDefault cfg.babylon.peerOrigin;
               };
-            workspace = lib.mkDefault (
-              if cfg.workspace.enable then
+            aigis = lib.mkDefault (
+              if cfg.aigis.enable then
                 {
-                  internal_listen_addr = "${formatHost cfg.workspace.internalListenAddress}:${toString cfg.workspace.internalPort}";
-                  listen_addr = "${formatHost cfg.workspace.ingressListenAddress}:${toString cfg.workspace.ingressPort}";
-                  allow_non_loopback = cfg.workspace.allowNonLoopbackIngress;
+                  internal_listen_addr = "${formatHost cfg.aigis.internalListenAddress}:${toString cfg.aigis.internalPort}";
+                  listen_addr = "${formatHost cfg.aigis.ingressListenAddress}:${toString cfg.aigis.ingressPort}";
+                  allow_non_loopback = cfg.aigis.allowNonLoopbackIngress;
                 }
-                // lib.optionalAttrs (cfg.workspace.publicOrigin != null) {
-                  public_origin = cfg.workspace.publicOrigin;
+                // lib.optionalAttrs (cfg.aigis.publicOrigin != null) {
+                  public_origin = cfg.aigis.publicOrigin;
                 }
-                // lib.optionalAttrs (cfg.workspace.maxUploadBytes != null) {
-                  max_upload_bytes = cfg.workspace.maxUploadBytes;
+                // lib.optionalAttrs (cfg.aigis.maxUploadBytes != null) {
+                  max_upload_bytes = cfg.aigis.maxUploadBytes;
                 }
                 // lib.optionalAttrs cfg.preview.enable {
                   preview = {
@@ -1040,17 +1025,17 @@ in
                 ca_cert_file = lib.mkDefault effectiveInternalCa;
                 core_cert = lib.mkDefault effectiveInternalCoreCert;
                 core_key = lib.mkDefault effectiveInternalCoreKey;
-                share_cert = lib.mkDefault effectiveInternalShareCert;
-                share_key = lib.mkDefault effectiveInternalShareKey;
+                babylon_cert = lib.mkDefault effectiveInternalBabylonCert;
+                babylon_key = lib.mkDefault effectiveInternalBabylonKey;
               }
-              // lib.optionalAttrs (effectiveInternalCa != null && cfg.workspace.enable) {
-                workspace_cert = lib.mkDefault effectiveInternalWorkspaceCert;
-                workspace_key = lib.mkDefault effectiveInternalWorkspaceKey;
+              // lib.optionalAttrs (effectiveInternalCa != null && cfg.aigis.enable) {
+                aigis_cert = lib.mkDefault effectiveInternalAigisCert;
+                aigis_key = lib.mkDefault effectiveInternalAigisKey;
               };
           }
-          // lib.optionalAttrs (cfg.share.blobsDir != "${cfg.stateDir}/blobs") {
+          // lib.optionalAttrs (cfg.babylon.blobsDir != "${cfg.stateDir}/blobs") {
             blobs = {
-              root_dir = lib.mkDefault cfg.share.blobsDir;
+              root_dir = lib.mkDefault cfg.babylon.blobsDir;
             };
           }
           // lib.optionalAttrs (cfg.databasePath != null) {
@@ -1086,16 +1071,16 @@ in
         "d '${cfg.stateDir}' 0711 ${cfg.user} ${cfg.group} -"
         "d '${cfg.stateDir}/credentials' 0711 ${cfg.user} ${cfg.group} -"
         "d '${cfg.runtimeDir}' 0751 ${cfg.user} ${cfg.group} -"
-        "d '${cfg.share.blobsDir}' 0700 ${cfg.share.user} ${cfg.share.group} -"
+        "d '${cfg.babylon.blobsDir}' 0700 ${cfg.babylon.user} ${cfg.babylon.group} -"
       ]
-      ++ lib.optional (cfg.enable && cfg.share.stateDir != "/var/lib/chobits-share")
-        "d '${cfg.share.stateDir}' 0700 ${cfg.share.user} ${cfg.share.group} -"
-      ++ lib.optionals (cfg.enable && cfg.workspace.enable) (
+      ++ lib.optional (cfg.enable && cfg.babylon.stateDir != "/var/lib/babylon")
+        "d '${cfg.babylon.stateDir}' 0700 ${cfg.babylon.user} ${cfg.babylon.group} -"
+      ++ lib.optionals (cfg.enable && cfg.aigis.enable) (
         [
-          "d '${cfg.workspacesDir}' 0710 ${cfg.workspace.user} ${cfg.workspaceGroup} -"
+          "d '${cfg.workspacesDir}' 0700 ${cfg.aigis.user} ${cfg.aigis.group} -"
         ]
-        ++ lib.optional (cfg.workspace.stateDir != "/var/lib/chobits-workspace")
-          "d '${cfg.workspace.stateDir}' 0700 ${cfg.workspace.user} ${cfg.workspace.group} -"
+        ++ lib.optional (cfg.aigis.stateDir != "/var/lib/aigis")
+          "d '${cfg.aigis.stateDir}' 0700 ${cfg.aigis.user} ${cfg.aigis.group} -"
       )
       ++ lib.optional (
         cfg.enable
@@ -1111,7 +1096,7 @@ in
             "chobits.service"
             "babylon.service"
           ]
-          ++ lib.optional cfg.workspace.enable "aigis.service";
+          ++ lib.optional cfg.aigis.enable "aigis.service";
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "oneshot";
@@ -1136,13 +1121,15 @@ in
             chown root:root "$base/ca.key" "$base/ca.pem"
           fi
 
+          # Leaf directories and keys stay owned by root:root (0700 / 0600) and are
+          # injected exclusively by systemd PID 1 via LoadCredential into each unit's
+          # private mount namespace, preventing co-located worker harnesses running as
+          # `aigis` from reading `aigis.service`'s internal mTLS key from disk.
           issue_leaf() {
             local role="$1"
-            local owner="$2"
-            local grp="$3"
-            local spiffe_path="$4"
+            local spiffe_path="$2"
             local dir="$base/$role"
-            install -d -m 0700 -o "$owner" -g "$grp" "$dir"
+            install -d -m 0700 -o root -g root "$dir"
             if [ ! -f "$dir/cert.pem" ] || [ ! -f "$dir/key.pem" ]; then
               local csr ext
               csr="$(mktemp)"
@@ -1161,14 +1148,14 @@ EOF
               rm -f "$csr" "$ext"
               chmod 0600 "$dir/key.pem"
               chmod 0644 "$dir/cert.pem"
-              chown "$owner:$grp" "$dir/key.pem" "$dir/cert.pem"
+              chown root:root "$dir/key.pem" "$dir/cert.pem"
             fi
           }
 
-          issue_leaf core ${lib.escapeShellArg cfg.user} ${lib.escapeShellArg cfg.group} ${lib.escapeShellArg "/site/${cfg.siteId}"}
-          issue_leaf share ${lib.escapeShellArg cfg.share.user} ${lib.escapeShellArg cfg.share.group} ${lib.escapeShellArg "/site/${cfg.siteId}/share"}
-          ${lib.optionalString cfg.workspace.enable ''
-            issue_leaf workspace ${lib.escapeShellArg cfg.workspace.user} ${lib.escapeShellArg cfg.workspace.group} ${lib.escapeShellArg "/site/${cfg.siteId}/workspace"}
+          issue_leaf core ${lib.escapeShellArg "/site/${cfg.siteId}"}
+          issue_leaf babylon ${lib.escapeShellArg "/site/${cfg.siteId}/babylon"}
+          ${lib.optionalString cfg.aigis.enable ''
+            issue_leaf aigis ${lib.escapeShellArg "/site/${cfg.siteId}/aigis"}
           ''}
         '';
       };
@@ -1237,38 +1224,38 @@ EOF
         wantedBy = [ "multi-user.target" ];
         environment =
           { CHOBITS_CONFIG_FILE = "/etc/chobits/config.json"; }
-          // cfg.share.extraEnvironment;
+          // cfg.babylon.extraEnvironment;
         serviceConfig =
           {
-            User = cfg.share.user;
-            Group = cfg.share.group;
-            WorkingDirectory = cfg.share.stateDir;
+            User = cfg.babylon.user;
+            Group = cfg.babylon.group;
+            WorkingDirectory = cfg.babylon.stateDir;
             ExecStart = "${cfg.package}/bin/babylon";
             Restart = "on-failure";
-            RestartSec = cfg.share.restartSec;
+            RestartSec = cfg.babylon.restartSec;
             UMask = "0077";
             LimitNOFILE = 65536;
-            TasksMax = cfg.share.tasksMax;
+            TasksMax = cfg.babylon.tasksMax;
             NoNewPrivileges = true;
             PrivateTmp = true;
             ProtectHome = true;
           }
-          // lib.optionalAttrs (cfg.share.memoryMax != null) {
-            MemoryMax = cfg.share.memoryMax;
+          // lib.optionalAttrs (cfg.babylon.memoryMax != null) {
+            MemoryMax = cfg.babylon.memoryMax;
           }
-          // lib.optionalAttrs (cfg.share.stateDir == "/var/lib/chobits-share") {
-            StateDirectory = "chobits-share";
+          // lib.optionalAttrs (cfg.babylon.stateDir == "/var/lib/babylon") {
+            StateDirectory = "babylon";
             StateDirectoryMode = "0700";
           }
-          // lib.optionalAttrs (shareCredentials != [ ]) {
-            LoadCredential = shareCredentials;
+          // lib.optionalAttrs (babylonCredentials != [ ]) {
+            LoadCredential = babylonCredentials;
           }
-          // lib.optionalAttrs (cfg.share.environmentFile != null) {
-            EnvironmentFile = cfg.share.environmentFile;
+          // lib.optionalAttrs (cfg.babylon.environmentFile != null) {
+            EnvironmentFile = cfg.babylon.environmentFile;
           };
       };
 
-      aigis = lib.mkIf (cfg.enable && cfg.workspace.enable) {
+      aigis = lib.mkIf (cfg.enable && cfg.aigis.enable) {
         description = "Aigis workspace and previews (${cfg.siteId})";
         after =
           [ "network-online.target" ]
@@ -1290,37 +1277,36 @@ EOF
           ];
         environment =
           { CHOBITS_CONFIG_FILE = "/etc/chobits/config.json"; }
-          // cfg.workspace.extraEnvironment;
+          // cfg.aigis.extraEnvironment;
         serviceConfig =
           {
-            User = cfg.workspace.user;
-            Group = cfg.workspace.group;
-            SupplementaryGroups = [ cfg.workspaceGroup ];
-            WorkingDirectory = cfg.workspace.stateDir;
+            User = cfg.aigis.user;
+            Group = cfg.aigis.group;
+            WorkingDirectory = cfg.aigis.stateDir;
             ExecStart = "${cfg.package}/bin/aigis";
             Restart = "on-failure";
-            RestartSec = cfg.workspace.restartSec;
-            UMask = "0007";
+            RestartSec = cfg.aigis.restartSec;
+            UMask = "0077";
             LimitNOFILE = 65536;
-            TasksMax = cfg.workspace.tasksMax;
+            TasksMax = cfg.aigis.tasksMax;
             PrivateTmp = true;
             ProtectHome = true;
           }
           // lib.optionalAttrs (!cfg.preview.enable) {
             NoNewPrivileges = true;
           }
-          // lib.optionalAttrs (cfg.workspace.memoryMax != null) {
-            MemoryMax = cfg.workspace.memoryMax;
+          // lib.optionalAttrs (cfg.aigis.memoryMax != null) {
+            MemoryMax = cfg.aigis.memoryMax;
           }
-          // lib.optionalAttrs (cfg.workspace.stateDir == "/var/lib/chobits-workspace") {
-            StateDirectory = "chobits-workspace";
+          // lib.optionalAttrs (cfg.aigis.stateDir == "/var/lib/aigis") {
+            StateDirectory = "aigis";
             StateDirectoryMode = "0700";
           }
-          // lib.optionalAttrs (workspaceCredentials != [ ]) {
-            LoadCredential = workspaceCredentials;
+          // lib.optionalAttrs (aigisCredentials != [ ]) {
+            LoadCredential = aigisCredentials;
           }
-          // lib.optionalAttrs (cfg.workspace.environmentFile != null) {
-            EnvironmentFile = cfg.workspace.environmentFile;
+          // lib.optionalAttrs (cfg.aigis.environmentFile != null) {
+            EnvironmentFile = cfg.aigis.environmentFile;
           };
       };
     };
@@ -1333,12 +1319,12 @@ EOF
       ++ lib.optional (
         cfg.enable && effectivePeerListenAddress != null && cfg.openPeerFirewall
       ) cfg.peerPort
-      ++ lib.optional (cfg.enable && cfg.share.openIngressFirewall) cfg.share.ingressPort
+      ++ lib.optional (cfg.enable && cfg.babylon.openIngressFirewall) cfg.babylon.ingressPort
       ++ lib.optional (
-        cfg.enable && effectiveSharePeerListenAddress != null && cfg.share.openPeerFirewall
-      ) cfg.share.peerPort
+        cfg.enable && effectiveBabylonPeerListenAddress != null && cfg.babylon.openPeerFirewall
+      ) cfg.babylon.peerPort
       ++ lib.optional (
-        cfg.enable && cfg.workspace.enable && cfg.workspace.openIngressFirewall
-      ) cfg.workspace.ingressPort;
+        cfg.enable && cfg.aigis.enable && cfg.aigis.openIngressFirewall
+      ) cfg.aigis.ingressPort;
   };
 }

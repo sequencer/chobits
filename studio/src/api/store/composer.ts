@@ -137,7 +137,7 @@ export function createComposerActions({
         : basePayload;
 
       // Capture unsent composer state so recoverable failures (409 stage_expired,
-      // 503 share_unavailable / workspace_unavailable) never silently drop drafts.
+      // 503 babylon_unavailable / aigis_unavailable) never silently drop drafts.
       const savedDraft = isDirect ? '' : (readDraft(threadId) ?? '');
       const savedAttachments = isDirect ? [] : [...attachments];
       const savedReplyTarget = isDirect ? null : replyTarget;
@@ -145,8 +145,8 @@ export function createComposerActions({
       const savedSkipped = isDirect ? {} : { ...(cur.skippedWakeByThread[threadId] ?? {}) };
       const shouldPreserveDraftOnError = (err: unknown): boolean =>
         api.isStageExpiredError(err) ||
-        api.isShareUnavailableError(err) ||
-        api.isWorkspaceUnavailableError(err);
+        api.isBabylonUnavailableError(err) ||
+        api.isAigisUnavailableError(err);
       const restoreComposerDraft = () => {
         if (isDirect) return;
         updateDrafts((p) => (p[threadId]?.trim() ? p : { ...p, [threadId]: savedDraft }));

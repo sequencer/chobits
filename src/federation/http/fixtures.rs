@@ -201,7 +201,7 @@ async fn store_blob_and_stage_streaming(
     use tokio_stream::StreamExt;
 
     if crate::federation::gc::is_site_gc_active(engine.db.pool(), engine.site_id()).await? {
-        return Err(FedError::share_unavailable(
+        return Err(FedError::babylon_unavailable(
             "Share Server writes are paused during offline garbage collection",
         ));
     }

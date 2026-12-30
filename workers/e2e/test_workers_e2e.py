@@ -245,7 +245,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         reasoning_effort="medium",
     )
 
-    # Upload a blob via separated Share Server (Studio grant -> shareOrigin) and verify core rejects /fed/v1/blobs.
+    # Upload a blob via Babylon (Studio grant -> babylonOrigin) and verify core rejects /fed/v1/blobs.
     blob_bytes = b"v3 attachment payload\n"
     blob_sha = hashlib.sha256(blob_bytes).hexdigest()
     st_core_human_post, _ = site.raw_api("POST", "/fed/v1/blobs?name=note.txt", {"raw": "rejected"})
@@ -371,15 +371,15 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         f"Expected Share Server to reject raw agent_token with 401/403, got {st_share_bad_tok}"
     )
 
-    # Verify agent upload & download succeed via the separated Share Server using core-issued grants.
+    # Verify agent upload & download succeed via Babylon using core-issued grants.
     grant_check = site.request_agent_grant(
         agent_token,
-        "share",
+        "babylon",
         "GET",
         f"/fed/v1/blobs/{blob_sha}",
         query={},
     )
-    grant_origin = str(grant_check.get("shareOrigin") or grant_check.get("origin") or "")
+    grant_origin = str(grant_check.get("babylonOrigin") or grant_check.get("origin") or "")
     assert grant_origin.rstrip("/") == site.share_origin.rstrip("/")
     assert grant_origin.rstrip("/") != site.worker_url.rstrip("/")
 

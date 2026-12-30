@@ -265,7 +265,7 @@ async fn spawn_federation_site_split(
     let mut cfg = SiteConfig::builder()
         .site_id(site_id)
         .endpoint(peer_url.clone())
-        .share_peer_origin(Some(peer_url.clone()))
+        .babylon_peer_origin(Some(peer_url.clone()))
         .database_url(dir.db_path(site_id))
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
@@ -396,26 +396,26 @@ async fn pair_spiffe_sites(
     })
     .await;
     assert_eq!(
-        a.peer_share_origin(b.site_id()).await.unwrap(),
-        b.config.share_peer_origin
+        a.peer_babylon_origin(b.site_id()).await.unwrap(),
+        b.config.babylon_peer_origin
     );
     assert_eq!(
-        b.peer_share_origin(a.site_id()).await.unwrap(),
-        a.config.share_peer_origin
+        b.peer_babylon_origin(a.site_id()).await.unwrap(),
+        a.config.babylon_peer_origin
     );
 }
 
 #[tokio::test]
-async fn only_authenticated_pairing_updates_the_pinned_share_origin() {
+async fn only_authenticated_pairing_updates_the_pinned_babylon_origin() {
     let dir = EphemeralDir::start();
     let (a, _, _, ha) = spawn_federation_site_split("site-a", &dir, 1, None, |_| {}).await;
     let (b, _, url, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
     pair_spiffe_sites(&a, &b, &url).await;
 
     let mut unsigned = b.local_site_entry();
-    unsigned.features.share_origin = Some("https://other.example".into());
+    unsigned.features.babylon_origin = Some("https://other.example".into());
     a.upsert_peer_site(&unsigned).await.unwrap();
-    assert_eq!(a.peer_share_origin(b.site_id()).await.unwrap(), Some(url.clone()));
+    assert_eq!(a.peer_babylon_origin(b.site_id()).await.unwrap(), Some(url.clone()));
 
     abort_all(hb);
     b.db.pool().close().await;
@@ -423,7 +423,7 @@ async fn only_authenticated_pairing_updates_the_pinned_share_origin() {
     let (b, _, new_url, hb) = spawn_federation_site_split("site-b", &dir, 2, None, |_| {}).await;
     let refreshed = a.initiate_peer_pairing(&new_url).await.unwrap();
     assert_eq!(refreshed.status, "approved");
-    assert_eq!(a.peer_share_origin(b.site_id()).await.unwrap(), Some(new_url));
+    assert_eq!(a.peer_babylon_origin(b.site_id()).await.unwrap(), Some(new_url));
     abort_all(ha);
     abort_all(hb);
 }
@@ -4332,7 +4332,7 @@ async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
     let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let new_home_peer = format!("https://{}", peer_listener.local_addr().unwrap());
     home_cfg.endpoint = new_home_peer.clone();
-    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.babylon_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&new_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4430,7 +4430,7 @@ async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
     let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rec_home_peer = format!("https://{}", rec_listener.local_addr().unwrap());
     home_cfg.endpoint = rec_home_peer.clone();
-    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.babylon_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&rec_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4522,7 +4522,7 @@ async fn e2e_pending_peer_patch_outage_restart_grant_renewal_and_revocation() {
     let rev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rev_home_peer = format!("https://{}", rev_listener.local_addr().unwrap());
     home_cfg.endpoint = rev_home_peer.clone();
-    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.babylon_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&rev_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4708,7 +4708,7 @@ async fn e2e_per_stream_outbox_fifo_head_of_line_blocking_and_stream_independenc
     let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let deg_home_peer = format!("https://{}", peer_listener.local_addr().unwrap());
     home_cfg.endpoint = deg_home_peer.clone();
-    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.babylon_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&deg_home_peer)
         .execute(remote.db.pool())
         .await
@@ -4829,7 +4829,7 @@ async fn e2e_per_stream_outbox_fifo_head_of_line_blocking_and_stream_independenc
     let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rec_home_peer = format!("https://{}", rec_listener.local_addr().unwrap());
     home_cfg.endpoint = rec_home_peer.clone();
-    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.share_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
+    sqlx::query("UPDATE peer_sites SET endpoint = $1, features = json_set(features, '$.babylon_origin', $1) WHERE site_id = 'remote' AND remote_site_id = 'home'")
         .bind(&rec_home_peer)
         .execute(remote.db.pool())
         .await

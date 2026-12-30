@@ -35,12 +35,12 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
 
   const [streamReconnecting, setStreamReconnecting] = useState(false);
   const [peeringEnabled, setPeeringEnabled] = useState(() => Boolean(seedBootstrap.peeringEnabled));
-  const [workspaceOrigin, setWorkspaceOrigin] = useState<string | null | undefined>(() => seedBootstrap.workspaceOrigin);
-  const [shareOrigin, setShareOrigin] = useState<string | null | undefined>(() => seedBootstrap.shareOrigin);
+  const [aigisOrigin, setAigisOrigin] = useState<string | null | undefined>(() => seedBootstrap.aigisOrigin);
+  const [babylonOrigin, setBabylonOrigin] = useState<string | null | undefined>(() => seedBootstrap.babylonOrigin);
   const [serviceReadiness, setServiceReadiness] = useState<SiteReadinessResponse | null>(() => {
     if (seedBootstrap.readiness) return seedBootstrap.readiness;
-    if (seedBootstrap.workspaceOrigin === null) {
-      return { ready: true, status: 'ready', database: 'ok', share: 'ok', workspace: 'disabled' };
+    if (seedBootstrap.aigisOrigin === null) {
+      return { ready: true, status: 'ready', database: 'ok', babylon: 'ok', aigis: 'disabled' };
     }
     return null;
   });
@@ -142,7 +142,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
 
   // React keeps setters and reducer dispatchers stable for the lifetime of this provider.
   const updates = useMemo(() => ({
-    setStreamReconnecting, setPeeringEnabled, setWorkspaceOrigin, setShareOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
+    setStreamReconnecting, setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
     setApprovalHistory, setWorkerResources, setWorkerAccounts, setTeams, setCronjobs, setCronjobModalState,
     setSecrets, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
     dispatchNavigation, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
@@ -163,7 +163,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     updates,
     state: {
       previewsConfigured: seedBootstrap.previewsConfigured,
-      isLiveSession, streamReconnecting, peeringEnabled, workspaceOrigin, shareOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
+      isLiveSession, streamReconnecting, peeringEnabled, aigisOrigin, babylonOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,

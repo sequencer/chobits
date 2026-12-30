@@ -6,9 +6,9 @@ import type {
 } from '../types/models';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
 import {
-  isShareUnavailableError,
+  isAigisUnavailableError,
+  isBabylonUnavailableError,
   isStageExpiredError,
-  isWorkspaceUnavailableError,
   type RelatedHoldWarningDetails,
 } from './httpClient';
 import { isStaleRunUpdate } from './runStream';
@@ -43,11 +43,11 @@ export const nowTime = () => new Date().toISOString();
 export const errMessage = (err: unknown, fallback?: string) => (err instanceof Error ? err.message : fallback ?? String(err));
 
 export function formatServiceErrorMessage(err: unknown, locale: Locale, fallback?: string): string {
-  if (isWorkspaceUnavailableError(err)) {
+  if (isAigisUnavailableError(err)) {
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
     return tStore(locale, msg.includes('disabled') ? 'workspaceDisabledError' : 'workspaceUnavailableError');
   }
-  if (isShareUnavailableError(err)) {
+  if (isBabylonUnavailableError(err)) {
     return tStore(locale, 'shareUnavailableError');
   }
   if (isStageExpiredError(err)) {

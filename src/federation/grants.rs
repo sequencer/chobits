@@ -139,7 +139,7 @@ impl GrantStore {
             }
         }
         if let Some(ref intent) = existing.intent {
-            if existing.service == "workspace"
+            if existing.service == "aigis"
                 && existing.method == "PUT"
                 && let Some(expected_inm) = intent.get("ifNoneMatch").and_then(Value::as_str)
                 && req.if_none_match.as_deref().map(str::trim) != Some(expected_inm)
@@ -148,7 +148,7 @@ impl GrantStore {
                     "Request If-None-Match does not match grant intent".into(),
                 ));
             }
-            if existing.service == "share"
+            if existing.service == "babylon"
                 && existing.method == "POST"
                 && let Some(expected_mt) = intent.get("media_type").and_then(Value::as_str)
                 && let Some(actual_ct) = req.content_type.as_deref()
@@ -241,25 +241,25 @@ pub async fn issue_studio_grant(
     }
     let service = req.service.trim();
     match service {
-        "workspace" => issue_workspace_grant(engine, actor, req).await,
-        "share" => issue_share_grant(engine, actor, None, req).await,
+        "aigis" => issue_workspace_grant(engine, actor, req).await,
+        "babylon" => issue_share_grant(engine, actor, None, req).await,
         other => Err(FedError::BadRequest(format!(
-            "Unsupported grant service '{other}' (expected 'workspace' or 'share')"
+            "Unsupported grant service '{other}' (expected 'aigis' or 'babylon')"
         ))),
     }
 }
 
 /// Issue a scoped grant for an active worker agent attempt (`POST /fed/v1/agent/grants`).
-/// Restricted strictly to `service == "share"` and bound to the live attempt.
+/// Restricted strictly to `service == "babylon"` and bound to the live attempt.
 pub async fn issue_agent_grant(
     engine: &FederationEngine,
     ctx: &AttemptTokenContext,
     mut req: GrantRequest,
 ) -> FedResult<GrantResponse> {
     let service = req.service.trim();
-    if service != "share" {
+    if service != "babylon" {
         return Err(FedError::Forbidden(
-            "Agent grants are restricted strictly to service 'share'".into(),
+            "Agent grants are restricted strictly to service 'babylon'".into(),
         ));
     }
     // Derive thread from the live attempt; reject any conflicting caller-supplied threadId.
@@ -299,12 +299,12 @@ async fn issue_workspace_grant(
     req: GrantRequest,
 ) -> FedResult<GrantResponse> {
     if engine.workspace.is_disabled() {
-        return Err(FedError::workspace_unavailable(
+        return Err(FedError::aigis_unavailable(
             "Workspace service is disabled on this site",
         ));
     }
     if engine.cached_workspace_state() == ServiceReadyState::Unavailable {
-        return Err(FedError::workspace_unavailable(
+        return Err(FedError::aigis_unavailable(
             "Workspace service is currently unavailable",
         ));
     }
@@ -593,7 +593,7 @@ async fn issue_workspace_grant(
         token_hash,
         StoredGrant {
             grant_id: new_uuid_v4().hyphenated().to_string(),
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method,
             path_mode,
             query: req.query,
@@ -614,13 +614,13 @@ async fn issue_workspace_grant(
         },
     );
 
-    let origin = engine.effective_workspace_origin().unwrap_or_default();
+    let origin = engine.effective_aigis_origin().unwrap_or_default();
     Ok(GrantResponse {
         grant: token,
         expires_at: expires_at_str,
         origin: origin.clone(),
-        workspace_origin: Some(origin),
-        share_origin: None,
+        aigis_origin: Some(origin),
+        babylon_origin: None,
     })
 }
 
@@ -631,7 +631,7 @@ async fn issue_share_grant(
     req: GrantRequest,
 ) -> FedResult<GrantResponse> {
     if engine.cached_share_state() == ServiceReadyState::Unavailable {
-        return Err(FedError::share_unavailable(
+        return Err(FedError::babylon_unavailable(
             "Share Server is currently unavailable",
         ));
     }
@@ -641,7 +641,7 @@ async fn issue_share_grant(
 
     if method == "POST" && path == "/fed/v1/blobs" {
         if is_site_gc_active(engine.db.pool(), engine.site_id()).await? {
-            return Err(FedError::share_unavailable(
+            return Err(FedError::babylon_unavailable(
                 "Share Server writes are paused during offline garbage collection",
             ));
         }
@@ -805,7 +805,7 @@ async fn issue_share_grant(
             token_hash,
             StoredGrant {
                 grant_id: new_uuid_v4().hyphenated().to_string(),
-                service: "share".to_owned(),
+                service: "babylon".to_owned(),
                 method,
                 path_mode: PathMatchMode::Exact(path),
                 query: req.query,
@@ -827,13 +827,13 @@ async fn issue_share_grant(
             },
         );
 
-        let origin = engine.effective_share_origin();
+        let origin = engine.effective_babylon_origin();
         return Ok(GrantResponse {
             grant: token,
             expires_at: expires_at_str,
             origin: origin.clone(),
-            workspace_origin: None,
-            share_origin: Some(origin),
+            aigis_origin: None,
+            babylon_origin: Some(origin),
         });
     }
 
@@ -911,7 +911,7 @@ async fn issue_share_grant(
         token_hash,
         StoredGrant {
             grant_id: new_uuid_v4().hyphenated().to_string(),
-            service: "share".to_owned(),
+            service: "babylon".to_owned(),
             method,
             path_mode: PathMatchMode::Exact(path),
             query: req.query,
@@ -935,13 +935,13 @@ async fn issue_share_grant(
         },
     );
 
-    let origin = engine.effective_share_origin();
+    let origin = engine.effective_babylon_origin();
     Ok(GrantResponse {
         grant: token,
         expires_at: expires_at_str,
         origin: origin.clone(),
-        workspace_origin: None,
-        share_origin: Some(origin),
+        aigis_origin: None,
+        babylon_origin: Some(origin),
     })
 }
 
@@ -1194,7 +1194,7 @@ pub async fn verify_grant_callback(
 
     // Recheck GC barrier for Share Server writes.
     if grant.is_share_write && is_site_gc_active(engine.db.pool(), engine.site_id()).await? {
-        return Err(FedError::share_unavailable(
+        return Err(FedError::babylon_unavailable(
             "Share Server writes are paused during offline garbage collection",
         ));
     }
@@ -1265,7 +1265,7 @@ pub async fn commit_blob_stage_callback(
     req: CommitBlobStageRequest,
 ) -> FedResult<Value> {
     if is_site_gc_active(engine.db.pool(), engine.site_id()).await? {
-        return Err(FedError::share_unavailable(
+        return Err(FedError::babylon_unavailable(
             "Share Server writes are paused during offline garbage collection",
         ));
     }

@@ -2,7 +2,7 @@
 //! are published, persisted in the site database, or sent to a worker.
 //!
 //! `aigis` owns `PreviewManager` and serves the
-//! preview gateway on the unified workspace ingress listener (`site.workspace.listen_addr`),
+//! preview gateway on the unified Aigis ingress listener (`site.aigis.listen_addr`),
 //! while Core owns plugin enablement in `site.db` and human lifecycle routes.
 
 mod gateway;
@@ -177,7 +177,7 @@ impl PreviewManager {
             .map(|m| Some(Arc::new(m.with_workspaces_dir(workspaces_dir))))
     }
 
-    /// Build a `PreviewManager` from `site.workspace.preview` configuration (no standalone port).
+    /// Build a `PreviewManager` from `site.aigis.preview` configuration (no standalone port).
     pub fn from_workspace_config(
         preview_cfg: &WorkspacePreviewConfig,
         state: Option<&Path>,
@@ -187,7 +187,7 @@ impl PreviewManager {
             return Ok(None);
         };
         let studio_origin = preview_cfg.studio_origin.clone().ok_or_else(|| {
-            anyhow::anyhow!("site.workspace.preview.studio_origin is required when domain is set")
+            anyhow::anyhow!("site.aigis.preview.studio_origin is required when domain is set")
         })?;
         let plugins: Vec<Installation> = preview_cfg
             .plugins

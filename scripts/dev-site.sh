@@ -9,8 +9,8 @@ export XDG_CONFIG_HOME="$CHOBITS_STATE_DIR/config"
 export CHOBITS_SYSTEM_CONFIG_DIR="${CHOBITS_SYSTEM_CONFIG_DIR:-/var/empty}"
 export CHOBITS_AUTH_GATEWAY_SOCKET="${CHOBITS_AUTH_GATEWAY_SOCKET:-$CHOBITS_RUNTIME_DIR/proxy/http.sock}"
 export CHOBITS_STUDIO_ORIGIN="${CHOBITS_STUDIO_ORIGIN:-http://${CHOBITS_DEV_PROXY_LISTEN:-127.0.0.1:8080}}"
-if [[ ${CHOBITS_DEV_DISABLE_WORKSPACE:-0} == 1 ]]; then
-    export CHOBITS_WORKSPACE_ENABLED=false
+if [[ ${CHOBITS_DEV_DISABLE_AIGIS:-0} == 1 ]]; then
+    export CHOBITS_AIGIS_ENABLED=false
 fi
 listen="${CHOBITS_DEV_LISTEN:-127.0.0.1:8787}"
 if [[ -z ${CHOBITS_DEV_LISTEN:-} ]] && (echo > /dev/tcp/127.0.0.1/8787) 2>/dev/null; then
@@ -57,7 +57,7 @@ for attempt in {1..150}; do
 done
 "$bin/babylon" &
 pids+=("$!")
-if [[ ${CHOBITS_WORKSPACE_ENABLED:-true} != false ]]; then
+if [[ ${CHOBITS_AIGIS_ENABLED:-true} != false ]]; then
     "$bin/aigis" &
     pids+=("$!")
 fi

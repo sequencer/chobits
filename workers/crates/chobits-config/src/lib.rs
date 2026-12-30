@@ -155,26 +155,26 @@ pub struct SiteConfig {
     /// Artifact blob storage settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<BlobsConfig>,
-    /// Standalone Share Server ingress, peer transfer, and internal mTLS settings.
+    /// Standalone Babylon artifact storage ingress, peer transfer, and internal mTLS settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share: Option<ShareServiceConfig>,
-    /// Optional Workspace + Preview service settings. Omit for defaults, set to `null` or `enabled: false` to disable.
+    pub babylon: Option<BabylonServiceConfig>,
+    /// Optional Aigis workspace + preview service settings. Omit for defaults, set to `null` or `enabled: false` to disable.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_nullable"
     )]
-    pub workspace: Option<Option<WorkspaceServiceConfig>>,
-    /// Loopback internal mTLS listener and PKI bundle settings for Core, Share Server, and Workspace.
+    pub aigis: Option<Option<AigisServiceConfig>>,
+    /// Loopback internal mTLS listener and PKI bundle settings for Core, Babylon, and Aigis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal: Option<InternalMtlsConfig>,
 }
 
-/// Standalone Share Server settings (`site.share`).
+/// Standalone Babylon artifact storage settings (`site.babylon`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ShareServiceConfig {
-    /// IP:port bind address for Share Server client ingress (default: `127.0.0.1:8791`).
+pub struct BabylonServiceConfig {
+    /// IP:port bind address for Babylon client ingress (default: `127.0.0.1:8791`).
     #[serde(default, alias = "ingress_listen_addr", skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
     /// Allow binding `listen_addr` to a non-loopback address (default: `false`).
@@ -184,16 +184,16 @@ pub struct ShareServiceConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub allow_non_loopback: Option<bool>,
-    /// Public HTTP(S) origin advertised to Studio and workers (`shareOrigin`).
+    /// Public HTTP(S) origin advertised to Studio and workers (`babylonOrigin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_origin: Option<String>,
-    /// Optional IP:port bind address for Share Server peer mTLS blob transfers.
+    /// Optional IP:port bind address for Babylon peer mTLS blob transfers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_listen_addr: Option<String>,
-    /// Optional HTTPS origin advertised to paired peers in `features.share_origin`.
+    /// Optional HTTPS origin advertised to paired peers in `features.babylon_origin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_origin: Option<String>,
-    /// Loopback IP:port for internal Core <-> Share Server mTLS RPC (default: `127.0.0.1:8792`).
+    /// Loopback IP:port for internal Core <-> Babylon mTLS RPC (default: `127.0.0.1:8792`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_listen_addr: Option<String>,
     /// Optional exact Studio origin allowed for cross-origin CORS requests.
@@ -201,7 +201,7 @@ pub struct ShareServiceConfig {
     pub studio_origin: Option<String>,
 }
 
-/// Installed preview plugin declaration under `site.workspace.preview.plugins`.
+/// Installed preview plugin declaration under `site.aigis.preview.plugins`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspacePreviewPluginConfig {
@@ -215,7 +215,7 @@ pub struct WorkspacePreviewPluginConfig {
     pub assets: Option<String>,
 }
 
-/// Preview runtime and wildcard domain settings hosted on the unified workspace ingress listener.
+/// Preview runtime and wildcard domain settings hosted on the unified Aigis ingress listener.
 /// Legacy `listen_addr` and `port` fields are retired and rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -231,14 +231,14 @@ pub struct WorkspacePreviewConfig {
     pub plugins: Option<Vec<WorkspacePreviewPluginConfig>>,
 }
 
-/// Standalone Workspace + Preview service settings (`site.workspace`).
+/// Standalone Aigis workspace + preview service settings (`site.aigis`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WorkspaceServiceConfig {
-    /// Enable or disable the workspace service (default: `true`).
+pub struct AigisServiceConfig {
+    /// Enable or disable the Aigis service (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// IP:port bind address for unified Workspace + Preview client ingress (default: `127.0.0.1:8793`).
+    /// IP:port bind address for unified Aigis workspace + preview client ingress (default: `127.0.0.1:8793`).
     #[serde(default, alias = "ingress_listen_addr", skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
     /// Allow binding `listen_addr` to a non-loopback address (default: `false`).
@@ -248,10 +248,10 @@ pub struct WorkspaceServiceConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub allow_non_loopback: Option<bool>,
-    /// Public HTTP(S) origin advertised to Studio (`workspaceOrigin`).
+    /// Public HTTP(S) origin advertised to Studio (`aigisOrigin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_origin: Option<String>,
-    /// Loopback IP:port for internal Core <-> Workspace mTLS RPC (default: `127.0.0.1:8794`).
+    /// Loopback IP:port for internal Core <-> Aigis mTLS RPC (default: `127.0.0.1:8794`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_listen_addr: Option<String>,
     /// Absolute workspaces root directory override.
@@ -266,7 +266,7 @@ pub struct WorkspaceServiceConfig {
     /// Optional exact Studio origin allowed for cross-origin CORS requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio_origin: Option<String>,
-    /// Optional preview gateway configuration sharing the workspace ingress listener.
+    /// Optional preview gateway configuration sharing the Aigis ingress listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<WorkspacePreviewConfig>,
 }
@@ -293,18 +293,18 @@ pub struct InternalMtlsConfig {
     /// Per-service internal mTLS private key PEM path for Core (shared config files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_key: Option<String>,
-    /// Per-service internal mTLS leaf certificate PEM path for Share Server (shared config files).
+    /// Per-service internal mTLS leaf certificate PEM path for Babylon (shared config files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share_cert: Option<String>,
-    /// Per-service internal mTLS private key PEM path for Share Server (shared config files).
+    pub babylon_cert: Option<String>,
+    /// Per-service internal mTLS private key PEM path for Babylon (shared config files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share_key: Option<String>,
-    /// Per-service internal mTLS leaf certificate PEM path for Workspace (shared config files).
+    pub babylon_key: Option<String>,
+    /// Per-service internal mTLS leaf certificate PEM path for Aigis (shared config files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_cert: Option<String>,
-    /// Per-service internal mTLS private key PEM path for Workspace (shared config files).
+    pub aigis_cert: Option<String>,
+    /// Per-service internal mTLS private key PEM path for Aigis (shared config files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_key: Option<String>,
+    pub aigis_key: Option<String>,
     /// Optional SPIFFE trust domain for local internal mTLS certificates (default: `chobits.local`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_domain: Option<String>,
@@ -851,74 +851,74 @@ impl ConfigDocument {
                     "site.blobs.root_dir requires fs"
                 );
             }
-            if let Some(share) = &site.share {
-                if let Some(addr) = &share.listen_addr {
-                    let bind = check_addr("site.share.listen_addr", addr)?;
+            if let Some(babylon) = &site.babylon {
+                if let Some(addr) = &babylon.listen_addr {
+                    let bind = check_addr("site.babylon.listen_addr", addr)?;
                     ensure!(
-                        bind.ip().is_loopback() || share.allow_non_loopback == Some(true),
-                        "site.share.listen_addr needs a loopback address or explicit allow_non_loopback"
+                        bind.ip().is_loopback() || babylon.allow_non_loopback == Some(true),
+                        "site.babylon.listen_addr needs a loopback address or explicit allow_non_loopback"
                     );
                 }
-                if let Some(origin) = &share.public_origin {
-                    check_http_url("site.share.public_origin", origin)?;
+                if let Some(origin) = &babylon.public_origin {
+                    check_http_url("site.babylon.public_origin", origin)?;
                 }
-                if let Some(addr) = &share.peer_listen_addr {
-                    check_addr("site.share.peer_listen_addr", addr)?;
+                if let Some(addr) = &babylon.peer_listen_addr {
+                    check_addr("site.babylon.peer_listen_addr", addr)?;
                 }
-                if let Some(origin) = &share.peer_origin {
+                if let Some(origin) = &babylon.peer_origin {
                     ensure!(
                         https_origin(origin),
-                        "site.share.peer_origin must be a valid https:// origin without path, query, fragment, or credentials"
+                        "site.babylon.peer_origin must be a valid https:// origin without path, query, fragment, or credentials"
                     );
                 }
-                if let Some(addr) = &share.internal_listen_addr {
-                    let bind = check_addr("site.share.internal_listen_addr", addr)?;
+                if let Some(addr) = &babylon.internal_listen_addr {
+                    let bind = check_addr("site.babylon.internal_listen_addr", addr)?;
                     ensure!(
                         bind.ip().is_loopback(),
-                        "site.share.internal_listen_addr must be a loopback address"
+                        "site.babylon.internal_listen_addr must be a loopback address"
                     );
                 }
-                if let Some(origin) = &share.studio_origin {
-                    check_http_url("site.share.studio_origin", origin)?;
+                if let Some(origin) = &babylon.studio_origin {
+                    check_http_url("site.babylon.studio_origin", origin)?;
                 }
             }
-            if let Some(Some(ws)) = &site.workspace {
-                if let Some(addr) = &ws.listen_addr {
-                    let bind = check_addr("site.workspace.listen_addr", addr)?;
+            if let Some(Some(aigis)) = &site.aigis {
+                if let Some(addr) = &aigis.listen_addr {
+                    let bind = check_addr("site.aigis.listen_addr", addr)?;
                     ensure!(
-                        bind.ip().is_loopback() || ws.allow_non_loopback == Some(true),
-                        "site.workspace.listen_addr needs a loopback address or explicit allow_non_loopback"
+                        bind.ip().is_loopback() || aigis.allow_non_loopback == Some(true),
+                        "site.aigis.listen_addr needs a loopback address or explicit allow_non_loopback"
                     );
                 }
-                if let Some(origin) = &ws.public_origin {
-                    check_http_url("site.workspace.public_origin", origin)?;
+                if let Some(origin) = &aigis.public_origin {
+                    check_http_url("site.aigis.public_origin", origin)?;
                 }
-                if let Some(addr) = &ws.internal_listen_addr {
-                    let bind = check_addr("site.workspace.internal_listen_addr", addr)?;
+                if let Some(addr) = &aigis.internal_listen_addr {
+                    let bind = check_addr("site.aigis.internal_listen_addr", addr)?;
                     ensure!(
                         bind.ip().is_loopback(),
-                        "site.workspace.internal_listen_addr must be a loopback address"
+                        "site.aigis.internal_listen_addr must be a loopback address"
                     );
                 }
-                if let Some(dir) = &ws.dir {
-                    check_abs_path("site.workspace.dir", dir)?;
+                if let Some(dir) = &aigis.dir {
+                    check_abs_path("site.aigis.dir", dir)?;
                 }
-                if let Some(dir) = &ws.workspaces_dir {
-                    check_abs_path("site.workspace.workspaces_dir", dir)?;
+                if let Some(dir) = &aigis.workspaces_dir {
+                    check_abs_path("site.aigis.workspaces_dir", dir)?;
                 }
-                if let (Some(a), Some(b)) = (&ws.dir, &ws.workspaces_dir) {
+                if let (Some(a), Some(b)) = (&aigis.dir, &aigis.workspaces_dir) {
                     ensure!(
                         a == b,
-                        "site.workspace.dir and site.workspace.workspaces_dir must not conflict"
+                        "site.aigis.dir and site.aigis.workspaces_dir must not conflict"
                     );
                 }
-                if let Some(bytes) = ws.max_upload_bytes {
-                    ensure!(bytes > 0, "invalid value for site.workspace.max_upload_bytes");
+                if let Some(bytes) = aigis.max_upload_bytes {
+                    ensure!(bytes > 0, "invalid value for site.aigis.max_upload_bytes");
                 }
-                if let Some(origin) = &ws.studio_origin {
-                    check_http_url("site.workspace.studio_origin", origin)?;
+                if let Some(origin) = &aigis.studio_origin {
+                    check_http_url("site.aigis.studio_origin", origin)?;
                 }
-                if let Some(prev) = &ws.preview {
+                if let Some(prev) = &aigis.preview {
                     if let Some(domain) = &prev.domain {
                         ensure!(
                             !domain.is_empty()
@@ -930,13 +930,13 @@ impl ConfigDocument {
                                                 || b == b'-'
                                         })
                                 }),
-                            "invalid value for site.workspace.preview.domain"
+                            "invalid value for site.aigis.preview.domain"
                         );
                     }
                     if let Some(origin) = &prev.studio_origin {
                         ensure!(
                             https_origin(origin),
-                            "site.workspace.preview.studio_origin must be an HTTPS origin"
+                            "site.aigis.preview.studio_origin must be an HTTPS origin"
                         );
                         if let Some(domain) = &prev.domain
                             && let Ok(parsed) = Url::parse(origin)
@@ -944,18 +944,18 @@ impl ConfigDocument {
                             let host = parsed.host_str().unwrap_or_default();
                             ensure!(
                                 host != domain && !host.ends_with(&format!(".{domain}")),
-                                "site.workspace.preview.studio_origin must be outside the preview domain suffix"
+                                "site.aigis.preview.studio_origin must be outside the preview domain suffix"
                             );
                         }
                     }
                     if let Some(plugins) = &prev.plugins {
                         for p in plugins {
-                            check_abs_path("site.workspace.preview.plugins[].directory", &p.directory)?;
+                            check_abs_path("site.aigis.preview.plugins[].directory", &p.directory)?;
                             if let Some(bin) = &p.bin {
-                                check_abs_path("site.workspace.preview.plugins[].bin", bin)?;
+                                check_abs_path("site.aigis.preview.plugins[].bin", bin)?;
                             }
                             if let Some(assets) = &p.assets {
-                                check_abs_path("site.workspace.preview.plugins[].assets", assets)?;
+                                check_abs_path("site.aigis.preview.plugins[].assets", assets)?;
                             }
                         }
                     }
@@ -984,16 +984,16 @@ impl ConfigDocument {
                         &internal.core_key,
                     ),
                     (
-                        "share_cert",
-                        "share_key",
-                        &internal.share_cert,
-                        &internal.share_key,
+                        "babylon_cert",
+                        "babylon_key",
+                        &internal.babylon_cert,
+                        &internal.babylon_key,
                     ),
                     (
-                        "workspace_cert",
-                        "workspace_key",
-                        &internal.workspace_cert,
-                        &internal.workspace_key,
+                        "aigis_cert",
+                        "aigis_key",
+                        &internal.aigis_cert,
+                        &internal.aigis_key,
                     ),
                 ] {
                     match (cert, key) {
@@ -1196,8 +1196,8 @@ const FIELDS: &[(&str, &str)] = &[
     ("site.blobs.prefix", "site.storage.prefix"),
     ("site.blobs.region", "site.storage.region"),
     ("site.blobs.endpoint_url", "site.storage.endpoint"),
-    ("site.share", "site.share"),
-    ("site.workspace", "site.workspace"),
+    ("site.babylon", "site.babylon"),
+    ("site.aigis", "site.aigis"),
     ("site.internal", "site.internal"),
     ("paths.state_dir", "site.state_dir"),
     ("paths.runtime_dir", "site.runtime_dir"),
@@ -1431,7 +1431,7 @@ fn structural_document(value: &Value) -> Result<ConfigDocument> {
     // Option. Neither should be silently rewritten when editing JSON.
     ensure!(
         serde_json::to_value(&doc)? == *value,
-        "Expected JSON objects for settings and null only for site.auth_gateway, site.admin_socket_path, or site.workspace"
+        "Expected JSON objects for settings and null only for site.auth_gateway, site.admin_socket_path, or site.aigis"
     );
     if let Some(limits) = doc
         .site
@@ -1788,7 +1788,7 @@ fn get_at_path<'a>(root: &'a Value, segments: &[&str]) -> Option<&'a Value> {
 fn nullable_key(key: &str) -> bool {
     matches!(
         key,
-        "site.auth_gateway" | "site.admin_socket_path" | "site.workspace"
+        "site.auth_gateway" | "site.admin_socket_path" | "site.aigis"
     )
 }
 
@@ -2041,18 +2041,18 @@ mod tests {
         let mut doc = serde_json::json!({
             "site": {
                 "id": "example",
-                "workspace": { "listen_addr": "127.0.0.1:8790" },
-                "share": { "listen_addr": "127.0.0.1:8791" },
+                "aigis": { "listen_addr": "127.0.0.1:8790" },
+                "babylon": { "listen_addr": "127.0.0.1:8791" },
                 "internal": {
                     "ca_cert_file": "/ca.pem",
                     "core_cert": "/core.crt", "core_key": "/core.key",
-                    "workspace_cert": "/workspace.crt", "workspace_key": "/workspace.key",
-                    "share_cert": "/share.crt", "share_key": "/share.key"
+                    "aigis_cert": "/aigis.crt", "aigis_key": "/aigis.key",
+                    "babylon_cert": "/babylon.crt", "babylon_key": "/babylon.key"
                 }
             }
         });
         parse_for_server(&doc.to_string()).unwrap();
-        for field in ["ca_cert_file", "core_cert", "workspace_key", "share_cert"] {
+        for field in ["ca_cert_file", "core_cert", "aigis_key", "babylon_cert"] {
             let mut incomplete = doc.clone();
             incomplete["site"]["internal"]
                 .as_object_mut()
@@ -2063,7 +2063,7 @@ mod tests {
                 "{field}"
             );
         }
-        doc["site"]["internal"]["share_key"] = serde_json::json!("relative");
+        doc["site"]["internal"]["babylon_key"] = serde_json::json!("relative");
         assert!(parse_for_server(&doc.to_string()).is_err());
         doc["site"]["internal"] = serde_json::json!({
             "ca_cert_file": "/ca.pem", "cert_file": "/leaf.crt", "key_file": "/leaf.key"

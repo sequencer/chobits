@@ -163,7 +163,7 @@ impl SpiffeId {
 
     /// Returns `<site_id>` if this SPIFFE ID belongs to one of `allowed_trust_domains`
     /// and has the exact site role path `/site/<site_id>`.
-    /// Explicitly rejects `/site/<site_id>/share` and `/site/<site_id>/workspace`.
+    /// Explicitly rejects `/site/<site_id>/babylon` and `/site/<site_id>/aigis`.
     pub fn site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
         if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
             return None;
@@ -176,13 +176,13 @@ impl SpiffeId {
     }
 
     /// Returns `<site_id>` if this SPIFFE ID belongs to one of `allowed_trust_domains`
-    /// and has the exact Share Server transfer identity `/site/<site_id>/share`.
-    pub fn share_site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
+    /// and has the exact Babylon transfer identity `/site/<site_id>/babylon`.
+    pub fn babylon_site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
         if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
             return None;
         }
         let rest = self.path.strip_prefix("/site/")?;
-        let site_id = rest.strip_suffix("/share")?;
+        let site_id = rest.strip_suffix("/babylon")?;
         if site_id.is_empty() || site_id.contains('/') {
             return None;
         }
@@ -190,20 +190,20 @@ impl SpiffeId {
     }
 
     /// Returns `<site_id>` if this SPIFFE ID belongs to one of `allowed_trust_domains`
-    /// and has the exact Workspace identity `/site/<site_id>/workspace`.
-    pub fn workspace_site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
+    /// and has the exact Aigis identity `/site/<site_id>/aigis`.
+    pub fn aigis_site_id_in(&self, allowed_trust_domains: &[String]) -> Option<&str> {
         if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
             return None;
         }
         let rest = self.path.strip_prefix("/site/")?;
-        let site_id = rest.strip_suffix("/workspace")?;
+        let site_id = rest.strip_suffix("/aigis")?;
         if site_id.is_empty() || site_id.contains('/') {
             return None;
         }
         Some(site_id)
     }
 
-    /// Returns `<service>` (`"core"`, `"workspace"`, or `"share"`) if this SPIFFE ID
+    /// Returns `<service>` (`"core"`, `"aigis"`, or `"babylon"`) if this SPIFFE ID
     /// has the exact internal loopback path `/internal/<site_id>/<service>` and
     /// `<service>` is in `allowed_services`.
     pub fn internal_service_in(&self, site_id: &str, allowed_services: &[&str]) -> Option<&str> {
@@ -221,7 +221,7 @@ impl SpiffeId {
 
     /// Match either a local internal PKI identity (`/internal/<site_id>/<service>`)
     /// or a SPIRE workload identity (`/site/<site_id>` for `"core"`,
-    /// `/site/<site_id>/share` for `"share"`, `/site/<site_id>/workspace` for `"workspace"`)
+    /// `/site/<site_id>/babylon` for `"babylon"`, `/site/<site_id>/aigis` for `"aigis"`)
     /// within `allowed_trust_domains`.
     pub fn internal_service_or_spiffe_in(
         &self,
@@ -240,23 +240,23 @@ impl SpiffeId {
         if allowed_services.contains(&"core") && self.path.strip_prefix("/site/") == Some(site_id) {
             return Some("core");
         }
-        if allowed_services.contains(&"share")
+        if allowed_services.contains(&"babylon")
             && self
                 .path
                 .strip_prefix("/site/")
-                .and_then(|r| r.strip_suffix("/share"))
+                .and_then(|r| r.strip_suffix("/babylon"))
                 == Some(site_id)
         {
-            return Some("share");
+            return Some("babylon");
         }
-        if allowed_services.contains(&"workspace")
+        if allowed_services.contains(&"aigis")
             && self
                 .path
                 .strip_prefix("/site/")
-                .and_then(|r| r.strip_suffix("/workspace"))
+                .and_then(|r| r.strip_suffix("/aigis"))
                 == Some(site_id)
         {
-            return Some("workspace");
+            return Some("aigis");
         }
         None
     }
@@ -1152,7 +1152,7 @@ pub async fn serve_axum_with_internal_loopback_mtls_until(
     Ok(())
 }
 
-/// Loaded/provisioned internal loopback mTLS identity for `core`, `share`, or `workspace`.
+/// Loaded/provisioned internal loopback mTLS identity for `core`, `babylon`, or `aigis`.
 #[derive(Clone)]
 pub struct InternalMtlsMaterial {
     pub svid: Arc<SpiffeSvidSource>,
@@ -1164,8 +1164,8 @@ impl InternalMtlsMaterial {
         let mut paths = vec![format!("/internal/{site_id}/{service}")];
         match service {
             "core" => paths.push(format!("/site/{site_id}")),
-            "share" => paths.push(format!("/site/{site_id}/share")),
-            "workspace" => paths.push(format!("/site/{site_id}/workspace")),
+            "babylon" => paths.push(format!("/site/{site_id}/babylon")),
+            "aigis" => paths.push(format!("/site/{site_id}/aigis")),
             _ => {}
         }
         paths
@@ -1379,7 +1379,7 @@ pub mod internal_pki {
     }
 
     /// Provision (or reuse) a dev/test Ed25519 internal loopback mTLS PKI bundle under `pki_dir`
-    /// (`ca.crt`, `core.{crt,key}`, `share.{crt,key}`, `workspace.{crt,key}`).
+    /// (`ca.crt`, `core.{crt,key}`, `babylon.{crt,key}`, `aigis.{crt,key}`).
     pub fn ensure_dev_internal_pki(
         pki_dir: &Path,
         site_id: &str,
@@ -1387,12 +1387,12 @@ pub mod internal_pki {
     ) -> Result<()> {
         let ca_crt_path = pki_dir.join("ca.crt");
         let core_crt = pki_dir.join("core.crt");
-        let share_crt = pki_dir.join("share.crt");
-        let workspace_crt = pki_dir.join("workspace.crt");
+        let babylon_crt = pki_dir.join("babylon.crt");
+        let aigis_crt = pki_dir.join("aigis.crt");
         if ca_crt_path.is_file()
             && core_crt.is_file()
-            && share_crt.is_file()
-            && workspace_crt.is_file()
+            && babylon_crt.is_file()
+            && aigis_crt.is_file()
         {
             // Verify existing core leaf matches site_id & trust_domain; regenerate if different site.
             if let Ok(snap) = load_pem_snapshot(&core_crt, &pki_dir.join("core.key"), &ca_crt_path)
@@ -1417,7 +1417,7 @@ pub mod internal_pki {
         let ca_key = SigningKey::from_bytes(&ca_seed);
         let ca_cn = format!("chobits-internal-{site_id}");
 
-        let services = [("core", 2u8), ("share", 3u8), ("workspace", 4u8)];
+        let services = [("core", 2u8), ("babylon", 3u8), ("aigis", 4u8)];
         let mut ca_pem_written = false;
         for (svc, serial) in services {
             let mut leaf_seed = [0u8; 32];
@@ -1446,7 +1446,7 @@ pub mod internal_pki {
         Ok(())
     }
 
-    /// Generate an in-memory internal PKI bundle `(core, share, workspace)` for split-process tests.
+    /// Generate an in-memory internal PKI bundle `(core, babylon, aigis)` for split-process tests.
     pub fn generate_in_memory_internal_bundle(
         site_id: &str,
         trust_domain: &str,
@@ -1470,7 +1470,7 @@ pub mod internal_pki {
                 trust_domain: trust_domain.to_owned(),
             }
         };
-        (mk("core", 2), mk("share", 3), mk("workspace", 4))
+        (mk("core", 2), mk("babylon", 3), mk("aigis", 4))
     }
 
     /// Resolve the selected role's credentials without creating a development PKI.

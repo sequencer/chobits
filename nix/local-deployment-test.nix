@@ -3,7 +3,7 @@
 # Verifies:
 #   - Three independently supervised site units (`chobits`, `babylon`, `aigis`)
 #   - Loopback-only binding with default `allowNonLoopback = false`
-#   - Custom core Unix user (`alice`) + distinct `chobits-share` / `chobits-workspace` accounts
+#   - Custom core Unix user (`alice`) + distinct `babylon` / `aigis` accounts
 #   - Runtime `environmentFile` (`CHOBITS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
 #   - Local site resource publication, discovery, and SQLite durability across restart
 {
@@ -86,8 +86,8 @@ pkgs.testers.runNixOSTest {
     # Confirm distinct Unix accounts and loopback-only listeners.
     for unit, expected_user in [
         ("chobits.service", "alice"),
-        ("babylon.service", "chobits-share"),
-        ("aigis.service", "chobits-workspace"),
+        ("babylon.service", "babylon"),
+        ("aigis.service", "aigis"),
     ]:
         proc_user = workstation.succeed(
             f"systemctl show -p MainPID --value {unit} | xargs -I{{}} ps -o user:32= -p {{}}"
@@ -99,20 +99,20 @@ pkgs.testers.runNixOSTest {
         assert [line.split()[3] for line in listeners.splitlines()] == [f"127.0.0.1:{port}"], (port, listeners)
 
     workstation.wait_until_succeeds(
-        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"ok\"'",
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
         timeout=30,
     )
 
-    # Stopping workspace degrades readiness without taking core or share offline.
+    # Stopping Aigis degrades readiness without taking core or Babylon offline.
     workstation.succeed("systemctl stop aigis.service")
     workstation.wait_until_succeeds(
-        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .share == \"ok\" and .workspace == \"unavailable\"'",
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"degraded\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"unavailable\"'",
         timeout=20,
     )
     workstation.succeed("systemctl start aigis.service")
     workstation.wait_for_unit("aigis.service")
     workstation.wait_until_succeeds(
-        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .workspace == \"ok\"'",
+        "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .aigis == \"ok\"'",
         timeout=20,
     )
 
@@ -280,8 +280,8 @@ pkgs.testers.runNixOSTest {
         "${chobitsPkg}/bin/chobits config set --config /tmp/solo.json "
         "site.id=solo site.worker_api.listen_addr=127.0.0.1:18787 "
         "site.internal.core_listen_addr=127.0.0.1:28790 "
-        "site.share.listen_addr=127.0.0.1:28791 site.share.internal_listen_addr=127.0.0.1:28792 "
-        "site.workspace.listen_addr=127.0.0.1:28793 site.workspace.internal_listen_addr=127.0.0.1:28794 "
+        "site.babylon.listen_addr=127.0.0.1:28791 site.babylon.internal_listen_addr=127.0.0.1:28792 "
+        "site.aigis.listen_addr=127.0.0.1:28793 site.aigis.internal_listen_addr=127.0.0.1:28794 "
         "paths.state_dir=/tmp/solo-state paths.runtime_dir=/tmp/solo-run "
         "worker.sandbox.bubblewrap_binary=${pkgs.bubblewrap}/bin/bwrap "
         "worker.harnesses.codex.cli_binary=/opt/mock-codex"
@@ -428,13 +428,13 @@ pkgs.testers.runNixOSTest {
     assert "conv-solo-" not in reply_text, reply_text
 
     def workspace_grant(method, path, intent=None):
-        request = {"service": "workspace", "threadId": thread_id, "method": method, "path": path, "query": {}}
+        request = {"service": "aigis", "threadId": thread_id, "method": method, "path": path, "query": {}}
         if intent is not None:
             request["intent"] = intent
         status, grant = owner_call("POST", "studio/grants", request, SOLO_SOCK)
         assert status == 200, grant
-        assert grant["workspaceOrigin"] == "http://127.0.0.1:28793", grant
-        return grant["workspaceOrigin"] + path, {"Authorization": "Bearer " + grant["grant"]}
+        assert grant["aigisOrigin"] == "http://127.0.0.1:28793", grant
+        return grant["aigisOrigin"] + path, {"Authorization": "Bearer " + grant["grant"]}
 
     path = f"/fed/v1/threads/{thread_id}/files/received.txt"
     response_headers = {}

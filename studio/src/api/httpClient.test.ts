@@ -347,7 +347,7 @@ describe('httpClient v2 wire contracts', () => {
       url: '/fed/v1/studio/grants',
       method: 'POST',
       body: {
-        service: 'workspace',
+        service: 'aigis',
         method: 'POST',
         path: '/fed/v1/threads/th-1/files-rename',
         query: {},

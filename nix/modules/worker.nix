@@ -8,9 +8,9 @@
 let
   cfg = config.services.chobits.worker;
   coLocatedSite = config.services.chobits.enable or false;
-  coLocatedWorkspace =
+  coLocatedAigis =
     coLocatedSite
-    && (config.services.chobits.workspace.enable or true)
+    && (config.services.chobits.aigis.enable or true)
     && cfg.workspacesDir == config.services.chobits.workspacesDir;
 in
 {
@@ -86,30 +86,21 @@ in
 
     user = lib.mkOption {
       type = lib.types.singleLineStr;
-      default = "chobits-worker";
+      default = if coLocatedSite then config.services.chobits.aigis.user else "aigis";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.aigis.user else "aigis"'';
       description = ''
-        Dedicated Unix user running `chobits-worker@` instances. Kept distinct from
-        `chobits`, `chobits-share`, and `chobits-workspace` even when co-located on a site host
-        so harnesses never inherit access to `site.db`, `blobs/`, or site/service keys.
+        Unix user running `chobits-worker@` instances. Unified with `aigis.service` (`aigis`)
+        so workspaces use plain `0700 aigis:aigis` ownership without shared groups or POSIX ACLs,
+        while staying distinct from `chobits` and `babylon` so harnesses never inherit access to
+        `site.db`, `blobs/`, or site/service keys.
       '';
     };
 
     group = lib.mkOption {
       type = lib.types.singleLineStr;
-      default = "chobits-worker";
-      description = "Dedicated Unix group running `chobits-worker@` instances.";
-    };
-
-    workspaceGroup = lib.mkOption {
-      type = lib.types.singleLineStr;
-      default =
-        if coLocatedSite then config.services.chobits.workspaceGroup else "chobits-worktree";
-      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.workspaceGroup else "chobits-worktree"'';
-      description = ''
-        Shared Unix group granting `chobits-worker` persistent traversal/read-write access to
-        published `<workspaces_dir>/<workspace_id>` trees independently of whether
-        `aigis.service` is running.
-      '';
+      default = if coLocatedSite then config.services.chobits.aigis.group else "aigis";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.aigis.group else "aigis"'';
+      description = "Unix group running `chobits-worker@` instances (shared with `aigis.service`).";
     };
 
     stateDir = lib.mkOption {
@@ -155,20 +146,15 @@ in
       ++ [ cfg.workersPackage ]
       ++ cfg.extraSystemPackages;
 
-    users.groups.${cfg.group} = lib.mkIf (cfg.group == "chobits-worker") {
-      gid = lib.mkDefault 977;
+    users.groups.${cfg.group} = lib.mkIf (cfg.group == "aigis") {
+      gid = lib.mkDefault 976;
     };
 
-    users.groups.${cfg.workspaceGroup} = {
-      gid = lib.mkDefault 978;
-    };
-
-    users.users.${cfg.user} = lib.mkIf (cfg.user == "chobits-worker") {
+    users.users.${cfg.user} = lib.mkIf (cfg.user == "aigis") {
       isSystemUser = true;
-      uid = lib.mkDefault 977;
+      uid = lib.mkDefault 976;
       group = cfg.group;
-      extraGroups = [ cfg.workspaceGroup ];
-      home = cfg.stateDir;
+      home = lib.mkOverride 1001 cfg.stateDir;
       createHome = false;
     };
 
@@ -176,8 +162,8 @@ in
       lib.optional (!coLocatedSite) "d /etc/chobits 0755 root root -"
       ++ lib.optional (cfg.stateDir != "/var/lib/chobits-worker")
         "d '${cfg.stateDir}' 0700 ${cfg.user} ${cfg.group} -"
-      ++ lib.optional (!coLocatedWorkspace)
-        "d '${cfg.workspacesDir}' 0710 root ${cfg.workspaceGroup} -"
+      ++ lib.optional (!coLocatedAigis)
+        "d '${cfg.workspacesDir}' 0700 ${cfg.user} ${cfg.group} -"
       ++ lib.optional (
         cfg.environmentFile != null && builtins.dirOf cfg.environmentFile != "/etc/chobits"
       ) "d '${builtins.dirOf cfg.environmentFile}' 0755 root root -";
@@ -214,9 +200,8 @@ in
         {
           User = cfg.user;
           Group = cfg.group;
-          SupplementaryGroups = [ cfg.workspaceGroup ];
           WorkingDirectory = cfg.stateDir;
-          UMask = "0007";
+          UMask = "0077";
           LoadCredential = [
             (
               if cfg.workerTokenFile != null then

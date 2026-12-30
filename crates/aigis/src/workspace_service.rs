@@ -102,7 +102,7 @@ impl LocalWorkspaceService {
     async fn require_root_available(&self) -> FedResult<()> {
         match tokio::fs::metadata(&self.workspaces_dir).await {
             Ok(meta) if meta.is_dir() => Ok(()),
-            _ => Err(FedError::workspace_unavailable(
+            _ => Err(FedError::aigis_unavailable(
                 "Workspace root directory is unavailable",
             )),
         }
@@ -252,7 +252,7 @@ impl WorkspaceService for LocalWorkspaceService {
             let current_root_dev = match root_check? {
                 Some(id) => id.dev,
                 None => {
-                    return Err(FedError::workspace_unavailable(
+                    return Err(FedError::aigis_unavailable(
                         "Workspace root directory is unavailable",
                     ));
                 }
@@ -467,7 +467,7 @@ impl WorkspaceService for LocalWorkspaceService {
                                 .insert(stage_key, staged.clone());
                             Ok(PrepareWorkspaceOutcome::Staged(staged))
                         }
-                        Err(err) if err.is_workspace_unavailable() => Err(err),
+                        Err(err) if err.is_aigis_unavailable() => Err(err),
                         Err(
                             FedError::BadRequest(message)
                             | FedError::Forbidden(message)
@@ -504,7 +504,7 @@ impl WorkspaceService for LocalWorkspaceService {
             let published = tokio::task::spawn_blocking(move || -> FedResult<DirIdentity> {
                 let current_root_dev = workspace_fs::dir_identity(&root)?
                     .ok_or_else(|| {
-                        FedError::workspace_unavailable("Workspace root directory is unavailable")
+                        FedError::aigis_unavailable("Workspace root directory is unavailable")
                     })?
                     .dev;
 
@@ -539,10 +539,6 @@ impl WorkspaceService for LocalWorkspaceService {
                         current_root_dev
                     )));
                 }
-
-                // Apply shared workspace group ownership, mode 2770, and default POSIX ACLs
-                // before atomic publication (leaves inode unchanged).
-                workspace_fs::prepare_published_workspace_permissions(&root, &stage_path)?;
 
                 // Atomically publish without replacing any destination entry (`RENAME_NOREPLACE`).
                 workspace_fs::rename_dir_noreplace(&root, &stage_name, &final_name)?;
@@ -783,16 +779,6 @@ impl WorkspaceService for LocalWorkspaceService {
                 .sync_all()
                 .await
                 .map_err(|e| FedError::Internal(anyhow::anyhow!("Sync workspace upload: {e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                async_file
-                    .set_permissions(std::fs::Permissions::from_mode(0o660))
-                    .await
-                    .map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!("Chmod workspace upload: {e}"))
-                    })?;
-            }
             let meta = async_file
                 .metadata()
                 .await
@@ -965,7 +951,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 
-/// State for the standalone Workspace client ingress (`site.workspace.listen_addr`).
+/// State for the standalone Aigis client ingress (`site.aigis.listen_addr`).
 #[derive(Clone)]
 pub struct WorkspaceIngressState {
     pub workspace: Arc<LocalWorkspaceService>,
@@ -1141,7 +1127,7 @@ async fn ws_ingress_list_files(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "GET".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files"),
             query,
@@ -1167,7 +1153,7 @@ async fn ws_ingress_read_file(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "GET".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files/{rel}"),
             query,
@@ -1222,7 +1208,7 @@ async fn ws_ingress_download_file_form(
         .core
         .verify_grant(VerifyGrantRequest {
             token: form.grant,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "POST".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files/{rel}/download"),
             query,
@@ -1287,7 +1273,7 @@ async fn ws_ingress_put_file(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "PUT".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files/{rel}"),
             query,
@@ -1347,7 +1333,7 @@ async fn ws_ingress_create_folder(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "POST".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/folders"),
             query,
@@ -1390,7 +1376,7 @@ async fn ws_ingress_rename(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "POST".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files-rename"),
             query,
@@ -1435,7 +1421,7 @@ async fn ws_ingress_delete_single(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "DELETE".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files/{rel}"),
             query,
@@ -1466,7 +1452,7 @@ async fn ws_ingress_delete_batch(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "DELETE".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/files"),
             query,
@@ -1507,7 +1493,7 @@ async fn ws_ingress_git_status(
         .core
         .verify_grant(VerifyGrantRequest {
             token,
-            service: "workspace".to_owned(),
+            service: "aigis".to_owned(),
             method: "GET".to_owned(),
             path: format!("/fed/v1/threads/{thread_id}/git/status"),
             query,
@@ -1531,10 +1517,10 @@ pub struct ServeWorkspaceArgs {
     /// Path to JSON config file.
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Unified Workspace + Preview client ingress IP:port (overrides `site.workspace.listen_addr`).
+    /// Unified Aigis + Preview client ingress IP:port (overrides `site.aigis.listen_addr`).
     #[arg(long)]
     pub listen: Option<String>,
-    /// Loopback internal mTLS IP:port (overrides `site.workspace.internal_listen_addr`).
+    /// Loopback internal mTLS IP:port (overrides `site.aigis.internal_listen_addr`).
     #[arg(long)]
     pub internal_listen: Option<String>,
     /// State directory override.
@@ -1594,30 +1580,30 @@ pub async fn run_workspace_server(args: ServeWorkspaceArgs) -> anyhow::Result<()
         None,
         args.site_id.as_deref(),
     );
-    settings.apply_workspace_overrides(args.listen, args.internal_listen, args.workspaces_dir);
+    settings.apply_aigis_overrides(args.listen, args.internal_listen, args.workspaces_dir);
     crate::init_logging(settings.log_filter())?;
-    let site = settings.workspace_site()?;
+    let site = settings.aigis_site()?;
     anyhow::ensure!(
-        site.workspace.enabled,
-        "Workspace service is disabled in configuration (`site.workspace` is null or enabled=false)"
+        site.aigis.enabled,
+        "Aigis service is disabled in configuration (`site.aigis` is null or enabled=false)"
     );
     let transport = SpiffeTransport::initialize(&settings).await?;
 
     // Validate preview configuration before binding listeners.
-    let previews = if let Some(ref prev_cfg) = site.workspace.preview {
+    let previews = if let Some(ref prev_cfg) = site.aigis.preview {
         PreviewManager::from_workspace_config(
             prev_cfg,
             Some(&site.state_dir),
-            site.workspace.workspaces_dir.clone(),
+            site.aigis.workspaces_dir.clone(),
         )?
     } else {
         PreviewManager::load_with_workspaces_dir(
             &site.state_dir,
-            site.workspace.workspaces_dir.clone(),
+            site.aigis.workspaces_dir.clone(),
         )?
     };
     if args.check {
-        configured_internal_mtls(&site.internal, &site.site_id, "workspace", &transport)?;
+        configured_internal_mtls(&site.internal, &site.site_id, "aigis", &transport)?;
         println!("Aigis workspace for site {} configuration OK", site.site_id);
         return Ok(());
     }
@@ -1625,13 +1611,13 @@ pub async fn run_workspace_server(args: ServeWorkspaceArgs) -> anyhow::Result<()
     let mtls = load_or_provision_internal_mtls(
         &site.internal,
         &site.site_id,
-        "workspace",
+        "aigis",
         &transport,
         &site.state_dir,
     )?;
 
     let mut local_ws =
-        LocalWorkspaceService::new_with_auto_create(site.workspace.workspaces_dir.clone(), true)?;
+        LocalWorkspaceService::new_with_auto_create(site.aigis.workspaces_dir.clone(), true)?;
     local_ws.cleanup_abandoned_staging().await;
     if let Some(ref pm) = previews {
         local_ws = local_ws.with_previews(Some(pm.clone()));
@@ -1664,16 +1650,16 @@ pub async fn run_workspace_server(args: ServeWorkspaceArgs) -> anyhow::Result<()
     };
 
     let (workspace_host, workspace_port) = derive_workspace_authority(
-        site.workspace.public_origin.as_deref(),
-        site.workspace.listen_addr,
+        site.aigis.public_origin.as_deref(),
+        site.aigis.listen_addr,
     );
     let cors = StudioCorsConfig {
-        studio_origin: site.workspace.studio_origin.clone(),
+        studio_origin: site.aigis.studio_origin.clone(),
         self_origin: site
-            .workspace
+            .aigis
             .public_origin
             .clone()
-            .or_else(|| Some(format!("http://{}", site.workspace.listen_addr))),
+            .or_else(|| Some(format!("http://{}", site.aigis.listen_addr))),
         preview_domain: preview_domain.clone(),
     };
 
@@ -1683,7 +1669,7 @@ pub async fn run_workspace_server(args: ServeWorkspaceArgs) -> anyhow::Result<()
             core: core_cb,
             workspace_host,
             workspace_port,
-            max_upload_bytes: site.workspace.max_upload_bytes,
+            max_upload_bytes: site.aigis.max_upload_bytes,
             cors,
         },
         preview_router,
@@ -1693,14 +1679,14 @@ pub async fn run_workspace_server(args: ServeWorkspaceArgs) -> anyhow::Result<()
         WorkspaceInternalState {
             workspace,
             site_id: site.site_id.clone(),
-            max_upload_bytes: site.workspace.max_upload_bytes,
+            max_upload_bytes: site.aigis.max_upload_bytes,
         },
         vec![mtls.trust_domain.clone()],
     );
 
-    let ingress_listener = tokio::net::TcpListener::bind(site.workspace.listen_addr).await?;
+    let ingress_listener = tokio::net::TcpListener::bind(site.aigis.listen_addr).await?;
     let internal_listener =
-        tokio::net::TcpListener::bind(site.workspace.internal_listen_addr).await?;
+        tokio::net::TcpListener::bind(site.aigis.internal_listen_addr).await?;
 
     let mut ingress_rx = shutdown_rx.clone();
     let ingress_fut = async move {
@@ -1731,9 +1717,9 @@ pub async fn run_workspace_server(args: ServeWorkspaceArgs) -> anyhow::Result<()
 
     tracing::info!(
         site = %site.site_id,
-        ingress = %site.workspace.listen_addr,
-        internal = %site.workspace.internal_listen_addr,
-        "Workspace Service ready"
+        ingress = %site.aigis.listen_addr,
+        internal = %site.aigis.internal_listen_addr,
+        "Aigis service ready"
     );
     tokio::try_join!(ingress_fut, internal_fut)?;
     Ok(())
@@ -1757,7 +1743,7 @@ mod tests {
             .inspect_workspace_dir("11111111-2222-4333-8444-555555555555".into())
             .await
             .unwrap_err();
-        assert!(err.is_workspace_unavailable());
+        assert!(err.is_aigis_unavailable());
         assert!(!root.exists());
 
         svc.ensure_root_dir().unwrap();

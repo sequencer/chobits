@@ -123,15 +123,15 @@ pub struct SiteConfig {
     /// SPIFFE ID or site patterns automatically accepted for inbound peer pairing.
     #[builder(default)]
     pub auto_accept_peers: Vec<String>,
-    /// Public HTTP(S) origin advertised to Studio and workers for the Share Server (`shareOrigin`).
+    /// Public HTTP(S) origin advertised to Studio and workers for Babylon (`babylonOrigin`).
     #[builder(default, setter(into))]
-    pub share_public_origin: Option<String>,
-    /// Optional HTTPS peer origin advertised in `features.share_origin`.
+    pub babylon_public_origin: Option<String>,
+    /// Optional HTTPS peer origin advertised in `features.babylon_origin`.
     #[builder(default, setter(into))]
-    pub share_peer_origin: Option<String>,
-    /// Public HTTP(S) origin advertised to Studio for the Workspace Service (`workspaceOrigin`).
+    pub babylon_peer_origin: Option<String>,
+    /// Public HTTP(S) origin advertised to Studio for Aigis (`aigisOrigin`).
     #[builder(default, setter(into))]
-    pub workspace_public_origin: Option<String>,
+    pub aigis_public_origin: Option<String>,
     /// Studio origin authorized for writes when untrusted preview apps share its parent domain.
     #[builder(default, setter(into))]
     pub preview_studio_origin: Option<String>,
@@ -163,7 +163,7 @@ impl SiteConfig {
             .state_dir(Some(settings.state_dir.clone()))
             .workspaces_dir(Some(settings.workspaces_dir.clone()))
             .max_blob_bytes(settings.max_blob_bytes)
-            .max_workspace_upload_bytes(settings.workspace.max_upload_bytes)
+            .max_workspace_upload_bytes(settings.aigis.max_upload_bytes)
             .key_path(settings.credentials_dir().join("site-ml-dsa-44.key"))
             .secrets_key_path(Some(
                 settings
@@ -180,32 +180,32 @@ impl SiteConfig {
             .default_worker_permission(settings.default_worker_permission.clone())
             .harness_permission_limits(settings.harness_permission_limits.clone())
             .auto_accept_peers(settings.auto_accept_peers.clone())
-            .share_public_origin(Some(
+            .babylon_public_origin(Some(
                 settings
-                    .share
+                    .babylon
                     .public_origin
                     .clone()
-                    .unwrap_or_else(|| format!("http://{}", settings.share.listen_addr)),
+                    .unwrap_or_else(|| format!("http://{}", settings.babylon.listen_addr)),
             ))
-            .share_peer_origin(settings.share.peer_origin.clone())
-            .workspace_public_origin(settings.workspace.enabled.then(|| {
+            .babylon_peer_origin(settings.babylon.peer_origin.clone())
+            .aigis_public_origin(settings.aigis.enabled.then(|| {
                 settings
-                    .workspace
+                    .aigis
                     .public_origin
                     .clone()
-                    .unwrap_or_else(|| format!("http://{}", settings.workspace.listen_addr))
+                    .unwrap_or_else(|| format!("http://{}", settings.aigis.listen_addr))
             }))
             .preview_studio_origin(
                 settings
-                    .workspace
+                    .aigis
                     .preview
                     .as_ref()
                     .and_then(|cfg| cfg.studio_origin.clone()),
             )
             .previews_configured_hint(
-                settings.workspace.enabled
+                settings.aigis.enabled
                     && settings
-                        .workspace
+                        .aigis
                         .preview
                         .as_ref()
                         .and_then(|p| p.domain.as_ref())
@@ -421,8 +421,8 @@ pub struct ReadinessReport {
     pub ready: bool,
     pub status: &'static str,
     pub database: &'static str,
-    pub share: &'static str,
-    pub workspace: &'static str,
+    pub babylon: &'static str,
+    pub aigis: &'static str,
 }
 
 impl FederationEngine {
@@ -437,8 +437,8 @@ impl FederationEngine {
         share: Arc<dyn service_boundaries::ShareService>,
     ) -> Result<Self> {
         config.validate_worker_token()?;
-        config.features.share_origin = config
-            .share_peer_origin
+        config.features.babylon_origin = config
+            .babylon_peer_origin
             .as_deref()
             .map(|origin| peering::validate_peer_endpoint_url(origin, config.allow_loopback_peers))
             .transpose()?;
@@ -606,22 +606,22 @@ impl FederationEngine {
         Ok(engine)
     }
 
-    /// Effective public `shareOrigin` advertised in Studio bootstrap and grant responses.
-    pub fn effective_share_origin(&self) -> String {
+    /// Effective public `babylonOrigin` advertised in Studio bootstrap and grant responses.
+    pub fn effective_babylon_origin(&self) -> String {
         self.config
-            .share_public_origin
+            .babylon_public_origin
             .clone()
             .unwrap_or_default()
     }
 
-    /// Effective public `workspaceOrigin` advertised in Studio bootstrap and grant responses (`None` when disabled).
-    pub fn effective_workspace_origin(&self) -> Option<String> {
+    /// Effective public `aigisOrigin` advertised in Studio bootstrap and grant responses (`None` when disabled).
+    pub fn effective_aigis_origin(&self) -> Option<String> {
         if self.workspace.is_disabled() {
             None
         } else {
             Some(
                 self.config
-                    .workspace_public_origin
+                    .aigis_public_origin
                     .clone()
                     .unwrap_or_default(),
             )
@@ -698,8 +698,8 @@ impl FederationEngine {
                 ready: false,
                 status: "shutting_down",
                 database: "unavailable",
-                share: "unavailable",
-                workspace: if ws_disabled { "disabled" } else { "unavailable" },
+                babylon: "unavailable",
+                aigis: if ws_disabled { "disabled" } else { "unavailable" },
             };
         }
 
@@ -736,8 +736,8 @@ impl FederationEngine {
                 ready: false,
                 status: "degraded",
                 database: "unavailable",
-                share: share_state.as_str(),
-                workspace: ws_state.as_str(),
+                babylon: share_state.as_str(),
+                aigis: ws_state.as_str(),
             };
         }
 
@@ -751,8 +751,8 @@ impl FederationEngine {
             ready: true,
             status: if all_enabled_ok { "ready" } else { "degraded" },
             database: "ok",
-            share: share_state.as_str(),
-            workspace: ws_state.as_str(),
+            babylon: share_state.as_str(),
+            aigis: ws_state.as_str(),
         }
     }
 
@@ -1021,7 +1021,7 @@ impl FederationEngine {
             DirIdentity, PrepareCheckoutSpec, PrepareWorkspaceOutcome,
         };
         if self.workspace.is_disabled() {
-            return Err(types::FedError::workspace_unavailable(
+            return Err(types::FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",
             ));
         }

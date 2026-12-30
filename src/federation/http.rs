@@ -766,8 +766,8 @@ async fn readiness_info(State(engine): State<FederationEngine>) -> Response {
             "ready": report.ready,
             "status": report.status,
             "database": report.database,
-            "share": report.share,
-            "workspace": report.workspace,
+            "babylon": report.babylon,
+            "aigis": report.aigis,
         })),
     )
         .into_response()

@@ -681,9 +681,9 @@ pub(super) fn run_init(
         Some(None)
     );
     writeln!(writer, "Wrote configuration to {}", target_path.display())?;
-    let workspace_enabled = match doc.site.as_ref().and_then(|site| site.workspace.as_ref()) {
+    let aigis_enabled = match doc.site.as_ref().and_then(|site| site.aigis.as_ref()) {
         Some(None) => false,
-        Some(Some(workspace)) => workspace.enabled.unwrap_or(true),
+        Some(Some(aigis)) => aigis.enabled.unwrap_or(true),
         None => true,
     };
     writeln!(
@@ -691,7 +691,7 @@ pub(super) fn run_init(
         "Start each service in a separate terminal. Add --check to validate first."
     )?;
     for command in ["chobits serve", "babylon", "aigis"] {
-        if command != "aigis" || workspace_enabled {
+        if command != "aigis" || aigis_enabled {
             writeln!(writer, "  {command} --config {}", target_path.display())?;
         }
     }
