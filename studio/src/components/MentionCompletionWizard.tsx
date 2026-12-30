@@ -453,7 +453,15 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
           <span className="cb-nt-completion-title">{formatHarnessDisplayName(w.harness)}</span>
         </>
       );
-      right = (<><span className="cb-nt-completion-meta">{w.modelsLoading && !(w.models?.length) ? ti('workerModelsLoadingHint') : (w.site === localSite ? w.harness : `${w.harness}@${w.site}`)}</span>{arrow}</>);
+      const isModelsLoading = Boolean(w.modelsLoading && !(w.models?.length));
+      right = (
+        <>
+          <span className="cb-nt-completion-meta" title={isModelsLoading ? ti('workerModelsLoadingHint') : undefined}>
+            {isModelsLoading ? ti('workerModelsLoadingShort') : (w.site === localSite ? w.harness : `${w.harness}@${w.site}`)}
+          </span>
+          {arrow}
+        </>
+      );
     } else if (item.kind === 'model' && item.modelId) {
       const meta = [item.modelDisplayName && item.modelDisplayName.toLowerCase() !== item.modelId.toLowerCase() ? item.modelDisplayName : null, item.isDefaultModel ? t('newThreadCompletionDefaultTag') : null].filter(Boolean);
       testId = `${testIdPrefix}-model-${item.modelId}`;

@@ -1635,6 +1635,7 @@ where
     last_reported_models: Mutex<Option<Vec<HarnessModelSpec>>>,
     has_unhealthy_slot: AtomicBool,
     probe_in_flight: AtomicBool,
+    model_sync_in_flight: AtomicBool,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -1663,6 +1664,7 @@ where
             last_reported_models: Mutex::new(None),
             has_unhealthy_slot: AtomicBool::new(false),
             probe_in_flight: AtomicBool::new(false),
+            model_sync_in_flight: AtomicBool::new(false),
             stop_flag,
         })
     }
@@ -2507,6 +2509,36 @@ where
         None
     }
 
+    /// Re-report the already-discovered cached model list immediately (e.g. after a backend restart),
+    /// or fall back to full discovery if no models have been discovered yet.
+    pub fn push_cached_or_sync_harness_models(&self) -> bool {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let cached = lock_unpoisoned(&self.last_reported_models).clone();
+        if let Some(models) = cached
+            && !models.is_empty()
+        {
+            let default_model = models
+                .iter()
+                .find(|m| m.is_default)
+                .or_else(|| models.first())
+                .map(|m| m.id.clone());
+            let req = HarnessModelsReportRequest {
+                worker_id: self.config.worker_id.clone(),
+                harness: self.config.harness_name.clone(),
+                default_model,
+                models,
+            };
+            if self.client.report_harness_models(&req).is_ok() {
+                return true;
+            }
+            *lock_unpoisoned(&self.last_reported_models) = None;
+            return false;
+        }
+        self.sync_harness_models_force(None)
+    }
+
     /// Force rediscovery and re-report of models even when unchanged from the last cached report.
     /// Returns `true` if a non-empty model catalog is now reported to the server.
     pub fn sync_harness_models_force(&self, preferred_slot_home: Option<&Path>) -> bool {
@@ -2650,8 +2682,27 @@ where
                     }
                 }
             };
+            let spawn_model_resync = |mgr: &Arc<AccountControlManager<A, C>>| {
+                if mgr
+                    .model_sync_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let mgr_bg = Arc::clone(mgr);
+                    let spawned = thread::Builder::new()
+                        .name("chobits-acct-models".to_owned())
+                        .spawn(move || {
+                            mgr_bg.push_cached_or_sync_harness_models();
+                            mgr_bg.model_sync_in_flight.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        mgr.model_sync_in_flight.store(false, Ordering::Release);
+                    }
+                }
+            };
             let mut last_cooldown_probe = Instant::now();
             let mut initial_sync_done = false;
+            let mut had_poll_error = false;
             while !stop_flag.load(Ordering::Acquire) {
                 let effective_interval = if !mgr.has_reported_models() || mgr.has_unhealthy_slot() {
                     if opts.cooldown_check_interval.is_zero() {
@@ -2707,11 +2758,15 @@ where
 
                 match outcome {
                     Ok(Some(resp)) => {
+                        let recovered_from_error = std::mem::take(&mut had_poll_error);
                         if !initial_sync_done {
                             initial_sync_done = true;
                             if !mgr.has_reported_models() {
                                 spawn_periodic_probe(&mgr);
                             }
+                        }
+                        if resp.models_needed || recovered_from_error {
+                            spawn_model_resync(&mgr);
                         }
                         if resp.commands.is_empty() {
                             sleep_interruptible_flag(&stop_flag, Duration::from_millis(100));
@@ -2741,6 +2796,7 @@ where
                         break;
                     }
                     Err(_) => {
+                        had_poll_error = true;
                         sleep_interruptible_flag(&stop_flag, Duration::from_secs(2));
                     }
                 }
@@ -3546,5 +3602,131 @@ exit 1
         assert_eq!(last_bal.health, SlotHealth::Ready);
         assert_eq!(last_bal.remaining_pct, 82.0);
         assert!(!mgr.has_unhealthy_slot());
+    }
+
+    #[test]
+    fn account_control_loop_resyncs_cached_models_on_models_needed_and_poll_recovery() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingAdapter {
+            discover_calls: AtomicUsize,
+        }
+        impl HarnessAdapter for CountingAdapter {
+            fn harness_name(&self) -> &str {
+                "codex"
+            }
+            fn execute_turn(&self, _ctx: &crate::runtime::TurnContext) -> TurnResult {
+                unimplemented!()
+            }
+            fn abort_execution(&self) {}
+            fn discover_models(&self, _slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+                self.discover_calls.fetch_add(1, Ordering::AcqRel);
+                vec![HarnessModelSpec {
+                    id: "gpt-5.4".to_owned(),
+                    display_name: Some("GPT 5.4".to_owned()),
+                    is_default: true,
+                    reasoning_efforts: vec!["medium".to_owned(), "high".to_owned()],
+                    default_reasoning_effort: Some("medium".to_owned()),
+                }]
+            }
+        }
+
+        struct ScriptedPollApi {
+            poll_step: AtomicUsize,
+            model_reports: Mutex<Vec<HarnessModelsReportRequest>>,
+        }
+        impl WorkerApi for ScriptedPollApi {
+            fn claim(&self, _req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
+                Ok(None)
+            }
+            fn checkpoint(
+                &self,
+                _attempt_id: &str,
+                _raw_body: &[u8],
+            ) -> Result<CheckpointResponse, WorkerError> {
+                unimplemented!()
+            }
+            fn poll_account_commands(
+                &self,
+                _req: &AccountControlPollRequest,
+            ) -> Result<Option<crate::types::AccountControlPollResponse>, WorkerError> {
+                let step = self.poll_step.fetch_add(1, Ordering::AcqRel);
+                match step {
+                    // Wait briefly so boot sync finishes first, then signal models_needed.
+                    0 => {
+                        thread::sleep(Duration::from_millis(80));
+                        Ok(Some(crate::types::AccountControlPollResponse {
+                            commands: Vec::new(),
+                            models_needed: true,
+                        }))
+                    }
+                    // Simulate backend restart error.
+                    1 => Err(WorkerError::Transient("connection refused".to_owned())),
+                    // Backend back online without models_needed -> recovery still re-reports cached models.
+                    _ => Ok(Some(crate::types::AccountControlPollResponse {
+                        commands: Vec::new(),
+                        models_needed: false,
+                    })),
+                }
+            }
+            fn report_harness_models(
+                &self,
+                req: &HarnessModelsReportRequest,
+            ) -> Result<crate::types::HarnessModelsReportResponse, WorkerError> {
+                self.model_reports.lock().unwrap().push(req.clone());
+                Ok(crate::types::HarnessModelsReportResponse {
+                    updated: req.models.len(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        cfg.state_dir = Some(tmp.path().to_string_lossy().into_owned());
+        let adapter = Arc::new(CountingAdapter {
+            discover_calls: AtomicUsize::new(0),
+        });
+        let api = Arc::new(ScriptedPollApi {
+            poll_step: AtomicUsize::new(0),
+            model_reports: Mutex::new(Vec::new()),
+        });
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let opts = AccountControlOptions {
+            poll_wait_ms: 50,
+            cooldown_check_interval: Duration::ZERO,
+            ..AccountControlOptions::default()
+        };
+
+        let handle = spawn_account_control_loop(
+            cfg,
+            Uuid::new_v4(),
+            Arc::clone(&api),
+            Arc::clone(&adapter),
+            Arc::clone(&stop_flag),
+            opts,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if api.model_reports.lock().unwrap().len() >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop_flag.store(true, Ordering::Release);
+        let _ = handle.join();
+
+        let reports = api.model_reports.lock().unwrap();
+        assert!(
+            reports.len() >= 3,
+            "expected boot report + models_needed resync + post-error recovery resync, got {}",
+            reports.len()
+        );
+        assert_eq!(reports[0].models[0].id, "gpt-5.4");
+        assert_eq!(reports[1].models[0].id, "gpt-5.4");
+        assert_eq!(reports[2].models[0].id, "gpt-5.4");
+        // Cached re-reports should avoid re-running discovery when models are already cached.
+        assert_eq!(adapter.discover_calls.load(Ordering::Acquire), 1);
     }
 }

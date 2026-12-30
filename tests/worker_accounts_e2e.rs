@@ -1814,3 +1814,190 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
         .unwrap();
     assert_eq!(ok_post.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("restart-models.db").display()
+    );
+    let key_path = dir.path().join("restart-models.key");
+    let workspaces_dir = dir.path().join("workspaces");
+
+    let build_cfg = |endpoint: &str| {
+        SiteConfig::builder()
+            .site_id("site-restart")
+            .endpoint(endpoint)
+            .database_url(&db_url)
+            .key_path(Some(key_path.clone()))
+            .workspaces_dir(Some(workspaces_dir.clone()))
+            .worker_token(Some(WORKER_TOKEN.into()))
+            .allow_loopback_peers(true)
+            .build()
+    };
+
+    // 1. First server boot: report models for `codex`, verify catalog is loaded.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let engine = common::services::open(build_cfg(&endpoint)).await.unwrap();
+        poll_idle_worker(&engine, "codex").await;
+
+        let catalog_before = engine.build_local_worker_catalog(None).await.unwrap();
+        assert!(
+            catalog_before
+                .iter()
+                .find(|w| w.harness == "codex")
+                .unwrap()
+                .models_loading
+        );
+
+        let app = routes(engine.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::new();
+        http.post(format!("{endpoint}/fed/v1/worker/models"))
+            .bearer_auth(WORKER_TOKEN)
+            .json(&json!({
+                "worker_id": "w-codex",
+                "harness": "codex",
+                "default_model": "gpt-5.4",
+                "models": [
+                    {
+                        "id": "gpt-5.4",
+                        "displayName": "GPT 5.4",
+                        "isDefault": true,
+                        "reasoningEfforts": ["low", "medium", "high"],
+                        "defaultReasoningEffort": "medium"
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let catalog_loaded = engine.build_local_worker_catalog(None).await.unwrap();
+        let codex = catalog_loaded.iter().find(|w| w.harness == "codex").unwrap();
+        assert!(!codex.models_loading);
+        assert_eq!(codex.default_model.as_deref(), Some("gpt-5.4"));
+        server.abort();
+    }
+
+    // 2. Simulated backend restart on the same SQLite DB:
+    //    Server does NOT serve stale persisted models — catalog starts in `models_loading: true`,
+    //    and the worker's very next `/accounts/poll` immediately receives `models_needed: true`
+    //    without blocking on the long-poll timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let restarted = common::services::open(build_cfg(&endpoint)).await.unwrap();
+    poll_idle_worker(&restarted, "codex").await;
+
+    let catalog_after_restart = restarted.build_local_worker_catalog(None).await.unwrap();
+    let codex_after = catalog_after_restart
+        .iter()
+        .find(|w| w.harness == "codex")
+        .unwrap();
+    assert!(
+        codex_after.models_loading,
+        "restarted server should wait for live worker catalog instead of serving stale DB cache"
+    );
+
+    let app = routes(restarted.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let http = reqwest::Client::new();
+
+    let start = std::time::Instant::now();
+    let poll1: Value = http
+        .post(format!("{endpoint}/fed/v1/worker/accounts/poll"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "w-codex",
+            "worker_instance_id": Uuid::new_v4(),
+            "harness": "codex",
+            "wait_ms": 10000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "models_needed poll must return immediately instead of waiting full long-poll timeout"
+    );
+    assert_eq!(poll1["models_needed"], json!(true));
+    assert_eq!(poll1["commands"], json!([]));
+
+    // Cooldown prevents tight retry loop on immediately subsequent poll while worker is reporting.
+    let poll2: Value = http
+        .post(format!("{endpoint}/fed/v1/worker/accounts/poll"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "w-codex",
+            "worker_instance_id": Uuid::new_v4(),
+            "harness": "codex",
+            "wait_ms": 0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(poll2.get("models_needed"), Some(&json!(true)));
+
+    // Worker re-reports cached models -> catalog becomes ready and polls stay quiet.
+    http.post(format!("{endpoint}/fed/v1/worker/models"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "w-codex",
+            "harness": "codex",
+            "default_model": "gpt-5.4",
+            "models": [{ "id": "gpt-5.4", "isDefault": true, "reasoningEfforts": ["high"] }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let catalog_recovered = restarted.build_local_worker_catalog(None).await.unwrap();
+    let codex_recovered = catalog_recovered
+        .iter()
+        .find(|w| w.harness == "codex")
+        .unwrap();
+    assert!(!codex_recovered.models_loading);
+    assert_eq!(codex_recovered.default_model.as_deref(), Some("gpt-5.4"));
+
+    let poll3: Value = http
+        .post(format!("{endpoint}/fed/v1/worker/accounts/poll"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "w-codex",
+            "worker_instance_id": Uuid::new_v4(),
+            "harness": "codex",
+            "wait_ms": 0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(poll3.get("models_needed"), Some(&json!(true)));
+    assert_eq!(poll3["commands"], json!([]));
+}

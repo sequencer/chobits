@@ -114,8 +114,21 @@
   .cb-nt-completion-list--entering > .cb-nt-completion-row { transition: none; animation: none; transform: none; }
 }
 
-.cb-nt-completion-main { display: inline-flex; align-items: center; gap: $spacing-03; min-inline-size: 0; }
-.cb-nt-completion-text-col { display: flex; flex-direction: column; gap: 1px; min-inline-size: 0; }
+.cb-nt-completion-main {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+
+  .gl-id {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+.cb-nt-completion-text-col { display: flex; flex-direction: column; gap: 1px; min-inline-size: 0; overflow: hidden; }
 
 .cb-nt-completion-icon-badge, .cb-slash-back-btn, .cb-slash-check-box {
   display: inline-flex;
@@ -125,11 +138,47 @@
 }
 .cb-nt-completion-icon-badge { inline-size: 1.25rem; block-size: 1.25rem; color: var(--cds-icon-secondary); }
 
-.cb-nt-completion-title { @include type.type-style('body-compact-01'); font-weight: 600; color: var(--cds-text-primary); }
-.cb-nt-completion-sub { @include type.type-style('helper-text-01'); color: var(--cds-text-secondary); }
-.cb-nt-completion-mono { @include type.type-style('code-01'); color: var(--cds-text-primary); }
-.cb-nt-completion-right { display: inline-flex; align-items: center; gap: $spacing-02; flex-shrink: 0; color: var(--cds-icon-secondary); }
-.cb-nt-completion-meta { @include type.type-style('label-01'); color: var(--cds-text-helper); }
+.cb-nt-completion-title {
+  @include type.type-style('body-compact-01');
+  font-weight: 600;
+  color: var(--cds-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cb-nt-completion-sub {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cb-nt-completion-mono {
+  @include type.type-style('code-01');
+  color: var(--cds-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cb-nt-completion-right {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 55%;
+  color: var(--cds-icon-secondary);
+
+  > svg, .cb-nt-completion-key { flex-shrink: 0; }
+}
+.cb-nt-completion-meta {
+  @include type.type-style('label-01');
+  color: var(--cds-text-helper);
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .cb-nt-completion-key { @include type.type-style('code-01'); color: var(--cds-text-helper); }
 
 .cb-nt-completion-empty, .cb-nt-completion-status {

@@ -118,6 +118,7 @@ export const IDENTITY_MESSAGES = definePairs({
   agentInfoLoading: ["正在加载模型、推理强度与额度…", "Loading model, effort, and quota…"],
   agentUnavailableLabel: ["不可用", "Unavailable"],
   workerModelsLoadingHint: ["正在从 Worker 获取真实模型列表与推理强度…", "Fetching real model list and effort levels from worker…"],
+  workerModelsLoadingShort: ["加载模型中…", "Loading models…"],
   teamsHeading: ["本地团队", "Teams"],
   teamsNewNamePlaceholder: ["团队名称（如 rtl-core）", "Team name (e.g. rtl-core)"], teamsNewDescPlaceholder: ["团队说明（可选）", "Description (optional)"],
   teamsCreateBtn: ["+ 新建团队", "+ New Team"], teamsEmpty: ["暂无本地团队。", "No teams yet."], teamsNoMatch: ["没有匹配的团队。", "No matching teams."],

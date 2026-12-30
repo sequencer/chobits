@@ -20,7 +20,7 @@ use sqlx::{Row, SqliteConnection};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -28,6 +28,7 @@ pub const MAX_LOGIN_SESSIONS_PER_USER: usize = 1;
 pub const MAX_LOGIN_SESSIONS_PER_HARNESS: usize = 4;
 pub const LOGIN_SESSION_TTL_SECS: i64 = 5 * 60;
 pub const MAX_WORKER_ACCOUNT_POLL_WAIT_MS: u64 = 25_000;
+pub const WORKER_MODEL_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
@@ -89,6 +90,8 @@ pub struct WorkerAccountPollRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerAccountPollResponse {
     pub commands: Vec<WorkerAccountCommand>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub models_needed: bool,
 }
 
 fn default_login_auth_method() -> String {
@@ -640,6 +643,7 @@ struct AccountPoolInner {
     commands_by_harness: HashMap<String, VecDeque<WorkerAccountCommand>>,
     notifiers_by_harness: HashMap<String, Arc<Notify>>,
     models_by_harness: HashMap<String, (Option<String>, Vec<HarnessModelSpec>)>,
+    last_model_refresh_request: HashMap<String, Instant>,
 }
 
 #[derive(Default)]
@@ -677,6 +681,7 @@ impl AccountPoolRuntime {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        inner.last_model_refresh_request.remove(&key);
         inner.models_by_harness.insert(key, (default_model, models));
     }
 
@@ -693,6 +698,25 @@ impl AccountPoolRuntime {
         let key = Self::harness_key(harness);
         let inner = self.inner.lock().unwrap();
         inner.models_by_harness.contains_key(&key)
+    }
+
+    pub(crate) fn should_request_models(&self, harness: &str, cooldown: Duration) -> bool {
+        let key = Self::harness_key(harness);
+        if key.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.models_by_harness.contains_key(&key) {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(&last) = inner.last_model_refresh_request.get(&key)
+            && now.saturating_duration_since(last) < cooldown
+        {
+            return false;
+        }
+        inner.last_model_refresh_request.insert(key, now);
+        true
     }
 
     fn enqueue_command(&self, harness: &str, cmd: WorkerAccountCommand) {
@@ -3007,15 +3031,30 @@ impl FederationEngine {
             );
         }
 
+        let models_needed = self
+            .account_pool
+            .should_request_models(harness, WORKER_MODEL_REFRESH_COOLDOWN);
+
         let cmds = self.account_pool.drain_commands(harness);
         if !cmds.is_empty() {
-            return Ok(WorkerAccountPollResponse { commands: cmds });
+            return Ok(WorkerAccountPollResponse {
+                commands: cmds,
+                models_needed,
+            });
+        }
+
+        if models_needed {
+            return Ok(WorkerAccountPollResponse {
+                commands: Vec::new(),
+                models_needed: true,
+            });
         }
 
         let wait_ms = req.wait_ms.min(MAX_WORKER_ACCOUNT_POLL_WAIT_MS);
         if wait_ms == 0 {
             return Ok(WorkerAccountPollResponse {
                 commands: Vec::new(),
+                models_needed: false,
             });
         }
 
@@ -3029,6 +3068,7 @@ impl FederationEngine {
         if !cmds_after.is_empty() {
             return Ok(WorkerAccountPollResponse {
                 commands: cmds_after,
+                models_needed: false,
             });
         }
 
@@ -3036,6 +3076,7 @@ impl FederationEngine {
         let cmds_final = self.account_pool.drain_commands(harness);
         Ok(WorkerAccountPollResponse {
             commands: cmds_final,
+            models_needed: false,
         })
     }
 

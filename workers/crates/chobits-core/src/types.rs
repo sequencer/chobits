@@ -919,6 +919,8 @@ pub enum WorkerAccountCommand {
 pub struct AccountControlPollResponse {
     #[serde(default)]
     pub commands: Vec<WorkerAccountCommand>,
+    #[serde(default)]
+    pub models_needed: bool,
 }
 
 /// Sanitized structured login challenge extracted internally by the worker.
