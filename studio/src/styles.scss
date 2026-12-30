@@ -814,6 +814,7 @@ $proj-colors: (
   color: var(--cds-text-primary);
   cursor: pointer;
   text-decoration: none;
+  text-align: left;
   transition:
     background-color $duration-fast-01 motion(standard, productive),
     border-color $duration-fast-01 motion(standard, productive),
@@ -851,6 +852,20 @@ $proj-colors: (
   [data-streamdown='ordered-list'] { list-style-type: decimal; margin: $spacing-03 0 $spacing-04; padding-left: $spacing-06; }
   [data-streamdown='list-item'] { margin: $spacing-02 0; &::marker { color: var(--cds-text-helper); } }
   [data-streamdown='link']:not(.gl-reply-pill):not(.gl-att-chip) { color: var(--cds-link-primary); text-decoration: underline; text-underline-offset: 0.18em; }
+
+  .gl-att-chip[data-workspace-path] {
+    display: inline;
+    padding: 1px $spacing-02;
+    line-height: inherit;
+    overflow: visible;
+    overflow-wrap: anywhere;
+    text-align: left;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+
+    &:focus-visible { @include focus-inset(1px); }
+    .gl-att-chip-site { margin-inline-start: $spacing-02; }
+  }
 
   .chobits-seq-link {
     font-family: var(--mono);

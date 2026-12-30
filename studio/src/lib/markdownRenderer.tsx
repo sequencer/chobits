@@ -120,16 +120,23 @@ function renderWorkspaceLinkChip(
   const isLocalAuthor = Boolean(ctx.authorSite && ctx.localSite && ctx.authorSite === ctx.localSite);
   if (isLocalAuthor) {
     return (
-      <button
+      <span
         key={key}
-        type="button"
+        role="button"
+        tabIndex={0}
         className="gl-att-chip is-clickable"
         title="Open in editor"
         data-workspace-path={relPath}
         onClick={() => ctx.callbacksRef.current.onOpenFile?.(relPath)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            ctx.callbacksRef.current.onOpenFile?.(relPath);
+          }
+        }}
       >
         {relPath}
-      </button>
+      </span>
     );
   }
   return (

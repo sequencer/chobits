@@ -259,19 +259,19 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
     // Same-site committed author -> actionable button (never a navigable file: href).
     const sameSiteEl = await renderExpandedSummary('alice@laptop');
     expect(sameSiteEl.innerHTML).toContain('src/lib.rs');
-    expect(sameSiteEl.querySelector('button[data-workspace-path="src/lib.rs"]')).not.toBeNull();
+    expect(sameSiteEl.querySelector('[role="button"][data-workspace-path="src/lib.rs"]')).not.toBeNull();
     expect(sameSiteEl.innerHTML).not.toContain('href="file:');
 
     // Remote committed author -> inert text even though summaryAgent is local.
     const remoteEl = await renderExpandedSummary('bob@idc');
     expect(remoteEl.innerHTML).toContain('src/lib.rs');
-    expect(remoteEl.querySelector('button[data-workspace-path="src/lib.rs"]')).toBeNull();
+    expect(remoteEl.querySelector('[role="button"][data-workspace-path="src/lib.rs"]')).toBeNull();
     expect(remoteEl.innerHTML).not.toContain('href="file:');
 
     // Unknown/null committed author -> fail closed as inert text (never guesses summaryAgent).
     const unknownEl = await renderExpandedSummary(null);
     expect(unknownEl.innerHTML).toContain('src/lib.rs');
-    expect(unknownEl.querySelector('button[data-workspace-path="src/lib.rs"]')).toBeNull();
+    expect(unknownEl.querySelector('[role="button"][data-workspace-path="src/lib.rs"]')).toBeNull();
     expect(unknownEl.innerHTML).not.toContain('href="file:');
   });
 });

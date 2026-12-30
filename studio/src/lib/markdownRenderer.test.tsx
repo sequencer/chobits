@@ -79,7 +79,7 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
 
   it('renders file:/// workspace links using committed authorship and never emits navigable file: hrefs', () => {
     const md = [
-      'Inspect file:///src/a%20b.rs. Also see [labeled](file:///rtl/cache_ctrl.sv) for ~~old~~ *new* logic:',
+      'Inspect file:///src/a%20b.rs. Also see [labeled](file:///rtl/cache_ctrl.sv) and [`mod.rs`](file:///pkg/mod.rs) for ~~old~~ *new* logic:',
       '',
       'Inline code `file:///src/ignored.rs` and image ![local](file:///img.png) stay inert.',
       'Invalid: file://host/a, file:////server/a, file:///../escape.rs, file:///C:/win.txt.',
@@ -91,8 +91,10 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     ].join('\n');
 
     const localHtml = renderBody(md, { authorSite: 'laptop', localSite: 'laptop' });
-    expect(localHtml).toContain('<button type="button" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="src/a b.rs">src/a b.rs</button>');
-    expect(localHtml).toContain('<button type="button" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="rtl/cache_ctrl.sv">rtl/cache_ctrl.sv</button>');
+    expect(localHtml).toContain('<span role="button" tabindex="0" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="src/a b.rs">src/a b.rs</span>');
+    expect(localHtml).toContain('<span role="button" tabindex="0" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="rtl/cache_ctrl.sv">rtl/cache_ctrl.sv</span>');
+    expect(localHtml).toContain('<span role="button" tabindex="0" class="gl-att-chip is-clickable" title="Open in editor" data-workspace-path="pkg/mod.rs">pkg/mod.rs</span>');
+    expect(localHtml).not.toMatch(/<button[^>]*data-workspace-path=/);
     expect(localHtml).not.toContain('href="file:');
     expect(localHtml).not.toContain('src="file:');
     expect(localHtml).not.toContain('data-workspace-path="src/ignored.rs"');
