@@ -113,6 +113,14 @@ describe('studioRouter URL parsing & building', () => {
     expect(devtools.rightPanelMode).toBe('devtools');
     expect(devtools.postSeq).toBe(6);
 
+    const secretsPanel = parseStudioLocation({
+      pathname: '/threads/th-42',
+      search: '?panel=secrets',
+      hash: '',
+    });
+    expect(secretsPanel.rightPanelOpen).toBe(true);
+    expect(secretsPanel.rightPanelMode).toBe('secrets');
+
     const editor = parseStudioLocation({
       pathname: '/t/42',
       search: '?panel=editor&file=rtl%2Fcache_ctrl.sv&tree=1',
@@ -177,6 +185,18 @@ describe('studioRouter URL parsing & building', () => {
         fileBrowserOpen: false,
       }),
     ).toBe('/threads/th-42');
+
+    expect(
+      buildStudioUrl({
+        centerView: 'thread',
+        threadId: 'th-42',
+        projectId: null,
+        wikiSlug: null,
+        rightPanelOpen: true,
+        rightPanelMode: 'secrets',
+        fileBrowserOpen: false,
+      }),
+    ).toBe('/threads/th-42?panel=secrets');
 
     expect(
       buildStudioUrl({

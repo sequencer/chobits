@@ -30,6 +30,7 @@ import { DevtoolsSidebar } from '../features/right-panel/DevtoolsSidebar';
 import { computeWakePlan } from '../api/wakePlan';
 import type { ExecutionGateHold, Identity, Thread } from '../types/models';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
+import { ThreadSecretsSidebar } from '../features/right-panel/ThreadSecretsSidebar';
 import { ProjectSettings } from '../features/projects/ProjectSettings';
 import { WikiTocSidebar } from '../features/right-panel/WikiTocSidebar';
 import { StudioEditorPane } from '../features/editor/StudioEditorPane';
@@ -144,6 +145,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
             <ProjectWikiPage />
             <UserSettingsPage />
             <ThreadInfoSidebar thread={thread} />
+            <ThreadSecretsSidebar thread={thread} />
             <AgentRunsSidebar thread={thread} />
             <DevtoolsSidebar
               thread={thread}

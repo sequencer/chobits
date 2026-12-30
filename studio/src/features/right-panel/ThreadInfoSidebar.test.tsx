@@ -12,18 +12,27 @@ import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
 import { ThreadHeader } from '../thread/ThreadHeader';
 import { I18nProvider } from '../../i18n';
 import type { ThreadInvitation } from '../../types/models';
+import { RightRailSwitcher } from './RightRailSwitcher';
 import { ThreadInfoSidebar } from './ThreadInfoSidebar';
+import { ThreadSecretsSidebar } from './ThreadSecretsSidebar';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function Inspector() {
   const thread = useStudioSelector((s) => s.threads[0]);
+  const rightPanelOpen = useStudioSelector((s) => s.rightPanelOpen);
+  const rightPanelMode = useStudioSelector((s) => s.rightPanelMode);
   const spawnTarget = useStudioSelector((s) => s.spawnAgentModalOpen && s.spawnAgentOriginThreadId);
   return thread && (
     <>
       <ThreadHeader thread={thread} />
       {spawnTarget && <output>{spawnTarget}</output>}
-      <ThreadInfoSidebar key={thread.id} thread={thread} />
+      <RightRailSwitcher thread={thread} />
+      {rightPanelOpen && (
+        rightPanelMode === 'secrets'
+          ? <ThreadSecretsSidebar key={thread.id} thread={thread} />
+          : <ThreadInfoSidebar key={thread.id} thread={thread} />
+      )}
     </>
   );
 }
@@ -82,14 +91,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it('shows thread grants and requires confirmation before trusting a remote execution site', async () => {
+it('shows thread grants in the standalone secrets rail panel and requires confirmation before trusting a remote execution site', async () => {
   const grant = {
     ownerAddress: viewer, siteId: 'laptop', homeSite: 'laptop', leaseId: 'g1', secretVersion: 1, secretName: 'REPO_TOKEN',
     postSeq: 17, maxUses: 5, usedCount: 2, expiresAt: '2099-01-01T00:00:00Z', allowedSites: [] as string[], eligibleSites: ['other'],
   };
   const peerGrant = { ...grant, leaseId: undefined, eligibleSites: undefined, ownerAddress: 'bob@laptop', secretName: 'OTHER_TOKEN' };
   let revoked = false;
-  vi.spyOn(api, 'fetchThreadSecretGrants').mockImplementation(async () => revoked ? [peerGrant] : [grant, peerGrant]);
+  const fetchGrants = vi.spyOn(api, 'fetchThreadSecretGrants').mockImplementation(async () => revoked ? [peerGrant] : [grant, peerGrant]);
   const sites = vi.spyOn(api, 'apiSetSecretGrantSites').mockImplementation(async (_, allowed) => { grant.allowedSites = allowed; });
   const revoke = vi.spyOn(api, 'apiRevokeSecretLease').mockImplementation(async (id) => {
     revoked = true;
@@ -97,6 +106,19 @@ it('shows thread grants and requires confirmation before trusting a remote execu
   });
   vi.spyOn(api, 'fetchUserSecrets').mockResolvedValue([]);
   await mount();
+  expect(container.textContent).not.toContain('Thread secrets');
+  expect(container.textContent).not.toContain('Cronjobs');
+  expect(container.textContent).not.toContain('Add cron');
+  expect(container.querySelector('[role="switch"]')).toBeNull();
+  expect(fetchGrants).not.toHaveBeenCalled();
+
+  const secretsBtn = container.querySelector<HTMLButtonElement>('[data-testid="rail-secrets-btn"]')!;
+  expect(secretsBtn.getAttribute('aria-label')).toBe('Thread Secrets');
+  expect(secretsBtn.getAttribute('aria-pressed')).toBe('false');
+  await act(async () => secretsBtn.click());
+  expect(secretsBtn.getAttribute('aria-pressed')).toBe('true');
+  expect(container.querySelector('[data-testid="thread-secrets-sidebar"]')).not.toBeNull();
+
   expect(container.textContent).toContain('Granted by alice@laptop · #17');
   expect(container.textContent).toContain('2/5 reads');
   expect(container.querySelectorAll('[aria-label^="Revoke thread access"]')).toHaveLength(1);
@@ -114,12 +136,13 @@ it('shows thread grants and requires confirmation before trusting a remote execu
   expect(container.textContent).toContain('OTHER_TOKEN');
 });
 
-it('shows every member and live status, and keeps unsubscribing separate from leaving', async () => {
+it('shows every member and live status, and reveals reply notifications only on self click separate from leaving', async () => {
   const update = vi.spyOn(api, 'apiUpsertThreadParticipant').mockResolvedValue(undefined);
   const remove = vi.spyOn(api, 'apiRemoveThreadParticipant').mockResolvedValue(undefined);
   await mount();
   expect(container.querySelectorAll('.cb-participant-details')).toHaveLength(3);
   expect(container.textContent).toContain('Agents (1)');
+  expect(container.querySelector('[role="switch"]')).toBeNull();
   const members = container.querySelectorAll<HTMLButtonElement>('.cb-participant-details');
   const dots = container.querySelectorAll<HTMLElement>('.cb-participant-presence');
   expect(dots[2]?.dataset.status).toBe('busy');
@@ -129,17 +152,19 @@ it('shows every member and live status, and keeps unsubscribing separate from le
   expect(dots[0]?.dataset.status).toBe('offline');
   await act(async () => emit({ type: 'hello', payload: { onlineHumans: [viewer] } }));
   expect(dots[0]?.dataset.status).toBe('online');
-  const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
-  await act(async () => toggle.click());
-  expect(update).toHaveBeenCalledWith(thread.id, viewer, { subscribed: false });
-  expect(toggle.getAttribute('aria-checked')).toBe('false');
-  expect(container.querySelectorAll('.cb-participant-details')).toHaveLength(3);
   await act(async () => members[2]!.click());
   expect(container.textContent).not.toContain('Leave thread');
+  expect(container.querySelector('[role="switch"]')).toBeNull();
   await chooseParticipantOption('Auto trigger');
   expect(update).toHaveBeenLastCalledWith(thread.id, 'remote@other', { triggerPolicy: 'auto' });
   await act(async () => members[0]!.click());
   expect(container.querySelector('.cb-participants [role="combobox"]')).toBeNull();
+  const toggle = container.querySelector<HTMLButtonElement>('.cb-participants [role="switch"]')!;
+  expect(toggle).not.toBeNull();
+  await act(async () => toggle.click());
+  expect(update).toHaveBeenLastCalledWith(thread.id, viewer, { subscribed: false });
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  expect(container.querySelectorAll('.cb-participant-details')).toHaveLength(3);
   await click('Leave thread');
   await click('Cancel', dialog()!);
   expect(remove).not.toHaveBeenCalled();

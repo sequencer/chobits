@@ -78,7 +78,7 @@ Respect the clamped layout invariants in [`studio/src/lib/panelSizing.ts`](../st
 | Bound | Default | Min | Max | Notes |
 | --- | --- | --- | --- | --- |
 | `leftWidth` | `288px` | `200px` | `520px` | Left navigation / project / virtual directory / wiki sidebar |
-| `rightNarrowWidth` | `308px` | `248px` | `640px` | Thread info, agent runs telemetry, project members, wiki ToC |
+| `rightNarrowWidth` | `308px` | `248px` | `640px` | Thread info, thread secrets, agent runs telemetry, project members, wiki ToC |
 | `rightWideWidth` | `560px` | `360px` | `1100px` | Workspace editor (`StudioEditorPane`) & DevTools |
 | `fileBrowserWidth` | `244px` | `160px` | `460px` | File tree inside `StudioEditorPane` (editor surface `>= 200px`) |
 | `devtoolsDetailHeight` | `220px` | `110px` | `520px` | Inspector detail split inside `DevtoolsSidebar` |
@@ -109,7 +109,7 @@ When `studio/package-lock.json` changes, update `npmDepsHash` in [`pkgs/studio/p
 | `02 · Shell & Navigation` | `Topbar` (`g100` Carbon `Header`), `App` (`GlobalTheme` + `Content`) | `studio/src/features/shell/Topbar.tsx`, `studio/src/App.tsx` |
 | `02 · Shell & Navigation` | `LeftSidebar`, `WikiLeftSidebar`, `RightRailSwitcher` | `studio/src/features/sidebar/`, `studio/src/features/right-panel/RightRailSwitcher.tsx` |
 | `03 · Thread collaboration` | `ThreadHeader`, `ThreadSummaryBox`, `ThreadTimeline` (`SidePanel` / `ComposedModal` chain viewer), `FuseReviewModal`, `ExecutionGateHoldCard`, `Composer` + `thread.scss` | `studio/src/features/thread/` |
-| `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
+| `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `ThreadSecretsSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
 | `04 · Right Workbench & Editor` | `StudioEditorPane`, `MonacoSurface` (`IBM Plex Mono`), `FileBrowser`, `FileTree`, `GitBranchPopover`, `LanguagePicker`, `LineCounts` + `editor.scss` | `studio/src/features/editor/` |
 | `05 · Tearsheets & Modals` | `NewThreadModal` (`Tearsheet`), `SpawnAgentModal` (`TearsheetNarrow`), `NewProjectModal` (`Modal`) + `modals.scss` | `studio/src/features/modals/` |
 | `05 · Tearsheets & Modals` | `SiteConsoleModal` (`Tearsheet` + `Tabs`), `WorkerAccountsSection` (`CarbonQuotaMeter`), `TeamsSection`, `WebCliLoginModal` (`ComposedModal` PTY), `IdentityPopover` (cached Superformula image) | `studio/src/components/` |

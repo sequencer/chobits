@@ -324,11 +324,14 @@ html[data-vv-shifted='true'] .cb-shell-frame {
   align-items: center;
   gap: $spacing-01;
   flex-shrink: 0;
+  min-width: 0;
 }
 .cb-mobile-sheet-tabs {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  overflow-x: auto;
+  max-inline-size: 100%;
   .session-rail-btn {
     border-left: none;
     border-bottom: 2px solid transparent;

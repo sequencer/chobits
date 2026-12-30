@@ -196,4 +196,65 @@ it('surfaces the last step error once when there is no turn summary', async () =
   expect(activity.firstElementChild?.textContent).toBe('File unavailable');
   expect(activity.textContent?.split('File unavailable')).toHaveLength(2);
   expect(activity.textContent).toContain('Retrying');
+  const items = Array.from(activity.querySelectorAll('.cb-turn-events > li'));
+  expect(items.map((el) => el.textContent)).toEqual([
+    expect.stringContaining('Retrying'),
+    expect.not.stringContaining('Retrying'),
+  ]);
+  expect(items[0]?.textContent).toContain('10:01');
+  expect(items[1]?.textContent).toContain('10:02');
+});
+
+it('renders current turn events oldest-first and keeps scrolled to the newest message at the bottom', async () => {
+  const initialRun: ThreadRunItem = {
+    ...running,
+    status: 'running',
+    summary: '',
+    events: [
+      { id: 'ev-1', time: '10:01', kind: 'thought', label: 'First thought', status: 'done', detail: 'Step one' },
+      { id: 'ev-2', time: '10:02', kind: 'tool', label: 'run_tests', status: 'done', detail: 'Step two' },
+    ],
+  };
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const renderWithRun = (run: ThreadRunItem) => act(async () => {
+    root.render(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={{
+          viewer: base.starter, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS,
+          threads: [{ ...base, items: [initialRun] }], preferences: { locale: 'en' },
+        }}>
+          <StudioFeatureFlags><AgentRunsSidebar thread={{ ...base, items: [run] }} /></StudioFeatureFlags>
+        </StudioProvider>
+      </I18nProvider>,
+    );
+  });
+
+  await renderWithRun(initialRun);
+  const list = container.querySelector<HTMLOListElement>('.cb-turn-events')!;
+  expect(Array.from(list.querySelectorAll('li'), (li) => li.textContent)).toEqual([
+    expect.stringContaining('First thought'),
+    expect.stringContaining('run tests'),
+  ]);
+
+  let scrollHeight = 400;
+  Object.defineProperty(list, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+  Object.defineProperty(list, 'clientHeight', { configurable: true, get: () => 160 });
+  list.scrollTop = 240;
+
+  scrollHeight = 560;
+  await renderWithRun({
+    ...initialRun,
+    events: [
+      ...initialRun.events,
+      { id: 'ev-3', time: '10:03', kind: 'response', label: 'Final reply', status: 'running', detail: 'Step three' },
+    ],
+  });
+  expect(container.querySelector('.cb-turn-events')).toBe(list);
+  expect(Array.from(list.querySelectorAll('li'), (li) => li.textContent)).toEqual([
+    expect.stringContaining('First thought'),
+    expect.stringContaining('run tests'),
+    expect.stringContaining('Final reply'),
+  ]);
+  expect(list.scrollTop).toBe(560);
 });

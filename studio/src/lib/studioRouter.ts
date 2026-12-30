@@ -15,7 +15,7 @@ export interface StudioUrlState {
   fileBrowserOpen: boolean; activeEditorFile?: string | null; scrollPostSeq?: number; focusPostSeq?: number;
 }
 
-const VALID_PANEL_MODES: Record<string, true> = { info: true, runs: true, git: true, editor: true, preview: true, devtools: true };
+const VALID_PANEL_MODES: Record<string, true> = { info: true, secrets: true, runs: true, git: true, editor: true, preview: true, devtools: true };
 const TRAILING_SLASH_RE = /\/+$/;
 const LEGACY_THREAD_HASH_RE = /^#thread-(\d+)(?:-post-(\d+))?$/;
 const DIGITS_ONLY_RE = /^\d+$/;

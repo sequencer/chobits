@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { COMMON_MESSAGES, interpolate, type SliceCatalog } from './common';
+import { CRONJOB_MESSAGES } from './cronjobMessages';
 import { IDENTITY_MESSAGES } from './identityMessages';
 import { PANEL_MESSAGES } from './panelMessages';
 import { SHELL_MESSAGES } from './shellMessages';
@@ -37,6 +38,7 @@ describe('studio i18n catalogs', () => {
     assertCatalogParity('SHELL_MESSAGES', SHELL_MESSAGES);
     assertCatalogParity('THREAD_MESSAGES', THREAD_MESSAGES);
     assertCatalogParity('PANEL_MESSAGES', PANEL_MESSAGES);
+    assertCatalogParity('CRONJOB_MESSAGES', CRONJOB_MESSAGES);
     assertCatalogParity('IDENTITY_MESSAGES', IDENTITY_MESSAGES);
   });
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
   Button, Dropdown, InlineNotification, Layer,
   DefinitionTooltip, ProgressBar, TextInput, Tile, preview__IconIndicator as IconIndicator,
@@ -213,10 +213,14 @@ function turnText(text: string): string {
   return prettifyPlainTextMentions(value, { mode: 'name-only' });
 }
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 const TurnActivity = memo(function TurnActivity({ run }: { run: ThreadRunItem }) {
   const tp = useSliceT(PANEL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
   const [filter, setFilter] = useState<EventFilter>('all');
+  const listRef = useRef<HTMLOListElement>(null);
+  const stickToBottomRef = useRef(true);
   const filters = [
     { key: 'all', label: tp('runFilterAll') },
     { key: 'tool', label: tp('runFilterTools') },
@@ -226,8 +230,7 @@ const TurnActivity = memo(function TurnActivity({ run }: { run: ThreadRunItem })
   const category = (event: RunToolEvent) => event.kind === 'blob' ? 'tool' : event.kind;
   const available = filters.filter(({ key }) => key === 'all' || run.events.some((ev) => category(ev) === key));
   const active = available.some(({ key }) => key === filter) ? filter : 'all';
-  const newestFirst = [...run.events].reverse();
-  const events = active === 'all' ? newestFirst : newestFirst.filter((ev) => category(ev) === active);
+  const events = active === 'all' ? run.events : run.events.filter((ev) => category(ev) === active);
   const failed = run.status === 'failed' || run.status === 'session_lost' || run.status === 'expired';
   let info = run.summary.trim();
   if (run.status === 'running') {
@@ -236,8 +239,25 @@ const TurnActivity = memo(function TurnActivity({ run }: { run: ThreadRunItem })
     else if (run.deliveryStage === 'reconciling') info = tt('silentStageReconciling');
     else info = run.streamPreview?.trim() || info;
   } else if (failed && !info) {
-    info = newestFirst.find((ev) => ev.status === 'error' && ev.detail.trim())?.detail || '';
+    for (let i = run.events.length - 1; i >= 0; i--) {
+      const ev = run.events[i]!;
+      if (ev.status === 'error' && ev.detail.trim()) {
+        info = ev.detail;
+        break;
+      }
+    }
   }
+
+  const lastEventDetail = events[events.length - 1]?.detail;
+  useIsomorphicLayoutEffect(() => {
+    stickToBottomRef.current = true;
+  }, [run.runId, active]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (stickToBottomRef.current && listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
+  }, [events.length, lastEventDetail, active, run.runId]);
 
   return (
     <div className="cb-turn-activity">
@@ -252,13 +272,23 @@ const TurnActivity = memo(function TurnActivity({ run }: { run: ThreadRunItem })
         </div>
       )}
       {events.length > 0 ? (
-        <ol key={active} className="cb-wb-list cb-turn-events" aria-label={tp('stepsLabel')} tabIndex={0}>
+        <ol
+          key={active}
+          ref={listRef}
+          className="cb-wb-list cb-turn-events"
+          aria-label={tp('stepsLabel')}
+          tabIndex={0}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+          }}
+        >
           {events.map((ev, idx) => {
             const duration = formatEventDuration(ev.durationMs);
             const label = ev.label.trim() || tt(EVENT_KIND_LABEL[ev.kind]);
             const title = /^[a-z]+(_[a-z]+)+$/.test(label) ? label.replaceAll('_', ' ') : turnText(label);
             return (
-              <li key={ev.id ?? `${ev.time}-${ev.label}-${events.length - idx}`}>
+              <li key={ev.id ?? `${ev.time}-${ev.label}-${idx}`}>
                 <div className="cb-wb-row-between">
                   <IconIndicator kind={ACTIVITY_STATUS_INDICATOR[resolveEventStatus(ev, run.status)] ?? 'succeeded'} label={title} />
                   <span>{[duration, formatLocalTime(ev.time)].filter(Boolean).join(' · ')}</span>

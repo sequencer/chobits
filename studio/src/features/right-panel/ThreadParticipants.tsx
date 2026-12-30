@@ -1,13 +1,13 @@
 import { threadActivity } from '../../lib/threadActivity';
 import { useMemo, useState } from 'react';
 import {
-  Button, Checkbox, InlineNotification, Layer, Tile,
+  Button, Checkbox, InlineNotification, Layer, Tile, Toggle,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { DropdownField, SuggestionField } from '../../components/DropdownField';
 import { Add, ArrowRight, ChevronDown, ChevronRight, Logout, TrashCan, UserMultiple } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { sameIdentity } from '../../api/studioPermissions';
+import { isViewerSubscribed, sameIdentity } from '../../api/studioPermissions';
 import { Avatar } from '../../components/Avatar';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { useI18n, useSliceT } from '../../i18n';
@@ -19,6 +19,8 @@ import { summarizeRunActivity, type RunIndicatorKind } from '../../lib/runStatus
 import { isRemoteThread } from '../../lib/studioRouter';
 import { normalizeTriggerPolicy, type Identity, type ParticipantSubscription, type Thread, type ThreadRole, type ThreadRunItem } from '../../types/models';
 import { ThreadActionModal } from '../modals/ThreadActionModal';
+import './workbench.scss';
+import '../../styles/carbon-form-controls.scss';
 
 const STATUS_KIND: Record<Identity['status'], RunIndicatorKind> = {
   busy: 'in-progress', online: 'succeeded', idle: 'normal', offline: 'not-started', archived: 'not-started', reserved: 'not-started',
@@ -79,13 +81,14 @@ export function ThreadParticipants({ thread }: { thread: Thread }) {
   const t = useSliceT(PANEL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
   const actions = useStudioActions();
-  const { viewer, getIdentity, canAdmin, canTalk, invitations } = useStudioSelector((s) => {
+  const { viewer, getIdentity, canRead, canAdmin, canTalk, invitations } = useStudioSelector((s) => {
     const access = s.getThreadAccess(thread);
     return {
-      viewer: s.viewer, getIdentity: s.getIdentity, canAdmin: access.canAdmin, canTalk: access.canTalk,
+      viewer: s.viewer, getIdentity: s.getIdentity, canRead: access.canRead, canAdmin: access.canAdmin, canTalk: access.canTalk,
       invitations: s.getPendingInvitationsForThread(thread.id),
     };
   }, shallowEqual);
+  const viewerIsSubscribed = isViewerSubscribed(thread, viewer);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [saving, setSaving] = useState(false);
@@ -188,6 +191,18 @@ export function ThreadParticipants({ thread }: { thread: Thread }) {
               ))}
               {!agent && editable && <RoleSelect id={`role-${address}`} value={member.role ?? 'talk'} disabled={saving}
                 onChange={(role) => void save(actions.updateParticipant(thread.id, address, { role }))} />}
+              {self && (
+                <Toggle
+                  id={`thread-notif-toggle-${thread.id}`}
+                  size="sm"
+                  labelText={t('replyNotifications')}
+                  labelA={t('mentionOnly')}
+                  labelB={t('allReplies')}
+                  toggled={viewerIsSubscribed}
+                  disabled={saving || !canRead}
+                  onToggle={(checked) => void save(actions.setViewerThreadSubscribed(thread.id, checked))}
+                />
+              )}
               {self && canLeave && <Button kind="danger--ghost" size="sm" aria-haspopup="dialog" renderIcon={Logout}
                 onClick={() => setDialog({ kind: 'leave' })}>{tt('leaveThreadBtn')}</Button>}
               {editable && <Button kind="danger--ghost" size="sm" aria-haspopup="dialog"

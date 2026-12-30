@@ -71,8 +71,4 @@ export const CRONJOB_MESSAGES = definePairs({
   fieldPromptTemplatePlaceholderPoll: ["检测到外部接口事件（状态码 {{status}}），请分析以下响应内容并给出处理建议：\n\n{{response}}", "An external event was detected (HTTP {{status}}). Analyze the payload and take action:\n\n{{response}}"],
   templateVarsHintCron: ["可用变量：{{job_name}}、{{timestamp}}", "Variables: {{job_name}}, {{timestamp}}"],
   templateVarsHintPoll: ["可用变量：{{response}}（响应正文）、{{url}}、{{status}}、{{matched_value}}、{{timestamp}}、{{job_name}}（若未写 {{response}}，系统会自动附带轮询响应摘要）", "Variables: {{response}}, {{url}}, {{status}}, {{matched_value}}, {{timestamp}}, {{job_name}} (response is appended automatically if {{response}} is omitted)"],
-  threadSidebarSectionTitle: ["定时与 URL 轮询 ({count})", "Cronjobs & URL Pollers ({count})"],
-  threadSidebarAddBtn: ["添加定时 / URL 轮询", "Add cron / URL poller"],
-  threadSidebarEmpty: ["尚未为此话题绑定定时提示词或 URL 事件轮询。", "No scheduled prompts or URL pollers target this thread yet."],
-  threadSidebarManageBtn: ["管理全部", "Manage all"],
 });

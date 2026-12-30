@@ -39,7 +39,7 @@
   gap: $spacing-04;
 }
 
-.cb-cron-meta-item, .cb-cron-sidebar-item-info { @include col($spacing-01); min-width: 0; }
+.cb-cron-meta-item { @include col($spacing-01); min-width: 0; }
 .cb-cron-meta-label { @include type.type-style('label-01'); color: var(--cds-text-helper); }
 
 .cb-cron-meta-value, .cb-cron-meta-mono { color: var(--cds-text-primary); overflow-wrap: anywhere; }
@@ -79,7 +79,7 @@
 .cb-cron-history-title { @include type.type-style('heading-01'); color: var(--cds-text-primary); }
 .cb-cron-history-preview { color: var(--cds-text-helper); margin-top: $spacing-01; max-height: 4.5rem; }
 
-// Modal form & sidebar list
+// Modal form
 .cb-cron-modal-body { @include col($spacing-06); padding: $spacing-05 $spacing-06 $spacing-07; }
 .cb-cron-modal-section { @include col($spacing-04); }
 
@@ -96,21 +96,3 @@
   gap: $spacing-04;
   align-items: start;
 }
-
-.cb-cron-sidebar-list { @include col($spacing-02); list-style: none; padding: 0; margin: 0; }
-
-.cb-cron-sidebar-item {
-  @include row($spacing-02, center, nowrap);
-  justify-content: space-between;
-  padding: $spacing-02 $spacing-03;
-  background: var(--cds-layer-02);
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-cron-sidebar-item-name, .cb-cron-sidebar-item-sub {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cb-cron-sidebar-item-name { @include type.type-style('heading-01'); color: var(--cds-text-primary); }
-.cb-cron-sidebar-item-sub { @include type.type-style('code-01'); color: var(--cds-text-helper); }

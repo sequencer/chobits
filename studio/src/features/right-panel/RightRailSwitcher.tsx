@@ -1,6 +1,6 @@
 import { threadActivity } from '../../lib/threadActivity';
 import { memo, useEffect, useMemo } from 'react';
-import { Activity, ApplicationWeb, Branch, Code, Debug, SettingsAdjust } from '@carbon/icons-react';
+import { Activity, ApplicationWeb, Branch, Code, Debug, Locked, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { deriveWorkspaceGitRepos } from '../../files/workspaceGit';
 import { useSliceT } from '../../i18n';
@@ -66,6 +66,10 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
     <>
       <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'info'} aria-label={t('tabThreadInfo')} title={t('railInspectorTitle')} onClick={() => selectMode('info')}>
         <SettingsAdjust size={18} aria-hidden="true" />
+      </button>
+
+      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'secrets'} aria-label={t('tabThreadSecrets')} title={t('railSecretsTitle')} data-testid="rail-secrets-btn" onClick={() => selectMode('secrets')}>
+        <Locked size={18} aria-hidden="true" />
       </button>
 
       <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'runs'} aria-label={runsCount > 0 ? `${t('tabAgentRuns')} (${runsCount})` : t('tabAgentRuns')} title={t('railRunsTitle')} onClick={() => selectMode('runs')}>

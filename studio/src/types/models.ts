@@ -1,6 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 export type CenterViewMode = 'dashboard' | 'wiki' | 'cronjobs' | 'project' | 'project-wiki' | 'thread' | 'settings';
-export type RightPanelMode = 'info' | 'runs' | 'git' | 'editor' | 'preview' | 'devtools';
+export type RightPanelMode = 'info' | 'secrets' | 'runs' | 'git' | 'editor' | 'preview' | 'devtools';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';
 export type AgentTriggerPolicy = 'mention' | 'auto';

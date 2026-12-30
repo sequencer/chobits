@@ -92,6 +92,9 @@ const RightRailSwitcher = lazy(() =>
 const ThreadInfoSidebar = lazy(() =>
   import('./features/right-panel/ThreadInfoSidebar').then((m) => ({ default: m.ThreadInfoSidebar })),
 );
+const ThreadSecretsSidebar = lazy(() =>
+  import('./features/right-panel/ThreadSecretsSidebar').then((m) => ({ default: m.ThreadSecretsSidebar })),
+);
 const WikiTocSidebar = lazy(() =>
   import('./features/right-panel/WikiTocSidebar').then((m) => ({ default: m.WikiTocSidebar })),
 );
@@ -336,7 +339,9 @@ function StudioWorkspaceShell(): JSX.Element {
         ? tp('dtTitle')
         : rightPanelMode === 'runs'
           ? tp('tabAgentRuns')
-          : tp('tabThreadInfo');
+          : rightPanelMode === 'secrets'
+            ? tp('tabThreadSecrets')
+            : tp('tabThreadInfo');
 
   const mobileSheetBar = isMobile ? (
     <div className="gl-mobile-sheet-bar">
@@ -531,6 +536,10 @@ function StudioWorkspaceShell(): JSX.Element {
                   ) : rightPanelMode === 'runs' ? (
                     <div className="gl-right-scroll">
                       <AgentRunsSidebar thread={activeThread} />
+                    </div>
+                  ) : rightPanelMode === 'secrets' ? (
+                    <div className="gl-right-scroll">
+                      <ThreadSecretsSidebar key={activeThread.id} thread={activeThread} />
                     </div>
                   ) : (
                     <div className="gl-right-scroll">
