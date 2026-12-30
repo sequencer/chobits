@@ -1,7 +1,7 @@
 import { matchesThreadIdentity } from '../../types/models';
 import { memo, useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
 import {
-  Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
+  Button, Checkbox, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
   StructuredListBody, StructuredListCell, StructuredListHead,
   StructuredListRow, StructuredListWrapper,
   Table, TableBody, TableCell, TableContainer, TableExpandHeader, TableExpandRow,
@@ -27,7 +27,7 @@ import { formatLocalDateTime } from '../../lib/localTime';
 import { PreviewSettings } from '../preview/PreviewSettings';
 import { CompletionSettings } from './CompletionSettings';
 import { setBrowserNotifications, useBrowserNotificationStatus } from '../shell/BrowserNotifications';
-import type { Identity, ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
+import type { Identity, ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretAuditEvent, SecretLease, UserSecret } from '../../types/models';
 import '../../styles/carbon-data-table.scss';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
@@ -48,6 +48,13 @@ const POLICY_LABEL_KEY: Record<string, ShellKey> = {
   '3m': 'settingsResPolicy3m', '1y': 'settingsResPolicy1y', permanent: 'settingsResPolicyPermanent',
   always_ask: 'settingsResPolicyAlwaysAsk',
 };
+
+const EVENT_LABEL = {
+  imported: 'secretEventImported', created: 'secretEventCreated', drafted: 'secretEventDrafted',
+  activated: 'secretEventActivated', sites_changed: 'secretEventSites', read: 'secretEventGranted',
+  rotated: 'secretEventRotated', version_changed: 'secretEventKept', revoked: 'secretEventRevoked',
+  deleted: 'secretEventDeleted',
+} as const satisfies Record<SecretAuditEvent['kind'], ShellKey>;
 
 const LEASE_STATUS_META = {
   pending: { kind: 'pending', key: 'settingsSecretsLeaseStatusPending' },
@@ -157,6 +164,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const [secretAccessErrorById, setSecretAccessErrorById] = useState<Record<string, string | null>>({});
   const [secretBannerError, setSecretBannerError] = useState<string | null>(null);
 
+  const [preserved, setPreserved] = useState<string[]>([]);
   const [secretModalOpen, setSecretModalOpen] = useState(false);
   const [editingSecret, setEditingSecret] = useState<UserSecret | null>(null);
   const [formName, setFormName] = useState('');
@@ -227,6 +235,8 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const policyLabel = (policy?: string) => t(POLICY_LABEL_KEY[policy ?? ''] ?? 'settingsResPolicyAlwaysAsk');
 
   const openSecretModal = (sec: UserSecret | null) => {
+    setPreserved([]);
+    if (sec) void loadSecretDetail(sec.id);
     setEditingSecret(sec);
     setFormName(sec?.name ?? '');
     setFormDesc(sec?.description ?? '');
@@ -236,14 +246,27 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     setSecretModalOpen(true);
   };
 
+  const rotating = Boolean(editingSecret && formValue.trim());
+  const changeValue = (value: string) => {
+    if (!value.trim()) setPreserved([]);
+    setFormValue(value);
+  };
+  const keepOptions = editingSecret ? secretDetailsById[editingSecret.id]?.leases.filter(
+    (lease) => lease.status === 'active' && lease.grantedAt && lease.threadId,
+  ) ?? [] : [];
+
   const handleSaveSecret = async () => {
     const trimmedName = formName.trim();
     if (!SECRET_NAME_RE.test(trimmedName)) return setFormError(t('settingsSecretsNameHint'));
     if (!editingSecret && !formValue.trim()) return setFormError(t('settingsSecretsValueLabel'));
+    if (rotating && preserved.some((id) => !keepOptions.some((lease) => lease.id === id))) {
+      setPreserved([]);
+      return setFormError(t('settingsSecretsGrantChanged'));
+    }
     setFormSubmitting(true);
     setFormError(null);
     const res = editingSecret
-      ? await updateUserSecret(editingSecret.id, { name: trimmedName, description: formDesc.trim(), ...(formValue.trim() ? { value: formValue } : {}) })
+      ? await updateUserSecret(editingSecret.id, { name: trimmedName, description: formDesc.trim(), ...(formValue.trim() ? { value: formValue, preserveGrantIds: preserved } : {}) })
       : await createUserSecret({ name: trimmedName, description: formDesc.trim(), value: formValue });
     setFormSubmitting(false);
     if (res.error) return setFormError(res.error);
@@ -811,10 +834,12 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
         <Modal
           open
           modalHeading={editingSecret ? t('settingsSecretsModalEditTitle') : t('settingsSecretsModalAddTitle')}
-          primaryButtonText={t('settingsSecretsModalSaveBtn')}
+          primaryButtonText={rotating
+            ? preserved.length ? t('settingsSecretsRotateSelected', { count: preserved.length }) : t('settingsSecretsRotateAll')
+            : t('settingsSecretsModalSaveBtn')}
           secondaryButtonText={t('spawnAgentCancelBtn')}
-          primaryButtonDisabled={formSubmitting}
-          onRequestClose={() => !formSubmitting && setSecretModalOpen(false)}
+          primaryButtonDisabled={formSubmitting || Boolean(rotating && editingSecret && loadingDetailById[editingSecret.id])}
+          onRequestClose={() => { if (!formSubmitting) { setFormValue(''); setSecretModalOpen(false); } }}
           onRequestSubmit={() => void handleSaveSecret()}
         >
           <div className="cb-secret-modal-stack">
@@ -826,9 +851,23 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
               labelA={t('settingsSecretsSingle')} labelB={t('settingsSecretsMulti')}
               toggled={multiline} disabled={Boolean(formValue)} onToggle={setMultiline} />
             {multiline ? (
-              <TextArea id="secret-form-value-multiline" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} rows={4} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
+              <TextArea id="secret-form-value-multiline" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} rows={4} value={formValue} onChange={(e) => changeValue(e.target.value)} />
             ) : (
-              <PasswordInput id="secret-form-value" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
+              <PasswordInput id="secret-form-value" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} value={formValue} onChange={(e) => changeValue(e.target.value)} />
+            )}
+            {editingSecret && rotating && (
+              <fieldset>
+                <legend>{t('settingsSecretsKeep')}</legend>
+                <p className="cb-text-secondary">{t('settingsSecretsKeepHint')}</p>
+                {loadingDetailById[editingSecret.id] && <p>{t('settingsSecretsAuditLoading')}</p>}
+                {secretAccessErrorById[editingSecret.id] && <p role="alert">{secretAccessErrorById[editingSecret.id]}</p>}
+                {keepOptions.map((lease) => (
+                  <Checkbox key={lease.id} id={`preserve-${lease.id}`}
+                    labelText={`${grantLocation(lease)} · $${lease.secretName}@${parseIdentityAddress(editingSecret.ownerAddress).site} · ${lease.usedCount}/${lease.maxUses} · ${formatLocalDateTime(lease.expiresAt)}`}
+                    checked={preserved.includes(lease.id)} disabled={formSubmitting}
+                    onChange={(_, { checked }) => setPreserved((ids) => checked ? [...ids, lease.id] : ids.filter((id) => id !== lease.id))} />
+                ))}
+              </fieldset>
             )}
           </div>
         </Modal>
@@ -970,7 +1009,7 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
                             <TableRow key={lease.id}>
                               <TableCell>{renderGrantStatus(lease)}</TableCell>
                               <TableCell><span className="cb-mono-meta">{grantLocation(lease)}</span></TableCell>
-                              <TableCell><span className="cb-mono-meta">{lease.secretName}</span></TableCell>
+                              <TableCell><span className="cb-mono-meta">{lease.secretName}@{parseIdentityAddress(sec.ownerAddress).site}{lease.secretVersion ? ` · v${lease.secretVersion}` : ''}</span></TableCell>
                               <TableCell><span className="cb-mono-meta">{lease.usedCount} / {lease.maxUses}</span></TableCell>
                               <TableCell><span className="cb-mono-meta">{lease.ttlSpec || '—'}</span></TableCell>
                               <TableCell><time className="cb-mono-meta">{formatLocalDateTime(lease.expiresAt)}</time></TableCell>
@@ -1019,11 +1058,56 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
                     </div>
                   ) : <p className="cb-text-helper">{t('settingsSecretsAccessEmpty')}</p>}
                 </div>
+                {detail?.events?.length ? <SecretTimeline events={detail.events} /> : null}
               </>
             )}
           </div>
         </TableExpandedRow>
       )}
     </>
+  );
+}
+
+function SecretTimeline({ events }: { events: SecretAuditEvent[] }) {
+  const t = useSliceT(SHELL_MESSAGES);
+  return (
+    <section className="cb-secret-audit-section">
+      <h4 className="cb-secret-audit-heading">{t('settingsSecretsAuditTitle')}</h4>
+      <p className="cb-text-secondary">{t('settingsSecretsAuditHint')}</p>
+      <div className="cb-secret-audit-table-wrap">
+        <Table size="sm" aria-label={t('settingsSecretsAuditTitle')}>
+          <TableHead>
+            <TableRow>
+              {(['settingsSecretsAccessColTime', 'settingsSecretsEvent', 'settingsSecretsActor',
+                'settingsSecretsGrantThread', 'settingsSecretsSites', 'settingsSecretsRequester',
+                'settingsSecretsSteering', 'settingsSecretsAccessColTurn'] as const).map((key) => (
+                <TableHeader key={key}>{t(key)}</TableHeader>
+              ))}
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {events.map((event) => (
+              <TableRow key={event.id}>
+                <TableCell><time dateTime={event.at}>{formatLocalDateTime(event.at)}</time></TableCell>
+                <TableCell>
+                  {t(event.outcome === 'denied' ? 'secretEventDenied' : EVENT_LABEL[event.kind])}
+                  <div className="cb-mono-meta">${event.secretName}@{event.siteId}{event.secretVersion ? ` · v${event.secretVersion}` : ''}</div>
+                </TableCell>
+                <TableCell>{event.actorAddress || '—'}</TableCell>
+                <TableCell>{grantLocation(event)}</TableCell>
+                <TableCell>
+                  {event.kind === 'sites_changed' && `${event.previousAllowedSites.join(', ') || '—'} → `}
+                  {event.allowedSites.join(', ') || '—'}
+                </TableCell>
+                <TableCell>{event.turnInitiator || '—'}</TableCell>
+                <TableCell>{event.steeringParticipants.join(', ') || '—'}</TableCell>
+                <TableCell className="cb-mono-meta">{event.turnId
+                  ? [event.executingSite, event.turnId, event.attemptId].filter(Boolean).join(' / ') : '—'}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    </section>
   );
 }

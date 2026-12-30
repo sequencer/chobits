@@ -58,7 +58,7 @@ export interface MarkdownBodyProps {
 
 const SECRET_PARTS = [
   'chobits-secret:\\/\\/(?<secretToken>[A-Za-z0-9_-]{16,128})\\/(?<secretName>[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_/-])',
-  '🔒\\$(?<magicSecretName>[A-Za-z_][A-Za-z0-9_]*)',
+  '🔒\\$(?<magicSecretName>[A-Za-z_][A-Za-z0-9_]*)(?<secretSite>@[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)?',
 ];
 
 const FULL_ENRICH_RE = new RegExp(
@@ -169,10 +169,10 @@ function enrichTextSegment(
           key={tokenKey}
           className="cb-secret-lease-pill"
           data-secret-name={secName}
-          title={`Leased secret $${secName}`}
+          title={`$${secName}${g.secretSite ?? ''}`}
         >
           <Locked size={12} aria-hidden="true" />
-          <span className="cb-secret-lease-pill__name">${secName}</span>
+          <span className="cb-secret-lease-pill__name">${secName}{g.secretSite}</span>
         </span>,
       );
     } else if (g.threadHome !== undefined && g.threadId !== undefined) {

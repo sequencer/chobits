@@ -76,6 +76,7 @@ impl FederationEngine {
         id: &str,
         mut sites: Vec<String>,
         mut expected: Vec<String>,
+        expected_version: i64,
     ) -> FedResult<()> {
         let mut tx = self.db.begin_write().await?;
         let owner = actor.address.as_canonical();
@@ -100,9 +101,9 @@ impl FederationEngine {
             return Err(FedError::Forbidden("Active grant owner required".into()));
         };
         expected.sort();
-        if current.allowed_sites != expected {
+        if current.secret_version != expected_version || current.allowed_sites != expected {
             return Err(FedError::conflict(
-                "Site approvals changed. Reload thread grants and try again.",
+                "Secret version or site approvals changed. Reload thread grants and try again.",
             ));
         }
         let eligible = self.eligible_secret_sites_tx(&mut tx, &thread).await?;
@@ -239,6 +240,8 @@ struct RemoteRedemption {
     expires: DateTime<Utc>,
     harness: String,
     worker_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steering_participants: Vec<String>,
 }
 
 impl FederationEngine {
@@ -275,6 +278,10 @@ impl FederationEngine {
         {
             return Err(FedError::Forbidden("Trusted SPIFFE peer required".into()));
         }
+        let steering_participants = {
+            let mut conn = self.db.pool().acquire().await?;
+            self.secret_steering_participants_tx(&mut conn, ctx).await?
+        };
         let op = self.identity.sign_thread_op(ThreadOpPayload {
             version: PROTOCOL_VERSION,
             operation_id: new_uuid_v4(),
@@ -297,6 +304,7 @@ impl FederationEngine {
                 expires: ctx.lease_expires_at,
                 harness: ctx.harness.clone(),
                 worker_id: ctx.worker_id.clone(),
+                steering_participants,
             })?,
         })?;
         // Never put the value in the signed receipt cache, peer outbox, logs or errors.
@@ -417,6 +425,7 @@ impl FederationEngine {
             &request.name,
             &ctx,
             row.try_get("requester_address")?,
+            &request.steering_participants,
             &op.origin_site,
             "peer-mtls",
         )

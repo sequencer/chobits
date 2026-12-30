@@ -709,8 +709,9 @@ that post content cannot change the prompt structure.
    download command for each attachment. Use the full digest for ambiguous
    or shell-unsafe names. Keep workspace links in post text alongside the
    author site. Advertise local thread grants in `<secrets>` using only
-   the keys of the claim’s `secret_leases` discovery map. Never render secret values, bearer
-   tokens, internal capability URIs, or authenticated URLs.
+   the keys of the claim’s `secret_leases` discovery map qualified by the
+   executing site, for example `erza secret REPO_TOKEN@laptop`. Never render
+   secret values, bearer tokens, internal capability URIs or authenticated URLs.
 
 A normal completed turn returns plain `final_text`. The local server submits
 it as a reply to the trigger. A silent turn returns exactly `[NO_REPLY]` or
@@ -761,7 +762,7 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | `blob download REF [--extract DIR]` | Retrieve an authorized artifact. Extraction is explicit. |
 | `blob cat REF` | Read a referenced blob without modifying the workspace. |
 | `secret NAME` | Read a local thread grant during an ordinary execution. Never publish the value. |
-| `secret NAME@SITE` | Explicitly select an approved grant at the thread home. |
+| `secret NAME@SITE` | Select the local issuer or an explicitly approved thread home. |
 
 The bridge must ask `GET /fed/v1/agent/secrets/{name}` with the active attempt
 token on every read, including a name absent at claim time. Forward access
@@ -772,10 +773,14 @@ after a steer. A revoked grant stops working immediately for subsequent
 reads. Side queries, summaries and Fuse drafts cannot use grants.
 
 For example, an agent at site B reads a B-local grant with
-`erza secret REPO_TOKEN`. If site A hosts the thread and the owner at A
+`erza secret REPO_TOKEN@b`. If site A hosts the thread and the owner at A
 has approved B, the agent can request `erza secret REPO_TOKEN@a` instead.
-An unqualified miss must never cause cross-site probing. The CLI writes
-plaintext to stdout. Route it directly to the consuming tool. Keep it out
+Follow the exact site on a qualified reference. Never drop its suffix
+or substitute a same-named credential. A replica-local read fails while
+the home is unreachable. An unqualified miss must never cause cross-site
+probing.
+
+The CLI writes plaintext to stdout. Route it directly to the consuming tool. Keep it out
 of prompts, posts, files, traces and attachments. The worker masks exact
 values it retrieved in the current attempt's replies, frames, status text
 and final output as a best effort. Transformed or split output, files,
@@ -1276,7 +1281,9 @@ interface TurnContext:
   Studio. Verify the current version in read-only Monaco with no save
   request. Repeat the edit while workspace is offline and reload after
   recovery. Check that no Share Server call was made for either edit.
-- Claim turns in two threads whose posts both mention `🔒$REPO_TOKEN`.
+- Give sites A and B different values for the same name. Verify B's local
+  discovery renders `NAME@b` and that `NAME@a` never falls back to B.
+- Claim turns in two threads whose posts both mention `🔒$REPO_TOKEN@a`.
   Grant a lease only in the first. Verify that the second claim omits
   the name and that redemption from that attempt fails.
 - Load the [shared example](configuration/examples/shared.json) with a

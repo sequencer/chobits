@@ -1,20 +1,35 @@
 import { memo, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { Button } from '@carbon/react';
+import { Button, DismissibleTag } from '@carbon/react';
 import { FastTag as Tag } from './FastCarbon';
 import { ArrowLeft, ArrowRight, Checkmark, Locked, Settings } from '@carbon/icons-react';
 import { useStudioActions, useStudioSelector } from '../api/studioContext';
 import { useSliceT } from '../i18n';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
-import { formatSecretMagicPlaceholder } from '../lib/secretLeaseTokens';
-import type { UserSecret } from '../types/models';
+import { beginDraftSecretMint, grantReference, removeDraftSecretGrant } from '../lib/secretLeaseTokens';
+import type { MintedSecretLease, UserSecret } from '../types/models';
 import {
   bestPreindexedScore, cycleListKey, filterPreindexed, getPopupPositionStyle,
-  handlePopupNavKey, normalizeSearchFields, resolveActiveListKey, useCompletionPopupCore,
+  handlePopupNavKey, normalizeSearchFields, resolveActiveListKey, useCompletionPopupCore, useIsomorphicLayoutEffect,
   type BasePopupState, type CompletionPlacement, type PreindexedEntry,
 } from './completionPopup';
 import './mentionCompletionWizard.scss';
 
 export type SlashWizardStage = 'command' | 'secrets' | 'lease';
+
+export function DraftSecretGrants({ threadId, grants }: { threadId: string | null; grants: readonly MintedSecretLease[] }) {
+  const t = useSliceT(SHELL_MESSAGES);
+  if (!grants.length) return null;
+  return (
+    <div className="cb-slash-attached-grants" role="group" aria-label={t('slashAttachedGrants')}>
+      {grants.map((grant) => {
+        const name = grantReference(grant);
+        const label = t('slashRemoveGrant', { name });
+        return <DismissibleTag key={grant.leaseId} type="teal" size="sm" text={name}
+          title={label} dismissTooltipLabel={label} onClose={() => removeDraftSecretGrant(threadId, grant.leaseId)} />;
+      })}
+    </div>
+  );
+}
 
 interface SlashWizardState extends BasePopupState {
   stage: SlashWizardStage;
@@ -91,6 +106,8 @@ export function useSlashCommandWizard({
 
   const [wizard, setWizard] = useState<SlashWizardState | null>(null);
   const [mintingLease, setMintingLease] = useState(false);
+  const mintRequest = useRef<symbol | null>(null);
+  useIsomorphicLayoutEffect(() => () => { mintRequest.current = null; }, [threadId]);
   const fuzzyInputRef = useRef<HTMLInputElement | null>(null);
   const ttlInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -99,7 +116,7 @@ export function useSlashCommandWizard({
     textareaRef, anchorContainerRef, placement, enterSettleMs: ENTER_SETTLE_MS,
     focusTargetRef: wizard?.stage === 'lease' ? ttlInputRef : fuzzyInputRef,
     focusGuardSelector: '.cb-slash-lease-form', onBeforeOpen, onCaretRestored,
-    onResetExtra: () => setMintingLease(false),
+    onResetExtra: () => { mintRequest.current = null; setMintingLease(false); },
   });
 
   const commandKeywords = useMemo(
@@ -142,6 +159,7 @@ export function useSlashCommandWizard({
 
   const replaceTriggerAndClose = (replacement: string) => {
     if (!wizard) return;
+    mintRequest.current = null;
     setMintingLease(false);
     core.replaceRangeAndClose(wizard.anchorStart, wizard.anchorEnd, replacement);
   };
@@ -203,15 +221,22 @@ export function useSlashCommandWizard({
     if (!Number.isInteger(parsedMaxUses) || parsedMaxUses < 1 || parsedMaxUses > 10000) { core.patchState({ error: t('slashSecretInvalidCount') }); return; }
     setMintingLease(true);
     core.patchState({ error: null });
+    const request = Symbol();
+    mintRequest.current = request;
+    const attach = beginDraftSecretMint(threadId);
     const res = await mintSecretLeases({
+      scope: 'thread',
+      scopeVersion: 1,
       secretIds: wizard.selectedSecretIds,
       ttl: ttlTrimmed,
       maxUses: parsedMaxUses,
       ...(threadId ? { threadId } : {}),
     });
+    if (mintRequest.current !== request) return;
+    mintRequest.current = null;
     setMintingLease(false);
-    if (res.error || !res.leases || res.leases.length === 0) { core.patchState({ error: res.error ?? t('slashSecretMintFailed') }); return; }
-    replaceTriggerAndClose(`${res.leases.map((l) => formatSecretMagicPlaceholder(l.secretName)).join(' ')} `);
+    if (res.error || !res.leases || !attach(res.leases)) { core.patchState({ error: res.error ?? t('slashSecretMintFailed') }); return; }
+    replaceTriggerAndClose('');
   };
 
   const handleFuzzyKeyDown = (e: ReactKeyboardEvent<HTMLElement>): boolean => {

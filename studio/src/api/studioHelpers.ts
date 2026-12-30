@@ -1,7 +1,7 @@
 import { refreshHistory } from '../lib/threadHistory';
 import type {
   Attachment, CenterViewMode, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
-  Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
+  MintedSecretLease, Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
   Thread, ThreadEventItem, ThreadInvitation, ThreadRunItem, ThreadTimelineItem,
 } from '../types/models';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
@@ -13,7 +13,7 @@ import {
 } from './httpClient';
 import { isStaleRunUpdate } from './runStream';
 import { canonicalizeMentionsForWire } from '../lib/identityPrettifier';
-import { collectSecretLeaseIdsForText } from '../lib/secretLeaseTokens';
+import { appendGrantReferences } from '../lib/secretLeaseTokens';
 import { threadActivity, updateThreadActivity } from '../lib/threadActivity';
 import { isMobileViewport } from '../lib/panelSizing';
 import { resolveThreadFromRef, type parseStudioLocation } from '../lib/studioRouter';
@@ -265,9 +265,10 @@ export function buildCreateThreadWirePayloadHelper(
     attachments?: Attachment[];
   },
   identities: readonly Identity[],
+  grants: readonly MintedSecretLease[] = [],
 ) {
-  const prompt = canonicalizeMentionsForWire(input.prompt, identities);
-  const secretLeaseIds = collectSecretLeaseIdsForText(null, prompt);
+  const prompt = appendGrantReferences(canonicalizeMentionsForWire(input.prompt, identities), grants);
+  const secretLeaseIds = grants.map((grant) => grant.leaseId);
   return {
     ...input,
     prompt,
@@ -276,12 +277,12 @@ export function buildCreateThreadWirePayloadHelper(
 }
 
 export function buildCreatePostWirePayloadHelper(
-  threadId: string | undefined,
   input: { body: string; inReplyTo: number | null; attachments: Attachment[]; skippedTargets: string[]; silent?: boolean },
   identities: readonly Identity[],
+  grants: readonly MintedSecretLease[] = [],
 ) {
-  const body = canonicalizeMentionsForWire(input.body, identities);
-  const secretLeaseIds = threadId === undefined ? [] : collectSecretLeaseIdsForText(threadId, body);
+  const body = appendGrantReferences(canonicalizeMentionsForWire(input.body, identities), grants);
+  const secretLeaseIds = grants.map((grant) => grant.leaseId);
   return {
     ...input,
     body,

@@ -1515,8 +1515,8 @@ export const apiRunCronjobNow = (jobId: string, forcePrompt = false) =>
 // Encrypted user secrets and thread grants
 export const fetchThreadSecretGrants = (threadId: string) =>
   get<ThreadSecretGrant[]>(`/fed/v1/threads/${enc(threadId)}/secret-grants`);
-export const apiSetSecretGrantSites = (leaseId: string, allowedSites: string[], expectedAllowedSites: string[]) =>
-  put<void>(`/fed/v1/me/secret-leases/${enc(leaseId)}/sites`, { allowedSites, expectedAllowedSites });
+export const apiSetSecretGrantSites = (leaseId: string, allowedSites: string[], expectedAllowedSites: string[], expectedSecretVersion: number) =>
+  put<void>(`/fed/v1/me/secret-leases/${enc(leaseId)}/sites`, { allowedSites, expectedAllowedSites, expectedSecretVersion });
 export const fetchUserSecrets = async (): Promise<UserSecret[]> =>
   get<UserSecret[]>('/fed/v1/me/secrets');
 export const apiCreateUserSecret = (input: CreateUserSecretInput) =>

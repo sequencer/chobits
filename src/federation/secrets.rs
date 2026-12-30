@@ -270,6 +270,7 @@ fn fmt_rfc3339(dt: DateTime<Utc>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserSecretDto {
+    pub version: i64,
     pub id: String,
     pub owner_address: String,
     pub name: String,
@@ -287,6 +288,7 @@ pub struct UserSecretDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadSecretGrantDto {
+    pub secret_version: i64,
     // The owner-only handle is explicitly added at the Studio boundary.
     #[serde(skip)]
     pub id: String,
@@ -306,6 +308,8 @@ pub(crate) struct ThreadSecretGrantDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretLeaseDto {
+    pub secret_version: i64,
+    pub allowed_sites: Vec<String>,
     pub home_site: Option<String>,
     pub thread_id: Option<String>,
     pub post_seq: Option<i64>,
@@ -347,7 +351,34 @@ pub struct SecretAccessLogDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SecretAuditEventDto {
+    pub id: String,
+    pub kind: String,
+    pub at: String,
+    pub outcome: String,
+    pub secret_id: String,
+    pub secret_name: String,
+    pub secret_version: Option<i64>,
+    pub lease_id: Option<String>,
+    pub owner_address: String,
+    pub actor_address: Option<String>,
+    pub site_id: String,
+    pub home_site: Option<String>,
+    pub thread_id: Option<String>,
+    pub post_seq: Option<i64>,
+    pub allowed_sites: Vec<String>,
+    pub previous_allowed_sites: Vec<String>,
+    pub executing_site: Option<String>,
+    pub turn_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub turn_initiator: Option<String>,
+    pub steering_participants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecretAccessDetailDto {
+    pub events: Vec<SecretAuditEventDto>,
     pub secret_id: String,
     pub leases: Vec<SecretLeaseDto>,
     pub accesses: Vec<SecretAccessLogDto>,
@@ -366,6 +397,8 @@ pub struct CreateUserSecretReq {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateUserSecretReq {
     #[serde(default)]
+    pub preserve_grant_ids: Vec<String>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
@@ -376,6 +409,8 @@ pub struct UpdateUserSecretReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MintSecretLeasesReq {
+    pub scope: String,
+    pub scope_version: u32,
     pub secret_ids: Vec<String>,
     pub ttl: String,
     pub max_uses: i64,
@@ -392,6 +427,7 @@ pub struct MintSecretLeasesReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MintedSecretLeaseDto {
+    pub site_id: String,
     pub lease_id: String,
     pub secret_id: String,
     pub secret_name: String,
@@ -432,7 +468,7 @@ impl FederationEngine {
                     (SELECT COUNT(*) FROM secret_access_logs a
                      WHERE a.site_id = s.site_id AND a.secret_id = s.id),
                     (SELECT MAX(a.accessed_at) FROM secret_access_logs a
-                     WHERE a.site_id = s.site_id AND a.secret_id = s.id)
+                     WHERE a.site_id = s.site_id AND a.secret_id = s.id), s.version
              FROM user_secrets s
              WHERE s.site_id = $1 AND s.owner_address = $2 AND s.id = $3",
         )
@@ -462,6 +498,7 @@ impl FederationEngine {
         let aad = secret_aad(self.site_id(), &id, &owner_address);
         let needs_update = self.secrets_key.decrypt(ct, nonce, &aad).is_err();
         UserSecretDto {
+            version: r.get("version"),
             id,
             owner_address,
             name,
@@ -495,7 +532,7 @@ impl FederationEngine {
                     (SELECT COUNT(*) FROM secret_access_logs a
                      WHERE a.site_id = s.site_id AND a.secret_id = s.id),
                     (SELECT MAX(a.accessed_at) FROM secret_access_logs a
-                     WHERE a.site_id = s.site_id AND a.secret_id = s.id)
+                     WHERE a.site_id = s.site_id AND a.secret_id = s.id), s.version
              FROM user_secrets s
              WHERE s.site_id = $1 AND s.owner_address = $2
              ORDER BY s.name ASC",
@@ -614,7 +651,7 @@ impl FederationEngine {
 
         let mut tx = self.db.begin_write().await?;
         let existing = sqlx::query(
-            "SELECT name, description, value_ciphertext_b64, nonce_b64
+            "SELECT name, description, value_ciphertext_b64, nonce_b64, version
              FROM user_secrets
              WHERE site_id = $1 AND owner_address = $2 AND id = $3",
         )
@@ -649,6 +686,11 @@ impl FederationEngine {
             }
         }
         let target_desc = new_desc.unwrap_or(cur_desc);
+        let rotating = req.value.is_some();
+        if !rotating && !req.preserve_grant_ids.is_empty() {
+            return Err(FedError::BadRequest("Preserving grants requires a new value".into()));
+        }
+        let version: i64 = existing.get("version");
         let (target_ct, target_nonce) = if let Some(val) = req.value {
             let value_zero = Zeroizing::new(val);
             let aad = secret_aad(self.site_id(), secret_id, &owner);
@@ -661,7 +703,7 @@ impl FederationEngine {
 
         sqlx::query(
             "UPDATE user_secrets
-             SET name = $4, description = $5, value_ciphertext_b64 = $6, nonce_b64 = $7, updated_at = $8
+             SET name = $4, description = $5, value_ciphertext_b64 = $6, nonce_b64 = $7, updated_at = $8, version = $9
              WHERE site_id = $1 AND owner_address = $2 AND id = $3",
         )
         .bind(self.site_id())
@@ -672,14 +714,47 @@ impl FederationEngine {
         .bind(&target_ct)
         .bind(&target_nonce)
         .bind(&now_str)
+        .bind(version + i64::from(rotating))
         .execute(&mut *tx)
         .await?;
 
-        if target_name != cur_name {
+        if rotating {
+            // Move only explicitly selected live grants to this version. The
+            // publication, expiry and read budget survive. Peer consent does not.
+            let keep = serde_json::to_string(&req.preserve_grant_ids)?;
+            sqlx::query(
+                "UPDATE secret_leases SET revoked=1, revoked_by=owner_address
+                 WHERE site_id=$1 AND owner_address=$2 AND secret_id=$3 AND revoked=0
+                   AND id NOT IN (SELECT value FROM json_each($4))",
+            )
+            .bind(self.site_id())
+            .bind(&owner)
+            .bind(secret_id)
+            .bind(&keep)
+            .execute(&mut *tx)
+            .await?;
+            let preserved = sqlx::query(
+                "UPDATE secret_leases SET secret_version=secret_version+1, allowed_sites_json='[]'
+                 WHERE site_id=$1 AND owner_address=$2 AND secret_id=$3 AND revoked=0
+                   AND id IN (SELECT value FROM json_each($4)) AND secret_version=$5
+                   AND granted_at IS NOT NULL AND expires_at_ms>$6 AND used_count<max_uses",
+            )
+            .bind(self.site_id())
+            .bind(&owner)
+            .bind(secret_id)
+            .bind(&keep)
+            .bind(version)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            if preserved.rows_affected() != req.preserve_grant_ids.len() as u64 {
+                return Err(FedError::conflict("Invalid or stale grant selection. Reload and try again."));
+            }
+        } else if target_name != cur_name {
             // Published names are immutable. A draft showing the old name must
             // be reinserted after the owner changes it in Settings.
             sqlx::query(
-                "UPDATE secret_leases SET revoked=1
+                "UPDATE secret_leases SET revoked=1, revoked_by=owner_address
                  WHERE site_id = $1 AND owner_address = $2 AND secret_id = $3 AND granted_at IS NULL",
             )
             .bind(self.site_id())
@@ -761,13 +836,16 @@ impl FederationEngine {
         let owner = actor.address.as_canonical();
         let now_ms = dt_to_ms(Utc::now());
 
+        let mut tx = self.db.pool().begin().await?;
         let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM user_secrets WHERE site_id = $1 AND owner_address = $2 AND id = $3",
+            "SELECT 1 FROM user_secrets WHERE site_id = $1 AND owner_address = $2 AND id = $3
+             UNION ALL SELECT 1 FROM secret_audit_events
+              WHERE site_id = $1 AND owner_address = $2 AND secret_id = $3 LIMIT 1",
         )
         .bind(self.site_id())
         .bind(&owner)
         .bind(secret_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await?;
         if exists.is_none() {
             return Err(FedError::NotFound(format!(
@@ -777,16 +855,20 @@ impl FederationEngine {
 
         let lease_rows = sqlx::query(
             "SELECT id, secret_id, secret_name, ttl_spec, max_uses, used_count,
-                    expires_at_ms, revoked, created_at, home_site, thread_id, post_seq, granted_at
+                    expires_at_ms, revoked, created_at, home_site, thread_id, post_seq, granted_at,
+                    allowed_sites_json, secret_version
              FROM secret_leases
              WHERE site_id = $1 AND owner_address = $2 AND secret_id = $3
-             ORDER BY created_at DESC
-             LIMIT 100",
+               AND ((granted_at IS NOT NULL AND revoked=0 AND used_count<max_uses AND expires_at_ms>$4)
+                    OR id IN (SELECT id FROM secret_leases WHERE site_id=$1 AND owner_address=$2
+                              AND secret_id=$3 ORDER BY created_at DESC, id DESC LIMIT 100))
+             ORDER BY created_at DESC, id DESC",
         )
         .bind(self.site_id())
         .bind(&owner)
         .bind(secret_id)
-        .fetch_all(self.db.pool())
+        .bind(now_ms)
+        .fetch_all(&mut *tx)
         .await?;
 
         let leases = lease_rows
@@ -798,7 +880,9 @@ impl FederationEngine {
                 let revoked = r.get::<i64, _>(7) != 0;
                 let granted_at: Option<String> = r.get("granted_at");
                 let status = lease_status(revoked, used_count, max_uses, expires_at_ms, now_ms);
-                SecretLeaseDto {
+                Ok(SecretLeaseDto {
+                    allowed_sites: serde_json::from_str(r.get("allowed_sites_json"))?,
+                    secret_version: r.get("secret_version"),
                     home_site: r.get("home_site"),
                     thread_id: r.get("thread_id"),
                     post_seq: r.get("post_seq"),
@@ -817,9 +901,9 @@ impl FederationEngine {
                     expires_at: fmt_rfc3339(ms_to_dt(expires_at_ms)),
                     revoked,
                     created_at: r.get(8),
-                }
+                })
             })
-            .collect();
+            .collect::<FedResult<Vec<_>>>()?;
 
         let access_rows = sqlx::query(
             "SELECT a.id, a.secret_id, a.lease_id, a.accessed_at, a.source_ip,
@@ -828,13 +912,13 @@ impl FederationEngine {
                     a.home_site, a.thread_id, a.post_seq
              FROM secret_access_logs a
              JOIN secret_leases l ON l.id = a.lease_id
-             WHERE a.site_id = $1 AND a.secret_id = $2
+             WHERE a.site_id = $1 AND a.secret_id = $2 AND a.outcome='granted'
              ORDER BY a.accessed_at DESC
              LIMIT 200",
         )
         .bind(self.site_id())
         .bind(secret_id)
-        .fetch_all(self.db.pool())
+        .fetch_all(&mut *tx)
         .await?;
 
         let accesses = access_rows
@@ -861,7 +945,46 @@ impl FederationEngine {
             })
             .collect();
 
+        let events = sqlx::query(
+            "SELECT * FROM secret_audit_events
+             WHERE site_id=$1 AND owner_address=$2 AND secret_id=$3
+             ORDER BY id DESC LIMIT 200",
+        )
+        .bind(self.site_id())
+        .bind(&owner)
+        .bind(secret_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok(SecretAuditEventDto {
+                id: r.get::<i64, _>("id").to_string(),
+                kind: r.get("kind"),
+                at: r.get("at"),
+                outcome: r.get("outcome"),
+                secret_id: r.get("secret_id"),
+                secret_name: r.get("secret_name"),
+                secret_version: r.get("secret_version"),
+                lease_id: r.get("lease_id"),
+                owner_address: r.get("owner_address"),
+                actor_address: r.get("actor_address"),
+                site_id: r.get("site_id"),
+                home_site: r.get("home_site"),
+                thread_id: r.get("thread_id"),
+                post_seq: r.get("post_seq"),
+                allowed_sites: serde_json::from_str(r.get("allowed_sites_json"))?,
+                previous_allowed_sites: serde_json::from_str(r.get("previous_allowed_sites_json"))?,
+                executing_site: r.get("executing_site"),
+                turn_id: r.get("turn_id"),
+                attempt_id: r.get("attempt_id"),
+                turn_initiator: r.get("turn_initiator"),
+                steering_participants: serde_json::from_str(r.get("steering_participants_json"))?,
+            })
+        })
+        .collect::<FedResult<Vec<_>>>()?;
+        tx.commit().await?;
         Ok(SecretAccessDetailDto {
+            events,
             secret_id: secret_id.to_owned(),
             leases,
             accesses,
@@ -876,6 +999,11 @@ impl FederationEngine {
         if !actor.is_human {
             return Err(FedError::Forbidden(
                 "Only authenticated humans may mint secret leases".into(),
+            ));
+        }
+        if req.scope != "thread" || req.scope_version != 1 {
+            return Err(FedError::BadRequest(
+                "Explicit thread scope version 1 required. Reload Studio and reinsert the secret.".into(),
             ));
         }
         if req.secret_ids.is_empty() {
@@ -940,7 +1068,7 @@ impl FederationEngine {
                 return Err(FedError::BadRequest("secretId must not be empty".into()));
             }
             let row = sqlx::query(
-                "SELECT name, value_ciphertext_b64, nonce_b64
+                "SELECT name, value_ciphertext_b64, nonce_b64, version
                  FROM user_secrets
                  WHERE site_id = $1 AND owner_address = $2 AND id = $3",
             )
@@ -965,8 +1093,8 @@ impl FederationEngine {
             sqlx::query(
                 "INSERT INTO secret_leases (
                     id, site_id, secret_id, secret_name, owner_address, ttl_spec,
-                    max_uses, expires_at_ms, home_site, thread_id, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                    max_uses, expires_at_ms, home_site, thread_id, created_at, secret_version
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             )
             .bind(&lease_id)
             .bind(self.site_id())
@@ -979,13 +1107,15 @@ impl FederationEngine {
             .bind(bound_home_site.as_deref())
             .bind(bound_thread_id.as_deref())
             .bind(&now_str)
+            .bind(row.get::<i64, _>("version"))
             .execute(&mut *tx)
             .await?;
 
             minted.push(MintedSecretLeaseDto {
+                site_id: self.site_id().to_owned(),
                 lease_id,
                 secret_id: sid.to_owned(),
-                uri: format!("chobits-secret-ref://{secret_name}"),
+                uri: format!("chobits-secret-ref://{secret_name}@{}", self.site_id()),
                 secret_name,
                 ttl_spec: ttl_spec.clone(),
                 max_uses: req.max_uses,
@@ -1030,7 +1160,8 @@ impl FederationEngine {
         let mut tx = self.db.begin_write().await?;
         let row = sqlx::query(
             "SELECT id, secret_id, secret_name, ttl_spec, max_uses, used_count,
-                    expires_at_ms, created_at, home_site, thread_id, post_seq, granted_at
+                    expires_at_ms, created_at, home_site, thread_id, post_seq, granted_at,
+                    secret_version, allowed_sites_json
              FROM secret_leases
              WHERE site_id = $1 AND owner_address = $2 AND id = $3",
         )
@@ -1048,7 +1179,7 @@ impl FederationEngine {
 
         sqlx::query(
             "UPDATE secret_leases
-             SET revoked = 1
+             SET revoked = 1, revoked_by = owner_address
              WHERE site_id = $1 AND owner_address = $2 AND id = $3",
         )
         .bind(self.site_id())
@@ -1075,6 +1206,8 @@ impl FederationEngine {
         }
 
         Ok(SecretLeaseDto {
+            secret_version: row.get("secret_version"),
+            allowed_sites: serde_json::from_str(row.get("allowed_sites_json"))?,
             home_site: row.get("home_site"),
             thread_id: row.get("thread_id"),
             post_seq: row.get("post_seq"),
@@ -1165,7 +1298,7 @@ impl FederationEngine {
                 )));
             }
             sqlx::query(
-                "UPDATE secret_leases SET revoked=1
+                "UPDATE secret_leases SET revoked=1, revoked_by=owner_address
                  WHERE site_id=$1 AND home_site=$2 AND thread_id=$3 AND secret_id=$4
                    AND granted_at IS NOT NULL AND revoked=0 AND used_count<max_uses AND expires_at_ms>$5",
             )
@@ -1226,9 +1359,11 @@ impl FederationEngine {
         }
         let rows = sqlx::query(
             "SELECT l.id, l.secret_name, l.owner_address, l.post_seq, l.granted_at,
-                    l.expires_at_ms, l.used_count, l.max_uses, l.allowed_sites_json
+                    l.expires_at_ms, l.used_count, l.max_uses, l.allowed_sites_json, l.secret_version
              FROM secret_leases l
              JOIN threads t USING (site_id, home_site, thread_id)
+             JOIN user_secrets s ON s.site_id=l.site_id AND s.id=l.secret_id
+               AND s.owner_address=l.owner_address AND s.version=l.secret_version
              JOIN users u ON u.site_id=l.site_id AND u.address=l.owner_address
              WHERE l.site_id=$1 AND l.home_site=$2 AND l.thread_id=$3
                AND t.status='open' AND (t.site_id=t.home_site OR
@@ -1260,6 +1395,7 @@ impl FederationEngine {
             };
             if authorized {
                 grants.push(ThreadSecretGrantDto {
+                    secret_version: row.get("secret_version"),
                     id: row.get("id"),
                     secret_name: row.get("secret_name"),
                     owner_address,
@@ -1382,7 +1518,7 @@ impl FederationEngine {
         if attempt.conversation_address.site != self.site_id() {
             return Err(FedError::Forbidden("Local execution required".into()));
         }
-        self.redeem_thread_secret(secret_name, attempt, "", source_ip, user_agent)
+        self.redeem_thread_secret(secret_name, attempt, "", &[], source_ip, user_agent)
             .await
     }
 
@@ -1394,7 +1530,7 @@ impl FederationEngine {
         let row = sqlx::query(
             "SELECT l.secret_id, l.owner_address, s.value_ciphertext_b64, s.nonce_b64
              FROM secret_leases l JOIN user_secrets s ON s.site_id=l.site_id
-               AND s.id=l.secret_id AND s.owner_address=l.owner_address
+               AND s.id=l.secret_id AND s.owner_address=l.owner_address AND s.version=l.secret_version
              WHERE l.site_id=$1 AND l.id=$2",
         )
         .bind(self.site_id())
@@ -1425,6 +1561,25 @@ impl FederationEngine {
         Ok((Zeroizing::new(plaintext.to_owned()), sid, owner))
     }
 
+    /// Steering authors describe the inputs requested on this attempt by the
+    /// time of the read. A queued steer may precede its next worker checkpoint.
+    pub(crate) async fn secret_steering_participants_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        attempt: &AttemptTokenContext,
+    ) -> FedResult<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT requested_by FROM turn_steers
+             WHERE site_id=$1 AND turn_id=$2 AND attempt_id=$3
+             GROUP BY requested_by ORDER BY MIN(steer_seq)",
+        )
+        .bind(self.site_id())
+        .bind(attempt.turn_id.to_string())
+        .bind(attempt.attempt_id.to_string())
+        .fetch_all(tx)
+        .await?)
+    }
+
     /// A remote execution must already have been verified by the peer endpoint.
     /// Check eligibility and consumption under one lock to serialize revocations.
     pub(crate) async fn redeem_thread_secret(
@@ -1432,15 +1587,30 @@ impl FederationEngine {
         secret_name: &str,
         attempt: &AttemptTokenContext,
         requester_address: &str,
+        peer_steering: &[String],
         source_ip: &str,
         user_agent: &str,
     ) -> FedResult<Zeroizing<String>> {
         let name = validate_secret_name(secret_name.trim().trim_start_matches('$'))?;
+        // A local grant on a replica depends on membership at the home. Obtain
+        // a signed sync for this read before taking the write lock. Never accept
+        // the background sync path's cached fallback after a generation race.
+        let fresh_until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let replica = attempt.thread.home_site != self.site_id();
+        let confirmed = !replica || matches!(
+            tokio::time::timeout_at(
+                fresh_until,
+                self.try_sync_remote_thread(&attempt.thread, false),
+            ).await,
+            Ok(Ok(Some(_)))
+        );
         let mut tx = self.db.begin_write().await?;
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
         let agent = &attempt.conversation_address;
-        let requester = if agent.site == self.site_id() {
+        let requester = if !confirmed || (replica && tokio::time::Instant::now() >= fresh_until) {
+            Err(FedError::Forbidden("Fresh thread home confirmation required".into()))
+        } else if agent.site == self.site_id() {
             self.local_secret_requester_tx(&mut tx, attempt, now_ms)
                 .await
         } else {
@@ -1492,7 +1662,7 @@ impl FederationEngine {
         };
         // Only log a known grant name, never an arbitrary caller-supplied lookup.
         let audit = sqlx::query(
-            "SELECT secret_name, owner_address, post_seq FROM secret_leases
+            "SELECT id, secret_name, owner_address, post_seq FROM secret_leases
              WHERE site_id=$1 AND home_site=$2 AND thread_id=$3
                AND granted_at IS NOT NULL AND secret_name=$4 COLLATE NOCASE
                AND ($5 IS NULL OR id=$5)
@@ -1505,6 +1675,40 @@ impl FederationEngine {
         .bind(&id)
         .fetch_optional(&mut *tx)
         .await?;
+        // A failed freshness or execution check can still have a known
+        // initiating wake. Attribution is never used to authorize a read.
+        let initiator = match requester {
+            Ok(address) => Some(address),
+            Err(_) => sqlx::query_scalar(
+                "SELECT requester_address FROM thread_wakes
+                 WHERE site_id=$1 AND home_site=$2 AND thread_id=$3
+                   AND wake_id=$4 AND target_membership_id=$5",
+            )
+            .bind(self.site_id())
+            .bind(&attempt.thread.home_site)
+            .bind(&attempt.thread.thread_id)
+            .bind(attempt.wake_id.to_string())
+            .bind(&attempt.membership_id)
+            .fetch_optional(&mut *tx)
+            .await?,
+        };
+        let steering = if agent.site == self.site_id() {
+            self.secret_steering_participants_tx(&mut tx, attempt).await?
+        } else {
+            // Restrict peer-supplied names to actual members of this thread.
+            sqlx::query_scalar(
+                "SELECT DISTINCT m.member_address FROM json_each($4) j
+                 JOIN thread_memberships m ON m.member_address=j.value
+                 WHERE m.site_id=$1 AND m.home_site=$2 AND m.thread_id=$3
+                 ORDER BY j.key",
+            )
+            .bind(self.site_id())
+            .bind(&attempt.thread.home_site)
+            .bind(&attempt.thread.thread_id)
+            .bind(serde_json::to_string(peer_steering)?)
+            .fetch_all(&mut *tx)
+            .await?
+        };
         let ua_clean: String = match &result {
             Ok((value, _, _)) if !user_agent.contains(value.as_str()) => user_agent
                 .chars()
@@ -1517,13 +1721,14 @@ impl FederationEngine {
             "INSERT INTO secret_access_logs (
                 id, site_id, secret_id, lease_id, accessed_at, source_ip, worker_id,
                 harness, agent_address, turn_id, attempt_id, user_agent, executing_site,
-                home_site, thread_id, requester_address, owner_address, post_seq, secret_name, outcome
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
+                home_site, thread_id, requester_address, owner_address, post_seq, secret_name, outcome,
+                steering_participants_json
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
         )
         .bind(new_uuid_v4_string())
         .bind(self.site_id())
         .bind(result.as_ref().ok().map(|(_, sid, _)| sid))
-        .bind(id)
+        .bind(audit.as_ref().map(|r| r.get::<&str, _>("id")))
         .bind(fmt_rfc3339(now))
         .bind(source_ip)
         .bind(&attempt.worker_id)
@@ -1535,11 +1740,12 @@ impl FederationEngine {
         .bind(&agent.site)
         .bind(&attempt.thread.home_site)
         .bind(&attempt.thread.thread_id)
-        .bind(requester.as_deref().ok())
+        .bind(initiator)
         .bind(audit.as_ref().map(|r| r.get::<&str, _>("owner_address")))
         .bind(audit.as_ref().map(|r| r.get::<i64, _>("post_seq")))
         .bind(audit.as_ref().map_or("[unknown]", |r| r.get("secret_name")))
         .bind(if result.is_ok() { "granted" } else { "denied" })
+        .bind(serde_json::to_string(&steering)?)
         .execute(&mut *tx)
         .await?;
         let updated = if let Ok((_, sid, owner)) = &result {

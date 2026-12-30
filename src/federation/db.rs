@@ -387,6 +387,22 @@ impl FedDb {
                 .context("Migrating thread secret grants")?;
         }
 
+        let versioned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('user_secrets') WHERE name = 'version')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !versioned {
+            sqlx::raw_sql(include_str!("../../sql/007_secret_versions.sql"))
+                .execute(&mut *tx)
+                .await
+                .context("Versioning saved secrets and grants")?;
+            sqlx::raw_sql(include_str!("../../sql/008_secret_audit.sql"))
+                .execute(&mut *tx)
+                .await
+                .context("Installing secret lifecycle audit")?;
+        }
+
         // `threads.summary_author`: record committed summary authorship for workspace link resolution.
         let threads_has_summary_author: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'summary_author')",

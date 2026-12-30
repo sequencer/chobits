@@ -1,72 +1,91 @@
+import { useSyncExternalStore } from 'react';
 import type { MintedSecretLease } from '../types/models';
 import { registerSessionCleanup } from '../api/sessionCleanup';
-import { findMarkdownCodeRanges } from './identityPrettifier';
 
-export const SECRET_MAGIC_PREFIX = '🔒$';
-const SECRET_IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/y;
+type DraftKey = string | null;
+type Grants = readonly MintedSecretLease[];
+const EMPTY: Grants = [];
 
-// Studio has one draft per local thread and one new-thread draft (null).
-// Re-inserting a name replaces its pending lease so redemption is unambiguous.
-const pending = new Map<string | null, Map<string, string>>();
-
-export function recordMintedSecretLeases(threadId: string | null, leases: readonly MintedSecretLease[]): void {
-  const byName = pending.get(threadId) ?? new Map<string, string>();
-  for (const lease of leases) {
-    const name = lease.secretName.trim();
-    const id = lease.leaseId.trim();
-    if (name && id) byName.set(name, id);
-  }
-  if (byName.size) pending.set(threadId, byName);
+// One composer per local thread and one opening draft. Only these explicit
+// attachments authorize a grant. Draft text, including quotes, is inert.
+const pending = new Map<DraftKey, Grants>();
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
-export function discardDraftSecretLeases(threadId: string | null): void {
-  pending.delete(threadId);
+function publish() {
+  for (const listener of listeners) listener();
 }
 
-export const clearMintedSecretLeases = (): void => pending.clear();
-registerSessionCleanup(clearMintedSecretLeases);
-export const formatSecretMagicPlaceholder = (secretName: string): string => `${SECRET_MAGIC_PREFIX}${secretName}`;
+export function getDraftSecretGrants(threadId: DraftKey): Grants {
+  const grants = pending.get(threadId);
+  return grants?.length ? grants : EMPTY;
+}
+export function useDraftSecretGrants(threadId: DraftKey) {
+  return useSyncExternalStore(subscribe, () => getDraftSecretGrants(threadId), () => EMPTY);
+}
 
-/** Detach a submitted draft. A retry must not resurrect grants after logout,
- * discard, or insertion into a newer draft while the request is in flight. */
-export function submitDraftSecretLeases(threadId: string | null, ids: readonly string[] = []) {
-  const previous = pending.get(threadId);
-  if (!previous || !ids.length) {
-    pending.delete(threadId);
-    return undefined;
-  }
-  const next = new Map<string, string>();
-  pending.set(threadId, next);
-  return () => {
-    if (pending.get(threadId) !== next || next.size) return;
-    for (const [name, id] of previous) if (ids.includes(id)) next.set(name, id);
+// An asynchronous mint must never attach to a different draft after a send,
+// removal, discard or logout. The snapshot is unique even for a blank draft.
+export function beginDraftSecretMint(threadId: DraftKey) {
+  const current = getDraftSecretGrants(threadId);
+  const snapshot = current.length ? current : [];
+  pending.set(threadId, snapshot);
+  return (grants: Grants): boolean => {
+    if (pending.get(threadId) !== snapshot || !grants.length) return false;
+    const next = new Map(snapshot.map((grant) => [grant.secretId, grant]));
+    for (const grant of grants) {
+      if (!grant.siteId || !grant.secretId || !grant.secretName || !grant.leaseId) return false;
+      next.set(grant.secretId, grant);
+    }
+    pending.set(threadId, [...next.values()]);
+    publish();
+    return true;
   };
 }
 
-/** Read only the grants referenced outside Markdown code in this draft. */
-export function collectSecretLeaseIdsForText(threadId: string | null, text: string): string[] {
-  const byName = pending.get(threadId);
-  if (!byName || !text.includes(SECRET_MAGIC_PREFIX)) return [];
-  const codeRanges = findMarkdownCodeRanges(text);
-  const prefixLen = SECRET_MAGIC_PREFIX.length;
-  const leaseIds: string[] = [];
-  const seen = new Set<string>();
+export function removeDraftSecretGrant(threadId: DraftKey, leaseId: string) {
+  pending.set(threadId, getDraftSecretGrants(threadId).filter((grant) => grant.leaseId !== leaseId));
+  publish();
+}
 
-  for (let rangeIdx = 0, i = text.indexOf(SECRET_MAGIC_PREFIX); i !== -1; ) {
-    while (rangeIdx < codeRanges.length && i >= codeRanges[rangeIdx]![1]) rangeIdx++;
-    if (rangeIdx < codeRanges.length && i >= codeRanges[rangeIdx]![0]) {
-      i = text.indexOf(SECRET_MAGIC_PREFIX, codeRanges[rangeIdx]![1]);
-      continue;
-    }
-    const nameStart = i + prefixLen;
-    SECRET_IDENT_RE.lastIndex = nameStart;
-    const match = SECRET_IDENT_RE.exec(text);
-    const leaseId = match ? byName.get(match[0]) : undefined;
-    if (match && leaseId && !seen.has(leaseId)) {
-      seen.add(leaseId);
-      leaseIds.push(leaseId);
-    }
-    i = text.indexOf(SECRET_MAGIC_PREFIX, match ? nameStart + match[0].length : nameStart);
+export function discardDraftSecretLeases(threadId: DraftKey) {
+  if (pending.delete(threadId)) publish();
+}
+
+// After sending, an empty snapshot reserves the retry for the submitted
+// draft. Editing its replacement cancels that reservation, even if the
+// replacement contains only quotes, files, or text later deleted.
+export function cancelDraftSecretRetry(threadId: DraftKey) {
+  if (pending.get(threadId)?.length === 0) pending.delete(threadId);
+}
+
+export function clearMintedSecretLeases() {
+  pending.clear();
+  publish();
+}
+registerSessionCleanup(clearMintedSecretLeases);
+
+export function submitDraftSecretLeases(threadId: DraftKey) {
+  const previous = getDraftSecretGrants(threadId);
+  if (!previous.length) {
+    discardDraftSecretLeases(threadId);
+    return undefined;
   }
-  return leaseIds;
+  const next: Grants = [];
+  pending.set(threadId, next);
+  publish();
+  return () => {
+    if (pending.get(threadId) !== next) return;
+    pending.set(threadId, previous);
+    publish();
+  };
+}
+
+export const grantReference = ({ secretName, siteId }: MintedSecretLease) => `🔒$${secretName}@${siteId}`;
+
+export function appendGrantReferences(text: string, grants: Grants) {
+  return grants.length ? [text, grants.map(grantReference).join(' ')].filter(Boolean).join('\n\n') : text;
 }

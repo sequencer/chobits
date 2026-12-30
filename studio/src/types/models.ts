@@ -441,18 +441,21 @@ export interface CronjobModalState {
 }
 
 export interface UserSecret {
+  version?: number;
   id: string; ownerAddress: string; name: string; description: string; needsUpdate: boolean;
   activeLeaseCount: number; totalLeaseCount: number; totalAccessCount: number;
   lastAccessedAt?: string | null; createdAt: string; updatedAt: string;
 }
 
 export interface SecretLease {
+  secretVersion?: number; allowedSites?: string[];
   id: string; secretId: string; secretName: string; ttlSpec: string; maxUses: number; usedCount: number;
   expiresAt: string; revoked: boolean; status: SecretLeaseStatus; createdAt: string;
   homeSite?: string | null; threadId?: string | null; postSeq?: number | null; grantedAt?: string | null;
 }
 
 export interface ThreadSecretGrant {
+  secretVersion: number;
   leaseId?: string | null; secretName: string; ownerAddress: string; postSeq: number;
   expiresAt: string; maxUses: number; usedCount: number;
   siteId: string; homeSite: string; allowedSites: string[]; eligibleSites?: string[];
@@ -466,16 +469,28 @@ export interface SecretAccessLog {
   homeSite?: string | null; threadId?: string | null; postSeq?: number | null;
 }
 
-export interface SecretAccessDetail { secretId: string; leases: SecretLease[]; accesses: SecretAccessLog[]; }
+export interface SecretAuditEvent {
+  id: string; at: string; outcome: 'ok' | 'granted' | 'denied';
+  kind: 'imported' | 'created' | 'drafted' | 'activated' | 'sites_changed' | 'read' | 'rotated' | 'version_changed' | 'revoked' | 'deleted';
+  secretId: string; secretName: string; secretVersion?: number | null; leaseId?: string | null;
+  ownerAddress: string; actorAddress?: string | null; siteId: string;
+  homeSite?: string | null; threadId?: string | null; postSeq?: number | null;
+  allowedSites: string[]; previousAllowedSites: string[]; executingSite?: string | null;
+  turnId?: string | null; attemptId?: string | null; turnInitiator?: string | null; steeringParticipants: string[];
+}
+
+export interface SecretAccessDetail { events?: SecretAuditEvent[]; secretId: string; leases: SecretLease[]; accesses: SecretAccessLog[]; }
 
 export interface MintedSecretLease {
-  leaseId: string; secretId: string; secretName: string; uri: string;
+  leaseId: string; secretId: string; secretName: string; uri: string; siteId: string;
   ttlSpec: string; maxUses: number; expiresAt: string;
 }
 
 export interface CreateUserSecretInput { name: string; description?: string; value: string; }
-export interface UpdateUserSecretInput { name?: string; description?: string; value?: string; }
+export interface UpdateUserSecretInput { preserveGrantIds?: string[]; name?: string; description?: string; value?: string; }
 export interface MintSecretLeasesInput {
+  scope: 'thread';
+  scopeVersion: 1;
   secretIds: string[];
   ttl: string;
   maxUses: number;

@@ -185,6 +185,15 @@
 
 .cb-slash-selected-chips, .cb-slash-presets { display: flex; align-items: center; gap: $spacing-02; flex-wrap: wrap; }
 .cb-slash-selected-chips { padding-inline: $spacing-04; }
+.cb-slash-attached-grants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-02;
+  padding: $spacing-02 $spacing-03;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  > * { max-inline-size: 100%; }
+}
 
 .cb-slash-preset-chip {
   @include type.type-style('code-01');

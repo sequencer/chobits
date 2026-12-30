@@ -1,6 +1,6 @@
 import type { NewThreadDraft, Thread, ThreadPostItem } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
-import { discardDraftSecretLeases, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
+import { appendGrantReferences, discardDraftSecretLeases, getDraftSecretGrants, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canTalkInProjectHelper, canViewProjectHelper } from '../studioPermissions';
@@ -69,7 +69,8 @@ export function createThreadActions({
       const targetProject = cur.getProject(input.projectId);
       if (input.projectId !== null && (!targetProject || !canTalkInProjectHelper(targetProject, cur.viewer, cur.isSiteAdmin))) return {};
       const body = input.prompt.trim();
-      if (!body) return {};
+      const grants = getDraftSecretGrants(null);
+      if (!body && !grants.length && !input.attachments?.length) return {};
       const currentLoc = loc();
       const title = input.title.trim() || deriveThreadTitle(body, currentLoc);
       if (!connected) {
@@ -88,14 +89,15 @@ export function createThreadActions({
           notifiedHumans.push(h.address);
           if (!participants.some((p) => p.address === h.address)) participants.push({ address: h.address, subscribed: true, role: 'talk' });
         }
-        const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body, mentions, attachments: input.attachments ?? [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
+        const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body: appendGrantReferences(body, grants), mentions, attachments: input.attachments ?? [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
+        discardDraftSecretLeases(null);
         setThreads((p) => [{ ...baseThread, participants, items: [post1] }, ...p]);
         showThread(id); setNewThreadModalOpen(false);
         return { threadId: id };
       }
       const idemKey = api.createIdempotencyKey();
-      const payload = buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent, attachments: input.attachments }, cur.identities);
-      const restoreGrants = submitDraftSecretLeases(null, payload.secretLeaseIds);
+      const payload = buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent, attachments: input.attachments }, cur.identities, grants);
+      const restoreGrants = submitDraftSecretLeases(null);
       try {
         const res = await api.apiCreateThread({
           ...payload,

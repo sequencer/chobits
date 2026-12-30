@@ -1528,7 +1528,9 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
 
     let mut sections = Vec::new();
     let read_only = is_snapshot_read_only(snap);
-    let secret_names: Vec<_> = claimed.secret_leases.keys().collect();
+    let secret_names: Vec<_> = claimed.secret_leases.keys()
+        .map(|name| format!("{name}@{}", claimed.conversation_address.site))
+        .collect();
     sections.push(format_thread_wake_context(
         base,
         claimed,
@@ -1630,7 +1632,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     }
 
     if snap.payload.text.contains("🔒$") || !secret_names.is_empty() {
-        sections.push("Use erza secret NAME for local thread grants or NAME@home-site for explicitly approved home grants. Never publish the value.".into());
+        sections.push("Use erza secret NAME@SITE with the exact issuing site shown. Never drop the site or substitute another grant. Bare NAME is local only. Never publish the value.".into());
     }
     if !secret_names.is_empty() {
         let mut s_lines = Vec::with_capacity(secret_names.len() + 2);
@@ -2390,7 +2392,7 @@ mod tests {
         let prompt = build_turn_prompt("", &claimed);
         assert!(!prompt.contains("private-grant-id"));
         assert!(prompt.contains("<secrets>"));
-        assert!(prompt.contains("- $GITEA_TOKEN (run: `erza secret GITEA_TOKEN`)"));
+        assert!(prompt.contains("- $GITEA_TOKEN@site-a (run: `erza secret GITEA_TOKEN@site-a`)"));
         assert!(!prompt.contains(&format!("chobits-secret://{tok}/GITEA_TOKEN")));
         assert!(!prompt.contains("/fed/v1/secret-leases/"));
         assert!(!prompt.contains("agent-secret-tok"));

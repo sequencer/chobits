@@ -173,6 +173,24 @@ function transformMdastChildren(
     if (!node) continue;
     if (node.type === 'definition') { nodes.splice(i--, 1); continue; }
 
+    // Restore grant references split by GFM email detection or by the math
+    // parser treating the dollars in two adjacent references as delimiters.
+    const prev = nodes[i - 1];
+    if (prev?.type === 'text' && prev.value?.endsWith('🔒') && node.type === 'inlineMath'
+        && /^[A-Za-z_][A-Za-z0-9_]*@[A-Za-z0-9_.-]+\s+🔒$/.test(node.value ?? '')) {
+      prev.value += `$${node.value}$`;
+      nodes.splice(i--, 1);
+      continue;
+    }
+    if (prev?.type === 'text' && prev.value?.endsWith('🔒$')) {
+      const label = node.type === 'link' ? flattenMdastText(node) : '';
+      if (node.type === 'text' || (node.url === `mailto:${label}` && /^[A-Za-z_][A-Za-z0-9_]*@[A-Za-z0-9_.-]+$/.test(label))) {
+        prev.value += node.value ?? label;
+        nodes.splice(i--, 1);
+        continue;
+      }
+    }
+
     if (CODE_OR_MATH_TYPES[node.type]) {
       const isMath = node.type === 'math' || node.type === 'inlineMath';
       const clean = (v: string) => stripAddressUuids(isMath && v.includes('\\~') ? v.replace(MATH_ESCAPED_TILDE_RE, '~') : v);

@@ -1,4 +1,5 @@
 import * as api from '../httpClient';
+import { discardDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import type { StudioApi } from '../studioContext';
 import type { ActionServices } from './services';
 
@@ -25,8 +26,8 @@ export function createShellActions({
     setTimelineFilter: setTimelineFilterState,
     setIdentityPopover: setIdentityPopoverState,
     setSiteConsoleOpen: setSiteConsoleOpenState,
-    openNewThreadModal(defaultProjectId) { setNewThreadDefaultProjectId(defaultProjectId ?? null); setNewThreadModalOpen(true); },
-    closeNewThreadModal() { setNewThreadModalOpen(false); },
+    openNewThreadModal(defaultProjectId) { discardDraftSecretLeases(null); setNewThreadDefaultProjectId(defaultProjectId ?? null); setNewThreadModalOpen(true); },
+    closeNewThreadModal() { discardDraftSecretLeases(null); setNewThreadModalOpen(false); },
     setNewProjectModalOpen: setNewProjectModalOpenState,
     refreshServiceReadiness,
     reportActionError: reportError,

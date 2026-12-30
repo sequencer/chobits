@@ -55,12 +55,14 @@ describe('httpClient v2 wire contracts', () => {
   });
 
   it('keeps array responses and normalizes threadless account approvals', async () => {
-    const replies = [[{ id: 'job' }], [{ id: 'secret' }], [{ leaseId: 'lease' }],
+    const replies = [[{ id: 'job' }], [{ id: 'secret' }], [{ leaseId: 'lease', siteId: 'home' }],
       [{ id: 'hold', thread: { home_site: 'site', thread_id: '_slot_borrow' } }]];
     globalThis.fetch = vi.fn(async () => Response.json(replies.shift()));
     expect(await fetchCronjobs()).toEqual([{ id: 'job' }]);
     expect(await fetchUserSecrets()).toEqual([{ id: 'secret' }]);
-    expect(await apiMintSecretLeases({ secretIds: ['secret'], ttl: '1h', maxUses: 1 })).toEqual([{ leaseId: 'lease' }]);
+    const mint: Parameters<typeof apiMintSecretLeases>[0] = { scope: 'thread', scopeVersion: 1, secretIds: ['secret'], ttl: '1h', maxUses: 1 };
+    expect(await apiMintSecretLeases(mint)).toEqual([{ leaseId: 'lease', siteId: 'home' }]);
+    expect(JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[2]![1]!.body))).toEqual(mint);
     expect(await apiListGateHolds()).toMatchObject([{ id: 'hold', accountBorrow: true, homeSite: 'site' }]);
   });
 
@@ -70,10 +72,10 @@ describe('httpClient v2 wire contracts', () => {
     globalThis.fetch = requests;
     expect(await fetchThreadSecretGrants('home/123')).toEqual([{ secretName: 'TOKEN' }]);
     expect(requests.mock.calls[0]![0]).toBe('/fed/v1/threads/home%2F123/secret-grants');
-    await apiSetSecretGrantSites('lease', ['new'], ['old']);
+    await apiSetSecretGrantSites('lease', ['new'], ['old'], 1);
     expect(requests.mock.calls[1]![0]).toBe('/fed/v1/me/secret-leases/lease/sites');
     expect(requests.mock.calls[1]![1].method).toBe('PUT');
-    expect(JSON.parse(requests.mock.calls[1]![1].body)).toEqual({ allowedSites: ['new'], expectedAllowedSites: ['old'] });
+    expect(JSON.parse(requests.mock.calls[1]![1].body)).toEqual({ allowedSites: ['new'], expectedAllowedSites: ['old'], expectedSecretVersion: 1 });
   });
 
   it('sends selected skip targets and Silent Note intent on post submissions', async () => {

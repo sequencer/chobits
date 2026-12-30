@@ -27,7 +27,14 @@ it('refreshes grant counts, distinguishes pending and active grants, and explain
   };
   vi.spyOn(api, 'openStudioEventStream').mockReturnValue(() => {});
   vi.spyOn(api, 'fetchUserSecrets').mockResolvedValue([secret]);
+  const update = vi.spyOn(api, 'apiUpdateUserSecret').mockResolvedValue(secret);
   vi.spyOn(api, 'fetchUserSecretAccesses').mockResolvedValue({
+    events: [{
+      id: 'audit-1', at: createdAt, kind: 'read', outcome: 'denied',
+      secretId: secret.id, secretName: secret.name, secretVersion: 1,
+      actorAddress: 'bot@home', ownerAddress: viewer, siteId: 'home',
+      turnInitiator: 'bob@home', steeringParticipants: ['eve@home'], allowedSites: [], previousAllowedSites: [],
+    }],
     secretId: secret.id, accesses: [], leases: [
       { ...grant, id: 'draft', status: 'pending' },
       { ...grant, id: 'active', status: 'active', postSeq: 3, grantedAt: createdAt },
@@ -52,6 +59,29 @@ it('refreshes grant counts, distinguishes pending and active grants, and explain
     expect(detail.textContent).toContain('Active');
     expect(detail.textContent).toContain('home/test #3');
     expect(detail.querySelectorAll('button')).toHaveLength(2);
+    expect(detail.textContent).toContain('Read denied');
+    expect(detail.textContent).toContain('Turn initiator');
+    expect(detail.textContent).toContain('bob@home');
+    expect(detail.textContent).toContain('Steering requested by');
+    expect(detail.textContent).toContain('eve@home');
+    const rotate = async (preserve: boolean) => {
+      await act(async () => container.querySelector<HTMLButtonElement>('.cb-secret-row-actions button')!.click());
+      const password = document.getElementById('secret-form-value')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(password, 'replacement');
+      await act(async () => { password.dispatchEvent(new Event('input', { bubbles: true })); });
+      expect(document.body.textContent).toContain('Rotate and revoke all grants');
+      expect(document.getElementById('preserve-draft')).toBeNull();
+      const keep = document.querySelector<HTMLInputElement>('#preserve-active')!;
+      expect(keep.checked).toBe(false);
+      if (preserve) await act(async () => keep.click());
+      const submit = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.startsWith('Rotate and'))!;
+      await act(async () => submit.click());
+      expect(update).toHaveBeenLastCalledWith('sec', expect.objectContaining({
+        value: 'replacement', preserveGrantIds: preserve ? ['active'] : [],
+      }));
+    };
+    await rotate(true);
+    await rotate(false);
     await act(async () => container.querySelector<HTMLButtonElement>('.cb-secret-row-actions button:last-child')!.click());
     expect(document.body.textContent).toContain('This site keeps the access audit log');
   } finally {

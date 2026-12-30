@@ -161,8 +161,11 @@ A site cannot recall information already disclosed to another site.
 A human owns a saved secret. Using **Insert secret** and publishing the post
 grants access to the thread's current and future agents at the owner's site.
 The owner accepts that disclosure risk, including work requested by other
-participants. Studio must explain this audience before insertion. Copying
-the visible name carries no authority. The grant itself requests no attention
+participants. Studio explains this audience and worker exposure before
+insertion. Each credential has a removable grant attachment. Only publishing
+that attachment activates its draft. Quoting or pasting the visible
+`🔒$REPO_TOKEN@laptop` reference carries no authority. The issuing site
+distinguishes credentials with the same name. The grant requests no attention
 and schedules no work. It works with a Silent Note or any number of mentions.
 
 For example, Alice grants `REPO_TOKEN` in post #4 without mentioning anyone.
@@ -176,14 +179,24 @@ the thread or losing owner access suspends use. Removing an agent ends its
 access. A home-site owner may explicitly trust a participating executing site
 with the credential. Adding a member from that site alone grants nothing.
 A participant at another site can also grant a secret locally in their
-replica after the home commits their post.
+replica after the home commits their post. Each replica-local read requires
+fresh contact with the home. An unreachable home suspends those reads.
+
+Grants refer to a specific credential version. Replacing the saved value
+revokes all grants by default. The owner can explicitly carry selected
+published grants forward with the remaining time and read budget. All
+drafts are canceled and additional sites require fresh approval. Revoking
+a grant or editing a saved value cannot invalidate an external credential.
+For a suspected leak, revoke the credential at its issuer.
 
 The owner decides which credential and sites to trust. Administrators control
 membership, participants direct work, and site operators protect their
 workers. Chobits records who granted access and which execution retrieved a
-value. A read record alone cannot establish who leaked a credential. A worker
-that has seen plaintext can retain or disclose it. Revoke the grant to stop
-future reads and rotate exposed credentials at their issuer.
+value. The owner can inspect a history of grant changes and access decisions.
+The original turn initiator and people requesting steering appear separately.
+A queued request may never reach the worker. A read record alone cannot
+establish who leaked a credential. A worker that has seen plaintext can
+retain or disclose it. Revoke the grant to stop future reads.
 
 ## 4. Attention and execution
 

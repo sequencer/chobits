@@ -2939,12 +2939,43 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
     let coder_addr = coder["address"].as_str().unwrap().to_owned();
 
+    // Old clients cannot grant a wider audience without explicitly selecting this scope.
+    for consent in [
+        json!({}),
+        json!({"scope": "thread"}),
+        json!({"scopeVersion": 1}),
+        json!({"scope": "agent", "scopeVersion": 1}),
+        json!({"scope": "thread", "scopeVersion": 2}),
+    ] {
+        let mut request = json!({
+            "secretIds": [gitea_id], "threadId": thread_id, "ttl": "1h", "maxUses": 5
+        });
+        request.as_object_mut().unwrap().extend(consent.as_object().unwrap().clone());
+        let response = http
+            .post(format!("{url}/fed/v1/me/secrets/leases"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(response.status().as_u16(), 400 | 422), "{consent}");
+    }
+    let minted_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secret_leases")
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(minted_count, 0);
+
     // Reject ISO `P1M` TTL.
     let bad_ttl = http
         .post(format!("{url}/fed/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "secretIds": [gitea_id], "ttl": "P1M", "maxUses": 1 }))
+        .json(&json!({
+            "scope": "thread", "scopeVersion": 1,
+            "secretIds": [gitea_id], "ttl": "P1M", "maxUses": 1
+        }))
         .send()
         .await
         .unwrap();
@@ -2956,6 +2987,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
+            "scope": "thread", "scopeVersion": 1,
             "secretIds": [gitea_id], "ttl": "1h", "maxUses": 1,
             "threadId": thread_id, "targetAgentAddress": coder_addr,
         }))
@@ -2970,6 +3002,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
+            "scope": "thread", "scopeVersion": 1,
             "secretIds": [gitea_id, npm_id],
             "ttl": "1mo1w1d1h30m",
             "maxUses": 2,
@@ -2985,10 +3018,11 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
     let leases = minted.as_array().unwrap();
     assert_eq!(leases.len(), 2);
+    assert!(leases.iter().all(|lease| lease["siteId"] == "secrets-site"));
     let gitea_lease_id = leases[0]["leaseId"].as_str().unwrap().to_owned();
     let npm_lease_id = leases[1]["leaseId"].as_str().unwrap().to_owned();
-    assert_eq!(leases[0]["uri"].as_str().unwrap(), "chobits-secret-ref://GITEA_TOKEN");
-    assert_eq!(leases[1]["uri"].as_str().unwrap(), "chobits-secret-ref://NPM_TOKEN");
+    assert_eq!(leases[0]["uri"].as_str().unwrap(), "chobits-secret-ref://GITEA_TOKEN@secrets-site");
+    assert_eq!(leases[1]["uri"].as_str().unwrap(), "chobits-secret-ref://NPM_TOKEN@secrets-site");
 
     // Raw chobits-secret:// capability URI in post body MUST be rejected (Finding 5).
     let raw_uri_err = engine
@@ -3011,7 +3045,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
             &alice,
             &thread_id,
             SubmitPostReq {
-                body: Some(format!("Hi @{coder_addr}, clone using 🔒$GITEA_TOKEN and 🔒$NPM_TOKEN.")),
+                body: Some(format!("Hi @{coder_addr}, clone using 🔒$GITEA_TOKEN@secrets-site and 🔒$NPM_TOKEN@secrets-site.")),
                 secret_lease_ids: vec![gitea_lease_id.clone(), npm_lease_id.clone()],
                 ..Default::default()
             },
@@ -3061,7 +3095,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
             .header("x-auth-subject", "sub-alice")
             .json(&json!({
                 "title": "Review Private Repo",
-                "prompt": "@reviewer@secrets-site review using 🔒$GITEA_TOKEN",
+                "prompt": "@reviewer@secrets-site review using 🔒$GITEA_TOKEN@secrets-site",
                 "spawnAgent": { "workerAddress": "codex@secrets-site", "name": "reviewer" },
                 "secretLeaseIds": [lease_id],
             }))
@@ -3072,7 +3106,10 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .post(format!("{url}/fed/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "secretIds": [gitea_id], "ttl": "1h", "maxUses": 1 }))
+        .json(&json!({
+            "scope": "thread", "scopeVersion": 1,
+            "secretIds": [gitea_id], "ttl": "1h", "maxUses": 1
+        }))
         .send()
         .await
         .unwrap()
@@ -3165,6 +3202,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
+            "scope": "thread", "scopeVersion": 1,
             "secretIds": [gitea_id],
             "ttl": "1h",
             "maxUses": 5,
@@ -3178,14 +3216,14 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .json()
         .await
         .unwrap();
-    assert_eq!(short_lease[0]["uri"].as_str().unwrap(), "chobits-secret-ref://GITEA_TOKEN");
+    assert_eq!(short_lease[0]["uri"].as_str().unwrap(), "chobits-secret-ref://GITEA_TOKEN@secrets-site");
     let short_id = short_lease[0]["leaseId"].as_str().unwrap();
     let grant = engine
         .submit_studio_post(
             &alice,
             &thread_id,
             SubmitPostReq {
-                body: Some("Use 🔒$GITEA_TOKEN again.".into()),
+                body: Some("Use 🔒$GITEA_TOKEN@secrets-site again.".into()),
                 secret_lease_ids: vec![short_id.into()],
                 ..Default::default()
             },
@@ -3243,20 +3281,132 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     }
 }
 
+async fn json_response(req: reqwest::RequestBuilder) -> Value {
+    req.send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn thread_secret_rotation_requires_selecting_grants_and_retains_owner_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(dir.path(), "rotation", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+    let alice = engine.ensure_human_user("idp", "alice", "alice", "Alice").await.unwrap();
+    let bob = engine.ensure_human_user("idp", "bob", "bob", "Bob").await.unwrap();
+    let http = reqwest::Client::new();
+    let owner = |req: reqwest::RequestBuilder| {
+        req.header("x-auth-issuer", "idp").header("x-auth-subject", "alice")
+    };
+    let base = format!("{url}/fed/v1/me/secrets");
+    let saved = json_response(owner(http.post(&base)).json(&json!({
+        "name": "DEPLOY_KEY", "value": "first-test-credential"
+    }))).await;
+    let id = saved["id"].as_str().unwrap();
+    let key_url = format!("{base}/{id}");
+    let detail = || owner(http.get(format!("{key_url}/accesses")));
+    let mint = || owner(http.post(format!("{base}/leases"))).json(&json!({
+        "secretIds": [id], "scope": "thread", "scopeVersion": 1, "ttl": "1h", "maxUses": 5
+    }));
+    let publish = |title: &str, lease: &Value| {
+        owner(http.post(format!("{url}/fed/v1/threads"))).json(&json!({
+            "title": title, "prompt": "Use 🔒$DEPLOY_KEY@rotation",
+            "secretLeaseIds": [lease["leaseId"]]
+        }))
+    };
+    let keep = json_response(mint()).await;
+    let drop = json_response(mint()).await;
+    let draft = json_response(mint()).await;
+    let primary = json_response(publish("Primary", &keep[0])).await;
+    let secondary = json_response(publish("Secondary", &drop[0])).await;
+    let keep_id = &keep[0]["leaseId"];
+    let drop_id = &drop[0]["leaseId"];
+    let draft_id = &draft[0]["leaseId"];
+    let grants = |thread: &Value| {
+        owner(http.get(format!("{url}/fed/v1/threads/{}/secret-grants", thread["id"].as_str().unwrap())))
+    };
+    let before = json_response(detail()).await;
+    let rotate = |preserve: Value| owner(http.patch(&key_url)).json(&json!({
+        "value": "second-test-credential", "preserveGrantIds": preserve
+    }));
+    // A draft cannot silently become authorized for the replacement value.
+    let invalid = rotate(json!([keep_id, draft_id])).send().await.unwrap();
+    assert!(invalid.status().is_client_error());
+    assert_eq!(json_response(detail()).await["events"], before["events"]);
+
+    json_response(rotate(json!([keep_id]))).await;
+    assert_eq!(json_response(grants(&primary)).await[0]["leaseId"], *keep_id);
+    assert_eq!(json_response(grants(&secondary)).await, json!([]));
+    assert!(publish("Old draft", &draft[0]).send().await.unwrap().status().is_client_error());
+    let after = json_response(detail()).await;
+    let events = after["events"].as_array().unwrap();
+    for previous in before["events"].as_array().unwrap() {
+        assert!(events.contains(previous), "rotation changed an earlier event");
+    }
+    for revoked in [drop_id, draft_id] {
+        assert!(events.iter().any(|e| e["kind"] == "revoked" && &e["leaseId"] == revoked));
+    }
+    assert!(events.iter().any(|e| e["kind"] == "version_changed"
+        && &e["leaseId"] == keep_id && e["secretVersion"] == 2));
+    assert!(events.iter().any(|e| e["kind"] == "rotated" && e["secretVersion"] == 2));
+
+    // The selected thread's next agent gets the new value. An ordinary value update
+    // drops even that grant immediately, including during this already-running turn.
+    let tid = primary["id"].as_str().unwrap();
+    let agent = engine.spawn_direct_agent(&alice, SpawnAgentDirectReq {
+        thread_id: tid.into(), harness: Some("codex".into()), name: Some("deployer".into()),
+        sandbox_mode: Some("workspace-write".into()), ..Default::default()
+    }).await.unwrap();
+    json_response(owner(http.post(format!("{url}/fed/v1/threads/{tid}/posts"))).json(&json!({
+        "body": format!("@{} deploy", agent["address"].as_str().unwrap())
+    }))).await;
+    let turn = engine.claim_turn(ClaimTurnRequest {
+        worker_id: "w-deploy".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: true,
+        lease_seconds: 60,
+        wait_ms: 0,
+    }).await.unwrap().unwrap();
+    let redeem = || http.get(format!("{url}/fed/v1/agent/secrets/DEPLOY_KEY@rotation"))
+        .bearer_auth(&turn.agent_token);
+    let read = redeem().send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(read.text().await.unwrap(), "second-test-credential");
+    let unsubmitted = json_response(mint()).await;
+    json_response(owner(http.patch(&key_url)).json(&json!({"value": "third-test-credential"}))).await;
+    assert_eq!(redeem().send().await.unwrap().status(), 403);
+    assert!(publish("Inactive draft", &unsubmitted[0]).send().await.unwrap().status().is_client_error());
+    assert_eq!(json_response(grants(&primary)).await, json!([]));
+    let rotated = json_response(detail()).await;
+    let history = rotated["events"].as_array().unwrap();
+    assert!(history.iter().any(|e| e["kind"] == "read" && e["outcome"] == "granted"
+        && e["secretVersion"] == 2 && &e["leaseId"] == keep_id));
+    assert!(history.iter().any(|e| e["kind"] == "revoked" && &e["leaseId"] == keep_id));
+    assert!(history.iter().any(|e| e["kind"] == "revoked" && e["leaseId"] == unsubmitted[0]["leaseId"]));
+
+    let deleted = owner(http.delete(&key_url)).send().await.unwrap();
+    assert!(deleted.status().is_success());
+    let archive = json_response(detail()).await;
+    let archived = archive["events"].as_array().unwrap();
+    assert_eq!(archived[0]["kind"], "deleted");
+    assert!(history.iter().all(|event| archived.contains(event)));
+    assert!(archived.iter().all(|event| event["ownerAddress"] == alice.address.as_canonical()));
+    assert!(!archive.to_string().contains("test-credential"));
+    let forbidden = engine.get_user_secret_access_detail(&bob, id).await.unwrap_err();
+    assert_eq!(forbidden.status_code(), 404);
+    for handle in handles {
+        handle.abort();
+    }
+}
+
 #[tokio::test]
 async fn thread_secret_grants_follow_the_thread_and_owner_access() {
     use chobits::federation::studio_store::CreateInvitationReq;
-
-    async fn json_response(req: reqwest::RequestBuilder) -> Value {
-        req.send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(dir.path(), "grants", |_| {}).await;
@@ -3305,7 +3455,10 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
     };
     let mint = |who: &str, id: &Value| {
         as_user(http.post(format!("{url}/fed/v1/me/secrets/leases")), who)
-            .json(&json!({"secretIds":[id], "threadId":tid, "ttl":"1h", "maxUses":8}))
+            .json(&json!({
+                "scope": "thread", "scopeVersion": 1,
+                "secretIds": [id], "threadId": tid, "ttl": "1h", "maxUses": 8
+            }))
     };
     let grants = |who: &str| as_user(http.get(format!("{thread_url}/secret-grants")), who);
     let post = |who: &str, body: &str, ids: Value| {
@@ -3452,6 +3605,16 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
     assert_eq!(redeem(&turn).send().await.unwrap().status(), 403);
     assert_eq!(json_response(grants("alice")).await, json!([]));
     assert_eq!(grants("bob").send().await.unwrap().status(), 403);
+
+    let denied = json_response(as_user(
+        http.get(format!("{url}/fed/v1/me/secrets/{}/accesses", secret["id"].as_str().unwrap())),
+        "bob",
+    )).await;
+    assert!(denied["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "read" && event["outcome"] == "denied"
+            && event["attemptId"] == turn.attempt_id.to_string()
+            && event["turnInitiator"] == alice.address.as_canonical()
+    }));
 
     // A suspended grant keeps its name until its owner explicitly retires it.
     engine.revoke_secret_lease(&bob, bob_id.as_str().unwrap()).await.unwrap();
@@ -6989,6 +7152,8 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
         .mint_secret_leases(
             &alice,
             chobits::federation::secrets::MintSecretLeasesReq {
+                scope: "thread".into(),
+                scope_version: 1,
                 secret_ids: vec![secret.id],
                 thread_id: Some(tid.clone()),
                 target_agent_address: None,
@@ -7034,6 +7199,18 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
         .error_for_status()
         .unwrap();
     assert_eq!(token.text().await.unwrap(), "super-secret-value");
+    let history = engine
+        .get_user_secret_access_detail(&alice, &leases[0].secret_id)
+        .await
+        .unwrap();
+    let events = serde_json::to_value(&history).unwrap();
+    let read = events["events"].as_array().unwrap().iter()
+        .find(|event| event["kind"] == "read" && event["outcome"] == "granted")
+        .expect("steered read recorded");
+    assert_eq!(read["turnId"], cg.turn_id.to_string());
+    assert_eq!(read["turnInitiator"], cg.input_snapshot.permission_auth.requester.as_canonical());
+    assert!(read["steeringParticipants"].as_array().unwrap().iter()
+        .any(|participant| *participant == bob.address.as_canonical()));
 
     // Ephemeral side query must not steer into an active ordinary turn.
     let eph_wid = Uuid::new_v4().hyphenated().to_string();

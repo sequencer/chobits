@@ -2942,6 +2942,7 @@ async fn thread_secret_grants(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SecretSites {
+    expected_secret_version: i64,
     allowed_sites: Vec<String>,
     #[serde(default)]
     expected_allowed_sites: Vec<String>,
@@ -2953,7 +2954,9 @@ async fn set_secret_sites(
     Path(id): Path<String>,
     Json(input): Json<SecretSites>,
 ) -> FedResult<StatusCode> {
-    engine.set_secret_sites(&actor, &id, input.allowed_sites, input.expected_allowed_sites).await?;
+    engine.set_secret_sites(
+        &actor, &id, input.allowed_sites, input.expected_allowed_sites, input.expected_secret_version,
+    ).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

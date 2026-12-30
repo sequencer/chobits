@@ -98,7 +98,7 @@ function ThreadSecrets({ thread }: ThreadInfoSidebarProps) {
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [approval, setApproval] = useState<{ id: string; site: string }>();
+  const [approval, setApproval] = useState<{ id: string; site: string; version: number }>();
   const refresh = () => setRevision((n) => n + 1);
   useEffect(() => {
     if (!connected) return;
@@ -117,11 +117,11 @@ function ThreadSecrets({ thread }: ThreadInfoSidebarProps) {
     return () => { current = false; };
   }, [connected, thread.id, thread.revision, thread.updatedAt, thread.status, secrets, revision]);
 
-  const update = async (id: string, sites?: { next: string[]; expected: string[] }) => {
+  const update = async (id: string, sites?: { next: string[]; expected: string[]; version: number }) => {
     setBusy(true);
     setApproval(undefined);
     try {
-      if (sites) await apiSetSecretGrantSites(id, sites.next, sites.expected);
+      if (sites) await apiSetSecretGrantSites(id, sites.next, sites.expected, sites.version);
       else {
         const result = await revokeSecretLease(id);
         if (result.error) throw new Error(result.error);
@@ -146,10 +146,10 @@ function ThreadSecrets({ thread }: ThreadInfoSidebarProps) {
       {!error && thread.status === 'open' && !grants?.length && (
         <p className="cb-wb-helper">{t(grants ? 'secretGrantsEmpty' : 'secretGrantsLoading')}</p>
       )}
-      {grants?.map(({ leaseId, secretName, ownerAddress, postSeq, siteId, allowedSites, eligibleSites = [], usedCount, maxUses, expiresAt }) => (
+      {grants?.map(({ leaseId, secretVersion, secretName, ownerAddress, postSeq, siteId, allowedSites, eligibleSites = [], usedCount, maxUses, expiresAt }) => (
         <section className="cb-thread-secret" key={`${siteId}/${ownerAddress}/${secretName}/${postSeq}`}>
           <div className="cb-wb-section-head">
-            <strong className="cb-wb-mono">${secretName}</strong>
+            <strong className="cb-wb-mono">${secretName}@{siteId} · v{secretVersion}</strong>
             {leaseId && (
               <Button kind="danger--ghost" size="sm" disabled={busy} aria-label={t('secretGrantRevokeLabel', { name: secretName })}
                 onClick={() => void update(leaseId)}>{t('secretGrantRevoke')}</Button>
@@ -163,19 +163,19 @@ function ThreadSecrets({ thread }: ThreadInfoSidebarProps) {
             <div className="cb-wb-row-wrap">
               {allowedSites.map((site) => (
                 <Button key={site} size="sm" kind="danger--ghost" disabled={busy}
-                  onClick={() => void update(leaseId, { next: allowedSites.filter((s) => s !== site), expected: allowedSites })}>{t('secretGrantUnshare', { site })}</Button>
+                  onClick={() => void update(leaseId, { next: allowedSites.filter((s) => s !== site), expected: allowedSites, version: secretVersion })}>{t('secretGrantUnshare', { site })}</Button>
               ))}
               {eligibleSites.filter((site) => thread.status === 'open' && !allowedSites.includes(site)).map((site) => (
-                approval?.id === leaseId && approval.site === site ? (
+                approval?.id === leaseId && approval.site === site && approval.version === secretVersion ? (
                   <div className="cb-wb-row-wrap" key={site}>
                     <p className="cb-wb-body" role="alert">{t('secretGrantWarn', { site, name: secretName })}</p>
                     <Button size="sm" kind="ghost" onClick={() => setApproval(undefined)}>{tc('cancel')}</Button>
                     <Button size="sm" kind="primary" disabled={busy}
-                      onClick={() => void update(leaseId, { next: [...allowedSites, site], expected: allowedSites })}>{t('secretGrantConfirm')}</Button>
+                      onClick={() => void update(leaseId, { next: [...allowedSites, site], expected: allowedSites, version: secretVersion })}>{t('secretGrantConfirm')}</Button>
                   </div>
                 ) : (
                   <Button key={site} size="sm" kind="ghost" disabled={busy}
-                    onClick={() => setApproval({ id: leaseId, site })}>{t('secretGrantAllow', { site })}</Button>
+                    onClick={() => setApproval({ id: leaseId, site, version: secretVersion })}>{t('secretGrantAllow', { site })}</Button>
                 )
               ))}
             </div>

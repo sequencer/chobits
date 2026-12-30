@@ -349,17 +349,19 @@ and omits it for a new thread. For example, a draft for five shared reads
 over one hour uses this request.
 
 ```json
-{"secretIds":["saved-id"],"threadId":"t1","ttl":"1h","maxUses":5}
+{"scope":"thread","scopeVersion":1,"secretIds":["saved-id"],"threadId":"t1","ttl":"1h","maxUses":5}
 ```
 
-Expiry starts at minting. The response contains draft IDs and safe names.
-Reject agent, wake and post restrictions. A draft confers no access. Studio
-uses the latest draft ID per name referenced outside code, preserves IDs on
-a failed submit when restoring the same draft, and sends IDs separately
-from the text. Never put a value or bearer token in a post.
+Require explicit thread scope version 1. Reject missing or unknown scope
+and agent, wake or post restrictions. Expiry starts at minting. The response
+includes the draft ID, safe name and issuer `siteId`. A draft confers no access.
+Studio holds removable attachments for each composer in memory and sends
+only attached IDs. Restore them on failure only for the same draft. Text,
+Markdown, copied references and quotes cannot attach grants. Studio appends
+issuer-qualified labels for readers. Never put a value or bearer token in a post.
 
 ```json
-{"body":"Use 🔒$REPO_TOKEN for this review.","secretLeaseIds":["draft-id"]}
+{"body":"Use 🔒$REPO_TOKEN@laptop for this review.","secretLeaseIds":["draft-id"]}
 ```
 
 The home commits its local grants with the post. Bind each draft once to the
@@ -367,21 +369,34 @@ canonical thread and record the author, sequence and grant time. Include
 the draft IDs in the idempotency comparison. A new grant of the same saved
 secret replaces the old grant and resets site approvals. Reject collisions
 with other active grants under the same case-insensitive name at the same
-site. A rename preserves existing grant names. A value rotation changes the
-value used on subsequent reads. On upgrade revoke old execution leases and
-drafts, preserving saved secrets and audit history.
+site. A rename preserves published names and cancels drafts. On upgrade
+revoke legacy execution leases and all drafts prepared before explicit
+scope consent. Preserve saved secrets, published thread grants and prior reads.
+
+Bind a grant to the saved secret version. `PATCH /fed/v1/me/secrets/{id}`
+with a new value advances the version and revokes all grants by default.
+An optional `preserveGrantIds` array explicitly selects published grants to
+carry forward. Require unique, unrevoked, unexpired, unexhausted grants of
+the owner's current version of this secret. Reject any invalid selection
+atomically. Keep the selected grants' expiry and usage, reset extra site
+approvals and revoke every other grant and draft. Preserve the previous
+version number in the audit history. Never serve a mismatched version.
 
 For a remote home, keep draft IDs at the owner's site and associate them with
 the pending operation. Activate only on a verified committed receipt with
 the post sequence. A rejection revokes the staged drafts. A draft revoked,
 expired or superseded in flight cannot block settlement or restore access.
-Require a confirmed, synchronized replica for use.
+A replica-local read requires a signed home sync for that read, with a
+10-second deadline including acquisition of the grant write lock. Deny
+reads on timeout, unresolved sync conflict, incomplete catch-up or unavailable home.
+Recheck the attempt, thread and membership inside the write transaction.
 
 | Operation | Behavior |
 |---|---|
 | `GET /fed/v1/threads/{thread_id}/secret-grants` | Thread readers see active local names, owner, source post, grant time, issuing and approved sites, expiry and usage. Only the owner sees the lease ID and eligible sites. |
 | `POST /fed/v1/me/secret-leases/{lease_id}/revoke` | Owner revokes a draft or grant and receives the updated metadata. |
-| `PUT /fed/v1/me/secret-leases/{lease_id}/sites` | Home grant owner replaces extra executing sites with `allowedSites`. Compare `expectedAllowedSites` (default empty) with current approvals and reject stale updates with 409. Return 204 on success. |
+| `PUT /fed/v1/me/secret-leases/{lease_id}/sites` | Home grant owner replaces extra executing sites with `allowedSites`. Compare required `expectedSecretVersion` and `expectedAllowedSites` (default empty) with the current version and approvals and reject stale updates with 409. Return 204 on success. |
+| `GET /fed/v1/me/secrets/{id}/accesses` | Owner-only grant metadata, successful accesses and latest 200 audit events, newest first. Events remain accessible by ID after deletion. |
 | `GET /fed/v1/agent/secrets/{name}` | Authenticate the current agent attempt and return plaintext with `Cache-Control: no-store` only on success. |
 | `POST /fed/v1/peer/threads/secret` | Live redemption of an explicitly approved home grant by a participating executing site. |
 
@@ -393,6 +408,16 @@ site, agent, turn, attempt and available requester attribution. Never use
 the requester or the granting post as an execution restriction. Keep grant
 metadata available to the owner in Settings. Avoid recording arbitrary
 lookup strings or secret values.
+
+Append lifecycle events in the same transaction as creation, drafting,
+activation, changes to site approvals, reads, denials, rotation, carryover,
+revocation and deletion. Preserve the actor, owner, version, grant and
+thread context where known. Report the wake requester as `turnInitiator`
+and distinct steering requesters for this attempt as `steeringParticipants`.
+These include queued requests. The executing site attests remote steering
+participants in its signed operation. The home filters them against thread
+membership. Do not infer causation. Unmatched lookups remain site-local
+audit records without attribution to a saved credential.
 
 Unqualified names stay local. For `NAME@home`, the executing site verifies
 the attempt and sends a signed `secret_redeem` operation directly over pinned
@@ -2173,6 +2198,14 @@ cases both locally and across a peer link.
   Revoke a key before first use and verify an unrelated turn can still run.
   Restore access and retry without creating another turn. Verify a peer
   receives no repository credential.
+- Reject the old mint payload and unknown scope versions. Remove a grant
+  attachment and quote a post with its name. Verify no grant ID is sent.
+  Verify that a late mint response cannot attach after discard or logout.
+- Replace a credential with two published grants and a draft. Verify the
+  default revocation and selective carryover, unchanged budget, cleared site
+  approvals, stale approval rejection and rollback on invalid selection.
+  Check actor, initiator, steering requests and denials in the owner audit
+  before and after deleting the credential.
 - Insert the same secret in a reply and a new thread. Submit the opening
   post first. Verify distinct lease IDs, reject reuse of either ID in the
   other thread and confirm exhausting one leaves the other usable.
@@ -2183,7 +2216,10 @@ cases both locally and across a peer link.
 - Verify a peer cannot read a home secret until explicit approval. Verify
   mTLS identity checks, replay rejection, stale approval conflicts and
   immediate removal. Grant locally on a replica and verify the signed home
-  receipt activates access only at the issuer.
+  receipt activates access only at the issuer. Disconnect the home during an
+  active turn. Verify the next replica-local read fails without spending a use.
+  Reconnect and issue two concurrent reads from the same attempt. Check that
+  each obtains a fresh confirmation and consumes one use.
 - Start two sites with peering configured and verify neither initiates pairing.
   Run `peer pair`, deny self-approval, reject from the receiving site and check
   the initiator exits with failure. Repeat with approval and check both pins.

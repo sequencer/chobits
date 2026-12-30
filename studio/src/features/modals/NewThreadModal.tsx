@@ -4,7 +4,8 @@ import { Button, ComposedModal, DismissibleTag, InlineNotification, ModalBody, M
 import { Attachment as AttachmentIcon } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
-import { SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
+import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
+import { useDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { useI18n, useSliceT } from '../../i18n';
 import { DropdownField } from '../../components/DropdownField';
@@ -62,6 +63,8 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const [draftError, setDraftError] = useState<string | null>(null);
 
   const [attachedCopies, setAttachedCopies] = useState<Attachment[]>([]);
+  const grants = useDraftSecretGrants(null);
+  const hasContent = Boolean(prompt.trim() || grants.length || attachedCopies.length);
   const [attachingCopy, setAttachingCopy] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
@@ -153,18 +156,18 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const requestExit = useCallback((): boolean => {
     if (submitting || draftActionBusy) return false;
     mentionWizard.closeReset(); slashWizard.closeReset();
-    if (prompt.trim().length > 0) { setDraftError(null); setDraftConfirmOpen(true); return false; }
+    if (hasContent) { setDraftError(null); setDraftConfirmOpen(true); return false; }
     if (!savedDraft?.id) {
       actions.closeNewThreadModal();
       return true;
     }
     void deleteEmptySavedDraftAndClose(savedDraft.id);
     return false;
-  }, [actions, deleteEmptySavedDraftAndClose, draftActionBusy, mentionWizard, prompt, savedDraft, slashWizard, submitting]);
+  }, [actions, deleteEmptySavedDraftAndClose, draftActionBusy, hasContent, mentionWizard, savedDraft, slashWizard, submitting]);
 
   const handleSelectAttachCopies = async (files: readonly File[] | FileList | null) => {
     const list = files ? Array.from(files) : [];
-    if (!list.length || attachingCopy) return;
+    if (!list.length || attachingCopy || submitting) return;
     setAttachError(null);
     setFailedAttachFiles([]);
     setAttachingCopy(true);
@@ -222,7 +225,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || submitting || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
+    if (!hasContent || submitting || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     setSubmitting(true);
     setSubmitError(null);
@@ -316,7 +319,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
           >
             <GhostMirrorOverlay text={prompt} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix} onAccept={ghostCompletion.acceptSuggestion} mirrorRef={ghostCompletion.mirrorRef} className="cb-nt-ghost-mirror" testId="new-thread-ghost" />
             <textarea
-              id="new-thread-prompt-input" ref={promptRef} className="cb-nt-borderless-textarea"
+              id="new-thread-prompt-input" ref={promptRef} className="cb-nt-borderless-textarea" disabled={submitting}
               aria-label={t('newThreadInitialPrompt')} placeholder={t('newThreadPromptPlaceholder')} value={prompt}
               onSelect={ghostCompletion.handleSelect} onFocus={ghostCompletion.handleFocus} onBlur={ghostCompletion.handleBlur}
               onCompositionStart={ghostCompletion.handleCompositionStart} onCompositionEnd={ghostCompletion.handleCompositionEnd} onScroll={ghostCompletion.handleScroll}
@@ -333,6 +336,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
           </div>
 
           <div className="cb-nt-file-section">
+            <DraftSecretGrants threadId={null} grants={grants} />
             <input
               ref={copyFileInputRef}
               type="file"
@@ -347,7 +351,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                 kind="ghost"
                 size="sm"
                 renderIcon={AttachmentIcon}
-                disabled={attachingCopy}
+                disabled={attachingCopy || submitting}
                 data-testid="new-thread-attach-copy-btn"
                 onClick={() => copyFileInputRef.current?.click()}
               >
@@ -413,7 +417,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               .map((b): [string, string] => [b, b]), [':empty', git('empty')]]} />}
           <div className="cb-nt-actions-bar">
             <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy || submitting || draftActionBusy} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
-            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!prompt.trim() || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
+            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!hasContent || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
               {t('newThreadCreateBtn')}
             </Button>
           </div>
@@ -443,6 +447,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               />
             )}
             <p>{t('newThreadDraftConfirmBody')}</p>
+            {grants.length > 0 && <p>{t('slashDraftWarning')}</p>}
           </div>
         </ModalBody>
         <ModalFooter>

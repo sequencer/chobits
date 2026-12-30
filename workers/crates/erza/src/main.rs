@@ -57,7 +57,7 @@ enum Command {
     },
     /// Print a granted thread secret. Never echo its value into the thread.
     Secret {
-        /// Use NAME for this site or NAME@home for an explicitly approved home grant.
+        /// Use NAME@SITE as shown on the grant. Bare NAME always selects this site.
         #[arg(value_name = "NAME")]
         name: String,
     },

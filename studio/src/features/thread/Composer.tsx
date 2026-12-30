@@ -20,7 +20,8 @@ import { computeWakePlan, extractMentions, isAgentReadyToMention } from '../../a
 import { Avatar } from '../../components/Avatar';
 import { focusNoScroll, useIsomorphicLayoutEffect } from '../../components/completionPopup';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
-import { SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
+import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
+import { useDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { formatSize } from '../../files/paths';
 import { useI18n, useSliceT } from '../../i18n/index';
@@ -94,6 +95,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const [silentMode, setSilentMode] = useState(false);
 
   const isChainMode = threadFocusSeq !== null;
+  const grants = useDraftSecretGrants(thread.id);
   const setDraft = useCallback((text: string) => actions.setComposerDraft(thread.id, text), [actions, thread.id]);
 
   const mentionWizardRef = useRef<{ closeReset: () => void } | null>(null);
@@ -379,7 +381,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     }
   };
 
-  const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0 && crossThreadMentionAgents.length === 0;
+  const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0 || grants.length > 0) && blockedMentionAgents.length === 0 && crossThreadMentionAgents.length === 0;
 
   const handleSubmit = async (forceSilent = false) => {
     if (!canSubmit || submitting || uploadingFiles || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
@@ -543,6 +545,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
               >
                 <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="reply-completion" />
                 <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="reply-slash" />
+                <DraftSecretGrants threadId={thread.id} grants={grants} />
 
                 {attachments.length > 0 && (
                   <div className="cb-composer-atts">

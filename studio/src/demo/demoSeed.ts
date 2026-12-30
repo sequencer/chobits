@@ -10,7 +10,7 @@ import {
 } from '../__tests__/fixtures';
 import type {
   ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
-  Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretLease, SiteInfo, StudioTeam, Thread,
+  Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretAuditEvent, SecretLease, SiteInfo, StudioTeam, Thread,
   ThreadInvitation, ThreadPlan, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
   WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
@@ -33,6 +33,7 @@ export interface DemoWorldState {
   cronjobs: Cronjob[];
   cronjobRunsByJob: Record<string, CronjobRun[]>;
   secrets?: UserSecret[];
+  secretEventsBySecret?: Record<string, SecretAuditEvent[]>;
   secretLeasesBySecret?: Record<string, SecretLease[]>;
   secretAccessesBySecret?: Record<string, SecretAccessLog[]>;
   projects: Project[];

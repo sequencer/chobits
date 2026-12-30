@@ -600,7 +600,9 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
     let read_only = is_snapshot_read_only(snap);
 
     let all_attachments = unique_attachments(snap);
-    let secrets: Vec<_> = claimed.secret_leases.keys().cloned().collect();
+    let secrets: Vec<_> = claimed.secret_leases.keys()
+        .filter_map(|name| address_site(&claimed.conversation_address).map(|site| format!("{name}@{site}")))
+        .collect();
 
     // 1. <context> header
     sections.push(format_thread_wake_context_with_dir(
@@ -642,7 +644,7 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
     }
 
     if snap.payload.text.contains("🔒$") || !secrets.is_empty() {
-        sections.push("Use erza secret NAME for local thread grants or NAME@home-site for explicitly approved home grants. Never publish the value.".into());
+        sections.push("Use erza secret NAME@SITE with the exact issuing site shown. Never drop the site or substitute another grant. Bare NAME is local only. Never publish the value.".into());
     }
     // 4. <secrets>
     if !secrets.is_empty() {
@@ -1223,7 +1225,7 @@ mod tests {
         claimed.secret_leases.insert("GITEA_TOKEN".into(), "private-grant-id".into());
         let prompt = build_turn_prompt("", &claimed);
         assert!(!prompt.contains("private-grant-id"));
-        assert!(prompt.contains("- $GITEA_TOKEN (run: `erza secret GITEA_TOKEN`)"));
+        assert!(prompt.contains("- $GITEA_TOKEN@laptop (run: `erza secret GITEA_TOKEN@laptop`)"));
     }
 
     #[test]

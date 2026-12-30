@@ -22,8 +22,8 @@ import { UserSettingsPage } from '../settings/UserSettingsPage';
 import type { ThreadAccessInfo } from '../../types/models';
 import {
   clearMintedSecretLeases,
-  collectSecretLeaseIdsForText,
-  recordMintedSecretLeases,
+  getDraftSecretGrants,
+  beginDraftSecretMint,
 } from '../../lib/secretLeaseTokens';
 import {
   INITIAL_IDENTITIES,
@@ -454,11 +454,12 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       );
     }
 
-    recordMintedSecretLeases('thread-a', [{
+    beginDraftSecretMint('thread-a')([{
+      siteId: 'laptop',
       leaseId: 'lease-1',
       secretId: 'sec-1',
       secretName: 'API_KEY',
-      uri: 'chobits-secret-ref://API_KEY',
+      uri: 'chobits-secret-ref://API_KEY@laptop',
       ttlSpec: '10m',
       maxUses: 1,
       expiresAt: '2099-01-01T00:00:00Z',
@@ -480,7 +481,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     await act(async () => {
       (container.querySelector('[data-testid="switch-account"]') as HTMLButtonElement).click();
     });
-    expect(collectSecretLeaseIdsForText('thread-a', 'use 🔒$API_KEY')).toEqual([]);
+    expect(getDraftSecretGrants('thread-a')).toEqual([]);
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
 
     await act(async () => {
@@ -508,11 +509,12 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     await flushAsync();
 
-    recordMintedSecretLeases('thread-a', [{
+    beginDraftSecretMint('thread-a')([{
+      siteId: 'laptop',
       leaseId: 'lease-2',
       secretId: 'sec-2',
       secretName: 'GIT_PAT',
-      uri: 'chobits-secret-ref://GIT_PAT',
+      uri: 'chobits-secret-ref://GIT_PAT@laptop',
       ttlSpec: '10m',
       maxUses: 1,
       expiresAt: '2099-01-01T00:00:00Z',
@@ -524,7 +526,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     await flushAsync();
 
-    expect(collectSecretLeaseIdsForText('thread-a', 'use 🔒$GIT_PAT')).toEqual([]);
+    expect(getDraftSecretGrants('thread-a')).toEqual([]);
     expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
   });
 

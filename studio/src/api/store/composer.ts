@@ -3,7 +3,7 @@ import { updateThreadActivity } from '../../lib/threadActivity';
 import { formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
-import { submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
+import { appendGrantReferences, cancelDraftSecretRetry, getDraftSecretGrants, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
@@ -33,10 +33,12 @@ export function createComposerActions({
   return {
     setComposerDraft(threadId, draft) {
       // The editor normalizes committed text. Preserve IME preedit text verbatim.
+      if (draft !== (readDraft(threadId) ?? '')) cancelDraftSecretRetry(threadId);
       updateDrafts((prev) => (prev[threadId] === draft ? prev : { ...prev, [threadId]: draft }));
     },
     insertTextIntoComposer(threadId, snippet) {
       if (!snippet) return;
+      cancelDraftSecretRetry(threadId);
       updateDrafts((prev) => {
         const cur = prev[threadId] ?? '';
         const clean = prettifyComposerText(snippet);
@@ -45,6 +47,7 @@ export function createComposerActions({
       });
     },
     addComposerAttachment(threadId, attachment) {
+      cancelDraftSecretRetry(threadId);
       setComposerAttachmentsByThread((prev) => {
         const existing = prev[threadId] ?? [];
         return existing.some((a) => a.uri === attachment.uri) ? prev : { ...prev, [threadId]: [...existing, attachment] };
@@ -54,6 +57,7 @@ export function createComposerActions({
       setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? []).filter((a) => a.uri !== uri) }));
     },
     setReplyTarget(threadId, target) {
+      if (target) cancelDraftSecretRetry(threadId);
       const normalized = target ? { ...target, pingAuthor: target.pingAuthor ?? target.author !== read().viewer } : null;
       setReplyTargetByThread((prev) => ({ ...prev, [threadId]: normalized }));
       if (normalized) setComposerQuotesByThread((prev) => ((prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev));
@@ -61,6 +65,7 @@ export function createComposerActions({
     addComposerQuote(threadId, item, inlineFormattedBlock) {
       const cleanExcerpt = item.excerpt.trim();
       if (!cleanExcerpt) return;
+      cancelDraftSecretRetry(threadId);
       const mode = read().composerQuoteModeByThread[threadId] ?? 'stacked';
       setReplyTargetByThread((p) => (p[threadId] ? { ...p, [threadId]: null } : p));
       const id = `q-${item.seq}-${shortHex(4)}`;
@@ -99,7 +104,8 @@ export function createComposerActions({
       const quoteMode = cur.composerQuoteModeByThread[threadId] ?? 'stacked';
       const draftInput = isDirect ? override.body!.trim() : (readDraft(threadId) ?? '').trim();
       const attachments = isDirect ? (override.attachments ?? []) : (cur.composerAttachmentsByThread[threadId] ?? []);
-      if (!draftInput && pendingQuotes.length === 0 && attachments.length === 0) return { ok: false };
+      const grants = isDirect ? [] : getDraftSecretGrants(threadId);
+      if (!draftInput && !pendingQuotes.length && !attachments.length && !grants.length) return { ok: false };
 
       const currentLoc = loc();
       const replyTarget = isDirect ? null : (cur.replyTargetByThread[threadId] ?? null);
@@ -128,15 +134,12 @@ export function createComposerActions({
         ...Object.entries(effectiveSkipped).filter(([, s]) => s).map(([a]) => a),
       ]));
 
-      const basePayload = buildCreatePostWirePayloadHelper(
-        isDirect ? undefined : threadId,
+      const payload = buildCreatePostWirePayloadHelper(
         { body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll, ...(forceSilent ? { silent: true } : {}) },
-        cur.identities,
+        cur.identities, grants,
       );
-      const payload = override?.secretLeaseIds?.length
-        ? { ...basePayload, secretLeaseIds: override.secretLeaseIds }
-        : basePayload;
-      const restoreGrants = isDirect ? undefined : submitDraftSecretLeases(threadId, payload.secretLeaseIds);
+      rawDraft = appendGrantReferences(rawDraft, grants);
+      const restoreGrants = isDirect ? undefined : submitDraftSecretLeases(threadId);
 
       // Capture unsent composer state so recoverable failures (409 stage_expired,
       // 503 babylon_unavailable / aigis_unavailable) never silently drop drafts.

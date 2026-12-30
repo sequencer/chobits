@@ -84,7 +84,7 @@ afterEach(async () => {
 
 it('shows thread grants and requires confirmation before trusting a remote execution site', async () => {
   const grant = {
-    ownerAddress: viewer, siteId: 'laptop', homeSite: 'laptop', leaseId: 'g1', secretName: 'REPO_TOKEN',
+    ownerAddress: viewer, siteId: 'laptop', homeSite: 'laptop', leaseId: 'g1', secretVersion: 1, secretName: 'REPO_TOKEN',
     postSeq: 17, maxUses: 5, usedCount: 2, expiresAt: '2099-01-01T00:00:00Z', allowedSites: [] as string[], eligibleSites: ['other'],
   };
   const peerGrant = { ...grant, leaseId: undefined, eligibleSites: undefined, ownerAddress: 'bob@laptop', secretName: 'OTHER_TOKEN' };
@@ -104,10 +104,10 @@ it('shows thread grants and requires confirmation before trusting a remote execu
   expect(container.textContent).toContain('Revoking access cannot recall copies');
   expect(sites).not.toHaveBeenCalled();
   await click('Allow access');
-  expect(sites).toHaveBeenCalledWith('g1', ['other'], []);
+  expect(sites).toHaveBeenCalledWith('g1', ['other'], [], 1);
   expect(container.textContent).toContain('erza secret REPO_TOKEN@laptop');
   await click('Remove other');
-  expect(sites).toHaveBeenLastCalledWith('g1', [], ['other']);
+  expect(sites).toHaveBeenLastCalledWith('g1', [], ['other'], 1);
   await click('Revoke');
   expect(revoke).toHaveBeenCalledWith('g1');
   expect(container.textContent).not.toContain('REPO_TOKEN');

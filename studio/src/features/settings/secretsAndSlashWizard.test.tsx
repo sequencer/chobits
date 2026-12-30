@@ -24,9 +24,10 @@ import { I18nProvider } from '../../i18n';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import {
   clearMintedSecretLeases,
-  collectSecretLeaseIdsForText,
+  getDraftSecretGrants,
+  removeDraftSecretGrant,
   discardDraftSecretLeases,
-  recordMintedSecretLeases,
+  beginDraftSecretMint,
   submitDraftSecretLeases,
 } from '../../lib/secretLeaseTokens';
 import { buildStudioUrl, parseStudioLocation } from '../../lib/studioRouter';
@@ -50,77 +51,76 @@ function SettingsSectionHarness({ section }: { section: SettingsSection }) {
 
 describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pill Badge', () => {
   const lease = (leaseId: string, secretName = 'GITEA_TOKEN') => ({
-    leaseId, secretId: `id-${secretName}`, secretName, uri: `chobits-secret-ref://${secretName}`,
+    leaseId, siteId: 'home', secretId: `id-${secretName}`, secretName, uri: `chobits-secret-ref://${secretName}@home`,
     ttlSpec: '1h', maxUses: 2, expiresAt: '2099-01-01T00:00:00Z',
   });
 
-  it('uses one lease per name and ignores removed placeholders and Markdown code', () => {
-    recordMintedSecretLeases('a', [lease('old'), lease('npm', 'NPM_TOKEN'), lease('removed', 'OTHER')]);
-    recordMintedSecretLeases('a', [lease('new')]);
-    const input = [
-      'Ignore `🔒$NPM_TOKEN` and:',
-      '```bash',
-      'echo 🔒$NPM_TOKEN',
-      '```',
-      'Clone with 🔒$GITEA_TOKEN, reuse 🔒$GITEA_TOKEN and publish with 🔒$NPM_TOKEN.',
-    ].join('\n');
-    expect(collectSecretLeaseIdsForText('a', input)).toEqual(['new', 'npm']);
-    submitDraftSecretLeases('a', ['new', 'npm']);
-    expect(collectSecretLeaseIdsForText('a', '🔒$GITEA_TOKEN 🔒$OTHER')).toEqual([]);
-  });
+  const post = (key: string, body: string) => buildCreatePostWirePayloadHelper(
+    { body, inReplyTo: 1, attachments: [], skippedTargets: [] }, INITIAL_IDENTITIES, getDraftSecretGrants(key),
+  );
 
-  it('keeps pending leases separate when the same secret is submitted out of order', () => {
+  it('uses only attached grants, never names pasted, quoted or left in text after removal', () => {
     clearMintedSecretLeases();
-    recordMintedSecretLeases('a', [lease('lease-a')]);
-    recordMintedSecretLeases(null, [lease('opening')]);
-    recordMintedSecretLeases('b', [lease('lease-b')]);
-    const body = 'Clone with 🔒$GITEA_TOKEN';
-    const post = (threadId: string) => buildCreatePostWirePayloadHelper(
-      threadId, { body, inReplyTo: 1, attachments: [], skippedTargets: [] }, INITIAL_IDENTITIES,
-    );
-
-    expect(post('c').secretLeaseIds).toBeUndefined();
-    expect(post('b')).toMatchObject({ body, secretLeaseIds: ['lease-b'] });
-    submitDraftSecretLeases('b', ['lease-b']);
-    const opening = buildCreateThreadWirePayloadHelper(
-      { title: 'Repo setup', prompt: body, projectId: null, summaryAgent: null }, INITIAL_IDENTITIES,
-    );
-    expect(opening).toMatchObject({ prompt: body, secretLeaseIds: ['opening'] });
-    submitDraftSecretLeases(null, opening.secretLeaseIds);
-    expect(post('a')).toMatchObject({ body, secretLeaseIds: ['lease-a'] });
-    submitDraftSecretLeases('a', ['lease-a']);
-    expect(post('a').secretLeaseIds).toBeUndefined();
-    expect(collectSecretLeaseIdsForText(null, body)).toEqual([]);
+    beginDraftSecretMint('a')([lease('old'), lease('removed', 'OTHER')]);
+    beginDraftSecretMint('a')([lease('new')]);
+    removeDraftSecretGrant('a', 'removed');
+    const body = '> 🔒$OTHER@home\n\nCopy 🔒$OTHER, `🔒$OTHER`';
+    expect(post('a', body)).toMatchObject({ body: body + '\n\n🔒$GITEA_TOKEN@home', secretLeaseIds: ['new'] });
+    removeDraftSecretGrant('a', 'new');
+    expect(post('a', body + ' 🔒$GITEA_TOKEN@home').secretLeaseIds).toBeUndefined();
   });
 
-  it('restores only submitted opening grants and never overrides a new draft or logout', () => {
-    recordMintedSecretLeases(null, [lease('a'), lease('b', 'OTHER')]);
-    const retry = submitDraftSecretLeases(null, ['a']);
+  it('keeps opening and reply grants independent and allows a post with just a grant', () => {
+    clearMintedSecretLeases();
+    beginDraftSecretMint('a')([lease('reply')]);
+    beginDraftSecretMint(null)([lease('opening')]);
+    expect(post('b', '🔒$GITEA_TOKEN@home').secretLeaseIds).toBeUndefined();
+    const opening = buildCreateThreadWirePayloadHelper(
+      { title: 'Repo setup', prompt: '', projectId: null, summaryAgent: null }, INITIAL_IDENTITIES, getDraftSecretGrants(null),
+    );
+    expect(opening).toMatchObject({ prompt: '🔒$GITEA_TOKEN@home', secretLeaseIds: ['opening'] });
+    submitDraftSecretLeases(null);
+    expect(post('a', '')).toMatchObject({ body: '🔒$GITEA_TOKEN@home', secretLeaseIds: ['reply'] });
+    submitDraftSecretLeases('a');
+    expect(getDraftSecretGrants('a')).toEqual([]);
+    expect(getDraftSecretGrants(null)).toEqual([]);
+  });
+
+  it('restores the same opening grant for retries and drops stale results after draft changes or logout', () => {
+    beginDraftSecretMint(null)([lease('a')]);
+    const retry = submitDraftSecretLeases(null);
     retry?.();
-    const text = '🔒$GITEA_TOKEN 🔒$OTHER';
-    expect(collectSecretLeaseIdsForText(null, text)).toEqual(['a']);
-    const old = submitDraftSecretLeases(null, ['a']);
-    recordMintedSecretLeases(null, [lease('new')]);
+    expect(getDraftSecretGrants(null)).toEqual([lease('a')]);
+    const old = submitDraftSecretLeases(null);
+    beginDraftSecretMint(null)([lease('new')]);
     old?.();
-    expect(collectSecretLeaseIdsForText(null, text)).toEqual(['new']);
-    const late = submitDraftSecretLeases(null, ['new']);
+    expect(getDraftSecretGrants(null)).toEqual([lease('new')]);
+    const late = submitDraftSecretLeases(null);
+    const mint = beginDraftSecretMint('a');
     clearMintedSecretLeases();
     late?.();
-    expect(collectSecretLeaseIdsForText(null, text)).toEqual([]);
+    expect(mint([lease('late')])).toBe(false);
+    expect(getDraftSecretGrants(null)).toEqual([]);
+    expect(getDraftSecretGrants('a')).toEqual([]);
   });
 
-  it('discards a new thread draft without losing the open thread’s pending lease', () => {
-    recordMintedSecretLeases('a', [lease('lease-a')]);
-    recordMintedSecretLeases(null, [lease('discarded')]);
+  it('discards only the new thread and ignores late mint results for that draft', () => {
+    beginDraftSecretMint('a')([lease('reply')]);
+    beginDraftSecretMint(null)([lease('opening')]);
+    const mint = beginDraftSecretMint(null);
     discardDraftSecretLeases(null);
-    expect(collectSecretLeaseIdsForText(null, '🔒$GITEA_TOKEN')).toEqual([]);
-    expect(collectSecretLeaseIdsForText('a', '🔒$GITEA_TOKEN')).toEqual(['lease-a']);
+    expect(mint([lease('discarded')])).toBe(false);
+    expect(getDraftSecretGrants(null)).toEqual([]);
+    expect(getDraftSecretGrants('a')).toEqual([lease('reply')]);
+    clearMintedSecretLeases();
   });
 
   it('renders chobits-secret:// capability URIs as Carbon lock pill badges without leaking raw tokens in MarkdownBody and GfmMarkdown', () => {
     const token = 'SecretLeaseToken_0123456789abcdef';
     const md = [
       `Clone with chobits-secret://${token}/GITEA_TOKEN.`,
+      'Use 🔒$TOKEN@build.example.',
+      '🔒$A@site 🔒$B@build.example',
       `Keep inline \`chobits-secret://${token}/RAW_CODE\` untouched.`,
     ].join('\n\n');
 
@@ -147,6 +147,13 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     expect(wikiHtml).toContain('cb-secret-lease-pill');
     expect(wikiHtml).toContain('$GITEA_TOKEN');
     expect(wikiHtml).not.toContain(`href="chobits-secret://${token}/GITEA_TOKEN"`);
+    for (const html of [bodyHtml, wikiHtml]) {
+      expect(html).toContain('data-secret-name="TOKEN"');
+      expect(html).toContain('$TOKEN@build.example');
+      expect(html).toContain('data-secret-name="A"');
+      expect(html).toContain('data-secret-name="B"');
+      expect(html).not.toContain('mailto:');
+    }
   });
 
   it('round-trips /settings/secrets route and renders UserSettingsPage Secrets tab on IBM 2x Grid', () => {
@@ -383,18 +390,20 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     expect(created.name).toBe('GITEA_TOKEN');
 
     const leaseRes = await server.handleRequest('POST', '/fed/v1/me/secrets/leases', {
+      scope: 'thread', scopeVersion: 1,
       secretIds: [created.id],
       ttl: '1mo1w1d1h30m',
       maxUses: 2,
     });
     expect(leaseRes.status).toBe(201);
-    const leases = leaseRes.body as Array<{ leaseId: string; uri: string }>;
+    const leases = leaseRes.body as Array<{ leaseId: string; uri: string; siteId: string }>;
     expect(leases).toHaveLength(1);
-    expect(leases[0]!.uri).toBe('chobits-secret-ref://GITEA_TOKEN');
+    expect(leases[0]!.uri).toBe(`chobits-secret-ref://GITEA_TOKEN@${leases[0]!.siteId}`);
+    expect(leases[0]!.siteId).toBeTruthy();
     const detail = () => server.handleRequest('GET', `/fed/v1/me/secrets/${created.id}/accesses`);
     expect((await detail()).body).toMatchObject({ leases: [{ status: 'pending' }] });
     const thread = await server.handleRequest('POST', '/fed/v1/threads', {
-      title: 'No mentions', prompt: 'Use 🔒$GITEA_TOKEN', secretLeaseIds: [leases[0]!.leaseId],
+      title: 'No mentions', prompt: `Use 🔒$GITEA_TOKEN@${leases[0]!.siteId}`, secretLeaseIds: [leases[0]!.leaseId],
     });
     const list = () => server.handleRequest('GET', `/fed/v1/threads/${(thread.body as { thread: { id: string } }).thread.id}/secret-grants`);
     expect((await list()).body).toMatchObject([{ leaseId: leases[0]!.leaseId, postSeq: 1, secretName: 'GITEA_TOKEN', usedCount: 0 }]);

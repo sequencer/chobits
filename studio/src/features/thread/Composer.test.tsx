@@ -6,14 +6,24 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import * as api from '../../api/httpClient';
 import { setPhrasePreference } from '../../lib/phraseCompletion';
-import { useStudioChannelSelector } from '../../api/studioContext';
+import { useStudioActions, useStudioChannelSelector } from '../../api/studioContext';
+import { beginDraftSecretMint, clearMintedSecretLeases, getDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import { Composer } from './Composer';
+import { NewThreadModal } from '../modals/NewThreadModal';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const thread = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
+const secret = {
+  id: 'secret', name: 'TOKEN', ownerAddress: 'alice@laptop', description: '', needsUpdate: false,
+  activeLeaseCount: 0, totalLeaseCount: 0, totalAccessCount: 0, createdAt: '', updatedAt: '',
+};
+const grant = {
+  secretName: secret.name, secretId: secret.id, leaseId: 'lease', siteId: 'build.example',
+  ttlSpec: '1h', maxUses: 5, expiresAt: '2099-01-01T00:00:00Z', uri: 'chobits-secret-ref://TOKEN@build.example',
+};
 
 function Draft() {
   return <output>{useStudioChannelSelector('draft', (s) => s.composerDraftByThread[thread.id])}</output>;
@@ -24,6 +34,7 @@ let root: ReturnType<typeof createRoot>;
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  clearMintedSecretLeases();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -34,7 +45,7 @@ async function mount(completionModel: string | null = null) {
   await act(async () => root.render(
     <I18nProvider>
       <StudioProvider initialBootstrap={{
-        viewer: 'alice@laptop', completionModel, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread],
+        viewer: 'alice@laptop', completionModel, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread], secrets: [secret],
       }}>
         <Composer thread={thread} />
         <Draft />
@@ -55,6 +66,86 @@ async function mount(completionModel: string | null = null) {
   };
   return { el, input, dispatch, predict, draft: () => container.querySelector('output')!.textContent };
 }
+
+const click = async (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+
+it('mints an explicit removable thread grant and enables sending it alone', async () => {
+  const mint = vi.spyOn(api, 'apiMintSecretLeases').mockResolvedValue([grant]);
+  vi.spyOn(api, 'fetchUserSecrets').mockResolvedValue([secret]);
+  const { el } = await mount();
+  vi.useFakeTimers();
+  await click('[aria-label="/ 插入密钥"]');
+  await click('[data-testid="reply-slash-next-btn"]');
+  await act(async () => { await vi.advanceTimersByTimeAsync(160); });
+  await click('[data-testid="reply-slash-confirm-btn"]');
+  expect(mint).toHaveBeenCalledWith(expect.objectContaining({
+    scope: 'thread', scopeVersion: 1, threadId: thread.id, secretIds: [secret.id],
+  }));
+  expect(el.value).toBe('');
+  expect(container.querySelector('.cb-slash-attached-grants')?.textContent).toContain('🔒$TOKEN@build.example');
+  const send = container.querySelector<HTMLButtonElement>('.cds--btn--primary')!;
+  expect(send.disabled).toBe(false);
+  await click('.cb-slash-attached-grants button');
+  expect(getDraftSecretGrants(thread.id)).toEqual([]);
+  expect(send.disabled).toBe(true);
+});
+
+it('shows grants only while viewing the attached thread draft', async () => {
+  root = createRoot(container);
+  const other = INITIAL_THREADS.find((t) => t.id === 'th-58')!;
+  const render = (active: typeof thread) => act(async () => root.render(
+    <I18nProvider>
+      <StudioProvider initialBootstrap={{ viewer: 'alice@laptop', identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread, other] }}>
+        <Composer key={active.id} thread={active} />
+      </StudioProvider>
+    </I18nProvider>,
+  ));
+  beginDraftSecretMint(thread.id)([grant]);
+  await render(thread);
+  expect(container.querySelector('.cb-slash-attached-grants')).not.toBeNull();
+  await render(other);
+  expect(container.querySelector('.cb-slash-attached-grants')).toBeNull();
+  await render(thread);
+  expect(container.querySelector('.cb-slash-attached-grants')).not.toBeNull();
+});
+
+it('allows a grant-only opening and keeps grant attachments out of saved drafts', async () => {
+  function NewThread() {
+    const actions = useStudioActions();
+    return <><button id="open" onClick={() => actions.openNewThreadModal()}>Open</button><NewThreadModal /></>;
+  }
+  root = createRoot(container);
+  await act(async () => root.render(
+    <I18nProvider>
+      <StudioProvider initialBootstrap={{ viewer: 'alice@laptop', identities: INITIAL_IDENTITIES }}>
+        <NewThread />
+      </StudioProvider>
+    </I18nProvider>,
+  ));
+  await click('#open');
+  await act(async () => { beginDraftSecretMint(null)([grant]); });
+  const create = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!;
+  expect(create.disabled).toBe(false);
+  await click('.cb-slash-attached-grants button');
+  expect(create.disabled).toBe(true);
+  const prompt = () => document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
+  const text = 'Reply to 🔒$TOKEN@build.example';
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prompt(), text);
+    prompt().dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    beginDraftSecretMint(null)([grant]);
+  });
+  await click('[data-testid="new-thread-exit-btn"]');
+  await click('[data-testid="new-thread-draft-save-btn"]');
+  expect(getDraftSecretGrants(null)).toEqual([]);
+  await click('#open');
+  expect(prompt().value).toBe(text);
+  expect(document.querySelector('.cb-slash-attached-grants')).toBeNull();
+  await act(async () => { beginDraftSecretMint(null)([grant]); });
+  await click('[data-testid="new-thread-exit-btn"]');
+  await click('[data-testid="new-thread-draft-discard-btn"]');
+  expect(getDraftSecretGrants(null)).toEqual([]);
+});
 
 it.each([
   ['@', 'completion', 'root'],

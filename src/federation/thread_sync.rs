@@ -1540,32 +1540,36 @@ impl FederationEngine {
             return Ok(rev as u64);
         }
 
-        let mut attempt = 0u8;
-        loop {
-            match self
-                .sync_remote_thread_once(thread, force_snapshot)
-                .await?
-            {
-                Some(rev) => return Ok(rev),
-                None if attempt < 3 => {
-                    attempt += 1;
-                    continue;
-                }
-                None => {
-                    let rev: i64 = sqlx::query_scalar(
-                        "SELECT current_revision FROM threads
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .fetch_optional(self.db.pool())
-                    .await?
-                    .unwrap_or(0);
-                    return Ok(rev as u64);
-                }
+        if let Some(rev) = self.try_sync_remote_thread(thread, force_snapshot).await? {
+            return Ok(rev);
+        }
+        let rev: i64 = sqlx::query_scalar(
+            "SELECT current_revision FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .unwrap_or(0);
+        Ok(rev as u64)
+    }
+
+    /// A concurrent sync can advance the generation while a request is in
+    /// flight. Retry against the new generation. Security-sensitive callers
+    /// require an applied response and must never fall back to a cached revision.
+    pub(super) async fn try_sync_remote_thread(
+        &self,
+        thread: &ThreadRef,
+        force_snapshot: bool,
+    ) -> FedResult<Option<u64>> {
+        for _ in 0..4 {
+            if let Some(rev) = self.sync_remote_thread_once(thread, force_snapshot).await? {
+                return Ok(Some(rev));
             }
         }
+        Ok(None)
     }
 
     async fn sync_remote_thread_once(

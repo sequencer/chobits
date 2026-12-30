@@ -12,6 +12,7 @@ use chobits::federation::account_pool::WorkerModelsReportRequest;
 use chobits::federation::crypto::sha256_hex;
 use chobits::federation::db::{FedDb, open_sqlite_pool};
 use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
+use chobits::federation::secrets::{MintedSecretLeaseDto, UpdateUserSecretReq};
 use chobits::federation::studio_store::{
     CommitFuseDraftReq, CreateFuseDraftReq, CreateInvitationReq,
     CreateThreadReq, ReserveAgentReq, SpawnAgentDirectReq, SubmitPostReq, UpdateThreadReq,
@@ -492,7 +493,12 @@ async fn seed_host_blob(engine: &FederationEngine, name: &str, media_type: &str,
     }
 }
 
-async fn mint_api_key(site: &FederationEngine, owner: &Actor, tid: &str, value: &str) -> String {
+async fn mint_api_key(
+    site: &FederationEngine,
+    owner: &Actor,
+    tid: &str,
+    value: &str,
+) -> MintedSecretLeaseDto {
     let secret = site
         .create_user_secret(
             owner,
@@ -508,6 +514,8 @@ async fn mint_api_key(site: &FederationEngine, owner: &Actor, tid: &str, value: 
         .mint_secret_leases(
             owner,
             chobits::federation::secrets::MintSecretLeasesReq {
+                scope: "thread".into(),
+                scope_version: 1,
                 secret_ids: vec![secret.id],
                 ttl: "1h".into(),
                 max_uses: 5,
@@ -519,7 +527,19 @@ async fn mint_api_key(site: &FederationEngine, owner: &Actor, tid: &str, value: 
         )
         .await
         .unwrap();
-    minted[0].lease_id.clone()
+    assert_eq!(minted[0].site_id, site.site_id());
+    assert_eq!(minted[0].uri, format!("chobits-secret-ref://API_KEY@{}", site.site_id()));
+    minted.into_iter().next().unwrap()
+}
+
+// Simulate a network partition without changing cached membership or trust decisions.
+async fn set_home_endpoint(replica: &FederationEngine, endpoint: &str) {
+    sqlx::query("UPDATE peer_sites SET endpoint=$1 WHERE site_id=$2 AND remote_site_id='home'")
+        .bind(endpoint)
+        .bind(replica.site_id())
+        .execute(replica.db.pool())
+        .await
+        .unwrap();
 }
 
 async fn invite_and_accept_remote(
@@ -715,6 +735,118 @@ async fn thread_secret_upgrade_preserves_history_without_widening_old_grants() {
         assert_eq!(preserved, 1);
         db.pool().close().await;
     }
+}
+
+#[tokio::test]
+async fn thread_secret_version_upgrade_fences_unpublished_drafts_and_keeps_audit() {
+    let dir = EphemeralDir::start();
+    let path = dir.db_path("published-thread-grants");
+    let pool = open_sqlite_pool(&path).await.unwrap();
+    for schema in [
+        include_str!("../sql/001_chobits_v3.sql"),
+        include_str!("../sql/006_thread_secret_grants.sql"),
+    ] {
+        sqlx::raw_sql(schema).execute(&pool).await.unwrap();
+    }
+    sqlx::raw_sql(
+        "INSERT INTO user_secrets (
+            id, site_id, owner_address, name, value_ciphertext_b64, nonce_b64, created_at, updated_at
+         ) VALUES ('key', 'home', 'alice', 'API_KEY', 'ciphertext', 'nonce', 't', 't');
+         INSERT INTO secret_leases (
+            id, site_id, secret_id, secret_name, owner_address, max_uses, used_count, expires_at_ms,
+            home_site, thread_id, post_seq, created_at, granted_at, pending_operation_id
+         ) VALUES
+            ('active', 'home', 'key', 'API_KEY', 'alice', 5, 1, 9999999999999,
+             'home', 'thread', 2, 't', 't', NULL),
+            ('draft', 'home', 'key', 'API_KEY', 'alice', 5, 0, 9999999999999,
+             'home', 'thread', NULL, 't', NULL, NULL),
+            ('pending', 'home', 'key', 'API_KEY', 'alice', 5, 0, 9999999999999,
+             'peer', 'thread', NULL, 't', NULL, 'operation');
+         INSERT INTO secret_access_logs (
+            id, site_id, secret_id, lease_id, accessed_at, source_ip, worker_id,
+            harness, agent_address, turn_id, attempt_id, executing_site, owner_address, secret_name, outcome
+         ) VALUES ('log', 'home', 'key', 'active', 't', '127.0.0.1', 'w', 'codex', 'bot', 'turn',
+                   'attempt', 'home', 'alice', 'API_KEY', 'granted');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    for _ in 0..2 {
+        let db = FedDb::open(&path).await.unwrap();
+        let states: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, secret_version, revoked, pending_operation_id FROM secret_leases ORDER BY id",
+        ).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(states, vec![
+            ("active".into(), 1, 0, None),
+            ("draft".into(), 1, 1, None),
+            ("pending".into(), 1, 1, None),
+        ]);
+        let historical: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM secret_audit_events
+             WHERE kind='read' AND access_log_id='log' AND owner_address='alice'
+               AND secret_version IS NULL AND actor_address='bot'",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(historical, 1);
+        for mutation in [
+            "UPDATE secret_audit_events SET outcome='denied' WHERE access_log_id='log'",
+            "DELETE FROM secret_audit_events WHERE access_log_id='log'",
+            "INSERT OR REPLACE INTO secret_audit_events SELECT * FROM secret_audit_events WHERE access_log_id='log'",
+        ] {
+            let err = sqlx::query(mutation).execute(db.pool()).await.unwrap_err();
+            assert!(err.to_string().contains("append-only"), "{err}");
+        }
+        db.pool().close().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_pending_secret_does_not_follow_rotation_on_late_home_receipt() {
+    let dir = EphemeralDir::start();
+    let (home, _, endpoint, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (replica, _, peer, hr) = spawn_federation_site_split("replica", &dir, 2, None, |_| {}).await;
+    pair_spiffe_sites(&home, &replica, &peer).await;
+    let alice = home.ensure_human_user("iss", "alice", "alice", "Alice").await.unwrap();
+    let bob = replica.ensure_human_user("iss", "bob", "bob", "Bob").await.unwrap();
+    let thread = home.create_studio_thread(&alice, CreateThreadReq {
+        title: "Pending grant".into(),
+        body: Some("Opening".into()),
+        ..Default::default()
+    }).await.unwrap();
+    let tid = thread["id"].as_str().unwrap();
+    let (_, local) = invite_and_accept_remote(&home, &alice, tid, &replica, &bob, "talk").await;
+    let key = mint_api_key(&replica, &bob, &local, "initial-value").await;
+    set_home_endpoint(&replica, "https://127.0.0.1:0").await;
+    let submitted = replica.submit_studio_post(&bob, &local, SubmitPostReq {
+        body: Some("Use 🔒$API_KEY@replica".into()),
+        secret_lease_ids: vec![key.lease_id.clone()],
+        ..Default::default()
+    }, None, 0).await.unwrap();
+    assert_eq!(submitted["status"], "pending");
+    let op_id = submitted["operationId"].as_str().unwrap();
+    let pending: String = sqlx::query_scalar("SELECT pending_operation_id FROM secret_leases WHERE id=$1")
+        .bind(&key.lease_id).fetch_one(replica.db.pool()).await.unwrap();
+    assert_eq!(pending, op_id);
+
+    replica.update_user_secret(&bob, &key.secret_id, UpdateUserSecretReq {
+        value: Some("replacement-value".into()),
+        preserve_grant_ids: vec![],
+        ..Default::default()
+    }).await.unwrap();
+    set_home_endpoint(&replica, &endpoint).await;
+    sqlx::query("UPDATE peer_outbox SET next_attempt_at=0 WHERE operation_id=$1")
+        .bind(op_id).execute(replica.db.pool()).await.unwrap();
+    wait_until(Duration::from_secs(8), || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT status='committed' FROM thread_pending_submissions WHERE operation_id=$1",
+        ).bind(op_id).fetch_one(replica.db.pool()).await.unwrap()
+    }).await;
+    let history = replica.get_user_secret_access_detail(&bob, &key.secret_id).await.unwrap();
+    assert!(history.leases[0].revoked && history.leases[0].granted_at.is_none());
+    assert!(!history.events.iter().any(|event| event.kind == "activated"));
+    abort_all(hh);
+    abort_all(hr);
 }
 
 // ============================================================================
@@ -1288,7 +1420,8 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     exec.sync_remote_thread(&tref).await.unwrap();
 
     // Even an explicit mention of an agent at another site cannot export a local grant.
-    let home_lease = mint_api_key(&home, &alice, &tid, "home-test-value").await;
+    let home_key = mint_api_key(&home, &alice, &tid, "home-test-value").await;
+    let home_lease = home_key.lease_id;
 
     // Commit post #2 on home mentioning the remote agent, without pushing revision first.
     let p2 = home
@@ -1296,7 +1429,7 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
             &alice,
             &tid,
             SubmitPostReq {
-                text: Some(format!("@{} please answer about 🔒$API_KEY", agent_addr.as_canonical())),
+                text: Some(format!("@{} please answer about 🔒$API_KEY@home", agent_addr.as_canonical())),
                 secret_lease_ids: vec![home_lease.clone()],
                 ..Default::default()
             },
@@ -1413,15 +1546,17 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     assert_eq!(redeem("API_KEY@home").send().await.unwrap().status(), 403);
 
     // Only explicit owner consent enables use through the pinned mTLS peer.
-    let allow_sites = |sites: &[&str], expected: &[&str]| {
+    let allow_sites = |sites: &[&str], expected: &[&str], version: u64| {
         http.put(format!("{home_url}/fed/v1/me/secret-leases/{home_lease}/sites"))
             .header("x-auth-issuer", "iss")
             .header("x-auth-subject", "alice")
-            .json(&json!({"allowedSites": sites, "expectedAllowedSites": expected}))
+            .json(&json!({
+                "allowedSites": sites, "expectedAllowedSites": expected, "expectedSecretVersion": version
+            }))
     };
-    assert_eq!(allow_sites(&["other"], &[]).send().await.unwrap().status(), 403);
-    assert_eq!(allow_sites(&["exec"], &[]).send().await.unwrap().status(), 204);
-    assert_eq!(allow_sites(&[], &[]).send().await.unwrap().status(), 409);
+    assert_eq!(allow_sites(&["other"], &[], 1).send().await.unwrap().status(), 403);
+    assert_eq!(allow_sites(&["exec"], &[], 1).send().await.unwrap().status(), 204);
+    assert_eq!(allow_sites(&[], &[], 1).send().await.unwrap().status(), 409);
     let operation_id = new_uuid_v4();
     let signed = exec.identity.sign_thread_op(ThreadOpPayload {
         version: PROTOCOL_VERSION,
@@ -1465,7 +1600,7 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     assert_eq!(redeem("API_KEY").send().await.unwrap().status(), 403);
     let permitted = redeem("API_KEY@home").send().await.unwrap().error_for_status().unwrap();
     assert_eq!(permitted.text().await.unwrap(), "home-test-value");
-    assert_eq!(allow_sites(&[], &["exec"]).send().await.unwrap().status(), 204);
+    assert_eq!(allow_sites(&[], &["exec"], 1).send().await.unwrap().status(), 204);
     assert_eq!(redeem("API_KEY@home").send().await.unwrap().status(), 403);
 
     let audit: (i64, i64) = sqlx::query_as(
@@ -1486,13 +1621,13 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     // The home commits the post. Only the executing site gets the grant.
     let (_, local_id) = invite_and_accept_remote(&home, &alice, &tid, &exec, &exec_admin, "talk").await;
     exec.sync_remote_thread(&tref).await.unwrap();
-    let exec_lease = mint_api_key(&exec, &exec_admin, &local_id, "exec-test-value").await;
+    let exec_lease = mint_api_key(&exec, &exec_admin, &local_id, "exec-test-value").await.lease_id;
     let grant = exec
         .submit_studio_post(
             &exec_admin,
             &local_id,
             SubmitPostReq {
-                body: Some("Use 🔒$API_KEY here".into()),
+                body: Some("Use 🔒$API_KEY@exec here".into()),
                 secret_lease_ids: vec![exec_lease.clone()],
                 ..Default::default()
             },
@@ -1516,6 +1651,56 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     assert_eq!(local.text().await.unwrap(), "exec-test-value");
     let home_detail = home.get_studio_thread_detail(&alice, &tid, true).await.unwrap().to_string();
     assert!(!home_detail.contains("exec-test-value") && !home_detail.contains(&exec_lease));
+
+    // An explicit name keeps the same meaning even when two sites grant API_KEY.
+    assert_eq!(allow_sites(&["exec"], &[], 1).send().await.unwrap().status(), 204);
+    let remote = redeem("API_KEY@home").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(remote.text().await.unwrap(), "home-test-value");
+    let local = redeem("API_KEY@exec").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(local.text().await.unwrap(), "exec-test-value");
+
+    // Preserving the thread grant must not extend site consent to another version.
+    home.update_user_secret(&alice, &home_key.secret_id, UpdateUserSecretReq {
+        value: Some("rotated-home-test-value".into()),
+        preserve_grant_ids: vec![home_lease.clone()],
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(redeem("API_KEY@home").send().await.unwrap().status(), 403);
+    assert_eq!(allow_sites(&["exec"], &[], 1).send().await.unwrap().status(), 409);
+    assert_eq!(allow_sites(&["exec"], &[], 2).send().await.unwrap().status(), 204);
+    let rotated = redeem("API_KEY@home").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(rotated.text().await.unwrap(), "rotated-home-test-value");
+    let history = home.get_user_secret_access_detail(&alice, &home_key.secret_id).await.unwrap();
+    assert!(history.events.iter().any(|event| event.kind == "sites_changed"
+        && event.previous_allowed_sites == ["exec"] && event.allowed_sites.is_empty()
+        && event.secret_version == Some(2)));
+    assert!(history.events.iter().any(|event| event.kind == "read" && event.outcome == "granted"
+        && event.secret_version == Some(1) && event.allowed_sites == ["exec"]
+        && event.executing_site.as_deref() == Some("exec")));
+
+    // A recently synced replica cannot serve a local credential while the home is unreachable.
+    set_home_endpoint(&exec, "https://127.0.0.1:0").await;
+    let offline = redeem("API_KEY@exec").send().await.unwrap();
+    assert!(matches!(offline.status().as_u16(), 403 | 503));
+    let consumed: i64 = sqlx::query_scalar("SELECT used_count FROM secret_leases WHERE id=$1")
+        .bind(&exec_lease)
+        .fetch_one(exec.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(consumed, 2);
+    set_home_endpoint(&exec, &home_peer).await;
+    exec.sync_remote_thread(&tref).await.unwrap();
+    let restored = redeem("API_KEY@exec").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(restored.text().await.unwrap(), "exec-test-value");
+
+    // Both reads need independent fresh confirmations. One sync can advance
+    // the replica generation before the other's signed reply arrives.
+    let (first, second) = tokio::join!(redeem("API_KEY@exec").send(), redeem("API_KEY@exec").send());
+    for response in [first, second] {
+        let value = response.unwrap().error_for_status().unwrap().text().await.unwrap();
+        assert_eq!(value, "exec-test-value");
+    }
+    assert_eq!(redeem("API_KEY@exec").send().await.unwrap().status(), 403);
 
     let _ = exec
         .process_checkpoint(
