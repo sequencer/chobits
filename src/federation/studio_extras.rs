@@ -2765,14 +2765,15 @@ impl FederationEngine {
                 "Cannot overwrite another user's draft".into(),
             ));
         }
+        let repos_json = to_json(&req.repositories)?;
         sqlx::query(
-            "INSERT INTO user_thread_drafts (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, base_ref, empty_workspace)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "INSERT INTO user_thread_drafts (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, repositories_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (id) DO UPDATE SET
                 title = excluded.title, prompt = excluded.prompt,
                 project_id = excluded.project_id, summary_agent = excluded.summary_agent,
                 updated_at = excluded.updated_at, spawn_agent_json = excluded.spawn_agent_json,
-                base_ref = excluded.base_ref, empty_workspace = excluded.empty_workspace
+                repositories_json = excluded.repositories_json
              WHERE user_thread_drafts.site_id = excluded.site_id
                AND LOWER(user_thread_drafts.viewer_address) = LOWER(excluded.viewer_address)",
         )
@@ -2785,8 +2786,7 @@ impl FederationEngine {
         .bind(req.summary_agent.as_deref())
         .bind(&now)
         .bind(req.spawn_agent.as_ref().map(to_json).transpose()?)
-        .bind(req.base_ref.as_deref())
-        .bind(req.empty_workspace)
+        .bind(&repos_json)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2796,8 +2796,7 @@ impl FederationEngine {
             "prompt": req.prompt,
             "projectId": req.project_id,
             "summaryAgent": req.summary_agent,
-            "baseRef": req.base_ref,
-            "emptyWorkspace": req.empty_workspace,
+            "repositories": req.repositories,
             "spawnAgent": req.spawn_agent,
             "updatedAt": now,
         }))

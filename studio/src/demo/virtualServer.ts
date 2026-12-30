@@ -627,7 +627,7 @@ export class DemoVirtualServer {
     }
     if (root === 'studio') return this.handleStudioRoute(upper, sub, body);
     if (root === 'users' && segments[1] === 'map' && upper === 'POST') return this.handleMapUser(body);
-    if (root === 'me') return this.handleMeRoute(upper, sub, body);
+    if (root === 'me') return this.handleMeRoute(upper, sub, body, parsedUrl.searchParams);
     if (root === 'inbox') return this.handleInboxRoute(upper, sub);
     if (root === 'projects') return this.handleProjectsRoute(upper, sub, body);
     if (root === 'turns' && upper === 'GET' && segments[1]) return this.handleTurnsRoute(segments[1], segments[2], parsedUrl);
@@ -684,7 +684,7 @@ export class DemoVirtualServer {
     return this.persistOk({ user_id: `usr-${localName}`, address: this.state.viewer });
   }
 
-  private handleMeRoute(method: string, sub: string[], body: Record<string, unknown>): VirtualHttpResponse {
+  private handleMeRoute(method: string, sub: string[], body: Record<string, unknown>, query?: URLSearchParams): VirtualHttpResponse {
     const viewer = this.state.viewer;
     if (method === 'PATCH' && sub[0] === 'preferences') {
       const prev = this.state.preferencesByViewer[viewer] ?? { theme: 'light', locale: 'zh-CN', editorWordWrap: false, compareSideBySide: true };
@@ -692,6 +692,23 @@ export class DemoVirtualServer {
       this.state.preferencesByViewer[viewer] = next; return this.persistOk(next);
     }
     if (method === 'GET' && sub[0] === 'approval-history') return ok(this.state.approvalHistory);
+    if (sub[0] === 'git' && sub[1] === 'test' && method === 'POST') {
+      const repoUrl = String(body.repoUrl ?? '').trim();
+      if (!repoUrl) return err(400, 'repoUrl is required');
+      const dir = repoUrl.replace(/\/+$/, '').split('/').pop()?.replace(/\.git$/i, '') || 'repo';
+      const baseRef = String(body.baseRef ?? '').trim() || 'main';
+      return ok({ branches: Array.from(new Set([baseRef, 'main', 'develop'])), baseRef, dir });
+    }
+    if (sub[0] === 'git-history') {
+      this.state.gitCloneHistoryByViewer ??= {};
+      const list = this.state.gitCloneHistoryByViewer[viewer] ?? [];
+      if (method === 'GET') return ok(list);
+      if (method === 'DELETE') {
+        const repoUrl = (query?.get('repoUrl') ?? String(body.repoUrl ?? '')).trim();
+        this.state.gitCloneHistoryByViewer[viewer] = list.filter((e) => e.repoUrl !== repoUrl);
+        return this.persistOk({ deleted: true });
+      }
+    }
     if (sub[0] === 'pinned-threads' && sub[1]) {
       const map = this.state.userPinnedByViewer, cur = map[viewer] ?? [];
       if (method === 'PUT') map[viewer] = cur.includes(sub[1]) ? cur : [sub[1], ...cur];
@@ -700,7 +717,12 @@ export class DemoVirtualServer {
     }
     if (sub[0] === 'thread-drafts') {
       if ((method === 'POST' && sub.length === 1) || (method === 'PUT' && sub[1])) {
-        const draft: NewThreadDraft = { spawnAgent: body.spawnAgent as NewThreadDraft['spawnAgent'], id: sub[1] ?? `draft-${randomHex(6)}`, title: String(body.title ?? ''), prompt: String(body.prompt ?? ''), projectId: (body.projectId as string | null) ?? null, summaryAgent: (body.summaryAgent as string | null) ?? null, updatedAt: nowShortClock() };
+        const draft: NewThreadDraft = {
+          ...(Array.isArray(body.repositories) ? { repositories: body.repositories as NewThreadDraft['repositories'] } : {}),
+          spawnAgent: body.spawnAgent as NewThreadDraft['spawnAgent'],
+          id: sub[1] ?? `draft-${randomHex(6)}`, title: String(body.title ?? ''), prompt: String(body.prompt ?? ''),
+          projectId: (body.projectId as string | null) ?? null, summaryAgent: (body.summaryAgent as string | null) ?? null, updatedAt: nowShortClock(),
+        };
         this.state.userThreadDraftsByViewer[viewer] = [draft]; return this.persistOk(draft);
       }
       if (method === 'DELETE' && sub[1]) { this.state.userThreadDraftsByViewer[viewer] = []; return this.persistNoContent(); }
@@ -1249,6 +1271,81 @@ export class DemoVirtualServer {
       this.state.foldersByThread[thread.id] = (this.state.foldersByThread[thread.id] ?? []).filter((path) => !paths.some((p) => path === p || path.startsWith(`${p}/`)));
       return this.persistNoContent();
     }
+    if (sub[1] === 'repositories') {
+      this.state.threadRepositoriesByThread ??= {};
+      const list = this.state.threadRepositoriesByThread[thread.id] ?? [];
+      if (method === 'GET' && sub.length === 2) return ok(list);
+      if (method === 'POST' && sub.length === 2) {
+        const repoUrl = String(body.repoUrl ?? '').trim();
+        if (!repoUrl) return err(400, 'repoUrl is required');
+        const dir = String(body.dir ?? '').trim() || repoUrl.replace(/\/+$/, '').split('/').pop()?.replace(/\.git$/i, '') || 'repo';
+        if (list.some((r) => r.dir.toLowerCase() === dir.toLowerCase())) return err(409, `Repository '${dir}' already exists`);
+        const auth = (body.auth as 'none' | 'token' | 'password' | 'sshKey') ?? 'none';
+        const accessMode = auth === 'none' ? 'readOnly' : ((body.accessMode as 'readOnly' | 'push') ?? 'readOnly');
+        const autoClone = body.autoClone !== false;
+        const baseRef = String(body.baseRef ?? '').trim();
+        const created = {
+          dir, repoUrl, baseRef, resolvedRef: baseRef || 'main', headCommit: autoClone ? randomHex(7) : null,
+          shallow: body.shallow !== false, auth, hasCredential: auth !== 'none', credentialHealthy: true,
+          ownerAddress: this.state.viewer, isCredentialOwner: true, accessMode,
+          allowForcePush: accessMode === 'push' && body.allowForcePush === true, autoClone,
+          cloneStatus: autoClone ? ('cloned' as const) : ('registered' as const), lastError: null, updatedAt: Date.now(),
+          username: String(body.username ?? ''), secretId: (body.secretId as string | null) ?? null,
+        };
+        this.state.threadRepositoriesByThread[thread.id] = [...list, created].sort((a, b) => a.dir.localeCompare(b.dir));
+        this.recordDemoCloneHistory(created);
+        if (autoClone) this.materializeDemoRepoFiles(thread.id, created.dir, created.resolvedRef ?? 'main', created.headCommit ?? randomHex(7));
+        this.emitSse('thread_repositories_updated', { threadId: thread.id, workspaceId: thread.id }, thread.id);
+        return this.persistOk(created);
+      }
+      if (sub[2]) {
+        const dir = sub[2];
+        const idx = list.findIndex((r) => r.dir.toLowerCase() === dir.toLowerCase());
+        if (idx === -1) return err(404, 'Repository not found');
+        const current = list[idx]!;
+        if (sub.length === 3 && method === 'PATCH') {
+          const nextAuth = (body.auth as typeof current.auth | undefined) ?? current.auth;
+          const nextAccess = nextAuth === 'none' ? 'readOnly' : ((body.accessMode as typeof current.accessMode | undefined) ?? current.accessMode);
+          const updated = {
+            ...current,
+            ...(typeof body.repoUrl === 'string' ? { repoUrl: body.repoUrl.trim() } : {}),
+            ...(typeof body.baseRef === 'string' ? { baseRef: body.baseRef.trim() } : {}),
+            ...(typeof body.shallow === 'boolean' ? { shallow: body.shallow } : {}),
+            ...(typeof body.autoClone === 'boolean' ? { autoClone: body.autoClone } : {}),
+            auth: nextAuth,
+            hasCredential: nextAuth !== 'none',
+            accessMode: nextAccess,
+            allowForcePush: nextAccess === 'push' && (typeof body.allowForcePush === 'boolean' ? body.allowForcePush : current.allowForcePush),
+            ...(typeof body.username === 'string' ? { username: body.username } : {}),
+            ...(body.secretId !== undefined ? { secretId: body.secretId as string | null } : {}),
+            updatedAt: Date.now(),
+          };
+          list[idx] = updated;
+          this.recordDemoCloneHistory(updated);
+          this.emitSse('thread_repositories_updated', { threadId: thread.id, workspaceId: thread.id }, thread.id);
+          return this.persistOk(updated);
+        }
+        if (sub.length === 3 && method === 'DELETE') {
+          this.state.threadRepositoriesByThread[thread.id] = list.filter((r) => r.dir.toLowerCase() !== dir.toLowerCase());
+          this.emitSse('thread_repositories_updated', { threadId: thread.id, workspaceId: thread.id }, thread.id);
+          return this.persistOk({ deleted: true });
+        }
+        if (sub[3] === 'clone' && method === 'POST') {
+          const commit = randomHex(7);
+          const updated = { ...current, cloneStatus: 'cloned' as const, headCommit: commit, resolvedRef: current.baseRef || 'main', lastError: null, updatedAt: Date.now() };
+          list[idx] = updated;
+          this.materializeDemoRepoFiles(thread.id, updated.dir, updated.resolvedRef, commit);
+          this.emitSse('thread_repositories_updated', { threadId: thread.id, workspaceId: thread.id }, thread.id);
+          return this.persistOk(updated);
+        }
+        if (sub[3] === 'fetch' && method === 'POST') {
+          const commit = current.headCommit ?? randomHex(7);
+          list[idx] = { ...current, headCommit: commit, shallow: body.unshallow === true ? false : current.shallow, updatedAt: Date.now() };
+          this.emitSse('thread_repositories_updated', { threadId: thread.id, workspaceId: thread.id }, thread.id);
+          return this.persistOk({ dir: current.dir, headCommit: commit, shallow: list[idx]!.shallow });
+        }
+      }
+    }
     if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') {
       const verified = this.verifyAndConsumeGrant('aigis', 'GET', pathname, query, thread.id, headers);
       if (verified.error) return verified.error;
@@ -1359,6 +1456,66 @@ export class DemoVirtualServer {
     ));
   }
 
+  private recordDemoCloneHistory(entry: {
+    repoUrl: string; dir: string; baseRef: string; shallow: boolean;
+    auth: 'none' | 'token' | 'password' | 'sshKey'; username?: string; secretId?: string | null;
+    accessMode: 'readOnly' | 'push'; allowForcePush: boolean;
+  }): void {
+    this.state.gitCloneHistoryByViewer ??= {};
+    const viewer = this.state.viewer;
+    const prev = this.state.gitCloneHistoryByViewer[viewer] ?? [];
+    const existing = prev.find((h) => h.repoUrl === entry.repoUrl);
+    const next = {
+      repoUrl: entry.repoUrl,
+      dir: entry.dir,
+      baseRef: entry.baseRef,
+      shallow: entry.shallow,
+      auth: entry.auth,
+      username: entry.username ?? '',
+      secretId: entry.secretId ?? null,
+      secretMissing: false,
+      accessMode: entry.accessMode,
+      allowForcePush: entry.allowForcePush,
+      useCount: (existing?.useCount ?? 0) + 1,
+      lastUsedAt: Date.now(),
+    };
+    this.state.gitCloneHistoryByViewer[viewer] = [next, ...prev.filter((h) => h.repoUrl !== entry.repoUrl)].slice(0, 50);
+  }
+
+  private materializeDemoRepoFiles(threadId: string, dir: string, branch: string, commit: string): void {
+    const readmePath = `${dir}/README.md`;
+    const readmeContent = `# ${dir}\n\nCloned on branch \`${branch}\` (${commit}).\n`;
+    const files = this.state.filesByThread[threadId] ?? [];
+    if (!files.some((f) => f.path === readmePath)) {
+      files.push({
+        path: readmePath,
+        content: readmeContent,
+        sizeBytes: utf8Encoder.encode(readmeContent).byteLength,
+        contentLoaded: true,
+        updatedAt: nowShortClock(),
+      });
+      this.state.filesByThread[threadId] = files;
+    }
+    const folders = this.state.foldersByThread[threadId] ?? [];
+    if (!folders.includes(dir)) {
+      this.state.foldersByThread[threadId] = [...folders, dir].sort();
+    }
+    const git = this.state.gitByThread[threadId] ?? { isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] };
+    const repos = [...(git.repos ?? [])];
+    if (!repos.some((r) => r.root.toLowerCase() === dir.toLowerCase())) {
+      repos.push({
+        root: dir,
+        branch,
+        commit,
+        upstream: `origin/${branch}`,
+        ahead: 0,
+        behind: 0,
+        headFiles: { 'README.md': readmeContent },
+      });
+    }
+    this.state.gitByThread[threadId] = { ...git, repos };
+  }
+
   private handleCreateThread(body: Record<string, unknown>): VirtualHttpResponse {
     if (Array.isArray(body.attachRefs) && body.attachRefs.length > 0) return err(400, 'attachRefs is retired; send structured attachments');
     if (Array.isArray(body.attach_refs) && body.attach_refs.length > 0) return err(400, 'attach_refs is retired; send structured attachments');
@@ -1384,13 +1541,39 @@ export class DemoVirtualServer {
     };
     const readme = `# ${title}\n\n由 @${this.state.viewer} 在 Chobits Studio 交互演示中创建。\n`;
     const files: WorkspaceFile[] = [{ path: 'README.md', content: readme, sizeBytes: utf8Encoder.encode(readme).byteLength, contentLoaded: true, updatedAt: createdAt }];
-    const git: WorkspaceGitRepo = { isGitRepo: true, branch: 'main', commit: randomHex(7), headFiles: { 'README.md': `# ${title}\n` } };
+    const git: WorkspaceGitRepo = { isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] };
     if (spawnedAgent) {
       spawnedAgent.originThreadId = threadId;
       spawnedAgent.originThreadIid = nextIid;
       spawnedAgent.originThreadTitle = title;
     }
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
+    if (Array.isArray(body.repositories) && body.repositories.length > 0) {
+      this.state.threadRepositoriesByThread ??= {};
+      const registered = [];
+      for (const raw of body.repositories as Record<string, unknown>[]) {
+        const repoUrl = String(raw.repoUrl ?? '').trim();
+        if (!repoUrl) continue;
+        const dir = String(raw.dir ?? '').trim() || repoUrl.replace(/\/+$/, '').split('/').pop()?.replace(/\.git$/i, '') || 'repo';
+        const auth = (raw.auth as 'none' | 'token' | 'password' | 'sshKey') ?? 'none';
+        const accessMode = auth === 'none' ? 'readOnly' : ((raw.accessMode as 'readOnly' | 'push') ?? 'readOnly');
+        const autoClone = raw.autoClone !== false;
+        const baseRef = String(raw.baseRef ?? '').trim();
+        const commit = autoClone ? randomHex(7) : null;
+        const entry = {
+          dir, repoUrl, baseRef, resolvedRef: baseRef || 'main', headCommit: commit,
+          shallow: raw.shallow !== false, auth, hasCredential: auth !== 'none', credentialHealthy: true,
+          ownerAddress: this.state.viewer, isCredentialOwner: true, accessMode,
+          allowForcePush: accessMode === 'push' && raw.allowForcePush === true, autoClone,
+          cloneStatus: autoClone ? ('cloned' as const) : ('registered' as const), lastError: null, updatedAt: Date.now(),
+          username: String(raw.username ?? ''), secretId: (raw.secretId as string | null) ?? null,
+        };
+        registered.push(entry);
+        this.recordDemoCloneHistory(entry);
+        if (autoClone) this.materializeDemoRepoFiles(threadId, entry.dir, entry.resolvedRef, commit!);
+      }
+      this.state.threadRepositoriesByThread[threadId] = registered;
+    }
     if (firstPost) {
       this.bindDemoSecretGrants(thread, firstPost.seq, body.secretLeaseIds);
       for (const m of mentions) {

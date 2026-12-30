@@ -79,6 +79,9 @@ const UserSettingsPage = lazy(() =>
 const AgentRunsSidebar = lazy(() =>
   import('./features/right-panel/AgentRunsSidebar').then((m) => ({ default: m.AgentRunsSidebar })),
 );
+const GitSidebar = lazy(() =>
+  import('./features/right-panel/GitSidebar').then((m) => ({ default: m.GitSidebar })),
+);
 const DevtoolsSidebar = lazy(() =>
   import('./features/right-panel/DevtoolsSidebar').then((m) => ({ default: m.DevtoolsSidebar })),
 );
@@ -321,7 +324,9 @@ function StudioWorkspaceShell(): JSX.Element {
   const mobileSheetTitle = isProjectWikiView
     ? ts('topbarWikiTocTitle')
     : hasRightPreview ? tp('tabPreview')
-    : rightPanelMode === 'editor'
+    : rightPanelMode === 'git'
+      ? tp('tabGit')
+      : rightPanelMode === 'editor'
       ? tp('tabStudioEditor')
       : rightPanelMode === 'devtools'
         ? tp('dtTitle')
@@ -515,6 +520,10 @@ function StudioWorkspaceShell(): JSX.Element {
                       detailHeight={sizes.devtoolsDetailHeight}
                       onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
                     />
+                  ) : rightPanelMode === 'git' ? (
+                    <div className="gl-right-scroll">
+                      <GitSidebar key={activeThread.id} thread={activeThread} />
+                    </div>
                   ) : rightPanelMode === 'runs' ? (
                     <div className="gl-right-scroll">
                       <AgentRunsSidebar thread={activeThread} />

@@ -74,7 +74,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const t = useSliceT(THREAD_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
-  const checkoutPending = useStudioSelector((s) => s.workspaceLoad?.[thread.id]?.pending);
+  const workspacePending = useStudioSelector((s) => s.workspaceLoad?.[thread.id]?.pending);
   const workspaceError = useStudioSelector((s) => s.workspaceLoad?.[thread.id]?.error);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -466,14 +466,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
       <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode}>
         <div className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}>
-          {thread.checkoutFailed && (
-            <div className="cb-composer-inline-notice">
-              <InlineNotification kind="warning" lowContrast hideCloseButton title={git('blocked')} />
-              <Button size="sm" kind="ghost" disabled={checkoutPending} onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>
-                {git(checkoutPending ? 'loading' : 'retry')}
-              </Button>
-            </div>
-          )}
           {pendingQuotes.length > 0 ? (
             <div className="dl-refs-stack">
               {pendingQuotes.map((q, idx) =>
@@ -624,8 +616,8 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                             {workspaceError && (
                               <div className="cb-composer-inline-notice">
                                 <InlineNotification kind="error" lowContrast hideCloseButton title={tc('errorTitle')} subtitle={workspaceError} />
-                                <Button size="sm" kind="ghost" disabled={checkoutPending} onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>
-                                  {git(checkoutPending ? 'loading' : 'retry')}
+                                <Button size="sm" kind="ghost" disabled={workspacePending} onClick={() => void actions.loadThreadWorkspace(thread.id, true)}>
+                                  {git(workspacePending ? 'loading' : 'retry')}
                                 </Button>
                               </div>
                             )}

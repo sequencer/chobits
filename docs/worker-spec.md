@@ -201,7 +201,19 @@ with no work returns 204. A competing process receives 409 and retries after
         "post_seq": 5,
         "in_reply_to": 4,
         "wake_mode": "thread_wake",
-        "git_base": {"ref": "main", "commit": "82de1410123456789abcdef0123456789abcdef0"},
+        "git_repos": [
+          {
+            "dir": "app",
+            "repoUrl": "https://git.example.org/team/app.git",
+            "baseRef": "main",
+            "resolvedRef": "main",
+            "headCommit": "82de1410123456789abcdef0123456789abcdef0",
+            "cloneStatus": "cloned",
+            "accessMode": "push",
+            "allowForcePush": false,
+            "shallow": true
+          }
+        ],
         "reasoning_effort": "high",
         "permission": "workspace-write"
       }
@@ -643,10 +655,15 @@ independently of the workspace process. Fail preflight if the mapping is
 missing, ambiguous, or unsafe. Never use a directory supplied by a peer, post,
 agent name, or process working directory.
 
-For a Git checkout the server adds `payload.metadata.git_base` to the claim.
-Render the starting `ref` (or HEAD if null) and `commit` as escaped data in
-`<context>`. The current working tree can have changed since checkout.
-Scratchpads omit this field. A connection supplies no Git credentials to a
+Each thread workspace starts as a clean scratchpad directory
+`<workspaces_dir>/<workspace_id>`. When the thread has managed Git repositories
+registered on this site, the server adds `payload.metadata.git_repos` (an array
+of `{dir, repoUrl, baseRef, resolvedRef, headCommit, cloneStatus, accessMode,
+allowForcePush, shallow}` entries with zero credentials) to the claim. Render
+the entries as escaped data in `<context>` so the agent knows which top-level
+subdirectories (`<dir>/`) are cloned or available for `erza git clone` and
+whether `erza git push` is permitted. Scratchpad threads with no registered
+repositories omit this field. A connection supplies no Git credentials to a
 worker. Leave the triggering post unchanged and do not repeat initialization.
 
 A writable harness and its tools edit the assigned tree directly (see
@@ -761,6 +778,10 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | `blob upload PATH` | Stage one file or a compressed directory for attachment. |
 | `blob download REF [--extract DIR]` | Retrieve an authorized artifact. Extraction is explicit. |
 | `blob cat REF` | Read a referenced blob without modifying the workspace. |
+| `git list [--json]` | List managed repositories registered in this thread's local workspace (available on read-only and writable turns). |
+| `git clone DIR_OR_URL [DIR] [--branch REF] [--shallow\|--full] [--json]` | Clone a registered repository using its bound server-side credential, or clone a public `https://` repository anonymously into `<workspace>/<dir>`. |
+| `git fetch [DIR] [--unshallow] [--json]` | Fetch from the Core-pinned remote into `<workspace>/<dir>` without touching plaintext credentials (infers `<dir>` from `cwd` or unique repo when omitted). |
+| `git push [DIR] [--branch REF] [--ref LOCAL] [--force] [--json]` | Push a local commit from `<workspace>/<dir>` to the Core-pinned remote when `accessMode == "push"` (`--force` requires `allowForcePush: true`; infers `<dir>` from `cwd` or unique repo when omitted). |
 | `secret NAME` | Read a local thread grant during an ordinary execution. Never publish the value. |
 | `secret NAME@SITE` | Select the local issuer or an explicitly approved thread home. |
 
@@ -1323,9 +1344,12 @@ interface TurnContext:
 - Drop checkpoint responses, replay sealed data, expire a running lease,
   and transfer harness ownership. Verify ordered frames, bounded memory,
   the 4 MiB request limit, and rejection of stale writers.
-- Claim a Git-backed thread after its first checkout. Verify the base commit
-  and escaped branch in context, original trigger text and absence of Git
-  credentials. Resume after a local edit and verify the edit survives.
+- Claim a thread with registered repositories in `<workspace_id>/<dir>`.
+  Verify `payload.metadata.git_repos` renders escaped entries in `<context>`,
+  zero Git credentials appear in the claim or `.git/config`, local edits inside
+  `<dir>` survive across turns, and `erza git list|clone|fetch|push` execute
+  through the bridge (with `git list` allowed and `clone|fetch|push` blocked on
+  read-only turns, and automatic `<dir>` inference from `cwd`).
 - Run a remote and a local thread with the same display number. Verify the
   correct workspace and participant map. Reuse a warm child and verify the
   old bridge capability can no longer execute commands.

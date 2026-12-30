@@ -828,6 +828,10 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
             let target = query.get("ref").map(String::as_str).unwrap_or("");
             handle_get_blob(inner, &active, target)
         }
+        ("GET", "/git/repos") => handle_git_list_repos(inner, &active, &query),
+        ("POST", "/git/clone") => handle_git_clone(inner, &active, &req.body),
+        ("POST", "/git/fetch") => handle_git_fetch(inner, &active, &req.body),
+        ("POST", "/git/push") => handle_git_push(inner, &active, &req.body),
         ("GET", p) if p.starts_with("/secret/") => {
             let name = p.trim_start_matches("/secret/");
             handle_get_secret(inner, &active, &percent_decode_path_segment(name))
@@ -2824,6 +2828,360 @@ fn handle_get_secret(
         extra_headers: vec![("Cache-Control".into(), "no-store".into())],
         body: BridgeBody::Bytes(bytes.to_vec()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Brokered Git commands (`/git/{repos,clone,fetch,push}` -> `/fed/v1/agent/git/*`)
+// ---------------------------------------------------------------------------
+
+fn infer_repo_dir_from_cwd(working_dir: &Path, cwd_opt: Option<&str>) -> Option<String> {
+    let raw = cwd_opt?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let canon_cwd = realpath_best_effort(Path::new(raw));
+    let rel = canon_cwd.strip_prefix(working_dir).ok()?;
+    let first = rel.components().next()?;
+    let seg = first.as_os_str().to_str()?.trim();
+    if seg.is_empty() || seg.starts_with('.') {
+        return None;
+    }
+    Some(seg.to_owned())
+}
+
+fn normalize_explicit_repo_dir(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    trimmed.to_owned()
+}
+
+fn post_json_upstream_once(
+    inner: &ServerInner,
+    agent_token: &str,
+    url: &str,
+    payload_bytes: &[u8],
+    as_json_err: bool,
+) -> Result<(u16, Value), BridgeResponse> {
+    let mut builder = inner
+        .http
+        .post(url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(payload_bytes.to_vec());
+    if !agent_token.trim().is_empty() {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {}", agent_token.trim()));
+    }
+    let resp = builder.send().map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "upstream_unavailable",
+            format!("Upstream request failed: {e}"),
+            as_json_err,
+        )
+    })?;
+    let status = resp.status().as_u16();
+    let bytes = resp.bytes().map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "upstream_error",
+            format!("Failed reading upstream body: {e}"),
+            as_json_err,
+        )
+    })?;
+    if !(200..300).contains(&status) {
+        return Err(upstream_error_response(status, &bytes, as_json_err));
+    }
+    let val = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
+        BridgeResponse::err_json_or_text(
+            502,
+            "invalid_response",
+            format!("Invalid JSON response from upstream: {e}"),
+            as_json_err,
+        )
+    })?;
+    Ok((status, val))
+}
+
+fn handle_git_list_repos(
+    inner: &ServerInner,
+    active: &ActiveAgentTurn,
+    query: &HashMap<String, String>,
+) -> BridgeResponse {
+    let as_json = want_json(query);
+    let url = format!("{}/fed/v1/agent/git/repos", inner.server_url);
+    let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if as_json {
+        return BridgeResponse::json(200, &val);
+    }
+    let mut lines = vec!["<git_repositories>".to_owned()];
+    if let Some(arr) = val.get("repositories").and_then(Value::as_array) {
+        for r in arr {
+            let dir = r.get("dir").and_then(Value::as_str).unwrap_or("");
+            let repo_url = r.get("repoUrl").and_then(Value::as_str).unwrap_or("");
+            let status = r
+                .get("cloneStatus")
+                .and_then(Value::as_str)
+                .unwrap_or("registered");
+            let access = r
+                .get("accessMode")
+                .and_then(Value::as_str)
+                .unwrap_or("readOnly");
+            let force = r
+                .get("allowForcePush")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let branch = r
+                .get("resolvedRef")
+                .or_else(|| r.get("baseRef"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let commit = r.get("headCommit").and_then(Value::as_str).unwrap_or("");
+            lines.push(format!(
+                "  <repo dir=\"{}\" url=\"{}\" status=\"{}\" branch=\"{}\" commit=\"{}\" access=\"{}\" allow_force_push=\"{force}\" />",
+                xml_escape_attr(dir),
+                xml_escape_attr(repo_url),
+                xml_escape_attr(status),
+                xml_escape_attr(branch),
+                xml_escape_attr(commit),
+                xml_escape_attr(access),
+            ));
+        }
+    }
+    lines.push("</git_repositories>".to_owned());
+    BridgeResponse::xml(200, lines.join("\n"))
+}
+
+fn handle_git_clone(
+    inner: &ServerInner,
+    active: &ActiveAgentTurn,
+    body: &[u8],
+) -> BridgeResponse {
+    let val: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return BridgeResponse::err(400, "Invalid JSON body"),
+    };
+    let as_json = val
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"));
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "read_only_turn",
+            "Git clone is disabled on read-only or side-query turns",
+            as_json,
+        );
+    }
+    let mut forward = Map::new();
+    let mut target_is_url = false;
+    if let Some(t) = val.get("target").and_then(Value::as_str) {
+        let trimmed = t.trim();
+        if trimmed.contains("://") || trimmed.contains(':') {
+            target_is_url = true;
+            forward.insert("url".into(), Value::String(trimmed.to_owned()));
+        } else {
+            forward.insert("dir".into(), Value::String(normalize_explicit_repo_dir(trimmed)));
+        }
+    }
+    if let Some(d) = val.get("dir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if !target_is_url && forward.contains_key("dir") {
+            return BridgeResponse::err_json_or_text(
+                400,
+                "invalid_arguments",
+                "Extra [DIR] argument is only valid when cloning a remote URL",
+                as_json,
+            );
+        }
+        forward.insert("dir".into(), Value::String(normalize_explicit_repo_dir(d)));
+    }
+    if let Some(b) = val.get("branch").and_then(Value::as_str) {
+        forward.insert("branch".into(), Value::String(b.trim().to_owned()));
+    }
+    if let Some(sh) = val.get("shallow").and_then(Value::as_bool) {
+        forward.insert("shallow".into(), Value::Bool(sh));
+    }
+    let payload_bytes = serde_json::to_vec(&Value::Object(forward)).unwrap_or_default();
+    let url = format!("{}/fed/v1/agent/git/clone", inner.server_url);
+    let (_status, resp_val) = match post_json_upstream_once(
+        inner,
+        &active.agent_token,
+        &url,
+        &payload_bytes,
+        as_json,
+    ) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if as_json {
+        return BridgeResponse::json(200, &resp_val);
+    }
+    let dir = resp_val.get("dir").and_then(Value::as_str).unwrap_or("");
+    let branch = resp_val
+        .get("resolvedRef")
+        .and_then(Value::as_str)
+        .unwrap_or("HEAD");
+    let commit = resp_val
+        .get("headCommit")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    BridgeResponse::xml(
+        200,
+        format!(
+            "<git_clone dir=\"{}\" branch=\"{}\" commit=\"{}\" />",
+            xml_escape_attr(dir),
+            xml_escape_attr(branch),
+            xml_escape_attr(commit),
+        ),
+    )
+}
+
+fn handle_git_fetch(
+    inner: &ServerInner,
+    active: &ActiveAgentTurn,
+    body: &[u8],
+) -> BridgeResponse {
+    let val: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return BridgeResponse::err(400, "Invalid JSON body"),
+    };
+    let as_json = val
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"));
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "read_only_turn",
+            "Git fetch is disabled on read-only or side-query turns",
+            as_json,
+        );
+    }
+    let dir_opt = val
+        .get("dir")
+        .and_then(Value::as_str)
+        .map(normalize_explicit_repo_dir)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            infer_repo_dir_from_cwd(&active.working_dir, val.get("cwd").and_then(Value::as_str))
+        });
+    let mut forward = Map::new();
+    if let Some(d) = dir_opt {
+        forward.insert("dir".into(), Value::String(d));
+    }
+    if val.get("unshallow").and_then(Value::as_bool).unwrap_or(false) {
+        forward.insert("unshallow".into(), Value::Bool(true));
+    }
+    let payload_bytes = serde_json::to_vec(&Value::Object(forward)).unwrap_or_default();
+    let url = format!("{}/fed/v1/agent/git/fetch", inner.server_url);
+    let (_status, resp_val) = match post_json_upstream_once(
+        inner,
+        &active.agent_token,
+        &url,
+        &payload_bytes,
+        as_json,
+    ) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if as_json {
+        return BridgeResponse::json(200, &resp_val);
+    }
+    let dir = resp_val.get("dir").and_then(Value::as_str).unwrap_or("");
+    let shallow = resp_val
+        .get("shallow")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let count = resp_val
+        .get("updatedRefs")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    BridgeResponse::xml(
+        200,
+        format!(
+            "<git_fetch dir=\"{}\" updated_refs=\"{count}\" shallow=\"{shallow}\" />",
+            xml_escape_attr(dir),
+        ),
+    )
+}
+
+fn handle_git_push(
+    inner: &ServerInner,
+    active: &ActiveAgentTurn,
+    body: &[u8],
+) -> BridgeResponse {
+    let val: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return BridgeResponse::err(400, "Invalid JSON body"),
+    };
+    let as_json = val
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"));
+    if active.read_only {
+        return BridgeResponse::err_json_or_text(
+            403,
+            "read_only_turn",
+            "Git push is disabled on read-only or side-query turns",
+            as_json,
+        );
+    }
+    let dir_opt = val
+        .get("dir")
+        .and_then(Value::as_str)
+        .map(normalize_explicit_repo_dir)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            infer_repo_dir_from_cwd(&active.working_dir, val.get("cwd").and_then(Value::as_str))
+        });
+    let mut forward = Map::new();
+    if let Some(d) = dir_opt {
+        forward.insert("dir".into(), Value::String(d));
+    }
+    if let Some(b) = val.get("branch").and_then(Value::as_str) {
+        forward.insert("branch".into(), Value::String(b.trim().to_owned()));
+    }
+    if let Some(r) = val.get("local_ref").and_then(Value::as_str) {
+        forward.insert("localRef".into(), Value::String(r.trim().to_owned()));
+    }
+    if val.get("force").and_then(Value::as_bool).unwrap_or(false) {
+        forward.insert("force".into(), Value::Bool(true));
+    }
+    let payload_bytes = serde_json::to_vec(&Value::Object(forward)).unwrap_or_default();
+    let url = format!("{}/fed/v1/agent/git/push", inner.server_url);
+    let (_status, resp_val) = match post_json_upstream_once(
+        inner,
+        &active.agent_token,
+        &url,
+        &payload_bytes,
+        as_json,
+    ) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if as_json {
+        return BridgeResponse::json(200, &resp_val);
+    }
+    let dir = resp_val.get("dir").and_then(Value::as_str).unwrap_or("");
+    let branch = resp_val
+        .get("remoteBranch")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let commit = resp_val.get("commit").and_then(Value::as_str).unwrap_or("");
+    let summary = resp_val
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("pushed");
+    BridgeResponse::xml(
+        200,
+        format!(
+            "<git_push dir=\"{}\" branch=\"{}\" commit=\"{}\" summary=\"{}\" />",
+            xml_escape_attr(dir),
+            xml_escape_attr(branch),
+            xml_escape_attr(commit),
+            xml_escape_attr(summary),
+        ),
+    )
 }
 
 #[cfg(test)]

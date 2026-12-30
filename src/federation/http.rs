@@ -173,6 +173,22 @@ fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine>
         .route("/fed/v1/agent/secrets/{name}", get(agent_redeem_secret_by_name))
         .route("/fed/v1/agent/workers", get(agent_list_workers))
         .route("/fed/v1/agent/spawn", post(agent_spawn_reserve))
+        .route(
+            "/fed/v1/agent/git/repos",
+            get(super::repositories::agent_list_git_repos),
+        )
+        .route(
+            "/fed/v1/agent/git/clone",
+            post(super::repositories::agent_git_clone),
+        )
+        .route(
+            "/fed/v1/agent/git/fetch",
+            post(super::repositories::agent_git_fetch),
+        )
+        .route(
+            "/fed/v1/agent/git/push",
+            post(super::repositories::agent_git_push),
+        )
         .route_layer(middleware::from_fn_with_state(
             engine,
             authenticate_agent_middleware,
@@ -215,6 +231,15 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/me/thread-drafts/{draft_id}",
             put(update_thread_draft).delete(delete_thread_draft),
         )
+        .route(
+            "/fed/v1/me/git/test",
+            post(super::repositories::test_git_repository),
+        )
+        .route(
+            "/fed/v1/me/git-history",
+            get(super::repositories::list_my_git_history)
+                .delete(super::repositories::delete_my_git_history),
+        )
         // Discovery, peers & site resources
         .route("/fed/v1/discover", get(discover))
         .route("/fed/v1/site/peers", get(list_site_peers))
@@ -234,16 +259,6 @@ fn human_routes_inner() -> Router<FederationEngine> {
             get(get_studio_project)
                 .patch(update_studio_project)
                 .delete(delete_studio_project),
-        )
-        .route(
-            "/fed/v1/projects/{project_id}/repository",
-            get(super::repositories::get_repository)
-                .put(super::repositories::save_repository)
-                .delete(super::repositories::disconnect_repository),
-        )
-        .route(
-            "/fed/v1/projects/{project_id}/repository/test",
-            post(super::repositories::test_repository),
         )
         .route(
             "/fed/v1/projects/{project_id}/members",
@@ -270,6 +285,24 @@ fn human_routes_inner() -> Router<FederationEngine> {
         .route(
             "/fed/v1/threads/{thread_id}",
             get(get_studio_thread).patch(update_studio_thread),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/repositories",
+            get(super::repositories::list_thread_repositories)
+                .post(super::repositories::add_thread_repository),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/repositories/{dir}",
+            patch(super::repositories::update_thread_repository)
+                .delete(super::repositories::remove_thread_repository),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/repositories/{dir}/clone",
+            post(super::repositories::clone_thread_repository),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/repositories/{dir}/fetch",
+            post(super::repositories::fetch_thread_repository),
         )
         .route(
             "/fed/v1/threads/{thread_id}/pin",

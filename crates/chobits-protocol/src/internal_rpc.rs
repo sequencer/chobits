@@ -5,7 +5,8 @@
 use crate::blobs::BLOB_STREAM_CHUNK_BYTES;
 use crate::grants::{CommitBlobStageRequest, VerifiedGrant, VerifyGrantRequest};
 use crate::service_boundaries::{
-    DirIdentity, GitCredentials, PrepareCheckoutSpec, ProbeRepositoryReq,
+    DirIdentity, GitCredentials, PrepareCheckoutSpec, ProbeRepositoryReq, WorkspaceGitCloneReq,
+    WorkspaceGitFetchReq, WorkspaceGitPushReq,
 };
 use crate::spiffe::{InternalMtlsMaterial, PeerSpiffeId};
 use crate::types::{FedError, FedResult, HttpErrorEnvelope, ThreadRef};
@@ -199,6 +200,27 @@ pub struct InternalInspectResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalProbeRepoReq {
     pub req: ProbeRepositoryReq,
+    #[serde(default)]
+    pub credentials: Option<WireGitCredentials>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalGitCloneReq {
+    pub req: WorkspaceGitCloneReq,
+    #[serde(default)]
+    pub credentials: Option<WireGitCredentials>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalGitFetchReq {
+    pub req: WorkspaceGitFetchReq,
+    #[serde(default)]
+    pub credentials: Option<WireGitCredentials>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalGitPushReq {
+    pub req: WorkspaceGitPushReq,
     #[serde(default)]
     pub credentials: Option<WireGitCredentials>,
 }

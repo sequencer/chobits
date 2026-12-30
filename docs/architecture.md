@@ -117,21 +117,34 @@ schedules no work. Publish assignments and results in the thread. A running
 agent and a pending approval can coexist on a card at any stage. Closing the
 thread removes its card until it reopens.
 
-### 2.3 Project repositories
+### 2.3 Thread repositories
 
-A project administrator can connect one Git repository as a starting point
-for new threads at the home site. The server uses the administrator’s saved
-credential for the selected URL. Connecting a repository authorizes sharing
-the resulting source with local thread workspace readers and agents. Consider
-that audience when admitting participants or moving threads. Remote sites
-receive neither the connection nor its credential.
+Every thread workspace at a participating site starts as a clean, empty
+scratchpad directory (`<workspaces_dir>/<workspace_id>`). A local thread writer
+(`talk` or higher) can register zero or more Git repositories for that site's
+thread workspace, each cloned into its own top-level subdirectory
+(`<workspace_id>/<dir>`). Core remembers each human's recent repository
+selections privately so they can spawn new threads quickly without re-entering
+URLs, branches, or credentials, and without sharing credentials across users
+or projects.
 
-For example, Alice sets the project default to `main`. Bob creates a thread
-from `release/2` and posts a request. When the first agent needs the workspace,
-the server checks out `release/2` and records the commit. The agent starts
-in that checkout. Later agents at the same site see local edits. A change to
-the project default leaves this thread alone. Bob can choose an empty
-workspace for a separate planning thread.
+Each registered repository records its remote URL, branch, clone depth,
+optional credential owned by the configuring user, and access mode (`readOnly`
+for `clone`/`fetch`, or `push` with force-push disabled by default). Changing
+the remote URL or escalating access clears any credential owned by another
+user so tokens cannot be redirected. Agents run normal local `git` commands
+inside `<dir>` and use `erza git` (`list`, `clone`, `fetch`, `push`) for
+brokered remote operations so credentials stay inside `chobits` and `aigis`
+and never enter the worker, prompt, or `.git/config`. Remote sites receive
+neither the local repository registry nor its credentials.
+
+For example, Alice creates a thread and selects two repositories from her
+recent history: `app` (`autoClone: true`, `accessMode: "push"`) and `specs`
+(`autoClone: false`, on-demand `readOnly`). When the workspace initializes,
+`aigis` creates the empty scratchpad directory and clones `app` into
+`<workspace_id>/app`. The agent works in `app/`, commits locally, runs
+`erza git clone specs` only if needed, and pushes its feature branch with
+`erza git push app --branch feat/fix` without ever touching a plaintext token.
 
 ## 3. Joining from another site
 
@@ -337,7 +350,11 @@ from one release. Worker adapters retain their own lifecycles.
 Core decides which preview plugins are enabled. Aigis runs them. Workers
 and local tools edit the assigned tree directly. Participants
 coordinate concurrent edits themselves. The site provides no file ownership
-leases or automatic merge. Studio shows files and diffs in read-only Monaco.
+leases or automatic merge. Studio shows workspace files and per-file diffs in
+a pure read-only Monaco editor (displaying Git status and HEAD comparison only
+when the open file resides inside a Git repository) and provides a standalone
+**Git** panel for the thread's managed repository registry and per-repository
+working-tree changes.
 Studio's **Files** actions upload new files directly into the local working
 tree or manage directory entries under local permissions.
 

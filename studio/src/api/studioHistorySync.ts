@@ -42,6 +42,7 @@ export interface UseStudioHistorySyncInput {
   read: () => HistorySyncLatest;
   connected: boolean;
   loadThreadWorkspace: (threadId: string, force?: boolean) => Promise<void>;
+  loadThreadRepositories: (threadId: string, force?: boolean) => Promise<void>;
   dispatchNavigation: Dispatch<NavigationAction>;
   setSettingsSection: Dispatch<SetStateAction<SettingsSection>>;
   setActiveThreadId: Dispatch<SetStateAction<string>>;
@@ -73,6 +74,7 @@ export function useStudioHistorySync({
   read,
   connected,
   loadThreadWorkspace,
+  loadThreadRepositories,
   dispatchNavigation,
   setSettingsSection,
   setActiveThreadId,
@@ -134,8 +136,9 @@ export function useStudioHistorySync({
           } else {
             setScrollTargetSeq(null);
           }
-          if (connected && route.rightPanelMode === 'editor' && (route.rightPanelOpen ?? true)) {
+          if (connected && (route.rightPanelMode === 'editor' || route.rightPanelMode === 'git') && (route.rightPanelOpen ?? true)) {
             void loadThreadWorkspace(matched.id);
+            if (route.rightPanelMode === 'git') void loadThreadRepositories(matched.id);
           }
         }
         return;
@@ -175,6 +178,7 @@ export function useStudioHistorySync({
     connected,
     read,
     loadThreadWorkspace,
+    loadThreadRepositories,
     setActiveThreadId,
     setActiveWikiSlugByProject,
     dispatchNavigation,

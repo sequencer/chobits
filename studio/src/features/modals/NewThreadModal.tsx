@@ -1,7 +1,20 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, ComposedModal, DismissibleTag, InlineNotification, ModalBody, ModalFooter, ModalHeader, Theme } from '@carbon/react';
-import { Attachment as AttachmentIcon } from '@carbon/icons-react';
+import {
+  Button,
+  Checkbox,
+  ComposedModal,
+  DismissibleTag,
+  InlineNotification,
+  Layer,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  TextInput,
+  Theme,
+  Toggle,
+} from '@carbon/react';
+import { Add, Attachment as AttachmentIcon, Branch, RecentlyViewed } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
 import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
@@ -9,31 +22,69 @@ import { useDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { useI18n, useSliceT } from '../../i18n';
 import { DropdownField } from '../../components/DropdownField';
-import {
-  apiUploadBlob,
-  fetchProjectRepository,
-  type RepositoryBranches,
-} from '../../api/httpClient';
+import { FastTag as Tag } from '../../components/FastCarbon';
+import { apiUploadBlob, testGitRepository } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
-import type { Attachment, SpawnAgentInput } from '../../types/models';
+import type {
+  Attachment,
+  GitCloneHistoryEntry,
+  SpawnAgentInput,
+  ThreadRepositoryAccessMode,
+  ThreadRepositoryAuth,
+  ThreadRepositoryInput,
+} from '../../types/models';
 import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
 import '../../styles/carbon-modal.scss';
+
+function deriveClientRepoDir(repoUrl: string, explicitDir?: string): string {
+  const trimmed = explicitDir?.trim();
+  if (trimmed) return trimmed;
+  const cleaned = repoUrl.trim().replace(/\/+$/, '');
+  const seg = cleaned.split('/').pop() ?? cleaned.split(':').pop() ?? '';
+  return seg.replace(/\.git$/i, '').trim() || 'repo';
+}
+
+function repoInputFromHistory(entry: GitCloneHistoryEntry, secrets: readonly { id: string }[]): ThreadRepositoryInput {
+  const validSecret = entry.secretId && secrets.some((s) => s.id === entry.secretId) ? entry.secretId : null;
+  const auth: ThreadRepositoryAuth = entry.secretMissing || (entry.auth !== 'none' && !validSecret) ? 'none' : entry.auth;
+  const accessMode: ThreadRepositoryAccessMode = auth === 'none' ? 'readOnly' : entry.accessMode;
+  return {
+    repoUrl: entry.repoUrl,
+    dir: entry.dir,
+    ...(entry.baseRef ? { baseRef: entry.baseRef } : {}),
+    shallow: entry.shallow,
+    auth,
+    ...(auth === 'token' || auth === 'password' ? { username: entry.username } : {}),
+    ...(auth !== 'none' ? { secretId: validSecret } : {}),
+    accessMode,
+    allowForcePush: accessMode === 'push' && entry.allowForcePush,
+    autoClone: true,
+  };
+}
 
 const NewThreadModalBody = memo(function NewThreadModalBody() {
   const { locale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
+  const git = useSliceT(REPOSITORY_MESSAGES);
+  const repoIdPrefix = useId();
   const actions = useStudioActions();
-  const { theme, viewer, completionModel, projects, identities, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
+  const {
+    theme, viewer, completionModel, projects, identities, defaultProjectId,
+    savedDraft, lastAgentRename, canTalkInProject, gitCloneHistory, secrets,
+  } = useStudioSelector(
     (s) => ({
-      theme: s.theme, viewer: s.viewer, completionModel: s.completionModel, projects: s.projects, identities: s.identities, defaultProjectId: s.newThreadDefaultProjectId,
+      theme: s.theme, viewer: s.viewer, completionModel: s.completionModel, projects: s.projects,
+      identities: s.identities, defaultProjectId: s.newThreadDefaultProjectId,
       savedDraft: (s.userThreadDraftsByViewer[s.viewer] ?? [])[0] ?? null, lastAgentRename: s.lastAgentRename,
       canTalkInProject: s.canTalkInProject,
+      gitCloneHistory: s.gitCloneHistory,
+      secrets: s.secrets,
     }),
     shallowEqual,
   );
@@ -47,15 +98,22 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const spawnAgent = selectedThreadAgent(prompt, agentDraft);
   const preferredProject = defaultProjectId ?? savedDraft?.projectId;
   const resolvedProjectId = preferredProject && talkableProjects.some((p) => p.id === preferredProject) ? preferredProject : null;
-  const live = useStudioSelector((s) => s.isLiveSession);
-  const git = useSliceT(REPOSITORY_MESSAGES);
-  const [repository, setRepository] = useState<RepositoryBranches | null>(null);
-  const [workspace, setWorkspace] = useState(() => savedDraft?.projectId === resolvedProjectId
-    ? savedDraft.emptyWorkspace ? ':empty' : savedDraft.baseRef ?? '' : '');
-  const workspaceChoice = workspace === ':empty' ? { emptyWorkspace: true } : workspace ? { baseRef: workspace } : {};
-  const [lookupFailed, setLookupFailed] = useState(false);
-  const [repoError, setRepoError] = useState<unknown>(null);
-  const [repoRetryCount, setRepoRetryCount] = useState(0);
+
+  const [repositories, setRepositories] = useState<ThreadRepositoryInput[]>(() => savedDraft?.repositories ?? []);
+  const [addingCustomRepo, setAddingCustomRepo] = useState(false);
+  const [customUrl, setCustomUrl] = useState('');
+  const [customDir, setCustomDir] = useState('');
+  const [customRef, setCustomRef] = useState('');
+  const [customAuth, setCustomAuth] = useState<ThreadRepositoryAuth>('none');
+  const [customUsername, setCustomUsername] = useState('');
+  const [customSecretId, setCustomSecretId] = useState<string | null>(null);
+  const [customShallow, setCustomShallow] = useState(true);
+  const [customAccess, setCustomAccess] = useState<ThreadRepositoryAccessMode>('readOnly');
+  const [customForcePush, setCustomForcePush] = useState(false);
+  const [customAutoClone, setCustomAutoClone] = useState(true);
+  const [customBranches, setCustomBranches] = useState<string[]>([]);
+  const [testingCustomRepo, setTestingCustomRepo] = useState(false);
+  const [customRepoError, setCustomRepoError] = useState<string | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -64,31 +122,12 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const [attachedCopies, setAttachedCopies] = useState<Attachment[]>([]);
   const grants = useDraftSecretGrants(null);
-  const hasContent = Boolean(prompt.trim() || grants.length || attachedCopies.length);
+  const hasContent = Boolean(prompt.trim() || grants.length || attachedCopies.length || repositories.length);
   const [attachingCopy, setAttachingCopy] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [failedAttachFiles, setFailedAttachFiles] = useState<File[]>([]);
 
   const copyFileInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    if (!live || !resolvedProjectId) return;
-    const request = new AbortController();
-    setLookupFailed(false);
-    setRepoError(null);
-    void fetchProjectRepository(resolvedProjectId, request.signal).then((repo) => {
-      if (request.signal.aborted) return;
-      setRepository(repo);
-      setWorkspace((value) => value === ':empty' || (value !== repo?.baseRef && repo?.branches.includes(value)) ? value : '');
-    }).catch((err: unknown) => {
-      if (!request.signal.aborted) {
-        setLookupFailed(true);
-        setRepoError(err);
-      }
-    });
-    return () => request.abort();
-  }, [live, resolvedProjectId, repoRetryCount]);
-  const repoErrorDetail = lookupFailed && repoError != null ? formatServiceErrorMessage(repoError, locale) : undefined;
   const [draftConfirmOpen, setDraftConfirmOpen] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -140,6 +179,80 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   useEffect(() => {
     if (lastAgentRename) setPrompt((p) => replaceAgentMentionHandles(p, lastAgentRename.fromAddress, lastAgentRename.toAddress));
   }, [lastAgentRename]);
+
+  const resetCustomRepoForm = () => {
+    setCustomUrl('');
+    setCustomDir('');
+    setCustomRef('');
+    setCustomAuth('none');
+    setCustomUsername('');
+    setCustomSecretId(null);
+    setCustomShallow(true);
+    setCustomAccess('readOnly');
+    setCustomForcePush(false);
+    setCustomAutoClone(true);
+    setCustomBranches([]);
+    setCustomRepoError(null);
+    setAddingCustomRepo(false);
+  };
+
+  const toggleHistoryRepo = (entry: GitCloneHistoryEntry) => {
+    const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
+    setRepositories((prev) => {
+      const exists = prev.some((r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl);
+      if (exists) {
+        return prev.filter((r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() !== dirKey && r.repoUrl !== entry.repoUrl);
+      }
+      return [...prev, repoInputFromHistory(entry, secrets)];
+    });
+  };
+
+  const handleTestCustomRepo = async () => {
+    const url = customUrl.trim();
+    if (!url || testingCustomRepo) return;
+    setTestingCustomRepo(true);
+    setCustomRepoError(null);
+    try {
+      const res = await testGitRepository({
+        repoUrl: url,
+        ...(customRef.trim() ? { baseRef: customRef.trim() } : {}),
+        auth: customAuth,
+        ...(customAuth === 'token' || customAuth === 'password' ? { username: customUsername.trim() } : {}),
+        ...(customAuth !== 'none' ? { secretId: customSecretId } : {}),
+      });
+      setCustomBranches(res.branches ?? []);
+      if (!customRef.trim() && res.baseRef) setCustomRef(res.baseRef);
+      if (!customDir.trim() && res.dir) setCustomDir(res.dir);
+    } catch (err) {
+      setCustomRepoError(formatServiceErrorMessage(err, locale));
+    } finally {
+      setTestingCustomRepo(false);
+    }
+  };
+
+  const handleAddCustomRepo = () => {
+    const url = customUrl.trim();
+    if (!url) return;
+    const dir = deriveClientRepoDir(url, customDir);
+    if (repositories.some((r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dir.toLowerCase())) {
+      setCustomRepoError(`${dir}: already added`);
+      return;
+    }
+    const nextEntry: ThreadRepositoryInput = {
+      repoUrl: url,
+      dir,
+      ...(customRef.trim() ? { baseRef: customRef.trim() } : {}),
+      shallow: customShallow,
+      auth: customAuth,
+      ...(customAuth === 'token' || customAuth === 'password' ? { username: customUsername.trim() } : {}),
+      ...(customAuth !== 'none' ? { secretId: customSecretId } : {}),
+      accessMode: customAuth === 'none' ? 'readOnly' : customAccess,
+      allowForcePush: customAuth !== 'none' && customAccess === 'push' && customForcePush,
+      autoClone: customAutoClone,
+    };
+    setRepositories((prev) => [...prev, nextEntry]);
+    resetCustomRepoForm();
+  };
 
   const deleteEmptySavedDraftAndClose = useCallback(async (draftId: string) => {
     setDraftActionBusy(true);
@@ -223,15 +336,17 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     }
   };
 
+  const canSubmit = Boolean(prompt.trim() || grants.length || attachedCopies.length);
+
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
-    if (!hasContent || submitting || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
+    if (!canSubmit || submitting || attachingCopy || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     setSubmitting(true);
     setSubmitError(null);
 
     const res = await actions.createThread({
-      ...workspaceChoice,
+      ...(repositories.length > 0 ? { repositories } : {}),
       title: '',
       prompt: trimmed,
       projectId: resolvedProjectId,
@@ -245,7 +360,6 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       setSubmitting(false);
       return;
     }
-    // Store already closes modal and opens the thread on success (both connected and local modes).
   };
 
   const handleCloseConfirm = () => {
@@ -274,7 +388,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     setDraftActionBusy(true);
     setDraftError(null);
     const res = await actions.saveThreadDraft({
-      ...workspaceChoice,
+      ...(repositories.length > 0 ? { repositories } : {}),
       id: savedDraft?.id ?? null,
       title: '',
       prompt,
@@ -293,6 +407,17 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
   const blockingOverlay = Boolean(mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen);
+  const customIsHttps = !customUrl.trim() || customUrl.trim().startsWith('https://');
+  const customAuthOpts: [ThreadRepositoryAuth, string][] = customIsHttps
+    ? [['none', git('none')], ['token', git('token')], ['password', git('password')]]
+    : [['sshKey', git('sshKey')]];
+  const secretOpts: [string, string][] = [['', git('selectSecret')], ...secrets.map((s): [string, string] => [s.id, s.name])];
+  const validCustomSecretId = customSecretId && secrets.some((s) => s.id === customSecretId) ? customSecretId : null;
+  const canSubmitCustomRepo = Boolean(
+    customUrl.trim() &&
+    (customAuth === 'none' || validCustomSecretId) &&
+    ((customAuth !== 'token' && customAuth !== 'password') || customUsername.trim()),
+  );
 
   const mainModalNode = (
     <Theme theme={carbonTheme}>
@@ -357,6 +482,19 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               >
                 {attachingCopy ? t('newThreadAttachingStatus') : t('newThreadAttachCopyBtn')}
               </Button>
+              <Button
+                kind="ghost"
+                size="sm"
+                renderIcon={Branch}
+                disabled={submitting}
+                data-testid="new-thread-add-repo-btn"
+                onClick={() => setAddingCustomRepo((p) => !p)}
+              >
+                {git('addRepo')}
+              </Button>
+              {repositories.length === 0 && (
+                <Tag size="sm" type="warm-gray">{git('newThreadScratchpadBadge')}</Tag>
+              )}
             </div>
 
             {attachedCopies.length > 0 && (
@@ -394,30 +532,224 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                 )}
               </div>
             )}
+
+            {gitCloneHistory.length > 0 && (
+              <div className="cb-wb-row-wrap" data-testid="new-thread-repo-history">
+                <span className="cb-modal-helper">
+                  <RecentlyViewed size={14} aria-hidden="true" /> {git('recentHistory')}:
+                </span>
+                {gitCloneHistory.slice(0, 6).map((entry) => {
+                  const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
+                  const selected = repositories.some(
+                    (r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl,
+                  );
+                  return (
+                    <Button
+                      key={entry.repoUrl}
+                      kind={selected ? 'secondary' : 'tertiary'}
+                      size="sm"
+                      disabled={submitting}
+                      data-testid={`new-thread-history-${entry.dir}`}
+                      onClick={() => toggleHistoryRepo(entry)}
+                    >
+                      {entry.dir}{entry.baseRef ? ` (${entry.baseRef})` : ''}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+
+            {repositories.length > 0 && (
+              <div className="cb-nt-attached-copies" data-testid="new-thread-selected-repos">
+                {repositories.map((repo) => {
+                  const dir = deriveClientRepoDir(repo.repoUrl, repo.dir);
+                  const modeLabel = repo.accessMode === 'push' ? git('accessPushTag') : git('accessReadOnlyTag');
+                  const cloneLabel = repo.autoClone === false ? ` · ${git('onDemandTag')}` : '';
+                  return (
+                    <DismissibleTag
+                      key={`${dir}:${repo.repoUrl}`}
+                      size="sm"
+                      type="blue"
+                      text={`${dir}${repo.baseRef ? ` (${repo.baseRef})` : ''} · ${modeLabel}${cloneLabel}`}
+                      onClose={() => setRepositories((prev) => prev.filter((r) => r !== repo))}
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            {addingCustomRepo && (
+              <Layer withBackground>
+                <div className="cb-modal-stack-sm" data-testid="new-thread-custom-repo-form">
+                  <TextInput
+                    id={`${repoIdPrefix}-url`}
+                    size="sm"
+                    labelText={git('url')}
+                    helperText={git('urlHint')}
+                    value={customUrl}
+                    disabled={submitting || testingCustomRepo}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCustomUrl(val);
+                      setCustomBranches([]);
+                      setCustomRepoError(null);
+                      if (val.trim() && !val.trim().startsWith('https://')) setCustomAuth('sshKey');
+                      else if (customAuth === 'sshKey') setCustomAuth('none');
+                    }}
+                  />
+                  <TextInput
+                    id={`${repoIdPrefix}-dir`}
+                    size="sm"
+                    labelText={git('dirLabel')}
+                    placeholder={git('dirPlaceholder')}
+                    value={customDir}
+                    disabled={submitting || testingCustomRepo}
+                    onChange={(e) => setCustomDir(e.target.value)}
+                  />
+                  <DropdownField
+                    id={`${repoIdPrefix}-auth`}
+                    size="sm"
+                    label={git('auth')}
+                    value={customAuthOpts.some(([k]) => k === customAuth) ? customAuth : customAuthOpts[0]![0]}
+                    disabled={submitting || testingCustomRepo}
+                    options={customAuthOpts}
+                    onChange={(nextAuth) => {
+                      setCustomAuth(nextAuth);
+                      if (nextAuth === 'none') {
+                        setCustomUsername('');
+                        setCustomSecretId(null);
+                        setCustomAccess('readOnly');
+                        setCustomForcePush(false);
+                      } else if (nextAuth === 'sshKey') {
+                        setCustomUsername('');
+                      }
+                    }}
+                  />
+                  {(customAuth === 'token' || customAuth === 'password') && (
+                    <TextInput
+                      id={`${repoIdPrefix}-user`}
+                      size="sm"
+                      labelText={git('username')}
+                      value={customUsername}
+                      disabled={submitting || testingCustomRepo}
+                      onChange={(e) => setCustomUsername(e.target.value)}
+                    />
+                  )}
+                  {customAuth !== 'none' && (
+                    <DropdownField
+                      id={`${repoIdPrefix}-secret`}
+                      size="sm"
+                      label={git('secret')}
+                      value={validCustomSecretId ?? ''}
+                      disabled={submitting || testingCustomRepo}
+                      options={secretOpts}
+                      onChange={(v) => setCustomSecretId(v || null)}
+                    />
+                  )}
+                  {customBranches.length > 0 ? (
+                    <DropdownField
+                      id={`${repoIdPrefix}-branch-select`}
+                      size="sm"
+                      label={git('branch')}
+                      value={customBranches.includes(customRef) ? customRef : ''}
+                      disabled={submitting || testingCustomRepo}
+                      options={[['', git('remote')], ...customBranches.map((b): [string, string] => [b, b])]}
+                      onChange={setCustomRef}
+                    />
+                  ) : (
+                    <TextInput
+                      id={`${repoIdPrefix}-branch`}
+                      size="sm"
+                      labelText={git('branch')}
+                      placeholder={git('branchPlaceholder')}
+                      value={customRef}
+                      disabled={submitting || testingCustomRepo}
+                      onChange={(e) => setCustomRef(e.target.value)}
+                    />
+                  )}
+                  <DropdownField
+                    id={`${repoIdPrefix}-depth`}
+                    size="sm"
+                    label={git('depth')}
+                    value={customShallow ? 'shallow' : 'full'}
+                    disabled={submitting || testingCustomRepo}
+                    options={[['shallow', git('shallow')], ['full', git('full')]]}
+                    onChange={(v) => setCustomShallow(v === 'shallow')}
+                  />
+                  {customAuth !== 'none' && (
+                    <>
+                      <DropdownField
+                        id={`${repoIdPrefix}-access`}
+                        size="sm"
+                        label={git('accessMode')}
+                        value={customAccess}
+                        disabled={submitting || testingCustomRepo}
+                        options={[['readOnly', git('accessReadOnly')], ['push', git('accessPush')]]}
+                        onChange={(next) => {
+                          setCustomAccess(next);
+                          if (next !== 'push') setCustomForcePush(false);
+                        }}
+                      />
+                      {customAccess === 'push' && (
+                        <Checkbox
+                          id={`${repoIdPrefix}-force`}
+                          labelText={git('allowForcePush')}
+                          checked={customForcePush}
+                          disabled={submitting || testingCustomRepo}
+                          onChange={(_e, { checked }) => setCustomForcePush(checked)}
+                        />
+                      )}
+                    </>
+                  )}
+                  <Toggle
+                    id={`${repoIdPrefix}-autoclone`}
+                    size="sm"
+                    labelText={git('autoCloneLabel')}
+                    labelA={git('onDemandTag')}
+                    labelB={git('cloneNow')}
+                    toggled={customAutoClone}
+                    disabled={submitting || testingCustomRepo}
+                    onToggle={setCustomAutoClone}
+                  />
+                  {customRepoError && (
+                    <InlineNotification
+                      kind="error"
+                      lowContrast
+                      title={customRepoError}
+                      onCloseButtonClick={() => setCustomRepoError(null)}
+                    />
+                  )}
+                  <div className="cb-wb-row-wrap">
+                    <Button
+                      kind="tertiary"
+                      size="sm"
+                      disabled={!canSubmitCustomRepo || testingCustomRepo || submitting}
+                      onClick={() => void handleTestCustomRepo()}
+                    >
+                      {testingCustomRepo ? git('checking') : git('test')}
+                    </Button>
+                    <Button kind="ghost" size="sm" onClick={resetCustomRepoForm}>{git('cancel')}</Button>
+                    <Button
+                      kind="primary"
+                      size="sm"
+                      renderIcon={Add}
+                      disabled={!canSubmitCustomRepo || testingCustomRepo || submitting}
+                      data-testid="new-thread-custom-repo-confirm"
+                      onClick={handleAddCustomRepo}
+                    >
+                      {git('addRepo')}
+                    </Button>
+                  </div>
+                </div>
+              </Layer>
+            )}
           </div>
 
           {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
-          {lookupFailed && (
-            <div className="cb-modal-stack-sm">
-              <InlineNotification
-                kind="error"
-                lowContrast
-                hideCloseButton
-                title={git('loadError')}
-                subtitle={repoErrorDetail}
-              />
-              <Button kind="ghost" size="sm" onClick={() => setRepoRetryCount((c) => c + 1)}>
-                {git('retry')}
-              </Button>
-            </div>
-          )}
-          {repository && <DropdownField id="thread-workspace" label={git('workspace')} value={workspace}
-            onChange={setWorkspace} size="sm" type="inline"
-            options={[['', repository.baseRef], ...repository.branches.filter((b) => b !== repository.baseRef)
-              .map((b): [string, string] => [b, b]), [':empty', git('empty')]]} />}
+
           <div className="cb-nt-actions-bar">
             <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy || submitting || draftActionBusy} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
-            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!hasContent || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
+            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!canSubmit || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
               {t('newThreadCreateBtn')}
             </Button>
           </div>

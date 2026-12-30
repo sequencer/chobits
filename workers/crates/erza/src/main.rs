@@ -55,6 +55,11 @@ enum Command {
         #[command(subcommand)]
         command: BlobCommand,
     },
+    /// List, clone, fetch, or push managed thread Git repositories without exposing secrets.
+    Git {
+        #[command(subcommand)]
+        command: GitCommand,
+    },
     /// Print a granted thread secret. Never echo its value into the thread.
     Secret {
         /// Use NAME@SITE as shown on the grant. Bare NAME always selects this site.
@@ -209,6 +214,68 @@ enum BlobCommand {
         /// Unique attachment filename or full 64-hex sha256 digest.
         #[arg(value_name = "REF")]
         target: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum GitCommand {
+    /// List managed repositories registered in this thread's workspace.
+    #[command(visible_alias = "repos")]
+    List {
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clone a registered repository (using its bound server credential) or a public HTTPS URL.
+    Clone {
+        /// Registered directory name or remote Git URL.
+        #[arg(value_name = "DIR_OR_URL")]
+        target: String,
+        /// Optional destination directory name inside the workspace root.
+        #[arg(value_name = "DIR")]
+        dir: Option<String>,
+        /// Branch to check out (defaults to registered base branch or remote HEAD).
+        #[arg(short = 'b', long, value_name = "REF")]
+        branch: Option<String>,
+        /// Perform a shallow (--depth 1) clone.
+        #[arg(long, conflicts_with = "full")]
+        shallow: bool,
+        /// Perform a full-history clone.
+        #[arg(long)]
+        full: bool,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch remote refs into a managed repository directory without touching credentials.
+    Fetch {
+        /// Repository directory name (inferred from cwd or unique repo if omitted).
+        #[arg(value_name = "DIR")]
+        dir: Option<String>,
+        /// Convert a shallow checkout to full history.
+        #[arg(long)]
+        unshallow: bool,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Push a local commit from a managed repository without touching credentials.
+    Push {
+        /// Repository directory name (inferred from cwd or unique repo if omitted).
+        #[arg(value_name = "DIR")]
+        dir: Option<String>,
+        /// Target remote branch name (defaults to the current local branch).
+        #[arg(short = 'b', long, value_name = "REF")]
+        branch: Option<String>,
+        /// Local ref or commit to push (defaults to HEAD).
+        #[arg(long = "ref", value_name = "LOCAL_REF")]
+        local_ref: Option<String>,
+        /// Allow non-fast-forward push (requires allowForcePush on this repository).
+        #[arg(long)]
+        force: bool,
+        /// Output structured JSON instead of XML.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -633,6 +700,137 @@ fn execute_command(
             out.flush()?;
             Ok(())
         }
+        Command::Git {
+            command: GitCommand::List { json },
+        } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let qs = if json { "?format=json" } else { "" };
+            let resp = client.get(format!("{base}/git/repos{qs}")).send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Command::Git {
+            command:
+                GitCommand::Clone {
+                    target,
+                    dir,
+                    branch,
+                    shallow,
+                    full,
+                    json,
+                },
+        } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let mut payload = serde_json::Map::new();
+            payload.insert("target".to_owned(), json!(target));
+            if let Some(d) = dir {
+                payload.insert("dir".to_owned(), json!(d));
+            }
+            if let Some(b) = branch {
+                payload.insert("branch".to_owned(), json!(b));
+            }
+            if shallow {
+                payload.insert("shallow".to_owned(), json!(true));
+            } else if full {
+                payload.insert("shallow".to_owned(), json!(false));
+            }
+            if json {
+                payload.insert("format".to_owned(), json!("json"));
+            }
+            let resp = client
+                .post(format!("{base}/git/clone"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&Value::Object(payload))?)
+                .send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Command::Git {
+            command:
+                GitCommand::Fetch {
+                    dir,
+                    unshallow,
+                    json,
+                },
+        } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let mut payload = serde_json::Map::new();
+            if let Some(d) = dir {
+                payload.insert("dir".to_owned(), json!(d));
+            } else if let Ok(cwd) = env::current_dir() {
+                payload.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
+            }
+            if unshallow {
+                payload.insert("unshallow".to_owned(), json!(true));
+            }
+            if json {
+                payload.insert("format".to_owned(), json!("json"));
+            }
+            let resp = client
+                .post(format!("{base}/git/fetch"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&Value::Object(payload))?)
+                .send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        Command::Git {
+            command:
+                GitCommand::Push {
+                    dir,
+                    branch,
+                    local_ref,
+                    force,
+                    json,
+                },
+        } => {
+            let base = resolve_bridge_base_url(bridge_url_override)?;
+            let client = build_client()?;
+            let mut payload = serde_json::Map::new();
+            if let Some(d) = dir {
+                payload.insert("dir".to_owned(), json!(d));
+            } else if let Ok(cwd) = env::current_dir() {
+                payload.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
+            }
+            if let Some(b) = branch {
+                payload.insert("branch".to_owned(), json!(b));
+            }
+            if let Some(r) = local_ref {
+                payload.insert("local_ref".to_owned(), json!(r));
+            }
+            if force {
+                payload.insert("force".to_owned(), json!(true));
+            }
+            if json {
+                payload.insert("format".to_owned(), json!("json"));
+            }
+            let resp = client
+                .post(format!("{base}/git/push"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&Value::Object(payload))?)
+                .send()?;
+            let (_hdrs, bytes) = check_response_bytes(resp, json)?;
+            out.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+            Ok(())
+        }
         Command::Secret { name } => {
             let base = resolve_bridge_base_url(bridge_url_override)?;
             let client = build_client()?;
@@ -820,6 +1018,58 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&sv(&["git", "list", "--json"])).unwrap(),
+            Command::Git {
+                command: GitCommand::List { json: true },
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["git", "clone", "app", "--branch", "dev", "--full"])).unwrap(),
+            Command::Git {
+                command: GitCommand::Clone {
+                    target: "app".to_owned(),
+                    dir: None,
+                    branch: Some("dev".to_owned()),
+                    shallow: false,
+                    full: true,
+                    json: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["git", "fetch", "app", "--unshallow", "--json"])).unwrap(),
+            Command::Git {
+                command: GitCommand::Fetch {
+                    dir: Some("app".to_owned()),
+                    unshallow: true,
+                    json: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&[
+                "git",
+                "push",
+                "app",
+                "--branch",
+                "feat/x",
+                "--ref",
+                "HEAD~1",
+                "--force",
+                "--json"
+            ]))
+            .unwrap(),
+            Command::Git {
+                command: GitCommand::Push {
+                    dir: Some("app".to_owned()),
+                    branch: Some("feat/x".to_owned()),
+                    local_ref: Some("HEAD~1".to_owned()),
+                    force: true,
+                    json: true,
+                },
+            }
+        );
+        assert_eq!(
             parse_args(&sv(&["agent", "harnesses", "--site", "site-b", "--json"])).unwrap(),
             Command::Agent {
                 command: AgentCommand::Harnesses {
@@ -910,6 +1160,9 @@ mod tests {
             vec!["thread", "reply", "--to", "1", "--json", "hi"],
             vec!["blob", "upload", ".", "--json"],
             vec!["agent", "spawn", "--harness", "codex", "--json"],
+            vec!["git", "clone", "app", "--json"],
+            vec!["git", "fetch", "app", "--json"],
+            vec!["git", "push", "app", "--json"],
         ] {
             let mut out = Vec::new();
             let err = execute_command(

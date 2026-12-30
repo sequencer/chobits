@@ -3,15 +3,15 @@ import type { StudioBootstrapResponse } from '../api/httpClient';
 import { parseIdentityAddress } from '../api/wakePlan';
 import {
   INITIAL_APPROVAL_HISTORY, INITIAL_EXECUTION_GATE_POLICY, INITIAL_EXECUTION_HOLDS,
-  INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_IDENTITIES,
+  INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_GIT_CLONE_HISTORY, INITIAL_IDENTITIES,
   INITIAL_INVITATIONS, INITIAL_PROJECTS, INITIAL_RESOURCE_SHARES,
-  INITIAL_SITES, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
+  INITIAL_SITES, INITIAL_THREAD_REPOSITORIES_BY_THREAD, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
   INITIAL_WIKI_BY_PROJECT, INITIAL_WORKER_RESOURCES, REMOTE_JOINED_THREAD_SEED,
 } from '../__tests__/fixtures';
 import type {
-  ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
+  ApprovalHistoryItem, Cronjob, CronjobRun, ExecutionGateHold, ExecutionGatePolicy, GitCloneHistoryEntry, Identity, NewThreadDraft,
   Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretAuditEvent, SecretLease, SiteInfo, StudioTeam, Thread,
-  ThreadInvitation, ThreadPlan, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
+  ThreadInvitation, ThreadManagedRepository, ThreadPlan, ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
   WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
@@ -50,6 +50,8 @@ export interface DemoWorldState {
   filesByThread: Record<string, WorkspaceFile[]>;
   foldersByThread: Record<string, string[]>;
   gitByThread: Record<string, WorkspaceGitRepo>;
+  threadRepositoriesByThread?: Record<string, ThreadManagedRepository[]>;
+  gitCloneHistoryByViewer?: Record<string, GitCloneHistoryEntry[]>;
   loginSessions: Record<string, WorkerLoginSession>;
 }
 
@@ -287,7 +289,10 @@ export function createInitialDemoWorldState(): DemoWorldState {
     userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
     resourceShares: INITIAL_RESOURCE_SHARES, approvalHistory: INITIAL_APPROVAL_HISTORY,
     preferencesByViewer: { 'alice@laptop': { ...DEFAULT_PREFS } },
-    filesByThread, foldersByThread: deriveFoldersByThread(filesByThread), gitByThread: INITIAL_GIT_BY_THREAD, loginSessions: {},
+    filesByThread, foldersByThread: deriveFoldersByThread(filesByThread), gitByThread: INITIAL_GIT_BY_THREAD,
+    threadRepositoriesByThread: INITIAL_THREAD_REPOSITORIES_BY_THREAD,
+    gitCloneHistoryByViewer: INITIAL_GIT_CLONE_HISTORY,
+    loginSessions: {},
   });
 }
 
@@ -318,6 +323,8 @@ export function buildBootstrapForWorld(
     resourceShares: state.resourceShares, approvalHistory: state.approvalHistory,
     cronjobs: (state.cronjobs ?? []).filter((j) => isSiteAdmin || sameDemoIdentity(j.ownerAddress, viewer)),
     secrets: (state.secrets ?? []).filter((s) => sameDemoIdentity(s.ownerAddress, viewer)),
+    gitCloneHistory: state.gitCloneHistoryByViewer?.[viewer] ?? [],
+    threadRepositoriesByThread: state.threadRepositoriesByThread ?? {},
     preferences: state.preferencesByViewer[viewer] ?? { ...DEFAULT_PREFS },
     filesByThread: state.filesByThread, foldersByThread: state.foldersByThread, gitByThread: state.gitByThread,
   });

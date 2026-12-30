@@ -80,6 +80,18 @@ pub fn workspace_internal_routes(
             "/internal/v1/workspaces/{ws_id}/git-status",
             get(ws_int_git_status),
         )
+        .route(
+            "/internal/v1/workspaces/{ws_id}/git-clone",
+            post(ws_int_git_clone),
+        )
+        .route(
+            "/internal/v1/workspaces/{ws_id}/git-fetch",
+            post(ws_int_git_fetch),
+        )
+        .route(
+            "/internal/v1/workspaces/{ws_id}/git-push",
+            post(ws_int_git_push),
+        )
         // Preview supervision endpoints (Core -> Workspace)
         .route("/internal/v1/previews/catalog", get(ws_int_preview_catalog))
         .route("/internal/v1/previews/files", post(ws_int_preview_files))
@@ -281,6 +293,33 @@ async fn ws_int_git_status(
     Path(ws_id): Path<String>,
 ) -> FedResult<Json<WorkspaceGitRepoDto>> {
     Ok(Json(state.workspace.git_status(ws_id).await?))
+}
+
+async fn ws_int_git_clone(
+    State(state): State<WorkspaceInternalState>,
+    Path(ws_id): Path<String>,
+    Json(req): Json<InternalGitCloneReq>,
+) -> FedResult<Json<WorkspaceGitCloneResp>> {
+    let creds = req.credentials.map(GitCredentials::try_from).transpose()?;
+    Ok(Json(state.workspace.git_clone_repo(ws_id, req.req, creds).await?))
+}
+
+async fn ws_int_git_fetch(
+    State(state): State<WorkspaceInternalState>,
+    Path(ws_id): Path<String>,
+    Json(req): Json<InternalGitFetchReq>,
+) -> FedResult<Json<WorkspaceGitFetchResp>> {
+    let creds = req.credentials.map(GitCredentials::try_from).transpose()?;
+    Ok(Json(state.workspace.git_fetch_repo(ws_id, req.req, creds).await?))
+}
+
+async fn ws_int_git_push(
+    State(state): State<WorkspaceInternalState>,
+    Path(ws_id): Path<String>,
+    Json(req): Json<InternalGitPushReq>,
+) -> FedResult<Json<WorkspaceGitPushResp>> {
+    let creds = req.credentials.map(GitCredentials::try_from).transpose()?;
+    Ok(Json(state.workspace.git_push_repo(ws_id, req.req, creds).await?))
 }
 
 // Preview internal endpoints on Workspace

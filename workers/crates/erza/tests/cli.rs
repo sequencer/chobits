@@ -15,6 +15,8 @@ fn json_usage_errors_use_stderr_even_when_parse_fails_before_json() {
         &["thread", "show", "invalid", "--json"],
         &["thread", "log", "--json", "--unknown"],
         &["blob", "upload", "--json"],
+        &["git", "clone", "--json"],
+        &["git", "clone", "app", "--shallow", "--full", "--json"],
     ] {
         let output = agent(args);
         assert_eq!(output.status.code(), Some(2));
@@ -35,6 +37,8 @@ fn help_and_version_print_once_without_a_bridge() {
         &["thread", "--help"],
         &["agent", "--help"],
         &["blob", "--help"],
+        &["git", "--help"],
+        &["git", "push", "--help"],
         &["help", "agent", "spawn"],
         &["agent", "spawn", "--json", "--help"],
         &["--version"],

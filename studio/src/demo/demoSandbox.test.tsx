@@ -386,7 +386,8 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     const listed = await apiListWorkspaceFiles('th-42');
     expect(listed.files.length).toBeGreaterThan(0);
     const git = await apiGetWorkspaceGitStatus('th-42');
-    expect(git.isGitRepo).toBe(true);
+    expect(git.isGitRepo).toBe(false);
+    expect(git.repos?.map((r) => r.root)).toEqual(['rtl', 'tb']);
     server.expireAllGrants();
     const firstFile = await apiGetWorkspaceFile('th-42', listed.files[0]!.path);
     expect(firstFile.contentLoaded).toBe(true);

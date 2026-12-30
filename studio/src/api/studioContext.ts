@@ -8,12 +8,12 @@ import type {
 import type {
   AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
-  CronjobTriggerKind, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, Identity, IdentityPopoverState,
+  CronjobTriggerKind, ExecutionGateHold, ExecutionGatePolicy, FuseReviewComment, GitCloneHistoryEntry, Identity, IdentityPopoverState,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectSection, ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
   SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo, ThreadFuseDraft,
-  ThreadInvitation, ThreadPlan, ThreadPostItem, ThreadRole, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
+  ThreadInvitation, ThreadManagedRepository, ThreadPlan, ThreadPostItem, ThreadRepositoryInput, ThreadRepositoryPatch, ThreadRole, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
@@ -60,7 +60,7 @@ export interface StudioApi {
   setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setSiteConsoleOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
-  saveThreadDraft(input: { baseRef?: string; emptyWorkspace?: boolean; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): Promise<{ draftId?: string; error?: string }>;
+  saveThreadDraft(input: { repositories?: ThreadRepositoryInput[]; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): Promise<{ draftId?: string; error?: string }>;
   deleteThreadDraft(draftId?: string): Promise<{ error?: string }>; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
   markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;
@@ -79,7 +79,7 @@ export interface StudioApi {
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): Promise<{ slug?: string; error?: string }>;
   deleteProjectWikiPage(projectId: string, slug: string): Promise<{ error?: string }>; moveThreadToProject(threadId: string, projectId: string | null): Promise<{ error?: string }>;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
-  createThread(input: { baseRef?: string; emptyWorkspace?: boolean; draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput; attachments?: Attachment[] }): Promise<{ threadId?: string; error?: string }>;
+  createThread(input: { repositories?: ThreadRepositoryInput[]; draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput; attachments?: Attachment[] }): Promise<{ threadId?: string; error?: string }>;
   setThreadStatus(threadId: string, status: Thread['status']): Promise<{ error?: string }>;
   setThreadSummaryAgent(threadId: string, agentAddress: string | null): Promise<{ error?: string }>;
   refreshThreadSummary(threadId: string): Promise<{ error?: string }>; updateThreadSummaryManual(threadId: string, summary: string): Promise<{ error?: string }>;
@@ -115,6 +115,14 @@ export interface StudioApi {
   configureCompletion(change: ProviderChange): Promise<void>;
   updateExecutionGatePolicy(patch: Partial<ExecutionGatePolicy>): Promise<{ error?: string }>;
   loadThreadWorkspace(threadId: string, force?: boolean): Promise<void>;
+  loadThreadRepositories(threadId: string, force?: boolean): Promise<void>;
+  refreshGitCloneHistory(): Promise<void>;
+  deleteGitCloneHistoryEntry(repoUrl: string): Promise<{ error?: string }>;
+  addThreadRepository(threadId: string, input: ThreadRepositoryInput): Promise<{ repo?: ThreadManagedRepository; error?: string }>;
+  updateThreadRepository(threadId: string, dir: string, patch: ThreadRepositoryPatch): Promise<{ repo?: ThreadManagedRepository; error?: string }>;
+  removeThreadRepository(threadId: string, dir: string): Promise<{ error?: string }>;
+  cloneThreadRepository(threadId: string, dir: string): Promise<{ repo?: ThreadManagedRepository; error?: string }>;
+  fetchThreadRepositoryRemote(threadId: string, dir: string, unshallow?: boolean): Promise<{ error?: string }>;
   openThreadInfoPanel(): void; openStudioEditorAlone(threadId: string): void;
   toggleRightPanelMode(mode: RightPanelMode, threadId?: string): void; openAttachmentInEditor(threadId: string, filePath: string): void;
   toggleFileBrowser(): void; setFileBrowserOpen(open: boolean): void;
@@ -165,7 +173,9 @@ export interface StudioContextValue extends StudioApi {
   workspaceFileErrorByThread: Record<string, { path: string; message: string } | null>;
   resourceShares: ResourceShare[]; approvalHistory: ApprovalHistoryItem[]; workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];
-  cronjobModalState: CronjobModalState; secrets: UserSecret[]; theme: ThemeMode; viewer: string;
+  cronjobModalState: CronjobModalState; secrets: UserSecret[]; gitCloneHistory: GitCloneHistoryEntry[];
+  threadRepositoriesByThread: Record<string, ThreadManagedRepository[]>;
+  theme: ThemeMode; viewer: string;
   sites: SiteInfo[]; identities: Identity[]; projects: Project[]; threads: Thread[];
   centerView: CenterViewMode; projectSection?: ProjectSection; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null; threadFocusSeq: number | null;

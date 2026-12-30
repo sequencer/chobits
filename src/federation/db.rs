@@ -359,6 +359,15 @@ impl FedDb {
                 .execute(&mut *tx)
                 .await?;
         }
+        if !draft_columns.iter().any(|name| name == "repositories_json") {
+            sqlx::query("ALTER TABLE user_thread_drafts ADD COLUMN repositories_json TEXT NOT NULL DEFAULT '[]'")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::raw_sql(include_str!("../../sql/009_thread_repositories.sql"))
+            .execute(&mut *tx)
+            .await
+            .context("Applying sql/009_thread_repositories.sql")?;
         let provider_column: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('studio_completion_provider')
              WHERE name = 'provider_json')",

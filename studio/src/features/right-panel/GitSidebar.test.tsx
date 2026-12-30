@@ -1,0 +1,259 @@
+// @vitest-environment happy-dom
+import '../../lib/carbonSetup';
+import { act, useContext, useMemo } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  INITIAL_FILES_BY_THREAD,
+  INITIAL_GIT_BY_THREAD,
+  INITIAL_GIT_CLONE_HISTORY,
+  INITIAL_IDENTITIES,
+  INITIAL_PROJECTS,
+  INITIAL_SITES,
+  INITIAL_THREAD_REPOSITORIES_BY_THREAD,
+  INITIAL_THREADS,
+} from '../../__tests__/fixtures';
+import * as api from '../../api/httpClient';
+import { StudioStoreContext, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { StudioProvider } from '../../api/studioStore';
+import { I18nProvider } from '../../i18n';
+import { FileBrowser } from '../editor/FileBrowser';
+import { StudioEditorPane } from '../editor/StudioEditorPane';
+import { NewThreadModal } from '../modals/NewThreadModal';
+import { GitSidebar } from './GitSidebar';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const container = document.createElement('div');
+let root: ReturnType<typeof createRoot> | null = null;
+
+afterEach(async () => {
+  if (root && container.isConnected) {
+    await act(async () => root!.unmount());
+  }
+  root = null;
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+const th42 = INITIAL_THREADS[0]!;
+const baseBootstrap = {
+  viewer: 'alice@laptop',
+  preferences: { locale: 'en' as const },
+  sites: INITIAL_SITES,
+  identities: INITIAL_IDENTITIES,
+  projects: INITIAL_PROJECTS,
+  threads: INITIAL_THREADS,
+  filesByThread: INITIAL_FILES_BY_THREAD,
+  gitByThread: INITIAL_GIT_BY_THREAD,
+  threadRepositoriesByThread: INITIAL_THREAD_REPOSITORIES_BY_THREAD,
+  gitCloneHistory: INITIAL_GIT_CLONE_HISTORY['alice@laptop']!,
+};
+
+function createEditorStoreProxy(
+  parent: NonNullable<React.ContextType<typeof StudioStoreContext>>,
+  activeFile: string,
+) {
+  let cachedBase: ReturnType<typeof parent.getSnapshot> | null = null;
+  let cachedSnap: ReturnType<typeof parent.getSnapshot> | null = null;
+  return {
+    ...parent,
+    getSnapshot: () => {
+      const base = parent.getSnapshot();
+      if (base === cachedBase && cachedSnap) return cachedSnap;
+      cachedBase = base;
+      cachedSnap = {
+        ...base,
+        openTabsByThread: { ...base.openTabsByThread, [th42.id]: [activeFile] },
+        activeFileByThread: { ...base.activeFileByThread, [th42.id]: activeFile },
+      };
+      return cachedSnap;
+    },
+  };
+}
+
+function EditorFileHarness({ activeFile }: { activeFile: string }) {
+  const parent = useContext(StudioStoreContext)!;
+  const wrapped = useMemo(() => createEditorStoreProxy(parent, activeFile), [activeFile, parent]);
+
+  return (
+    <StudioStoreContext.Provider value={wrapped}>
+      <StudioEditorPane thread={th42} />
+    </StudioStoreContext.Provider>
+  );
+}
+
+describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, and NewThreadModal repo presets', () => {
+  it('keeps FileBrowser pure without Changes tab, GitBranchPopover, or git status marks', async () => {
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={baseBootstrap}>
+            <FileBrowser
+              thread={th42}
+              files={INITIAL_FILES_BY_THREAD['th-42']!}
+              activeFile="rtl/cache_ctrl.sv"
+              canTalk={true}
+              fontSize={13}
+              onZoom={() => {}}
+            />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector('.cb-browser-switcher')).toBeNull();
+    expect(container.querySelector('.cb-branch-trigger')).toBeNull();
+    expect(container.querySelector('.cb-file-tree-git')).toBeNull();
+    expect(container.textContent).not.toContain('Changes');
+  });
+
+  it('shows per-file Git branch/status in StudioEditorPane only for files inside a Git repo, and zero Git UI for scratchpad files', async () => {
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={baseBootstrap}>
+            <EditorFileHarness activeFile="rtl/cache_ctrl.sv" />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const repoGit = container.querySelector('[data-testid="editor-file-git-status"]');
+    expect(repoGit).not.toBeNull();
+    expect(repoGit?.textContent).toContain('rtl');
+    expect(repoGit?.textContent).toContain('fix/axi-bresp-backpressure');
+    expect(container.querySelector('button[aria-label="Changes since HEAD"]')).not.toBeNull();
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={baseBootstrap}>
+            <EditorFileHarness activeFile="README.md" />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="editor-file-git-status"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Changes since HEAD"]')).toBeNull();
+  });
+
+  it('renders managed repositories, recent clone history, and opens diff when clicking a working-tree change in GitSidebar', async () => {
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    function Harness() {
+      const mode = useStudioSelector((s) => s.rightPanelMode);
+      const activeFile = useStudioSelector((s) => s.activeFileByThread[th42.id] ?? '');
+      const comparing = useStudioSelector((s) => Boolean(s.compareFileByThread[th42.id]?.['rtl/cache_ctrl.sv']));
+      return (
+        <div>
+          <output data-testid="panel-state">{`${mode}:${activeFile}:${comparing}`}</output>
+          <GitSidebar thread={th42} />
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={baseBootstrap}>
+            <Harness />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="git-repo-card-rtl"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="git-repo-card-tb"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="git-clone-history"]')).not.toBeNull();
+
+    const changeBtn = container.querySelector<HTMLButtonElement>('[data-testid="git-change-item-rtl/cache_ctrl.sv"]');
+    expect(changeBtn).not.toBeNull();
+    await act(async () => {
+      changeBtn!.click();
+    });
+
+    expect(container.querySelector('[data-testid="panel-state"]')?.textContent).toBe('editor:rtl/cache_ctrl.sv:true');
+  });
+
+  it('supports selecting recent clone history presets in NewThreadModal and submits repositories', async () => {
+    document.body.appendChild(container);
+    root = createRoot(container);
+    vi.spyOn(api, 'openStudioEventStream').mockReturnValue(() => {});
+    vi.spyOn(api, 'fetchSiteReadiness').mockResolvedValue(null);
+    const createSpy = vi.spyOn(api, 'apiCreateThread').mockResolvedValue({
+      thread: { ...th42, id: 'th-new', iid: 99, title: 'Multi repo' },
+    });
+    vi.spyOn(api, 'fetchThreadRepositories').mockResolvedValue([]);
+    vi.spyOn(api, 'fetchGitCloneHistory').mockResolvedValue(INITIAL_GIT_CLONE_HISTORY['alice@laptop']!);
+
+    function ModalOpener() {
+      const actions = useStudioActions();
+      return (
+        <>
+          <button type="button" data-testid="open-new-thread" onClick={() => actions.openNewThreadModal(null)}>
+            Open
+          </button>
+          <NewThreadModal />
+        </>
+      );
+    }
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            session={{
+              viewer: 'alice@laptop',
+              sessionKey: 'test',
+              isSiteAdmin: false,
+              bootstrap: baseBootstrap,
+            }}
+          >
+            <ModalOpener />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-new-thread"]')!.click();
+    });
+
+    const histBtn = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-rtl"]');
+    expect(histBtn).not.toBeNull();
+    await act(async () => {
+      histBtn!.click();
+    });
+    expect(document.querySelector('[data-testid="new-thread-selected-repos"]')?.textContent).toContain('rtl');
+
+    const textarea = document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, 'Inspect rtl repo');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const submitBtn = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!;
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy.mock.calls[0]![0].repositories).toEqual([
+      expect.objectContaining({
+        dir: 'rtl',
+        repoUrl: 'https://git.chobits.internal/silicon/axi-cache-rtl.git',
+        baseRef: 'fix/axi-bresp-backpressure',
+        autoClone: true,
+      }),
+    ]);
+  });
+});

@@ -13,9 +13,9 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'formatActionError' | 'handleMutationFailure' | 'refreshBootstrapFromBackend' | 'showThread'
+  | 'connected' | 'loc' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadRepositories' | 'refreshBootstrapFromBackend' | 'showThread'
   | 'mapThread' | 'syncThread' | 'withCanTalk' | 'withCanAdmin' | 'setThreads'
-  | 'setFilesByThread' | 'setGitByThread' | 'setUserPinnedByViewer' | 'setUserThreadDraftsByViewer'
+  | 'setFilesByThread' | 'setGitByThread' | 'setGitCloneHistory' | 'setUserPinnedByViewer' | 'setUserThreadDraftsByViewer'
   | 'setNewThreadModalOpen'
 > & ReadState<
   | 'canPinThread' | 'getProject' | 'getThreadAccess' | 'identities' | 'isSiteAdmin' | 'threads'
@@ -23,8 +23,8 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createThreadActions({
-  read, connected, loc, formatActionError, handleMutationFailure, refreshBootstrapFromBackend, showThread,
-  mapThread, syncThread, withCanTalk, withCanAdmin, setThreads, setFilesByThread, setGitByThread,
+  read, connected, loc, formatActionError, handleMutationFailure, loadThreadRepositories, refreshBootstrapFromBackend, showThread,
+  mapThread, syncThread, withCanTalk, withCanAdmin, setThreads, setFilesByThread, setGitByThread, setGitCloneHistory,
   setUserPinnedByViewer, setUserThreadDraftsByViewer, setNewThreadModalOpen,
 }: Dependencies) {
   return {
@@ -32,7 +32,10 @@ export function createThreadActions({
       const cur = read();
       const existingId = input.id || cur.userThreadDraftsByViewer[cur.viewer]?.[0]?.id || null;
       const id = existingId || `draft-${shortHex(6)}`;
-      const payload = { baseRef: input.baseRef, emptyWorkspace: input.emptyWorkspace, title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent };
+      const payload = {
+        ...(input.repositories?.length ? { repositories: input.repositories } : {}),
+        title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent,
+      };
       const draft: NewThreadDraft = { id, ...payload, updatedAt: nowTime() };
       if (!connected) {
         setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], draft) }));
@@ -101,7 +104,7 @@ export function createThreadActions({
       try {
         const res = await api.apiCreateThread({
           ...payload,
-          baseRef: input.baseRef, emptyWorkspace: input.emptyWorkspace,
+          ...(input.repositories?.length ? { repositories: input.repositories } : {}),
           idempotencyKey: idemKey,
         });
         const srv = res?.thread;
@@ -112,6 +115,12 @@ export function createThreadActions({
         setThreads((p) => [srv, ...p.filter((t) => t.id !== srv.id)]);
         if (res.files) setFilesByThread((p) => ({ ...p, [srv.id]: res.files! }));
         if (res.git) setGitByThread((p) => ({ ...p, [srv.id]: res.git! }));
+        if (input.repositories?.length) {
+          void loadThreadRepositories(srv.id, true);
+          void api.fetchGitCloneHistory().then((history) => {
+            if (Array.isArray(history)) setGitCloneHistory(history);
+          }).catch(() => {});
+        }
         showThread(srv.id);
         setNewThreadModalOpen(false);
         if (input.draftId) {

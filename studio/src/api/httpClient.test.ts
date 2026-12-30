@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   addStudioTeamMember,
+  addThreadRepository,
   apiCancelStudioRun,
   apiCreatePost,
   apiCreateThread,
@@ -12,6 +13,11 @@ import {
   apiListGateHolds,
   apiMintSecretLeases,
   apiSetSecretGrantSites,
+  cloneThreadRepository,
+  deleteGitCloneHistory,
+  fetchGitCloneHistory,
+  fetchThreadRepositories,
+  fetchThreadRepositoryRemote,
   fetchThreadSecretGrants,
   fetchCronjobs,
   fetchUserSecrets,
@@ -34,11 +40,14 @@ import {
   openStudioEventStream,
   parseAuthErrorFromApiError,
   removeStudioTeamMember,
+  removeThreadRepository,
   requestBorrowWorkerAccountSlot,
   startWorkerLoginSession,
   submitWorkerLoginSession,
   subscribeHttpAuthErrors,
+  testGitRepository,
   updateStudioTeam,
+  updateThreadRepository,
   updateWorkerAccountSlot,
   type HttpAuthError,
 } from './httpClient';
@@ -122,14 +131,35 @@ describe('httpClient v2 wire contracts', () => {
     expect(agent.originThreadId).toBe('thread');
   });
 
-  it('keeps repository choices separate from the opening post', async () => {
+  it('keeps thread repository choices structured and supports thread git registry endpoints', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => Response.json({ id: 'thread', items: [] }));
     globalThis.fetch = fetchMock as typeof fetch;
     const input = { title: 'Review', prompt: 'Review this', projectId: 'proj', summaryAgent: null };
-    await apiCreateThread({ ...input, baseRef: 'feature/login' });
-    await apiCreateThread({ ...input, emptyWorkspace: true });
-    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ ...input, baseRef: 'feature/login' });
-    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ ...input, emptyWorkspace: true });
+    const repos = [{ repoUrl: 'https://example.org/org/app.git', dir: 'app', baseRef: 'feature/login', auth: 'none' as const, autoClone: true }];
+    await apiCreateThread({ ...input, repositories: repos });
+    await apiCreateThread(input);
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ ...input, repositories: repos });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual(input);
+
+    await testGitRepository({ repoUrl: 'https://example.org/org/app.git', auth: 'none' });
+    await fetchGitCloneHistory();
+    await deleteGitCloneHistory('https://example.org/org/app.git');
+    await fetchThreadRepositories('th-1');
+    await addThreadRepository('th-1', repos[0]!);
+    await updateThreadRepository('th-1', 'app', { accessMode: 'push', allowForcePush: false });
+    await cloneThreadRepository('th-1', 'app');
+    await fetchThreadRepositoryRemote('th-1', 'app', true);
+    await removeThreadRepository('th-1', 'app');
+
+    expect(fetchMock.mock.calls[2]![0]).toBe('/fed/v1/me/git/test');
+    expect(fetchMock.mock.calls[3]![0]).toBe('/fed/v1/me/git-history');
+    expect(fetchMock.mock.calls[4]![0]).toBe('/fed/v1/me/git-history?repoUrl=https%3A%2F%2Fexample.org%2Forg%2Fapp.git');
+    expect(fetchMock.mock.calls[5]![0]).toBe('/fed/v1/threads/th-1/repositories');
+    expect(fetchMock.mock.calls[6]![0]).toBe('/fed/v1/threads/th-1/repositories');
+    expect(fetchMock.mock.calls[7]![0]).toBe('/fed/v1/threads/th-1/repositories/app');
+    expect(fetchMock.mock.calls[8]![0]).toBe('/fed/v1/threads/th-1/repositories/app/clone');
+    expect(fetchMock.mock.calls[9]![0]).toBe('/fed/v1/threads/th-1/repositories/app/fetch');
+    expect(fetchMock.mock.calls[10]![0]).toBe('/fed/v1/threads/th-1/repositories/app');
   });
 
   it('submits a new thread and selected agent in the same create request', async () => {

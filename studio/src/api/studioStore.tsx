@@ -94,6 +94,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     applyBootstrap: backend.applyBootstrap,
     onSessionSwitch,
     loadThreadWorkspace: backend.loadThreadWorkspace,
+    loadThreadRepositories: backend.loadThreadRepositories,
     read,
   });
   const history = useStudioHistorySync({
@@ -103,6 +104,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     read,
     connected: isLiveSession,
     loadThreadWorkspace: backend.loadThreadWorkspace,
+    loadThreadRepositories: backend.loadThreadRepositories,
   });
   const actions = useMemo(() => createStudioActions(createActionServices({
     read, updates, backend, history, inputs, frameRequests, subscribeLogin,

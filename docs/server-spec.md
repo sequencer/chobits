@@ -337,9 +337,9 @@ the thread revision, post sequence, wakes, approvals or access grants.
 Uncategorized has no shared board.
 
 Studio bootstrap includes the viewer-authorized `workerAccounts`, `teams`,
-`cronjobs`, `secrets`, `resourceShares` and `approvalHistory` arrays. Secret
-entries contain metadata only. The cronjob, secret, lease minting and gate
-hold list responses are JSON arrays.
+`cronjobs`, `secrets`, `gitCloneHistory`, `resourceShares` and `approvalHistory` arrays.
+Secret and clone-history entries contain metadata only (never secret values).
+The cronjob, secret, lease minting and gate hold list responses are JSON arrays.
 
 #### Thread secret grants
 
@@ -1099,16 +1099,17 @@ owned by `aigis:aigis` (with `UMask=0077`), while `chobits` (`974`) and
 masks `/var/lib/aigis` and `/var/lib/chobits/credentials` from worker harnesses.
 Only the local server allocates the ID. The same remote thread ID
 at another home cannot collide. Inviting someone creates no filesystem mount.
-Initialize on first authorized local use from an empty scratchpad or a clean
-checkout of the chosen repository and resolved base commit. Follow the
+Initialize on first authorized local use as a clean, empty `0700` scratchpad
+directory, then materialize any `autoClone` entries registered in the thread's
+local repository registry under `<workspace_id>/<dir>`. Follow the
 [preparation and recovery protocol](#74-workspace-preparation-and-recovery).
 
 Allow HTTPS and SSH repository sources, including normalized SCP-style Git
 addresses. Reject local paths, option injection, embedded credentials, and
 executable URL helpers. Run Git without hooks, credential prompts, global
 configuration, local transports, or filesystem monitors, with a timeout outside
-write transactions. Dissociate cached mirrors. Record base commit and ref.
-Never import host paths from prompt text.
+write transactions. Never trust `<workspace>/<dir>/.git/config` or hooks for
+credentialed remote operations. Never import host paths from prompt text.
 
 File reads require local read rights. Monaco shows the current contents
 and diffs read-only for all roles. Refresh on open or reload. Studio
@@ -1130,50 +1131,68 @@ or equivalent. Validate regular files by descriptor. Apply the same checks to
 both parents of renames, deletions, archive traversal, and attachment staging.
 Verify a real local `.git` directory before a non-executing Git status query.
 
-#### Project repositories
+#### Thread repositories
 
-The executing site runs Git in workspace. The project connection belongs to the
-home site. All routes below are relative to `/fed/v1/projects/{id}`.
+Every thread workspace starts as a clean scratchpad directory
+`<workspaces_dir>/<workspace_id>`. Managed Git repositories live strictly in
+single-segment top-level subdirectories `<workspace_id>/<dir>` (`dir` matching
+`[A-Za-z0-9._-]{1,128}`, not starting with `.` or `-`, unique case-insensitively
+per workspace). Repository registrations and credentials are site-local and
+never replicate to peers.
 
-| Method and path | Access and effect |
+| Method and path (relative to `/fed/v1`) | Access and effect |
 |---|---|
-| `GET /repository` | Talk or higher. Return null or the saved branch list and default. Admins also see the URL, authentication method and depth. Only the binding owner sees their secret ID and username. |
-| `POST /repository/test` | Admin. Probe the submitted configuration with `git ls-remote --symref`. Return `branches` and `baseRef` without saving. |
-| `PUT /repository` | Admin. Probe, require an existing default branch and save the connection and branch list. |
-| `DELETE /repository` | Admin. Disconnect without deleting workspaces or the user’s saved secret. |
+| `POST /me/git/test` | Authenticated human. Probe `{repoUrl, auth, username, secretId}` with `git ls-remote --symref` using the caller's own secret. Return `branches`, `baseRef`, and derived `dirName` without saving. |
+| `GET /me/git-history` | Authenticated human. List the caller's private recent clone presets (metadata only; clears `secretId` and flags `secretMissing: true` if a referenced secret was deleted). |
+| `DELETE /me/git-history` | Authenticated human. Remove a saved history entry by `repoUrl`. |
+| `GET /threads/{id}/repositories` | Thread `read` or higher. List managed repositories in this site's workspace. Only the entry's `ownerAddress` sees `secretId` and `username`. |
+| `POST /threads/{id}/repositories` | Thread `talk` or higher on an open thread. Register a repository in `<dir>`, upsert caller's clone history, and immediately clone into `<workspace_id>/<dir>` when `autoClone` is true (default). |
+| `PATCH /threads/{id}/repositories/{dir}` | Thread `talk` or higher on an open thread. Update `repoUrl`, `baseRef`, `shallow`, `auth`, `username`, `secretId`, `accessMode`, or `allowForcePush`. |
+| `DELETE /threads/{id}/repositories/{dir}` | Thread `talk` or higher. Remove the managed registry entry without deleting files on disk. |
+| `POST /threads/{id}/repositories/{dir}/clone` | Thread `talk` or higher on an open thread. Materialize `<workspace_id>/<dir>` via `aigis` without overwriting an existing directory. |
+| `POST /threads/{id}/repositories/{dir}/fetch` | Thread `talk` or higher on an open thread. Fetch from the Core-pinned `repoUrl` into `<workspace_id>/<dir>` via config-isolated `RemoteGit`. |
+| `GET /agent/git/repos` | Active attempt (read-only or writable). List managed repositories for this thread's workspace without secrets or usernames. |
+| `POST /agent/git/clone` | Writable ordinary `thread_wake`. Clone a registered `<dir>` using its bound credential, or clone an unregistered public `https://` URL as `auth: "none"`, `accessMode: "readOnly"` into `<dir>`. |
+| `POST /agent/git/fetch` | Writable ordinary `thread_wake`. Fetch from the Core-pinned `repoUrl` into `<dir>` (supports `unshallow: true`). |
+| `POST /agent/git/push` | Writable ordinary `thread_wake`. Requires `accessMode == "push"` and blocks `force: true` unless `allowForcePush == true`. Pushes a verified local commit OID to `refs/heads/<branch>` on the Core-pinned `repoUrl`. |
 
-For example, a public connection can use the following body for both test
-and save. An empty `baseRef` selects the remote’s default branch.
-
-```json
-{"repoUrl":"https://git.example.org/team/app.git","auth":"none","baseRef":"main","shallow":true}
-```
-
-For `token` and `password`, require HTTPS, `username` and the administrator’s
-own `secretId`. For `sshKey`, require SSH and a saved unencrypted private key
-identified by `secretId`. Verify SSH host keys strictly. Disable ambient Git
+For `token` and `password`, require HTTPS, `username` and the caller's own
+`secretId`. For `sshKey`, require SSH and a saved unencrypted private key
+identified by `secretId`. `auth: "none"` always enforces `accessMode: "readOnly"`
+and `allowForcePush: false`. Verify SSH host keys strictly. Disable ambient Git
 credentials, SSH agent access, HTTP redirects, hooks and interactive prompts.
-Use private temporary files outside the workspace, remove them after the
-operation and suppress remote error output. Keep secrets out of URLs, claims,
-agent leases, workspace configuration, posts and federation. Use a dedicated
-read-only credential.
+Keep secrets out of URLs, claims, workspace `.git/config`, posts and federation.
 
-Thread drafts retain the optional branch override or empty workspace choice.
-At thread creation, snapshot the project ID, URL, requested branch and depth
-in the local workspace mapping. `baseRef` overrides the project default.
-`emptyWorkspace: true` excludes a URL and branch. An explicit thread
-`repoUrl` uses anonymous access even if identical to the project URL.
-At first use, require a matching live binding in the original project and
-check the credential owner’s current admin permission. Secret rotation takes
-effect on the next checkout. Stage a full clone or a depth-one clone under
-the workspace lock, verify HEAD and publish it before issuing a claim.
-Preserve initialized trees across moves, settings changes and retries.
+**Foreign-credential protection:** If a user who is not the entry's
+`ownerAddress` updates `repoUrl`, `auth`, `username`, `secretId`, `accessMode`,
+or `allowForcePush`, Core MUST require the caller to supply their own `secretId`
+(transferring `ownerAddress` to the caller) or `auth: "none"` — never reusing
+another user's credential on a modified remote or escalated push policy. Before
+decrypting `secretId` for any `clone`, `fetch`, or `push`, Core verifies that
+`ownerAddress` is active (not archived/retired), still has active thread access,
+and the `user_secrets` row exists and decrypts; missing or revoked credentials
+fail closed (`403`) without downgrading to anonymous access.
 
-On checkout failure, set `checkoutFailed` in local Studio thread views.
-Skip its queued turns during claims and continue serving other threads.
-Retry on the next authorized workspace request. Clear the failure after
-successful initialization and signal waiting workers. This recovery creates
-no post or wake. A remote site initializes its own workspace independently.
+**Config-isolated `aigis` execution:** Because agents can edit
+`<workspace>/<dir>/.git/config` and `.git/hooks`, `aigis` never runs
+credentialed `fetch` or `push` reading the workspace repository's `.git/config`
+or symbolic remote names. `aigis` verifies `<workspace>/<dir>/.git`,
+`.git/objects`, and `.git/refs` are real non-symlink directories, rejects any
+`.git/objects/info/alternates` file in the workspace repo, scopes the HTTPS
+credential helper to the exact expected `host` of the Core-pinned `repoUrl`,
+and executes `fetch`/`push` from a clean `0700` temporary bare repository whose
+`objects/info/alternates` points at `<workspace>/<dir>/.git/objects` (with
+validated `shallow` boundary copy). After dropping and zeroizing credentials,
+`aigis` transfers fetched objects/`shallow` and updates `refs/remotes/origin/*`
+in non-executing mode.
+
+Thread creation and saved drafts accept an optional `repositories` array of
+repository entries. Core validates all entries before starting the thread
+transaction, records them in `thread_repositories` and `user_git_clone_history`,
+and materializes `autoClone: true` entries when the scratchpad workspace
+initializes. A failed clone sets `cloneStatus: "failed"` and a sanitized
+`lastError` on that entry without failing workspace initialization or blocking
+worker claims for the thread.
 
 #### Studio workspace uploads
 
@@ -1431,7 +1450,7 @@ On a callback timeout fail closed and release the slot.
 
 | Internal caller → callee | Permitted operations |
 |---|---|
-| Core → workspace | Prepare or inspect a checkout, probe a repository, read installed preview plugin manifests, list preview files, manage previews, push revocation, and register tickets |
+| Core → workspace | Prepare or inspect a scratchpad workspace, probe a repository, execute isolated per-subdirectory Git `clone`/`fetch`/`push`, read installed preview plugin manifests, list preview files, manage previews, push revocation, and register tickets |
 | Core → either service | `GET /internal/v1/ready` |
 | Core → Share Server | Request an authorized peer fetch, delete a specific local copy during [manual collection](#manual-garbage-collection) or inventory objects for separate reconciliation |
 | Either service → core | Validate a scoped grant and report results for its own operations |
@@ -1595,35 +1614,35 @@ and directory publication by workspace UUID. After a timeout, resolve or
 stop the previous preparation under the lock before admitting conflicting
 service work. Reject stale preparation IDs at both ends. A failure in one tree cannot block another.
 
-1. Core records a preparation ID against the mapping and selected source.
-   Workspace creates a private scratch directory or stages the checkout
-   under [§7.1](#71-local-files). For checkout, core supplies a credential only after
-   checking the live binding and owner. For a repository probe, check the
-   requesting administrator and submitted credential under §7.1. Remove
-   temporary credentials on success, failure and restart.
-2. Before atomic publication, record the preparation ID, UUID, staged
-   directory identity (`staged_dev`, `staged_ino`), resolved ref and verified
-   commit in core. Scratch has null ref and commit. Wait for acknowledgment.
-   Publish the directory without replacing a destination, then confirm the
-   published directory still resides on the current `<workspaces_dir>` device
-   (`actual.dev == root.dev`) with the matching inode (`actual.ino == recorded.ino`).
-   Core commits initialization before allowing use.
+1. Core records a preparation ID against the workspace mapping. Workspace
+   creates a private `0700` scratchpad directory under [§7.1](#71-local-files).
+   For repository probes and per-subdirectory `clone`/`fetch`/`push`, core
+   supplies an operation-scoped credential only after checking live ownership
+   and thread access. Remove temporary credentials on success, failure and
+   restart.
+2. Before atomic publication, record the preparation ID, UUID and staged
+   directory identity (`staged_dev`, `staged_ino`) in core. Wait for
+   acknowledgment. Publish the scratchpad directory without replacing a
+   destination, then confirm the published directory still resides on the
+   current `<workspaces_dir>` device (`actual.dev == root.dev`) with the
+   matching inode (`actual.ino == recorded.ino`). Core commits initialization
+   before allowing use, then materializes any `autoClone` entries registered
+   in `thread_repositories` into `<workspace_id>/<dir>`.
 3. If a reply is lost or the host reboots, inspect the root, staged and final
    directories under the lock. Match a recorded preparation when the inspected
    directory is on the current `<workspaces_dir>` filesystem (`actual.dev == root.dev`)
    and its inode equals `recorded.ino` (never rejecting solely because kernel
    `st_dev` renumbered across reboot). A matching final directory completes
-   that preparation even if the branch or tree has since changed. A matching
-   staged directory with no final directory can finish after reauthorization.
-   Without a prepared record or final directory, discard only that operation's
-   private partial clone and retry preparation for a never-initialized
-   workspace. On inode mismatch, cross-device mount, ambiguous evidence or a
-   missing initialized tree, preserve files, block affected claims and report
-   the UUID and conflict. Never infer a new base from the current HEAD or
-   recreate an initialized tree.
-4. Only a definitive checkout failure sets `checkoutFailed`. A transport
-   failure leaves preparation unresolved. Notify waiting workers after a
-   successful commit. Reconcile affected UUIDs independently on recovery.
+   that preparation even if workspace contents have since changed. A matching
+   staged directory with no final directory can finish publication. Without a
+   prepared record or final directory, discard only that operation's private
+   staging directory and retry preparation for a never-initialized workspace.
+   On inode mismatch, cross-device mount, ambiguous evidence or a missing
+   initialized tree, preserve files, block affected claims and report the UUID
+   and conflict. Never recreate an initialized tree.
+4. Notify waiting workers after a successful workspace initialization commit.
+   Per-repository clone failures update only that entry's `cloneStatus` and
+   `lastError` and never deadlock workspace initialization or unrelated turns.
 
 ### 7.5 Object storage and garbage collection
 
@@ -1782,7 +1801,10 @@ Do not expose peer credentials to browsers or harnesses.
 | `/threads/{id}/runs/{run_id}/{steer,cancel,reconcile}` | Authorized run control |
 | `/studio/workers`, `/studio/agents`, `/agent/spawn`, `/agent/thread/status` | Resource discovery, namespace reservations, thread status |
 | `/gate/holds`, `/gate/holds/{id}/decision`, `/resources/shares` | Execution approvals and time-limited grants |
-| `GET /threads/{id}/files`, `GET /threads/{id}/git/status` | List local entries or inspect Git status |
+| `GET /threads/{id}/files`, `GET /threads/{id}/git/status` | List local entries or inspect per-subdirectory Git status |
+| `POST /me/git/test`, `GET, DELETE /me/git-history` | Probe a Git remote or manage the viewer's private recent clone presets |
+| `GET, POST /threads/{id}/repositories`, `PATCH, DELETE …/{dir}`, `POST …/{dir}/{clone,fetch}` | Site-local thread repository registry, credential/remote management, and clone/fetch actions |
+| `GET /agent/git/repos`, `POST /agent/git/{clone,fetch,push}` | Brokered agent Git operations on Worker TCP using thread repository credentials without exposing secrets |
 | `GET /threads/{id}/files/{path}` | Read text as JSON or stream raw bytes (`200` / single-range `206`) with `Accept: application/octet-stream` |
 | `PUT /threads/{id}/files/{path}` | [Create by raw upload only](#studio-workspace-uploads) |
 | `POST /threads/{id}/folders`, `POST /threads/{id}/files-rename` | JSON `{path}` or `{from,to}` respectively. Return 200 `{"ok":true}` or 409 on a rename collision |
@@ -2192,12 +2214,22 @@ cases both locally and across a peer link.
   Verify access loss closes upgraded connections, a Share Server outage
   preserves previews and plugin failure leaves file and Git operations available.
 
-- Test a connection as a project admin. Reject a non-admin update and a
-  credential owned by someone else. Create a branch override and a scratchpad.
-  Verify lazy, independent checkouts, preserved edits and the recorded commit.
-  Revoke a key before first use and verify an unrelated turn can still run.
-  Restore access and retry without creating another turn. Verify a peer
-  receives no repository credential.
+- Register multiple repositories on a thread (`autoClone: true` and on-demand
+  `autoClone: false`) and verify the workspace root is a clean scratchpad with
+  checkouts strictly in `<workspace_id>/<dir>`, per-user `gitCloneHistory`
+  persists privately, and peers receive no repository metadata or credentials.
+- Attempt as a second user to change `repoUrl` or escalate `accessMode` to
+  `push` on a repo owned by Alice without supplying a new secret; verify Core
+  rejects the request rather than reusing Alice's credential. Revoke Alice's
+  secret or remove Alice from the thread and verify subsequent `clone`/`fetch`/`push`
+  fail closed (`403`) without downgrading to anonymous access.
+- Poison `<workspace_id>/<dir>/.git/config` with a rogue `remote.origin.url`
+  and `core.sshCommand = false`, then execute brokered `erza git fetch --unshallow`
+  and `erza git push`; verify both succeed against the Core-pinned remote with
+  zero credentials in `.git/config`, claims, or prompts, and verify
+  `accessMode: "readOnly"` rejects push and `allowForcePush: false` rejects
+  `--force`. Also verify `.git/objects/info/alternates` in the workspace repo
+  is rejected.
 - Reject the old mint payload and unknown scope versions. Remove a grant
   attachment and quote a post with its name. Verify no grant ID is sent.
   Verify that a late mint response cannot attach after discard or logout.

@@ -11,6 +11,7 @@ import type {
   Thread,
   ThreadFuseDraft,
   ThreadInvitation,
+  ThreadManagedRepository,
   ThreadRunFrame,
   ThreadRunItem,
   ThreadSyncStatus,
@@ -43,6 +44,7 @@ export interface UseStudioEventStreamInput {
   applyBootstrap: (data: StudioBootstrapResponse) => void;
   onSessionSwitch?: (nextBootstrap: StudioBootstrapResponse) => void;
   loadThreadWorkspace: (threadId: string, force?: boolean) => Promise<void>;
+  loadThreadRepositories: (threadId: string, force?: boolean) => Promise<void>;
   read: () => EventStreamLatest;
   setStreamReconnecting: Dispatch<SetStateAction<boolean>>;
   setThreads: Dispatch<SetStateAction<Thread[]>>;
@@ -58,6 +60,7 @@ export interface UseStudioEventStreamInput {
   setApprovalHistory: Dispatch<SetStateAction<ApprovalHistoryItem[]>>;
   setCronjobs: Dispatch<SetStateAction<Cronjob[]>>;
   setSecrets: Dispatch<SetStateAction<UserSecret[]>>;
+  setThreadRepositoriesByThread: Dispatch<SetStateAction<Record<string, ThreadManagedRepository[]>>>;
 }
 
 export function useStudioEventStream({
@@ -68,6 +71,7 @@ export function useStudioEventStream({
   applyBootstrap,
   onSessionSwitch,
   loadThreadWorkspace,
+  loadThreadRepositories,
   read,
   setStreamReconnecting,
   setThreads,
@@ -82,6 +86,7 @@ export function useStudioEventStream({
   setApprovalHistory,
   setCronjobs,
   setSecrets,
+  setThreadRepositoriesByThread,
 }: UseStudioEventStreamInput) {
   const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
   useEffect(() => {
@@ -123,6 +128,7 @@ export function useStudioEventStream({
 
     if (shouldLoadInitialWorkspace && initialThreadId) {
       void loadThreadWorkspace(initialThreadId);
+      void loadThreadRepositories(initialThreadId);
     }
 
     let cursor = { bootId: session.bootstrap.bootId, currentSeq: session.bootstrap.currentSeq };
@@ -450,6 +456,28 @@ export function useStudioEventStream({
         if (id) setSecrets((p) => p.filter((s) => s.id !== id));
         return;
       }
+      if (evt.type === 'thread_repositories_updated') {
+        const p = innerPayload && typeof innerPayload === 'object'
+          ? (innerPayload as { threadId?: string })
+          : null;
+        const targetTid = p?.threadId ?? eventThreadId;
+        const matched = targetTid
+          ? read().threads.find((t) => matchThread(t, targetTid, eventHomeSite))
+          : undefined;
+        const localId = matched?.id ?? targetTid;
+        if (localId) {
+          void api
+            .fetchThreadRepositories(localId)
+            .then((repos) => {
+              if (!cancelled && Array.isArray(repos)) {
+                setThreadRepositoriesByThread((prev) => ({ ...prev, [localId]: repos }));
+              }
+            })
+            .catch(() => {});
+          void loadThreadWorkspace(localId, true);
+        }
+        return;
+      }
       if (evt.type === 'thread_fuse_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) {
         const draft = normalizeFuseDraft(innerPayload);
         const targetThreadId = draft.threadId || eventThreadId;
@@ -558,6 +586,7 @@ export function useStudioEventStream({
     isLiveSession,
     read,
     loadThreadWorkspace,
+    loadThreadRepositories,
     onSessionSwitch,
     session,
     setApprovalHistory,
@@ -568,8 +597,9 @@ export function useStudioEventStream({
     setInvitations,
     setResourceShares,
     setSecrets,
-      setStreamReconnecting,
+    setStreamReconnecting,
     setTeams,
+    setThreadRepositoriesByThread,
     setThreads,
     setWorkerAccounts,
     setWorkerResources,

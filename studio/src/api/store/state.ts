@@ -1,9 +1,9 @@
 import { useMemo, useReducer, useState } from 'react';
 import type {
   ApprovalHistoryItem, Attachment, ComposerQuoteItem, Cronjob, CronjobModalState,
-  ExecutionGateHold, ExecutionGatePolicy, Identity, IdentityPopoverState, MultiQuoteMode, NewThreadDraft,
+  ExecutionGateHold, ExecutionGatePolicy, GitCloneHistoryEntry, Identity, IdentityPopoverState, MultiQuoteMode, NewThreadDraft,
   Project, ProjectWikiPage, ReplyTarget, ResourceShare, RightPanelMode, SettingsSection, SiteInfo, StudioTeam,
-  ThemeMode, Thread, ThreadInvitation, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
+  ThemeMode, Thread, ThreadInvitation, ThreadManagedRepository, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
   WorkspaceFile, WorkspaceGitRepo,
 } from '../../types/models';
 import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
@@ -55,6 +55,10 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   const [cronjobs, setCronjobs] = useState<Cronjob[]>(() => seedBootstrap.cronjobs ?? []);
   const [cronjobModalState, setCronjobModalState] = useState<CronjobModalState>({ open: false });
   const [secrets, setSecrets] = useState<UserSecret[]>(() => seedBootstrap.secrets ?? []);
+  const [gitCloneHistory, setGitCloneHistory] = useState<GitCloneHistoryEntry[]>(() => seedBootstrap.gitCloneHistory ?? []);
+  const [threadRepositoriesByThread, setThreadRepositoriesByThread] = useState<Record<string, ThreadManagedRepository[]>>(
+    () => seedBootstrap.threadRepositoriesByThread ?? {},
+  );
 
   const [theme, setThemeState] = useState<ThemeMode>(() => seedBootstrap.preferences?.theme ?? 'light');
   const [viewer, setViewerState] = useState(() => seedBootstrap.viewer ?? '');
@@ -144,7 +148,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   const updates = useMemo(() => ({
     setStreamReconnecting, setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
     setApprovalHistory, setWorkerResources, setWorkerAccounts, setTeams, setCronjobs, setCronjobModalState,
-    setSecrets, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
+    setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
     dispatchNavigation, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
     setTimelineFilterState, setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState,
     setSelectedRunIdByThread, dispatchTabs, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad,
@@ -164,7 +168,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     state: {
       previewsConfigured: seedBootstrap.previewsConfigured,
       isLiveSession, streamReconnecting, peeringEnabled, aigisOrigin, babylonOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
-      workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, theme, viewer, sites,
+      workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, gitCloneHistory, threadRepositoriesByThread, theme, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,

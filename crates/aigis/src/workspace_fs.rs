@@ -30,6 +30,10 @@ pub(crate) fn is_temp_upload_file(name: &str) -> bool {
     name.starts_with(TEMP_UPLOAD_PREFIX) && name.ends_with(TEMP_UPLOAD_SUFFIX)
 }
 
+pub(crate) fn is_clone_stage_dir(name: &str) -> bool {
+    name.starts_with(crate::repositories::CLONE_STAGE_PREFIX)
+}
+
 /// Incremental UTF-8 + NUL detector across arbitrary chunk boundaries.
 pub(crate) struct Utf8BinaryDetector {
     is_binary: bool,
@@ -174,6 +178,11 @@ pub fn sanitize_rel_path(raw: &str) -> FedResult<String> {
         if segment == ".git" {
             return Err(FedError::BadRequest(format!(
                 "Workspace path '{trimmed}' cannot target '.git' internals"
+            )));
+        }
+        if is_clone_stage_dir(segment) {
+            return Err(FedError::BadRequest(format!(
+                "Workspace path '{trimmed}' uses a reserved clone staging directory name"
             )));
         }
         parts.push(segment);
@@ -1031,7 +1040,7 @@ async fn walk_workspace_tree(
                 if ft.is_symlink() {
                     continue;
                 }
-                if is_temp_upload_file(&name) {
+                if is_temp_upload_file(&name) || is_clone_stage_dir(&name) {
                     continue;
                 }
                 let child_rel = if dir_rel.is_empty() {
@@ -1853,7 +1862,7 @@ async fn discover_git_repo_roots(canon_root: &Path) -> Vec<(String, PathBuf)> {
         let mut children = Vec::new();
         while let Ok(Some(entry)) = rd.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if SKIP_DIRS.contains(&name.as_str()) {
+            if SKIP_DIRS.contains(&name.as_str()) || is_clone_stage_dir(&name) {
                 continue;
             }
             let Ok(ft) = entry.file_type().await else {
@@ -2155,7 +2164,7 @@ async fn verify_real_git_dir(ws_root: &Path) -> bool {
 }
 
 /// Execute `git` strictly in non-executing mode (§7.1).
-async fn run_git_non_executing(
+pub(crate) async fn run_git_non_executing(
     workspaces_dir: &Path,
     root: &Path,
     args: &[&str],
@@ -2986,34 +2995,7 @@ pub fn ensure_workspace_uuid_dir_on_disk(
     Ok(dir)
 }
 
-/// RAII guard that cleans up only the per-attempt staging directory on failure/drop.
-struct StageCleanupGuard {
-    path: PathBuf,
-    disarmed: bool,
-}
-
-impl StageCleanupGuard {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            disarmed: false,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl Drop for StageCleanupGuard {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
-async fn verify_git_head(dir: &Path) -> FedResult<String> {
+pub(crate) async fn verify_git_head(dir: &Path) -> FedResult<String> {
     let wt = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         Command::new("git")
@@ -3062,7 +3044,7 @@ async fn verify_git_head(dir: &Path) -> FedResult<String> {
     Ok(commit)
 }
 
-async fn resolve_git_head_ref(dir: &Path) -> Option<String> {
+pub(crate) async fn resolve_git_head_ref(dir: &Path) -> Option<String> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         Command::new("git")
@@ -3085,48 +3067,6 @@ async fn resolve_git_head_ref(dir: &Path) -> Option<String> {
     Some(name)
 }
 
-/// Clone a safe remote Git URL into a caller-supplied private staging directory (`0700`)
-/// and verify its `HEAD` commit and resolved branch ref (`docs/server-spec.md` §7.1, §7.4).
-/// Cleans up `stage_dir` on failure; leaves `stage_dir` intact on success for atomic publication.
-pub(crate) async fn init_staged_workspace_git(
-    stage_dir: &Path,
-    repo_url: &str,
-    requested_ref: Option<&str>,
-    shallow: bool,
-    credential: super::repositories::Credential,
-) -> FedResult<(Option<String>, String)> {
-    let url = validate_git_repo_url(repo_url)?;
-    let clean_ref = requested_ref.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(branch) = clean_ref {
-        validate_git_ref(branch)?;
-    }
-
-    create_dir_0700_single(stage_dir)?;
-    let mut stage_guard = StageCleanupGuard::new(stage_dir.to_path_buf());
-
-    let mut git = super::repositories::RemoteGit::new(credential)?;
-    git.command.arg("clone");
-    if shallow {
-        git.command.args(["--depth", "1"]);
-    }
-    if let Some(branch) = clean_ref {
-        git.command.args(["--branch", branch]);
-    }
-    // RemoteGit runs from a private directory, independent of the server cwd.
-    let destination = std::path::absolute(stage_dir).map_err(|e| FedError::Internal(e.into()))?;
-    git.command.arg("--").arg(&url).arg(destination);
-    git.run(120).await?;
-    drop(git);
-
-    let commit = verify_git_head(stage_dir).await?;
-    let resolved_ref = match clean_ref {
-        Some(branch) => Some(branch.to_owned()),
-        None => resolve_git_head_ref(stage_dir).await,
-    };
-
-    stage_guard.disarm();
-    Ok((resolved_ref, commit))
-}
 /// Deterministic workspace directory slug matching `server-spec.md` §6 and `worker-spec.md` §4.1:
 /// keeps ASCII `[A-Za-z0-9._-]`, maps `'@'` -> `"_at_"`, maps all other characters -> `'_'`,
 /// and rejects `""`, `"."`, `".."`.

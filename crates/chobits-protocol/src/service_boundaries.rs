@@ -104,8 +104,6 @@ pub enum PrepareWorkspaceOutcome {
     },
     /// Directory was staged; caller must persist the staged identity before calling `publish_staged`.
     Staged(StagedWorkspaceCheckout),
-    /// Definitive Git checkout failure (sets `workspace_checkout_failures` / `checkoutFailed`).
-    CheckoutFailed { message: String },
     /// Ambiguous evidence, identity mismatch, or missing initialized tree (blocks claims, never recreates).
     Conflict { message: String },
 }
@@ -121,6 +119,75 @@ pub struct ProbeRepositoryReq {
 pub struct ProbeRepositoryResp {
     pub branches: Vec<String>,
     pub default_ref: Option<String>,
+}
+
+/// Clone a repository into `<workspace_id>/<dir>` using an operation-scoped credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitCloneReq {
+    pub dir: String,
+    pub repo_url: String,
+    #[serde(default)]
+    pub requested_ref: Option<String>,
+    #[serde(default = "default_true")]
+    pub shallow: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Result of cloning a repository into `<workspace_id>/<dir>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitCloneResp {
+    pub dir: String,
+    pub resolved_ref: Option<String>,
+    pub head_commit: String,
+}
+
+/// Fetch remote refs into `<workspace_id>/<dir>` without reading `<dir>/.git/config`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitFetchReq {
+    pub dir: String,
+    pub repo_url: String,
+    #[serde(default)]
+    pub unshallow: bool,
+}
+
+/// Result of fetching remote refs into `<workspace_id>/<dir>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitFetchResp {
+    pub dir: String,
+    pub updated_refs: Vec<String>,
+    pub head_commit: Option<String>,
+    pub shallow: bool,
+}
+
+/// Push a verified local commit from `<workspace_id>/<dir>` to a Core-pinned remote URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitPushReq {
+    pub dir: String,
+    pub repo_url: String,
+    #[serde(default)]
+    pub local_ref: Option<String>,
+    #[serde(default)]
+    pub remote_branch: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of pushing a commit from `<workspace_id>/<dir>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitPushResp {
+    pub dir: String,
+    pub commit: String,
+    pub remote_branch: String,
+    pub summary: String,
 }
 
 /// Result of creating a workspace file by raw binary upload (`201 Created`).
@@ -266,6 +333,30 @@ pub trait WorkspaceService: Send + Sync {
 
     /// Non-executing Git status & HEAD snapshots (`GET /git/status`).
     fn git_status(&self, workspace_id: String) -> BoxFuture<'_, FedResult<WorkspaceGitRepoDto>>;
+
+    /// Clone a Git repository into `<workspace_id>/<dir>` using an operation-scoped credential.
+    fn git_clone_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitCloneReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitCloneResp>>;
+
+    /// Fetch from a Core-pinned remote into `<workspace_id>/<dir>` using config-isolated `RemoteGit`.
+    fn git_fetch_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitFetchReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitFetchResp>>;
+
+    /// Push a local commit from `<workspace_id>/<dir>` to a Core-pinned remote using config-isolated `RemoteGit`.
+    fn git_push_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitPushReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitPushResp>>;
 
     /// Discard abandoned private staging temp files on workspace service startup.
     fn cleanup_abandoned_staging(&self) -> BoxFuture<'_, ()>;
@@ -479,6 +570,45 @@ impl WorkspaceService for UnavailableWorkspaceService {
         })
     }
 
+    fn git_clone_repo(
+        &self,
+        _workspace_id: String,
+        _req: WorkspaceGitCloneReq,
+        _credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitCloneResp>> {
+        Box::pin(async {
+            Err(FedError::aigis_unavailable(
+                "Workspace service is unavailable",
+            ))
+        })
+    }
+
+    fn git_fetch_repo(
+        &self,
+        _workspace_id: String,
+        _req: WorkspaceGitFetchReq,
+        _credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitFetchResp>> {
+        Box::pin(async {
+            Err(FedError::aigis_unavailable(
+                "Workspace service is unavailable",
+            ))
+        })
+    }
+
+    fn git_push_repo(
+        &self,
+        _workspace_id: String,
+        _req: WorkspaceGitPushReq,
+        _credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitPushResp>> {
+        Box::pin(async {
+            Err(FedError::aigis_unavailable(
+                "Workspace service is unavailable",
+            ))
+        })
+    }
+
     fn cleanup_abandoned_staging(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -639,6 +769,45 @@ impl WorkspaceService for DisabledWorkspaceService {
     }
 
     fn git_status(&self, _workspace_id: String) -> BoxFuture<'_, FedResult<WorkspaceGitRepoDto>> {
+        Box::pin(async {
+            Err(FedError::aigis_unavailable(
+                "Workspace service is disabled on this site",
+            ))
+        })
+    }
+
+    fn git_clone_repo(
+        &self,
+        _workspace_id: String,
+        _req: WorkspaceGitCloneReq,
+        _credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitCloneResp>> {
+        Box::pin(async {
+            Err(FedError::aigis_unavailable(
+                "Workspace service is disabled on this site",
+            ))
+        })
+    }
+
+    fn git_fetch_repo(
+        &self,
+        _workspace_id: String,
+        _req: WorkspaceGitFetchReq,
+        _credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitFetchResp>> {
+        Box::pin(async {
+            Err(FedError::aigis_unavailable(
+                "Workspace service is disabled on this site",
+            ))
+        })
+    }
+
+    fn git_push_repo(
+        &self,
+        _workspace_id: String,
+        _req: WorkspaceGitPushReq,
+        _credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitPushResp>> {
         Box::pin(async {
             Err(FedError::aigis_unavailable(
                 "Workspace service is disabled on this site",

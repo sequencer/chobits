@@ -1,6 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 export type CenterViewMode = 'dashboard' | 'wiki' | 'cronjobs' | 'project' | 'project-wiki' | 'thread' | 'settings';
-export type RightPanelMode = 'info' | 'runs' | 'editor' | 'preview' | 'devtools';
+export type RightPanelMode = 'info' | 'runs' | 'git' | 'editor' | 'preview' | 'devtools';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';
 export type AgentTriggerPolicy = 'mention' | 'auto';
@@ -205,7 +205,6 @@ export function isThreadPlan(value: unknown): value is ThreadPlan {
 }
 
 export interface Thread {
-  checkoutFailed?: boolean;
   id: string; threadId?: string; iid: number; projectId: string | null; hostSite: string; localSiteId?: string;
   title: string; status: 'open' | 'closed';
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
@@ -354,9 +353,73 @@ export interface ThreadAccessInfo {
   isCreator: boolean; project: Project | null;
 }
 
+export type ThreadRepositoryAuth = 'none' | 'token' | 'password' | 'sshKey';
+export type ThreadRepositoryAccessMode = 'readOnly' | 'push';
+
+export interface ThreadRepositoryInput {
+  repoUrl: string;
+  dir?: string;
+  baseRef?: string;
+  shallow?: boolean;
+  auth?: ThreadRepositoryAuth;
+  username?: string;
+  secretId?: string | null;
+  accessMode?: ThreadRepositoryAccessMode;
+  allowForcePush?: boolean;
+  autoClone?: boolean;
+}
+
+export interface ThreadRepositoryPatch {
+  repoUrl?: string;
+  baseRef?: string;
+  shallow?: boolean;
+  auth?: ThreadRepositoryAuth;
+  username?: string;
+  secretId?: string | null;
+  accessMode?: ThreadRepositoryAccessMode;
+  allowForcePush?: boolean;
+  autoClone?: boolean;
+}
+
+export interface ThreadManagedRepository {
+  dir: string;
+  repoUrl: string;
+  baseRef: string;
+  resolvedRef: string | null;
+  headCommit: string | null;
+  shallow: boolean;
+  auth: ThreadRepositoryAuth;
+  hasCredential: boolean;
+  credentialHealthy: boolean;
+  ownerAddress: string;
+  isCredentialOwner: boolean;
+  accessMode: ThreadRepositoryAccessMode;
+  allowForcePush: boolean;
+  autoClone: boolean;
+  cloneStatus: 'registered' | 'cloning' | 'cloned' | 'failed';
+  lastError: string | null;
+  updatedAt: number;
+  secretId?: string | null;
+  username?: string;
+}
+
+export interface GitCloneHistoryEntry {
+  repoUrl: string;
+  dir: string;
+  baseRef: string;
+  shallow: boolean;
+  auth: ThreadRepositoryAuth;
+  username: string;
+  secretId: string | null;
+  secretMissing: boolean;
+  accessMode: ThreadRepositoryAccessMode;
+  allowForcePush: boolean;
+  useCount: number;
+  lastUsedAt: number;
+}
+
 export interface NewThreadDraft {
-  baseRef?: string | null;
-  emptyWorkspace?: boolean;
+  repositories?: ThreadRepositoryInput[];
   spawnAgent?: SpawnAgentInput | null;
   id: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; updatedAt: string;
 }

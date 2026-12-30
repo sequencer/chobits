@@ -1,25 +1,28 @@
 import { parseFileLink } from '../../files/paths';
+import { deriveWorkspaceGitRepos } from '../../files/workspaceGit';
 import { validateWorkspaceUploadPath } from '../../lib/workspaceLink';
 import { nowTime } from '../studioHelpers';
 import { remapPath } from '../editorTabs';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
-import type { WorkspaceFile } from '../../types/models';
+import type { ThreadManagedRepository, WorkspaceFile } from '../../types/models';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadWorkspace' | 'showThread'
+  | 'connected' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'showThread'
   | 'withCanTalk' | 'setRightPanelOpen' | 'setRightPanelMode' | 'setFileBrowserOpenState' | 'dispatchTabs'
-  | 'setFilesByThread' | 'setFoldersByThread' | 'setGitByThread' | 'setCompareFileByThread'
+  | 'setFilesByThread' | 'setFoldersByThread' | 'setGitByThread' | 'setGitCloneHistory' | 'setThreadRepositoriesByThread' | 'setCompareFileByThread'
   | 'setLanguageOverridesByThread' | 'setMarkdownPreviewByThread' | 'setRevealFileRequest'
   | 'setEditorWordWrapState' | 'setCompareSideBySideState' | 'setWorkspaceFileErrorByThread'
 > & ReadState<
   | 'activeFileByThread' | 'filesByThread' | 'gitByThread' | 'openTabsByThread' | 'rightPanelMode'
-  | 'rightPanelOpen'
+  | 'rightPanelOpen' | 'viewer'
 >;
 
 type Actions = Pick<StudioApi,
-  | 'loadThreadWorkspace' | 'openThreadInfoPanel' | 'openStudioEditorAlone' | 'toggleRightPanelMode'
+  | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'refreshGitCloneHistory' | 'deleteGitCloneHistoryEntry'
+  | 'addThreadRepository' | 'updateThreadRepository' | 'removeThreadRepository' | 'cloneThreadRepository' | 'fetchThreadRepositoryRemote'
+  | 'openThreadInfoPanel' | 'openStudioEditorAlone' | 'toggleRightPanelMode'
   | 'openWorkspaceFile' | 'clearWorkspaceFileError' | 'openAttachmentInEditor' | 'refreshWorkspaceFile' | 'uploadWorkspaceFile'
   | 'toggleFileBrowser' | 'setFileBrowserOpen'
   | 'pinEditorTab' | 'reorderEditorTabs' | 'closeEditorTabs' | 'closeEditorTab'
@@ -29,9 +32,9 @@ type Actions = Pick<StudioApi,
 >;
 
 export function createWorkspaceActions({
-  read, connected, formatActionError, handleMutationFailure, loadThreadWorkspace, showThread, withCanTalk,
+  read, connected, formatActionError, handleMutationFailure, loadThreadWorkspace, loadThreadRepositories, showThread, withCanTalk,
   setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState, dispatchTabs, setFilesByThread,
-  setFoldersByThread, setGitByThread, setCompareFileByThread, setLanguageOverridesByThread,
+  setFoldersByThread, setGitByThread, setGitCloneHistory, setThreadRepositoriesByThread, setCompareFileByThread, setLanguageOverridesByThread,
   setMarkdownPreviewByThread, setRevealFileRequest, setEditorWordWrapState, setCompareSideBySideState,
   setWorkspaceFileErrorByThread,
 }: Dependencies): Actions {
@@ -52,8 +55,177 @@ export function createWorkspaceActions({
     });
   };
 
+  const upsertThreadRepo = (threadId: string, repo: ThreadManagedRepository) => {
+    setThreadRepositoriesByThread((prev) => {
+      const list = prev[threadId] ?? [];
+      const idx = list.findIndex((r) => r.dir.toLowerCase() === repo.dir.toLowerCase());
+      const next = idx === -1 ? [...list, repo] : list.map((r, i) => (i === idx ? repo : r));
+      next.sort((a, b) => a.dir.localeCompare(b.dir));
+      return { ...prev, [threadId]: next };
+    });
+  };
+
   const actions: Actions = {
     loadThreadWorkspace,
+    loadThreadRepositories,
+
+    async refreshGitCloneHistory() {
+      if (!connected) return;
+      try {
+        const list = await api.fetchGitCloneHistory();
+        if (Array.isArray(list)) setGitCloneHistory(list);
+      } catch { /* ignore history refresh failure */ }
+    },
+
+    async deleteGitCloneHistoryEntry(repoUrl) {
+      const clean = repoUrl.trim();
+      if (!clean) return {};
+      if (!connected) {
+        setGitCloneHistory((prev) => prev.filter((h) => h.repoUrl !== clean));
+        return {};
+      }
+      try {
+        await api.deleteGitCloneHistory(clean);
+        setGitCloneHistory((prev) => prev.filter((h) => h.repoUrl !== clean));
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
+    },
+
+    async addThreadRepository(threadId, input) {
+      if (!withCanTalk(threadId)) return { error: 'Talk permission required' };
+      if (!connected) {
+        const dir = (input.dir?.trim() || input.repoUrl.split('/').pop()?.replace(/\.git$/i, '') || 'repo').trim();
+        const repo: ThreadManagedRepository = {
+          dir,
+          repoUrl: input.repoUrl.trim(),
+          baseRef: input.baseRef?.trim() ?? '',
+          resolvedRef: input.baseRef?.trim() || 'main',
+          headCommit: null,
+          shallow: input.shallow ?? true,
+          auth: input.auth ?? 'none',
+          hasCredential: (input.auth ?? 'none') !== 'none',
+          credentialHealthy: true,
+          ownerAddress: read().viewer,
+          isCredentialOwner: true,
+          accessMode: input.accessMode ?? 'readOnly',
+          allowForcePush: Boolean(input.allowForcePush),
+          autoClone: input.autoClone ?? true,
+          cloneStatus: input.autoClone === false ? 'registered' : 'cloned',
+          lastError: null,
+          updatedAt: Date.now(),
+          username: input.username ?? '',
+          secretId: input.secretId ?? null,
+        };
+        upsertThreadRepo(threadId, repo);
+        return { repo };
+      }
+      try {
+        const repo = await api.addThreadRepository(threadId, input);
+        upsertThreadRepo(threadId, repo);
+        void actions.refreshGitCloneHistory();
+        if (input.autoClone !== false) void loadThreadWorkspace(threadId, true);
+        return { repo };
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
+    },
+
+    async updateThreadRepository(threadId, dir, patchInput) {
+      if (!withCanTalk(threadId)) return { error: 'Talk permission required' };
+      if (!connected) {
+        let updated: ThreadManagedRepository | undefined;
+        setThreadRepositoriesByThread((prev) => ({
+          ...prev,
+          [threadId]: (prev[threadId] ?? []).map((r) => {
+            if (r.dir.toLowerCase() !== dir.toLowerCase()) return r;
+            updated = {
+              ...r,
+              ...(patchInput.repoUrl !== undefined ? { repoUrl: patchInput.repoUrl } : {}),
+              ...(patchInput.baseRef !== undefined ? { baseRef: patchInput.baseRef } : {}),
+              ...(patchInput.shallow !== undefined ? { shallow: patchInput.shallow } : {}),
+              ...(patchInput.auth !== undefined ? { auth: patchInput.auth, hasCredential: patchInput.auth !== 'none' } : {}),
+              ...(patchInput.username !== undefined ? { username: patchInput.username } : {}),
+              ...(patchInput.secretId !== undefined ? { secretId: patchInput.secretId } : {}),
+              ...(patchInput.accessMode !== undefined ? { accessMode: patchInput.accessMode } : {}),
+              ...(patchInput.allowForcePush !== undefined ? { allowForcePush: patchInput.allowForcePush } : {}),
+              ...(patchInput.autoClone !== undefined ? { autoClone: patchInput.autoClone } : {}),
+              updatedAt: Date.now(),
+            };
+            return updated;
+          }),
+        }));
+        return { repo: updated };
+      }
+      try {
+        const repo = await api.updateThreadRepository(threadId, dir, patchInput);
+        upsertThreadRepo(threadId, repo);
+        void actions.refreshGitCloneHistory();
+        return { repo };
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
+    },
+
+    async removeThreadRepository(threadId, dir) {
+      if (!withCanTalk(threadId)) return { error: 'Talk permission required' };
+      if (!connected) {
+        setThreadRepositoriesByThread((prev) => ({
+          ...prev,
+          [threadId]: (prev[threadId] ?? []).filter((r) => r.dir.toLowerCase() !== dir.toLowerCase()),
+        }));
+        return {};
+      }
+      try {
+        await api.removeThreadRepository(threadId, dir);
+        setThreadRepositoriesByThread((prev) => ({
+          ...prev,
+          [threadId]: (prev[threadId] ?? []).filter((r) => r.dir.toLowerCase() !== dir.toLowerCase()),
+        }));
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
+    },
+
+    async cloneThreadRepository(threadId, dir) {
+      if (!withCanTalk(threadId)) return { error: 'Talk permission required' };
+      if (!connected) {
+        let updated: ThreadManagedRepository | undefined;
+        setThreadRepositoriesByThread((prev) => ({
+          ...prev,
+          [threadId]: (prev[threadId] ?? []).map((r) => {
+            if (r.dir.toLowerCase() !== dir.toLowerCase()) return r;
+            updated = { ...r, cloneStatus: 'cloned', lastError: null, updatedAt: Date.now() };
+            return updated;
+          }),
+        }));
+        return { repo: updated };
+      }
+      try {
+        const repo = await api.cloneThreadRepository(threadId, dir);
+        upsertThreadRepo(threadId, repo);
+        void loadThreadWorkspace(threadId, true);
+        return { repo };
+      } catch (err) {
+        void loadThreadRepositories(threadId, true);
+        return { error: formatActionError(err) };
+      }
+    },
+
+    async fetchThreadRepositoryRemote(threadId, dir, unshallow = false) {
+      if (!withCanTalk(threadId)) return { error: 'Talk permission required' };
+      if (!connected) return {};
+      try {
+        await api.fetchThreadRepositoryRemote(threadId, dir, unshallow);
+        void loadThreadRepositories(threadId, true);
+        void loadThreadWorkspace(threadId, true);
+        return {};
+      } catch (err) {
+        return { error: formatActionError(err) };
+      }
+    },
 
     openThreadInfoPanel() { setRightPanelOpen(true); setRightPanelMode('info'); },
     openStudioEditorAlone(threadId) {
@@ -70,6 +242,12 @@ export function createWorkspaceActions({
       const cur = read();
       if (cur.rightPanelOpen && cur.rightPanelMode === mode) { setRightPanelOpen(false); return; }
       if (mode === 'editor' && threadId) { actions.openStudioEditorAlone(threadId); return; }
+      if (mode === 'git' && threadId) {
+        setRightPanelOpen(true); setRightPanelMode('git');
+        void loadThreadRepositories(threadId);
+        void loadThreadWorkspace(threadId);
+        return;
+      }
       setRightPanelOpen(true); setRightPanelMode(mode);
     },
     openWorkspaceFile(threadId, filePath, options) {
@@ -80,8 +258,8 @@ export function createWorkspaceActions({
       setWorkspaceFileErrorByThread((prev) => (prev[threadId] ? { ...prev, [threadId]: null } : prev));
 
       const existing = (cur.filesByThread[threadId] ?? []).find((f) => f.path === cleanPath);
-      const repoHead = cur.gitByThread[threadId]?.headFiles;
-      const inHead = Boolean(repoHead && Object.prototype.hasOwnProperty.call(repoHead, cleanPath));
+      const gitModel = deriveWorkspaceGitRepos('/workspaces', cur.filesByThread[threadId] ?? [], cur.gitByThread[threadId]);
+      const inHead = gitModel.getHeadText(cleanPath) !== undefined;
 
       const openTab = () => {
         dispatchTabs({ type: 'open', threadId, path: cleanPath, preview: options?.preview });

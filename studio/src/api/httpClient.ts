@@ -10,6 +10,7 @@ import type {
   ExecutionGateHold,
   ExecutionGatePolicy,
   FuseReviewComment,
+  GitCloneHistoryEntry,
   Identity,
   MintSecretLeasesInput,
   MintedSecretLease,
@@ -31,10 +32,14 @@ import type {
   SpawnAgentInput,
   StudioTeam,
   Thread,
+  ThreadManagedRepository,
   ThreadPlan,
   ThreadFuseDraft,
   ThreadInvitation,
   ThreadPostItem,
+  ThreadRepositoryAuth,
+  ThreadRepositoryInput,
+  ThreadRepositoryPatch,
   ThreadRole,
   UpdateAgentInput,
   UpdateUserSecretInput,
@@ -206,6 +211,8 @@ export interface StudioBootstrapResponse {
   approvalHistory?: ApprovalHistoryItem[];
   cronjobs?: Cronjob[];
   secrets?: UserSecret[];
+  gitCloneHistory?: GitCloneHistoryEntry[];
+  threadRepositoriesByThread?: Record<string, ThreadManagedRepository[]>;
   preferences?: Partial<UserPreferences>;
   filesByThread?: Record<string, WorkspaceFile[]>;
   foldersByThread?: Record<string, string[]>;
@@ -323,7 +330,7 @@ const SSE_EVENTS = [
   'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
   'hold_created', 'hold_updated', 'hold_decided', 'gate_policy_updated', 'completion_provider_updated',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
-  'thread_fuse_updated', 'thread_sync_updated',
+  'thread_fuse_updated', 'thread_sync_updated', 'thread_repositories_updated',
   'invitation_created', 'invitation_updated',
   'thread_read', 'participant_updated',
   'project_created', 'project_updated', 'project_deleted', 'project_member_updated',
@@ -482,8 +489,7 @@ export const apiDeleteWikiPage = (projectId: string, slug: string) =>
 
 // Threads, Posts, Agents & Runs
 export const apiCreateThread = async (input: {
-  baseRef?: string;
-  emptyWorkspace?: boolean;
+  repositories?: ThreadRepositoryInput[];
   title: string;
   prompt: string;
   projectId: string | null;
@@ -497,7 +503,7 @@ export const apiCreateThread = async (input: {
   const body = {
     title: input.title,
     prompt: input.prompt,
-    ...(input.emptyWorkspace ? { emptyWorkspace: true } : input.baseRef ? { baseRef: input.baseRef } : {}),
+    ...(input.repositories?.length ? { repositories: input.repositories } : {}),
     projectId: input.projectId,
     summaryAgent: input.summaryAgent,
     ...(input.spawnAgent ? { spawnAgent: input.spawnAgent } : {}),
@@ -1640,24 +1646,49 @@ export async function apiDownloadBlob(sha256: string, threadId: string): Promise
   return blob;
 }
 
-export interface RepositoryConfig {
-  repoUrl: string;
+export interface RepositoryProbeResult {
+  branches: string[];
   baseRef: string;
-  shallow: boolean;
-  auth: 'none' | 'token' | 'password' | 'sshKey';
-  username: string;
-  secretId: string | null;
+  dir: string;
 }
 
-export interface RepositoryBranches { baseRef: string; branches: string[] }
-const repositoryPath = (project: string) => `/fed/v1/projects/${enc(project)}/repository`;
-export const fetchProjectRepository = (project: string, signal: AbortSignal) =>
-  get<(RepositoryBranches & Partial<RepositoryConfig>) | null>(repositoryPath(project), { signal });
-export const testProjectRepository = (project: string, input: RepositoryConfig) =>
-  post<RepositoryBranches>(repositoryPath(project) + '/test', input);
-export const saveProjectRepository = (project: string, input: RepositoryConfig) =>
-  put<RepositoryBranches>(repositoryPath(project), input);
-export const disconnectProjectRepository = (project: string) => del(repositoryPath(project));
+export interface TestGitRepoInput {
+  repoUrl: string;
+  baseRef?: string;
+  auth?: ThreadRepositoryAuth;
+  username?: string;
+  secretId?: string | null;
+}
+
+export const testGitRepository = (input: TestGitRepoInput) =>
+  post<RepositoryProbeResult>('/fed/v1/me/git/test', input);
+
+export const fetchGitCloneHistory = (signal?: AbortSignal) =>
+  get<GitCloneHistoryEntry[]>('/fed/v1/me/git-history', { signal });
+
+export const deleteGitCloneHistory = (repoUrl: string) =>
+  del<{ deleted?: boolean }>(`/fed/v1/me/git-history?repoUrl=${enc(repoUrl)}`);
+
+export const fetchThreadRepositories = (threadId: string, signal?: AbortSignal) =>
+  get<ThreadManagedRepository[]>(`/fed/v1/threads/${enc(threadId)}/repositories`, { signal });
+
+export const addThreadRepository = (threadId: string, input: ThreadRepositoryInput) =>
+  post<ThreadManagedRepository>(`/fed/v1/threads/${enc(threadId)}/repositories`, input);
+
+export const updateThreadRepository = (threadId: string, dir: string, patchInput: ThreadRepositoryPatch) =>
+  patch<ThreadManagedRepository>(`/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}`, patchInput);
+
+export const removeThreadRepository = (threadId: string, dir: string) =>
+  del<{ deleted?: boolean }>(`/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}`);
+
+export const cloneThreadRepository = (threadId: string, dir: string) =>
+  post<ThreadManagedRepository>(`/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}/clone`);
+
+export const fetchThreadRepositoryRemote = (threadId: string, dir: string, unshallow = false) =>
+  post<{ dir: string; head_commit?: string | null; headCommit?: string | null; shallow: boolean }>(
+    `/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}/fetch`,
+    { unshallow },
+  );
 
 export type PreviewInputs = Record<string, string | boolean | string[]>;
 export interface PreviewPlugin {

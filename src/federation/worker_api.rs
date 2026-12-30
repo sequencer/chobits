@@ -1729,9 +1729,9 @@ impl FederationEngine {
             );
             meta.insert("permission".into(), json!(effective_perm));
             if let Some(ref at) = active_turn_for_steer
-                && let Some(git_base) = at.input_snapshot.payload.metadata.get("git_base")
+                && let Some(git_repos) = at.input_snapshot.payload.metadata.get("git_repos")
             {
-                meta.insert("git_base".into(), git_base.clone());
+                meta.insert("git_repos".into(), git_repos.clone());
             }
             if wake_mode == "summary_refresh" {
                 meta.insert(
@@ -1921,17 +1921,8 @@ impl FederationEngine {
             {
                 ClaimAttemptOutcome::Claimed(claimed) => return Ok(Some(*claimed)),
                 ClaimAttemptOutcome::InitWorkspace(tref) => {
-                    // Run workspace/Git initialization strictly outside the DB write lock (R01).
+                    // Run workspace initialization strictly outside the DB write lock (R01).
                     if let Err(error) = self.ensure_workspace_initialized(&tref).await {
-                        let is_checkout_failed = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
-                             WHERE w.site_id=$1 AND w.home_site=$2 AND w.thread_id=$3)",
-                        )
-                        .bind(self.site_id())
-                        .bind(&tref.home_site)
-                        .bind(&tref.thread_id)
-                        .fetch_one(self.db.pool())
-                        .await?;
                         let is_conflict = sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_preparations p USING(workspace_id)
                              WHERE w.site_id=$1 AND w.home_site=$2 AND w.thread_id=$3 AND p.state = 'conflict')",
@@ -1941,7 +1932,7 @@ impl FederationEngine {
                         .bind(&tref.thread_id)
                         .fetch_one(self.db.pool())
                         .await?;
-                        if error.is_aigis_unavailable() || is_checkout_failed || is_conflict {
+                        if error.is_aigis_unavailable() || is_conflict {
                             // Queue blocked uninitialized turn and continue scanning for ready initialized turns (`worker-spec.md` §3.1).
                             skipped_uninit_threads
                                 .insert((tref.home_site.clone(), tref.thread_id.clone()));
@@ -2035,8 +2026,6 @@ impl FederationEngine {
                  WHERE t.site_id = $1 AND t.status = 'queued'
                    AND LOWER(a.harness) = LOWER($2)
                    AND a.archived = 0 AND a.retired = 0
-                   AND NOT EXISTS (SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
-                       WHERE w.site_id=t.site_id AND w.home_site=t.home_site AND w.thread_id=t.thread_id)
                    AND NOT EXISTS (SELECT 1 FROM thread_workspaces w JOIN workspace_preparations p USING(workspace_id)
                        WHERE w.site_id=t.site_id AND w.home_site=t.home_site AND w.thread_id=t.thread_id AND p.state = 'conflict')
                    AND ($3 IS NULL OR t.created_at > $3 OR (t.created_at = $3 AND t.id > $4))
@@ -2361,7 +2350,7 @@ impl FederationEngine {
 
             // Check workspace initialization WITHOUT doing filesystem/Git work inside the DB write lock (R01).
             let ws_state = sqlx::query(
-                "SELECT workspace_id, initialized, base_ref, base_commit FROM thread_workspaces
+                "SELECT workspace_id, initialized FROM thread_workspaces
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
@@ -2371,14 +2360,18 @@ impl FederationEngine {
             .await?;
             let workspace_id = match ws_state {
                 Some(wsr) if wsr.try_get::<i64, _>("initialized")? != 0 => {
+                    let ws_id_str: String = wsr.try_get("workspace_id")?;
+                    let git_repos = self
+                        .list_workspace_repos_for_claim_tx(&mut *tx, &ws_id_str)
+                        .await?;
                     if let Some(meta) = snapshot.payload.metadata.as_object_mut() {
                         meta.remove("git_base");
-                        if let Some(commit) = wsr.try_get::<Option<String>, _>("base_commit")? {
-                            let base_ref: Option<String> = wsr.try_get("base_ref")?;
-                            meta.insert("git_base".into(), json!({"commit": commit, "ref": base_ref}));
+                        meta.remove("git_repos");
+                        if !git_repos.is_empty() {
+                            meta.insert("git_repos".into(), Value::Array(git_repos));
                         }
                     }
-                    parse_uuid(&wsr.try_get::<String, _>("workspace_id")?)?
+                    parse_uuid(&ws_id_str)?
                 }
                 _ => {
                     if skipped_uninit_threads

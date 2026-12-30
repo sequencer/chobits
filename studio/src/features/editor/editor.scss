@@ -159,6 +159,7 @@ $git-colors: (
 }
 
 .cb-editor-file-meta { @include row($spacing-02); flex: 1; min-width: 0; overflow: hidden; }
+.cb-editor-file-git { @include irow($spacing-02); flex-shrink: 0; }
 .cb-editor-file-path { @include type.type-style('code-01'); color: var(--cds-text-secondary); @include ellipsis; direction: rtl; text-align: left; }
 
 .cb-editor-git-letter {

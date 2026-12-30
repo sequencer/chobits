@@ -1756,11 +1756,37 @@ fn format_thread_wake_context(
         ),
     ];
 
-    if let Some(base) = snap.payload.metadata.get("git_base")
-        && let Some(commit) = base.get("commit").and_then(Value::as_str)
+    if let Some(repos) = snap.payload.metadata.get("git_repos").and_then(Value::as_array)
+        && !repos.is_empty()
     {
-        let branch = base.get("ref").and_then(Value::as_str).unwrap_or("HEAD");
-        lines.push(format!("Workspace started from Git {} at {}.", xml_escape(branch), xml_escape(commit)));
+        lines.push("<repositories>".to_owned());
+        for repo in repos {
+            let dir = repo.get("dir").and_then(Value::as_str).unwrap_or("");
+            let url = repo.get("repoUrl").and_then(Value::as_str).unwrap_or("");
+            let status = repo.get("cloneStatus").and_then(Value::as_str).unwrap_or("registered");
+            let access = repo.get("accessMode").and_then(Value::as_str).unwrap_or("readOnly");
+            let branch = repo
+                .get("resolvedRef")
+                .or_else(|| repo.get("baseRef"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let commit = repo.get("headCommit").and_then(Value::as_str).unwrap_or("");
+            let commit_part = if commit.is_empty() {
+                String::new()
+            } else {
+                format!(", commit={}", xml_escape(commit))
+            };
+            lines.push(format!(
+                "- {}: {} (status={}, ref={}{commit_part}, access={})",
+                xml_escape(dir),
+                xml_escape(url),
+                xml_escape(status),
+                xml_escape(branch),
+                xml_escape(access),
+            ));
+        }
+        lines.push("</repositories>".to_owned());
     }
 
     if !omit_anchor && let Some(seq) = post_seq {

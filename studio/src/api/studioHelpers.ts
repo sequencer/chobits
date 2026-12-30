@@ -366,7 +366,7 @@ export function reconcileInitialRouteState(
       if (initialRoute.editorFile) {
         initialEditorFileForThread = { threadId: matched.id, file: initialRoute.editorFile };
       }
-      if (isLiveSession && initialRoute.rightPanelMode === 'editor' && (initialRoute.rightPanelOpen ?? true)) {
+      if (isLiveSession && (initialRoute.rightPanelMode === 'editor' || initialRoute.rightPanelMode === 'git') && (initialRoute.rightPanelOpen ?? true)) {
         shouldLoadInitialWorkspace = true;
       }
     } else {

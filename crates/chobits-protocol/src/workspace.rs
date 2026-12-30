@@ -173,3 +173,61 @@ pub fn validate_git_ref(name: &str) -> FedResult<()> {
     }
     Ok(())
 }
+
+/// Validate a single-segment top-level repository directory name inside a thread workspace (`server-spec.md` §7.1).
+/// Must be 1..=128 ASCII `[A-Za-z0-9._-]`, must not start with `.` or `-`, and must not contain separators.
+pub fn validate_repo_dir_name(raw: &str) -> FedResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with(['.', '-'])
+        || trimmed.contains(['/', '\\', '\0'])
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(FedError::BadRequest(format!(
+            "Invalid repository directory name '{trimmed}'. Use a single folder name matching [A-Za-z0-9][A-Za-z0-9._-]*"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Derive a default top-level repository directory name from a validated remote Git URL.
+pub fn derive_repo_dir_name(repo_url: &str) -> FedResult<String> {
+    let clean = validate_git_repo_url(repo_url)?;
+    let path_part = if let Some((_, rest)) = clean.split_once("://") {
+        rest.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        clean.split_once(':').map(|(_, p)| p).unwrap_or("")
+    };
+    let last = path_part
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let stripped = last
+        .strip_suffix(".git")
+        .or_else(|| last.strip_suffix(".GIT"))
+        .unwrap_or(last);
+    let mut sanitized: String = stripped
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+                b as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while sanitized.starts_with(['.', '-']) {
+        sanitized.remove(0);
+    }
+    if sanitized.len() > 128 {
+        sanitized.truncate(128);
+    }
+    if sanitized.is_empty() {
+        sanitized = "repo".to_owned();
+    }
+    validate_repo_dir_name(&sanitized)
+}

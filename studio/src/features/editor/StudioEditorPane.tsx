@@ -28,6 +28,7 @@ import type { Thread, WorkspaceFile } from '../../types/models';
 import { copyToClipboard, downloadBlobFile, downloadTextFile } from './editorUtils';
 import { FileBrowser } from './FileBrowser';
 import { ActionOverflowMenu, FloatingContextMenu, menuAction, ToolBtn, type ContextMenuAction } from './FileTree';
+import { GitBranchPopover } from './GitBranchPopover';
 import { LanguagePicker, type LanguageOptionInfo } from './LanguagePicker';
 import { LineCounts } from './LineCounts';
 import type { CompareControls } from './MonacoCompareSurface';
@@ -260,7 +261,6 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const repoRoot = `/workspaces/${s.slug}`;
   const fileByPath = useMemo(() => new Map(s.files.map((f) => [f.path, f])), [s.files]);
   const gitModel = useMemo(() => deriveWorkspaceGitRepos(repoRoot, s.files, s.repo), [repoRoot, s.files, s.repo]);
-  const marks = gitModel.marks;
 
   const openTabs = useMemo(
     () => s.rawOpenTabs.filter((p) => fileByPath.has(p) || gitModel.getHeadText(p) !== undefined),
@@ -274,7 +274,8 @@ export const StudioEditorPane = memo(function StudioEditorPane({
 
   const activePath = s.requestedActive && openTabs.includes(s.requestedActive) ? s.requestedActive : (openTabs.at(-1) ?? null);
   const activeFile = activePath ? (fileByPath.get(activePath) ?? null) : null;
-  const activeHead = activePath ? gitModel.getHeadText(activePath) : undefined;
+  const enclosingRepo = activePath ? gitModel.findRepoForPath(activePath) : undefined;
+  const activeHead = activePath && enclosingRepo ? gitModel.getHeadText(activePath) : undefined;
   const activeDeleted = Boolean(activePath && !activeFile && activeHead !== undefined);
   const isNonTextOrOversized = Boolean(activeFile && (activeFile.isBinary || activeFile.tooLarge));
   const activeMedia = useMemo(
@@ -284,8 +285,8 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const isBinaryMedia = Boolean(
     isNonTextOrOversized && activeFile && activeMedia && activeMedia.mimeType !== 'image/svg+xml',
   );
-  const activeChange = activePath ? marks.change(`${repoRoot}/${activePath}`) : undefined;
-  const comparing = Boolean(activePath && !isNonTextOrOversized && (activeDeleted || (activeHead !== undefined && Boolean(s.compareMap?.[activePath]))));
+  const activeChange = activePath && enclosingRepo ? enclosingRepo.marks.change(`${repoRoot}/${activePath}`) : undefined;
+  const comparing = Boolean(activePath && enclosingRepo && !isNonTextOrOversized && (activeDeleted || (activeHead !== undefined && Boolean(s.compareMap?.[activePath]))));
 
   const isMarkdown = Boolean(activePath && !isNonTextOrOversized && /\.(md|markdown|mdx)$/i.test(activePath));
   const isSvg = Boolean(activePath && !isNonTextOrOversized && /\.svg$/i.test(activePath));
@@ -494,7 +495,8 @@ export const StudioEditorPane = memo(function StudioEditorPane({
           const isSelected = tabPath === activePath;
           const isPreview = tabPath === s.previewTab;
           const isDeleted = !file && gitModel.getHeadText(tabPath) !== undefined;
-          const tabMark = marks.get(`${repoRoot}/${tabPath}`, false);
+          const tabRepo = gitModel.findRepoForPath(tabPath);
+          const tabMark = tabRepo ? tabRepo.marks.get(`${repoRoot}/${tabPath}`, false) : undefined;
 
           return (
             <div
@@ -527,7 +529,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
             className={`cb-browser-col${isCompactPane ? ' is-overlay' : ''}`}
             style={isCompactPane ? undefined : { width: `${effectiveBrowserWidth}px` }}
           >
-            <FileBrowser thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk} fontSize={fontSize} onZoom={zoomBy} marks={marks} />
+            <FileBrowser thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk} fontSize={fontSize} onZoom={zoomBy} />
             {!isCompactPane && onFileBrowserWidthChange && (
               <PanelResizeHandle orientation="vertical" edge="right" value={effectiveBrowserWidth} min={browserBounds.min} max={effectiveBrowserMax} defaultValue={browserBounds.defaultValue} ariaLabel={t('resizeFileBrowserAria')} onChange={onFileBrowserWidthChange} />
             )}
@@ -579,8 +581,14 @@ export const StudioEditorPane = memo(function StudioEditorPane({
               <div className="cb-editor-toolbar" role="toolbar" aria-label={t('tabStudioEditor')}>
                 <div className="cb-editor-file-meta">
                   <span className="cb-editor-file-path" title={`workspaces/${s.slug}/${activePath}`}>{`\u200e${activePath}\u200e`}</span>
-                  {activeChange && activeChange.kind !== 'ignored' && (
-                    <span className="cb-editor-git-letter" data-git={activeChange.kind} title={markWords({ kind: activeChange.kind, own: true }, false, locale)}>{LETTERS[activeChange.kind]}</span>
+                  {enclosingRepo && (
+                    <span className="cb-editor-file-git" data-testid="editor-file-git-status">
+                      {enclosingRepo.root && <Tag size="sm" type="cool-gray">{enclosingRepo.root}</Tag>}
+                      <GitBranchPopover status={enclosingRepo.status} />
+                      {activeChange && activeChange.kind !== 'ignored' && (
+                        <span className="cb-editor-git-letter" data-git={activeChange.kind} title={markWords({ kind: activeChange.kind, own: true }, false, locale)}>{LETTERS[activeChange.kind]}</span>
+                      )}
+                    </span>
                   )}
                   <Tag size="sm" type="warm-gray">{tc('permRead')}</Tag>
                 </div>

@@ -1202,8 +1202,19 @@ pub fn package_directory_tar_zst(
         Some(base) => format!("{base}.tar.zst"),
     };
 
-    let base_commit = git_base_commit(&canon_root);
-    let tracked = git_tracked_files(&canon_root, &sub_rel);
+    let target_abs = if sub_rel.is_empty() {
+        canon_root.clone()
+    } else {
+        canon_root.join(&sub_rel)
+    };
+    let (base_commit, tracked) = if !sub_rel.is_empty() && real_git_dir_exists(&target_abs) {
+        (git_base_commit(&target_abs), git_tracked_files(&target_abs, ""))
+    } else {
+        (
+            git_base_commit(&canon_root),
+            git_tracked_files(&canon_root, &sub_rel),
+        )
+    };
 
     let mut selected = BTreeMap::new();
     let mut skipped_symlinks = Vec::new();

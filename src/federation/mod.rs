@@ -23,7 +23,7 @@ pub use studio_replay::EventAudience;
 pub mod studio_extras;
 pub mod studio_store;
 mod project_dashboard;
-mod repositories;
+pub mod repositories;
 mod thread_secrets;
 pub mod thread_sync;
 pub mod worker_api;
@@ -40,7 +40,7 @@ use crate::spiffe::SpiffeTransport;
 use anyhow::Result;
 use chrono::Utc;
 use crypto::SiteIdentity;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -396,6 +396,7 @@ pub struct FederationEngine {
     pub poll_http_client: reqwest::Client,
     pub boot_id: Uuid,
     peer_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
+    repo_init_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     outbox_notify: Arc<Notify>,
     wake_admit_notify: Arc<Notify>,
     sync_notify: Arc<Notify>,
@@ -524,6 +525,7 @@ impl FederationEngine {
             poll_http_client,
             boot_id,
             peer_clients: Arc::new(Mutex::new(HashMap::new())),
+            repo_init_locks: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
             wake_admit_notify: Arc::new(Notify::new()),
             sync_notify: Arc::new(Notify::new()),
@@ -1028,13 +1030,13 @@ impl FederationEngine {
         }
 
         // Step 1: Ensure workspace UUID mapping and inspect existing state + preparation record.
-        let (ws_id, ws_key, initialized, repo_url, base_ref, base_commit, prep_row) = {
+        let (ws_id, ws_key, initialized, prep_row) = {
             let mut tx = self.db.begin_write().await?;
             let ws_id =
                 workspace_fs::ensure_thread_workspace_tx(&mut *tx, self.site_id(), tref).await?;
             let ws_key = ws_id.hyphenated().to_string();
             let wr = sqlx::query(
-                "SELECT repo_url, base_ref, base_commit, initialized FROM thread_workspaces
+                "SELECT initialized FROM thread_workspaces
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
             )
             .bind(self.site_id())
@@ -1043,9 +1045,6 @@ impl FederationEngine {
             .fetch_one(&mut *tx)
             .await?;
             let initialized: i64 = wr.try_get("initialized")?;
-            let repo_url: Option<String> = wr.try_get("repo_url")?;
-            let base_ref: Option<String> = wr.try_get("base_ref")?;
-            let base_commit: Option<String> = wr.try_get("base_commit")?;
 
             let pr = sqlx::query(
                 "SELECT preparation_id, state, staged_dev, staged_ino, resolved_ref, verified_commit, conflict_reason
@@ -1067,15 +1066,7 @@ impl FederationEngine {
                 None => None,
             };
             tx.commit().await?;
-            (
-                ws_id,
-                ws_key,
-                initialized != 0,
-                repo_url,
-                base_ref,
-                base_commit,
-                prep_info,
-            )
+            (ws_id, ws_key, initialized != 0, prep_info)
         };
 
         // Fast path: already initialized with no recorded conflict -> verify tree still exists without recreating.
@@ -1090,7 +1081,10 @@ impl FederationEngine {
                 ));
             }
             match self.workspace.inspect_workspace_dir(ws_key.clone()).await? {
-                Some(_) => return Ok(ws_id),
+                Some(_) => {
+                    let _ = self.materialize_auto_clone_repositories(tref, &ws_key).await;
+                    return Ok(ws_id);
+                }
                 None => {
                     let msg = format!(
                         "Initialized workspace '{ws_key}' is missing on disk; refusing to recreate empty tree"
@@ -1155,72 +1149,36 @@ impl FederationEngine {
                 (actual_pid, Some("preparing".into()), None, None, None)
             };
 
-        let clean_repo_url = repo_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let (credentials, shallow) = if let Some(ref url) = clean_repo_url {
-            match self.checkout_access_credentials(&ws_key, url).await {
-                Ok((cred, sh)) => (Some(cred), sh),
-                Err(err) => {
-                    let failure = sqlx::query(
-                        "INSERT OR IGNORE INTO workspace_checkout_failures (workspace_id) VALUES ($1)",
-                    )
-                    .bind(&ws_key)
-                    .execute(self.db.pool())
-                    .await?;
-                    if failure.rows_affected() > 0 {
-                        self.publish_studio_event_with_audience(
-                            "thread_updated",
-                            Some(&tref.thread_id),
-                            None,
-                            &json!({"checkoutFailed": true}),
-                            EventAudience::Thread(tref.clone()),
-                        );
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            (None, true)
-        };
-
         let spec = PrepareCheckoutSpec {
             workspace_id: ws_key.clone(),
             preparation_id: preparation_id.clone(),
-            repo_url: clean_repo_url,
-            requested_ref: base_ref.clone(),
-            shallow,
+            repo_url: None,
+            requested_ref: None,
+            shallow: true,
             previously_initialized: false,
             recorded_state,
             recorded_staged_identity,
-            recorded_ref: recorded_ref.or(base_ref),
-            recorded_commit: recorded_commit.or(base_commit),
+            recorded_ref,
+            recorded_commit,
         };
 
-        // Step 2: Stage or reconcile under workspace's per-UUID lock (strictly outside DB tx).
+        // Step 2: Stage or reconcile empty 0700 scratchpad under workspace's per-UUID lock (strictly outside DB tx).
         let outcome = self
             .workspace
-            .stage_or_reconcile_preparation(spec, credentials)
+            .stage_or_reconcile_preparation(spec, None)
             .await?;
 
-        let (final_ref, final_commit) = match outcome {
-            PrepareWorkspaceOutcome::Published {
-                resolved_ref,
-                verified_commit,
-                ..
-            } => (resolved_ref, verified_commit),
+        match outcome {
+            PrepareWorkspaceOutcome::Published { .. } => {}
             PrepareWorkspaceOutcome::Staged(staged) => {
-                // Record staged `(dev, ino)`, resolved ref, and verified commit BEFORE atomic publication.
+                // Record staged `(dev, ino)` BEFORE atomic publication.
                 // Guard against regressing a concurrently published preparation back to `staged`.
                 {
                     let mut tx = self.db.begin_write().await?;
                     sqlx::query(
                         "UPDATE workspace_preparations
                          SET state = 'staged', staged_dev = $3, staged_ino = $4,
-                             resolved_ref = $5, verified_commit = $6, conflict_reason = NULL,
+                             resolved_ref = NULL, verified_commit = NULL, conflict_reason = NULL,
                              updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
                          WHERE workspace_id = $1 AND preparation_id = $2 AND state != 'published'",
                     )
@@ -1228,8 +1186,6 @@ impl FederationEngine {
                     .bind(&staged.preparation_id)
                     .bind(staged.staged_identity.dev as i64)
                     .bind(staged.staged_identity.ino as i64)
-                    .bind(staged.resolved_ref.as_deref())
-                    .bind(staged.verified_commit.as_deref())
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
@@ -1244,25 +1200,6 @@ impl FederationEngine {
                         staged.staged_identity,
                     )
                     .await?;
-                (staged.resolved_ref, staged.verified_commit)
-            }
-            PrepareWorkspaceOutcome::CheckoutFailed { message } => {
-                let failure = sqlx::query(
-                    "INSERT OR IGNORE INTO workspace_checkout_failures (workspace_id) VALUES ($1)",
-                )
-                .bind(&ws_key)
-                .execute(self.db.pool())
-                .await?;
-                if failure.rows_affected() > 0 {
-                    self.publish_studio_event_with_audience(
-                        "thread_updated",
-                        Some(&tref.thread_id),
-                        None,
-                        &json!({"checkoutFailed": true}),
-                        EventAudience::Thread(tref.clone()),
-                    );
-                }
-                return Err(types::FedError::BadRequest(message));
             }
             PrepareWorkspaceOutcome::Conflict { message } => {
                 let mut tx = self.db.begin_write().await?;
@@ -1284,6 +1221,7 @@ impl FederationEngine {
                 if now_init != 0 && cur_state.as_deref() == Some("published") {
                     // A concurrent first-use caller published the exact workspace while we waited.
                     tx.commit().await?;
+                    let _ = self.materialize_auto_clone_repositories(tref, &ws_key).await;
                     return Ok(ws_id);
                 }
                 sqlx::query(
@@ -1300,51 +1238,36 @@ impl FederationEngine {
                 tx.commit().await?;
                 return Err(types::FedError::conflict(message));
             }
-        };
+        }
 
-        // Step 3: Commit initialization in core and notify waiting workers on recovery.
-        let mut tx = self.db.begin_write().await?;
-        let recovered = sqlx::query("DELETE FROM workspace_checkout_failures WHERE workspace_id=$1")
-            .bind(&ws_key)
+        // Step 3: Commit scratchpad initialization in core, then materialize any `auto_clone` repos.
+        {
+            let mut tx = self.db.begin_write().await?;
+            sqlx::query(
+                "UPDATE thread_workspaces
+                 SET initialized = 1,
+                     updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "UPDATE thread_workspaces
-             SET base_commit = COALESCE($4, base_commit),
-                 base_ref = COALESCE($5, base_ref),
-                 initialized = 1,
-                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&tref.home_site)
-        .bind(&tref.thread_id)
-        .bind(final_commit.as_deref())
-        .bind(final_ref.as_deref())
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE workspace_preparations
-             SET state = 'published', conflict_reason = NULL,
-                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-             WHERE workspace_id = $1 AND preparation_id = $2",
-        )
-        .bind(&ws_key)
-        .bind(&preparation_id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        if recovered.rows_affected() > 0 {
-            self.publish_studio_event_with_audience(
-                "thread_updated",
-                Some(&tref.thread_id),
-                None,
-                &json!({"checkoutFailed": false}),
-                EventAudience::Thread(tref.clone()),
-            );
-            self.notify_turn_queued();
+            sqlx::query(
+                "UPDATE workspace_preparations
+                 SET state = 'published', conflict_reason = NULL,
+                     updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                 WHERE workspace_id = $1 AND preparation_id = $2",
+            )
+            .bind(&ws_key)
+            .bind(&preparation_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
         }
+
+        let _ = self.materialize_auto_clone_repositories(tref, &ws_key).await;
         Ok(ws_id)
     }
 

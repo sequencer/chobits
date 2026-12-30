@@ -14,7 +14,9 @@ use chobits_protocol::blobs::{
 use chobits_protocol::service_boundaries::{
     BoxFuture, DirIdentity, GitCredentials, PrepareCheckoutSpec, PrepareWorkspaceOutcome,
     ProbeRepositoryReq, ProbeRepositoryResp, ServiceReadyState, StagedWorkspaceCheckout,
-    WorkspaceBinaryCreateResp, WorkspaceBinaryReadStream, WorkspaceService,
+    WorkspaceBinaryCreateResp, WorkspaceBinaryReadStream, WorkspaceGitCloneReq,
+    WorkspaceGitCloneResp, WorkspaceGitFetchReq, WorkspaceGitFetchResp, WorkspaceGitPushReq,
+    WorkspaceGitPushResp, WorkspaceService,
 };
 use chobits_protocol::types::{FedError, FedResult};
 
@@ -46,6 +48,7 @@ pub enum WorkspaceBinaryRangeStream {
 pub struct LocalWorkspaceService {
     workspaces_dir: PathBuf,
     locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    git_locks: Arc<Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>,
     in_flight_stages: Arc<Mutex<HashMap<(String, String), StagedWorkspaceCheckout>>>,
     previews: Option<Arc<PreviewManager>>,
 }
@@ -58,6 +61,7 @@ impl LocalWorkspaceService {
         Self {
             workspaces_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
+            git_locks: Arc::new(Mutex::new(HashMap::new())),
             in_flight_stages: Arc::new(Mutex::new(HashMap::new())),
             previews: None,
         }
@@ -110,6 +114,16 @@ impl LocalWorkspaceService {
     pub fn workspace_lock(&self, workspace_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(workspace_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Acquire or create a per-`(workspace_id, dir)` Git operation lock so slow network
+    /// `clone`/`fetch`/`push` operations serialize per repo without head-of-line blocking
+    /// workspace file reads or Monaco Editor access.
+    pub fn repo_git_lock(&self, workspace_id: &str, dir: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.git_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry((workspace_id.to_owned(), dir.trim().to_ascii_lowercase()))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -215,6 +229,10 @@ fn cleanup_temp_uploads_in_workspace(ws_dir: &Path) {
             let name = entry.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
                 if name == ".git" {
+                    continue;
+                }
+                if name.starts_with(repositories::CLONE_STAGE_PREFIX) {
+                    let _ = std::fs::remove_dir_all(entry.path());
                     continue;
                 }
                 queue.push_back(entry.path());
@@ -502,92 +520,35 @@ impl WorkspaceService for LocalWorkspaceService {
                 .await
                 .map_err(|e| FedError::Internal(e.into()))??;
 
-            let clean_repo_url = spec
-                .repo_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            // Every thread workspace initializes as a clean empty `0700` scratchpad directory;
+            // repositories are cloned into `<workspace_id>/<dir>` via `git_clone_repo`.
+            let _ = credentials;
+            let stage_for_create = stage_path.clone();
+            let staged_identity =
+                tokio::task::spawn_blocking(move || -> FedResult<DirIdentity> {
+                    workspace_fs::create_dir_0700_single(&stage_for_create)?;
+                    workspace_fs::dir_identity(&stage_for_create)?.ok_or_else(|| {
+                        FedError::Internal(anyhow::anyhow!(
+                            "Newly staged scratch directory '{}' disappeared",
+                            stage_for_create.display()
+                        ))
+                    })
+                })
+                .await
+                .map_err(|e| FedError::Internal(e.into()))??;
 
-            match clean_repo_url {
-                None => {
-                    let stage_for_create = stage_path.clone();
-                    let staged_identity =
-                        tokio::task::spawn_blocking(move || -> FedResult<DirIdentity> {
-                            workspace_fs::create_dir_0700_single(&stage_for_create)?;
-                            workspace_fs::dir_identity(&stage_for_create)?.ok_or_else(|| {
-                                FedError::Internal(anyhow::anyhow!(
-                                    "Newly staged scratch directory '{}' disappeared",
-                                    stage_for_create.display()
-                                ))
-                            })
-                        })
-                        .await
-                        .map_err(|e| FedError::Internal(e.into()))??;
-
-                    let staged = StagedWorkspaceCheckout {
-                        workspace_id: spec.workspace_id,
-                        preparation_id: spec.preparation_id,
-                        staged_identity,
-                        resolved_ref: None,
-                        verified_commit: None,
-                    };
-                    self.in_flight_stages
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(stage_key, staged.clone());
-                    Ok(PrepareWorkspaceOutcome::Staged(staged))
-                }
-                Some(repo_url) => {
-                    let cred = credentials.unwrap_or(GitCredentials::Anonymous);
-                    match workspace_fs::init_staged_workspace_git(
-                        &stage_path,
-                        repo_url,
-                        spec.requested_ref.as_deref(),
-                        spec.shallow,
-                        cred.into(),
-                    )
-                    .await
-                    {
-                        Ok((resolved_ref, verified_commit)) => {
-                            let stage_for_stat = stage_path.clone();
-                            let staged_identity =
-                                tokio::task::spawn_blocking(move || -> FedResult<DirIdentity> {
-                                    workspace_fs::dir_identity(&stage_for_stat)?.ok_or_else(|| {
-                                        FedError::Internal(anyhow::anyhow!(
-                                            "Staged Git directory '{}' disappeared after clone",
-                                            stage_for_stat.display()
-                                        ))
-                                    })
-                                })
-                                .await
-                                .map_err(|e| FedError::Internal(e.into()))??;
-
-                            let staged = StagedWorkspaceCheckout {
-                                workspace_id: spec.workspace_id,
-                                preparation_id: spec.preparation_id,
-                                staged_identity,
-                                resolved_ref,
-                                verified_commit: Some(verified_commit),
-                            };
-                            self.in_flight_stages
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(stage_key, staged.clone());
-                            Ok(PrepareWorkspaceOutcome::Staged(staged))
-                        }
-                        Err(err) if err.is_aigis_unavailable() => Err(err),
-                        Err(
-                            FedError::BadRequest(message)
-                            | FedError::Forbidden(message)
-                            | FedError::Unavailable(message),
-                        ) => Ok(PrepareWorkspaceOutcome::CheckoutFailed { message }),
-                        Err(FedError::Conflict { message, .. }) => {
-                            Ok(PrepareWorkspaceOutcome::Conflict { message })
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-            }
+            let staged = StagedWorkspaceCheckout {
+                workspace_id: spec.workspace_id,
+                preparation_id: spec.preparation_id,
+                staged_identity,
+                resolved_ref: None,
+                verified_commit: None,
+            };
+            self.in_flight_stages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stage_key, staged.clone());
+            Ok(PrepareWorkspaceOutcome::Staged(staged))
         })
     }
 
@@ -940,15 +901,89 @@ impl WorkspaceService for LocalWorkspaceService {
         })
     }
 
+    fn git_clone_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitCloneReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitCloneResp>> {
+        Box::pin(async move {
+            self.require_root_available().await?;
+            let git_lock = self.repo_git_lock(&workspace_id, &req.dir);
+            let _git_guard = git_lock.lock().await;
+            let ws_lock = self.workspace_lock(&workspace_id);
+            repositories::clone_into_workspace_subdir(
+                &self.workspaces_dir,
+                &workspace_id,
+                &ws_lock,
+                req,
+                credentials.unwrap_or(GitCredentials::Anonymous),
+            )
+            .await
+        })
+    }
+
+    fn git_fetch_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitFetchReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitFetchResp>> {
+        Box::pin(async move {
+            self.require_root_available().await?;
+            let git_lock = self.repo_git_lock(&workspace_id, &req.dir);
+            let _git_guard = git_lock.lock().await;
+            let ws_lock = self.workspace_lock(&workspace_id);
+            repositories::fetch_in_workspace_subdir(
+                &self.workspaces_dir,
+                &workspace_id,
+                &ws_lock,
+                req,
+                credentials.unwrap_or(GitCredentials::Anonymous),
+            )
+            .await
+        })
+    }
+
+    fn git_push_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitPushReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitPushResp>> {
+        Box::pin(async move {
+            self.require_root_available().await?;
+            let git_lock = self.repo_git_lock(&workspace_id, &req.dir);
+            let _git_guard = git_lock.lock().await;
+            let ws_lock = self.workspace_lock(&workspace_id);
+            repositories::push_from_workspace_subdir(
+                &self.workspaces_dir,
+                &workspace_id,
+                &ws_lock,
+                req,
+                credentials.unwrap_or(GitCredentials::Anonymous),
+            )
+            .await
+        })
+    }
+
     fn cleanup_abandoned_staging(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let active_ws: HashSet<String> = {
+            let mut active_ws: HashSet<String> = {
                 let map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
                 map.iter()
                     .filter(|(_, lock)| lock.try_lock().is_err())
                     .map(|(ws_id, _)| ws_id.clone())
                     .collect()
             };
+            {
+                let map = self.git_locks.lock().unwrap_or_else(|e| e.into_inner());
+                for ((ws_id, _), lock) in map.iter() {
+                    if lock.try_lock().is_err() {
+                        active_ws.insert(ws_id.clone());
+                    }
+                }
+            }
             let root = self.workspaces_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(rd) = std::fs::read_dir(&root) else {

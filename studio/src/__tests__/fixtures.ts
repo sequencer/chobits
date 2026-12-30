@@ -4,6 +4,7 @@ import type {
   Attachment,
   ExecutionGateHold,
   ExecutionGatePolicy,
+  GitCloneHistoryEntry,
   Identity,
   NewThreadDraft,
   Project,
@@ -15,6 +16,7 @@ import type {
   Thread,
   ThreadEventItem,
   ThreadInvitation,
+  ThreadManagedRepository,
   ThreadPostItem,
   ThreadRunItem,
   WorkerResource,
@@ -712,17 +714,36 @@ impl Drop for ControlGroupCancelOnDrop {
 
 export const INITIAL_GIT_BY_THREAD: Record<string, WorkspaceGitRepo> = {
   'th-42': {
-    isGitRepo: true,
-    branch: 'fix/axi-bresp-backpressure', commit: '8f4c2a1d9b0e', upstream: 'origin/fix/axi-bresp-backpressure', ahead: 2, behind: 0,
-    headFiles: {
-      'rtl/cache_ctrl.sv': CACHE_CTRL_SV_HEAD,
-      'tb/axi_stress_tb.py': AXI_STRESS_TB_PY_HEAD,
-      'rtl/legacy_bresp_fifo.sv': "`timescale 1ns/1ps\n// 已废弃：单周期旁路 FIFO（已被 skid buffer 方案替代）\nmodule legacy_bresp_fifo (input logic clk, input logic rst_n);\nendmodule",
-      'README.md': TH42_README,
-      '.gitignore': TH42_GITIGNORE,
-    },
-    stagedAdded: ['patches/fix_axi_backpressure.diff'],
-    ignoredPaths: ['.chobits/', '*.log'],
+    isGitRepo: false,
+    branch: '',
+    commit: '',
+    headFiles: {},
+    repos: [
+      {
+        root: 'rtl',
+        branch: 'fix/axi-bresp-backpressure',
+        commit: '8f4c2a1d9b0e',
+        upstream: 'origin/fix/axi-bresp-backpressure',
+        ahead: 2,
+        behind: 0,
+        headFiles: {
+          'cache_ctrl.sv': CACHE_CTRL_SV_HEAD,
+          'legacy_bresp_fifo.sv': "`timescale 1ns/1ps\n// 已废弃：单周期旁路 FIFO（已被 skid buffer 方案替代）\nmodule legacy_bresp_fifo (input logic clk, input logic rst_n);\nendmodule",
+        },
+        ignoredPaths: ['*.log'],
+      },
+      {
+        root: 'tb',
+        branch: 'main',
+        commit: '4a9c77e12d01',
+        upstream: 'origin/main',
+        ahead: 1,
+        behind: 0,
+        headFiles: {
+          'axi_stress_tb.py': AXI_STRESS_TB_PY_HEAD,
+        },
+      },
+    ],
   },
   'th-41': {
     isGitRepo: true,
@@ -1124,3 +1145,81 @@ export const INITIAL_USER_PINNED_THREADS: Record<string, string[]> = {
 };
 
 export const INITIAL_USER_THREAD_DRAFTS: Record<string, NewThreadDraft[]> = {};
+
+export const INITIAL_THREAD_REPOSITORIES_BY_THREAD: Record<string, ThreadManagedRepository[]> = {
+  'th-42': [
+    {
+      dir: 'rtl',
+      repoUrl: 'https://git.chobits.internal/silicon/axi-cache-rtl.git',
+      baseRef: 'fix/axi-bresp-backpressure',
+      resolvedRef: 'fix/axi-bresp-backpressure',
+      headCommit: '8f4c2a1d9b0e',
+      shallow: true,
+      auth: 'token',
+      hasCredential: true,
+      credentialHealthy: true,
+      ownerAddress: 'alice@laptop',
+      isCredentialOwner: true,
+      accessMode: 'push',
+      allowForcePush: false,
+      autoClone: true,
+      cloneStatus: 'cloned',
+      lastError: null,
+      updatedAt: 1766505600000,
+      username: 'alice',
+      secretId: null,
+    },
+    {
+      dir: 'tb',
+      repoUrl: 'https://git.chobits.internal/silicon/axi-verilator-tb.git',
+      baseRef: 'main',
+      resolvedRef: 'main',
+      headCommit: '4a9c77e12d01',
+      shallow: true,
+      auth: 'none',
+      hasCredential: false,
+      credentialHealthy: true,
+      ownerAddress: 'alice@laptop',
+      isCredentialOwner: true,
+      accessMode: 'readOnly',
+      allowForcePush: false,
+      autoClone: true,
+      cloneStatus: 'cloned',
+      lastError: null,
+      updatedAt: 1766505600000,
+    },
+  ],
+};
+
+export const INITIAL_GIT_CLONE_HISTORY: Record<string, GitCloneHistoryEntry[]> = {
+  'alice@laptop': [
+    {
+      repoUrl: 'https://git.chobits.internal/silicon/axi-cache-rtl.git',
+      dir: 'rtl',
+      baseRef: 'fix/axi-bresp-backpressure',
+      shallow: true,
+      auth: 'none',
+      username: '',
+      secretId: null,
+      secretMissing: false,
+      accessMode: 'readOnly',
+      allowForcePush: false,
+      useCount: 4,
+      lastUsedAt: 1766505600000,
+    },
+    {
+      repoUrl: 'https://git.chobits.internal/silicon/axi-verilator-tb.git',
+      dir: 'tb',
+      baseRef: 'main',
+      shallow: true,
+      auth: 'none',
+      username: '',
+      secretId: null,
+      secretMissing: false,
+      accessMode: 'readOnly',
+      allowForcePush: false,
+      useCount: 2,
+      lastUsedAt: 1766502000000,
+    },
+  ],
+};

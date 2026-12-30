@@ -1301,6 +1301,120 @@ impl WorkspaceService for HttpWorkspaceClient {
         })
     }
 
+    fn git_clone_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitCloneReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitCloneResp>> {
+        Box::pin(async move {
+            let _permit = self
+                .budgets
+                .outbound_workspace
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
+            let resp = self
+                .checkout_client
+                .post(format!(
+                    "{}/internal/v1/workspaces/{workspace_id}/git-clone",
+                    self.base_url
+                ))
+                .json(&InternalGitCloneReq {
+                    req,
+                    credentials: credentials.map(WireGitCredentials::from),
+                })
+                .send()
+                .await
+                .map_err(|e| {
+                    FedError::aigis_unavailable(format!("Workspace git_clone RPC failed: {e}"))
+                })?;
+            if !resp.status().is_success() {
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            }
+            resp.json().await.map_err(|e| {
+                FedError::aigis_unavailable(format!("Invalid git_clone response: {e}"))
+            })
+        })
+    }
+
+    fn git_fetch_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitFetchReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitFetchResp>> {
+        Box::pin(async move {
+            let _permit = self
+                .budgets
+                .outbound_workspace
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
+            let resp = self
+                .checkout_client
+                .post(format!(
+                    "{}/internal/v1/workspaces/{workspace_id}/git-fetch",
+                    self.base_url
+                ))
+                .json(&InternalGitFetchReq {
+                    req,
+                    credentials: credentials.map(WireGitCredentials::from),
+                })
+                .send()
+                .await
+                .map_err(|e| {
+                    FedError::aigis_unavailable(format!("Workspace git_fetch RPC failed: {e}"))
+                })?;
+            if !resp.status().is_success() {
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            }
+            resp.json().await.map_err(|e| {
+                FedError::aigis_unavailable(format!("Invalid git_fetch response: {e}"))
+            })
+        })
+    }
+
+    fn git_push_repo(
+        &self,
+        workspace_id: String,
+        req: WorkspaceGitPushReq,
+        credentials: Option<GitCredentials>,
+    ) -> BoxFuture<'_, FedResult<WorkspaceGitPushResp>> {
+        Box::pin(async move {
+            let _permit = self
+                .budgets
+                .outbound_workspace
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| FedError::aigis_unavailable("Workspace RPC semaphore closed"))?;
+            let resp = self
+                .checkout_client
+                .post(format!(
+                    "{}/internal/v1/workspaces/{workspace_id}/git-push",
+                    self.base_url
+                ))
+                .json(&InternalGitPushReq {
+                    req,
+                    credentials: credentials.map(WireGitCredentials::from),
+                })
+                .send()
+                .await
+                .map_err(|e| {
+                    FedError::aigis_unavailable(format!("Workspace git_push RPC failed: {e}"))
+                })?;
+            if !resp.status().is_success() {
+                return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            }
+            resp.json().await.map_err(|e| {
+                FedError::aigis_unavailable(format!("Invalid git_push response: {e}"))
+            })
+        })
+    }
+
     fn cleanup_abandoned_staging(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let _ = self

@@ -105,11 +105,7 @@ pub struct CreateThreadReq {
     #[serde(default, alias = "secret_lease_ids")]
     pub secret_lease_ids: Vec<String>,
     #[serde(default)]
-    pub repo_url: Option<String>,
-    #[serde(default)]
-    pub empty_workspace: bool,
-    #[serde(default)]
-    pub base_ref: Option<String>,
+    pub repositories: Vec<crate::federation::repositories::ThreadRepositoryInitReq>,
     #[serde(default)]
     pub spawn_agent: Option<SpawnAgentDirectReq>,
 }
@@ -368,9 +364,7 @@ pub struct UpdatePreferencesReq {
 #[serde(rename_all = "camelCase")]
 pub struct UpsertDraftReq {
     #[serde(default)]
-    pub base_ref: Option<String>,
-    #[serde(default)]
-    pub empty_workspace: bool,
+    pub repositories: Vec<crate::federation::repositories::ThreadRepositoryInitReq>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -1009,16 +1003,14 @@ impl FederationEngine {
         let actor_canon = actor.address.as_canonical();
         let intent_hash = sha256_hex(
             format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-                if req.empty_workspace { "create-thread-empty" } else { "create-thread" },
+                "create-thread|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 title,
                 initial_body,
                 req.project_id.as_deref().unwrap_or(""),
                 req.summary_agent.as_deref().unwrap_or(""),
                 to_json(&req.labels).unwrap_or_default(),
                 to_json(&req.participants).unwrap_or_default(),
-                req.repo_url.as_deref().unwrap_or(""),
-                req.base_ref.as_deref().unwrap_or(""),
+                to_json(&req.repositories).unwrap_or_default(),
                 to_json(&req.attach_refs).unwrap_or_default(),
                 to_json(&req.spawn_agent).unwrap_or_default(),
             )
@@ -1039,21 +1031,10 @@ impl FederationEngine {
             None
         };
 
-        // Validate optional git repo_url and base_ref before opening DB write lock (Finding 23).
-        let mut validated_repo_url = match req.repo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(u) => {
-                crate::federation::workspace_fs::validate_git_repo_url(u)?;
-                Some(u.to_owned())
-            }
-            None => None,
-        };
-        let mut validated_base_ref = match req.base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(br) => {
-                super::workspace_fs::validate_git_ref(br)?;
-                Some(br.to_owned())
-            }
-            None => None,
-        };
+        // Validate per-thread repository registrations & caller secrets before opening DB write lock.
+        let validated_repos = self
+            .validate_thread_repo_inits(actor, &req.repositories)
+            .await?;
 
         let thread_id = format!("th-{}", &new_uuid_v4().simple().to_string()[..12]);
         let tref = ThreadRef::new(self.site_id(), &thread_id)
@@ -1167,35 +1148,13 @@ impl FederationEngine {
         .await?;
 
         let ws_id = ensure_thread_workspace_tx(&mut *tx, self.site_id(), &tref).await?;
-        if req.empty_workspace && (validated_repo_url.is_some() || validated_base_ref.is_some()) {
-            return Err(FedError::BadRequest("Empty workspace cannot specify a Git source".into()));
-        }
-        // Explicit URLs are always anonymous, even if they match the project.
-        if !req.empty_workspace && validated_repo_url.is_none()
-            && let Some(project) = &req.project_id
-            && let Some(row) = sqlx::query("SELECT repo_url, base_ref, shallow FROM project_repositories WHERE project_id=$1")
-                .bind(project).fetch_optional(&mut *tx).await?
-        {
-            validated_repo_url = Some(row.try_get("repo_url")?);
-            validated_base_ref.get_or_insert(row.try_get("base_ref")?);
-            sqlx::query("INSERT INTO workspace_repositories (workspace_id, project_id, shallow) VALUES ($1,$2,$3)")
-                .bind(ws_id.to_string()).bind(project).bind(row.try_get::<bool,_>("shallow")?)
-                .execute(&mut *tx).await?;
-        }
-        if validated_base_ref.is_some() && validated_repo_url.is_none() {
-            return Err(FedError::BadRequest("Git branch requires a repository".into()));
-        }
-        if validated_repo_url.is_some() || validated_base_ref.is_some() {
-            sqlx::query(
-                "UPDATE thread_workspaces SET repo_url = $4, base_ref = $5, initialized = 0
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        if !validated_repos.is_empty() {
+            self.insert_thread_repos_and_history_tx(
+                &mut *tx,
+                &ws_id.hyphenated().to_string(),
+                &actor_canon,
+                &validated_repos,
             )
-            .bind(self.site_id())
-            .bind(&tref.home_site)
-            .bind(&tref.thread_id)
-            .bind(validated_repo_url.as_deref())
-            .bind(validated_base_ref.as_deref())
-            .execute(&mut *tx)
             .await?;
         }
 
@@ -1394,6 +1353,9 @@ impl FederationEngine {
         }
 
         tx.commit().await?;
+        if validated_repos.iter().any(|r| r.auto_clone) {
+            let _ = self.ensure_workspace_initialized(&tref).await;
+        }
         if wake_admit {
             let _ = self.admit_waiting_wakes_for_thread(&tref).await;
             self.notify_wake_admission();
@@ -2946,8 +2908,6 @@ impl FederationEngine {
                     t.last_synced_at, t.summary_agent, t.summary_author, t.summary, t.summary_updated_at,
                     t.summary_revision, t.summary_post_seq, t.created_at, t.updated_at,
                     tm.role AS explicit_role, COALESCE(sub.subscribed, 0) AS viewer_subscribed,
-                    EXISTS(SELECT 1 FROM thread_workspaces w JOIN workspace_checkout_failures f USING(workspace_id)
-                        WHERE w.site_id=t.site_id AND w.home_site=t.home_site AND w.thread_id=t.thread_id) AS checkout_failed,
                     pm.permission AS project_role,
                     p.creator AS project_creator, t.pinned, t.pinned_by, t.pinned_at,
                     CASE WHEN plan.local_id IS NOT NULL THEN
@@ -3030,7 +2990,6 @@ impl FederationEngine {
                 "localSiteId": self.site_id(),
                 "homeSite": home_site,
                 "threadId": thread_id,
-                "checkoutFailed": r.try_get::<bool, _>("checkout_failed")?,
                 "iid": r.try_get::<i64, _>("iid")?,
                 "projectId": r.try_get::<Option<String>, _>("project_id")?,
                 "title": r.try_get::<String, _>("title")?,
@@ -3262,9 +3221,8 @@ impl FederationEngine {
             })
             .collect();
 
-        let workspace: Option<(String, bool)> = sqlx::query_as(
-            "SELECT workspace_id, f.workspace_id IS NOT NULL FROM thread_workspaces
-             LEFT JOIN workspace_checkout_failures f USING(workspace_id)
+        let workspace_id: Option<String> = sqlx::query_scalar(
+            "SELECT workspace_id FROM thread_workspaces
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
         .bind(self.site_id())
@@ -3295,8 +3253,7 @@ impl FederationEngine {
             "revision": trow.try_get::<i64, _>("current_revision")?,
             "syncState": trow.try_get::<String, _>("sync_state")?,
             "lastSyncedAt": trow.try_get::<Option<String>, _>("last_synced_at")?,
-            "workspaceId": workspace.as_ref().map(|(id, _)| id),
-            "checkoutFailed": workspace.is_some_and(|(_, failed)| failed),
+            "workspaceId": workspace_id,
             "summaryAgent": trow.try_get::<Option<String>, _>("summary_agent")?,
             "summaryAuthor": trow.try_get::<Option<String>, _>("summary_author")?,
             "summary": trow.try_get::<String, _>("summary")?,
@@ -6233,7 +6190,7 @@ impl FederationEngine {
         .unwrap_or_default();
         let user_pinned_threads: Vec<String> = pin_rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
         let draft_rows = sqlx::query(
-            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, base_ref, empty_workspace
+            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, repositories_json
              FROM user_thread_drafts
              WHERE site_id = $1 AND LOWER(viewer_address) = $2
              ORDER BY updated_at DESC",
@@ -6245,6 +6202,8 @@ impl FederationEngine {
         let user_thread_drafts: Vec<Value> = draft_rows
             .into_iter()
             .map(|r| {
+                let repos_raw: String = r.get(7);
+                let repositories: Value = parse_json(&repos_raw).unwrap_or_else(|_| json!([]));
                 Ok(json!({
                     "id": r.get::<String, _>(0),
                     "title": r.get::<String, _>(1),
@@ -6252,18 +6211,18 @@ impl FederationEngine {
                     "projectId": r.get::<Option<String>, _>(3),
                     "summaryAgent": r.get::<Option<String>, _>(4),
                     "updatedAt": r.get::<String, _>(5),
-                    "baseRef": r.get::<Option<String>, _>(7),
-                    "emptyWorkspace": r.get::<bool, _>(8),
+                    "repositories": repositories,
                     "spawnAgent": r.get::<Option<&str>, _>(6).map(parse_json).transpose()?,
                 }))
             })
             .collect::<FedResult<_>>()?;
 
-        let (accounts, teams, cronjobs, secrets, shares, history) = tokio::try_join!(
+        let (accounts, teams, cronjobs, secrets, git_clone_history, shares, history) = tokio::try_join!(
             self.list_worker_account_slots(actor),
             self.list_studio_teams(actor),
             self.list_cronjobs(actor),
             self.list_user_secrets(actor),
+            self.list_user_git_history(actor),
             self.list_resource_shares(actor),
             self.list_approval_history(actor),
         )?;
@@ -6272,6 +6231,7 @@ impl FederationEngine {
             "teams": teams,
             "cronjobs": cronjobs,
             "secrets": secrets,
+            "gitCloneHistory": git_clone_history,
             "resourceShares": shares,
             "approvalHistory": history,
             "bootId": boot_id,

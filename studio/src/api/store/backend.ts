@@ -148,11 +148,30 @@ export function useStudioBackend(
 
   const loadThreadWorkspace = useWorkspaceLoader(connected, loc, observeServiceError, updates);
 
+  const loadedReposRef = useRef(new Set<string>());
+  const repoRequestByThread = useRef(new Map<string, number>());
+  const loadThreadRepositories = useCallback(async (threadId: string, force = false) => {
+    if (!connected || !threadId) return;
+    if (!force && loadedReposRef.current.has(threadId)) return;
+    const req = (repoRequestByThread.current.get(threadId) ?? 0) + 1;
+    repoRequestByThread.current.set(threadId, req);
+    loadedReposRef.current.add(threadId);
+    try {
+      const repos = await api.fetchThreadRepositories(threadId);
+      if (repoRequestByThread.current.get(threadId) !== req) return;
+      updates.setThreadRepositoriesByThread((prev) => ({ ...prev, [threadId]: Array.isArray(repos) ? repos : [] }));
+    } catch (err) {
+      if (repoRequestByThread.current.get(threadId) !== req) return;
+      loadedReposRef.current.delete(threadId);
+      observeServiceError(err);
+    }
+  }, [connected, observeServiceError, updates]);
+
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
     const {
       setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin,
       setResourceShares, setApprovalHistory, setWorkerResources,
-      setWorkerAccounts, setTeams, setCronjobs, setSecrets, setThemeState, setViewerState, setSites,
+      setWorkerAccounts, setTeams, setCronjobs, setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites,
       setIdentities, setProjects, setThreads, dispatchNavigation, setActiveThreadId, setFilesByThread,
       setFoldersByThread, setGitByThread, setEditorWordWrapState, setCompareSideBySideState, setWikiByProject,
       setUserPinnedByViewer, setUserThreadDraftsByViewer, setExecutionHolds, setInvitations,
@@ -191,6 +210,8 @@ export function useStudioBackend(
     if (Array.isArray(data.teams)) setTeams(data.teams);
     if (Array.isArray(data.cronjobs)) setCronjobs(data.cronjobs);
     if (Array.isArray(data.secrets)) setSecrets(data.secrets);
+    if (Array.isArray(data.gitCloneHistory)) setGitCloneHistory(data.gitCloneHistory);
+    if (data.threadRepositoriesByThread) setThreadRepositoriesByThread((prev) => ({ ...prev, ...data.threadRepositoriesByThread }));
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
       dispatchNavigation({ type: 'refreshProjects', projects: data.projects });
@@ -283,6 +304,6 @@ export function useStudioBackend(
   }, [i18n, connected, handleMutationFailure]);
 
   return useMemo(() => ({
-    connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, formatActionError, handleMutationFailure,
-  }), [connected, loc, loadThreadWorkspace, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, formatActionError, handleMutationFailure]);
+    connected, loc, loadThreadWorkspace, loadThreadRepositories, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, formatActionError, handleMutationFailure,
+  }), [connected, loc, loadThreadWorkspace, loadThreadRepositories, applyBootstrap, refreshBootstrapFromBackend, refreshServiceReadiness, observeServiceError, reportError, formatActionError, handleMutationFailure]);
 }
