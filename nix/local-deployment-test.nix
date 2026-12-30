@@ -51,6 +51,7 @@ pkgs.testers.runNixOSTest {
     import uuid
 
     PROXY_SOCK = "/run/chobits/proxy/http.sock"
+    STUDIO_SOCK = "/run/chobits/studio/http.sock"
     OWNER_HDRS = {"x-auth-issuer": "chobits://local", "x-auth-subject": "owner"}
 
     def http_call(method, url, body=None, headers=None, unix_socket=None, response_headers=None):
@@ -218,9 +219,17 @@ pkgs.testers.runNixOSTest {
     assert status == 200
     assert [r["address"] for r in discovered] == ["assistant@workstation"], discovered
 
-    # Phase 3 check 1 & 2: Bundled Studio SPA HTML on proxy socket, TCP human-route 404 isolation.
-    html = workstation.succeed(f"curl -fsS --unix-socket {PROXY_SOCK} http://localhost/")
+    # Phase 3 check 1 & 2: Bundled Studio SPA HTML on studio_static socket only, API isolated off studio_static, TCP human-route 404 isolation.
+    html = workstation.succeed(f"curl -fsS --unix-socket {STUDIO_SOCK} http://localhost/")
     assert "Chobits Studio" in html and "bundle not mounted" not in html, html[:200]
+    proxy_root_code = workstation.succeed(
+        f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket {PROXY_SOCK} http://localhost/"
+    ).strip()
+    assert proxy_root_code == "404", proxy_root_code
+    studio_api_code = workstation.succeed(
+        f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket {STUDIO_SOCK} http://localhost/api/v1/studio/workers"
+    ).strip()
+    assert studio_api_code == "404", studio_api_code
     status, wk_list = http_call(
         "GET",
         "http://localhost/api/v1/studio/workers",
@@ -290,6 +299,7 @@ pkgs.testers.runNixOSTest {
     import time
 
     SOLO_SOCK = "/tmp/solo-run/proxy/http.sock"
+    SOLO_STUDIO_SOCK = "/tmp/solo-run/studio/http.sock"
     auth = "CHOBITS_WORKER_TOKEN=solo-worker-secret"
     serve = "${chobitsPkg}/bin/chobits serve --config /tmp/solo.json"
     connect = "${workersPkg}/bin/codex-chan connect --fs-isolate --config /tmp/solo.json"
@@ -297,7 +307,7 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(f"{auth} nohup {serve} >/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid")
     solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())
     workstation.wait_for_open_port(18787)
-    workstation.wait_until_succeeds(f"test -S {SOLO_SOCK}", timeout=15)
+    workstation.wait_until_succeeds(f"test -S {SOLO_SOCK} && test -S {SOLO_STUDIO_SOCK}", timeout=15)
 
     # Start the other two processes only after core has created local development credentials.
     for name in ("aigis", "babylon"):
@@ -308,8 +318,12 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds(
         "curl -fsS http://127.0.0.1:18787/readyz | jq -e '.status == \"ready\"'", timeout=30
     )
-    solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_SOCK} http://localhost/")
+    solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_STUDIO_SOCK} http://localhost/")
     assert "Chobits Studio" in solo_html and "bundle not mounted" not in solo_html, solo_html[:200]
+    solo_proxy_root_code = workstation.succeed(
+        f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket {SOLO_SOCK} http://localhost/"
+    ).strip()
+    assert solo_proxy_root_code == "404", solo_proxy_root_code
 
     _, mapped_owner = http_call(
         "POST",
