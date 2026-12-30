@@ -64,7 +64,7 @@ export interface StudioApi {
   deleteThreadDraft(draftId?: string): Promise<{ error?: string }>; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
   markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;
-  markThreadRead(threadId: string): void; markAllThreadsRead(): void;
+  markThreadRead(threadId: string, observedSeq?: number): void; markAllThreadsRead(): void;
   createProject(input: { name: string; description: string; icon?: ProjectIconKey; color?: ProjectColorKey | null; initialMembers?: { address: string; permission: ProjectPermission }[] }): Promise<{ projectId?: string; error?: string }>;
   renameProject(projectId: string, name: string): Promise<{ error?: string }>;
   updateProjectStyle(projectId: string, patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null }): Promise<{ error?: string }>;

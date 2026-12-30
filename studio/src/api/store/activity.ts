@@ -56,13 +56,16 @@ export function createActivityActions({
         void api.apiHandleAllMentions(wm).catch((err) => handleMutationFailure(err));
       }
     },
-    markThreadRead(threadId) {
+    markThreadRead(threadId, observedSeq) {
       const cur = read();
       const target = cur.threadsById.get(threadId);
-      if (!target) return;
-      mapThread(threadId, (t) => markRead(t, cur.viewer));
+      if (!target || !cur.getThreadAccess(target).canRead) return;
+      const seq = latestSeq(target);
+      // A newer snapshot may have arrived since the timeline rendered.
+      if (observedSeq !== undefined && observedSeq !== seq) return;
+      mapThread(threadId, (t) => latestSeq(t) === seq ? markRead(t, cur.viewer) : t);
       if (connected) {
-        void api.apiMarkThreadRead(threadId, latestSeq(target)).catch((err) => handleMutationFailure(err));
+        void api.apiMarkThreadRead(threadId, seq).catch((err) => handleMutationFailure(err));
       }
     },
     markAllThreadsRead() {

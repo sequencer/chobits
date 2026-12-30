@@ -656,6 +656,51 @@ const TimelineTurn = memo(
     refRowsEqual(prev.referenceRows, next.referenceRows),
 );
 
+const NEAR_BOTTOM_PX = 120;
+
+function useMarkVisibleThreadRead(
+  threadId: string,
+  latestSeq: number | undefined,
+  getScroller: () => HTMLElement | null,
+) {
+  const { markThreadRead } = useStudioActions();
+  const lastAttempt = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (latestSeq === undefined) return;
+    const scroller = getScroller();
+    if (!scroller) return;
+
+    // Coalesce bursts of replies and let scroll restoration finish before
+    // sampling the viewport. Never acknowledge a background or hidden pane.
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (document.visibilityState !== 'visible' || !document.hasFocus() || !scroller.clientHeight) return;
+        if (scroller.scrollHeight - clampScrollTop(scroller) - scroller.clientHeight > NEAR_BOTTOM_PX) return;
+        // Reconciliation after a failed request can restore the same badge.
+        if (lastAttempt.current === latestSeq) return;
+        lastAttempt.current = latestSeq;
+        markThreadRead(threadId, latestSeq);
+      }, 250);
+    };
+    const resume = () => {
+      lastAttempt.current = undefined;
+      schedule();
+    };
+    schedule();
+    scroller.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('focus', resume);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.clearTimeout(timer);
+      scroller.removeEventListener('scroll', schedule);
+      window.removeEventListener('focus', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [getScroller, latestSeq, markThreadRead, threadId]);
+}
+
 export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTimelineProps) {
   return <ThreadStream key={thread.id} thread={thread} />;
 });
@@ -664,11 +709,12 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
-  const { viewer, viewerSite, backendConnected, timelineFilter, executionHolds, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
+  const { viewer, viewerSite, hasUnread, backendConnected, timelineFilter, executionHolds, activeReplySeq, pendingQuotes, scrollTargetSeq, threadFocusSeq, canTalk } =
     useStudioSelector(
       (s) => ({
         viewer: s.viewer,
         viewerSite: s.getIdentity(s.viewer)?.site ?? null,
+        hasUnread: s.getUnreadCountForThread(thread) > 0,
         backendConnected: s.backendConnected, timelineFilter: s.timelineFilter, executionHolds: s.executionHolds,
         activeReplySeq: s.replyTargetByThread[thread.id]?.seq ?? null,
         pendingQuotes: s.composerQuotesByThread[thread.id] ?? EMPTY_QUOTES,
@@ -769,6 +815,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     (thread.postHistory?.hasEarlier ?? (streamData.posts[0]?.seq ?? 1) > 1);
   const canFoldBack = postsCount > LATEST_REPLIES.size + 1 && replyWindow.size > LATEST_REPLIES.size;
   const isInChain = threadFocusSeq !== null;
+  const readableTail = hasUnread && !isInChain && !detached && !paging && range.newer === 0 &&
+    thread.detailLoaded !== false && latestSeq !== undefined && latestSeq >= (thread.currentSeq ?? 0);
+  useMarkVisibleThreadRead(thread.id, readableTail ? latestSeq : undefined, getScroller);
 
   useIsomorphicLayoutEffect(() => {
     const prev = prevLatestSeqRef.current;
@@ -787,7 +836,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       lastScrollTopRef.current = clampScrollTop(scroller);
       wasNearBottomRef.current = true;
     } else if (prev === undefined) {
-      wasNearBottomRef.current = !detached && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120;
+      wasNearBottomRef.current = !detached && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= NEAR_BOTTOM_PX;
     }
   }, [actions, detached, getScroller, paging, isInChain, latestSeq, range.newer, replyWindow, thread.id]);
 
@@ -892,7 +941,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       // Freeze the end by sequence while reading history. Never replace an
       // explicit older window with the live tail during a scroll correction.
       const currentTop = clampScrollTop(scroller);
-      const nearBottom = scroller.scrollHeight - currentTop - scroller.clientHeight <= 120;
+      const nearBottom = scroller.scrollHeight - currentTop - scroller.clientHeight <= NEAR_BOTTOM_PX;
       wasNearBottomRef.current = !detached && nearBottom && range.newer === 0;
       if (range.newer === 0 && latestSeq) {
         setReplyWindow((prev) => {

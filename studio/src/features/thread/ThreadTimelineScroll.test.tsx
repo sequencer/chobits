@@ -9,7 +9,7 @@ import {
   INITIAL_PROJECTS,
   INITIAL_THREADS,
 } from '../../__tests__/fixtures';
-import { useStudioActions } from '../../api/studioContext';
+import { useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioDomProvider } from '../../api/studioDomContext';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
@@ -157,6 +157,46 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     host.remove();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it('clears the summary badge only after viewing the live tail in a focused tab', async () => {
+    vi.useFakeTimers();
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const thread = { ...makeThread('th-read', 10), unreadCount: 3, currentSeq: 10 };
+    const geometry = { scrollHeight: 2000, clientHeight: 600, scrollTop: 0 };
+    host.className = 'gl-scroll';
+    defineScrollGeometry(host, geometry);
+    function ConnectedTimeline() {
+      const current = useStudioSelector((s) => s.threads[0]!);
+      const count = useStudioSelector((s) => s.getUnreadCountForThread(current));
+      return <><output>{count}</output><ThreadTimeline thread={current} /></>;
+    }
+    const activeRoot = mountOn(host);
+    await act(async () => {
+      activeRoot.render(
+        <I18nProvider><StudioDomProvider>
+          <StudioProvider initialBootstrap={{
+            viewer: 'alice@laptop', identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS,
+            threads: [thread], executionHolds: INITIAL_EXECUTION_HOLDS,
+          }}>
+            <ConnectedTimeline />
+          </StudioProvider>
+        </StudioDomProvider></I18nProvider>,
+      );
+    });
+    const badge = () => host.querySelector('output')?.textContent;
+    const settle = async () => { await act(async () => { vi.advanceTimersByTime(500); }); };
+    await settle();
+    expect(badge()).toBe('3');
+    focus.mockReturnValue(false);
+    geometry.scrollTop = 1400;
+    await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    await settle();
+    expect(badge()).toBe('3');
+    focus.mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await settle();
+    expect(badge()).toBe('0');
   });
 
   it('renders bounded turns directly without lazy placeholders and leaves scrollTop untouched on endSeq freeze', async () => {

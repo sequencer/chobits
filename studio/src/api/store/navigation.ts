@@ -1,13 +1,11 @@
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId } from '../../types/models';
 import { canViewProjectHelper } from '../studioPermissions';
-import { getMaxSeq, markPostsReadForViewer } from '../studioHelpers';
-import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'navigate' | 'showThread' | 'focusThread' | 'nextScrollNonce'
-  | 'mapThread' | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
+  | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
   | 'setRightPanelMode' | 'setSelectedRunIdByThread' | 'setActiveWikiSlugByProject' | 'setWikiDraftMode'
 > & ReadState<
   | 'activeThreadId' | 'getThreadAccess' | 'isSiteAdmin' | 'projectsById' | 'rightPanelMode'
@@ -15,7 +13,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createNavigationActions({
-  read, connected, loadThreadWorkspace, loadThreadRepositories, navigate, showThread, focusThread, nextScrollNonce, mapThread,
+  read, connected, loadThreadWorkspace, loadThreadRepositories, navigate, showThread, focusThread, nextScrollNonce,
   setSettingsSection, setScrollTargetSeq, setThreadFocusSeqState, setRightPanelOpen, setRightPanelMode,
   setSelectedRunIdByThread, setActiveWikiSlugByProject, setWikiDraftMode,
 }: Dependencies) {
@@ -45,11 +43,7 @@ export function createNavigationActions({
       showThread(threadId);
       if (threadId !== cur.activeThreadId || scrollToSeq === undefined) setThreadFocusSeqState(null);
       setScrollTargetSeq(scrollToSeq !== undefined ? { seq: scrollToSeq, nonce: nextScrollNonce() } : null);
-      mapThread(threadId, (t) => ({ ...t, items: markPostsReadForViewer(t.items, cur.viewer) }));
       if (connected) {
-        void api.apiMarkThreadRead(threadId, getMaxSeq(target.items)).catch((err) => {
-          console.warn('Failed to mark thread read:', err);
-        });
         if (cur.rightPanelOpen && (cur.rightPanelMode === 'editor' || cur.rightPanelMode === 'git')) {
           void loadThreadWorkspace(threadId);
           if (cur.rightPanelMode === 'git') void loadThreadRepositories(threadId);
