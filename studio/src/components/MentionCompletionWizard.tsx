@@ -205,7 +205,7 @@ export function useMentionCompletionWizard({
     }));
   }, [activeWorker, identities]);
 
-  const activeModelId = completion?.selectedModel ?? activeWorker?.defaultModel ?? indexedModels[0]?.item.modelId ?? '';
+  const activeModelId = completion?.selectedModel ?? activeWorker?.defaultModel ?? '';
 
   const indexedEfforts = useMemo<PreindexedEntry<SelectableCompletionItem>[]>(
     () =>

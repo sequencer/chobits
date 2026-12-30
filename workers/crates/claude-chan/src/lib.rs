@@ -45,9 +45,6 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Valid reasoning effort hints accepted by `claude --effort`.
-pub const VALID_CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
 const SESSION_LOST_MARKERS: &[&str] = &[
     "no conversation found with session id",
     "resume_target_not_found",
@@ -595,9 +592,6 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
         });
     }
 
-    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
-        out[0].is_default = true;
-    }
     out
 }
 
@@ -1213,17 +1207,9 @@ fn parse_json_object_line(line: &str) -> Option<Map<String, Value>> {
 }
 
 fn validate_effort_hint(ctx: &TurnContext) -> Result<Option<String>, String> {
-    let Some(raw) = ctx.reasoning_effort_hint() else {
-        return Ok(None);
-    };
-    let norm = raw.trim().to_ascii_lowercase();
-    if norm == "none" {
-        return Ok(None);
-    }
-    if VALID_CLAUDE_EFFORTS.contains(&norm.as_str()) {
-        Ok(Some(norm))
-    } else {
-        Err(format!("Unsupported claude reasoning effort hint: {raw:?}"))
+    match ctx.effort_flag_value()? {
+        Some(norm) if norm == "none" => Ok(None),
+        other => Ok(other),
     }
 }
 
@@ -4855,7 +4841,7 @@ print(json.dumps({
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "claude-real-model-1");
         assert_eq!(models[0].display_name.as_deref(), Some("Claude Real 1"));
-        assert!(models[0].is_default);
+        assert!(!models[0].is_default);
         assert_eq!(models[0].reasoning_efforts, vec!["low", "high"]);
         assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
     }
