@@ -58,6 +58,28 @@ describe('Topbar account menu and sign-out', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    [undefined, 'Chobits Studio'],
+    ['   ', 'Chobits Studio'],
+    ['  Lab <East>  ', 'Lab <East>'],
+  ])('renders the site banner %j as the accessible dashboard link', async (studioBanner, expected) => {
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={{ ...makeBootstrap('alice@laptop'), studioBanner }}>
+              <Topbar />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      );
+    });
+    const brand = container.querySelector('a.cb-header-brand');
+    expect(brand?.textContent?.replace(/\s+/g, ' ')).toBe(expected);
+    expect(brand?.closest('header')?.getAttribute('aria-label')).toBe(expected);
+  });
+
   it('opens a menu with a sign-out item from the top-right account trigger without opening IdentityPopover', async () => {
     const onSignOut = vi.fn();
     root = createRoot(container);

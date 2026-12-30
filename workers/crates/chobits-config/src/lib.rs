@@ -117,6 +117,9 @@ pub struct SiteConfig {
     /// Absolute path to the site secrets encryption key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_key_file: Option<String>,
+    /// Custom text for the signed-in Studio header (default: "Chobits Studio").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_banner: Option<String>,
     /// Absolute path to the prebuilt Studio SPA assets directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio_assets_dir: Option<String>,
@@ -1157,6 +1160,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("site.description", "site.description"),
     ("site.database_path", "site.database_url"),
     ("site.secrets_key_file", "site.secrets_key_file"),
+    ("site.studio_banner", "site.studio_banner"),
     ("site.studio_assets_dir", "site.studio_dist"),
     (
         "site.max_agent_hop_depth",

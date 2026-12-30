@@ -168,6 +168,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     reconciledInit,
     updates,
     state: {
+      studioBanner: seedBootstrap.studioBanner,
       previewsConfigured: seedBootstrap.previewsConfigured,
       isLiveSession, streamReconnecting, peeringEnabled, aigisOrigin, babylonOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, gitCloneHistory, threadRepositoriesByThread, theme, themePreference, viewer, sites,

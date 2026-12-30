@@ -52,6 +52,8 @@ pub(crate) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) studio_banner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) features: Option<SiteFeatures>,
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -97,6 +99,7 @@ impl SiteOptions {
             && self.allow_loopback_peers.is_none()
             && self.default_worker_permission.is_none()
             && self.description.is_none()
+            && self.studio_banner.is_none()
             && self.features.is_none()
             && self.auth_gateway.is_none()
             && self.http.is_empty()

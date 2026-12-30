@@ -7891,6 +7891,7 @@ impl FederationEngine {
             "resourceShares": shares,
             "approvalHistory": history,
             "bootId": boot_id,
+            "studioBanner": self.config.studio_banner,
             "currentSeq": current_seq,
             "eventSeq": current_seq,
             "siteId": self.site_id(),

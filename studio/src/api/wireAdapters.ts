@@ -789,6 +789,7 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
   return {
     ...(typeof obj.bootId === 'string' ? { bootId: obj.bootId } : {}),
     currentSeq,
+    ...(typeof obj.studioBanner === 'string' ? { studioBanner: obj.studioBanner } : {}),
     ...(obj.previewsConfigured === true ? { previewsConfigured: true } : {}),
     ...(typeof obj.peeringEnabled === 'boolean' ? { peeringEnabled: obj.peeringEnabled } : {}),
     ...(hasAigisOrigin && (aigisOrigin === null || typeof aigisOrigin === 'string')

@@ -31,6 +31,7 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
 
     const populated = normalizeStudioBootstrap({
       bootId: 'boot-2',
+      studioBanner: 'Lab East',
       eventSeq: 42,
       me: { address: 'bob@site-b~22222222-2222-4222-8222-222222222222', isAdmin: false },
       workers: [{ id: 'w-1', address: 'codex@site-b', name: 'codex', site: 'site-b', harness: 'codex', status: 'online', description: '', owners: [], sharable: true }],
@@ -55,6 +56,7 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
         },
       ],
     });
+    expect(populated.studioBanner).toBe('Lab East');
     expect(populated.workerResources).toHaveLength(1);
     const th = populated.threads[0]!;
     expect(th.hostSite).toBe('site-a');
