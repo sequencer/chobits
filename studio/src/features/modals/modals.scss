@@ -1,3 +1,4 @@
+@use '@carbon/react/scss/colors';
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 @use '@carbon/styles/scss/components/select';
@@ -358,11 +359,16 @@
 .cb-nt-toolbar-right { flex-shrink: 0; }
 
 .cb-nt-tool-btn.cb-nt-tool-btn {
-  color: var(--cds-text-primary);
+  color: var(--cb-tool-color, var(--cds-text-primary));
   &:hover:not(:disabled),
   &:active:not(:disabled),
   &:focus:not(:disabled) {
-    color: var(--cds-text-primary);
+    color: var(--cb-tool-color, var(--cds-text-primary));
+  }
+  &.has-repos {
+    --cb-repo-orange: #{colors.$orange-60};
+    html[data-theme='dark'] & { --cb-repo-orange: #{colors.$orange-50}; }
+    --cb-tool-color: color-mix(in srgb, var(--cb-repo-orange) 85%, var(--cds-background));
   }
   &:disabled { color: var(--cds-icon-disabled); }
 }

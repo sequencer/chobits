@@ -204,17 +204,6 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     setAddingCustomRepo(false);
   };
 
-  const toggleHistoryRepo = (entry: GitCloneHistoryEntry) => {
-    const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
-    setRepositories((prev) => {
-      const exists = prev.some((r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl);
-      if (exists) {
-        return prev.filter((r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() !== dirKey && r.repoUrl !== entry.repoUrl);
-      }
-      return [...prev, repoInputFromHistory(entry, secrets)];
-    });
-  };
-
   const handleTestCustomRepo = async () => {
     const url = customUrl.trim();
     if (!url || testingCustomRepo) return;
@@ -259,7 +248,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       autoClone: customAutoClone,
     };
     setRepositories((prev) => [...prev, nextEntry]);
-    clearCustomRepoFields();
+    closeCustomRepoPanel();
   };
 
   const deleteEmptySavedDraftAndClose = useCallback(async (draftId: string) => {
@@ -592,9 +581,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                     <div className="cb-nt-repo-list">
                       {gitCloneHistory.slice(0, 6).map((entry) => {
                         const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
-                        const selected = repositories.some(
-                          (r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl,
-                        );
+                        const matches = (r: ThreadRepositoryInput) =>
+                          deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl;
+                        const selected = repositories.some(matches);
                         return (
                           <button
                             key={entry.repoUrl}
@@ -603,7 +592,14 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                             disabled={submitting}
                             aria-pressed={selected}
                             data-testid={`new-thread-history-${entry.dir}`}
-                            onClick={() => toggleHistoryRepo(entry)}
+                            onClick={() => {
+                              if (selected) {
+                                setRepositories((prev) => prev.filter((r) => !matches(r)));
+                                return;
+                              }
+                              setRepositories((prev) => [...prev, repoInputFromHistory(entry, secrets)]);
+                              setAddingCustomRepo(false);
+                            }}
                           >
                             <span>
                               <span className="cb-nt-repo-dir">{entry.dir}</span>
@@ -839,7 +835,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                 kind="ghost"
                 size="md"
                 align="top-start"
-                className="cb-nt-tool-btn"
+                className={`cb-nt-tool-btn${repositories.length ? ' has-repos' : ''}`}
                 isSelected={addingCustomRepo}
                 aria-expanded={addingCustomRepo}
                 label={git('addRepo')}

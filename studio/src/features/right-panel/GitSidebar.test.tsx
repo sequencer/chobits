@@ -293,19 +293,39 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     expect(selectedRepos.compareDocumentPosition(repoHistory) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(repoRight.querySelector('[data-testid="new-thread-custom-repo-form"]')).not.toBeNull();
 
-    const histBtn = repoHistory.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-rtl"]');
+    expect(addRepoBtn.classList.contains('has-repos')).toBe(false);
+    const url = repoRight.querySelector<HTMLInputElement>('input[id$="-url"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(url, 'https://example.com/demo.git');
+      url.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => repoRight.querySelector<HTMLButtonElement>('[data-testid="new-thread-custom-repo-confirm"]')!.click());
+    expect(document.querySelector('[data-testid="new-thread-repo-panel"]')).toBeNull();
+    expect(summary.textContent).toBe('demo');
+    expect(addRepoBtn.classList.contains('has-repos')).toBe(true);
+    await act(async () => addRepoBtn.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="new-thread-selected-repos"] button')!.click());
+    expect(addRepoBtn.classList.contains('has-repos')).toBe(false);
+
+    const histBtn = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-rtl"]');
     expect(histBtn).not.toBeNull();
     await act(async () => {
       histBtn!.click();
     });
-    expect(selectedRepos.textContent).toContain('rtl');
+    expect(document.querySelector('[data-testid="new-thread-repo-panel"]')).toBeNull();
+    expect(addRepoBtn.classList.contains('has-repos')).toBe(true);
     expect(summary.textContent).toBe('axi-cache-rtl');
-    const secondRepo = repoHistory.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-tb"]')!;
+    await act(async () => addRepoBtn.click());
+    const secondRepo = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-tb"]')!;
     await act(async () => secondRepo.click());
     expect(summary.textContent).toMatch(/2 repositories attached|已附加 2 个仓库/);
-    expect(secondRepo.getAttribute('aria-pressed')).toBe('true');
-    await act(async () => selectedRepos.querySelectorAll('button')[1]!.click());
-    expect(secondRepo.getAttribute('aria-pressed')).toBe('false');
+    expect(document.querySelector('[data-testid="new-thread-repo-panel"]')).toBeNull();
+    await act(async () => addRepoBtn.click());
+    const historyTb = document.querySelector('[data-testid="new-thread-history-tb"]')!;
+    expect(historyTb.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-testid="new-thread-selected-repos"] button')[1]!.click());
+    expect(historyTb.getAttribute('aria-pressed')).toBe('false');
     expect(summary.textContent).toBe('axi-cache-rtl');
 
     const textarea = document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
