@@ -58,9 +58,8 @@ export function createComposerActions({
     },
     setReplyTarget(threadId, target) {
       if (target) cancelDraftSecretRetry(threadId);
-      const normalized = target ? { ...target, pingAuthor: target.pingAuthor ?? target.author !== read().viewer } : null;
-      setReplyTargetByThread((prev) => ({ ...prev, [threadId]: normalized }));
-      if (normalized) setComposerQuotesByThread((prev) => ((prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev));
+      setReplyTargetByThread((prev) => ({ ...prev, [threadId]: target }));
+      if (target) setComposerQuotesByThread((prev) => ((prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev));
     },
     addComposerQuote(threadId, item, inlineFormattedBlock) {
       const cleanExcerpt = item.excerpt.trim();
@@ -115,14 +114,12 @@ export function createComposerActions({
         rawDraft = draftInput ? `${stacked}\n\n${draftInput}` : stacked;
       }
       const effectiveSkipped: Record<string, boolean> = { ...(isDirect ? undefined : cur.skippedWakeByThread[threadId]) };
-      if (!isDirect && pendingQuotes.length === 0 && replyTarget && replyTarget.author !== cur.viewer) {
-        if (!forceSilent && (replyTarget.pingAuthor ?? true)) {
-          const probe = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
-          if (!probe.agents.some((a) => a.address === replyTarget.author) && !probe.humans.some((h) => h.address === replyTarget.author)) {
-            const handle = formatMentionHandle(replyTarget.author);
-            rawDraft = rawDraft ? `${handle} ${rawDraft}` : handle;
-          }
-        } else effectiveSkipped[replyTarget.author] = true;
+      if (!isDirect && pendingQuotes.length === 0 && replyTarget && replyTarget.author !== cur.viewer && !forceSilent && !effectiveSkipped[replyTarget.author]) {
+        const probe = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
+        if (!probe.agents.some((a) => a.address === replyTarget.author) && !probe.humans.some((h) => h.address === replyTarget.author)) {
+          const handle = formatMentionHandle(replyTarget.author);
+          rawDraft = rawDraft ? `${handle} ${rawDraft}` : handle;
+        }
       }
       const plan = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
       const mentions = extractMentions(rawDraft, cur.identities);

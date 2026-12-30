@@ -33,7 +33,7 @@ import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summariz
 import {
   LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder,
   moveReplyWindow, replyRange, windowAroundPost, type ReplyWindow,
-  computeFusibleReplyChain, computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
+  computeFusibleReplyChain, computeIsolatedChainEntries, formatStructuredQuoteBlock,
   isPostCompatibleWithFuseSelection, isValidFuseReplyChain,
   type PostReferenceRow, type StreamPostEntry, type ThreadStreamData,
 } from '../../lib/threadStream';
@@ -64,8 +64,7 @@ interface TimelineTurnHandlers {
   focusSeq: (seq: number) => void;
   locateInMain: (seq: number) => void;
   reply: (post: ThreadPostItem, closeChain: boolean) => void;
-  quote: (post: ThreadPostItem, displayBody: string, closeChain: boolean) => void;
-  contextMenu: (post: ThreadPostItem, displayBody: string, chainCount: number, isChain: boolean, e: ReactMouseEvent<HTMLElement>) => void;
+  contextMenu: (post: ThreadPostItem, chainCount: number, isChain: boolean, e: ReactMouseEvent<HTMLElement>) => void;
   selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => void;
   toggleSelectSeq: (seq: number, shiftKey: boolean) => void;
   fuseChainFromPost: (seq: number) => void;
@@ -431,7 +430,7 @@ const TimelineTurn = memo(
         onClick={(e) => {
           if (selectMode) handlers.selectClick(post.seq, e);
         }}
-        onContextMenu={(e) => handlers.contextMenu(post, extracted.displayBody, chainCount, isChain, e)}
+        onContextMenu={(e) => handlers.contextMenu(post, chainCount, isChain, e)}
       >
         {referenceRows.length > 0 && (
           <div className="dl-refs-stack">
@@ -471,10 +470,7 @@ const TimelineTurn = memo(
               </IconButton>
             )}
             {canTalk && (
-              <>
-                <IconButton kind="ghost" size="sm" label={t('quoteReply')} onClick={() => handlers.quote(post, extracted.displayBody, isChain)}><Quotes size={16} /></IconButton>
-                <IconButton kind="ghost" size="sm" label={`${t('reply')} (${t('doubleClickToReplyHint')})`} onClick={() => handlers.reply(post, isChain)}><Reply size={16} /></IconButton>
-              </>
+              <IconButton kind="ghost" size="sm" label={`${t('reply')} (${t('doubleClickToReplyHint')})`} onClick={() => handlers.reply(post, isChain)}><Reply size={16} /></IconButton>
             )}
           </div>
         )}
@@ -974,18 +970,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   }, [selectionQuote]);
 
   const commitQuote = useCallback(
-    (post: ThreadPostItem, displayBody: string, explicitText?: string, closeChain = false) => {
+    (post: ThreadPostItem, selectedText: string, closeChain = false) => {
       if (!canTalk) return;
-      let selectedText = (explicitText ?? '').trim();
-      if (!selectedText && typeof window.getSelection === 'function') {
-        const sel = window.getSelection();
-        if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-          const bodyEl = (closeChain ? popupTurnRefs.current : turnRefs.current).get(post.seq)?.querySelector('.dl-turn-prose');
-          if (bodyEl && sel.anchorNode && sel.focusNode && bodyEl.contains(sel.anchorNode) && bodyEl.contains(sel.focusNode)) selectedText = sel.toString().trim();
-        }
-      }
-      const rawBase = (displayBody || post.body).trim();
-      const sourceText = prettifyComposerText(selectedText || (rawBase.length <= 200 && !rawBase.includes('```') ? rawBase : extractPlainSnippet(rawBase, 160)));
+      const sourceText = prettifyComposerText(selectedText.trim());
       if (!sourceText) return;
       const inlineBlock = `${formatStructuredQuoteBlock({ author: post.author, seq: post.seq, excerpt: sourceText }, ({ author, seq }) => t('quoteBlockHeader', { author, seq }))}\n\n`;
       actions.addComposerQuote(thread.id, { seq: post.seq, author: post.author, excerpt: sourceText }, inlineBlock);
@@ -998,7 +985,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const openContextMenuForPost = useCallback(
     (
       post: ThreadPostItem,
-      displayBody: string,
       chainCount: number,
       isChain: boolean,
       e: ReactMouseEvent<HTMLElement>,
@@ -1040,12 +1026,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             Reply,
             { hasDivider: true },
           ),
-          menuAction(
-            'quote',
-            t('quoteReply'),
-            () => commitQuote(post, displayBody, undefined, isChain),
-            Quotes,
-          ),
         );
       }
       if (!isChain && chainCount > 1) {
@@ -1077,7 +1057,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       e.preventDefault();
       setMainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
     },
-    [actions, canTalk, commitQuote, getScroller, jumpToPostInMain, mainFuse, t, thread.id],
+    [actions, canTalk, getScroller, jumpToPostInMain, mainFuse, t, thread.id],
   );
 
   const fuseChainFromPost = useCallback((seq: number) => {
@@ -1107,7 +1087,6 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         actions.setReplyTarget(thread.id, { seq: post.seq, author: post.author });
         if (closeChain) actions.setThreadFocusSeq(null);
       },
-      quote: (post: ThreadPostItem, displayBody: string, closeChain: boolean) => commitQuote(post, displayBody, undefined, closeChain),
       contextMenu: openContextMenuForPost,
       selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => mainFuse.handleTurnClick(seq, e),
       toggleSelectSeq: (seq: number, shiftKey: boolean) => mainFuse.toggleSeq(seq, { shiftKey }),
@@ -1118,7 +1097,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       main: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) turnRefs.current.set(seq, el); else turnRefs.current.delete(seq); } },
       chain: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) popupTurnRefs.current.set(seq, el); else popupTurnRefs.current.delete(seq); } },
     };
-  }, [actions, canTalk, commitQuote, fuseChainFromPost, getScroller, handleTimelineError, jumpToPostInMain, mainFuse, openContextMenuForPost, thread.id]);
+  }, [actions, canTalk, fuseChainFromPost, getScroller, handleTimelineError, jumpToPostInMain, mainFuse, openContextMenuForPost, thread.id]);
 
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
   const firstEntrySeq = streamData.posts[0]?.seq ?? 1;
@@ -1448,7 +1427,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
               const entry = streamData.entryBySeq.get(selectionQuote.seq);
               if (!entry) return;
               if (typeof window.getSelection === 'function') window.getSelection()?.removeAllRanges?.();
-              commitQuote(entry.post, entry.extracted.displayBody, selectionQuote.text, isChainOpen);
+              commitQuote(entry.post, selectionQuote.text, isChainOpen);
             }}
           >
             {pendingQuotes.length > 0 ? t('addQuoteSelectionNext', { index: pendingQuotes.length + 1, seq: selectionQuote.seq }) : t('quoteSelection')}
@@ -1522,7 +1501,6 @@ function ReplyChain({
   const openChainContextMenu = useCallback(
     (
       post: ThreadPostItem,
-      displayBody: string,
       _chainCount: number,
       _isChain: boolean,
       e: ReactMouseEvent<HTMLElement>,
@@ -1567,12 +1545,6 @@ function ReplyChain({
             Reply,
             { hasDivider: true },
           ),
-          menuAction(
-            'quote',
-            t('quoteReply'),
-            () => baseHandlers.quote(post, displayBody, true),
-            Quotes,
-          ),
         );
       }
       if (chainFuse.selectMode) {
@@ -1584,7 +1556,7 @@ function ReplyChain({
       e.preventDefault();
       setChainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
     },
-    [actions, baseHandlers, canTalk, chainFuse, streamData, t, thread.id],
+    [actions, canTalk, chainFuse, streamData, t, thread.id],
   );
 
   const chainTurnHandlers = useMemo<TimelineTurnHandlers>(

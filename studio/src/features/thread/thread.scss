@@ -29,8 +29,7 @@
 @mixin focus-ring($offset: 2px) { outline: 2px solid var(--cds-focus); outline-offset: $offset; }
 
 @mixin compact-composer {
-  .cb-composer-input-row { flex-direction: column; align-items: stretch; gap: $spacing-02; padding: $spacing-03; }
-  .cb-composer-tools { justify-content: flex-end; flex-wrap: wrap; gap: 0; }
+  .cb-composer-input-row { padding: $spacing-02 $spacing-03; }
   .cb-whisper-hint { display: none; }
 }
 
@@ -45,7 +44,7 @@
   li { max-width: 100%; min-width: 0; }
   a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 }
-.cb-thread-actions, .cb-composer-tools { @include irow($spacing-01); flex-shrink: 0; }
+.cb-thread-actions { @include irow($spacing-01); flex-shrink: 0; }
 .cb-thread-actions .is-toggled { color: var(--cds-link-primary); background: var(--cds-layer-selected-01); }
 
 .cb-thread-title {
@@ -711,7 +710,7 @@
       opacity $duration-moderate-01 motion(entrance, productive) $duration-fast-02;
   }
 
-  .cb-composer-tools {
+  .cb-composer-bottom-bar {
     opacity: 1;
     transform-origin: right center;
     transition:
@@ -739,7 +738,7 @@
         transform $duration-moderate-02 motion(standard, expressive) calc(#{$duration-fast-01} * 0.65),
         opacity $duration-moderate-01 motion(exit, productive) $duration-fast-02;
     }
-    .cb-composer-tools {
+    .cb-composer-bottom-bar {
       transform: translateX(4.5rem) scale(0.9);
       opacity: 0;
       will-change: transform, opacity;
@@ -842,15 +841,37 @@
 }
 
 .cb-composer-input-row {
-  @include row($spacing-03, flex-end);
-  padding: $spacing-03 $spacing-03 $spacing-03 $spacing-04;
-  &.is-multiline {
-    flex-direction: column;
-    align-items: stretch;
-    gap: $spacing-02;
-    padding: $spacing-03 $spacing-04;
-    > .cb-composer-tools { justify-content: flex-end; }
-  }
+  @include col;
+  padding: $spacing-03 $spacing-04;
+  cursor: text;
+}
+
+.cb-composer-bottom-bar {
+  @include row($spacing-02);
+  justify-content: space-between;
+  min-height: 2rem;
+  border-top: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+}
+
+.cb-composer-tools {
+  @include irow(0, center, wrap);
+  min-width: 0;
+  > .cds--popover-container { display: inline-flex; }
+}
+
+.cb-composer-tool-sep {
+  width: 1px;
+  height: 1rem;
+  margin-inline: $spacing-01;
+  background: var(--cds-border-subtle-01);
+  flex-shrink: 0;
+}
+
+.cb-composer-send-slot {
+  @include irow(0);
+  flex-shrink: 0;
+  align-self: stretch;
 }
 
 .gl-editor-body { @include col($spacing-02); position: relative; flex: 1; min-width: 0; max-height: 18rem; overflow: hidden auto; }
@@ -867,7 +888,7 @@
   position: relative;
   z-index: 1;
   width: 100%;
-  min-height: 2rem;
+  min-height: 5rem;
   // The software keyboard may shrink only the visual viewport.
   max-height: min(13rem, calc(var(--cb-vvh, 100dvh) / 4));
   padding: $spacing-02 0;
@@ -934,7 +955,7 @@
 
 @media (pointer: coarse) {
   .cb-composer-textarea, .cb-composer-ghost-mirror { @include type.type-style('body-02'); }
-  .cb-composer-tools .cds--btn--icon-only { min-inline-size: 2.5rem; min-block-size: 2.5rem; }
+  .cb-composer-bottom-bar .cds--btn--icon-only { min-inline-size: 2.5rem; min-block-size: 2.5rem; }
 }
 
 @media (max-width: 41.99rem) {
@@ -948,9 +969,13 @@
 }
 
 @mixin keyboard-compact-composer {
-  .cb-composer-input-row { padding: $spacing-02 $spacing-03; gap: $spacing-01; }
+  .cb-composer-input-row { padding: $spacing-02 $spacing-03; }
   .gl-editor-body { max-height: min(6.5rem, calc(var(--cb-vvh, 100dvh) * 0.28)); }
-  .cb-composer-textarea { max-height: min(5rem, calc(var(--cb-vvh, 100dvh) * 0.24)); padding: $spacing-01 0; }
+  .cb-composer-textarea {
+    min-height: 3rem;
+    max-height: min(5rem, calc(var(--cb-vvh, 100dvh) * 0.24));
+    padding: $spacing-01 0;
+  }
   .cb-composer-ghost-mirror { padding: $spacing-01 0; }
 }
 
@@ -974,7 +999,7 @@ html[data-vv-keyboard='true'] {
   .dl-composer-wrap .dl-row > .dl-avatar-col, .dl-composer-wrap .dl-refs-stack,
   .dl-composer-wrap .gl-editor-body, .dl-composer-wrap .cb-composer-atts,
   .dl-composer-wrap .cb-whisper-bar, .dl-composer-wrap .cb-composer-readonly,
-  .dl-composer-wrap .cb-composer-tools, .cb-chain-exit-dock,
+  .dl-composer-wrap .cb-composer-bottom-bar, .cb-chain-exit-dock,
   .dl-composer-wrap.sc-dock-outer, .dl-actions, .dl-gutter-seq, .sc-capsule { transition: none; }
   .cb-timeline-root.is-returning-page, .gl-center:not(.is-chain-page) .cb-main-thread-chromes, .dl-stream { animation: none; }
 }

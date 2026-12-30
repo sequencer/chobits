@@ -373,3 +373,85 @@ it('stages device uploads as immutable Share Server attachments and inserts file
   expect(uploadBlob).toHaveBeenCalledTimes(1);
   expect(uploadWs).not.toHaveBeenCalled();
 });
+
+it('renders a taller default textarea above a VS Code-style bottom bar with an icon-only paper-plane send button', async () => {
+  const { el, input, draft } = await mount();
+
+  expect(el.getAttribute('rows')).toBe('3');
+  expect(el.style.height).toBe('80px');
+
+  const editorRow = container.querySelector<HTMLElement>('.cb-composer-input-row')!;
+  const bottomBar = container.querySelector<HTMLElement>('[data-testid="composer-bottom-bar"]')!;
+  expect(editorRow).toBeTruthy();
+  expect(bottomBar).toBeTruthy();
+  expect(Boolean(editorRow.compareDocumentPosition(bottomBar) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  expect(editorRow.querySelector('.cb-composer-tools')).toBeNull();
+  expect(bottomBar.querySelector('.cb-composer-tools')).toBeTruthy();
+
+  const sendBtn = bottomBar.querySelector<HTMLButtonElement>('.cb-composer-send-btn')!;
+  expect(sendBtn).toBeTruthy();
+  expect(sendBtn.classList.contains('cds--btn--icon-only')).toBe(true);
+  expect(sendBtn.getAttribute('aria-label')).toBe('发送消息');
+  expect(sendBtn.textContent).toBe('');
+  expect(sendBtn.disabled).toBe(true);
+
+  await input('Hello bottom bar');
+  expect(draft()).toBe('Hello bottom bar');
+  expect(sendBtn.disabled).toBe(false);
+  await act(async () => { sendBtn.click(); });
+  expect(draft()).toBe('');
+  expect(el.value).toBe('');
+  expect(sendBtn.disabled).toBe(true);
+});
+
+it('renders a clean reply target row without adjacent tag, @ on/off, or reply-to-quote switcher while routing wakes via whisper chips', async () => {
+  function ReplyTrigger() {
+    const actions = useStudioActions();
+    return (
+      <button
+        type="button"
+        data-testid="set-reply-target"
+        onClick={() => actions.setReplyTarget(thread.id, { seq: 7, author: 'codex-5.3@laptop' })}
+      >
+        set
+      </button>
+    );
+  }
+
+  vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
+  root = createRoot(container);
+  await act(async () => root.render(
+    <I18nProvider>
+      <StudioProvider initialBootstrap={{
+        viewer: 'alice@laptop', identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread],
+      }}>
+        <ReplyTrigger />
+        <Composer thread={thread} />
+      </StudioProvider>
+    </I18nProvider>,
+  ));
+
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="set-reply-target"]')!.click();
+  });
+
+  const refRow = container.querySelector<HTMLElement>('.dl-refs-stack .dl-ref-row')!;
+  expect(refRow).toBeTruthy();
+  expect(refRow.querySelector('.cds--tag')).toBeNull();
+
+  const refControls = refRow.querySelectorAll<HTMLButtonElement>('.cb-composer-ref-controls button');
+  expect(refControls).toHaveLength(1);
+  expect(refControls[0]!.getAttribute('aria-label')).toBe('取消回复对象');
+
+  const whisperBar = container.querySelector<HTMLElement>('.cb-whisper-bar')!;
+  expect(whisperBar).toBeTruthy();
+  const codexWakeChip = Array.from(whisperBar.querySelectorAll<HTMLButtonElement>('button.cds--tag--operational'))
+    .find((btn) => btn.textContent?.includes('codex-5.3'))!;
+  expect(codexWakeChip).toBeTruthy();
+  expect(codexWakeChip.textContent).toContain('×');
+
+  await act(async () => { codexWakeChip.click(); });
+  const skippedChip = Array.from(container.querySelectorAll<HTMLButtonElement>('.cb-whisper-bar button.cds--tag--operational'))
+    .find((btn) => btn.textContent?.includes('codex-5.3'))!;
+  expect(skippedChip.textContent).toContain('+');
+});

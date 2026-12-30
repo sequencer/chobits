@@ -56,6 +56,10 @@ describe('ThreadTimeline & Composer Carbon UX', () => {
     expect(html).toContain('dl-composer-wrap sc-dock-outer');
     expect(html).toContain('class="sc-capsule"');
     expect(html).toContain('class="gl-editor-body"');
+    // Post actions expose Reply without a standalone Quote button
+    expect(html).toContain('aria-label="回复 (双击空白处回复)"');
+    expect(html).not.toContain('引用回复');
+    expect(html).not.toContain('Quote reply');
   });
 
   it('renders Thread #58 high-fan-out and 14-level chain demo with middle fold, collapsed-origin elbows, downstream refs, and coalescing', () => {

@@ -341,7 +341,7 @@ export interface WorkspaceGitRepo {
 }
 
 export interface ComposerQuoteItem { id: string; seq: number; author: string; excerpt: string; }
-export interface ReplyTarget { seq: number; author: string; quoteText?: string; pingAuthor?: boolean; }
+export interface ReplyTarget { seq: number; author: string; quoteText?: string; }
 export type IdentityPopoverState = { address: string; anchorRect: { top: number; left: number; bottom: number; right: number } } | null;
 export interface WakeEntry { address: string; reason: 'mention' | 'auto-subscribe' | 'subscriber'; skipped: boolean; }
 export interface WakePlan { agents: WakeEntry[]; humans: WakeEntry[]; }
