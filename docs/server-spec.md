@@ -311,6 +311,13 @@ Thread lists and details return `viewerSubscribed` even when a viewer has
 access through a project alone. Set `subscribed` with a participant PUT for
 the viewer. Omit it when updating roles or wake policies. DELETE ends
 explicit membership.
+
+When a home user posts through project or site permissions without explicit
+membership, insert a default subscription in the post transaction if no
+preference exists. This applies with or without a parent post. Preserve an
+explicit opt-out. Reading and rejected submissions leave preferences unchanged.
+The subscription grants no membership or access.
+
 Native frames and debugging tools remain on the executing site.
 
 Include both open and closed threads in Studio bootstrap. Only open threads

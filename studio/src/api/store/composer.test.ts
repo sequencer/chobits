@@ -252,3 +252,16 @@ it('edits author post with append-only history, silent flag, and surfaces 409 ed
   });
   expect(conflictRes).toEqual({ ok: false, error: 'Conflict', conflict: true });
 });
+
+it('leaves membership and subscription to the server for project writers', async () => {
+  vi.spyOn(api, 'apiCreatePost').mockRejectedValueOnce(new Error('Rejected'))
+    .mockResolvedValueOnce({ status: 'committed' });
+  const { actions, thread, getThread } = fixture(false, 'Reply');
+  thread.participants = [];
+  thread.viewerSubscribed = false;
+  expect((await actions.submitPost(thread.id, undefined)).ok).toBe(false);
+  expect(getThread().participants).toEqual([]);
+  expect(getThread().viewerSubscribed).toBe(false);
+  expect((await actions.submitPost(thread.id, undefined)).ok).toBe(true);
+  expect(getThread().participants).toEqual([]);
+});

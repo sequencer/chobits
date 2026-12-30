@@ -1404,6 +1404,100 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
 }
 
 #[tokio::test]
+async fn studio_project_reply_defaults_subscription_without_granting_membership() {
+    use chobits::federation::studio_store::{
+        CreateProjectReq, UpdateParticipantReq, UpsertMemberReq,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
+    let alice = engine
+        .ensure_human_user("idp", "a", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "b", "bob", "Bob")
+        .await
+        .unwrap();
+    let member = |permission: &str| UpsertMemberReq {
+        address: bob.address.as_canonical(),
+        permission: permission.into(),
+    };
+    let project = engine
+        .create_project(
+            &alice,
+            CreateProjectReq {
+                name: "Subscriptions".into(),
+                initial_members: vec![member("read")],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pid = project["id"].as_str().unwrap();
+    let thread = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Replies".into(),
+                project_id: Some(pid.into()),
+                body: Some("Opening".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = thread["id"].as_str().unwrap();
+    let reply = || {
+        engine.submit_studio_post(
+            &bob,
+            tid,
+            SubmitPostReq {
+                body: Some("Reply".into()),
+                in_reply_to: Some(1),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+    };
+    let detail = || engine.get_studio_thread_detail(&bob, tid, false);
+    assert!(reply().await.is_err());
+    assert_eq!(detail().await.unwrap()["viewerSubscribed"], false);
+    engine
+        .upsert_project_member(&alice, pid, member("talk"))
+        .await
+        .unwrap();
+    assert_eq!(detail().await.unwrap()["viewerSubscribed"], false);
+    reply().await.unwrap();
+    let after = detail().await.unwrap();
+    assert_eq!(after["viewerSubscribed"], true);
+    assert_eq!(
+        engine.list_studio_threads(&bob).await.unwrap()[0]["viewerSubscribed"],
+        true
+    );
+    assert_eq!(after["participants"].as_array().unwrap().len(), 1);
+    engine
+        .upsert_thread_participant(
+            &bob,
+            tid,
+            &bob.address.as_canonical(),
+            UpdateParticipantReq {
+                subscribed: Some(false),
+                role: None,
+                trigger_policy: None,
+            },
+        )
+        .await
+        .unwrap();
+    reply().await.unwrap();
+    assert_eq!(detail().await.unwrap()["viewerSubscribed"], false);
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
 async fn studio_reply_notifications_do_not_change_membership() {
     use chobits::federation::studio_store::UpdateParticipantReq;
 

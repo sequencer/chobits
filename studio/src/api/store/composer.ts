@@ -282,7 +282,7 @@ export function createComposerActions({
       const extraEvents: ThreadEventItem[] = [];
       const nextParticipants = [...thread.participants];
       const viewerIdx = nextParticipants.findIndex((p) => sameIdentity(p.address, cur.viewer));
-      if (viewerIdx === -1) {
+      if (!connected && viewerIdx === -1) {
         nextParticipants.push({ address: cur.viewer, subscribed: true, role: access.role ?? 'talk' });
         extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evJoinedSubscribed')));
       }

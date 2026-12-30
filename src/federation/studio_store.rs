@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use uuid::Uuid;
 
+const DERIVED_MEMBERSHIP_ID: &str = "project-grant";
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
 }
@@ -1042,7 +1044,7 @@ impl FederationEngine {
         match (explicit, derived_role) {
             (Some((mid, er)), Some(dr)) => Ok(Some((mid, er.max(dr)))),
             (Some(exp), None) => Ok(Some(exp)),
-            (None, Some(dr)) => Ok(Some(("project-grant".into(), dr))),
+            (None, Some(dr)) => Ok(Some((DERIVED_MEMBERSHIP_ID.into(), dr))),
             (None, None) => Ok(None),
         }
     }
@@ -4860,7 +4862,7 @@ impl FederationEngine {
 
         let mut tx = self.db.begin_write().await?;
         let role_opt = self.get_actor_thread_role_tx(&mut *tx, &tref, actor).await?;
-        let (_membership_id, role) = role_opt.ok_or_else(|| {
+        let (membership_id, role) = role_opt.ok_or_else(|| {
             FedError::Forbidden("Not an active member of this thread".into())
         })?;
         if !role.can_talk() {
@@ -4936,6 +4938,21 @@ impl FederationEngine {
                     &req.skipped_targets,
                 )
                 .await?;
+            if membership_id == DERIVED_MEMBERSHIP_ID {
+                // A saved preference includes an explicit opt-out.
+                sqlx::query(
+                    "INSERT INTO user_thread_subscriptions
+                        (site_id, home_site, thread_id, viewer_address, subscribed)
+                     VALUES ($1, $2, $3, $4, 1)
+                     ON CONFLICT (site_id, home_site, thread_id, viewer_address) DO NOTHING",
+                )
+                .bind(self.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .bind(&actor_canon)
+                .execute(&mut *tx)
+                .await?;
+            }
             if !req.secret_lease_ids.is_empty() {
                 self.bind_secret_leases_tx(
                     &mut tx,

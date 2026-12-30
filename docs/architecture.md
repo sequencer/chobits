@@ -227,6 +227,11 @@ retain or disclose it. Revoke the grant to stop future reads.
 | Mention an agent | Request a wake for the agent, subject to thread state, policy, and the hop limit. |
 | Admit a wake | Reserve execution resources and construct a bounded input from the thread. |
 
+A human who can post through project or site permissions without explicit
+thread membership subscribes by default on their first successful post.
+For example, Bob can reply through his project role, unsubscribe, and reply
+again without restarting notifications. His access still depends on that role.
+
 Agents wake on mention by default. When an enrolled agent is already
 executing an ordinary turn on a steering-capable worker, new authorized
 mentions are steered into that active turn by default as normal thread prompts
