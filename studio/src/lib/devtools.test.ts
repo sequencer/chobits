@@ -241,6 +241,32 @@ describe('devtools models', () => {
     expect(codexDelta.type).toBe('harness/delta');
     expect(codexDelta.summary).toContain('checking build');
 
+    const agyPlanner = parseHarnessFrame({
+      frameSeq: 4,
+      rawJson: JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        output_tokens: 120,
+        tool_calls: [{ name: 'read_file', args: { Path: 'a.ts' } }],
+      }),
+    });
+    expect(agyPlanner.type).toBe('harness/tool');
+    expect(agyPlanner.summary).toContain('read_file');
+
+    const agyGeneric = parseHarnessFrame({
+      frameSeq: 5,
+      rawJson: JSON.stringify({ step_index: 2, type: 'GENERIC', untruncated_content_bytes: 9000, content: 'ok' }),
+    });
+    expect(agyGeneric.type).toBe('harness/tool');
+    expect(agyGeneric.summary).toContain('9000B');
+
+    const claudeHook = parseHarnessFrame({
+      frameSeq: 6,
+      rawJson: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_response: 'ok' }),
+    });
+    expect(claudeHook.type).toBe('harness/tool');
+    expect(claudeHook.summary).toContain('Bash');
+
     const traceThread: Thread = {
       ...thread,
       items: [

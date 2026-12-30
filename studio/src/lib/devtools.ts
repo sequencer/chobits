@@ -144,6 +144,51 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
     return { type: 'harness/result', summary: compactPreview(`[${asStr(resObj.status) || 'done'}]${preview ? ` · ${preview}` : ''}`), parsed: obj };
   }
 
+  const hookEvent = asStr(obj.hookEventName) || asStr(obj.hook_event_name);
+  if (hookEvent) {
+    const toolObj = asObj(obj.toolCall) ?? asObj(obj.tool_call);
+    const toolName = asStr(toolObj?.name) || asStr(obj.tool_name) || asStr(obj.toolName);
+    if (hookEvent === 'SessionStart') {
+      return { type: 'harness/init', summary: compactPreview(`hook ${hookEvent}`), parsed: obj };
+    }
+    if (hookEvent === 'UserPromptSubmit' || hookEvent === 'PreInvocation') {
+      return { type: 'harness/input', summary: compactPreview(`hook ${hookEvent}`), parsed: obj };
+    }
+    if (hookEvent === 'PreToolUse' || hookEvent === 'PostToolUse' || hookEvent === 'PostToolUseFailure') {
+      return { type: 'harness/tool', summary: compactPreview(`${hookEvent}${toolName ? ` (${toolName})` : ''}`), parsed: obj };
+    }
+    if (hookEvent === 'PostInvocation' || hookEvent === 'Stop' || hookEvent === 'SessionEnd') {
+      const reason = asStr(obj.terminationReason) || asStr(obj.termination_reason);
+      return { type: 'harness/result', summary: compactPreview(`${hookEvent}${reason ? ` · ${reason}` : ''}`), parsed: obj };
+    }
+  }
+
+  const transcriptType = (asStr(obj.type) || asStr(obj.step_type)).toUpperCase();
+  if (transcriptType === 'PLANNER_RESPONSE') {
+    const stepIdx = typeof obj.step_index === 'number' ? `#${obj.step_index}` : '';
+    const tcs = Array.isArray(obj.tool_calls) ? obj.tool_calls : Array.isArray(obj.toolCalls) ? obj.toolCalls : [];
+    const outTok = typeof obj.output_tokens === 'number' ? ` (${obj.output_tokens} out)` : '';
+    if (tcs.length > 0) {
+      const names = tcs.map((c) => asStr(asObj(c)?.name)).filter(Boolean).join(', ');
+      return { type: 'harness/tool', summary: compactPreview(`tool calls ${stepIdx}${outTok}${names ? ` · ${names}` : ''}`), parsed: obj };
+    }
+    const content = asStr(obj.content);
+    if (content) {
+      return { type: 'harness/response', summary: compactPreview(`${stepIdx}${outTok} · ${content}`), parsed: obj };
+    }
+    const thinking = asStr(obj.thinking) || asStr(obj.thought);
+    return { type: 'harness/thought', summary: compactPreview(`${stepIdx}${outTok}${thinking ? ` · ${thinking}` : ''}`), parsed: obj };
+  }
+  if (transcriptType === 'GENERIC') {
+    const stepIdx = typeof obj.step_index === 'number' ? `#${obj.step_index}` : '';
+    const fullBytes = typeof obj.untruncated_content_bytes === 'number' ? ` · ${obj.untruncated_content_bytes}B` : '';
+    const content = asStr(obj.content);
+    return { type: 'harness/tool', summary: compactPreview(`tool output ${stepIdx}${fullBytes}${content ? ` · ${content}` : ''}`), parsed: obj };
+  }
+  if (transcriptType === 'USER_INPUT') {
+    return { type: 'harness/input', summary: compactPreview(asStr(obj.content) || 'USER_INPUT'), parsed: obj };
+  }
+
   const methodOrType = asStr(obj.method) || asStr(obj.type) || evName;
   if (methodOrType) {
     const lower = methodOrType.toLowerCase();

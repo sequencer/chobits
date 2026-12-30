@@ -118,6 +118,65 @@ struct State {
     abort_handler: Option<AbortCallback>,
 }
 
+const COMPACT_OVERSIZED_FIELD_BYTES: usize = 4 * 1024;
+
+fn compact_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut max_truncated: usize = 0;
+            for (k, v) in map.iter_mut() {
+                if k == "untruncated_bytes" || k == "untruncated_content_bytes" {
+                    continue;
+                }
+                match v {
+                    serde_json::Value::String(s) if s.len() > COMPACT_OVERSIZED_FIELD_BYTES => {
+                        max_truncated = max_truncated.max(s.len());
+                        *s = truncate_valid_utf8(s, COMPACT_OVERSIZED_FIELD_BYTES);
+                    }
+                    other => compact_json_value(other),
+                }
+            }
+            if max_truncated > 0
+                && !map.contains_key("untruncated_bytes")
+                && !map.contains_key("untruncated_content_bytes")
+            {
+                map.insert(
+                    "untruncated_bytes".to_owned(),
+                    serde_json::Value::from(max_truncated as u64),
+                );
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                match item {
+                    serde_json::Value::String(s) if s.len() > COMPACT_OVERSIZED_FIELD_BYTES => {
+                        *s = truncate_valid_utf8(s, COMPACT_OVERSIZED_FIELD_BYTES);
+                    }
+                    other => compact_json_value(other),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compact_oversized_json_frame(scrubbed: &str, max_bytes: usize) -> String {
+    if scrubbed.len() <= max_bytes {
+        return scrubbed.to_owned();
+    }
+    if scrubbed.trim_start().starts_with('{')
+        && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(scrubbed)
+    {
+        compact_json_value(&mut parsed);
+        if let Ok(compact) = serde_json::to_string(&parsed)
+            && compact.len() <= max_bytes
+        {
+            return compact;
+        }
+    }
+    truncate_valid_utf8(scrubbed, max_bytes)
+}
+
 struct ControlQueue {
     events: Mutex<VecDeque<ControlEvent>>,
     cond: Condvar,
@@ -394,7 +453,8 @@ impl AttemptCheckpointer {
 
     pub fn emit_frames(&self, lines: &[String]) {
         for raw_line in lines {
-            let line = truncate_valid_utf8(&self.redactor.scrub(raw_line.clone()), MAX_FRAME_LINE_BYTES);
+            let scrubbed = self.redactor.scrub(raw_line.clone());
+            let line = compact_oversized_json_frame(&scrubbed, MAX_FRAME_LINE_BYTES);
             let line_bytes = line.len();
             let mut st = lock_unpoisoned(&self.state_mu);
             while !matches!(st.phase, Phase::Committing | Phase::Terminated)
@@ -2389,5 +2449,31 @@ mod tests {
         assert_eq!(ev2.kind, ControlKind::Steer);
         assert_eq!(ev2.steer_seq, 2);
         assert_eq!(ev2.instruction, "Manual raw note");
+    }
+
+    #[test]
+    fn oversized_json_frame_is_compacted_valid_json_with_untruncated_bytes() {
+        let big = "a".repeat(300_000);
+        let raw = serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "id": "cmd-big",
+                    "type": "commandExecution",
+                    "command": ["cat", "huge.log"],
+                    "aggregatedOutput": big
+                }
+            }
+        })
+        .to_string();
+        assert!(raw.len() > MAX_FRAME_LINE_BYTES);
+
+        let compacted = compact_oversized_json_frame(&raw, MAX_FRAME_LINE_BYTES);
+        assert!(compacted.len() <= MAX_FRAME_LINE_BYTES);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&compacted).expect("compacted frame must remain valid JSON");
+        let item = &parsed["params"]["item"];
+        assert_eq!(item["untruncated_bytes"], 300_000);
+        assert!(item["aggregatedOutput"].as_str().unwrap().len() <= COMPACT_OVERSIZED_FIELD_BYTES);
     }
 }

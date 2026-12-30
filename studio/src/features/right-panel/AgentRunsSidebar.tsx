@@ -355,24 +355,57 @@ const UsageSummary = memo(function UsageSummary({ usage, harness }: { usage: Run
 
 const ToolResults = memo(function ToolResults({ frames }: { frames: ThreadRunFrame[] }) {
   const tp = useSliceT(PANEL_MESSAGES);
+  const { locale } = useI18n();
   const rows = useMemo(() => toolResultShares(frames), [frames]);
-  const data = useMemo(() => rows.map(({ name, percent }, index) => {
+  const totalTokens = useMemo(
+    () => rows.reduce((sum, row) => sum + row.estimatedTokens, 0),
+    [rows],
+  );
+  const data = useMemo(() => rows.map(({ name, percent, estimatedTokens }, index) => {
     // Small leaves share their rank with the full label in the list below.
     const rank = String(index + 1);
     const label = name ?? tp('runOtherTools');
-    const fits = percent >= 20 && label.length <= (percent >= 40 ? 12 : 5);
-    return { name: fits ? `${rank}. ${label}` : rank, value: percent };
-  }), [rows, tp]);
+    const fullLabel = `${rank}. ${label}`;
+    const fits = percent >= 20 && label.length <= (percent >= 40 ? 14 : 6);
+    const approx = tp('runToolTotalApprox', { tokens: estimatedTokens.toLocaleString(locale) });
+    return {
+      name: fits ? fullLabel : rank,
+      group: fullLabel,
+      label: fullLabel,
+      value: percent,
+      detail: `${percentLabel(percent)} · ${approx}`,
+    };
+  }), [locale, rows, tp]);
   if (!rows.length) return null;
   return (
     <figure className="cb-run-breakdown">
-      <figcaption>{tp('runToolResults')}</figcaption>
-      {rows.length > 1 && <div aria-hidden="true"><CarbonTreemap data={data} /></div>}
+      <figcaption className="cb-wb-row-between">
+        <span>{tp('runToolResults')}</span>
+        <span className="cb-wb-mono cb-run-tool-total">
+          {tp('runToolTotalApprox', { tokens: totalTokens.toLocaleString(locale) })}
+        </span>
+      </figcaption>
+      <div aria-hidden="true"><CarbonTreemap data={data} /></div>
       <ol className="cb-wb-list">
-        {rows.map(({ name, percent }, index) => (
-          <li key={index} className="cb-wb-row-between">
-            <span>{rows.length > 1 && <span className="cb-run-rank" aria-hidden="true">{index + 1}.</span>}{name ?? tp('runOtherTools')}</span>
-            <span className="cb-wb-mono">{percentLabel(percent)}</span>
+        {rows.map((row, index) => (
+          <li key={row.name ?? '__other__'} className="cb-wb-row-between">
+            <span>
+              <span className="cb-run-rank" aria-hidden="true">{index + 1}.</span>
+              {row.name ?? tp('runOtherTools')}
+            </span>
+            <DefinitionTooltip
+              align="top-right"
+              openOnHover
+              definition={tp('runToolTokenDetail', {
+                total: row.estimatedTokens.toLocaleString(locale),
+                call: row.callTokens.toLocaleString(locale),
+                result: row.resultTokens.toLocaleString(locale),
+                calls: row.calls,
+              })}
+              triggerClassName="cb-run-tool-share"
+            >
+              {percentLabel(row.percent)}
+            </DefinitionTooltip>
           </li>
         ))}
       </ol>

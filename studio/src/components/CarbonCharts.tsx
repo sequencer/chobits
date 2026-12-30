@@ -20,8 +20,16 @@ export interface CarbonDonutBreakdownProps {
   height?: string;
 }
 
+export interface CarbonTreemapDatum {
+  name: string;
+  value: number;
+  group?: string;
+  label?: string;
+  detail?: string;
+}
+
 export interface CarbonTreemapProps {
-  data: { name: string; value: number }[];
+  data: CarbonTreemapDatum[];
   height?: string;
 }
 
@@ -82,7 +90,7 @@ export function CarbonDonutBreakdown(props: CarbonDonutBreakdownProps) {
 }
 
 export function CarbonTreemap(props: CarbonTreemapProps) {
-  if (props.data.length < 2) return null;
+  if (!props.data.some((d) => Number.isFinite(d.value) && d.value > 0)) return null;
   return renderLazyChart(LazyTreemap, props, '132px');
 }
 

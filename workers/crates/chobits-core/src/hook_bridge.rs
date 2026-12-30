@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -546,11 +548,21 @@ pub fn resolve_hook_relay_command(binary_name: &str) -> String {
     )
 }
 
-/// Incremental byte-offset JSONL transcript tailer that tolerates partial writes and truncation.
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// Incremental byte-offset JSONL transcript tailer that caches its open file handle and
+/// tolerates partial writes, in-place truncation, and atomic rename replacement.
 #[derive(Debug, Default)]
 pub struct TranscriptTailer {
     path: Option<PathBuf>,
+    file: Option<File>,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
     byte_offset: u64,
+    line_index: u64,
     partial_line: Vec<u8>,
 }
 
@@ -563,47 +575,107 @@ impl TranscriptTailer {
         self.path.as_deref()
     }
 
+    fn reset_cursor(&mut self) {
+        self.file = None;
+        #[cfg(unix)]
+        {
+            self.file_id = None;
+        }
+        self.byte_offset = 0;
+        self.line_index = 0;
+        self.partial_line.clear();
+    }
+
     /// Point the tailer at `path`, resetting offset only if `path` changed.
     pub fn set_path(&mut self, path: impl Into<PathBuf>) {
         let next = path.into();
         if self.path.as_ref() != Some(&next) {
             self.path = Some(next);
-            self.byte_offset = 0;
-            self.partial_line.clear();
+            self.reset_cursor();
         }
     }
 
     /// Advance `byte_offset` to the current EOF (or `0` if missing) and discard partial state.
     pub fn snap_to_eof(&mut self) {
         self.partial_line.clear();
-        self.byte_offset = self
-            .path
-            .as_deref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
+        self.line_index = 0;
+        let Some(path) = self.path.as_deref() else {
+            self.file = None;
+            #[cfg(unix)]
+            {
+                self.file_id = None;
+            }
+            self.byte_offset = 0;
+            return;
+        };
+        match File::open(path).and_then(|f| f.metadata().map(|m| (f, m))) {
+            Ok((f, meta)) => {
+                self.byte_offset = meta.len();
+                #[cfg(unix)]
+                {
+                    self.file_id = Some(file_identity(&meta));
+                }
+                self.file = Some(f);
+            }
+            Err(_) => {
+                self.file = None;
+                #[cfg(unix)]
+                {
+                    self.file_id = None;
+                }
+                self.byte_offset = 0;
+            }
+        }
     }
 
-    /// Read any newly completed `\n`-terminated JSON lines from `path`.
-    pub fn read_new_records(&mut self) -> Vec<(String, Value)> {
+    /// Read any newly completed `\n`-terminated JSON lines from `path`, returning each
+    /// record alongside its 0-based non-empty line index since the start/snap of the cursor.
+    pub fn read_new_indexed_records(&mut self) -> Vec<(u64, String, Value)> {
         let Some(path) = self.path.as_deref() else {
             return Vec::new();
         };
-        let Ok(mut file) = File::open(path) else {
+        let Ok(path_meta) = std::fs::metadata(path) else {
             return Vec::new();
         };
-        let Ok(len) = file.metadata().map(|m| m.len()) else {
-            return Vec::new();
-        };
+        let len = path_meta.len();
+        #[cfg(unix)]
+        {
+            let id = file_identity(&path_meta);
+            if self.file.is_none() || self.file_id != Some(id) {
+                if self.file_id.is_some() && self.file_id != Some(id) {
+                    // File was atomically replaced (e.g. rename).
+                    self.byte_offset = 0;
+                    self.line_index = 0;
+                    self.partial_line.clear();
+                }
+                let Ok(f) = File::open(path) else {
+                    return Vec::new();
+                };
+                self.file = Some(f);
+                self.file_id = Some(id);
+            }
+        }
+        #[cfg(not(unix))]
+        if self.file.is_none() {
+            let Ok(f) = File::open(path) else {
+                return Vec::new();
+            };
+            self.file = Some(f);
+        }
+
         if len < self.byte_offset {
-            // Transcript was truncated or replaced.
+            // Transcript was truncated in place.
             self.byte_offset = 0;
+            self.line_index = 0;
             self.partial_line.clear();
         }
         let read_from = self.byte_offset.saturating_add(self.partial_line.len() as u64);
         if len <= read_from {
             return Vec::new();
         }
+        let Some(file) = self.file.as_mut() else {
+            return Vec::new();
+        };
         if file.seek(SeekFrom::Start(read_from)).is_err() {
             return Vec::new();
         }
@@ -630,8 +702,10 @@ impl TranscriptTailer {
             if trimmed.is_empty() {
                 continue;
             }
+            let idx = self.line_index;
+            self.line_index = self.line_index.saturating_add(1);
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                out.push((raw_line, val));
+                out.push((idx, raw_line, val));
             }
         }
         if consumed < combined.len() {
@@ -639,6 +713,194 @@ impl TranscriptTailer {
         }
         out
     }
+
+    /// Read any newly completed `\n`-terminated JSON lines from `path`.
+    pub fn read_new_records(&mut self) -> Vec<(String, Value)> {
+        self.read_new_indexed_records()
+            .into_iter()
+            .map(|(_, raw, val)| (raw, val))
+            .collect()
+    }
+}
+
+/// Forward-only, open-FD line cursor for lazy lookups into sibling `transcript_full.jsonl`.
+/// Skipped lines are scanned by newline without UTF-8 decoding or JSON parsing.
+#[derive(Debug, Default)]
+pub struct FullTranscriptLineCursor {
+    path: Option<PathBuf>,
+    file: Option<File>,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+    byte_offset: u64,
+    line_index: u64,
+}
+
+impl FullTranscriptLineCursor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn reset_cursor(&mut self) {
+        self.file = None;
+        #[cfg(unix)]
+        {
+            self.file_id = None;
+        }
+        self.byte_offset = 0;
+        self.line_index = 0;
+    }
+
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        if self.path != path {
+            self.path = path;
+            self.reset_cursor();
+        }
+    }
+
+    pub fn snap_to_eof(&mut self) {
+        self.line_index = 0;
+        let Some(path) = self.path.as_deref() else {
+            self.file = None;
+            #[cfg(unix)]
+            {
+                self.file_id = None;
+            }
+            self.byte_offset = 0;
+            return;
+        };
+        match File::open(path).and_then(|f| f.metadata().map(|m| (f, m))) {
+            Ok((f, meta)) => {
+                self.byte_offset = meta.len();
+                #[cfg(unix)]
+                {
+                    self.file_id = Some(file_identity(&meta));
+                }
+                self.file = Some(f);
+            }
+            Err(_) => {
+                self.file = None;
+                #[cfg(unix)]
+                {
+                    self.file_id = None;
+                }
+                self.byte_offset = 0;
+            }
+        }
+    }
+
+    /// Advance strictly forward to `target_line_idx` (0-based non-empty line index since
+    /// open/snap) and parse only that single JSON line.
+    pub fn read_record_at(&mut self, target_line_idx: u64) -> Option<Value> {
+        let path = self.path.as_deref()?;
+        let path_meta = std::fs::metadata(path).ok()?;
+        let len = path_meta.len();
+        #[cfg(unix)]
+        {
+            let id = file_identity(&path_meta);
+            if self.file.is_none() || self.file_id != Some(id) {
+                if self.file_id.is_some() && self.file_id != Some(id) {
+                    self.byte_offset = 0;
+                    self.line_index = 0;
+                }
+                let f = File::open(path).ok()?;
+                self.file = Some(f);
+                self.file_id = Some(id);
+            }
+        }
+        #[cfg(not(unix))]
+        if self.file.is_none() {
+            let f = File::open(path).ok()?;
+            self.file = Some(f);
+        }
+
+        if len < self.byte_offset {
+            self.byte_offset = 0;
+            self.line_index = 0;
+        }
+        if target_line_idx < self.line_index || len <= self.byte_offset {
+            return None;
+        }
+
+        let file = self.file.as_mut()?;
+        file.seek(SeekFrom::Start(self.byte_offset)).ok()?;
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut cur_offset = self.byte_offset;
+        let mut cur_line_idx = self.line_index;
+        let mut line_has_non_ws = false;
+        let mut target_buf: Vec<u8> = Vec::new();
+
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let mut pos = 0usize;
+            while pos < n {
+                if let Some(rel_nl) = buf[pos..n].iter().position(|&b| b == b'\n') {
+                    let seg = &buf[pos..pos + rel_nl];
+                    if cur_line_idx == target_line_idx {
+                        target_buf.extend_from_slice(seg);
+                    }
+                    if !line_has_non_ws {
+                        line_has_non_ws = seg.iter().any(|b| !b.is_ascii_whitespace());
+                    }
+                    cur_offset = cur_offset.saturating_add(rel_nl as u64 + 1);
+                    pos += rel_nl + 1;
+
+                    if line_has_non_ws {
+                        if cur_line_idx == target_line_idx {
+                            self.byte_offset = cur_offset;
+                            self.line_index = cur_line_idx.saturating_add(1);
+                            let trimmed = trim_ascii_ws(&target_buf);
+                            return serde_json::from_slice::<Value>(trimmed).ok();
+                        }
+                        cur_line_idx = cur_line_idx.saturating_add(1);
+                        self.byte_offset = cur_offset;
+                        self.line_index = cur_line_idx;
+                    } else {
+                        self.byte_offset = cur_offset;
+                        if cur_line_idx == target_line_idx {
+                            target_buf.clear();
+                        }
+                    }
+                    line_has_non_ws = false;
+                } else {
+                    let seg = &buf[pos..n];
+                    if cur_line_idx == target_line_idx {
+                        target_buf.extend_from_slice(seg);
+                    }
+                    if !line_has_non_ws {
+                        line_has_non_ws = seg.iter().any(|b| !b.is_ascii_whitespace());
+                    }
+                    cur_offset = cur_offset.saturating_add(seg.len() as u64);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 /// Sanitize a prompt for delivery via bracketed paste into an interactive CLI TUI.
@@ -774,6 +1036,58 @@ mod tests {
         let recs2 = tailer.read_new_records();
         assert_eq!(recs2.len(), 1);
         assert_eq!(recs2[0].1["n"], 99);
+
+        // Atomic rename replacement resets cursor even if replacement file is larger.
+        let tmp_path = dir.path().join("transcript.jsonl.tmp");
+        std::fs::write(
+            &tmp_path,
+            "{\"n\":100,\"pad\":\"abcdefghijklmnopqrstuvwxyz\"}\n{\"n\":101}\n",
+        )
+        .unwrap();
+        std::fs::rename(&tmp_path, &path).unwrap();
+        let recs3 = tailer.read_new_indexed_records();
+        assert_eq!(recs3.len(), 2);
+        assert_eq!(recs3[0].0, 0);
+        assert_eq!(recs3[0].2["n"], 100);
+        assert_eq!(recs3[1].0, 1);
+        assert_eq!(recs3[1].2["n"], 101);
+    }
+
+    #[test]
+    fn full_transcript_line_cursor_skips_unparsed_and_reads_large_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("transcript_full.jsonl");
+        let big = "x".repeat(90_000);
+        std::fs::write(
+            &full,
+            format!(
+                "{{\"step_index\":0,\"content\":\"old\"}}\n{{\"step_index\":1,\"content\":\"old2\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cursor = FullTranscriptLineCursor::new();
+        cursor.set_path(Some(full.clone()));
+        cursor.snap_to_eof();
+        assert!(cursor.read_record_at(0).is_none());
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&full).unwrap();
+        writeln!(f, "{{\"step_index\":2,\"content\":\"skip-me\"}}").unwrap();
+        writeln!(f).unwrap(); // blank line should not advance line index
+        writeln!(f, "{{\"step_index\":3,\"content\":\"{big}\"}}").unwrap();
+        writeln!(f, "{{\"step_index\":4,\"content\":\"tail\"}}").unwrap();
+        f.flush().unwrap();
+
+        // Skip index 0 directly to index 1 (the 90 KB line).
+        let rec1 = cursor.read_record_at(1).expect("expected target line 1");
+        assert_eq!(rec1["step_index"], 3);
+        assert_eq!(rec1["content"].as_str().unwrap().len(), 90_000);
+
+        // Moving backwards returns None; moving forward reads line 2.
+        assert!(cursor.read_record_at(0).is_none());
+        let rec2 = cursor.read_record_at(2).expect("expected target line 2");
+        assert_eq!(rec2["step_index"], 4);
+        assert_eq!(rec2["content"], "tail");
     }
 
     #[test]

@@ -8,18 +8,18 @@ use chobits_core::sandbox::{
 };
 use chobits_core::{
     ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
-    HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer, HookEvent,
-    HookResponder, HookSessionHandle, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, PtyConfig,
-    PtySession, SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult,
-    TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
-    build_auth_expired_balance_report,
-    build_exhausted_balance_report, build_logged_out_balance_report,
-    build_unavailable_balance_report, ensure_slot_home_dir,
+    FullTranscriptLineCursor, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec,
+    HookBridgeServer, HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth,
+    MAX_FRAME_LINE_BYTES, PtyConfig, PtySession, SlotBalanceReport, TerminalKey,
+    TranscriptTailer, TurnContext, TurnResult, TurnState, WarmChild, WarmSessionPool,
+    WorkerConfig, WorkerError, WorkerRunUsage, WorkerStatusEvent,
+    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, realpath_best_effort, resolve_hook_relay_command,
-    resolve_slot_home, sanitize_pty_prompt, sha256_hex,
-    slot_home_has_credentials, validate_slot_id, which, wipe_dir_contents_safe,
+    parse_agy_usage_json, realpath_best_effort, resolve_hook_relay_command, resolve_slot_home,
+    sanitize_pty_prompt, sha256_hex, slot_home_has_credentials, truncate_valid_utf8,
+    validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -953,6 +953,7 @@ struct TurnParseState {
     resume_confirmed: bool,
     held_frames: Vec<String>,
     held_status_events: Vec<WorkerStatusEvent>,
+    held_usage: Option<WorkerRunUsage>,
     observed_sid: String,
     streamed_deltas: Vec<String>,
     last_step_response: String,
@@ -989,6 +990,14 @@ impl TurnParseState {
         (frames, statuses)
     }
 
+    fn take_held_usage(&mut self) -> Option<WorkerRunUsage> {
+        if self.resume_confirmed {
+            self.held_usage.take()
+        } else {
+            None
+        }
+    }
+
     fn emit_or_hold(&mut self, line: String, out: &mut Vec<String>) {
         if self.resume_confirmed {
             out.push(line);
@@ -1005,6 +1014,21 @@ impl TurnParseState {
             out.push(event);
         } else {
             self.held_status_events.push(event);
+        }
+    }
+
+    fn emit_usage_or_hold(
+        &mut self,
+        usage: Option<WorkerRunUsage>,
+        out: &mut Option<WorkerRunUsage>,
+    ) {
+        let Some(u) = usage else {
+            return;
+        };
+        if self.resume_confirmed {
+            *out = Some(u);
+        } else {
+            self.held_usage = Some(u);
         }
     }
 }
@@ -1592,11 +1616,186 @@ impl PendingTools {
     }
 }
 
+const AGY_LARGE_TRANSCRIPT_LINE_BYTES: usize = 64 * 1024;
+const AGY_COMPACT_PREVIEW_BYTES: usize = 4 * 1024;
+
+fn serialized_value_bytes(val: Option<&Value>) -> usize {
+    match val {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(s)) => s.len(),
+        Some(other) => serde_json::to_string(other).map(|s| s.len()).unwrap_or(0),
+    }
+}
+
+fn has_truncated_fields(val: &Value) -> bool {
+    val.get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn step_indices_compatible(compact: &Value, full: &Value) -> bool {
+    match (
+        compact.get("step_index").and_then(Value::as_u64),
+        full.get("step_index").and_then(Value::as_u64),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn annotate_tool_call_args_bytes(compact: &mut Value, full: Option<&Value>, compact_large: bool) -> bool {
+    let mut changed = false;
+    let key = if compact.get("tool_calls").and_then(Value::as_array).is_some() {
+        "tool_calls"
+    } else if compact.get("toolCalls").and_then(Value::as_array).is_some() {
+        "toolCalls"
+    } else {
+        return false;
+    };
+    let full_calls = full.and_then(|f| f.get(key).or_else(|| f.get("tool_calls")).or_else(|| f.get("toolCalls"))).and_then(Value::as_array);
+    let Some(arr) = compact.get_mut(key).and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for (idx, item) in arr.iter_mut().enumerate() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if let Some(full_tc) = full_calls.and_then(|fc| fc.get(idx)) {
+            let bytes = serialized_value_bytes(full_tc.get("args").or_else(|| full_tc.get("parameters")));
+            if bytes > 0 {
+                obj.insert("args_bytes".to_owned(), json!(bytes as u64));
+                changed = true;
+            }
+        } else if compact_large {
+            let bytes = serialized_value_bytes(obj.get("args").or_else(|| obj.get("parameters")));
+            if bytes > 0 && !obj.contains_key("args_bytes") {
+                obj.insert("args_bytes".to_owned(), json!(bytes as u64));
+                changed = true;
+            }
+        }
+        if compact_large {
+            for arg_key in ["args", "parameters"] {
+                if let Some(arg_val) = obj.get_mut(arg_key) {
+                    match arg_val {
+                        Value::String(s) if s.len() > AGY_COMPACT_PREVIEW_BYTES => {
+                            *s = truncate_valid_utf8(s, AGY_COMPACT_PREVIEW_BYTES);
+                            changed = true;
+                        }
+                        Value::Object(map) => {
+                            for v in map.values_mut() {
+                                if let Value::String(s) = v
+                                    && s.len() > AGY_COMPACT_PREVIEW_BYTES
+                                {
+                                    *s = truncate_valid_utf8(s, AGY_COMPACT_PREVIEW_BYTES);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+#[derive(Debug, Default)]
+struct AgyTranscriptState {
+    primary: TranscriptTailer,
+    full: FullTranscriptLineCursor,
+}
+
+impl AgyTranscriptState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.primary.path()
+    }
+
+    fn set_path(&mut self, path: impl Into<PathBuf>) {
+        let next = path.into();
+        let full_path = if next.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
+            Some(next.with_file_name("transcript_full.jsonl"))
+        } else {
+            None
+        };
+        self.primary.set_path(next);
+        self.full.set_path(full_path);
+    }
+
+    fn snap_to_eof(&mut self) {
+        self.primary.snap_to_eof();
+        self.full.snap_to_eof();
+    }
+
+    fn read_enriched_records(&mut self) -> Vec<(String, Value, Option<String>)> {
+        let indexed = self.primary.read_new_indexed_records();
+        let mut out = Vec::with_capacity(indexed.len());
+        for (line_idx, raw_line, mut val) in indexed {
+            let mut changed = false;
+            let mut full_final_content: Option<String> = None;
+
+            if has_truncated_fields(&val)
+                && let Some(full_rec) = self.full.read_record_at(line_idx)
+                && step_indices_compatible(&val, &full_rec)
+            {
+                if let Some(fc) = full_rec.get("content").and_then(Value::as_str) {
+                    if let Some(map) = val.as_object_mut() {
+                        map.insert("untruncated_content_bytes".to_owned(), json!(fc.len() as u64));
+                        changed = true;
+                    }
+                    if is_planner_response_record(&val) && !record_has_tool_calls(&val) && !fc.is_empty() {
+                        full_final_content = Some(fc.to_owned());
+                    }
+                }
+                if annotate_tool_call_args_bytes(&mut val, Some(&full_rec), false) {
+                    changed = true;
+                }
+            }
+
+            if raw_line.len() > AGY_LARGE_TRANSCRIPT_LINE_BYTES {
+                if let Some(content) = val.get("content").and_then(Value::as_str)
+                    && content.len() > AGY_COMPACT_PREVIEW_BYTES
+                {
+                    let orig_len = content.len();
+                    if full_final_content.is_none()
+                        && is_planner_response_record(&val)
+                        && !record_has_tool_calls(&val)
+                    {
+                        full_final_content = Some(content.to_owned());
+                    }
+                    let preview = truncate_valid_utf8(content, AGY_COMPACT_PREVIEW_BYTES);
+                    if let Some(map) = val.as_object_mut() {
+                        map.entry("untruncated_content_bytes".to_owned())
+                            .or_insert_with(|| json!(orig_len as u64));
+                        map.insert("content".to_owned(), Value::String(preview));
+                        changed = true;
+                    }
+                }
+                if annotate_tool_call_args_bytes(&mut val, None, true) {
+                    changed = true;
+                }
+            }
+
+            let frame_line = if changed {
+                serde_json::to_string(&val).unwrap_or(raw_line)
+            } else {
+                raw_line
+            };
+            out.push((frame_line, val, full_final_content));
+        }
+        out
+    }
+}
+
 struct WarmAgyPty {
     pty: PtySession,
     hook_session: HookSessionHandle,
     agent_session: AgentSessionHandle,
-    transcript: Mutex<TranscriptTailer>,
+    transcript: Mutex<AgyTranscriptState>,
     observed_sid: Mutex<String>,
     handled_modals: Mutex<HashSet<String>>,
     hook_cursor: Mutex<usize>,
@@ -2695,7 +2894,7 @@ impl AgyWorkerAdapter {
                         pty,
                         hook_session,
                         agent_session,
-                        transcript: Mutex::new(TranscriptTailer::new()),
+                        transcript: Mutex::new(AgyTranscriptState::new()),
                         observed_sid: Mutex::new(sid.to_owned()),
                         handled_modals: Mutex::new(HashSet::new()),
                         hook_cursor: Mutex::new(0),
@@ -2923,9 +3122,26 @@ impl AgyWorkerAdapter {
             }
         }
 
-        // 5. Snap transcript to EOF on warm reuse & install HookResponder for steering
+        // 5. Snap transcript to EOF on warm reuse or cold resume & install HookResponder for steering
         {
             let mut tailer = lock_unpoisoned(&warm.transcript);
+            if tailer.path().is_none()
+                && is_resume
+                && !bound_sid.trim().is_empty()
+                && let Some(home_dir) = child_env.get("HOME").filter(|h| !h.trim().is_empty())
+            {
+                let candidate = Path::new(home_dir)
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("brain")
+                    .join(&bound_sid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                if candidate.is_file() {
+                    tailer.set_path(candidate);
+                }
+            }
             if tailer.path().is_some() {
                 tailer.snap_to_eof();
             }
@@ -3031,15 +3247,20 @@ impl AgyWorkerAdapter {
                                 last_final: &mut Option<String>,
                                 thought_seq: &mut u64,
                                 out_frames: &mut Vec<String>,
-                                out_statuses: &mut Vec<WorkerStatusEvent>| {
-            let records = lock_unpoisoned(&warm.transcript).read_new_records();
-            for (raw_line, val) in records {
+                                out_statuses: &mut Vec<WorkerStatusEvent>,
+                                out_usage: &mut Option<WorkerRunUsage>| {
+            let records = lock_unpoisoned(&warm.transcript).read_enriched_records();
+            for (raw_line, val, full_final_content) in records {
                 parse_state.emit_or_hold(raw_line, out_frames);
                 if is_user_input_record(&val) {
                     *last_final = None;
                     continue;
                 }
                 if is_planner_response_record(&val) {
+                    if let Some(obj) = val.as_object() {
+                        let u = parse_state.usage_acc.observe_agy_transcript_record(obj);
+                        parse_state.emit_usage_or_hold(u, out_usage);
+                    }
                     if let Some(thinking) = val
                         .get("thinking")
                         .or_else(|| val.get("thought"))
@@ -3063,17 +3284,21 @@ impl AgyWorkerAdapter {
                             );
                         }
                     }
-                    if !record_has_tool_calls(&val)
-                        && let Some(content) = val.get("content").and_then(Value::as_str)
-                        && !content.is_empty()
-                    {
-                        *last_final = Some(content.to_owned());
+                    if !record_has_tool_calls(&val) {
+                        if let Some(fc) = full_final_content {
+                            *last_final = Some(fc);
+                        } else if let Some(content) = val.get("content").and_then(Value::as_str)
+                            && !content.is_empty()
+                        {
+                            *last_final = Some(content.to_owned());
+                        }
                     }
                 }
             }
         };
 
         // 7. Main event loop (50ms poll)
+        let mut poll_ticks: u32 = 0;
         loop {
             let new_events = warm.hook_session.pop_new_events(&mut hook_cursor);
             if !new_events.is_empty() {
@@ -3085,12 +3310,16 @@ impl AgyWorkerAdapter {
             for ev in new_events {
                 let mut to_emit: Vec<String> = Vec::new();
                 let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
+                let mut usage_to_emit: Option<WorkerRunUsage> = None;
                 let mut sid_to_bind: Option<String> = None;
 
                 let raw_frame =
                     serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".to_owned());
                 let ev_sid = extract_hook_session_id(&ev.payload);
                 let ev_transcript = extract_hook_transcript_path(&ev.payload);
+                if let Some(tp) = ev_transcript {
+                    lock_unpoisoned(&warm.transcript).set_path(tp);
+                }
 
                 match ev.event_name.as_str() {
                     "SessionStart" | "PreInvocation" => {
@@ -3098,13 +3327,23 @@ impl AgyWorkerAdapter {
                         let (ff, fs) = parse_state.confirm_resume();
                         to_emit.extend(ff);
                         status_to_emit.extend(fs);
+                        if let Some(u) = parse_state.take_held_usage() {
+                            usage_to_emit = Some(u);
+                        }
                         if !ev_sid.is_empty() {
                             parse_state.observed_sid = ev_sid.clone();
                             *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
                             sid_to_bind = Some(ev_sid);
                         }
-                        if let Some(tp) = ev_transcript {
-                            lock_unpoisoned(&warm.transcript).set_path(tp);
+                        if ev.event_name == "PreInvocation" {
+                            drain_transcript(
+                                &mut parse_state,
+                                &mut last_planner_final_text,
+                                &mut thought_seq,
+                                &mut to_emit,
+                                &mut status_to_emit,
+                                &mut usage_to_emit,
+                            );
                         }
                         parse_state.emit_or_hold(raw_frame, &mut to_emit);
                     }
@@ -3137,6 +3376,14 @@ impl AgyWorkerAdapter {
                             )),
                             &mut status_to_emit,
                         );
+                        drain_transcript(
+                            &mut parse_state,
+                            &mut last_planner_final_text,
+                            &mut thought_seq,
+                            &mut to_emit,
+                            &mut status_to_emit,
+                            &mut usage_to_emit,
+                        );
                         parse_state.emit_or_hold(raw_frame, &mut to_emit);
                     }
                     "PostToolUse" => {
@@ -3161,6 +3408,14 @@ impl AgyWorkerAdapter {
                         let status = if has_err { "error" } else { "done" };
                         let status_ev = pending_tools.finish_one(raw_id, name, &detail, status);
                         parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
+                        drain_transcript(
+                            &mut parse_state,
+                            &mut last_planner_final_text,
+                            &mut thought_seq,
+                            &mut to_emit,
+                            &mut status_to_emit,
+                            &mut usage_to_emit,
+                        );
                         parse_state.emit_or_hold(raw_frame, &mut to_emit);
                     }
                     "PostInvocation" => {
@@ -3168,15 +3423,13 @@ impl AgyWorkerAdapter {
                         for status_ev in pending_tools.close_all_done() {
                             parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
                         }
-                        if let Some(tp) = ev_transcript {
-                            lock_unpoisoned(&warm.transcript).set_path(tp);
-                        }
                         drain_transcript(
                             &mut parse_state,
                             &mut last_planner_final_text,
                             &mut thought_seq,
                             &mut to_emit,
                             &mut status_to_emit,
+                            &mut usage_to_emit,
                         );
                         parse_state.emit_or_hold(raw_frame, &mut to_emit);
                     }
@@ -3185,6 +3438,9 @@ impl AgyWorkerAdapter {
                         let (ff, fs) = parse_state.confirm_resume();
                         to_emit.extend(ff);
                         status_to_emit.extend(fs);
+                        if let Some(u) = parse_state.take_held_usage() {
+                            usage_to_emit = Some(u);
+                        }
                         if !ev_sid.is_empty() {
                             parse_state.observed_sid = ev_sid.clone();
                             *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
@@ -3193,15 +3449,13 @@ impl AgyWorkerAdapter {
                         for status_ev in pending_tools.close_all_done() {
                             parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
                         }
-                        if let Some(tp) = ev_transcript {
-                            lock_unpoisoned(&warm.transcript).set_path(tp);
-                        }
                         drain_transcript(
                             &mut parse_state,
                             &mut last_planner_final_text,
                             &mut thought_seq,
                             &mut to_emit,
                             &mut status_to_emit,
+                            &mut usage_to_emit,
                         );
                         parse_state.emit_or_hold(raw_frame, &mut to_emit);
 
@@ -3258,6 +3512,9 @@ impl AgyWorkerAdapter {
                 }
                 for status_ev in status_to_emit {
                     ctx.emit_status_event(status_ev);
+                }
+                if let Some(u) = usage_to_emit {
+                    ctx.report_usage(u);
                 }
 
                 if stop_outcome.is_some() {
@@ -3454,6 +3711,30 @@ impl AgyWorkerAdapter {
                     chobits_core::ControlKind::Steer => {
                         lock_unpoisoned(&steer_queue).push_back((ev.steer_seq, ev.instruction));
                     }
+                }
+            }
+
+            poll_ticks = poll_ticks.wrapping_add(1);
+            if saw_turn_hook && parse_state.resume_confirmed && poll_ticks % 5 == 0 {
+                let mut tick_frames = Vec::new();
+                let mut tick_statuses = Vec::new();
+                let mut tick_usage = None;
+                drain_transcript(
+                    &mut parse_state,
+                    &mut last_planner_final_text,
+                    &mut thought_seq,
+                    &mut tick_frames,
+                    &mut tick_statuses,
+                    &mut tick_usage,
+                );
+                if !tick_frames.is_empty() {
+                    ctx.emit_frames(&tick_frames);
+                }
+                for status_ev in tick_statuses {
+                    ctx.emit_status_event(status_ev);
+                }
+                if let Some(u) = tick_usage {
+                    ctx.report_usage(u);
                 }
             }
         }
@@ -6835,6 +7116,115 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         assert_eq!(r2.state, "completed");
         let st = lock_unpoisoned(&api.state);
         assert_eq!(st.checkpoints.last().unwrap()["final_text"], "fb-turn-2");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_transcript_lazy_full_lookup_enriches_bytes_and_reports_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let logs = root.join("logs");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let compact_path = logs.join("transcript.jsonl");
+        let full_path = logs.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-lazy-full"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+set_noncanon()
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+compact_p = {cp:?}
+full_p = {fp:?}
+big_out = "O" * 20000
+big_reply = "R" * 5200
+compact_records = [
+    {{"step_index": 0, "type": "USER_INPUT", "content": prompt}},
+    {{"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 0, "output_tokens": 250, "tool_calls": [{{"name": "run_command", "args": {{"CommandLine": "cargo test"}}}}]}},
+    {{"step_index": 2, "type": "GENERIC", "content": big_out[:4096], "truncated_fields": ["content"]}},
+    {{"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 400, "cache_read_tokens": 1200, "output_tokens": 300, "content": big_reply[:4096], "truncated_fields": ["content"]}},
+]
+full_records = [
+    {{"step_index": 0, "type": "USER_INPUT", "content": prompt}},
+    {{"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 0, "output_tokens": 250, "tool_calls": [{{"name": "run_command", "args": {{"CommandLine": "cargo test"}}}}]}},
+    {{"step_index": 2, "type": "GENERIC", "content": big_out}},
+    {{"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 400, "cache_read_tokens": 1200, "output_tokens": 300, "content": big_reply}},
+]
+with open(compact_p, "w", encoding="utf-8") as fh:
+    for r in compact_records:
+        fh.write(json.dumps(r) + "\n")
+with open(full_p, "w", encoding="utf-8") as fh:
+    for r in full_records:
+        fh.write(json.dumps(r) + "\n")
+common = {{"conversationId": "sid-lazy-1", "transcriptPath": compact_p}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                cp = compact_path.to_string_lossy(),
+                fp = full_path.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-lazy-1", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(
+            st.checkpoints.last().unwrap()["final_text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            5200
+        );
+
+        let all_frames: Vec<String> = st
+            .checkpoints
+            .iter()
+            .filter_map(|cp| cp.get("raw_frames").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        let generic_frame = all_frames
+            .iter()
+            .find_map(|raw| {
+                let v: Value = serde_json::from_str(raw).ok()?;
+                (v.get("type").and_then(Value::as_str) == Some("GENERIC")).then_some((raw.len(), v))
+            })
+            .expect("expected enriched GENERIC frame");
+        assert!(generic_frame.0 < 8 * 1024, "GENERIC frame should stay compact: {} bytes", generic_frame.0);
+        assert_eq!(generic_frame.1["untruncated_content_bytes"], 20_000);
+
+        let reported_usage = st
+            .checkpoints
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| !u.is_null()))
+            .expect("expected PTY usage in checkpoints");
+        assert_eq!(reported_usage["inputTokens"], 1600);
+        assert_eq!(reported_usage["cachedInputTokens"], 1200);
+        assert_eq!(reported_usage["outputTokens"], 550);
+        assert_eq!(reported_usage["contextUsedTokens"], 1600);
+
         adapter.shutdown();
     }
 }

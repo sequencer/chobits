@@ -54,8 +54,9 @@ pub use config::{
     validate_harness_segment, validate_slot_id, validate_worker_paths, which,
 };
 pub use hook_bridge::{
-    HOOK_BRIDGE_URL_ENV, HookBridgeServer, HookEvent, HookResponder, HookSessionHandle,
-    TranscriptTailer, resolve_hook_relay_command, run_hook_relay_cli, sanitize_pty_prompt,
+    FullTranscriptLineCursor, HOOK_BRIDGE_URL_ENV, HookBridgeServer, HookEvent, HookResponder,
+    HookSessionHandle, TranscriptTailer, resolve_hook_relay_command, run_hook_relay_cli,
+    sanitize_pty_prompt,
 };
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{

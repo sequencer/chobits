@@ -281,7 +281,8 @@
   color: var(--cds-text-primary);
 }
 .cb-run-share { @include col($spacing-01); }
-.cb-run-percent { @include mono-code; color: var(--cds-text-primary); }
+.cb-run-percent, .cb-run-tool-share { @include mono-code; color: var(--cds-text-primary); }
+.cb-run-tool-total { @include type.type-style('label-01'); color: var(--cds-text-secondary); flex: none; }
 .cb-run-breakdown {
   @include col($spacing-03);
   margin: 0;

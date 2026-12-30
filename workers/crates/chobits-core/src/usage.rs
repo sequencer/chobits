@@ -34,6 +34,8 @@ pub struct UsageAccumulator {
     claude_anon_seq: usize,
     omp_steps: Vec<StepUsage>,
     agy_steps: Vec<StepUsage>,
+    agy_transcript_steps: BTreeMap<u64, StepUsage>,
+    agy_transcript_anon_seq: u64,
     latest: WorkerRunUsage,
     saw_authoritative_result: bool,
 }
@@ -491,6 +493,40 @@ impl UsageAccumulator {
         }
     }
 
+    /// Observe an Antigravity (`agy`) PTY `transcript.jsonl` record (`PLANNER_RESPONSE`).
+    pub fn observe_agy_transcript_record(
+        &mut self,
+        obj: &Map<String, Value>,
+    ) -> Option<WorkerRunUsage> {
+        let is_planner = obj
+            .get("type")
+            .or_else(|| obj.get("step_type"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("PLANNER_RESPONSE"));
+        if !is_planner {
+            return None;
+        }
+        let mut step = parse_usage_object(obj)?;
+        if step.context_used.is_none() {
+            let prompt_ctx = step.input.saturating_add(step.cached);
+            if prompt_ctx > 0 {
+                step.context_used = Some(prompt_ctx);
+            }
+        }
+        let key = obj.get("step_index").and_then(Value::as_u64).unwrap_or_else(|| {
+            let k = (1u64 << 62).saturating_add(self.agy_transcript_anon_seq);
+            self.agy_transcript_anon_seq = self.agy_transcript_anon_seq.saturating_add(1);
+            k
+        });
+        self.agy_transcript_steps.insert(key, step);
+        let out = sum_steps(self.agy_transcript_steps.values().cloned(), &self.latest);
+        if out.is_empty() {
+            return None;
+        }
+        self.latest.merge_from(&out);
+        Some(self.latest.clone())
+    }
+
     /// Observe an OMP (`oh-my-pi`) JSON event object.
     pub fn observe_omp_event(
         &mut self,
@@ -728,5 +764,42 @@ mod tests {
         assert_eq!(u_omp.output_tokens, Some(200));
         assert_eq!(u_omp.context_used_tokens, Some(600));
         assert_eq!(u_omp.cost_micros_usd, Some(6_000));
+    }
+
+    #[test]
+    fn agy_transcript_accumulates_planner_response_usage_and_deduplicates_step_index() {
+        let mut acc = UsageAccumulator::new();
+        let user = json!({ "step_index": 0, "type": "USER_INPUT", "content": "hi" });
+        assert!(acc.observe_agy_transcript_record(user.as_object().unwrap()).is_none());
+
+        let s1 = json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 13143,
+            "cache_read_tokens": 0,
+            "output_tokens": 659
+        });
+        let u1 = acc.observe_agy_transcript_record(s1.as_object().unwrap()).unwrap();
+        assert_eq!(u1.input_tokens, Some(13143));
+        assert_eq!(u1.cached_input_tokens, None);
+        assert_eq!(u1.output_tokens, Some(659));
+        assert_eq!(u1.context_used_tokens, Some(13143));
+
+        // Duplicate step_index replaces rather than double-counting.
+        let u1_dup = acc.observe_agy_transcript_record(s1.as_object().unwrap()).unwrap();
+        assert_eq!(u1_dup.input_tokens, Some(13143));
+
+        let s4 = json!({
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 6078,
+            "cache_read_tokens": 13144,
+            "output_tokens": 396
+        });
+        let u2 = acc.observe_agy_transcript_record(s4.as_object().unwrap()).unwrap();
+        assert_eq!(u2.input_tokens, Some(19221));
+        assert_eq!(u2.cached_input_tokens, Some(13144));
+        assert_eq!(u2.output_tokens, Some(1055));
+        assert_eq!(u2.context_used_tokens, Some(19222));
     }
 }

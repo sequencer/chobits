@@ -2,7 +2,14 @@
 import '../../lib/carbonSetup';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { CarbonTreemapProps } from '../../components/CarbonCharts';
+
+vi.mock('../../components/CarbonChartsImpl', () => ({
+  CarbonTreemapImpl: ({ data }: CarbonTreemapProps) => (
+    <div data-testid="carbon-treemap" data-count={data.length} />
+  ),
+}));
 import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import { useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
@@ -110,7 +117,7 @@ it('shows the selected identity once, with one percentage-based summary below th
   expect(container.textContent).not.toContain('DevTools');
 });
 
-it('ranks captured tool results by estimated token share independently of time or frequency', async () => {
+it('ranks captured tool call and result tokens by share with tooltips and treemap', async () => {
   const step = { time: '10:01', kind: 'tool' as const, status: 'done' as const, detail: '' };
   await mount([{
     ...running,
@@ -119,16 +126,63 @@ it('ranks captured tool results by estimated token share independently of time o
       { ...step, label: 'read_file', durationMs: 40 },
       { ...step, label: 'build', durationMs: 5 },
     ],
-    rawFrames: ['a', 'b', 'abcdef'].map((result, i) => ({
-      frameSeq: i + 1, rawJson: JSON.stringify({ type: 'tool_execution_end',
-        toolCallId: String(i), toolName: i === 2 ? 'build' : 'read_file', result }),
+    rawFrames: ['aaaa', 'bbbb', 'a'.repeat(24)].map((result, i) => ({
+      frameSeq: i + 1,
+      rawJson: JSON.stringify({
+        type: 'tool_execution_end',
+        toolCallId: String(i),
+        toolName: i === 2 ? 'build' : 'read_file',
+        result,
+      }),
     })),
     usage: { inputTokens: 0, cachedInputTokens: 0, contextUsedTokens: 100 },
   }]);
   const summary = container.querySelector('[data-runs-card="summary"]')!;
-  expect(summary.textContent).toContain('Tool result tokens (estimated)');
-  expect(Array.from(summary.querySelectorAll('li'), (li) => li.textContent)).toEqual(['1.build75%', '2.read_file25%']);
-  expect(summary.textContent).not.toMatch(/Cache reuse|Context used|Token distribution|abcdef/);
+  expect(summary.textContent).toContain('Tool call tokens (estimated)');
+  expect(summary.textContent).toContain('~8 tokens');
+  expect(Array.from(summary.querySelectorAll('li > span:first-child'), (el) => el.textContent))
+    .toEqual(['1.build', '2.read_file']);
+  const shareButtons = Array.from(summary.querySelectorAll<HTMLButtonElement>('.cb-run-tool-share'));
+  expect(shareButtons.map((btn) => btn.textContent)).toEqual(['75%', '25%']);
+  const buildTip = document.getElementById(shareButtons[0]!.getAttribute('aria-describedby')!)?.textContent;
+  expect(buildTip).toContain('~6 tokens (call 0 / result 6) · 1x');
+  const readTip = document.getElementById(shareButtons[1]!.getAttribute('aria-describedby')!)?.textContent;
+  expect(readTip).toContain('~2 tokens (call 0 / result 2) · 2x');
+  expect(summary.textContent).not.toMatch(/Cache reuse|Context used|Token distribution|bbbb/);
+});
+
+it('renders the treemap for single-tool agy PTY runs using untruncated byte annotations', async () => {
+  await mount([{
+    ...running,
+    harness: 'agy',
+    usage: undefined,
+    rawFrames: [
+      {
+        frameSeq: 1,
+        rawJson: JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'read_file', args: { Path: 'src/app.ts' } }],
+        }),
+      },
+      {
+        frameSeq: 2,
+        rawJson: JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          content: 'preview',
+          untruncated_content_bytes: 4000,
+        }),
+      },
+    ],
+  }]);
+  const summary = container.querySelector('[data-runs-card="summary"]')!;
+  expect(summary.textContent).toContain('Tool call tokens (estimated)');
+  expect(summary.querySelector('figure [aria-hidden="true"]')?.childElementCount).toBeGreaterThan(0);
+  const shareBtn = summary.querySelector<HTMLButtonElement>('.cb-run-tool-share')!;
+  expect(shareBtn.textContent).toBe('100%');
+  const tip = document.getElementById(shareBtn.getAttribute('aria-describedby')!)?.textContent;
+  expect(tip).toContain('~1,003 tokens');
 });
 
 it('does not interpret tool arguments or incomplete frame pages as output', async () => {

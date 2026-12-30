@@ -172,7 +172,17 @@ export function CarbonTreemapImpl({ data, height = '132px' }: CarbonTreemapProps
   const chartTheme = useCarbonChartTheme();
   const ref = useRef<RawTreemapChart>(null);
   useChartResize(ref);
-  const leaves = useMemo(() => data.map((d) => ({ ...d, showLabel: true })), [data]);
+  const groups = useMemo(() => data.map((d) => ({
+    name: d.group ?? d.name,
+    children: [{
+      name: d.name,
+      label: d.label ?? d.name,
+      value: d.value,
+      detail: d.detail,
+      showLabel: true,
+    }],
+  })), [data]);
+  const byGroup = useMemo(() => new Map(data.map((d) => [d.group ?? d.name, d])), [data]);
   const options = useMemo<TreemapChartOptions>(() => ({
     theme: chartTheme,
     height,
@@ -180,9 +190,19 @@ export function CarbonTreemapImpl({ data, height = '132px' }: CarbonTreemapProps
     animations: false,
     toolbar: { enabled: false },
     legend: { enabled: false },
-    tooltip: { enabled: false },
-  }), [chartTheme, height]);
-  return <TreemapChart ref={ref} data={leaves} options={options} />;
+    tooltip: {
+      enabled: true,
+      customHTML: (items, fallback) => {
+        const first = Array.isArray(items) ? (items[0] as { label?: unknown } | undefined) : undefined;
+        const entry = typeof first?.label === 'string' ? byGroup.get(first.label) : undefined;
+        if (!entry) return fallback;
+        const label = document.createElement('span');
+        label.textContent = [entry.label ?? entry.name, entry.detail].filter(Boolean).join(' · ');
+        return label.innerHTML;
+      },
+    },
+  }), [byGroup, chartTheme, height]);
+  return <TreemapChart ref={ref} data={groups} options={options} />;
 }
 
 export function CarbonSimpleBarChartImpl({
