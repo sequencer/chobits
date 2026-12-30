@@ -274,7 +274,6 @@
   .cb-wb-row-between > span { @include type.type-style('label-01'); color: var(--cds-text-secondary); flex: none; }
   .cb-turn-note { @include type.type-style('label-01'); padding-inline-start: $spacing-06; }
 }
-.cb-run-steer { @include col($spacing-02); }
 
 // Execution summary
 .cb-run-duration, .cb-run-share, .cb-run-breakdown, .cb-run-details {

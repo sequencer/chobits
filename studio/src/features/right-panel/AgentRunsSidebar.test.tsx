@@ -48,7 +48,6 @@ afterEach(async () => {
 });
 
 const picker = () => container.querySelector<HTMLButtonElement>('[role="combobox"]')!;
-const steer = () => container.querySelector<HTMLInputElement>('[id^="agent-run-steer-"]');
 const buttons = () => Array.from(container.querySelectorAll<HTMLButtonElement>('.cb-wb-actions-stretch button'));
 const click = (el: HTMLElement) => act(async () => el.click());
 const input = (el: HTMLInputElement, value: string) => act(async () => {
@@ -56,7 +55,7 @@ const input = (el: HTMLInputElement, value: string) => act(async () => {
   el.dispatchEvent(new Event('input', { bubbles: true }));
 });
 
-it('keeps reconciliation and steering drafts scoped to their run', async () => {
+it('keeps reconciliation drafts and cancel confirmation scoped to their run', async () => {
   const reconciling = runs.slice(0, 2).map((run) => ({
     ...run, status: 'running' as const, deliveryStage: 'reconciling' as const,
   }));
@@ -64,15 +63,16 @@ it('keeps reconciliation and steering drafts scoped to their run', async () => {
   const note = () => container.querySelector<HTMLInputElement>('[id^="agent-run-reconcile-note-"]')!;
   const other = reconciling[0]!;
   await input(note(), 'First run');
-  await input(steer()!, 'Draft');
+  await click(buttons()[0]!);
   expect(note().value).toBe('First run');
+  expect(buttons().map((b) => b.textContent)).toEqual(['Confirm cancellation']);
   await click(picker());
   const options = Array.from(container.querySelectorAll<HTMLElement>('[role="option"]'));
   expect(options.map((option) => option.querySelector('.cb-run-status')?.textContent)).toEqual(['running', 'running']);
   await click(options.find((option) => option.textContent?.includes('#' + other.triggeredBySeq))!);
   expect(note().id).toBe('agent-run-reconcile-note-' + other.runId);
   expect(note().value).toBe('');
-  expect(steer()?.value).toBe('');
+  expect(buttons().map((b) => b.textContent)).toEqual(['Cancel']);
 });
 
 it('shows the selected identity once, with one percentage-based summary below the live turn', async () => {
@@ -91,12 +91,14 @@ it('shows the selected identity once, with one percentage-based summary below th
   expect(cards[1]!.textContent).toContain('Checking @alice');
   expect(cards[1]!.textContent).not.toContain('~abcdef');
   expect(cards[1]!.textContent).toContain('read file');
-  expect(cards[1]!.contains(steer())).toBe(true);
+  expect(container.querySelector('[id^="agent-run-steer-"]')).toBeNull();
+  expect(buttons().map((b) => b.textContent)).toEqual(['Cancel']);
+  expect(cards[1]!.contains(buttons()[0]!)).toBe(true);
   const steps = cards[1]!.querySelector('ol')!;
   expect(steps.getAttribute('aria-label')).toBe('Steps');
   expect(steps.tabIndex).toBe(0);
   expect(steps.contains(cards[1]!.querySelector('.cb-turn-note'))).toBe(false);
-  expect(steps.contains(steer())).toBe(false);
+  expect(steps.contains(buttons()[0]!)).toBe(false);
   const summary = cards[2]!;
   expect(summary.querySelector('.cb-wb-card-head')?.textContent).toBe('Execution Summary');
   expect(summary.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('60');
@@ -153,30 +155,31 @@ it('jumps to the selected turn’s trigger and output from the turn header', asy
   expect(container.querySelector('output')?.textContent).toBe('9');
 });
 
-it('requires a second click to cancel and preserves the draft on dismissal', async () => {
+it('requires a second click to cancel and dismisses on outside click or Escape', async () => {
   await mount([running]);
-  await input(steer()!, 'Keep this draft');
-  await click(buttons()[1]!);
+  expect(container.querySelector('[id^="agent-run-steer-"]')).toBeNull();
+  expect(buttons().map((b) => b.textContent)).toEqual(['Cancel']);
+  await click(buttons()[0]!);
   expect(buttons().map((b) => b.textContent)).toEqual(['Confirm cancellation']);
   await click(document.body);
-  expect(buttons().map((b) => b.textContent)).toEqual(['Steer', 'Cancel']);
-  expect(steer()?.value).toBe('Keep this draft');
-  await click(buttons()[1]!);
+  expect(buttons().map((b) => b.textContent)).toEqual(['Cancel']);
+  await click(buttons()[0]!);
+  expect(buttons().map((b) => b.textContent)).toEqual(['Confirm cancellation']);
   await act(async () => { buttons()[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
-  expect(buttons()).toHaveLength(2);
-  await click(buttons()[1]!);
+  expect(buttons().map((b) => b.textContent)).toEqual(['Cancel']);
+  await click(buttons()[0]!);
   await click(buttons()[0]!);
   expect(picker().textContent).toContain('cancelled');
-  expect(steer()).toBeNull();
+  expect(buttons()).toHaveLength(0);
 });
 
-it('shows the reported error without raw frames or steering for a failed turn', async () => {
+it('shows the reported error without raw frames or cancel controls for a failed turn', async () => {
   await mount([{
     ...running, status: 'failed', events: [], lastFrameSeq: 2,
     summary: JSON.stringify({ error: { message: 'Worker disconnected' } }),
   }]);
   expect(container.querySelector('.cb-turn-activity')?.textContent).toBe('Worker disconnected');
-  expect(steer()).toBeNull();
+  expect(buttons()).toHaveLength(0);
   expect(container.textContent).not.toContain('DevTools');
   expect(container.querySelector('[data-runs-card="usage"]')).toBeNull();
 });

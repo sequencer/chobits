@@ -5,7 +5,7 @@ import {
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Activity, Checkmark, Copy, Locked, Send, Stop, Time,
+  Activity, Checkmark, Copy, Locked, Stop, Time,
 } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { matchesThreadIdentity } from '../../types/models';
@@ -141,12 +141,11 @@ function RunPicker({ thread, selectedRun }: AgentRunsSidebarProps & { selectedRu
   );
 }
 
-function SteerControls({ threadId, runId, onActionError }: {
+function CancelRunControl({ threadId, runId, onActionError }: {
   threadId: string; runId: string; onActionError: (error: string | null) => void;
 }) {
   const actions = useStudioActions();
   const tt = useSliceT(THREAD_MESSAGES);
-  const [draft, setDraft] = useState('');
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
@@ -164,20 +163,6 @@ function SteerControls({ threadId, runId, onActionError }: {
     };
   }, [confirming]);
 
-  async function steer() {
-    const instruction = draft.trim();
-    if (confirming || !instruction || busy) return;
-    setBusy(true);
-    onActionError(null);
-    try {
-      const res = await actions.steerAgentRun(threadId, runId, instruction);
-      if (res.error) onActionError(res.error);
-      else setDraft('');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function cancelRun() {
     if (busy) return;
     setBusy(true);
@@ -191,48 +176,27 @@ function SteerControls({ threadId, runId, onActionError }: {
   }
 
   return (
-    <Layer withBackground>
-      <div className="cb-run-steer">
-        <TextInput
-          id={`agent-run-steer-${runId}`}
-          size="sm"
-          hideLabel
-          labelText={tt('steerTitle')}
-          placeholder={tt('steerPlaceholder')}
-          disabled={busy}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void steer();
-            }
-          }}
-        />
-        <div className="cb-wb-actions-stretch">
-          {!confirming && <Button kind="primary" size="sm" renderIcon={Send} disabled={busy || !draft.trim()} onClick={() => void steer()}>{tt('steerSubmit')}</Button>}
-          <Button
-            ref={cancelButton}
-            kind={confirming ? 'danger' : 'danger--tertiary'}
-            size="sm"
-            renderIcon={Stop}
-            disabled={busy}
-            onBlur={() => setConfirming(false)}
-            onKeyDown={(e) => { if (e.key === 'Escape') setConfirming(false); }}
-            onClick={() => {
-              if (confirming) {
-                setConfirming(false);
-                void cancelRun();
-              } else {
-                setConfirming(true);
-              }
-            }}
-          >
-            {tt(confirming ? 'confirmCancelRun' : 'cancelRun')}
-          </Button>
-        </div>
-      </div>
-    </Layer>
+    <div className="cb-wb-actions-stretch">
+      <Button
+        ref={cancelButton}
+        kind={confirming ? 'danger' : 'danger--tertiary'}
+        size="sm"
+        renderIcon={Stop}
+        disabled={busy}
+        onBlur={() => setConfirming(false)}
+        onKeyDown={(e) => { if (e.key === 'Escape') setConfirming(false); }}
+        onClick={() => {
+          if (confirming) {
+            setConfirming(false);
+            void cancelRun();
+          } else {
+            setConfirming(true);
+          }
+        }}
+      >
+        {tt(confirming ? 'confirmCancelRun' : 'cancelRun')}
+      </Button>
+    </div>
   );
 }
 
@@ -557,7 +521,7 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
                 </div>
               </div>
             )}
-            <SteerControls threadId={thread.id} runId={selectedRun.runId} onActionError={onActionError} />
+            <CancelRunControl threadId={thread.id} runId={selectedRun.runId} onActionError={onActionError} />
           </>
         )}
       </SectionCard>

@@ -103,7 +103,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       '跨站点或跨归属算力调用自动生成带内容哈希绑定的门禁拦截卡；支持按团队共享、跨站点托管（share_control）与三步向导式安全连接（OAuth 设备码 / API Token）。',
     pillar3Title: '3. 代码、运行状态与开发者工具',
     pillar3Body:
-      '在右侧工作台查看文件与 Git 差异、跟踪执行步骤、引导或中止当前轮次，也可以在开发者工具中分析运行情况。',
+      '在右侧工作台查看文件与 Git 差异、跟踪执行步骤、中止当前轮次，也可以在开发者工具中分析运行情况。',
 
     scenariosHeading: '七大交互体验场景（点击即可跳转实操）',
     scenariosSubheading: '在底部控制浮层中可随时切换前/后导览步骤、切换人员身份视角或一键重置沙盒。',
@@ -142,11 +142,11 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         id: 'live-runs',
         badge: '智能体活动',
         badgeType: 'teal',
-        title: '3. 跟踪和引导智能体运行',
+        title: '3. 跟踪智能体运行',
         summary:
-          '查看当前轮次的执行步骤、用量和耗时。运行期间可以随时发送引导指令。',
+          '查看当前轮次的执行步骤、用量和耗时，需要时可以随时中止运行。',
         tryHint:
-          '点击控制栏的播放按钮模拟运行。在右侧「当前轮次」中发送引导指令，或点击「触发消息」跳转到对应帖子。',
+          '点击控制栏的播放按钮模拟运行。在右侧「当前轮次」中跟踪执行步骤、中止运行，或点击「触发消息」跳转到对应帖子。',
       },
       {
         id: 'monaco-diff',
@@ -225,7 +225,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       'Cross-site or cross-owner resource calls pause on hash-bound Execution Gate holds until approved; delegate CLI quota slots across teams or peers via guided OAuth / API token connection.',
     pillar3Title: '3. Unified Code, Telemetry & Protocol Workbench',
     pillar3Body:
-      'Inspect files and Git diffs in Monaco, follow live steps, steer or cancel an active turn, and profile runs in DevTools.',
+      'Inspect files and Git diffs in Monaco, follow live steps, cancel an active turn, and profile runs in DevTools.',
 
     scenariosHeading: '7 Guided Feature Walkthroughs (Click to Jump & Try)',
     scenariosSubheading:
@@ -265,11 +265,11 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         id: 'live-runs',
         badge: 'Agent activity',
         badgeType: 'teal',
-        title: '3. Monitor and steer an agent run',
+        title: '3. Monitor an agent run',
         summary:
-          'Follow the current turn, check reported usage and timing, and send guidance while the agent works.',
+          'Follow the current turn, check reported usage and timing, and cancel the run if needed.',
         tryHint:
-          'Click Play in the dock to simulate a run. In Current turn, send guidance or click Trigger to jump to the post that started the run.',
+          'Click Play in the dock to simulate a run. In Current turn, follow live steps, cancel the run, or click Trigger to jump to the post that started the run.',
       },
       {
         id: 'monaco-diff',
