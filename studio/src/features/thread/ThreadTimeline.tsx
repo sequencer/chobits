@@ -258,9 +258,12 @@ const RunActivityItem = memo(function RunActivityItem({
     );
   }
 
-  const metaText = activity.toolCount > 0
+  const batchedLabel = (run.coalescedPostSeqs?.length ?? 0) > 1
+    ? ` (${t('runBatchedTriggers', { seqs: run.coalescedPostSeqs!.map((s) => `#${s}`).join(', ') })})`
+    : '';
+  const metaText = (activity.toolCount > 0
     ? t('runToolsMeta', { seq: run.triggeredBySeq, tools: activity.toolCount, duration: run.duration })
-    : t('runInlineMeta', { seq: run.triggeredBySeq, events: activity.steps.length, duration: run.duration });
+    : t('runInlineMeta', { seq: run.triggeredBySeq, events: activity.steps.length, duration: run.duration })) + batchedLabel;
   return (
     <Layer>
       <Tile className="cb-run-tile" data-devtools-run-id={run.runId}>

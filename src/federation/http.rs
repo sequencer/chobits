@@ -1068,12 +1068,13 @@ async fn agent_submit_reply(
         user_id: None,
     };
     let (local_id, _) = engine.resolve_thread_ref(&ctx.thread.uri(None)).await?;
+    let wake_id_str = ctx.wake_id.hyphenated().to_string();
     let mut res = engine
         .submit_studio_post_idempotent(
             &actor,
             &local_id,
             req,
-            Some(&ctx.wake_id.hyphenated().to_string()),
+            Some(&wake_id_str),
             ctx.hop_depth + 1,
             ikey.as_deref(),
         )
@@ -1083,6 +1084,9 @@ async fn agent_submit_reply(
     {
         obj.entry("post_seq").or_insert(seq);
     }
+    engine
+        .publish_run_produced_posts_sse(&ctx.thread, &local_id, &wake_id_str)
+        .await;
     Ok(Json(res))
 }
 

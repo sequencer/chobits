@@ -312,3 +312,20 @@ it('renders current turn events oldest-first and keeps scrolled to the newest me
   ]);
   expect(list.scrollTop).toBe(560);
 });
+
+it('renders output links for every reply published by a run', async () => {
+  await mount([{
+    ...runs[0]!,
+    turnId: 'turn',
+    attemptId: 'attempt',
+    triggeredBySeq: 5,
+    status: 'completed',
+    producedPostSeq: 8,
+    producedPostSeqs: [6, 8, 9],
+  }]);
+  const turn = container.querySelector('[data-runs-card="turn"]')!;
+  const links = Array.from(turn.querySelectorAll<HTMLButtonElement>('.cb-wb-card-head button'));
+  expect(links.map((b) => b.textContent)).toEqual(['Trigger #5', 'Output #6', 'Output #8', 'Output #9']);
+  await click(links[3]!);
+  expect(container.querySelector('output')?.textContent).toBe('9');
+});

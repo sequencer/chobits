@@ -172,7 +172,8 @@ export interface ThreadRunItem {
   turnStatus?: string; attemptStatus?: string; workerId?: string; harness?: string; sessionId?: string;
   lastCheckpointSeq?: number; startedAt: string; claimedAt?: string; finishedAt?: string;
   leaseExpiresAt?: string; cancelRequestedAt?: string; duration: string; summary: string; streamPreview?: string;
-  events: RunToolEvent[]; lastActivitySeq?: number; producedPostSeq?: number; lastFrameSeq?: number; rawFrames?: ThreadRunFrame[];
+  events: RunToolEvent[]; lastActivitySeq?: number; producedPostSeq?: number; producedPostSeqs?: number[];
+  coalescedPostSeqs?: number[]; lastFrameSeq?: number; rawFrames?: ThreadRunFrame[];
   usage?: RunUsageMetrics;
   failureInfo?: { code?: string; willRetry?: boolean; providerTurnId?: string };
 }
