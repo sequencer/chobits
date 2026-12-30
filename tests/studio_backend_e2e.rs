@@ -1960,6 +1960,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
             &alice,
             CreateThreadReq {
                 title: "Summary Cursor Check".into(),
+                auto_title: true,
                 body: Some("Initial context".into()),
                 ..Default::default()
             },
@@ -2016,16 +2017,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
         .unwrap();
     complete_turn(&worker_client, &c1, "sid-sum-1", "[NO_REPLY]", "[NO_REPLY]").await;
 
-    // Assign summaryAgent and add unseen post #3 without mentioning @coder.
-    http.put(format!("{url}/fed/v1/threads/{thread_id}/summary-agent"))
-        .header("x-auth-issuer", "idp")
-        .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "summaryAgent": coder_addr }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    // Leave the agent unpinned and add unseen post #3.
     engine
         .submit_studio_post(
             &alice,
@@ -2074,16 +2066,47 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
         c_sum.input_snapshot.payload.metadata["wake_mode"],
         "summary_refresh"
     );
+    assert!(c_sum.input_snapshot.payload.text.contains("# <title>"));
+    assert!(c_sum.input_snapshot.thread_context.iter().any(|p| p.seq == 3));
+    engine
+        .submit_studio_post(
+            &alice,
+            &thread_id,
+            SubmitPostReq {
+                body: Some("New information while the refresh is running".into()),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
     complete_turn(
         &worker_client,
         &c_sum,
         "sid-sum-1",
-        "**Goal:** Updated summary",
+        "```markdown\n# Track unseen posts\n\n**Goal:** Updated summary\n```",
         "Summary updated",
     )
     .await;
 
-    // Mention @coder on post #4 -> unseen post #3 MUST still be delivered in thread_context!
+    let detail: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["summaryPostSeq"], 3);
+    assert_eq!(detail["title"], "Track unseen posts");
+    assert_eq!(detail["summary"], "**Goal:** Updated summary");
+
+    // Mention @coder on post #5 -> unseen posts #3 and #4 MUST still be delivered in thread_context!
     engine
         .submit_studio_post(
             &alice,
@@ -2108,7 +2131,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
         })
         .await
         .unwrap()
-        .expect("expected real turn for #4");
+        .expect("expected real turn for #5");
     assert_eq!(
         c_real
             .input_snapshot
@@ -2116,7 +2139,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
             .iter()
             .map(|p| p.seq)
             .collect::<Vec<_>>(),
-        vec![3],
+        vec![3, 4],
         "summary_refresh must NOT consume post #3 from main session cursor"
     );
 

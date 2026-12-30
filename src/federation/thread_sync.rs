@@ -18,7 +18,7 @@ use crate::federation::types::{
     PROTOCOL_VERSION, RevisionChange, RevisionEffect, SignedThreadReceipt, ThreadOpPayload,
     ThreadReceiptPayload, ThreadRef, ThreadRole, new_uuid_v4,
 };
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
@@ -4905,7 +4905,7 @@ impl FederationEngine {
                 let now = now_iso();
                 if let Some(title) = op.body.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                     sqlx::query(
-                        "UPDATE threads SET title = $4, updated_at = $5
+                        "UPDATE threads SET title = $4, auto_title = 0, updated_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
                     )
                     .bind(self.site_id())
@@ -5175,29 +5175,21 @@ impl FederationEngine {
                 if !role.can_talk() {
                     return Err(FedError::Forbidden("Talk role required to update summary".into()));
                 }
-                let new_summary = op.body.get("summary").and_then(Value::as_str).unwrap_or("").trim();
+                let raw_summary = op.body.get("summary").and_then(Value::as_str).unwrap_or("").trim();
                 let base_ts = op.body.get("base_summary_updated_at").and_then(Value::as_str);
                 let has_base = op.body.get("base_summary_updated_at").is_some();
                 let now = now_iso();
                 let actor_canon = actor.as_canonical();
-                let updated = if has_base {
-                    sqlx::query(
-                        "UPDATE threads SET summary = $4, summary_author = $7, summary_updated_at = $5,
-                             summary_revision = current_revision, summary_post_seq = current_seq, updated_at = $5
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                           AND (summary_updated_at IS $6 OR ($6 IS NULL AND summary_updated_at IS NULL))",
-                    )
-                    .bind(self.site_id())
-                    .bind(&op.thread.home_site)
-                    .bind(&op.thread.thread_id)
-                    .bind(new_summary)
-                    .bind(&now)
-                    .bind(base_ts)
-                    .bind(&actor_canon)
-                    .execute(&mut *tx)
-                    .await?
+                if has_base && matches!(Self::strip_outer_markdown_fence(raw_summary), "" | "NO_SUMMARY") {
+                    (None, json!({ "skipped": "empty_summary" }))
                 } else {
-                    sqlx::query(
+                let (updated, new_summary) = if has_base {
+                    self.apply_summary_refresh_tx(
+                        &mut *tx, &op.thread, op.body.get("wake_id").and_then(Value::as_str),
+                        &actor_canon, raw_summary, base_ts,
+                    ).await?
+                } else {
+                    let result = sqlx::query(
                         "UPDATE threads SET summary = $4, summary_author = $6, summary_updated_at = $5,
                              summary_revision = current_revision, summary_post_seq = current_seq, updated_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
@@ -5205,11 +5197,12 @@ impl FederationEngine {
                     .bind(self.site_id())
                     .bind(&op.thread.home_site)
                     .bind(&op.thread.thread_id)
-                    .bind(new_summary)
+                    .bind(raw_summary)
                     .bind(&now)
                     .bind(&actor_canon)
                     .execute(&mut *tx)
-                    .await?
+                    .await?;
+                    (result, raw_summary)
                 };
                 if updated.rows_affected() > 0 {
                     let meta_val = self
@@ -5230,6 +5223,7 @@ impl FederationEngine {
                     (Some(ch.revision), json!({ "summary": new_summary, "revision": ch.revision }))
                 } else {
                     (None, json!({ "skipped": "stale_summary_base" }))
+                }
                 }
             }
             "summary_agent" => {
@@ -5286,112 +5280,7 @@ impl FederationEngine {
                 if !role.can_talk() {
                     return Err(FedError::Forbidden("Talk role required".into()));
                 }
-                let trow = sqlx::query(
-                    "SELECT summary_agent, summary, summary_updated_at, current_revision, current_seq
-                     FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-                )
-                .bind(self.site_id())
-                .bind(&op.thread.home_site)
-                .bind(&op.thread.thread_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                let sa = trow
-                    .try_get::<Option<String>, _>("summary_agent")?
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| FedError::conflict("No summary_agent configured"))?;
-                let sa_addr = Address::from_str(&sa).map_err(|e| FedError::BadRequest(e.to_string()))?;
-                let target_mid: String = sqlx::query_scalar(
-                    "SELECT membership_id FROM thread_memberships
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                       AND LOWER(member_address) = LOWER($4) AND active = 1 LIMIT 1",
-                )
-                .bind(self.site_id())
-                .bind(&op.thread.home_site)
-                .bind(&op.thread.thread_id)
-                .bind(sa_addr.as_canonical())
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| FedError::conflict("Configured summary_agent is no longer active"))?;
-                let covered_rev: i64 = trow.try_get("current_revision")?;
-                let covered_seq: i64 = trow.try_get("current_seq")?;
-                let wid = new_uuid_v4().hyphenated().to_string();
-                let rid = new_uuid_v4().hyphenated().to_string();
-                let now_ms = dt_to_ms(Utc::now());
-                let now = now_iso();
-                let payload = json!({
-                    "covered_revision": covered_rev,
-                    "covered_seq": covered_seq,
-                    "base_summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
-                    "current_summary": trow.try_get::<String, _>("summary")?,
-                });
-                let exp_ms = dt_to_ms(Utc::now() + ChronoDuration::hours(1));
-                sqlx::query(
-                    "INSERT INTO thread_wakes (
-                        wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
-                        executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
-                        hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
-                        status, expires_at, created_at, updated_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 'summary_refresh', $9, 0, $10, '', '{}', 'waiting', $11, $12, $12)",
-                )
-                .bind(&wid)
-                .bind(self.site_id())
-                .bind(&op.thread.home_site)
-                .bind(&op.thread.thread_id)
-                .bind(&target_mid)
-                .bind(sa_addr.as_canonical())
-                .bind(&sa_addr.site)
-                .bind(covered_rev)
-                .bind(actor.as_canonical())
-                .bind(to_json(&payload)?)
-                .bind(exp_ms)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(
-                    "INSERT INTO thread_runs (
-                        id, run_id, site_id, home_site, thread_id, wake_id, membership_id,
-                        kind, agent, executing_site, hop_depth, status, started_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'summary_refresh', $8, $9, 0, 'waiting', $10)",
-                )
-                .bind(&rid)
-                .bind(&rid)
-                .bind(self.site_id())
-                .bind(&op.thread.home_site)
-                .bind(&op.thread.thread_id)
-                .bind(&wid)
-                .bind(&target_mid)
-                .bind(sa_addr.as_canonical())
-                .bind(&sa_addr.site)
-                .bind(&now)
-                .execute(&mut *tx)
-                .await?;
-                if sa_addr.site != self.site_id() {
-                    let wake_op = ThreadOpPayload {
-                        version: PROTOCOL_VERSION,
-                        operation_id: new_uuid_v4(),
-                        origin_site: self.site_id().to_owned(),
-                        destination_site: sa_addr.site.clone(),
-                        thread: op.thread.clone(),
-                        actor: None,
-                        membership_id: None,
-                        kind: "wake".into(),
-                        issued_at: Utc::now(),
-                        body: json!({
-                            "wake_id": wid,
-                            "target_membership_id": target_mid,
-                            "target_address": sa_addr.as_canonical(),
-                            "trigger_post_seq": null,
-                            "min_revision": covered_rev,
-                            "wake_mode": "summary_refresh",
-                            "requester_address": actor.as_canonical(),
-                            "hop_depth": 0,
-                            "expires_at": exp_ms,
-                            "payload": payload,
-                        }),
-                    };
-                    self.enqueue_peer_op_tx(&mut *tx, "/threads/wake", wake_op).await?;
-                }
-                (None, json!({ "wakeId": wid, "runId": rid, "status": "waiting" }))
+                (None, self.queue_summary_refresh_tx(&mut *tx, &op.thread, actor).await?)
             }
             "reserve_agent" => {
                 if !role.can_talk() {

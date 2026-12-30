@@ -940,7 +940,19 @@ the CLI error code. Include only alternatives visible to this requester.
 A thread summary records its committed author (`summary_author`, exposed as
 `summaryAuthor` in Studio JSON and replicated in thread metadata), body, and
 covered revision. A human may edit it or request a refresh by a designated
-active participant agent. A late refresh cannot overwrite a newer edit.
+active participant agent. Without a pin, the home selects the first active
+agent in post sequence and mention order using the latest edits. If none is
+available, the requester must mention an agent or assign one. Local and
+federated requests create a tracked `summary_refresh` run through the usual
+execution gate. A late refresh cannot overwrite a newer edit.
+
+Studio sends `autoTitle: true` with a prompt-derived placeholder at creation.
+Only the home can replace it, using a matching refresh result. A rename or
+successful title generation ends eligibility. Existing titles stay intact.
+For conformance, refresh an unpinned thread after two agents reply in reverse
+order. Verify selection by mention order, separate title and summary fields,
+and unchanged session cursor. Repeat with a pinned agent and a manual rename
+while the refresh is running.
 Workspace links inside a summary derive authorship from `summary_author` and
 remain inert when `summary_author` is null or unknown. Summary, Fuse draft, and
 other ephemeral operations never advance ordinary context cursors or post

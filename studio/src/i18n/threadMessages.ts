@@ -18,7 +18,7 @@ export const THREAD_MESSAGES = definePairs({
   summaryRefreshing: ["正在刷新摘要…", "Refreshing summary…"],
   summaryWaitingForEvent: ["等待智能体报告进度…", "Waiting for the agent to report progress…"],
   summaryChangeAgentTitle: ["切换摘要智能体", "Change summary agent"],
-  summaryAutoFollowOption: ["自动跟随活跃会话", "Auto (active session)"], summaryAutoAgentPill: ["自动 · {agent}", "Auto · {agent}"],
+  summaryAutoFollowOption: ["自动选择最先提及的智能体", "Auto (first mentioned agent)"], summaryAutoAgentPill: ["自动 · {agent}", "Auto · {agent}"],
   summaryAutoIdlePill: ["自动", "Auto"], summaryPickerAria: ["选择话题摘要智能体", "Select thread summary agent"],
   summaryRefresh: ["刷新摘要", "Refresh summary"], summaryEditing: ["编辑中", "Editing"], summaryEdit: ["编辑摘要", "Edit summary"],
   summaryPlaceholder: ["编写置顶摘要、已定决策、待解问题，以及为新加入的人类成员与模型准备的 @提及...", "Write pinned summary, decisions, open questions, and @mentions for newly invited humans & models..."],

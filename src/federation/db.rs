@@ -412,6 +412,18 @@ impl FedDb {
                 .context("Installing secret lifecycle audit")?;
         }
 
+        // Only new threads with a provisional title opt into automatic replacement.
+        let has_auto_title: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'auto_title')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_auto_title {
+            sqlx::query("ALTER TABLE threads ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
+        }
+
         // `threads.summary_author`: record committed summary authorship for workspace link resolution.
         let threads_has_summary_author: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'summary_author')",

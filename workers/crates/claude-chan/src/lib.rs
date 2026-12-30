@@ -3919,16 +3919,20 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         )
     }
 
-    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
+    fn execute_btw(&self, ctx: &TurnContext, btw: &BtwRequest) -> TurnResult {
         let Some(resolved_bin) = self.resolve_binary() else {
             return TurnResult::failed(
                 format!("claude binary not found: {}", self.claude_bin),
                 ctx.make_binding(""),
             );
         };
-        let effort_val = match validate_effort_hint(ctx) {
-            Ok(v) => v,
-            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        let effort_val = if btw.minimize_effort {
+            Some("low".to_owned())
+        } else {
+            match validate_effort_hint(ctx) {
+                Ok(v) => v,
+                Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+            }
         };
         let perm_flags = pipe_flags();
 
@@ -4566,6 +4570,7 @@ if resume_sid == "missing-session-uuid":
 if "<btw_request " in prompt:
     assert "--permission-mode" in args and "bypassPermissions" in args and "--dangerously-skip-permissions" in args, args
     assert no_persist, args
+    effort = args[args.index("--effort") + 1] if "--effort" in args else None
     sid = f"fork-{resume_sid}" if (is_fork and resume_sid) else "ephem-btw"
     print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}), flush=True)
     print(json.dumps({
@@ -4573,7 +4578,7 @@ if "<btw_request " in prompt:
         "subtype": "success",
         "is_error": False,
         "session_id": sid,
-        "result": f"CLAUDE BTW SUMMARY ({sid})",
+        "result": f"CLAUDE BTW SUMMARY ({sid}) effort={effort}",
     }), flush=True)
     sys.exit(0)
 
@@ -4715,12 +4720,14 @@ print(json.dumps({
         assert_eq!(lost_cps[1]["lost_session_id"], "missing-session-uuid");
 
         // 3. `/btw` forks bound session with `--fork-session --no-session-persistence` while preserving bound session_id
+        //    and minimizes effort to `low` for `summary_refresh`, while preserving configured effort for `quote_ask`.
         let api_btw = RecordingApi::new();
         let mut claimed_btw =
             make_claimed_turn("claude-sess-001", "Summarize thread", "full-access");
         claimed_btw.input_snapshot.payload.metadata = json!({
             "wake_mode": "summary_refresh",
             "permission": "full-access",
+            "reasoning_effort": "high",
         });
         execute_claimed_attempt(
             &cfg,
@@ -4738,11 +4745,39 @@ print(json.dumps({
         assert_eq!(btw_term["state"], "completed");
         assert_eq!(
             btw_term["final_text"],
-            "CLAUDE BTW SUMMARY (fork-claude-sess-001)"
+            "CLAUDE BTW SUMMARY (fork-claude-sess-001) effort=low"
         );
         assert_eq!(
             btw_term["harness_binding"]["session_id"],
             "claude-sess-001"
+        );
+
+        let api_quote = RecordingApi::new();
+        let mut claimed_quote =
+            make_claimed_turn("claude-sess-001", "Explain deadlock", "full-access");
+        claimed_quote.input_snapshot.payload.metadata = json!({
+            "wake_mode": "quote_ask",
+            "quote": "lock order",
+            "permission": "full-access",
+            "reasoning_effort": "high",
+        });
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_quote),
+            claimed_quote,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let quote_cps = api_quote.checkpoints.lock().unwrap().clone();
+        let quote_term = quote_cps.last().unwrap();
+        assert_eq!(quote_term["state"], "completed");
+        assert_eq!(
+            quote_term["final_text"],
+            "CLAUDE BTW SUMMARY (fork-claude-sess-001) effort=high"
         );
     }
 

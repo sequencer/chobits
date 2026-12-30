@@ -85,12 +85,12 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
       : summaryRun?.summary || t('summaryWaitingForEvent'));
 
   useEffect(() => {
-    if (!canTalk || isEditing || isRefreshing || refreshAnchorSeq === null) return;
+    if (!canTalk || isEditing || isRefreshing || !summaryAddr || refreshAnchorSeq === null) return;
     const triggerKey = `${thread.id}:${refreshAnchorSeq}`;
     if (lastAutoKeyRef.current === triggerKey) return;
     const timer = window.setTimeout(() => { lastAutoKeyRef.current = triggerKey; void actions.refreshThreadSummary(thread.id); }, AUTO_SUMMARY_SETTLE_MS);
     return () => window.clearTimeout(timer);
-  }, [actions, canTalk, isEditing, isRefreshing, refreshAnchorSeq, thread.id]);
+  }, [actions, canTalk, isEditing, isRefreshing, refreshAnchorSeq, summaryAddr, thread.id]);
 
   useEffect(() => {
     if (!pickerOpen) return;

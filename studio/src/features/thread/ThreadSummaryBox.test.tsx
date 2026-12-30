@@ -185,7 +185,7 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
     expect(completed.querySelector('.cb-summary-progress')).toBeNull();
   });
 
-  it('resolves the latest speaking local active agent and waits for running turns / holds to settle', () => {
+  it('resolves the first mentioned active agent and waits for running turns / holds to settle', () => {
     const base = INITIAL_THREADS[0]!;
     const resolved = resolveEffectiveSummaryAgent(
       { ...base, summaryAgent: null },

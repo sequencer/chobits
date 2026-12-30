@@ -2286,7 +2286,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
         }
     }
 
-    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
+    fn execute_btw(&self, ctx: &TurnContext, btw: &BtwRequest) -> TurnResult {
         if self.resolve_binary().is_none() {
             return TurnResult::failed(
                 format!("omp binary not found: {}", self.omp_bin),
@@ -2301,7 +2301,11 @@ impl HarnessAdapter for OmpWorkerAdapter {
         };
         let working_dir = ctx.working_dir.clone();
         let model_hint = ctx.model_hint();
-        let effort_hint = ctx.reasoning_effort_hint();
+        let effort_hint = if btw.minimize_effort {
+            Some("low".to_owned())
+        } else {
+            ctx.reasoning_effort_hint()
+        };
         let btw_prompt = ctx.build_btw_prompt();
 
         let aborted_event = Arc::new(AtomicBool::new(false));
@@ -3625,7 +3629,7 @@ for raw in sys.stdin:
                 "a-btw-native",
                 "main-omp-1",
                 "full-access",
-                json!({"wake_mode": "summary_refresh"}),
+                json!({"wake_mode": "summary_refresh", "reasoning_effort": "high"}),
                 "",
             ),
             adapter_native,
@@ -3646,6 +3650,8 @@ for raw in sys.stdin:
         let btw_ev = evs1.iter().find(|e| e["cmd"] == "btw").unwrap();
         let btw_args = btw_ev["args"].as_array().unwrap();
         assert!(!btw_args.iter().any(|a| a == "--tools"));
+        let thinking_pos = btw_args.iter().position(|a| a == "--thinking").unwrap();
+        assert_eq!(btw_args[thinking_pos + 1], "low");
 
         // 1b. Real Oh My Pi v19.8+ `btw_record` (`running` -> `btw_delta` -> `complete`) lifecycle.
         api.clear();
@@ -3697,7 +3703,7 @@ for raw in sys.stdin:
                 "a-btw-fork",
                 "main-omp-1",
                 "",
-                json!({"wake_mode": "quote_ask", "quote": "quoted text"}),
+                json!({"wake_mode": "quote_ask", "quote": "quoted text", "reasoning_effort": "high"}),
                 "explain",
             ),
             adapter_fork,
@@ -3712,6 +3718,11 @@ for raw in sys.stdin:
         assert_eq!(term2["state"], "completed");
         assert_eq!(term2["harness_binding"]["session_id"], "main-omp-1");
         assert!(!fork_path.exists());
+        let evs2 = read_log(&log_path);
+        let fork_prompt_ev = evs2.iter().find(|e| e["cmd"] == "prompt").unwrap();
+        let fork_args = fork_prompt_ev["args"].as_array().unwrap();
+        let fork_thinking_pos = fork_args.iter().position(|a| a == "--thinking").unwrap();
+        assert_eq!(fork_args[fork_thinking_pos + 1], "high");
 
         // 3. Missing session on /btw falls back to --no-session (never session_lost).
         api.clear();
@@ -3729,7 +3740,7 @@ for raw in sys.stdin:
                 "a-btw-nosess",
                 "main-omp-gone",
                 "",
-                json!({"wake_mode": "next_prompt"}),
+                json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
                 "",
             ),
             adapter_nosess,
@@ -3744,11 +3755,17 @@ for raw in sys.stdin:
         assert_eq!(term3["state"], "completed");
         assert_eq!(term3["harness_binding"]["session_id"], "main-omp-gone");
         let evs3 = read_log(&log_path);
-        assert!(evs3.iter().any(|e| {
-            e["args"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x == "--no-session"))
-        }));
+        let nosess_ev = evs3
+            .iter()
+            .find(|e| {
+                e["args"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == "--no-session"))
+            })
+            .unwrap();
+        let nosess_args = nosess_ev["args"].as_array().unwrap();
+        let nosess_thinking_pos = nosess_args.iter().position(|a| a == "--thinking").unwrap();
+        assert_eq!(nosess_args[nosess_thinking_pos + 1], "low");
 
         pool.close();
     }

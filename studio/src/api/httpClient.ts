@@ -525,6 +525,7 @@ export const apiDeleteWikiPage = (projectId: string, slug: string) =>
 
 // Threads, Posts, Agents & Runs
 export const apiCreateThread = async (input: {
+  autoTitle?: boolean;
   repositories?: ThreadRepositoryInput[];
   title: string;
   prompt: string;
@@ -538,6 +539,7 @@ export const apiCreateThread = async (input: {
   const { attachments } = toWireAttachments(input.attachments);
   const body = {
     title: input.title,
+    ...(input.autoTitle ? { autoTitle: true } : {}),
     prompt: input.prompt,
     ...(input.repositories?.length ? { repositories: input.repositories } : {}),
     projectId: input.projectId,

@@ -395,6 +395,12 @@ attachment in the draft until the author changes it. See the
 | Agreement | What conclusion did a human approve for these replies? | Show it in place of the selected sources by default. |
 | Thread summary | Where does the issue stand overall? | Show its coverage and allow regeneration. It can become stale. |
 
+When a turn settles, Studio requests a summary of uncovered posts. The first
+mentioned agent still active in the thread handles it unless an administrator
+has selected another agent. For example, if a post mentions Alice, then two
+agents, the first agent handles the summary even if the second replies first.
+The same request can replace a provisional title once. A manual title wins.
+
 A human selects a reply chain, reviews a draft, and commits an agreement.
 The agreement identifies its reviewer, source posts, decisions, outstanding
 questions, and relevant artifacts. An unresolved disagreement must remain

@@ -107,17 +107,16 @@ describe('cached thread activity', () => {
     expect(computeSummaryRefreshAnchor({ ...t, summaryPostSeq: 1 }, INITIAL_IDENTITIES)).toBe(4);
   });
 
-  it('picks the latest active local author ahead of runs and participants, respecting a pin', () => {
-    const t = thread([post(1, agent), post(2, other), post(3, agent), run('completed')]);
+  it('uses the first active agent mention in post order unless pinned', () => {
+    const t = {
+      ...thread([{ ...post(2), mentions: [other] }, { ...post(1), mentions: [bob, agent, other] }, run('completed')]),
+      participants: [other, agent].map((address) => ({ address, subscribed: true })),
+    };
     expect(resolveEffectiveSummaryAgent(t, INITIAL_IDENTITIES).address).toBe(agent);
     const archived = INITIAL_IDENTITIES.map((id) => id.address === agent ? { ...id, archived: true } : id);
     expect(resolveEffectiveSummaryAgent(t, archived).address).toBe(other);
     expect(resolveEffectiveSummaryAgent({ ...t, summaryAgent: other }, INITIAL_IDENTITIES).address).toBe(other);
-    expect(resolveEffectiveSummaryAgent(thread([post(1), run('completed')]), INITIAL_IDENTITIES).address).toBe(other);
-    expect(resolveEffectiveSummaryAgent({
-      ...thread([post(1), run('completed', 'summary_refresh')]),
-      participants: [{ address: agent, subscribed: true }],
-    }, INITIAL_IDENTITIES).address).toBe(agent);
+    expect(resolveEffectiveSummaryAgent(thread([post(1), run('completed')]), INITIAL_IDENTITIES).address).toBeNull();
   });
 });
 
