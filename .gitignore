@@ -1,8 +1,42 @@
+# Rust build output
 /target/
 /workers/target/
+/result
+/result-*
+
+# Local runtime state (state dir, credentials, preview/session caches)
 /.chobits/
 /.wrangler/
 /.tmp
-/result
+
+# Node / frontend tooling (studio/.gitignore covers studio-local artifacts)
+/node_modules/
+
+# Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Nix / direnv
+/.direnv/
+
+# Local environment and credential files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+*.db
+
+# Logs, OS and editor noise
+*.log
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json

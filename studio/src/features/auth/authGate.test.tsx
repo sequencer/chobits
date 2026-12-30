@@ -117,7 +117,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
               error: 'External identity is not mapped to a local user',
               details: {
                 code: 'unmapped_user',
-                issuer: 'https://idm.wuh.xinpian.tech/oauth2/openid/chobits',
+                issuer: 'https://idm.example.org/oauth2/openid/chobits',
                 subject: '05585411-ae71-491e-9f38-e18b831387c6',
               },
             }),
