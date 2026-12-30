@@ -4,7 +4,10 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { resolve } from 'node:path';
+import * as sass from 'sass';
 import App from '../../App';
+import { UnauthorizedScreen } from './AuthScreens';
 import {
   clearDevtoolsCapture,
   getDevtoolsCaptureSnapshot,
@@ -983,5 +986,33 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       unregister();
       window.history.replaceState(null, '', previous);
     }
+  });
+
+  it('loops the sign-in background relief rows infinitely and pauses only the hovered row', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <UnauthorizedScreen />
+      </I18nProvider>,
+    );
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html;
+    const rows = wrapper.querySelectorAll('.cb-sign-in__relief .cb-sign-in__row');
+    expect(rows).toHaveLength(6);
+    rows.forEach((row) => {
+      expect(row.querySelectorAll('.cb-sign-in__pill').length).toBeGreaterThan(0);
+    });
+
+    const { css } = sass.compile(resolve(process.cwd(), 'src/features/auth/sign-in.scss'), {
+      loadPaths: [resolve(process.cwd(), 'node_modules')],
+    });
+
+    expect(css).toMatch(/\.cb-sign-in__row\s*\{[^}]*animation:\s*cb-relief-slide[^;]*infinite alternate/);
+    expect(css).toMatch(
+      /\.cb-sign-in__row\s+\.cb-sign-in__pill\s*\{[^}]*animation:\s*cb-relief-expand[^;]*infinite alternate/,
+    );
+    expect(css).toMatch(
+      /\.cb-sign-in__row:hover,\s*\.cb-sign-in__row:hover\s*>\s*span\s*\{[^}]*animation-play-state:\s*paused/,
+    );
+    expect(css).not.toMatch(/\.cb-sign-in__relief:hover[^}]*animation-play-state:\s*paused/);
   });
 });

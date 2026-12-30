@@ -34,16 +34,19 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     place-items: center;
+    pointer-events: none;
     padding-block: max($spacing-05, env(safe-area-inset-top)) max($spacing-05, env(safe-area-inset-bottom));
     padding-inline: max($spacing-05, env(safe-area-inset-left)) max($spacing-05, env(safe-area-inset-right));
 
     @include breakpoint(lg) {
+      pointer-events: auto;
       padding: $spacing-08;
       background: var(--cds-layer-01);
     }
   }
 
   .cb-sign-in__tile {
+    pointer-events: auto;
     inline-size: 100%;
     max-inline-size: 25rem;
     min-inline-size: 0;
@@ -91,12 +94,14 @@
 $cobalt: $blue-10, $blue-20, $blue-30, $blue-40, $blue-50, $blue-60;
 $obsidian: $cool-gray-70, $cool-gray-80, $cool-gray-90, $cool-gray-100,
   color.mix($cool-gray-100, $black, 80%), color.mix($cool-gray-100, $black, 60%);
+$row-slide-cycles: 11, 14, 10, 13, 12, 15;
+$row-expand-cycles: 8, 10, 9, 11, 7, 12;
 
 .cb-sign-in__row {
   container-type: size;
   display: flex;
   justify-content: center;
-  margin-inline: -10%;
+  margin-inline: -12%;
   gap: 1px;
 
   @for $i from 1 through 6 {
@@ -133,13 +138,33 @@ $obsidian: $cool-gray-70, $cool-gray-80, $cool-gray-90, $cool-gray-100,
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    animation: cb-relief-slide ($duration-slow-02 * 6) motion(entrance, expressive);
-    &:nth-child(even) { --slide: -7%; }
+    animation: cb-relief-slide var(--slide-duration, #{$duration-slow-02 * 12}) motion(standard, expressive) var(--slide-delay, 0ms) infinite alternate;
+
+    @for $i from 1 through 6 {
+      &:nth-child(#{$i}) {
+        --slide-duration: #{$duration-slow-02 * list.nth($row-slide-cycles, $i)};
+        --slide-delay: #{-$duration-slow-02 * ($i * 2 - 1)};
+        --expand-duration: #{$duration-slow-02 * list.nth($row-expand-cycles, $i)};
+        --expand-delay: #{-$duration-slow-02 * $i};
+      }
+    }
+
+    &:nth-child(even) { --slide: -6%; }
+
     .cb-sign-in__pill {
-      animation: cb-relief-expand ($duration-slow-02 * 6) motion(standard, expressive);
+      animation: cb-relief-expand var(--expand-duration, #{$duration-slow-02 * 9}) motion(standard, expressive) var(--expand-delay, 0ms) infinite alternate;
+    }
+
+    .cb-sign-in__pill ~ .cb-sign-in__pill {
+      animation-direction: alternate-reverse;
     }
 
     @media (hover: hover) {
+      &:hover,
+      &:hover > span {
+        animation-play-state: paused;
+      }
+
       > span {
         transition: filter $duration-moderate-02 motion(standard, productive),
           transform $duration-moderate-02 motion(standard, productive);
@@ -150,9 +175,11 @@ $obsidian: $cool-gray-70, $cool-gray-80, $cool-gray-90, $cool-gray-100,
 }
 
 @keyframes cb-relief-slide {
-  from { transform: translateX(var(--slide, 7%)); }
+  from { transform: translateX(var(--slide, 6%)); }
+  to { transform: translateX(calc(var(--slide, 6%) * -1)); }
 }
 
 @keyframes cb-relief-expand {
   from { flex-basis: 110cqh; }
+  to { flex-basis: 195cqh; }
 }
