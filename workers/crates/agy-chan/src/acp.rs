@@ -1060,7 +1060,7 @@ impl AgyWorkerAdapter {
 
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            chobits_core::sandbox::apply_slot_environment(&mut child_env, home, "agy");
         }
         let effective_home = active_slot_home
             .clone()

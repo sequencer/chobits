@@ -66,6 +66,65 @@ pub fn scrub_child_environment(
     }
 }
 
+/// Complete the child environment for a bound account. Apply before adding
+/// credentials sourced from the slot itself. Never change the worker's environment.
+pub fn apply_slot_environment(env: &mut HashMap<String, String>, home: &Path, harness: &str) {
+    env.retain(|k, _| {
+        !k.ends_with("_API_KEY")
+            && !matches!(k.as_str(),
+                "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN_FILE"
+                | "OPENAI_ORG_ID" | "OPENAI_PROJECT_ID" | "CODEX_ACCESS_TOKEN"
+                | "GOOGLE_APPLICATION_CREDENTIALS" | "GOOGLE_OAUTH_ACCESS_TOKEN"
+                | "GOOGLE_CLOUD_PROJECT" | "CLOUDSDK_CONFIG" | "GEMINI_CLI_HOME"
+                | "AGY_HOME" | "AGY_CLI_HOME" | "ANTIGRAVITY_HOME"
+                | "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "OMP_HOME"
+                | "PI_CODING_AGENT_DIR" | "OMP_CODING_AGENT_DIR"
+                | "GNOME_KEYRING_CONTROL" | "KEYRING_CONTROL"
+                | "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" | "AWS_SESSION_TOKEN"
+                | "AWS_PROFILE" | "AWS_SHARED_CREDENTIALS_FILE" | "AWS_CONFIG_FILE")
+    });
+    env.insert("DBUS_SESSION_BUS_ADDRESS".into(), String::new());
+    env.insert("HOME".into(), path_to_string(home));
+    for (key, subdir) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_RUNTIME_DIR", ".run"),
+    ] {
+        env.insert(key.into(), path_to_string(&home.join(subdir)));
+    }
+    match harness {
+        "codex" => { env.insert("CODEX_HOME".into(), path_to_string(home)); }
+        "claude" => { env.insert("CLAUDE_CONFIG_DIR".into(), path_to_string(&home.join(".claude"))); }
+        "omp" => {
+            env.insert("OMP_HOME".into(), path_to_string(home));
+            for key in ["PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR"] {
+                env.insert(key.into(), path_to_string(&home.join(".omp/agent")));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// This directory is inside the slot's writable mount, including during
+/// interactive login. Fail closed if it cannot be kept private.
+fn prepare_slot_runtime(home: &Path) -> Result<(), WorkerError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let runtime = home.join(".run");
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&runtime)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(WorkerError::Config(format!("Cannot create slot runtime directory: {e}")));
+    }
+    let meta = std::fs::symlink_metadata(&runtime)
+        .map_err(|e| WorkerError::Config(format!("Cannot check slot runtime directory: {e}")))?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(WorkerError::Config("Slot runtime must be a private 0700 directory".into()));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Bubblewrap filesystem sandboxing
 // ---------------------------------------------------------------------------
@@ -164,6 +223,9 @@ impl WorkerConfig {
         slot_home: Option<&Path>,
         bridge_dir: Option<&Path>,
     ) -> Result<Vec<String>, WorkerError> {
+        if let Some(home) = slot_home {
+            prepare_slot_runtime(home)?;
+        }
         let Some(bwrap) = self.bwrap_bin.as_deref() else {
             return Ok(cmd.to_vec());
         };
@@ -879,6 +941,41 @@ mod tests {
 
     fn find_flag_value(args: &[String], value: &str) -> Option<usize> {
         args.iter().position(|a| a == value)
+    }
+
+    #[test]
+    fn bound_accounts_have_private_environment_and_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        for harness in ["agy", "claude", "codex", "omp"] {
+            let mut env = HashMap::from([
+                ("OPENAI_API_KEY".to_owned(), "host".to_owned()),
+                ("ANTHROPIC_AUTH_TOKEN".to_owned(), "host".to_owned()),
+                ("GOOGLE_APPLICATION_CREDENTIALS".to_owned(), "host".to_owned()),
+                ("DBUS_SESSION_BUS_ADDRESS".to_owned(), "host".to_owned()),
+                ("XDG_RUNTIME_DIR".to_owned(), "host".to_owned()),
+                ("CLAUDE_CONFIG_DIR".to_owned(), "host".to_owned()),
+                ("OMP_CODING_AGENT_DIR".to_owned(), "host".to_owned()),
+            ]);
+            for slot in ["one", "two"] {
+                let home = tmp.path().join(harness).join(slot);
+                std::fs::create_dir_all(&home).unwrap();
+                prepare_slot_runtime(&home).unwrap();
+                apply_slot_environment(&mut env, &home, harness);
+                assert_eq!(Path::new(&env["HOME"]), home);
+                for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                            "XDG_RUNTIME_DIR", "XDG_STATE_HOME"] {
+                    assert!(Path::new(&env[key]).starts_with(&home));
+                }
+                assert!(!env.values().any(|v| v == "host"));
+                assert!(!env.contains_key("OPENAI_API_KEY"));
+                assert_eq!(env["DBUS_SESSION_BUS_ADDRESS"], "");
+                assert_eq!(env.contains_key("CODEX_HOME"), harness == "codex");
+                assert_eq!(env.contains_key("CLAUDE_CONFIG_DIR"), harness == "claude");
+                assert_eq!(env.contains_key("OMP_CODING_AGENT_DIR"), harness == "omp");
+            }
+        }
+        std::os::unix::fs::symlink(tmp.path().join("agy/one/.run"), tmp.path().join(".run")).unwrap();
+        assert!(prepare_slot_runtime(tmp.path()).is_err());
     }
 
     #[test]

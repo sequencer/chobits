@@ -1098,6 +1098,18 @@ Scrub worker credentials including token file paths and proxy credentials.
 The worker retains the attempt token outside the child. Scope access to the
 local bridge to this attempt.
 
+For a bound account, use the slot home and its private XDG directories
+(including a mode 0700 runtime directory) for login, quota, model discovery,
+turns and side queries. Exclude inherited provider keys and the desktop
+keyring. Leave the default environment available to unbound turns only.
+AGY checks the identity reported by the CLI against the slot binding saved
+at successful login. Missing or mismatched bindings require a fresh login.
+
+Stage each login separately until the site accepts the intended slot.
+Discard rejected logins without changing the active home. On replacement,
+invalidate the slot's live children and pending balance probes. Only preserve
+session files for the same verified identity.
+
 ### 5.2 Filesystem masking and child cleanup
 
 By default, run the harness directly as the worker account in the selected
@@ -1208,11 +1220,11 @@ no incoming work. Only a clean completion is eligible for reuse.
 struct WarmSessionPool:
     max_warm_sessions: int
     session_idle_ttl_secs: int
-    slots: LRU_Map<key = ((site, id), session_id, effective_permission, working_dir, model_hint, reasoning_effort_hint), child = WarmChild>
+    slots: LRU_Map<key = ((site, id), account_slot_id, session_id, effective_permission, working_dir, model_hint, reasoning_effort_hint), child = WarmChild>
 
-    function acquire(conv_addr: Address, session_id: string, perm: Permission, working_dir: Path, model_hint: string?, effort_hint: string?) -> ChildProcess:
+    function acquire(conv_addr: Address, account_slot_id: string?, session_id: string, perm: Permission, working_dir: Path, model_hint: string?, effort_hint: string?) -> ChildProcess:
         identity = (conv_addr.site, conv_addr.id)   // Excludes mutable <name>
-        key = (identity, session_id, perm, working_dir, model_hint ?? "", effort_hint ?? "")
+        key = (identity, account_slot_id, session_id, perm, working_dir, model_hint ?? "", effort_hint ?? "")
         if key in slots and slots[key].is_alive():
             return pop slots[key]   // Warm-Idle -> Active
 

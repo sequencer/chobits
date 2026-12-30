@@ -1313,11 +1313,7 @@ impl CodexWorkerAdapter {
         let mut env = scrub_child_environment(None);
         let (launch_cmd, cwd) = if let Some(home) = slot_home {
             let cmd = self.cfg.harness_utility_command(&raw_cmd, Some(home))?;
-            env.insert(
-                "CODEX_HOME".to_owned(),
-                home.to_string_lossy().into_owned(),
-            );
-            env.remove("OPENAI_API_KEY");
+            chobits_core::sandbox::apply_slot_environment(&mut env, home, "codex");
             (cmd, Some(home))
         } else {
             (self.cfg.harness_utility_command(&raw_cmd, None)?, None)
@@ -1545,11 +1541,7 @@ impl CodexWorkerAdapter {
         let mut env = self.scrubbed_env(ctx);
         agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
-            env.insert(
-                "CODEX_HOME".to_owned(),
-                slot_home.to_string_lossy().into_owned(),
-            );
-            env.remove("OPENAI_API_KEY");
+            chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         }
         let child = ctx
             .spawner()
@@ -2833,11 +2825,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
             cmd.push("login".to_owned());
             cmd.push("--device-auth".to_owned());
         }
-        let home_str = slot_home.to_string_lossy().into_owned();
         let mut env = HashMap::new();
-        env.insert("CODEX_HOME".to_owned(), home_str.clone());
-        env.insert("HOME".to_owned(), home_str);
-        env.insert("OPENAI_API_KEY".to_owned(), String::new());
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         Ok((cmd, env))
     }
 
@@ -2865,11 +2854,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         let launch_cmd = self.cfg.harness_utility_command(&raw_cmd, Some(slot_home))?;
 
         let mut env = scrub_child_environment(None);
-        let home_str = slot_home.to_string_lossy().into_owned();
-        env.insert("CODEX_HOME".to_owned(), home_str.clone());
-        env.insert("HOME".to_owned(), home_str);
-        env.remove("OPENAI_API_KEY");
-
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         let mut child = get_default_spawner()
             .spawn(
                 &launch_cmd,
@@ -2948,11 +2933,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let mut env = scrub_child_environment(None);
-        env.insert(
-            "CODEX_HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
-        env.remove("OPENAI_API_KEY");
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         self.check_login_status(&env, Some(slot_home))?;
 
         let fp = hash_slot_home_contents(slot_home, "codex")
@@ -4114,8 +4095,16 @@ for line in sys.stdin:
         *api.cancel_on_seq.lock().unwrap() = None;
         let _ = fs::remove_file(&log_path);
         let api_bg = Arc::clone(&api);
+        let started_log = log_path.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
+            // Cancel after turn/start even if the fake CLI starts slowly under load.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&started_log).is_ok_and(|s| s.contains("turn/start")) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             *api_bg.cancel_on_seq.lock().unwrap() = Some(0);
         });
         let claimed_mid = sample_claimed_turn(

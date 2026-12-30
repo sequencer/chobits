@@ -1420,15 +1420,8 @@ impl OmpWorkerAdapter {
         let mut env = ctx.scrubbed_env();
         agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
-            let home_str = slot_home.to_string_lossy().into_owned();
-            env.insert("HOME".to_owned(), home_str.clone());
-            env.insert("OMP_HOME".to_owned(), home_str);
+            chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "omp");
             let agent_dir = slot_home.join(".omp").join("agent");
-            if agent_dir.is_dir() {
-                let agent_dir_str = agent_dir.to_string_lossy().into_owned();
-                env.insert("OMP_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone());
-                env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
-            }
             let auth_file = agent_dir.join("auth.json");
             if let Ok(raw_auth) = fs::read_to_string(&auth_file)
                 && let Ok(Value::Object(auth_map)) = serde_json::from_str::<Value>(&raw_auth)
@@ -2647,10 +2640,8 @@ impl HarnessAdapter for OmpWorkerAdapter {
         } else {
             cmd.push("login".to_owned());
         }
-        let home_str = slot_home.to_string_lossy().into_owned();
         let mut env = HashMap::new();
-        env.insert("HOME".to_owned(), home_str.clone());
-        env.insert("OMP_HOME".to_owned(), home_str);
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "omp");
         Ok((cmd, env))
     }
 
@@ -2741,15 +2732,8 @@ impl HarnessAdapter for OmpWorkerAdapter {
             let Ok(cmd) = self.cfg.harness_utility_command(&raw_cmd, Some(home)) else {
                 return Vec::new();
             };
-            let home_str = home.to_string_lossy().into_owned();
-            env.insert("HOME".to_owned(), home_str.clone());
-            env.insert("OMP_HOME".to_owned(), home_str);
+            chobits_core::sandbox::apply_slot_environment(&mut env, home, "omp");
             let agent_dir = home.join(".omp").join("agent");
-            if agent_dir.is_dir() {
-                let agent_dir_str = agent_dir.to_string_lossy().into_owned();
-                env.insert("OMP_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone());
-                env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
-            }
             let auth_file = agent_dir.join("auth.json");
             if let Ok(raw_auth) = fs::read_to_string(&auth_file)
                 && let Ok(Value::Object(auth_map)) = serde_json::from_str::<Value>(&raw_auth)
