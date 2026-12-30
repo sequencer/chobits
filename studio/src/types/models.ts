@@ -174,6 +174,7 @@ export interface ThreadRunItem {
   leaseExpiresAt?: string; cancelRequestedAt?: string; duration: string; summary: string; streamPreview?: string;
   events: RunToolEvent[]; lastActivitySeq?: number; producedPostSeq?: number; lastFrameSeq?: number; rawFrames?: ThreadRunFrame[];
   usage?: RunUsageMetrics;
+  failureInfo?: { code?: string; willRetry?: boolean; providerTurnId?: string };
 }
 
 export type ThreadTimelineItem = ThreadPostItem | ThreadEventItem | ThreadRunItem;

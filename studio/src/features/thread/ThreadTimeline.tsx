@@ -30,7 +30,8 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
-import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
+import { RunProblem } from '../../components/RunProblem';
+import { formatEventDuration, hasRunProblem, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
   LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder,
   moveReplyWindow, replyRange, windowAroundPost, type ReplyWindow,
@@ -282,6 +283,7 @@ const RunActivityItem = memo(function RunActivityItem({
             )}
           </div>
         </div>
+        <RunProblem run={run} />
         {stepsPanel}
       </Tile>
     </Layer>
@@ -418,8 +420,8 @@ const TimelineTurn = memo(
       handlers.reply(post, isChain);
     };
 
-    const activeRuns = timelineFilter === 'conversation' ? runs.filter((r) => r.status === 'running') : [];
-    const hasSubItems = holds.length > 0 || activeRuns.length > 0 || (timelineFilter === 'all' && (runs.length > 0 || events.length > 0));
+    const visibleRuns = timelineFilter === 'conversation' ? runs.filter((r) => r.status === 'running' || hasRunProblem(r)) : runs;
+    const hasSubItems = holds.length > 0 || visibleRuns.length > 0 || (timelineFilter === 'all' && events.length > 0);
     const effectiveTurnClass = [
       turnClass,
       selectMode ? 'is-fuse-selectable' : '',
@@ -603,13 +605,17 @@ const TimelineTurn = memo(
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
                 {holds.map((hold) => <ExecutionGateHoldCard key={`hold:${hold.id}`} hold={hold} canDecide variant="thread" />)}
-                {activeRuns.map((run) => <RunActivityItem key={`live:${run.runId}`} run={run} threadId={threadId} canTalk={canTalk} variant="live" onError={handlers.onError} />)}
-                {timelineFilter === 'all' && (
-                  <>
-                    {runs.map((run) => <RunActivityItem key={run.id} run={run} threadId={threadId} canTalk={canTalk} variant="tile" onError={handlers.onError} />)}
-                    {events.map((ev) => <EventRow key={ev.id} item={ev} />)}
-                  </>
-                )}
+                {visibleRuns.map((run) => (
+                  <RunActivityItem
+                    key={run.id}
+                    run={run}
+                    threadId={threadId}
+                    canTalk={canTalk}
+                    variant={timelineFilter === 'conversation' && run.status === 'running' ? 'live' : 'tile'}
+                    onError={handlers.onError}
+                  />
+                ))}
+                {timelineFilter === 'all' && events.map((ev) => <EventRow key={ev.id} item={ev} />)}
               </div>
             )}
 
@@ -1500,8 +1506,12 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                 ))}
               </div>
             )}
-            {timelineFilter === 'all' && streamData.orphanRuns.length > 0 && (
-              <div className="cb-activity-stack">{streamData.orphanRuns.map((run) => <RunActivityItem key={run.id} run={run} threadId={thread.id} canTalk={canTalk} variant="tile" onError={handleTimelineError} />)}</div>
+            {(timelineFilter === 'all' ? streamData.orphanRuns : streamData.orphanRuns.filter(hasRunProblem)).length > 0 && (
+              <div className="cb-activity-stack">
+                {(timelineFilter === 'all' ? streamData.orphanRuns : streamData.orphanRuns.filter(hasRunProblem)).map((run) => (
+                  <RunActivityItem key={run.id} run={run} threadId={thread.id} canTalk={canTalk} variant="tile" onError={handleTimelineError} />
+                ))}
+              </div>
             )}
             </div>
           </ScrollAnchorBoundary>

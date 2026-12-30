@@ -12,6 +12,7 @@ import { matchesThreadIdentity } from '../../types/models';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { resolveSelectedRunHelper } from '../../api/studioHelpers';
 import { CarbonTreemap } from '../../components/CarbonCharts';
+import { RunProblem } from '../../components/RunProblem';
 import { Avatar } from '../../components/Avatar';
 import { DROPDOWN_MESSAGES, translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
@@ -545,6 +546,7 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
           </div>
         }
       >
+        <RunProblem run={selectedRun} detailed />
         <TurnActivity run={selectedRun} />
         {access.canTalk && isSelectedRunning && (
           <>

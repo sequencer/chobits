@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ThreadRunItem } from '../types/models';
-import { formatEventDuration, resolveEventStatus, summarizeRunActivity } from './runStatus';
+import { formatEventDuration, hasRunProblem, latestSummaryProblem, resolveEventStatus, runProblemMessage, summarizeRunActivity } from './runStatus';
 
 function makeRun(overrides: Partial<ThreadRunItem> = {}): ThreadRunItem {
   return {
@@ -93,5 +93,44 @@ describe('runStatus', () => {
     const summary = summarizeRunActivity(run);
     expect(summary.activeStep).toBeNull();
     expect(summary.activeSummary).toBe('Steered by @alice: check edge cases');
+  });
+});
+
+describe('terminal run diagnostics', () => {
+  const failure = makeRun({
+    status: 'failed',
+    summary: 'Provider declined this request',
+    events: [{ kind: 'tool', label: 'shell', status: 'done', time: 't', detail: 'exit 0' }],
+  });
+
+  it('prefers the failure to a successful last step and handles no frames', () => {
+    expect(runProblemMessage(failure)).toBe(failure.summary);
+    expect(runProblemMessage({ ...failure, events: [] })).toBe(failure.summary);
+    for (const status of ['failed', 'expired', 'session_lost', 'uncertain'] as const) {
+      expect(hasRunProblem({ ...failure, status })).toBe(true);
+    }
+    for (const status of ['completed', 'running', 'cancelled'] as const) {
+      expect(hasRunProblem({ ...failure, status })).toBe(false);
+    }
+    expect(runProblemMessage({ ...failure, status: 'completed' })).toBeNull();
+  });
+
+  it('falls back only to explicit response errors and masks credentials', () => {
+    expect(runProblemMessage({ ...failure, summary: ' ' })).toBeNull();
+    expect(runProblemMessage({
+      ...failure,
+      summary: '[NO_REPLY]',
+      events: [
+        { kind: 'response', label: 'provider', status: 'error', time: 't', detail: 'Invalid API_KEY=abcd' },
+        { kind: 'thought', label: 'thinking', status: 'error', time: 't', detail: 'not an error message' },
+      ],
+    })).toBe('Invalid API_KEY=[redacted]');
+    expect(runProblemMessage({ ...failure, summary: 'Authorization: Bearer abc.123' })).toBe('Authorization: Bearer [redacted]');
+  });
+
+  it('clears summary problems after the next refresh, independently of conversation runs', () => {
+    const refresh = { ...failure, kind: 'summary_refresh' };
+    expect(latestSummaryProblem([refresh, makeRun()])).toBe(refresh);
+    expect(latestSummaryProblem([refresh, makeRun({ kind: 'summary_refresh', status: 'completed' })])).toBeUndefined();
   });
 });

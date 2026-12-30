@@ -40,6 +40,85 @@ pub fn validate_idempotency_key_header(raw: Option<&str>) -> FedResult<Option<St
     Ok(Some(trimmed.to_owned()))
 }
 
+/// Read only the tail of failed Codex attempts, including old runs. The
+/// worker forwards the message as the summary but not its structured keys.
+/// Limit before filtering so a missing error never scans the whole trace.
+const CODEX_ERROR_TAIL: &str = "
+    CASE WHEN a.harness = 'codex' THEN (
+        SELECT json_group_array(raw_json)
+        FROM (SELECT raw_json FROM turn_frames WHERE attempt_id = a.id
+              ORDER BY frame_seq DESC LIMIT 8)
+        WHERE instr(raw_json, 'codexErrorInfo') OR instr(raw_json, 'willRetry')
+    ) END";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunFailureInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub will_retry: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_turn_id: Option<Uuid>,
+}
+
+// Never copy unstructured frame contents (tool inputs, logs, or additionalDetails)
+// into the timeline. A retried error on an earlier request is not the final cause.
+pub(crate) fn codex_failure_info(tail: Option<&str>, summary: &str) -> Option<RunFailureInfo> {
+    let frames = serde_json::from_str::<Vec<String>>(tail?).ok()?;
+    let mut terminal = None;
+    for raw in frames {
+        let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let params = &frame["params"];
+        let (error, turn, retry) = match frame["method"].as_str() {
+            Some("turn/completed") if params["turn"]["status"] == "failed" => {
+                (&params["turn"]["error"], &params["turn"]["id"], None)
+            }
+            Some("error") => (
+                &params["error"],
+                &params["turnId"],
+                params["willRetry"].as_bool(),
+            ),
+            _ => continue,
+        };
+        if error["message"].as_str().map(str::trim) != Some(summary.trim()) {
+            continue;
+        }
+        let provider_turn_id = turn.as_str().and_then(|v| Uuid::parse_str(v).ok());
+        let info = &error["codexErrorInfo"];
+        let code = info
+            .as_str()
+            .or_else(|| info.as_object()?.keys().next().map(String::as_str))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 80
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            })
+            .map(str::to_owned);
+        let current = RunFailureInfo {
+            code,
+            will_retry: retry,
+            provider_turn_id,
+        };
+        if frame["method"] == "turn/completed" {
+            if terminal.is_none() {
+                terminal = Some(current);
+            }
+        } else if let Some(last) = &mut terminal {
+            if last.provider_turn_id == current.provider_turn_id && last.code == current.code {
+                last.will_retry = retry;
+                break;
+            }
+        } else if retry == Some(false) {
+            return Some(current);
+        }
+    }
+    terminal.filter(|v| v.code.is_some() || v.will_retry.is_some())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioLiveEvent {
@@ -4318,7 +4397,7 @@ impl FederationEngine {
             }));
         }
 
-        let rrows = sqlx::query(
+        let rrows = sqlx::query(&format!(
             "SELECT r.run_id, r.wake_id, r.kind, r.agent, r.executing_site, r.triggered_by_seq,
                     r.hop_depth, r.status, r.publication_status, r.started_at, r.finished_at,
                     r.duration, r.summary, r.produced_post_seq, t.id AS turn_id,
@@ -4329,7 +4408,8 @@ impl FederationEngine {
                     CASE WHEN a.id IS NULL THEN r.events_json ELSE
                         (SELECT json_group_array(json(event_json) ORDER BY activity_seq)
                          FROM run_activities WHERE attempt_id = a.id)
-                    END AS events
+                    END AS events,
+                    CASE WHEN r.status = 'failed' THEN {CODEX_ERROR_TAIL} END AS codex_error_tail
              FROM thread_runs r
              LEFT JOIN turns t
                ON t.site_id = r.site_id AND t.home_site = r.home_site
@@ -4338,7 +4418,7 @@ impl FederationEngine {
                ON a.site_id = t.site_id AND a.turn_id = t.id AND a.id = t.current_attempt_id
              WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3
              ORDER BY r.started_at DESC",
-        )
+        ))
         .bind(self.site_id())
         .bind(&tref.home_site)
         .bind(&tref.thread_id)
@@ -4347,7 +4427,17 @@ impl FederationEngine {
         let runs: Vec<Value> = rrows
             .into_iter()
             .map(|r| {
-                Ok(json!({
+                let status: String = r.get(7);
+                let summary: String = r.get(12);
+                let failure_info = (status == "failed")
+                    .then(|| {
+                        codex_failure_info(
+                            r.get::<Option<&str>, _>("codex_error_tail"),
+                            &summary,
+                        )
+                    })
+                    .flatten();
+                let mut obj = json!({
                     "runId": r.get::<String, _>(0),
                     "wakeId": r.get::<Option<String>, _>(1),
                     "turnId": r.get::<Option<String>, _>(14),
@@ -4356,12 +4446,12 @@ impl FederationEngine {
                     "executingSite": r.get::<String, _>(4),
                     "triggeredBySeq": r.get::<Option<i64>, _>(5),
                     "hopDepth": r.get::<i64, _>(6),
-                    "status": r.get::<String, _>(7),
+                    "status": status,
                     "publicationStatus": r.get::<Option<String>, _>(8),
                     "startedAt": r.get::<String, _>(9),
                     "finishedAt": r.get::<Option<String>, _>(10),
                     "duration": r.get::<String, _>(11),
-                    "summary": r.get::<String, _>(12),
+                    "summary": summary,
                     "producedPostSeq": r.get::<Option<i64>, _>(13),
                     "turnStatus": r.get::<Option<String>, _>("turn_status"),
                     "attemptId": r.get::<Option<String>, _>("attempt_id"),
@@ -4375,7 +4465,11 @@ impl FederationEngine {
                     "usage": r.get::<Option<&str>, _>("usage_json").map(parse_json).transpose()?,
                     "lastFrameSeq": r.get::<i64, _>("last_frame_seq"),
                     "events": parse_json(r.get("events"))?,
-                }))
+                });
+                if let Some(fi) = failure_info {
+                    obj["failureInfo"] = serde_json::to_value(fi)?;
+                }
+                Ok(obj)
             })
             .collect::<FedResult<_>>()?;
 

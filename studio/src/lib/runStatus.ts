@@ -1,4 +1,4 @@
-import type { RunToolEvent, RunToolEventStatus, ThreadRunItem } from '../types/models';
+import type { RunToolEvent, RunToolEventStatus, ThreadRunItem, ThreadTimelineItem } from '../types/models';
 
 export type RunIndicatorKind =
   | 'failed'
@@ -72,4 +72,30 @@ export function summarizeRunActivity(run: ThreadRunItem): RunActivitySummary {
   const detail = activeStep?.detail.trim() ?? '';
   const activeSummary = (label && detail ? `${label}: ${detail}` : label) || run.streamPreview?.trim() || null;
   return { steps, toolCount, runningCount, errorCount, activeStep, activeSummary };
+}
+
+export function hasRunProblem(run: ThreadRunItem): boolean {
+  return run.status === 'failed' || run.status === 'expired' || run.status === 'session_lost' || run.status === 'uncertain';
+}
+
+// Never use a successful tool's output (or private reasoning) as the reason a run stopped.
+export function runProblemMessage(run: ThreadRunItem): string | null {
+  if (!hasRunProblem(run) && run.status !== 'cancelled') return null;
+  const summary = run.summary?.trim();
+  let text = summary !== '[NO_REPLY]' ? summary : '';
+  for (let i = run.events.length - 1; !text && i >= 0; i--) {
+    const step = run.events[i]!;
+    if (step.status === 'error' && step.kind === 'response') text = step.detail.trim();
+  }
+  return text?.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, '[redacted]')
+    .replace(/(\b(?:access_token|api[_-]?key|token|password)\s*[:=]\s*)[^\s&"']+/gi, '$1[redacted]') || null;
+}
+
+export function latestSummaryProblem(items: readonly ThreadTimelineItem[]): ThreadRunItem | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.type === 'run' && item.kind === 'summary_refresh') return hasRunProblem(item) ? item : undefined;
+  }
+  return undefined;
 }
