@@ -383,7 +383,7 @@ html[data-vv-keyboard='true'] {
 .cb-identity-popover {
   position: fixed;
   z-index: 9100;
-  width: min(29rem, calc(100vw - 1.5rem));
+  width: min(23rem, calc(100vw - 1.5rem));
   max-height: calc(100vh - 1.5rem);
   max-height: calc(var(--cb-vvh, 100dvh) - 1.5rem);
   overflow-y: auto;
@@ -399,7 +399,6 @@ html[data-vv-keyboard='true'] {
   border: 1px solid var(--cds-border-subtle-01);
   border-radius: 50%;
   &.is-agent { border-radius: 2px; }
-  &:not(.is-agent) { width: 8rem; height: 8rem; }
 }
 .cb-identity-popover-info { @include col($spacing-04); padding: $spacing-05; }
 .cb-identity-popover-head { @include row($spacing-04, center, nowrap); overflow-wrap: anywhere; }
@@ -429,8 +428,13 @@ html[data-vv-keyboard='true'] {
   > button { inline-size: 100%; min-inline-size: 0; padding-inline: $spacing-03; justify-content: center; }
 }
 .cb-identity-popover-actions {
-  @include col;
-  > button { width: 100%; max-width: none; max-inline-size: none; }
+  display: flex;
+  > button {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    max-inline-size: none;
+    padding-inline: $spacing-04 $spacing-08;
+  }
 }
 
 // Responsive Media Queries

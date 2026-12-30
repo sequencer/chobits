@@ -274,13 +274,13 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
         {(canMention || canArchive) && (
           <div className="cb-identity-popover-actions">
             {canMention && (
-              <Button kind="primary" size="xl" renderIcon={Chat} disabled={archiving || !!edit}
+              <Button kind="primary" size="sm" renderIcon={Chat} disabled={archiving || !!edit}
                 onClick={() => { if (activeThread) actions.insertTextIntoComposer(activeThread.id, `${formatMentionHandle(addr)} `); actions.setIdentityPopover(null); }}>
                 {t('mentionButton')}
               </Button>
             )}
             {canArchive && (
-              <Button kind="danger" size="xl" renderIcon={Archive} disabled={archiving || !!edit} onClick={() => void handleArchiveAgent()}>
+              <Button kind="danger" size="sm" renderIcon={Archive} disabled={archiving || !!edit} onClick={() => void handleArchiveAgent()}>
                 {t('archiveAgentBtn')}
               </Button>
             )}
