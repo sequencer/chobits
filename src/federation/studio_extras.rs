@@ -1187,49 +1187,173 @@ impl FederationEngine {
             return Ok(receipt.payload.result);
         }
 
-        let trow = sqlx::query(
-            "SELECT summary_agent, summary, summary_updated_at, current_revision, current_seq
-             FROM threads WHERE local_id = $1 AND site_id = $2",
+        let mut result = self.queue_summary_refresh_tx(&mut *tx, &tref, &actor.address).await?;
+        tx.commit().await?;
+        let _ = self.admit_waiting_wakes_for_thread(&tref).await;
+        self.notify_wake_admission();
+        self.notify_outbox();
+        result["threadId"] = json!(local_id);
+        result["status"] = json!("queued");
+        Ok(result)
+    }
+
+    pub(super) fn strip_outer_markdown_fence(text: &str) -> &str {
+        let trimmed = text.trim();
+        let Some(rest) = trimmed.strip_prefix("```") else {
+            return trimmed;
+        };
+        let Some((lang, after_open)) = rest.split_once('\n') else {
+            return trimmed;
+        };
+        if !lang
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        {
+            return trimmed;
+        }
+        let after_open = after_open.trim_end();
+        let Some(inner) = after_open.strip_suffix("```") else {
+            return trimmed;
+        };
+        if inner.contains("\n```") {
+            return trimmed;
+        }
+        inner.trim()
+    }
+
+    pub(super) async fn apply_summary_refresh_tx<'a>(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        thread: &ThreadRef,
+        wake_id: Option<&str>,
+        author: &str,
+        text: &'a str,
+        base_ts: Option<&str>,
+    ) -> FedResult<(sqlx::sqlite::SqliteQueryResult, &'a str)> {
+        let text = Self::strip_outer_markdown_fence(text);
+        // Use the home-issued request for title eligibility and coverage. Posts
+        // arriving while the worker runs must remain eligible for the next refresh.
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT request_payload_json FROM thread_wakes WHERE site_id = $1 AND home_site = $2
+               AND thread_id = $3 AND wake_id = $4 AND target_address = $5
+               AND wake_mode = 'summary_refresh'",
         )
-        .bind(&local_id)
         .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(wake_id)
+        .bind(author)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound("Thread not found".into()))?;
-        let summary_agent: Option<String> = trow.try_get("summary_agent")?;
-        let raw_agent_addr = summary_agent.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-            FedError::BadRequest("No summary agent assigned to thread".into())
-        })?;
+        .await?;
+        let request = payload.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_default();
+        let (title, summary) = if request["auto_title"] == true
+            && let Some((heading, body)) = text.split_once('\n')
+            && let Some(title) = heading.strip_prefix("# ").map(str::trim)
+            && !title.is_empty()
+            && title.chars().count() <= 80
+            && !body.trim().is_empty()
+        {
+            (Some(title), body.trim())
+        } else {
+            (None, text)
+        };
+        let updated = sqlx::query(
+            "UPDATE threads SET title = CASE WHEN auto_title THEN COALESCE($8, title) ELSE title END,
+                 auto_title = CASE WHEN $8 IS NULL THEN auto_title ELSE 0 END,
+                 summary = $4, summary_author = $7, summary_updated_at = $5, updated_at = $5,
+                 summary_revision = COALESCE($9, current_revision), summary_post_seq = COALESCE($10, current_seq)
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND summary_updated_at IS $6",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(summary)
+        .bind(now_iso())
+        .bind(base_ts)
+        .bind(author)
+        .bind(title)
+        .bind(request["covered_revision"].as_i64())
+        .bind(request["covered_seq"].as_i64())
+        .execute(&mut *tx)
+        .await?;
+        Ok((updated, summary))
+    }
+
+    pub(super) async fn queue_summary_refresh_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        tref: &ThreadRef,
+        actor: &Address,
+    ) -> FedResult<Value> {
+        let trow = sqlx::query(
+            "SELECT auto_title, summary_agent, summary, summary_updated_at, current_revision, current_seq
+             FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let pinned: Option<String> = trow.try_get("summary_agent")?;
+        let address = match pinned.filter(|s| !s.trim().is_empty()) {
+            Some(address) => address,
+            None => {
+                // Use resolved mention order, including edits. Membership order and
+                // completion order can both differ from the author's choice.
+                sqlx::query_scalar::<_, String>(
+                    "SELECT m.member_address FROM thread_posts p
+                     JOIN json_each(COALESCE((
+                         SELECT e.mentions_json FROM thread_post_edits e
+                         WHERE e.site_id = p.site_id AND e.home_site = p.home_site
+                           AND e.thread_id = p.thread_id AND e.post_seq = p.seq
+                         ORDER BY e.edit_seq DESC LIMIT 1
+                     ), p.mentions_json)) mention
+                     JOIN thread_memberships m ON m.site_id = p.site_id AND m.home_site = p.home_site
+                       AND m.thread_id = p.thread_id AND m.active = 1 AND m.member_kind = 'agent'
+                       AND m.member_address = mention.value COLLATE NOCASE
+                     LEFT JOIN agents a ON a.site_id = m.site_id AND m.member_site = m.site_id
+                       AND a.address = m.member_address COLLATE NOCASE
+                     WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3
+                       AND COALESCE(a.archived, 0) = 0 AND COALESCE(a.retired, 0) = 0
+                     ORDER BY p.seq, mention.key LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| FedError::BadRequest("Mention an agent or assign a summary agent first".into()))?
+            }
+        };
         let (target_mid, exec_site, agent_addr) = self
-            .resolve_or_materialize_thread_agent_tx(&mut *tx, &tref, &raw_agent_addr)
+            .resolve_or_materialize_thread_agent_tx(&mut *tx, tref, &address)
             .await?
-            .ok_or_else(|| {
-                FedError::conflict(format!(
-                    "Summary agent '{raw_agent_addr}' is no longer an active participant"
-                ))
-            })?;
+            .ok_or_else(|| FedError::conflict("Summary agent is no longer active"))?;
         let covered_rev: i64 = trow.try_get("current_revision")?;
         let covered_seq: i64 = trow.try_get("current_seq")?;
-        let base_updated_at: Option<String> = trow.try_get("summary_updated_at")?;
-        let current_summary: String = trow.try_get("summary")?;
+        let wid = new_uuid_v4().hyphenated().to_string();
+        let rid = new_uuid_v4().hyphenated().to_string();
+        let now_ms = dt_to_ms(Utc::now());
+        let now = now_iso();
         let payload = json!({
-            "text": "Refresh the thread summary covering the active thread history and agreements.",
+            "auto_title": trow.try_get::<bool, _>("auto_title")?,
             "covered_revision": covered_rev,
             "covered_seq": covered_seq,
-            "base_summary_updated_at": base_updated_at,
-            "current_summary": current_summary,
+            "base_summary_updated_at": trow.try_get::<Option<String>, _>("summary_updated_at")?,
+            "current_summary": trow.try_get::<String, _>("summary")?,
         });
-        let wid = new_uuid_v4();
-        let now_ms = dt_to_ms(Utc::now());
+        let exp_ms = dt_to_ms(Utc::now() + chrono::Duration::hours(1));
         sqlx::query(
             "INSERT INTO thread_wakes (
                 wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
                 executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
                 hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
-                status, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 'summary_refresh', $9, 0, $10, '', '{}', 'waiting', $11, $11)",
+                status, expires_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 'summary_refresh', $9, 0, $10, '', '{}', 'waiting', $11, $12, $12)",
         )
-        .bind(wid.hyphenated().to_string())
+        .bind(&wid)
         .bind(self.site_id())
         .bind(&tref.home_site)
         .bind(&tref.thread_id)
@@ -1237,17 +1361,36 @@ impl FederationEngine {
         .bind(&agent_addr)
         .bind(&exec_site)
         .bind(covered_rev)
-        .bind(actor.address.as_canonical())
+        .bind(actor.as_canonical())
         .bind(to_json(&payload)?)
+        .bind(exp_ms)
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO thread_runs (
+                id, run_id, site_id, home_site, thread_id, wake_id, membership_id,
+                kind, agent, executing_site, hop_depth, status, started_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'summary_refresh', $8, $9, 0, 'waiting', $10)",
+        )
+        .bind(&rid)
+        .bind(&rid)
+        .bind(self.site_id())
+        .bind(&tref.home_site)
+        .bind(&tref.thread_id)
+        .bind(&wid)
+        .bind(&target_mid)
+        .bind(&agent_addr)
+        .bind(&exec_site)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
         if exec_site != self.site_id() {
-            let op = ThreadOpPayload {
+            let wake_op = ThreadOpPayload {
                 version: PROTOCOL_VERSION,
                 operation_id: new_uuid_v4(),
                 origin_site: self.site_id().to_owned(),
-                destination_site: exec_site,
+                destination_site: exec_site.clone(),
                 thread: tref.clone(),
                 actor: None,
                 membership_id: None,
@@ -1256,22 +1399,19 @@ impl FederationEngine {
                 body: json!({
                     "wake_id": wid,
                     "target_membership_id": target_mid,
-                    "target_address": agent_addr,
+                    "target_address": &agent_addr,
                     "trigger_post_seq": null,
                     "min_revision": covered_rev,
                     "wake_mode": "summary_refresh",
-                    "requester_address": actor.address.as_canonical(),
+                    "requester_address": actor.as_canonical(),
                     "hop_depth": 0,
+                    "expires_at": exp_ms,
                     "payload": payload,
                 }),
             };
-            self.enqueue_peer_op_tx(&mut *tx, "/threads/wake", op).await?;
+            self.enqueue_peer_op_tx(&mut *tx, "/threads/wake", wake_op).await?;
         }
-        tx.commit().await?;
-        let _ = self.admit_waiting_wakes_for_thread(&tref).await;
-        self.notify_wake_admission();
-        self.notify_outbox();
-        Ok(json!({ "threadId": local_id, "wakeId": wid, "status": "queued" }))
+        Ok(json!({ "wakeId": wid, "runId": rid, "status": "waiting" }))
     }
 
     pub async fn upsert_thread_participant(
@@ -2664,7 +2804,7 @@ impl FederationEngine {
                 r.get::<i64, _>(2) != 0,
                 r.get::<i64, _>(3) != 0,
             ),
-            None => ("light".to_owned(), "zh-CN".to_owned(), false, true),
+            None => ("auto".to_owned(), "auto".to_owned(), false, true),
         };
         let theme = req.theme.as_deref().unwrap_or(&cur_theme);
         let locale = req.locale.as_deref().unwrap_or(&cur_locale);

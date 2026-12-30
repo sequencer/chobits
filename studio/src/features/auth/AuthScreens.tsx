@@ -11,9 +11,9 @@ import {
   TextInput,
   Theme,
   Tile,
-  usePrefersDarkScheme,
 } from '@carbon/react';
 import { ArrowRight } from '@carbon/icons-react';
+import { useBrowserTheme } from '../../lib/browserPreferences';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { oauthStartUrl } from './oauth';
@@ -25,11 +25,8 @@ export function isValidUserId(raw: string): boolean {
   return USER_ID_PATTERN.test(raw.trim());
 }
 
-function resolveAuthTheme(): 'g10' | 'g100' {
-  if (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark') {
-    return 'g100';
-  }
-  return 'g10';
+function useAuthTheme() {
+  return useBrowserTheme('auto') === 'dark' ? 'g100' : 'g10';
 }
 
 export interface BootScreenProps {
@@ -40,8 +37,9 @@ export interface BootScreenProps {
 
 export function BootScreen({ reconnecting, errorMessage, onRetry }: BootScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
+  const theme = useAuthTheme();
   return (
-    <GlobalTheme theme={resolveAuthTheme()}>
+    <GlobalTheme theme={theme}>
       <div className="gl-auth-screen cb-auth-screen" data-studio-settled="false">
         <Tile className="cb-auth-tile cb-auth-boot">
           <Loading withOverlay={false} small={false} description={ts('authBootTitle')} />
@@ -76,6 +74,7 @@ export interface OnboardingScreenProps {
 
 export function OnboardingScreen({ subject, onSubmit }: OnboardingScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
+  const theme = useAuthTheme();
   const [userId, setUserId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [touched, setTouched] = useState(false);
@@ -99,7 +98,7 @@ export function OnboardingScreen({ subject, onSubmit }: OnboardingScreenProps): 
   };
 
   return (
-    <GlobalTheme theme={resolveAuthTheme()}>
+    <GlobalTheme theme={theme}>
       <div className="gl-auth-screen cb-auth-screen" data-studio-settled="true">
         <Tile className="cb-auth-tile">
           <Form onSubmit={handleSubmit}>
@@ -179,7 +178,7 @@ function isPlainAuthChallenge(message?: string): boolean {
 
 export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
-  const dark = usePrefersDarkScheme();
+  const theme = useAuthTheme();
   // A plain challenge is the normal entry point. Keep specific session errors visible.
   const trimmedMessage = message?.trim() ?? '';
   const showMessage = !isPlainAuthChallenge(trimmedMessage);
@@ -187,7 +186,7 @@ export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.El
   return (
     <Theme
       as="main"
-      theme={dark ? 'g100' : 'g10'}
+      theme={theme}
       className="cb-auth-screen cb-sign-in"
       data-studio-settled="true"
     >

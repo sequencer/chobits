@@ -172,7 +172,8 @@ it('scopes attention to decisions and mentions for the viewer, links to posts an
     expect(titles()).toEqual([running.title]);
     expect(container.querySelector('.cb-project-running')?.textContent).toContain('codex-5.3');
     await filter(4);
-    expect(titles()).toEqual([mention.title]);
+    // This harness navigates without mounting a timeline. Neither link exposed the latest posts.
+    expect(titles()).toEqual([first.title, mention.title]);
     await filter(1);
     const input = container.querySelector<HTMLInputElement>('.cb-project-browser input')!;
     await act(async () => {

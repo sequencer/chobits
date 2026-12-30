@@ -111,6 +111,8 @@ pub struct ThreadTimelineItemDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateThreadReq {
+    #[serde(default)]
+    pub auto_title: bool,
     pub title: String,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -1093,6 +1095,11 @@ impl FederationEngine {
             .as_bytes(),
         );
 
+        let intent_hash = if req.auto_title {
+            sha256_hex(format!("auto-title|{intent_hash}").as_bytes())
+        } else {
+            intent_hash
+        };
         let intent_hash = if req.secret_lease_ids.is_empty() {
             intent_hash
         } else {
@@ -1191,8 +1198,8 @@ impl FederationEngine {
             "INSERT INTO threads (
                 local_id, site_id, home_site, thread_id, iid, project_id, title,
                 status, creator, labels_json, current_seq, current_revision,
-                sync_state, summary_agent, created_at, updated_at
-             ) VALUES ($1, $2, $2, $1, $3, $4, $5, 'open', $6, $7, 0, 0, 'home', $8, $9, $9)",
+                sync_state, summary_agent, created_at, updated_at, auto_title
+             ) VALUES ($1, $2, $2, $1, $3, $4, $5, 'open', $6, $7, 0, 0, 'home', $8, $9, $9, $10)",
         )
         .bind(&thread_id)
         .bind(self.site_id())
@@ -1203,6 +1210,7 @@ impl FederationEngine {
         .bind(to_json(&req.labels)?)
         .bind(req.summary_agent.as_deref())
         .bind(&now)
+        .bind(req.auto_title)
         .execute(&mut *tx)
         .await?;
 
@@ -5696,7 +5704,8 @@ impl FederationEngine {
         if changed_meta {
             let now = now_iso();
             sqlx::query(
-                "UPDATE threads SET title = $2, labels_json = $3, project_id = $4, updated_at = $5
+                "UPDATE threads SET auto_title = CASE WHEN $6 THEN 0 ELSE auto_title END,
+                     title = $2, labels_json = $3, project_id = $4, updated_at = $5
                  WHERE local_id = $1",
             )
             .bind(&local_id)
@@ -5704,6 +5713,7 @@ impl FederationEngine {
             .bind(to_json(&labels_val)?)
             .bind(project_id.as_deref())
             .bind(&now)
+            .bind(req.title.is_some())
             .execute(&mut *tx)
             .await?;
             // Use the single complete thread/meta effect builder so summary state is preserved on replicas (R11).
@@ -7819,7 +7829,7 @@ impl FederationEngine {
                 "compareSideBySide": r.get::<i64, _>(3) != 0,
             })
         })
-        .unwrap_or_else(|| json!({ "theme": "light", "locale": "zh-CN", "editorWordWrap": false, "compareSideBySide": true }));
+        .unwrap_or_else(|| json!({ "theme": "auto", "locale": "auto", "editorWordWrap": false, "compareSideBySide": true }));
 
         let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
         let pin_rows = sqlx::query(

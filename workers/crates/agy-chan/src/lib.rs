@@ -81,6 +81,15 @@ fn choose_agy_default_effort(efforts: &[String], first_seen: &str) -> String {
     first_seen.to_owned()
 }
 
+fn choose_agy_minimized_effort(efforts: &[String]) -> Option<String> {
+    for preferred in ["low", "none", "medium", "high", "xhigh", "max"] {
+        if let Some(found) = efforts.iter().find(|e| e.eq_ignore_ascii_case(preferred)) {
+            return Some(found.clone());
+        }
+    }
+    efforts.first().cloned()
+}
+
 fn known_agy_suffixed_family_default(base_lower: &str) -> Option<&'static str> {
     match base_lower {
         "gemini-4-neon"
@@ -149,6 +158,42 @@ fn resolve_agy_cli_model_and_effort(
     }
 
     (Some(raw_model.to_owned()), effort_hint.map(ToOwned::to_owned))
+}
+
+fn resolve_agy_cli_model_and_effort_minimized(
+    model_hint: Option<&str>,
+    discovered: &HashMap<String, AgyModelFamily>,
+) -> (Option<String>, Option<String>) {
+    let Some(raw_model) = model_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, Some("low".to_owned()));
+    };
+
+    if let Some((base_lower, existing_suffix)) = split_agy_model_effort_suffix(raw_model) {
+        let base_orig = &raw_model[..raw_model.len() - existing_suffix.len() - 1];
+        let eff = discovered
+            .get(&base_lower)
+            .and_then(|fam| choose_agy_minimized_effort(&fam.efforts))
+            .unwrap_or_else(|| "low".to_owned());
+        return (
+            Some(format!("{base_orig}-{}", eff.to_ascii_lowercase())),
+            None,
+        );
+    }
+
+    let model_lower = raw_model.to_ascii_lowercase();
+    if let Some(fam) = discovered.get(&model_lower)
+        && !fam.efforts.is_empty()
+    {
+        let eff = choose_agy_minimized_effort(&fam.efforts)
+            .unwrap_or_else(|| fam.default_effort.clone());
+        return (Some(format!("{}-{eff}", fam.canonical_base)), None);
+    }
+
+    if known_agy_suffixed_family_default(&model_lower).is_some() {
+        return (Some(format!("{raw_model}-low")), None);
+    }
+
+    (Some(raw_model.to_owned()), Some("low".to_owned()))
 }
 
 fn parse_agy_models_with_families(
@@ -1927,6 +1972,14 @@ impl AgyWorkerAdapter {
         resolve_agy_cli_model_and_effort(model_hint, effort_hint, &discovered)
     }
 
+    fn resolve_cli_model_and_effort_minimized(
+        &self,
+        model_hint: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let discovered = lock_unpoisoned(&self.discovered_model_families);
+        resolve_agy_cli_model_and_effort_minimized(model_hint, &discovered)
+    }
+
     fn cleanup_staged_host_plugins(&self) {
         let dirs: Vec<PathBuf> = lock_unpoisoned(&self.staged_host_plugin_dirs)
             .drain()
@@ -2278,7 +2331,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
         }
     }
 
-    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
+    fn execute_btw(&self, ctx: &TurnContext, btw: &BtwRequest) -> TurnResult {
         // Execute an ephemeral read-only `/btw` query without `--conversation` or rebinding.
         let Some(resolved_bin) = which(&self.agy_bin) else {
             return TurnResult::failed(
@@ -2287,9 +2340,14 @@ impl HarnessAdapter for AgyWorkerAdapter {
             );
         };
         let resolved_bin_str = resolved_bin.to_string_lossy().into_owned();
-        let effort_val = match validate_effort_hint(ctx) {
-            Ok(v) => v,
-            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        let (cli_model, cli_effort) = if btw.minimize_effort {
+            self.resolve_cli_model_and_effort_minimized(ctx.model_hint().as_deref())
+        } else {
+            let effort_val = match validate_effort_hint(ctx) {
+                Ok(v) => v,
+                Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+            };
+            self.resolve_cli_model_and_effort(ctx.model_hint().as_deref(), effort_val.as_deref())
         };
         let perm_flags = pipe_flags();
 
@@ -2298,8 +2356,6 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Ok(home) => home,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let (cli_model, cli_effort) =
-            self.resolve_cli_model_and_effort(ctx.model_hint().as_deref(), effort_val.as_deref());
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 5);
         raw_cmd.push(resolved_bin_str.clone());
         raw_cmd.extend(perm_flags);
@@ -5824,10 +5880,39 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
             fake_btw.to_string_lossy(),
         )));
 
-        for (label, meta, text) in [
-            ("summary", json!({"wake_mode": "summary_refresh"}), ""),
-            ("next_prompt", json!({"wake_mode": "next_prompt"}), ""),
-            ("quote_ask", json!({"wake_mode": "quote_ask", "quote": "deadlock here"}), "Why?"),
+        for (label, model, meta, text, expected_model, expected_effort) in [
+            (
+                "summary",
+                Some("gemini-2.5-pro"),
+                json!({"wake_mode": "summary_refresh", "reasoning_effort": "high"}),
+                "",
+                "gemini-2.5-pro",
+                Some("low"),
+            ),
+            (
+                "summary_suffixed_family",
+                Some("gemini-4-neon"),
+                json!({"wake_mode": "summary_refresh", "reasoning_effort": "xhigh"}),
+                "",
+                "gemini-4-neon-low",
+                None,
+            ),
+            (
+                "next_prompt",
+                Some("gemini-2.5-pro"),
+                json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
+                "",
+                "gemini-2.5-pro",
+                Some("low"),
+            ),
+            (
+                "quote_ask",
+                Some("gemini-2.5-pro"),
+                json!({"wake_mode": "quote_ask", "quote": "deadlock here", "reasoning_effort": "high"}),
+                "Why?",
+                "gemini-2.5-pro",
+                Some("high"),
+            ),
         ] {
             api.clear();
             let _ = fs::remove_file(&log_path);
@@ -5837,7 +5922,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
                 "coder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
                 "main-agy-sid-1",
                 "full-access",
-                Some("gemini-2.5-pro"),
+                model,
                 meta,
                 text,
             );
@@ -5872,6 +5957,13 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
             assert!(run_args.iter().any(|a| a == "auto"));
             assert!(run_args.iter().any(|a| a == "--dangerously-skip-permissions"));
             assert!(!run_args.iter().any(|a| a == "--conversation"));
+            let model_pos = run_args.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(run_args[model_pos + 1], expected_model, "case={label}");
+            let effort_arg = run_args
+                .iter()
+                .position(|a| a == "--effort")
+                .map(|idx| run_args[idx + 1].as_str());
+            assert_eq!(effort_arg, expected_effort, "case={label}");
             assert!(run_ev["prompt"].as_str().unwrap().contains("<btw_request "));
 
             let clean_ev = inv.iter().find(|x| x.get("clean_args").is_some()).unwrap();
@@ -6712,6 +6804,44 @@ while True:
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), Some("low"), &empty),
             (Some("gemini-4-neon-low".to_owned()), None)
+        );
+
+        // Minimized effort resolution selects the lowest supported effort across suffixed and unsuffixed models.
+        let raw_with_low = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-low","label":"Gemini Neon (Low)"},{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini Neon (XHigh)"},{"id":"gemini-4-carbon-medium","label":"Gemini Carbon (Medium)"},{"id":"gemini-4-carbon-high","label":"Gemini Carbon (High)"}]}}}"#;
+        let (_, discovered_with_low) = parse_agy_models_with_families(raw_with_low);
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(Some("gemini-4-neon"), &discovered_with_low),
+            (Some("gemini-4-neon-low".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(
+                Some("gemini-4-neon-xhigh"),
+                &discovered_with_low
+            ),
+            (Some("gemini-4-neon-low".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(
+                Some("gemini-4-carbon"),
+                &discovered_with_low
+            ),
+            (Some("gemini-4-carbon-medium".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(Some("gemini-4-neon"), &discovered),
+            (Some("gemini-4-neon-high".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(Some("gemini-4-neon"), &empty),
+            (Some("gemini-4-neon-low".to_owned()), None)
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(Some("gemini-3-pro"), &discovered_with_low),
+            (Some("gemini-3-pro".to_owned()), Some("low".to_owned()))
+        );
+        assert_eq!(
+            resolve_agy_cli_model_and_effort_minimized(None, &discovered_with_low),
+            (None, Some("low".to_owned()))
         );
     }
 

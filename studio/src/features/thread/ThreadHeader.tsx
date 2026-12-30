@@ -1,52 +1,22 @@
 import { memo, useRef, useState } from 'react';
-import { Breadcrumb, BreadcrumbItem, InlineNotification, MenuItem, Modal, OverflowMenu, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Breadcrumb, BreadcrumbItem, InlineNotification, Modal, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
-import { Locked, Pin, PinFilled, Unlocked } from '@carbon/icons-react';
+import { Locked, Unlocked } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRoleLabel } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
-import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
-import { MoveThreadModal } from '../modals/ThreadActionModal';
 import './thread.scss';
-import '../../styles/carbon-overflow-menu.scss';
 import '../../styles/carbon-breadcrumb.scss';
 import '../../styles/carbon-modal.scss';
 
 export interface ThreadHeaderProps {
   thread: Thread;
-}
-
-function MoveThreadMenu({ thread }: ThreadHeaderProps) {
-  const t = useSliceT(THREAD_MESSAGES);
-  const tp = useSliceT(PANEL_MESSAGES);
-  const [pendingMove, setPendingMove] = useState<string | null>();
-  const projects = useStudioSelector((s) => s.projects);
-  const canMove = useStudioSelector((s) => s.canMoveThreadToProject);
-  const destinations = projects.filter((project) => canMove(thread, project.id));
-  const canMoveOut = canMove(thread, null);
-  if (!canMoveOut && !destinations.length) return null;
-
-  return (
-    <>
-      <OverflowMenu size="sm" menuAlignment="bottom-end" label={tp('moveToProject')}>
-        {destinations.map((project) => (
-          <MenuItem key={project.id} label={t('moveToDestination', { project: project.name })}
-            onClick={() => setPendingMove(project.id)} />
-        ))}
-        {canMoveOut && <MenuItem label={t('moveToDestination', { project: tp('noProjectOpen') })}
-          onClick={() => setPendingMove(null)} />}
-      </OverflowMenu>
-      {pendingMove !== undefined && (
-        <MoveThreadModal thread={thread} projectId={pendingMove} onClose={() => setPendingMove(undefined)} />
-      )}
-    </>
-  );
 }
 
 function CloseThreadButton({ thread, onStatusChange }: ThreadHeaderProps & { onStatusChange: (status: Thread['status']) => Promise<void> }) {
@@ -94,22 +64,18 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
     const res = await actions.setThreadStatus(thread.id, status);
     if (res.error) setActionError(res.error);
   };
-  const { canRead, canTalk, canAdmin, roleLabel, project, canPin, isSidebarPinned } =
+  const { canTalk, canAdmin, roleLabel, project } =
     useStudioSelector((s) => {
       const access = s.getThreadAccess(thread);
       return {
-        canRead: access.canRead,
         canTalk: access.canTalk,
         canAdmin: access.canAdmin,
         roleLabel: access.roleLabel,
         project: thread.projectId !== null ? (access.project ?? s.getProject(thread.projectId)) : null,
-        canPin: s.canPinThread(thread),
-        isSidebarPinned: s.isThreadUserPinned(thread.id),
       };
     }, shallowEqual);
 
   const isRemote = isRemoteThread(thread);
-  const isProjectPinned = !isRemote && thread.projectId !== null && Boolean(thread.pinned);
   const crumbId = thread.projectId !== null && project ? project.id : UNCATEGORIZED_PROJECT_ID;
   const crumbName = thread.projectId !== null && project ? project.name : ts('sidebarDefaultFolderName');
 
@@ -134,17 +100,6 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
         </div>
 
         <div className="cb-thread-actions">
-          {canRead && thread.status === 'open' && (
-            <IconButton kind="ghost" size="sm" className={isSidebarPinned ? 'is-toggled' : undefined} aria-pressed={isSidebarPinned} label={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')} onClick={() => actions.toggleUserThreadPinned(thread.id)}>
-              {isSidebarPinned ? <PinFilled size={16} /> : <Pin size={16} />}
-            </IconButton>
-          )}
-          {!isRemote && thread.projectId !== null && canPin && (
-            <IconButton kind="ghost" size="sm" className={isProjectPinned ? 'is-toggled' : undefined} aria-pressed={isProjectPinned} label={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')} onClick={() => actions.toggleThreadPinned(thread.id)}>
-              {isProjectPinned ? <PinFilled size={16} /> : <Pin size={16} />}
-            </IconButton>
-          )}
-          {!isRemote && canAdmin && <MoveThreadMenu thread={thread} />}
           {canAdmin && (thread.status === 'open' ? (
             <CloseThreadButton thread={thread} onStatusChange={handleSetStatus} />
           ) : (

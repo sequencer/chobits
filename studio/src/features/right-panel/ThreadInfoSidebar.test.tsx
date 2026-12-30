@@ -9,6 +9,7 @@ import { useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
 import { normalizeThread } from '../../api/wireAdapters';
 import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
+import { MoveThreadModal } from '../modals/ThreadActionModal';
 import { ThreadHeader } from '../thread/ThreadHeader';
 import { I18nProvider } from '../../i18n';
 import type { ThreadInvitation } from '../../types/models';
@@ -63,7 +64,7 @@ async function chooseParticipantOption(label: string) {
   await act(async () => options.find((option) => option.textContent === label)!.click());
 }
 
-async function mount(initialThread = thread, invitations: ThreadInvitation[] = []) {
+async function mount(initialThread = thread, invitations: ThreadInvitation[] = [], content = <Inspector />) {
   const bootstrap = {
     viewer, preferences: { locale: 'en' as const }, sites: [], projects: INITIAL_PROJECTS,
     identities: INITIAL_IDENTITIES, threads: [initialThread], invitations,
@@ -77,7 +78,7 @@ async function mount(initialThread = thread, invitations: ThreadInvitation[] = [
       <I18nProvider>
         <StudioProvider session={{ viewer, sessionKey: 'test', isSiteAdmin: false, bootstrap }}>
           <StudioFeatureFlags>
-            <Inspector />
+            {content}
           </StudioFeatureFlags>
         </StudioProvider>
       </I18nProvider>,
@@ -231,45 +232,48 @@ it('shows role and removal controls only on editable humans', async () => {
   await click('Cancel', dialog()!);
 });
 
-async function chooseDestination(name: string, keyboard = false) {
-  const trigger = container.querySelector<HTMLButtonElement>('.cb-thread-actions button[aria-haspopup="true"]')!;
-  await act(async () => trigger.click());
-  const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
-  expect(items.map((item) => item.textContent)).not.toContain(`Move to ${INITIAL_PROJECTS[2]!.name}…`);
-  const destination = items.find((item) => item.textContent === `Move to ${name}…`)!;
-  await act(async () => {
-    if (!keyboard) return destination.click();
-    destination.focus();
-    destination.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    destination.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
-  });
-}
-
-it('confirms moves from the thread header and discards canceled moves', async () => {
-  const destination = INITIAL_PROJECTS[0]!;
-  const move = vi.spyOn(api, 'apiUpdateThread').mockResolvedValue({ ...thread, projectId: destination.id });
-  await mount();
-  expect(dialog()).toBeNull();
-  await chooseDestination(destination.name);
-  expect(dialog()?.textContent).toContain(destination.name);
-  expect(dialog()?.textContent).toContain('full thread history');
-  await click('Cancel', dialog()!);
-  expect(move).not.toHaveBeenCalled();
-  await chooseDestination(destination.name);
-  await click('Confirm move', dialog()!);
-  expect(move).toHaveBeenCalledExactlyOnceWith(thread.id, { projectId: destination.id });
-  expect(dialog()).toBeNull();
+it('keeps close and omits pin and move controls above an open project thread', async () => {
+  await mount({ ...thread, projectId: INITIAL_PROJECTS[0]!.id });
+  const actions = container.querySelector('.cb-thread-actions')!;
+  expect(actions.querySelector('button[aria-label="Close thread"]')).not.toBeNull();
+  expect(actions.querySelector('button[aria-pressed], button[aria-haspopup="true"]')).toBeNull();
 });
 
-it('allows moving a closed thread out of its project with an access warning', async () => {
+it('discards canceled project moves', async () => {
+  const move = vi.spyOn(api, 'apiUpdateThread');
+  const onClose = vi.fn();
+  await mount(thread, [], <MoveThreadModal thread={thread} projectId={INITIAL_PROJECTS[0]!.id} onClose={onClose} />);
+  await click('Cancel', dialog()!);
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(move).not.toHaveBeenCalled();
+});
+
+it('confirms project moves after disclosing history access', async () => {
+  const destination = INITIAL_PROJECTS[0]!;
+  const move = vi.spyOn(api, 'apiUpdateThread').mockResolvedValue({ ...thread, projectId: destination.id });
+  const onClose = vi.fn();
+  await mount(thread, [], <MoveThreadModal thread={thread} projectId={destination.id} onClose={onClose} />);
+  expect(dialog()?.textContent).toContain(destination.name);
+  expect(dialog()?.textContent).toContain('full thread history');
+  await click('Confirm move', dialog()!);
+  expect(move).toHaveBeenCalledExactlyOnceWith(thread.id, { projectId: destination.id });
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
+it('warns about retained access when moving out of a project', async () => {
   const move = vi.spyOn(api, 'apiUpdateThread').mockResolvedValue(thread);
-  await mount({ ...thread, projectId: INITIAL_PROJECTS[0]!.id, status: 'closed' });
-  expect(container.querySelector('.cb-participants')?.textContent).not.toContain('Your project role');
-  expect(container.querySelector('.cb-participant-heading button[aria-label^="Spawn"]')).toBeNull();
-  await chooseDestination('Uncategorized', true);
+  const assigned = { ...thread, projectId: INITIAL_PROJECTS[0]!.id };
+  await mount(assigned, [], <MoveThreadModal thread={assigned} projectId={null} onClose={vi.fn()} />);
   expect(dialog()?.textContent).toContain('Direct participants will keep access');
   await click('Confirm move', dialog()!);
   expect(move).toHaveBeenCalledExactlyOnceWith(thread.id, { projectId: null });
+});
+
+it('offers reopen for a closed project thread and hides spawning', async () => {
+  await mount({ ...thread, projectId: INITIAL_PROJECTS[0]!.id, status: 'closed' });
+  expect(container.querySelector('.cb-participants')?.textContent).not.toContain('Your project role');
+  expect(container.querySelector('.cb-participant-heading button[aria-label^="Spawn"]')).toBeNull();
+  expect(container.querySelector('.cb-thread-actions button[aria-label="Reopen thread"]')).not.toBeNull();
 });
 
 it('lets a non-admin speaker spawn the first agent but hides invite and move controls', async () => {

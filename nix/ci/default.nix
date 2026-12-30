@@ -7,7 +7,7 @@
 let
   system = "x86_64-linux";
   packages = self.packages.${system};
-  cache = "https://niks3.wuh.xinpian.tech";
+  cache = "https://niks3.example.org";
   closures = {
     chobits-site-package = packages.chobits-site-package;
     chobits-worker-package = packages.chobits-worker-package;

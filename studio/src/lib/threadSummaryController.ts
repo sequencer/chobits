@@ -13,44 +13,24 @@ function sameCanonicalAccount(a: string, b: string): boolean {
   return sameSite && (pa.uuid && pb.uuid ? pa.uuid === pb.uuid : pa.name.toLowerCase() === pb.name.toLowerCase());
 }
 
-function findActiveLocalAgent(address: string, hostSite: string, identities: readonly Identity[]): Identity | null {
-  const hostLower = hostSite.toLowerCase();
-  return identities.find(
-    (id) =>
-      id.kind === 'agent' &&
-      !id.archived &&
-      id.status !== 'archived' &&
-      (!hostLower || !id.site || id.site.toLowerCase() === hostLower) &&
-      sameCanonicalAccount(id.address, address),
-  ) ?? null;
-}
-
 export function resolveEffectiveSummaryAgent(thread: Thread, identities: readonly Identity[]): ResolvedSummaryAgent {
   if (thread.summaryAgent) {
     const pinned = identities.find((id) => sameCanonicalAccount(id.address, thread.summaryAgent!)) ?? null;
     return { mode: 'pinned', address: thread.summaryAgent, identity: pinned };
   }
 
-  const pickLast = (positions: ReadonlyMap<string, number>): Identity | null => {
-    let latest = -1;
-    let selected: Identity | null = null;
-    for (const [address, position] of positions) {
-      if (!address || position <= latest) continue;
-      const agent = findActiveLocalAgent(address, thread.hostSite, identities);
-      if (agent) {
-        latest = position;
-        selected = agent;
+  let firstSeq = Infinity;
+  let agent: Identity | null = null;
+  for (const item of thread.items) {
+    if (item.type !== 'post' || item.seq >= firstSeq) continue;
+    for (const mention of item.mentions) {
+      const candidate = identities.find((id) => id.kind === 'agent' && !id.archived &&
+        id.status !== 'archived' && sameCanonicalAccount(id.address, mention));
+      if (candidate && thread.participants.some((p) => sameCanonicalAccount(p.address, mention))) {
+        firstSeq = item.seq;
+        agent = candidate;
+        break;
       }
-    }
-    return selected;
-  };
-
-  const { authors, runAgents } = threadActivity(thread.items);
-  let agent = pickLast(authors) ?? pickLast(runAgents);
-  for (let i = thread.participants.length - 1; !agent && i >= 0; i--) {
-    const participant = thread.participants[i]!;
-    if (participant.subscribed && participant.address) {
-      agent = findActiveLocalAgent(participant.address, thread.hostSite, identities);
     }
   }
   return { mode: 'auto', address: agent?.address ?? null, identity: agent };

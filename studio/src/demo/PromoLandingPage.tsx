@@ -1,3 +1,5 @@
+import { useBrowserLocale, useBrowserTheme } from '../lib/browserPreferences';
+import type { UserPreferences } from '../types/models';
 import { useCallback, useState, type JSX } from 'react';
 import {
   Button,
@@ -122,8 +124,10 @@ function ComparisonSection({
 export function PromoLandingPage({
   onLaunchFullscreenStudio,
 }: PromoLandingPageProps): JSX.Element {
-  const [themeMode, setThemeMode] = useState<'light' | 'dark'>('light');
-  const [locale, setLocale] = useState<DemoLocale>('zh-CN');
+  const [themePreference, setThemeMode] = useState<UserPreferences['theme']>('auto');
+  const themeMode = useBrowserTheme(themePreference);
+  const [localePreference, setLocale] = useState<UserPreferences['locale']>('auto');
+  const locale = useBrowserLocale(localePreference);
 
   const promo = PROMO_CATALOG[locale];
 
@@ -135,13 +139,11 @@ export function PromoLandingPage({
   const toggleTheme = useCallback(() => {
     const next = themeMode === 'light' ? 'dark' : 'light';
     setThemeMode(next);
-    document.documentElement.dataset.theme = next;
   }, [themeMode]);
 
   const toggleLocale = useCallback(() => {
     const next = locale === 'zh-CN' ? 'en' : 'zh-CN';
     setLocale(next);
-    document.documentElement.lang = next;
   }, [locale]);
 
   const scrollTo = (id: string) => {

@@ -1,0 +1,17 @@
+@use 'sass:color';
+@use '@carbon/react/scss/colors';
+
+// Carbon Charts parses the scale with d3-color on hover, so export literal colors.
+:export {
+  @each $hue, $light, $dark in (
+    'teal' colors.$teal-20 colors.$teal-80,
+    'blue' colors.$blue-20 colors.$blue-80,
+    'purple' colors.$purple-20 colors.$purple-80,
+    'red' colors.$red-20 colors.$red-80,
+    'green' colors.$green-20 colors.$green-80,
+    'neutral' colors.$warm-gray-20 colors.$warm-gray-70
+  ) {
+    light-#{$hue}: color.mix($light, colors.$gray-20, 70%);
+    dark-#{$hue}: color.mix($dark, colors.$gray-70);
+  }
+}

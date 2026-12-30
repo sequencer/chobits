@@ -1,3 +1,4 @@
+import { reloadStudio } from '../../lib/reloadStudio';
 import { matchesThreadIdentity } from '../../types/models';
 import { memo, useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
 import {
@@ -128,15 +129,15 @@ function BrowserNotificationSettings({ viewer }: { viewer: string }) {
 }
 
 export const UserSettingsPage = memo(function UserSettingsPage() {
-  const { locale, setLocale, tc } = useI18n();
+  const { localePreference, setLocale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const tp = useSliceT(PANEL_MESSAGES);
   const {
-    centerView, settingsSection, backendConnected, theme, viewer, isSiteAdmin, sites, identities, workerResources,
+    centerView, settingsSection, backendConnected, theme, themePreference, viewer, isSiteAdmin, sites, identities, workerResources,
     resourceShares, approvalHistory, secrets, getIdentity, threads,
   } = useStudioSelector(
     (s) => ({
-      centerView: s.centerView, settingsSection: s.settingsSection, backendConnected: s.backendConnected, theme: s.theme, viewer: s.viewer,
+      centerView: s.centerView, settingsSection: s.settingsSection, backendConnected: s.backendConnected, theme: s.theme, themePreference: s.themePreference, viewer: s.viewer,
       isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities, workerResources: s.workerResources,
       resourceShares: s.resourceShares, approvalHistory: s.approvalHistory, secrets: s.secrets,
       getIdentity: s.getIdentity, threads: s.threads,
@@ -434,12 +435,16 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                       <p className="cb-section-subtitle">{t('settingsThemeDesc')}</p>
                     </div>
                     <Layer>
-                      <TileGroup name="studio-theme-group" legend={t('settingsAppearanceSection')} valueSelected={theme} onChange={(s) => (s === 'light' || s === 'dark') && setTheme(s)}>
-                        <RadioTile id="theme-option-light" value="light" checked={theme === 'light'}>
+                      <TileGroup name="studio-theme-group" legend={t('settingsAppearanceSection')} valueSelected={themePreference} onChange={(s) => (s === 'auto' || s === 'light' || s === 'dark') && setTheme(s)}>
+                        <RadioTile id="theme-option-auto" value="auto" checked={themePreference === 'auto'}>
+                          <div className="cb-option-tile-head">{t('settingsThemeAuto')}</div>
+                          <span className="cb-option-tile-desc">{t('settingsThemeAutoDesc')}</span>
+                        </RadioTile>
+                        <RadioTile id="theme-option-light" value="light" checked={themePreference === 'light'}>
                           <div className="cb-option-tile-head"><Sun size={16} aria-hidden="true" /><span>{t('settingsThemeLightTitle')}</span></div>
                           <span className="cb-option-tile-desc">{t('settingsThemeLightDesc')}</span>
                         </RadioTile>
-                        <RadioTile id="theme-option-dark" value="dark" checked={theme === 'dark'}>
+                        <RadioTile id="theme-option-dark" value="dark" checked={themePreference === 'dark'}>
                           <div className="cb-option-tile-head"><Moon size={16} aria-hidden="true" /><span>{t('settingsThemeDarkTitle')}</span></div>
                           <span className="cb-option-tile-desc">{t('settingsThemeDarkDesc')}</span>
                         </RadioTile>
@@ -455,12 +460,16 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                       <p className="cb-section-subtitle">{t('settingsLanguageDesc')}</p>
                     </div>
                     <Layer>
-                      <TileGroup name="studio-locale-group" legend={t('settingsLanguageSection')} valueSelected={locale} onChange={(s) => (s === 'zh-CN' || s === 'en') && setLocale(s)}>
-                        <RadioTile id="locale-option-zh" value="zh-CN" checked={locale === 'zh-CN'}>
+                      <TileGroup name="studio-locale-group" legend={t('settingsLanguageSection')} valueSelected={localePreference} onChange={(s) => (s === 'auto' || s === 'zh-CN' || s === 'en') && setLocale(s)}>
+                        <RadioTile id="locale-option-auto" value="auto" checked={localePreference === 'auto'}>
+                          <div className="cb-option-tile-head">{t('settingsLanguageAuto')}</div>
+                          <span className="cb-option-tile-desc">{t('settingsLanguageAutoDesc')}</span>
+                        </RadioTile>
+                        <RadioTile id="locale-option-zh" value="zh-CN" checked={localePreference === 'zh-CN'}>
                           <div className="cb-option-tile-head"><Translate size={16} aria-hidden="true" /><span>{t('settingsLangZhTitle')}</span></div>
                           <span className="cb-option-tile-desc">{t('settingsLangZhDesc')}</span>
                         </RadioTile>
-                        <RadioTile id="locale-option-en" value="en" checked={locale === 'en'}>
+                        <RadioTile id="locale-option-en" value="en" checked={localePreference === 'en'}>
                           <div className="cb-option-tile-head"><Translate size={16} aria-hidden="true" /><span>{t('settingsLangEnTitle')}</span></div>
                           <span className="cb-option-tile-desc">{t('settingsLangEnDesc')}</span>
                         </RadioTile>
@@ -473,6 +482,23 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
               <Grid fullWidth className="cb-grid-default">
                 <Column sm={4} md={8} lg={16}>
                   <BrowserNotificationSettings key={viewer} viewer={viewer} />
+                </Column>
+              </Grid>
+
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
+                  <Tile className="cb-settings-card">
+                    <SectionHeader
+                      id="settings-reload-heading"
+                      title={t('settingsReloadTitle')}
+                      subtitle={t('settingsReloadDesc')}
+                      action={
+                        <Button type="button" kind="tertiary" size="sm" renderIcon={Restart} onClick={reloadStudio}>
+                          {t('errorBoundaryReloadBtn')}
+                        </Button>
+                      }
+                    />
+                  </Tile>
                 </Column>
               </Grid>
 

@@ -172,7 +172,25 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
 
     expect(container.querySelector('[data-testid="git-repo-card-rtl"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="git-repo-card-tb"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="git-clone-history"]')).not.toBeNull();
+    const card = container.querySelector('[data-testid="git-repo-card-rtl"]')!;
+    expect(card.querySelector('h3')?.textContent).toBe('rtl');
+    expect(card.querySelector('table')?.textContent).toContain('Push');
+    const status = Array.from(card.querySelectorAll('td')).find((cell) => cell.textContent === 'Cloned');
+    expect(status?.childElementCount).toBe(0);
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    await act(async () => card.querySelector<HTMLButtonElement>('button[aria-label="Copy repository URL"]')!.click());
+    expect(copy).toHaveBeenCalledWith(baseBootstrap.gitCloneHistory[0]!.repoUrl);
+
+    expect(document.querySelector('[data-testid="git-clone-history"]')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="git-add-repo-btn"]')!.click());
+    for (const entry of baseBootstrap.gitCloneHistory.slice(0, 2)) {
+      await act(async () => document.querySelector<HTMLButtonElement>(`[data-testid="git-history-use-${entry.dir}"]`)!.click());
+      expect(document.querySelector<HTMLInputElement>('[data-testid="git-repo-form-add"] input')?.value).toBe(entry.repoUrl);
+    }
+    const cancel = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="git-repo-form-add"] button'))
+      .find((button) => button.textContent === 'Cancel');
+    await act(async () => cancel!.click());
+    expect(document.querySelector('[data-testid="git-clone-history"]')).toBeNull();
 
     const changeBtn = container.querySelector<HTMLButtonElement>('[data-testid="git-change-item-rtl/cache_ctrl.sv"]');
     expect(changeBtn).not.toBeNull();
@@ -238,7 +256,7 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     const modalEl = document.querySelector('[data-testid="new-thread-floating-modal"]')!;
     expect(modalEl.textContent).not.toContain('Clean scratchpad by default');
     expect(modalEl.textContent).not.toContain('默认空白暂存目录');
-    expect(document.querySelector('[data-testid="new-thread-exit-btn"]')).toBeNull();
+    expect(modalEl.querySelector('[data-testid="new-thread-exit-btn"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="new-thread-repo-panel"]')).toBeNull();
 
     const bottomBar = document.querySelector('[data-testid="new-thread-bottom-bar"]')!;
@@ -251,6 +269,17 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     expect(addRepoBtn.classList.contains('cb-nt-tool-btn')).toBe(true);
     expect(submitBtn.classList.contains('cds--btn--primary')).toBe(true);
     expect(submitBtn.classList.contains('cds--btn--icon-only')).toBe(true);
+
+    const summary = bottomBar.querySelector('[role="status"]')!;
+    expect(summary.textContent).toMatch(/No Git repository|未附加 Git 仓库/);
+    const mention = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-mention-btn"]')!;
+    const secret = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-secret-btn"]')!;
+    await act(async () => mention.click());
+    expect(document.querySelector('[data-testid="nt-completion-menu"]')).not.toBeNull();
+    await act(async () => secret.click());
+    expect(document.querySelector('[data-testid="nt-completion-menu"]')).toBeNull();
+    expect(document.querySelector('[data-testid="nt-slash-menu"]')?.getAttribute('data-stage')).toBe('secrets');
+    await act(async () => secret.click());
 
     await act(async () => {
       addRepoBtn.click();
@@ -269,7 +298,15 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     await act(async () => {
       histBtn!.click();
     });
-    expect(document.querySelector('[data-testid="new-thread-selected-repos"]')?.textContent).toContain('rtl');
+    expect(selectedRepos.textContent).toContain('rtl');
+    expect(summary.textContent).toBe('axi-cache-rtl');
+    const secondRepo = repoHistory.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-tb"]')!;
+    await act(async () => secondRepo.click());
+    expect(summary.textContent).toMatch(/2 repositories attached|已附加 2 个仓库/);
+    expect(secondRepo.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => selectedRepos.querySelectorAll('button')[1]!.click());
+    expect(secondRepo.getAttribute('aria-pressed')).toBe('false');
+    expect(summary.textContent).toBe('axi-cache-rtl');
 
     const textarea = document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
     await act(async () => {

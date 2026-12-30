@@ -4306,7 +4306,7 @@ for line in sys.stdin:
                 "thr-main-1",
                 "",
                 "full-access",
-                json!({"wake_mode": "summary_refresh"}),
+                json!({"wake_mode": "summary_refresh", "reasoning_effort": "high"}),
                 Some("gpt-5"),
                 "",
             ),
@@ -4330,6 +4330,7 @@ for line in sys.stdin:
         assert_eq!(fork_ev["params"]["sandbox"], "danger-full-access");
         let turn_ev = evs.iter().find(|e| e["method"] == "turn/start").unwrap();
         assert_eq!(turn_ev["params"]["threadId"], "fork-thr-main-1");
+        assert_eq!(turn_ev["params"]["effort"], "low");
         assert!(
             turn_ev["params"]["input"][0]["text"]
                 .as_str()
@@ -4348,9 +4349,19 @@ for line in sys.stdin:
             )
             .unwrap(),
         ));
-        for (label, meta, text) in [
-            ("next_prompt", json!({"wake_mode": "next_prompt"}), ""),
-            ("quote_ask", json!({"wake_mode": "quote_ask", "quote": "lock order"}), "Check deadlock"),
+        for (label, meta, text, expected_effort) in [
+            (
+                "next_prompt",
+                json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
+                "",
+                "low",
+            ),
+            (
+                "quote_ask",
+                json!({"wake_mode": "quote_ask", "quote": "lock order", "reasoning_effort": "high"}),
+                "Check deadlock",
+                "high",
+            ),
         ] {
             api.clear();
             let _ = fs::remove_file(&log_path);
@@ -4385,6 +4396,8 @@ for line in sys.stdin:
             let start_ev = evs2.iter().find(|e| e["method"] == "thread/start").unwrap();
             assert_eq!(start_ev["params"]["ephemeral"], true);
             assert_eq!(start_ev["params"]["sandbox"], "danger-full-access");
+            let turn_ev2 = evs2.iter().find(|e| e["method"] == "turn/start").unwrap();
+            assert_eq!(turn_ev2["params"]["effort"], expected_effort, "case={label}");
         }
         pool.close();
     }

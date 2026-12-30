@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import type { NewThreadDraft, WorkspaceFile } from '../../types/models';
+import type { NewThreadDraft, UserPreferences, WorkspaceFile } from '../../types/models';
 import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
 import { useOptionalI18n } from '../../i18n';
 import type { Locale } from '../../i18n/common';
@@ -86,10 +86,11 @@ export function useStudioBackend(
     i18nRef.current = i18n;
   }, [i18n]);
   const loc = useCallback((): Locale => i18nRef.current?.locale ?? 'zh-CN', []);
-  const syncLocale = useCallback((locale: 'zh-CN' | 'en') => i18nRef.current?.syncLocale(locale), []);
+  const syncLocale = useCallback((locale: UserPreferences['locale']) => i18nRef.current?.syncLocale(locale), []);
   const initialLocale = seedBootstrap.preferences?.locale;
-  useEffect(() => {
-    if (initialLocale === 'zh-CN' || initialLocale === 'en') syncLocale(initialLocale);
+  useLayoutEffect(() => {
+    syncLocale(initialLocale ?? 'auto');
+    return () => syncLocale('auto');
   }, [initialLocale, syncLocale]);
 
   useEffect(() => {
@@ -260,7 +261,7 @@ export function useStudioBackend(
       setUserThreadDraftsByViewer((prev) => ({ ...prev, [data.viewer]: data.userThreadDrafts!.slice(0, 1) }));
     }
     if (data.preferences?.theme) setThemeState(data.preferences.theme);
-    if (data.preferences?.locale === 'zh-CN' || data.preferences?.locale === 'en') {
+    if (data.preferences?.locale) {
       syncLocale(data.preferences.locale);
     }
     if (typeof data.preferences?.editorWordWrap === 'boolean') setEditorWordWrapState(data.preferences.editorWordWrap);

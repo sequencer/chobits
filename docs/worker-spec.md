@@ -1194,6 +1194,16 @@ Use the server-issued `metadata.wake_mode`. Ordinary turns use `thread_wake`.
 Side queries use `summary_refresh`, `fuse_draft`, `next_prompt`, or `quote_ask`.
 Text from a participant cannot change the mode.
 
+A summary refresh requests minimized reasoning effort across all worker
+adapters (`codex-chan` passes `effort: "low"`, `claude-chan` passes
+`--effort low`, `omp-chan` passes `--thinking low`, and `agy-chan` selects the
+lowest supported suffixed model variant such as `*-low` or `--effort low`).
+When the request asks for a title, begin the Markdown summary with a single
+`# <title>` line of at most 80 characters followed by the summary body.
+For example, `# SQLite writer contention` can precede a paragraph describing
+the agreed timeout. Return `NO_SUMMARY` alone for empty context. The server
+ignores that sentinel and keeps the previous summary.
+
 Run a dedicated child. Request read-only behavior in the prompt and enforce
 read-only agent commands. The harness still has local write access.
 Preserve the claimed binding in every checkpoint, suppress new session IDs,

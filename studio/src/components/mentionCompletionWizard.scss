@@ -80,6 +80,7 @@
 .cb-nt-completion-sep { block-size: 1px; background: var(--cds-border-subtle-00); margin: $spacing-01 0; flex-shrink: 0; }
 
 .cb-nt-completion-option {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -281,7 +282,25 @@
 
 @media (max-width: 42rem) {
   .cb-nt-completion-menu { left: $spacing-03 !important; right: $spacing-03; inline-size: auto; }
-  .cb-nt-completion-main { overflow: hidden; }
-  .cb-nt-completion-main .gl-id { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .cb-nt-completion-meta { max-inline-size: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cb-nt-completion-stage-label {
+    max-inline-size: 55%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cb-nt-completion-option {
+    flex-wrap: wrap;
+    row-gap: $spacing-01;
+    min-block-size: 2.75rem;
+  }
+
+  .cb-nt-completion-main {
+    flex-basis: 65%;
+    .gl-id { display: block; }
+  }
+
+  .cb-nt-completion-right {
+    max-inline-size: 100%;
+    margin-inline-start: auto;
+  }
 }

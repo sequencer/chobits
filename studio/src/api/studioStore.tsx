@@ -111,9 +111,6 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
   })), [read, updates, backend, history, inputs, frameRequests, subscribeLogin]);
 
   useThreadSync(state, threadsById, updates.setThreads, isLiveSession, actions.hydrateRunFrames);
-  useEffect(() => {
-    if (typeof document !== 'undefined') document.documentElement.dataset.theme = state.theme;
-  }, [state.theme]);
 
   const value: StudioState = {
     ...state,

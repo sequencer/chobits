@@ -7,6 +7,7 @@ import { sha256Hex } from '../api/sha256';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
 import { normalizeAttachmentFromWire } from '../api/wireAdapters';
 import { canManageProjectHelper, getThreadAccessHelper, projectPlanOwners } from '../api/studioPermissions';
+import { browserLocale } from '../lib/browserPreferences';
 import { COMMON_MESSAGES } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
@@ -150,6 +151,11 @@ function wantsOctetStreamDownload(headers: Headers): boolean {
 }
 
 export class DemoVirtualServer {
+  private viewerLocale() {
+    const locale = this.state.preferencesByViewer[this.state.viewer]?.locale;
+    return locale === 'en' || locale === 'zh-CN' ? locale : browserLocale();
+  }
+
   private state: DemoWorldState;
   private readonly storageKey: string | null; private readonly stepDelayMs: number;
   private readonly sseListeners = new Set<VirtualSseListener>(); private readonly stateListeners = new Set<DemoStateListener>();
@@ -692,7 +698,7 @@ export class DemoVirtualServer {
   private handleMeRoute(method: string, sub: string[], body: Record<string, unknown>, query?: URLSearchParams): VirtualHttpResponse {
     const viewer = this.state.viewer;
     if (method === 'PATCH' && sub[0] === 'preferences') {
-      const prev = this.state.preferencesByViewer[viewer] ?? { theme: 'light', locale: 'zh-CN', editorWordWrap: false, compareSideBySide: true };
+      const prev = this.state.preferencesByViewer[viewer] ?? { theme: 'auto', locale: 'auto', editorWordWrap: false, compareSideBySide: true };
       const next: UserPreferences = { ...prev, ...(body as Partial<UserPreferences>) };
       this.state.preferencesByViewer[viewer] = next; return this.persistOk(next);
     }
@@ -763,8 +769,8 @@ export class DemoVirtualServer {
     const project = sub[0] ? this.state.projects.find((p) => p.id === sub[0]) : undefined;
     if (!project) return err(404, 'Project not found');
     if (method === 'PUT' && sub.length === 4 && sub[1] === 'threads' && sub[3] === 'plan') {
-      const { viewer, preferencesByViewer } = this.state;
-      const unavailable = tStore(preferencesByViewer[viewer]?.locale ?? 'zh-CN', 'planUnavailable');
+      const { viewer } = this.state;
+      const unavailable = tStore(this.viewerLocale(), 'planUnavailable');
       if (!canManageProjectHelper(project, viewer, isDemoViewerSiteAdmin(viewer))) return err(403, unavailable);
       const thread = this.findThread(sub[2]);
       if (!thread || thread.projectId !== project.id) return err(404, unavailable);
@@ -831,7 +837,7 @@ export class DemoVirtualServer {
 
   private cancelRun(run: ThreadRunItem): void {
     this.clearRunTimer(run.runId);
-    const locale = this.state.preferencesByViewer[this.state.viewer]?.locale ?? 'zh-CN';
+    const locale = this.viewerLocale();
     run.status = run.turnStatus = run.attemptStatus = 'cancelled';
     run.finishedAt = nowShortClock();
     run.deliveryStage = undefined;
@@ -840,7 +846,7 @@ export class DemoVirtualServer {
   }
 
   private cancelThreadWork(thread: Thread): void {
-    const locale = this.state.preferencesByViewer[this.state.viewer]?.locale ?? 'zh-CN';
+    const locale = this.viewerLocale();
     for (const item of thread.items) {
       if (item.type !== 'run' || item.status !== 'running') continue;
       this.cancelRun(item);

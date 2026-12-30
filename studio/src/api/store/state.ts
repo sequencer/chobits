@@ -1,9 +1,10 @@
+import { useBrowserTheme } from '../../lib/browserPreferences';
 import { useMemo, useReducer, useState } from 'react';
 import type {
   ApprovalHistoryItem, Attachment, ComposerQuoteItem, Cronjob, CronjobModalState,
   ExecutionGateHold, ExecutionGatePolicy, GitCloneHistoryEntry, Identity, IdentityPopoverState, MultiQuoteMode, NewThreadDraft,
   Project, ProjectWikiPage, ReplyTarget, ResourceShare, RightPanelMode, SettingsSection, SiteInfo, StudioTeam,
-  ThemeMode, Thread, ThreadInvitation, ThreadManagedRepository, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
+  UserPreferences, Thread, ThreadInvitation, ThreadManagedRepository, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
   WorkspaceFile, WorkspaceGitRepo,
 } from '../../types/models';
 import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
@@ -60,7 +61,8 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     () => seedBootstrap.threadRepositoriesByThread ?? {},
   );
 
-  const [theme, setThemeState] = useState<ThemeMode>(() => seedBootstrap.preferences?.theme ?? 'light');
+  const [themePreference, setThemeState] = useState<UserPreferences['theme']>(seedBootstrap.preferences?.theme ?? 'auto');
+  const theme = useBrowserTheme(themePreference);
   const [viewer, setViewerState] = useState(() => seedBootstrap.viewer ?? '');
   const [sites, setSites] = useState<SiteInfo[]>(() => seedBootstrap.sites ?? []);
   const [identities, setIdentities] = useState<Identity[]>(() => seedBootstrap.identities ?? []);
@@ -168,7 +170,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     state: {
       previewsConfigured: seedBootstrap.previewsConfigured,
       isLiveSession, streamReconnecting, peeringEnabled, aigisOrigin, babylonOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
-      workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, gitCloneHistory, threadRepositoriesByThread, theme, viewer, sites,
+      workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, gitCloneHistory, threadRepositoriesByThread, theme, themePreference, viewer, sites,
       identities, projects, threads, centerView, activeProjectId, projectSection, settingsSection, activeThreadId,
       scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,

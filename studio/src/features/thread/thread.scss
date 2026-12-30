@@ -45,7 +45,6 @@
   a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 }
 .cb-thread-actions { @include irow($spacing-01); flex-shrink: 0; }
-.cb-thread-actions .is-toggled { color: var(--cds-link-primary); background: var(--cds-layer-selected-01); }
 
 .cb-thread-title {
   font-family: var(--sans);

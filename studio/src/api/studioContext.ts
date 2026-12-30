@@ -12,7 +12,7 @@ import type {
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectSection, ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
-  SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo, ThreadFuseDraft,
+  SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, UserPreferences, Thread, ThreadAccessInfo, ThreadFuseDraft,
   ThreadInvitation, ThreadManagedRepository, ThreadPlan, ThreadPostItem, ThreadRepositoryInput, ThreadRepositoryPatch, ThreadRole, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
@@ -32,7 +32,7 @@ export type ExecutionGateDecisionResult =
   | { ok: false; error: string };
 
 export interface StudioApi {
-  setTheme(theme: ThemeMode): void; openDashboard(): void; openGlobalWiki(): void; openCronjobsPage(): void;
+  setTheme(theme: UserPreferences['theme']): void; openDashboard(): void; openGlobalWiki(): void; openCronjobsPage(): void;
   openCronjobModal(options?: { editJob?: Cronjob | null; defaultKind?: CronjobTriggerKind; defaultThreadId?: string | null }): void;
   closeCronjobModal(): void;
   createCronjob(input: CronjobInput): Promise<{ job?: Cronjob; error?: string }>;
@@ -64,7 +64,7 @@ export interface StudioApi {
   deleteThreadDraft(draftId?: string): Promise<{ error?: string }>; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
   markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;
-  markThreadRead(threadId: string): void; markAllThreadsRead(): void;
+  markThreadRead(threadId: string, observedSeq?: number): void; markAllThreadsRead(): void;
   createProject(input: { name: string; description: string; icon?: ProjectIconKey; color?: ProjectColorKey | null; initialMembers?: { address: string; permission: ProjectPermission }[] }): Promise<{ projectId?: string; error?: string }>;
   renameProject(projectId: string, name: string): Promise<{ error?: string }>;
   updateProjectStyle(projectId: string, patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null }): Promise<{ error?: string }>;
@@ -176,7 +176,7 @@ export interface StudioContextValue extends StudioApi {
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];
   cronjobModalState: CronjobModalState; secrets: UserSecret[]; gitCloneHistory: GitCloneHistoryEntry[];
   threadRepositoriesByThread: Record<string, ThreadManagedRepository[]>;
-  theme: ThemeMode; viewer: string;
+  theme: ThemeMode; themePreference: UserPreferences['theme']; viewer: string;
   sites: SiteInfo[]; identities: Identity[]; projects: Project[]; threads: Thread[];
   centerView: CenterViewMode; projectSection?: ProjectSection; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null; threadFocusSeq: number | null;

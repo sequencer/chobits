@@ -121,6 +121,23 @@ async function flushUi() {
   });
 }
 
+async function selectPostToFuse(container: HTMLElement, seq: number) {
+  const post = container.querySelector(`[data-post-seq="${seq}"]`) as HTMLElement;
+  expect(post).not.toBeNull();
+  await act(async () => {
+    post.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+  });
+  await flushUi();
+
+  const menuItems = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+  const selectItem = menuItems.find((btn) => btn.textContent?.includes('选择以合并'));
+  expect(selectItem).toBeDefined();
+  await act(async () => {
+    selectItem!.click();
+  });
+  await flushUi();
+}
+
 function setTextAreaValue(el: HTMLTextAreaElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
   setter?.call(el, value);
@@ -366,20 +383,8 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     });
     await flushUi();
 
-    const post2 = container.querySelector('[data-post-seq="2"]') as HTMLElement;
-    expect(post2).not.toBeNull();
-    await act(async () => {
-      post2.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
-    });
-    await flushUi();
-
-    const menuItems = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-    const selectItem = menuItems.find((btn) => btn.textContent?.includes('选择以合并'));
-    expect(selectItem).toBeDefined();
-    await act(async () => {
-      selectItem!.click();
-    });
-    await flushUi();
+    expect(container.querySelector('[data-testid="enter-fuse-select-btn"]')).toBeNull();
+    await selectPostToFuse(container, 2);
 
     expect(container.querySelector('[data-testid="fuse-select-bar"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="fuse-select-seq-2"]')?.getAttribute('aria-checked')).toBe('true');
@@ -429,9 +434,7 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     });
     await flushUi();
 
-    await act(async () => {
-      (container!.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).click();
-    });
+    await selectPostToFuse(container, 1);
 
     const rectMap = new Map<number, DOMRect>([
       [1, new DOMRect(0, 100, 400, 80)],
@@ -547,11 +550,8 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     });
     await flushUi();
 
+    await selectPostToFuse(container, 2);
     await act(async () => {
-      (container!.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).click();
-    });
-    await act(async () => {
-      (container!.querySelector('[data-testid="fuse-select-seq-2"]') as HTMLButtonElement).click();
       (container!.querySelector('[data-testid="fuse-select-seq-3"]') as HTMLButtonElement).click();
     });
     await act(async () => {
@@ -611,12 +611,7 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     });
     await flushUi();
 
-    await act(async () => {
-      (container!.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).click();
-    });
-    await act(async () => {
-      (container!.querySelector('[data-testid="fuse-select-seq-2"]') as HTMLButtonElement).click();
-    });
+    await selectPostToFuse(container, 2);
     const post2 = container.querySelector('[data-post-seq="2"]') as HTMLElement;
     await act(async () => {
       post2.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
@@ -643,8 +638,5 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     expect(container.querySelector('[data-testid="fuse-select-bar"]')).toBeNull();
     expect(container.querySelector('[data-testid="fuse-select-seq-2"]')).toBeNull();
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
-    expect(
-      (container.querySelector('[data-testid="enter-fuse-select-btn"]') as HTMLButtonElement).getAttribute('aria-pressed'),
-    ).toBe('false');
   });
 });

@@ -1826,6 +1826,11 @@ impl FederationEngine {
                 if trigger_text.trim().is_empty() {
                     trigger_text = "Refresh the thread summary concisely from the thread context.".into();
                 }
+                if req_payload_val["auto_title"] == true {
+                    trigger_text.push_str(
+                        " Begin the Markdown summary with a single '# <title>' line naming the specific issue in at most 80 characters, followed by the summary body. Use the language of the original request.",
+                    );
+                }
                 if !parts.is_empty() {
                     trigger_text = format!("{trigger_text}\n\n{}", parts.join("\n\n"));
                 }
@@ -3959,28 +3964,19 @@ impl FederationEngine {
 
                 // Ephemeral summary_refresh & fuse_draft conditional updates (Finding 22).
                 if final_state == "completed" && is_ephemeral {
-                    if wake_mode == "summary_refresh" && !final_text.trim().is_empty() {
+                    let cleaned_summary = Self::strip_outer_markdown_fence(&final_text);
+                    if wake_mode == "summary_refresh"
+                        && !matches!(cleaned_summary, "" | "NO_SUMMARY")
+                    {
                         let base_ts = snapshot
                             .payload
                             .metadata
                             .get("base_summary_updated_at")
                             .and_then(Value::as_str);
                         if is_home {
-                            let updated = sqlx::query(
-                                "UPDATE threads SET summary = $4, summary_author = $7, summary_updated_at = $5,
-                                     summary_revision = current_revision, summary_post_seq = current_seq
-                                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                                   AND (summary_updated_at IS $6 OR ($6 IS NULL AND summary_updated_at IS NULL))",
-                            )
-                            .bind(self.site_id())
-                            .bind(&thread.home_site)
-                            .bind(&thread.thread_id)
-                            .bind(final_text.trim())
-                            .bind(&now_str)
-                            .bind(base_ts)
-                            .bind(&conv_addr_str)
-                            .execute(&mut *tx)
-                            .await?;
+                            let (updated, _) = self.apply_summary_refresh_tx(
+                                &mut *tx, &thread, Some(&wake_id_str), &conv_addr_str, cleaned_summary, base_ts,
+                            ).await?;
                             if updated.rows_affected() > 0 {
                                 let meta_val = self
                                     .build_thread_meta_effect_value_tx(&mut *tx, &thread)
@@ -4003,7 +3999,7 @@ impl FederationEngine {
                             remote_summary_submit = Some((
                                 thread.clone(),
                                 target_mid.clone(),
-                                final_text.trim().to_owned(),
+                                cleaned_summary.to_owned(),
                                 base_ts.map(ToOwned::to_owned),
                             ));
                         }
@@ -4074,6 +4070,7 @@ impl FederationEngine {
                 issued_at: now,
                 body: json!({
                     "summary": new_summary,
+                    "wake_id": wake_id_str,
                     "base_summary_updated_at": base_ts,
                 }),
             };
@@ -4127,6 +4124,15 @@ impl FederationEngine {
             .ok()
             .flatten()
             .unwrap_or_else(|| thread.thread_id.clone());
+            if wake_mode == "summary_refresh" && resp_state == "completed" {
+                self.publish_studio_event_with_audience(
+                    "thread_summary_updated",
+                    Some(&local_tid),
+                    None,
+                    &json!({ "localThreadId": local_tid, "threadId": thread.thread_id, "homeSite": thread.home_site }),
+                    crate::federation::EventAudience::Thread(thread.clone()),
+                );
+            }
             let mut produced_post_seq_sse: Option<i64> = None;
             if let Some(rr) = run_row {
                 let rid: String = rr.get(0);

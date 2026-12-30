@@ -103,6 +103,7 @@ export function createThreadActions({
       const restoreGrants = submitDraftSecretLeases(null);
       try {
         const res = await api.apiCreateThread({
+          autoTitle: !input.title.trim(),
           ...payload,
           ...(input.repositories?.length ? { repositories: input.repositories } : {}),
           idempotencyKey: idemKey,
