@@ -5,8 +5,8 @@ import {
   Checkbox,
   ComposedModal,
   DismissibleTag,
+  IconButton,
   InlineNotification,
-  Layer,
   ModalBody,
   ModalFooter,
   ModalHeader,
@@ -14,7 +14,7 @@ import {
   Theme,
   Toggle,
 } from '@carbon/react';
-import { Add, Attachment as AttachmentIcon, Branch, RecentlyViewed } from '@carbon/icons-react';
+import { Add, Attachment as AttachmentIcon, Branch, RecentlyViewed, SendAlt } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
 import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
@@ -22,7 +22,6 @@ import { useDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { GhostMirrorOverlay, useGhostWordCompletion, type GhostWordCompletionBinding } from '../../components/useGhostWordCompletion';
 import { useI18n, useSliceT } from '../../i18n';
 import { DropdownField } from '../../components/DropdownField';
-import { FastTag as Tag } from '../../components/FastCarbon';
 import { apiUploadBlob, testGitRepository } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
@@ -42,6 +41,7 @@ import { ComposerAttachments } from '../thread/ComposerAttachments';
 import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
 import '../../styles/carbon-modal.scss';
+import '../../styles/carbon-tooltip.scss';
 
 function deriveClientRepoDir(repoUrl: string, explicitDir?: string): string {
   const trimmed = explicitDir?.trim();
@@ -183,7 +183,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     if (lastAgentRename) setPrompt((p) => replaceAgentMentionHandles(p, lastAgentRename.fromAddress, lastAgentRename.toAddress));
   }, [lastAgentRename]);
 
-  const resetCustomRepoForm = () => {
+  const clearCustomRepoFields = () => {
     setCustomUrl('');
     setCustomDir('');
     setCustomRef('');
@@ -196,6 +196,10 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     setCustomAutoClone(true);
     setCustomBranches([]);
     setCustomRepoError(null);
+  };
+
+  const closeCustomRepoPanel = () => {
+    clearCustomRepoFields();
     setAddingCustomRepo(false);
   };
 
@@ -254,7 +258,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       autoClone: customAutoClone,
     };
     setRepositories((prev) => [...prev, nextEntry]);
-    resetCustomRepoForm();
+    clearCustomRepoFields();
   };
 
   const deleteEmptySavedDraftAndClose = useCallback(async (draftId: string) => {
@@ -412,6 +416,17 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
   const blockingOverlay = Boolean(mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen || imageLightboxOpen);
+
+  const handleMainCloseRef = useRef<() => boolean>(() => false);
+  const handleConfirmCloseRef = useRef<() => boolean | void>(() => false);
+  useEffect(() => {
+    handleMainCloseRef.current = () =>
+      blockingOverlay || attachingCopy || submitting || draftActionBusy ? false : requestExit();
+    handleConfirmCloseRef.current = () => (draftActionBusy ? false : handleCloseConfirm());
+  });
+  const handleMainClose = useCallback(() => handleMainCloseRef.current(), []);
+  const handleConfirmClose = useCallback(() => handleConfirmCloseRef.current(), []);
+
   const customIsHttps = !customUrl.trim() || customUrl.trim().startsWith('https://');
   const customAuthOpts: [ThreadRepositoryAuth, string][] = customIsHttps
     ? [['none', git('none')], ['token', git('token')], ['password', git('password')]]
@@ -429,7 +444,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       <ComposedModal
         open size="lg" isFullWidth className="cb-stacked-modal cb-nt-floating-modal" containerClassName="cb-nt-floating-container"
         preventCloseOnClickOutside={blockingOverlay || attachingCopy || submitting || draftActionBusy}
-        onClose={() => (blockingOverlay || attachingCopy || submitting || draftActionBusy ? false : requestExit())} data-testid="new-thread-floating-modal"
+        onClose={handleMainClose} data-testid="new-thread-floating-modal"
       >
         <ModalBody className="cb-nt-floating-body">
           {submitError && (
@@ -443,7 +458,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
           )}
           <div
             ref={canvasRef}
-            className="cb-nt-canvas"
+            className={`cb-nt-canvas${addingCustomRepo ? ' is-compact' : ''}`}
             onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
             onDrop={handleCanvasDrop}
           >
@@ -465,43 +480,8 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="nt-slash" />
           </div>
 
-          <div className="cb-nt-file-section">
+          <div className="cb-nt-meta-stack">
             <DraftSecretGrants threadId={null} grants={grants} />
-            <input
-              ref={copyFileInputRef}
-              type="file"
-              multiple
-              hidden
-              aria-hidden="true"
-              data-testid="new-thread-attach-copy-input"
-              onChange={(e) => void handleSelectAttachCopies(e.target.files)}
-            />
-            <div className="cb-nt-file-toolbar">
-              <Button
-                kind="ghost"
-                size="sm"
-                renderIcon={AttachmentIcon}
-                disabled={attachingCopy || submitting}
-                data-testid="new-thread-attach-copy-btn"
-                onClick={() => copyFileInputRef.current?.click()}
-              >
-                {attachingCopy ? t('newThreadAttachingStatus') : t('newThreadAttachCopyBtn')}
-              </Button>
-              <Button
-                kind="ghost"
-                size="sm"
-                renderIcon={Branch}
-                disabled={submitting}
-                data-testid="new-thread-add-repo-btn"
-                onClick={() => setAddingCustomRepo((p) => !p)}
-              >
-                {git('addRepo')}
-              </Button>
-              {repositories.length === 0 && (
-                <Tag size="sm" type="warm-gray">{git('newThreadScratchpadBadge')}</Tag>
-              )}
-            </div>
-
             <ComposerAttachments
               attachments={attachedCopies}
               draftText={prompt}
@@ -513,7 +493,6 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               onError={(err) => setAttachError(err.message)}
               onLightboxOpenChange={setImageLightboxOpen}
             />
-
             {attachError && (
               <div className="cb-nt-attach-error">
                 <InlineNotification
@@ -535,54 +514,80 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                 )}
               </div>
             )}
+            {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
+          </div>
 
-            {gitCloneHistory.length > 0 && (
-              <div className="cb-wb-row-wrap" data-testid="new-thread-repo-history">
-                <span className="cb-modal-helper">
-                  <RecentlyViewed size={14} aria-hidden="true" /> {git('recentHistory')}:
-                </span>
-                {gitCloneHistory.slice(0, 6).map((entry) => {
-                  const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
-                  const selected = repositories.some(
-                    (r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl,
-                  );
-                  return (
-                    <Button
-                      key={entry.repoUrl}
-                      kind={selected ? 'secondary' : 'tertiary'}
-                      size="sm"
-                      disabled={submitting}
-                      data-testid={`new-thread-history-${entry.dir}`}
-                      onClick={() => toggleHistoryRepo(entry)}
-                    >
-                      {entry.dir}{entry.baseRef ? ` (${entry.baseRef})` : ''}
-                    </Button>
-                  );
-                })}
+          {addingCustomRepo && (
+            <div
+              className="cb-nt-repo-panel"
+              data-testid="new-thread-repo-panel"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && e.defaultPrevented) e.stopPropagation();
+              }}
+            >
+              <div className="cb-nt-repo-left" data-testid="new-thread-repo-left">
+                <div className="cb-nt-repo-added" data-testid="new-thread-selected-repos">
+                  <div className="cb-nt-repo-section-label">
+                    <Branch size={14} aria-hidden="true" />
+                    <span>{git('title')}</span>
+                  </div>
+                  {repositories.length === 0 ? (
+                    <div className="cb-modal-helper">{git('noReposRegistered')}</div>
+                  ) : (
+                    <div className="cb-nt-repo-tag-list">
+                      {repositories.map((repo) => {
+                        const dir = deriveClientRepoDir(repo.repoUrl, repo.dir);
+                        const modeLabel = repo.accessMode === 'push' ? git('accessPushTag') : git('accessReadOnlyTag');
+                        const cloneLabel = repo.autoClone === false ? ` · ${git('onDemandTag')}` : '';
+                        return (
+                          <DismissibleTag
+                            key={`${dir}:${repo.repoUrl}`}
+                            size="sm"
+                            type="blue"
+                            text={`${dir}${repo.baseRef ? ` (${repo.baseRef})` : ''} · ${modeLabel}${cloneLabel}`}
+                            onClose={() => setRepositories((prev) => prev.filter((r) => r !== repo))}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="cb-nt-repo-history" data-testid="new-thread-repo-history">
+                  <div className="cb-nt-repo-section-label">
+                    <RecentlyViewed size={14} aria-hidden="true" />
+                    <span>{git('recentHistory')}</span>
+                  </div>
+                  {gitCloneHistory.length === 0 ? (
+                    <div className="cb-modal-helper">{git('recentHistoryEmpty')}</div>
+                  ) : (
+                    <div className="cb-nt-repo-history-list">
+                      {gitCloneHistory.slice(0, 6).map((entry) => {
+                        const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
+                        const selected = repositories.some(
+                          (r) => deriveClientRepoDir(r.repoUrl, r.dir).toLowerCase() === dirKey || r.repoUrl === entry.repoUrl,
+                        );
+                        return (
+                          <button
+                            key={entry.repoUrl}
+                            type="button"
+                            className={`cb-nt-repo-history-item${selected ? ' is-selected' : ''}`}
+                            disabled={submitting}
+                            aria-pressed={selected}
+                            data-testid={`new-thread-history-${entry.dir}`}
+                            onClick={() => toggleHistoryRepo(entry)}
+                          >
+                            <span className="cb-nt-repo-history-dir">{entry.dir}</span>
+                            {entry.baseRef && <span className="cb-nt-repo-history-ref">({entry.baseRef})</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
 
-            {repositories.length > 0 && (
-              <div className="cb-nt-attached-copies" data-testid="new-thread-selected-repos">
-                {repositories.map((repo) => {
-                  const dir = deriveClientRepoDir(repo.repoUrl, repo.dir);
-                  const modeLabel = repo.accessMode === 'push' ? git('accessPushTag') : git('accessReadOnlyTag');
-                  const cloneLabel = repo.autoClone === false ? ` · ${git('onDemandTag')}` : '';
-                  return (
-                    <DismissibleTag
-                      key={`${dir}:${repo.repoUrl}`}
-                      size="sm"
-                      type="blue"
-                      text={`${dir}${repo.baseRef ? ` (${repo.baseRef})` : ''} · ${modeLabel}${cloneLabel}`}
-                      onClose={() => setRepositories((prev) => prev.filter((r) => r !== repo))}
-                    />
-                  );
-                })}
-              </div>
-            )}
-
-            {addingCustomRepo && (
-              <Layer withBackground>
+              <div className="cb-nt-repo-right" data-testid="new-thread-repo-right">
                 <div className="cb-modal-stack-sm" data-testid="new-thread-custom-repo-form">
                   <TextInput
                     id={`${repoIdPrefix}-url`}
@@ -731,7 +736,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                     >
                       {testingCustomRepo ? git('checking') : git('test')}
                     </Button>
-                    <Button kind="ghost" size="sm" onClick={resetCustomRepoForm}>{git('cancel')}</Button>
+                    <Button kind="ghost" size="sm" onClick={closeCustomRepoPanel}>{git('cancel')}</Button>
                     <Button
                       kind="primary"
                       size="sm"
@@ -744,17 +749,62 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                     </Button>
                   </div>
                 </div>
-              </Layer>
-            )}
-          </div>
+              </div>
+            </div>
+          )}
 
-          {spawnAgent && <div className="cb-modal-helper">{t('newThreadAgentPending', { name: spawnAgent.name ?? '' })}</div>}
-
-          <div className="cb-nt-actions-bar">
-            <Button kind="secondary" size="2xl" className="cb-nt-action-btn" disabled={attachingCopy || submitting || draftActionBusy} onClick={() => requestExit()} data-testid="new-thread-exit-btn">{t('newThreadExitBtn')}</Button>
-            <Button kind="primary" size="2xl" className="cb-nt-action-btn" disabled={!canSubmit || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease} onClick={() => { void handleSubmit(); }} data-testid="new-thread-create-btn">
-              {t('newThreadCreateBtn')}
-            </Button>
+          <div className="cb-nt-bottom-bar" data-testid="new-thread-bottom-bar">
+            <div className="cb-nt-toolbar-left">
+              <input
+                ref={copyFileInputRef}
+                type="file"
+                multiple
+                hidden
+                aria-hidden="true"
+                data-testid="new-thread-attach-copy-input"
+                onChange={(e) => void handleSelectAttachCopies(e.target.files)}
+              />
+              <IconButton
+                kind="ghost"
+                size="md"
+                align="top-start"
+                className="cb-nt-tool-btn"
+                label={attachingCopy ? t('newThreadAttachingStatus') : t('newThreadAttachCopyBtn')}
+                disabled={attachingCopy || submitting}
+                data-testid="new-thread-attach-copy-btn"
+                onClick={() => copyFileInputRef.current?.click()}
+              >
+                <AttachmentIcon size={16} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="md"
+                align="top-start"
+                className="cb-nt-tool-btn"
+                isSelected={addingCustomRepo}
+                aria-expanded={addingCustomRepo}
+                label={git('addRepo')}
+                disabled={submitting}
+                data-testid="new-thread-add-repo-btn"
+                onClick={() => setAddingCustomRepo((p) => !p)}
+              >
+                <Branch size={16} />
+              </IconButton>
+            </div>
+            <div className="cb-nt-toolbar-right">
+              <IconButton
+                kind="primary"
+                size="md"
+                align="top-end"
+                className="cb-nt-send-btn"
+                label={t('newThreadCreateBtn')}
+                disabled={!canSubmit || attachingCopy || submitting || mentionWizard.spawningAgent || slashWizard.mintingLease}
+                data-testid="new-thread-create-btn"
+                onClick={() => { void handleSubmit(); }}
+              >
+                <SendAlt size={16} />
+              </IconButton>
+            </div>
           </div>
         </ModalBody>
       </ComposedModal>
@@ -766,7 +816,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       <ComposedModal
         open size="sm" className="cb-stacked-modal cb-nt-draft-confirm-modal"
         preventCloseOnClickOutside={draftActionBusy}
-        onClose={() => (draftActionBusy ? false : handleCloseConfirm())}
+        onClose={handleConfirmClose}
         data-testid="new-thread-draft-confirm-modal"
       >
         <ModalHeader title={t('newThreadDraftConfirmTitle')} iconDescription={tc('close')} />

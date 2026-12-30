@@ -125,6 +125,7 @@ it('allows a grant-only opening and keeps grant attachments out of saved drafts'
     </I18nProvider>,
   ));
   await click('#open');
+  expect(document.querySelector('[data-testid="new-thread-exit-btn"]')).toBeNull();
   await act(async () => { beginDraftSecretMint(null)([grant]); });
   const create = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!;
   expect(create.disabled).toBe(false);
@@ -137,16 +138,31 @@ it('allows a grant-only opening and keeps grant attachments out of saved drafts'
     prompt().dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
     beginDraftSecretMint(null)([grant]);
   });
-  await click('[data-testid="new-thread-exit-btn"]');
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(document.querySelector('[data-testid="new-thread-draft-confirm-modal"]')).not.toBeNull();
   await click('[data-testid="new-thread-draft-save-btn"]');
   expect(getDraftSecretGrants(null)).toEqual([]);
   await click('#open');
   expect(prompt().value).toBe(text);
   expect(document.querySelector('.cb-slash-attached-grants')).toBeNull();
   await act(async () => { beginDraftSecretMint(null)([grant]); });
-  await click('[data-testid="new-thread-exit-btn"]');
+  const backdrop = document.querySelector<HTMLElement>('[data-testid="new-thread-floating-modal"]')!;
+  await act(async () => {
+    backdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  expect(document.querySelector('[data-testid="new-thread-draft-confirm-modal"]')).not.toBeNull();
   await click('[data-testid="new-thread-draft-discard-btn"]');
   expect(getDraftSecretGrants(null)).toEqual([]);
+  await click('#open');
+  expect(document.querySelector('[data-testid="new-thread-floating-modal"]')).not.toBeNull();
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(document.querySelector('[data-testid="new-thread-draft-confirm-modal"]')).toBeNull();
+  expect(document.querySelector('[data-testid="new-thread-floating-modal"]')).toBeNull();
 });
 
 it.each([

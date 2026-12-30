@@ -235,7 +235,36 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
       container.querySelector<HTMLButtonElement>('[data-testid="open-new-thread"]')!.click();
     });
 
-    const histBtn = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-rtl"]');
+    const modalEl = document.querySelector('[data-testid="new-thread-floating-modal"]')!;
+    expect(modalEl.textContent).not.toContain('Clean scratchpad by default');
+    expect(modalEl.textContent).not.toContain('默认空白暂存目录');
+    expect(document.querySelector('[data-testid="new-thread-exit-btn"]')).toBeNull();
+    expect(document.querySelector('[data-testid="new-thread-repo-panel"]')).toBeNull();
+
+    const bottomBar = document.querySelector('[data-testid="new-thread-bottom-bar"]')!;
+    const attachBtn = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-attach-copy-btn"]')!;
+    const addRepoBtn = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-add-repo-btn"]')!;
+    const submitBtn = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!;
+    expect(attachBtn.classList.contains('cds--btn--icon-only')).toBe(true);
+    expect(attachBtn.classList.contains('cb-nt-tool-btn')).toBe(true);
+    expect(addRepoBtn.classList.contains('cds--btn--icon-only')).toBe(true);
+    expect(addRepoBtn.classList.contains('cb-nt-tool-btn')).toBe(true);
+    expect(submitBtn.classList.contains('cds--btn--primary')).toBe(true);
+    expect(submitBtn.classList.contains('cds--btn--icon-only')).toBe(true);
+
+    await act(async () => {
+      addRepoBtn.click();
+    });
+
+    const repoPanel = document.querySelector('[data-testid="new-thread-repo-panel"]')!;
+    const repoLeft = repoPanel.querySelector('[data-testid="new-thread-repo-left"]')!;
+    const repoRight = repoPanel.querySelector('[data-testid="new-thread-repo-right"]')!;
+    const selectedRepos = repoLeft.querySelector('[data-testid="new-thread-selected-repos"]')!;
+    const repoHistory = repoLeft.querySelector('[data-testid="new-thread-repo-history"]')!;
+    expect(selectedRepos.compareDocumentPosition(repoHistory) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(repoRight.querySelector('[data-testid="new-thread-custom-repo-form"]')).not.toBeNull();
+
+    const histBtn = repoHistory.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-rtl"]');
     expect(histBtn).not.toBeNull();
     await act(async () => {
       histBtn!.click();
@@ -249,7 +278,6 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    const submitBtn = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!;
     await act(async () => {
       submitBtn.click();
     });

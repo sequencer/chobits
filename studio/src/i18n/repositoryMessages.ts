@@ -65,7 +65,6 @@ export const REPOSITORY_MESSAGES = definePairs({
   cancel: ['取消', 'Cancel'],
   workspace: ['工作区', 'Workspace'],
   newThreadReposTitle: ['工作区 Git 仓库（可选）', 'Workspace Git repositories (optional)'],
-  newThreadScratchpadBadge: ['默认空白暂存目录', 'Clean scratchpad by default'],
   loading: ['正在准备工作区…', 'Preparing workspace…'],
   retry: ['重试', 'Retry'],
   failed: ['无法打开工作区', 'Could not open workspace'],
