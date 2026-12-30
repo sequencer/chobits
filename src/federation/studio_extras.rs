@@ -3450,6 +3450,41 @@ impl FederationEngine {
             }
             return Ok(receipt.payload.result);
         }
+        // Between claim rejection and readmission, turn_id can still point to
+        // a cancelled turn. Cancel the waiting wake under the admission lock.
+        if exec_site == self.site_id() && action == "cancel"
+            && let Some(wid) = wake_id.as_deref()
+        {
+            let cancelled = sqlx::query(
+                "UPDATE thread_wakes SET status = 'cancelled', updated_at = $5
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                   AND status = 'waiting' AND admitted_turn_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM turn_steers WHERE site_id = $1 AND wake_id = $4
+                                   AND delivered_at IS NULL)",
+            )
+            .bind(self.site_id())
+            .bind(&tref.home_site)
+            .bind(&tref.thread_id)
+            .bind(wid)
+            .bind(dt_to_ms(Utc::now()))
+            .execute(&mut *tx)
+            .await?;
+            if cancelled.rows_affected() == 1 {
+                sqlx::query(
+                    "UPDATE thread_runs SET status = 'cancelled', finished_at = $5
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND run_id = $4",
+                )
+                .bind(self.site_id())
+                .bind(&tref.home_site)
+                .bind(&tref.thread_id)
+                .bind(run_id)
+                .bind(now_iso())
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(json!({"status": "cancelled", "wakeId": wid}));
+            }
+        }
         tx.commit().await?;
 
         if exec_site == self.site_id()

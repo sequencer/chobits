@@ -4343,7 +4343,7 @@ impl FederationEngine {
              FROM thread_runs r
              LEFT JOIN turns t
                ON t.site_id = r.site_id AND t.home_site = r.home_site
-              AND t.thread_id = r.thread_id AND t.wake_id = r.wake_id
+              AND t.thread_id = r.thread_id AND t.wake_id = r.wake_id AND t.id = r.turn_id
              LEFT JOIN turn_attempts a
                ON a.site_id = t.site_id AND a.turn_id = t.id AND a.id = t.current_attempt_id
              WHERE r.site_id = $1 AND r.home_site = $2 AND r.thread_id = $3

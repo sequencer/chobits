@@ -4372,6 +4372,20 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
 
     // 5. Release h1 with overridden model/effort/name/permission -> SINGLE approval materializes
     //    `agents` preserving immutable `agent_id`, NO second hold is created, and worker claims immediately!
+    // A cross-harness caller would normally need approval. The spawn release
+    // must cover that decision at claim as well as admission.
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: "codex@iso-spawn".into(),
+            access_mode: "mesh".into(),
+            allow: vec![],
+            hold: vec![alpha_addr.clone()],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "allow".into(),
+        })
+        .await
+        .unwrap();
     let dec1: Value = http
         .post(format!("{url}/api/v1/gate/holds/{}/decision", h1["id"].as_str().unwrap()))
         .header("x-auth-issuer", "idp")
@@ -4400,7 +4414,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
             worker_id: "w-codex".into(),
             worker_instance_id: inst,
             harness: "codex".into(),
-            supports_steer: true,
+            supports_steer: false,
             lease_seconds: 60,
             wait_ms: 0,
         })
@@ -4417,6 +4431,64 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(child_claim.input_snapshot.payload.model.as_deref(), Some("gpt-5.4-mini"));
     assert_eq!(child_claim.input_snapshot.payload.metadata["reasoning_effort"], "low");
     let spawned1 = child_claim.conversation_address.as_canonical();
+    // Queue a second request behind this non-steerable turn. Reproduce the
+    // gap after repeated failed claims, with a stale turn_id on the run.
+    engine
+        .submit_studio_post(
+            &alice,
+            &thread_a,
+            SubmitPostReq {
+                body: Some(format!("@{spawned1} queued follow-up")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let (rid, wid): (String, String) = sqlx::query_as(
+        "SELECT run_id, wake_id FROM thread_runs WHERE agent = $1 AND status = 'waiting'",
+    )
+    .bind(&spawned1)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    let stale = Uuid::new_v4().to_string();
+    for id in [Uuid::new_v4().to_string(), stale.clone()] {
+        sqlx::query(
+            "INSERT INTO turns (id, site_id, home_site, thread_id, wake_id, membership_id,
+                                conversation_address, input_snapshot, status)
+             SELECT $1, site_id, home_site, thread_id, wake_id, target_membership_id,
+                    target_address, '{}', 'cancelled' FROM thread_wakes WHERE wake_id = $2",
+        )
+        .bind(id)
+        .bind(&wid)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE thread_runs SET turn_id = $1 WHERE run_id = $2")
+        .bind(&stale)
+        .bind(&rid)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    let detail = engine.get_studio_thread_detail(&alice, &thread_a, false).await.unwrap();
+    let rows: Vec<_> = detail["runs"].as_array().unwrap().iter()
+        .filter(|r| r["runId"] == rid)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["turnId"], stale);
+    engine.control_thread_run(&alice, &thread_a, &rid, "cancel", None, None).await.unwrap();
+    let statuses: (String, String) = sqlx::query_as(
+        "SELECT w.status, r.status FROM thread_wakes w JOIN thread_runs r USING(wake_id)
+         WHERE r.run_id = $1",
+    )
+    .bind(&rid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(statuses, ("cancelled".into(), "cancelled".into()));
     complete_turn(&worker_client, &child_claim, "sid-child", "Audited OK", "Audited OK").await;
 
     // 6. Reject h2 -> reservation rejected, ZERO `agents` rows created, zero wake!

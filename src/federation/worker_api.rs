@@ -2490,7 +2490,16 @@ impl FederationEngine {
                     let ra: String = hr.try_get("resource_address")?;
                     let pv: i64 = hr.try_get("policy_version")?;
                     let ceil: String = hr.try_get("permission_ceiling")?;
-                    if rk == "agent" && ra.eq_ignore_ascii_case(&conv_addr.as_canonical()) && pv as u64 == agent_pol_ver {
+                    // Admission checked the spawn hold's input hash for this wake.
+                    // A unified release also covers both gates at claim, subject
+                    // to fresh rejection checks above and the ceiling below.
+                    if rk == "spawn" && snapshot.permission_auth.gate_approved
+                        && snapshot.permission_auth.agent_policy_version == agent_pol_ver
+                        && snapshot.permission_auth.worker_policy_version == worker_pol_ver
+                    {
+                        released_agent = true;
+                        released_worker = true;
+                    } else if rk == "agent" && ra.eq_ignore_ascii_case(&conv_addr.as_canonical()) && pv as u64 == agent_pol_ver {
                         released_agent = true;
                     } else if rk == "worker" && ra.eq_ignore_ascii_case(&worker_addr.as_canonical()) && pv as u64 == worker_pol_ver {
                         released_worker = true;
