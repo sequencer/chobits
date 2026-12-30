@@ -1,3 +1,4 @@
+import { reloadStudio } from '../../lib/reloadStudio';
 import { matchesThreadIdentity } from '../../types/models';
 import { memo, useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
 import {
@@ -481,6 +482,23 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
               <Grid fullWidth className="cb-grid-default">
                 <Column sm={4} md={8} lg={16}>
                   <BrowserNotificationSettings key={viewer} viewer={viewer} />
+                </Column>
+              </Grid>
+
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
+                  <Tile className="cb-settings-card">
+                    <SectionHeader
+                      id="settings-reload-heading"
+                      title={t('settingsReloadTitle')}
+                      subtitle={t('settingsReloadDesc')}
+                      action={
+                        <Button type="button" kind="tertiary" size="sm" renderIcon={Restart} onClick={reloadStudio}>
+                          {t('errorBoundaryReloadBtn')}
+                        </Button>
+                      }
+                    />
+                  </Tile>
                 </Column>
               </Grid>
 

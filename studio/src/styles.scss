@@ -1238,6 +1238,7 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
 
 .cb-scoped-error-actions {
   display: flex;
+  flex-wrap: wrap;
   flex-direction: row;
   gap: $spacing-03;
   align-items: center;

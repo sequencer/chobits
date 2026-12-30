@@ -82,6 +82,8 @@ export const SHELL_MESSAGES = definePairs({
   completionFailed: ["无法保存补全设置。", "Could not save completion settings."],
   settingsThemeDarkDesc: ["柔和低眩光深色背景，适合长时间编码与夜间使用。", "Low-glare dark surfaces for extended coding and night work."],
   settingsLanguageSection: ["界面语言 (i18n)", "Interface Language (i18n)"],
+  settingsReloadTitle: ["重新加载 Studio", "Reload Studio"],
+  settingsReloadDesc: ["如果更新后页面无法正常显示，请先保存更改，再从服务器加载最新版本。", "If pages fail to load after an update, save your changes and reload the latest version from the server."],
   browserNotifications: ["浏览器通知", "Browser notifications"],
   browserNotificationsDesc: ["当 Studio 在后台打开时，收到提及或已订阅话题的新帖子时通知你。通知会显示作者和话题标题。", "While Studio is open in the background, get alerts for mentions and new posts in subscribed threads. Alerts show the author and thread title."],
   browserNotificationsToggle: ["在此浏览器中接收通知", "Show alerts in this browser"],

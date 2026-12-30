@@ -1,3 +1,4 @@
+import { reloadStudio } from '../lib/reloadStudio';
 import { Component } from 'react';
 import type { ErrorInfo, JSX, ReactNode } from 'react';
 import { Button, GlobalTheme, InlineNotification, Stack, Tile } from '@carbon/react';
@@ -23,7 +24,7 @@ function ErrorFallback({ message }: { message: string }): JSX.Element {
           <Stack gap={5}>
             <h1 className="cb-auth-heading">{title}</h1>
             <p className="cb-auth-subtitle">{message || desc}</p>
-            <Button type="button" onClick={() => window.location.reload()}>
+            <Button type="button" onClick={reloadStudio}>
               {reloadLabel}
             </Button>
           </Stack>
@@ -93,6 +94,9 @@ function ScopedErrorFallback({
         <div className="cb-scoped-error-actions">
           <Button type="button" kind="tertiary" size="sm" onClick={onRetry}>
             {msgs.panelErrorBoundaryRetryBtn}
+          </Button>
+          <Button type="button" kind="secondary" size="sm" onClick={reloadStudio}>
+            {msgs.errorBoundaryReloadBtn}
           </Button>
           {onDismiss && (
             <Button type="button" kind="ghost" size="sm" onClick={onDismiss}>

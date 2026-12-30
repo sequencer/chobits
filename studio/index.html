@@ -12,6 +12,24 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- Run before Vite's entry module, even when the previous build is gone. -->
+    <script>
+      (() => {
+        const url = new URL(location.href);
+        if (url.searchParams.has('_studioReload')) {
+          url.searchParams.delete('_studioReload');
+          history.replaceState(history.state, '', url.href);
+          return; // Never retry a failed refresh automatically.
+        }
+        function retryEntry(event) {
+          if (!(event.target instanceof HTMLScriptElement) || event.target.type !== 'module') return;
+          url.searchParams.set('_studioReload', String(Date.now()));
+          location.replace(url.href);
+        }
+        window.addEventListener('error', retryEntry, true);
+        window.addEventListener('load', () => window.removeEventListener('error', retryEntry, true), { once: true });
+      })();
+    </script>
     <title>Chobits Studio — 联邦多身份协作与智能体工作台</title>
   </head>
   <body>
