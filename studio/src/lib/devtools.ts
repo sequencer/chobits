@@ -5,7 +5,7 @@ import {
 import { formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from './identityPrettifier';
 import { formatLocalTime } from './localTime';
 import { buildRedditCommentTree, type RedditCommentNode } from './redditTree';
-import { computeCacheHitPct, computeRunTimings, formatDurationMs, safeTimestampDeltaMs } from './runMetrics';
+import { computeCacheHitPct, computeRunTimings, formatDurationMs, promptTokens, safeTimestampDeltaMs } from './runMetrics';
 
 export type InspectorPresentation = 'session-log' | 'chat-node';
 export interface DevtoolsChatTarget { postSeq?: number; runId?: string; holdId?: string; eventId?: string; }
@@ -567,6 +567,7 @@ export function buildProfilerSnapshot(
   let firstFrameSum = 0, firstFrameCount = 0;
 
   let hasUsage = false;
+  let cachePrompt = 0, cacheReused = 0;
   let tokInput = 0, tokOutput = 0, tokCacheRead = 0, tokReasoning = 0;
   let costSum = 0, hasCost = false;
 
@@ -674,10 +675,16 @@ export function buildProfilerSnapshot(
       const packed = maxMeasuredEndMs > 0 ? assignProfilerLanes(spans, maxMeasuredEndMs) : { laneCount: 0, items: [] };
 
       const usage = run.usage ?? null;
+      const harness = run.harness ?? ident?.harness;
+      const cacheReusePct = usage ? computeCacheHitPct(usage, harness) : null;
       let contextTokens: number | null = null;
       let contextDeltaTokens: number | null = null;
       if (usage) {
         hasUsage = true;
+        if (cacheReusePct !== null) {
+          cachePrompt += promptTokens(usage, harness)!;
+          cacheReused += usage.cachedInputTokens!;
+        }
         tokInput += usage.inputTokens ?? 0;
         tokOutput += usage.outputTokens ?? 0;
         tokCacheRead += usage.cachedInputTokens ?? 0;
@@ -713,7 +720,7 @@ export function buildProfilerSnapshot(
         cachedTokens: usage?.cachedInputTokens ?? null,
         outputTokens: usage?.outputTokens ?? null,
         reasoningTokens: usage?.reasoningTokens ?? null,
-        cacheReusePct: usage ? computeCacheHitPct(usage) : null,
+        cacheReusePct,
         costUsd: usage && typeof usage.costUsd === 'number' ? usage.costUsd : null,
         laneCount: packed.laneCount,
         laneItems: packed.items,
@@ -755,7 +762,6 @@ export function buildProfilerSnapshot(
     });
   }
 
-  const totalInputAndCache = tokInput + tokCacheRead;
   exec.turns = turns.length;
 
   return {
@@ -773,7 +779,7 @@ export function buildProfilerSnapshot(
       output: tokOutput,
       cacheRead: tokCacheRead,
       reasoning: tokReasoning,
-      cacheReusePct: hasUsage && totalInputAndCache > 0 ? Math.round((tokCacheRead / totalInputAndCache) * 100) : null,
+      cacheReusePct: cachePrompt > 0 ? Math.round((cacheReused / cachePrompt) * 100) : null,
       costUsd: hasCost ? costSum : null,
     },
     turns,

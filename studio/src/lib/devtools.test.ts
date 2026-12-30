@@ -209,6 +209,14 @@ describe('devtools models', () => {
     });
     const step = snap.turns[0]!.steps[0]!;
     expect(step.laneItems.map((l) => l.span.kind)).toEqual(['run', 'queue', 'tool']);
+
+    const codex = realThread.items[1]!;
+    if (codex.type !== 'run') throw new Error('Missing run fixture');
+    codex.harness = 'codex';
+    codex.usage = { inputTokens: 4000, cachedInputTokens: 3000 };
+    const codexSnapshot = buildProfilerSnapshot(realThread, INITIAL_IDENTITIES, []);
+    expect(codexSnapshot.tokens.cacheReusePct).toBe(75);
+    expect(codexSnapshot.turns[0]!.steps[0]!.cacheReusePct).toBe(75);
   });
 
   it('parses agy, codex, and generic harness frames and emits lifecycle + step-end finishedAt rows', () => {

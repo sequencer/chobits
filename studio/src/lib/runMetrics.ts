@@ -1,30 +1,10 @@
 import type { RunToolEvent, RunUsageMetrics, ThreadRunItem } from '../types/models';
-import { resolveEventStatus } from './runStatus';
 
 export interface RunTimings {
   wallMs: number | null;
   claimLatencyMs: number | null;
   firstFrameLatencyMs: number | null;
   measuredToolMs: number | null;
-}
-
-export interface RunToolSummary {
-  name: string;
-  count: number;
-  errorCount: number;
-  measuredDurationMs: number | null;
-}
-
-export interface RunEventStats {
-  totalEvents: number;
-  toolCount: number;
-  thoughtCount: number;
-  blobCount: number;
-  responseCount: number;
-  runningCount: number;
-  errorCount: number;
-  topTools: RunToolSummary[];
-  topToolsByTime: (RunToolSummary & { measuredDurationMs: number })[];
 }
 
 /** Parses human duration strings (`"840ms"`, `"4.2s"`, `"1m 12s"`). Returns `null` when unparseable. */
@@ -75,8 +55,7 @@ function isToolLikeEvent(ev: RunToolEvent): boolean {
   return ev.kind === 'tool' || ev.kind === 'blob';
 }
 
-/** Computes strictly real run timing metrics from timestamps, duration strings, and measured events. */
-export function computeRunTimings(run: ThreadRunItem, nowMs?: number): RunTimings {
+export function runDurationMs(run: ThreadRunItem, nowMs?: number): number | null {
   const startMs = Date.parse(run.startedAt);
   let wallMs: number | null = null;
   if (run.finishedAt) {
@@ -85,10 +64,12 @@ export function computeRunTimings(run: ThreadRunItem, nowMs?: number): RunTiming
     const ref = nowMs ?? Date.now();
     wallMs = Math.max(0, Math.round(ref - startMs));
   }
-  if (wallMs === null) {
-    wallMs = parseDurationMsStrict(run.duration);
-  }
+  return wallMs ?? parseDurationMsStrict(run.duration);
+}
 
+/** Computes real timings from timestamps, duration strings, and measured events. */
+export function computeRunTimings(run: ThreadRunItem, nowMs?: number): RunTimings {
+  const wallMs = runDurationMs(run, nowMs);
   const claimLatencyMs = safeTimestampDeltaMs(run.claimedAt, run.startedAt);
   const firstFrameLatencyMs = safeTimestampDeltaMs(run.rawFrames?.[0]?.createdAt, run.startedAt);
 
@@ -109,68 +90,36 @@ export function computeRunTimings(run: ThreadRunItem, nowMs?: number): RunTiming
   };
 }
 
-/** Computes exact counts and per-tool aggregates from real `run.events`. */
-export function computeRunEventStats(run: ThreadRunItem): RunEventStats {
-  let toolCount = 0;
-  let thoughtCount = 0;
-  let blobCount = 0;
-  let responseCount = 0;
-  let runningCount = 0;
-  let errorCount = 0;
-  const toolMap = new Map<string, { count: number; errorCount: number; durSum: number; hasDur: boolean }>();
-
-  for (const ev of run.events) {
-    if (ev.kind === 'tool') toolCount += 1;
-    else if (ev.kind === 'thought') thoughtCount += 1;
-    else if (ev.kind === 'blob') blobCount += 1;
-    else if (ev.kind === 'response') responseCount += 1;
-
-    const status = resolveEventStatus(ev, run.status);
-    if (status === 'running') runningCount += 1;
-    else if (status === 'error') errorCount += 1;
-
-    if (isToolLikeEvent(ev)) {
-      const entry = toolMap.get(ev.label) ?? { count: 0, errorCount: 0, durSum: 0, hasDur: false };
-      entry.count += 1;
-      if (status === 'error') entry.errorCount += 1;
-      if (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) && ev.durationMs >= 0) {
-        entry.durSum += ev.durationMs;
-        entry.hasDur = true;
-      }
-      toolMap.set(ev.label, entry);
-    }
-  }
-
-  const tools: RunToolSummary[] = [...toolMap.entries()]
-    .map(([name, st]) => ({
-      name,
-      count: st.count,
-      errorCount: st.errorCount,
-      measuredDurationMs: st.hasDur ? Math.round(st.durSum) : null,
-    }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  const topToolsByTime = tools
-    .filter((tool): tool is RunToolSummary & { measuredDurationMs: number } => tool.measuredDurationMs !== null)
-    .sort((a, b) => b.measuredDurationMs - a.measuredDurationMs)
-    .slice(0, 8);
-
-  return {
-    totalEvents: run.events.length,
-    toolCount,
-    thoughtCount,
-    blobCount,
-    responseCount,
-    runningCount,
-    errorCount,
-    topTools: tools.slice(0, 8),
-    topToolsByTime,
-  };
+export function tokenPercentage(part?: number, total?: number): number | null {
+  if (part == null || total == null || !Number.isFinite(part) || !Number.isFinite(total) || part < 0 || total <= 0) return null;
+  return Math.round((part / total) * 1000) / 10;
 }
 
-/** Returns cache hit percentage (`0..100`) rounded to 1 decimal, or `null` when prompt tokens are zero. */
-export function computeCacheHitPct(usage: RunUsageMetrics): number | null {
-  if (usage.inputTokens === undefined || usage.cachedInputTokens === undefined) return null;
-  const denom = usage.inputTokens + usage.cachedInputTokens;
-  if (denom <= 0) return null;
-  return Math.round((usage.cachedInputTokens / denom) * 1000) / 10;
+// Codex includes cached tokens in input. Other worker counters report them separately.
+export function promptTokens(usage: RunUsageMetrics, harness?: string): number | undefined {
+  const { inputTokens, cachedInputTokens = 0 } = usage;
+  if (inputTokens == null || inputTokens < 0 || cachedInputTokens < 0) return undefined;
+  return harness === 'codex' ? inputTokens : inputTokens + cachedInputTokens;
+}
+
+export function computeCacheHitPct(usage: RunUsageMetrics, harness?: string): number | null {
+  const prompt = promptTokens(usage, harness);
+  if (prompt == null || usage.cachedInputTokens == null || usage.cachedInputTokens > prompt) return null;
+  return tokenPercentage(usage.cachedInputTokens, prompt);
+}
+
+export function tokenDistribution(usage: RunUsageMetrics, harness?: string) {
+  const input = promptTokens(usage, harness);
+  const { outputTokens: output, reasoningTokens = 0 } = usage;
+  if (input == null || output == null || output < 0 || !Number.isFinite(input + output) || input + output === 0) return [];
+  // Only split output when the reported reasoning count fits inside it.
+  const reasoning = reasoningTokens > 0 && reasoningTokens <= output ? reasoningTokens : 0;
+  const parts = [
+    { key: 'dtInputLabel', count: input },
+    { key: 'runReasoningLabel', count: reasoning },
+    { key: reasoning ? 'runOtherOutput' : 'dtOutputLabel', count: output - reasoning },
+  ] as const;
+  return parts.filter(({ count }) => count > 0).map((part) => ({
+    ...part, percent: tokenPercentage(part.count, input + output)!,
+  }));
 }

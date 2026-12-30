@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
   Button, Dropdown, InlineNotification, Layer,
-  Table, TableBody, TableCell, TableRow, TextInput, Tile, preview__IconIndicator as IconIndicator,
+  DefinitionTooltip, ProgressBar, TextInput, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
@@ -11,24 +11,25 @@ import { NoDataEmptyState } from '@carbon/ibm-products';
 import { matchesThreadIdentity } from '../../types/models';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { resolveSelectedRunHelper } from '../../api/studioHelpers';
-import { CarbonSimpleBarChart } from '../../components/CarbonCharts';
+import { CarbonTreemap } from '../../components/CarbonCharts';
 import { Avatar } from '../../components/Avatar';
 import { DROPDOWN_MESSAGES, translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { formatCompactTokens, formatUsd } from '../../lib/harnessTelemetry';
+import { needsRunFrames } from '../../api/runStream';
+import { toolResultShares } from '../../lib/toolResultUsage';
 import { formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime, formatLocalTime } from '../../lib/localTime';
 import {
-  computeCacheHitPct, computeRunEventStats, computeRunTimings, formatDurationMs, type RunEventStats,
+  computeCacheHitPct, runDurationMs, formatDurationMs, promptTokens, tokenDistribution, tokenPercentage,
 } from '../../lib/runMetrics';
 import {
   ACTIVITY_STATUS_INDICATOR, formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR,
 } from '../../lib/runStatus';
 import { useTransientValue } from '../../lib/useTimers';
-import type { RunToolEvent, RunUsageMetrics, Thread, ThreadRunItem } from '../../types/models';
-import '../../styles/carbon-data-table.scss';
+import type { RunToolEvent, RunUsageMetrics, Thread, ThreadRunFrame, ThreadRunItem } from '../../types/models';
+import '../../styles/carbon-tooltip.scss';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
 import '../../lib/carbonSetup';
@@ -308,68 +309,82 @@ const TurnActivity = memo(function TurnActivity({ run }: { run: ThreadRunItem })
   );
 });
 
-function ReportedUsage({ usage }: { usage: RunUsageMetrics }) {
-  const tp = useSliceT(PANEL_MESSAGES);
-  const tokens = (count?: number) => count === undefined ? '—' : `${formatCompactTokens(count)} ${tp('tokensUnit')}`;
-  const cacheHit = computeCacheHitPct(usage);
-  const rows: [string, string][] = [
-    [tp('dtInputLabel'), tokens(usage.inputTokens)],
-    [tp('dtCacheReadLabel'), tokens(usage.cachedInputTokens)],
-    [tp('cacheHit'), cacheHit === null ? '—' : `${cacheHit}%`],
-    [tp('dtOutputLabel'), tokens(usage.outputTokens)],
-  ];
-  if (usage.reasoningTokens !== undefined && usage.reasoningTokens > 0) rows.push([tp('runReasoningLabel'), tokens(usage.reasoningTokens)]);
-  if (usage.contextUsedTokens !== undefined) {
-    const limit = usage.contextLimitTokens === undefined ? '' : ` / ${formatCompactTokens(usage.contextLimitTokens)}`;
-    rows.push([tp('runContextLabel'), formatCompactTokens(usage.contextUsedTokens) + limit]);
-  }
-  if (usage.costUsd !== undefined) rows.push([tp('costLabel'), formatUsd(usage.costUsd)]);
+function percentLabel(percent: number) {
+  if (percent > 0 && percent < 0.1) return '<0.1%';
+  return `${Math.round(percent * 10) / 10}%`;
+}
 
+function TokenShare({ label, percent, detail, meter = false }: {
+  label: string; percent: number; detail: string; meter?: boolean;
+}) {
   return (
-    <SectionCard cardId="usage" title={tp('runUsageTitle')}>
-      <Table size="xs" className="cb-run-usage" aria-label={tp('runUsageTitle')}>
-        <TableBody>
-          {rows.map(([label, value]) => (
-            <TableRow key={label}>
-              <th scope="row">{label}</th>
-              <TableCell>{value}</TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </SectionCard>
+    <div className="cb-run-share">
+      <div className="cb-wb-row-between">
+        <span>{label}</span>
+        <DefinitionTooltip align="top-right" openOnHover definition={detail} triggerClassName="cb-run-percent">
+          {percentLabel(percent)}
+        </DefinitionTooltip>
+      </div>
+      {meter && <ProgressBar size="small" label={label} hideLabel value={percent} />}
+    </div>
   );
 }
 
-const ToolCharts = memo(function ToolCharts({ stats }: { stats: RunEventStats }) {
+const UsageSummary = memo(function UsageSummary({ usage, harness }: { usage: RunUsageMetrics; harness?: string }) {
   const tp = useSliceT(PANEL_MESSAGES);
-  const calls = tp('topToolsLabel');
-  const time = tp('runToolTimeChart');
-  const charts = [
-    {
-      label: calls,
-      data: stats.topTools.map((tool) => ({ group: calls, key: tool.name, value: tool.count })),
-    },
-    {
-      label: time,
-      data: stats.topToolsByTime.map((tool) => ({ group: time, key: tool.name, value: tool.measuredDurationMs })),
-      formatValue: formatDurationMs,
-    },
-  ];
+  const { locale } = useI18n();
+  const cache = computeCacheHitPct(usage, harness);
+  const context = tokenPercentage(usage.contextUsedTokens, usage.contextLimitTokens);
+  const distribution = tokenDistribution(usage, harness);
+  const counts = (...values: number[]) => `${values.map((n) => n.toLocaleString(locale)).join(' / ')} ${tp('tokensUnit')}`;
+  return (
+    <>
+      {context !== null && (
+        <TokenShare label={tp('runContextLabel')} percent={context} meter
+          detail={counts(usage.contextUsedTokens!, usage.contextLimitTokens!)} />
+      )}
+      {cache !== null && (
+        <TokenShare label={tp('runCacheReuse')} percent={cache}
+          detail={counts(usage.cachedInputTokens!, promptTokens(usage, harness)!)} />
+      )}
+      {distribution.length > 0 && (
+        <figure className="cb-run-breakdown">
+          <figcaption>{tp('runDistribution')}</figcaption>
+          {distribution.map(({ key, percent, count }) => (
+            <TokenShare key={key} label={tp(key)} percent={percent} detail={counts(count)} meter />
+          ))}
+        </figure>
+      )}
+    </>
+  );
+});
 
-  return charts.map(({ label, data, formatValue }) => {
-    if (!data.length) return null;
-    return (
-      <figure key={label} className="cb-wb-chart-box">
-        <figcaption className="cb-wb-section-label">{label}</figcaption>
-        <span className="cds--visually-hidden">
-          {data.map(({ key, value }) => `${key} ${formatValue ? formatValue(value) : value}`).join(', ')}
-        </span>
-        {/* Carbon places the first horizontal bar at the bottom. */}
-        <CarbonSimpleBarChart horizontal data={[...data].reverse()} formatValue={formatValue} height={`${data.length * 28 + 40}px`} />
-      </figure>
-    );
-  });
+const ToolResults = memo(function ToolResults({ frames }: { frames: ThreadRunFrame[] }) {
+  const tp = useSliceT(PANEL_MESSAGES);
+  const rows = useMemo(() => toolResultShares(frames), [frames]);
+  const data = useMemo(() => rows.map(({ name, percent }, index) => {
+    // Small leaves share their rank with the full label in the list below.
+    const rank = String(index + 1);
+    const label = name ?? tp('runOtherTools');
+    const fits = percent >= 20 && label.length <= (percent >= 40 ? 12 : 5);
+    return { name: fits ? `${rank}. ${label}` : rank, value: percent };
+  }), [rows, tp]);
+  if (!rows.length) return null;
+  return (
+    <figure className="cb-run-breakdown">
+      <figcaption>{tp('runToolResults')}</figcaption>
+      {rows.length > 1 && <div aria-hidden="true"><CarbonTreemap data={data} /></div>}
+      <ol className="cb-wb-list">
+        {rows.map(({ name, percent }, index) => (
+          <li key={index} className="cb-wb-row-between">
+            <span>{rows.length > 1 && <span className="cb-run-rank" aria-hidden="true">{index + 1}.</span>}{name ?? tp('runOtherTools')}</span>
+            <span className="cb-wb-mono">{percentLabel(percent)}</span>
+          </li>
+        ))}
+      </ol>
+      <p className="cb-wb-helper">{tp('runToolEstimate')}</p>
+    </figure>
+  );
 });
 
 export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
@@ -427,6 +442,7 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
   const tp = useSliceT(PANEL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
   const access = getThreadAccess(thread);
+  const harness = useStudioSelector((s) => selectedRun.harness ?? s.getIdentity(selectedRun.agent)?.harness);
   const [reconcileNote, setReconcileNote] = useState('');
   const [reconciling, setReconciling] = useState(false);
   const [copiedSessionFlag, triggerCopiedSession] = useTransientValue<boolean>(1400);
@@ -445,26 +461,23 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
     [executionHolds, selectedRun, thread],
   );
 
-  const timings = useMemo(
-    () => computeRunTimings(selectedRun, isSelectedRunning ? nowMs : undefined),
-    [selectedRun, isSelectedRunning, nowMs],
-  );
-  const eventStats = useMemo(() => computeRunEventStats(selectedRun), [selectedRun]);
+  const wallMs = runDurationMs(selectedRun, isSelectedRunning ? nowMs : undefined);
+  const { hydrateRunFrames } = actions;
+  const missingFrames = needsRunFrames(selectedRun);
+  useEffect(() => {
+    if (missingFrames && selectedRun.events.some((event) => event.kind === 'tool')) {
+      hydrateRunFrames(thread.id, selectedRun.runId);
+    }
+  }, [hydrateRunFrames, missingFrames, selectedRun, thread.id]);
 
   const handleCopySession = useCallback((sid: string) => {
     void navigator.clipboard?.writeText(sid).catch(() => {});
     triggerCopiedSession(true);
   }, [triggerCopiedSession]);
 
-  const loadedFrames = selectedRun.rawFrames?.length ?? 0;
-  const totalFrames = selectedRun.lastFrameSeq ?? loadedFrames;
-
-  const durationDisplay = timings.wallMs !== null
-    ? formatDurationMs(timings.wallMs)
+  const durationDisplay = wallMs !== null
+    ? formatDurationMs(wallMs)
     : selectedRun.duration?.trim() || '—';
-  const claimDisplay = timings.claimLatencyMs !== null ? `+${formatDurationMs(timings.claimLatencyMs)}` : '—';
-  const firstFrameDisplay = timings.firstFrameLatencyMs !== null ? `+${formatDurationMs(timings.firstFrameLatencyMs)}` : null;
-
   const metaRows: { label: string; value: ReactNode }[] = [];
   if (selectedRun.workerId) metaRows.push({ label: tp('runWorkerLabel'), value: selectedRun.workerId });
   if (selectedRun.sessionId) {
@@ -486,15 +499,6 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
   } else if (selectedRun.leaseExpiresAt && selectedRun.status === 'running') {
     metaRows.push({ label: tp('runLeaseExpiresLabel'), value: formatLocalDateTime(selectedRun.leaseExpiresAt) });
   }
-  if (firstFrameDisplay !== null) metaRows.push({ label: tp('runFirstFrameLabel'), value: firstFrameDisplay });
-  if (timings.measuredToolMs !== null) metaRows.push({ label: tp('runToolTimeLabel'), value: formatDurationMs(timings.measuredToolMs) });
-  if (selectedRun.lastCheckpointSeq !== undefined || totalFrames > 0) {
-    metaRows.push({
-      label: tp('runCheckpointLabel'),
-      value: `#${selectedRun.lastCheckpointSeq ?? 0} · ${tp('runFramesCount', { loaded: loadedFrames, total: totalFrames })}`,
-    });
-  }
-
   return (
     <>
       <SectionCard
@@ -558,41 +562,24 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
         )}
       </SectionCard>
 
-      {selectedRun.usage && <ReportedUsage usage={selectedRun.usage} />}
-
       <SectionCard cardId="summary" Icon={Time} title={tp('runSummaryTitle')}>
-        <div className="cb-wb-kpi-grid">
-          <div className="cb-wb-kpi-tile">
-            <strong className="cb-wb-kpi-num">{durationDisplay}</strong>
-            <span className="cb-wb-kpi-label">{tp('runDurationLabel')}</span>
-          </div>
-          <div className="cb-wb-kpi-tile">
-            <strong className="cb-wb-kpi-num">{claimDisplay}</strong>
-            <span className="cb-wb-kpi-label">{tp('runClaimLatencyLabel')}</span>
-          </div>
-          <div className="cb-wb-kpi-tile">
-            <strong className="cb-wb-kpi-num">
-              {eventStats.toolCount + eventStats.blobCount}
-              {eventStats.errorCount > 0 ? ` (${eventStats.errorCount}!)` : ''}
-            </strong>
-            <span className="cb-wb-kpi-label">{tp('toolsLabel')}</span>
-          </div>
-          <div className="cb-wb-kpi-tile">
-            <strong className="cb-wb-kpi-num">{eventStats.totalEvents}</strong>
-            <span className="cb-wb-kpi-label">{tp('stepsLabel')}</span>
-          </div>
+        <div className="cb-wb-row-between cb-run-duration">
+          <span>{tp('runDurationLabel')}</span>
+          <strong className="cb-wb-mono">{durationDisplay}</strong>
         </div>
-
-        {eventStats.topTools.length > 0 && <ToolCharts stats={eventStats} />}
-
-        <dl className="cb-wb-meta-dl">
-          {metaRows.map((row) => (
-            <div key={row.label} className="cb-wb-meta-dl-row">
-              <dt>{row.label}</dt>
-              <dd>{row.value}</dd>
-            </div>
-          ))}
-        </dl>
+        {selectedRun.usage && <UsageSummary usage={selectedRun.usage} harness={harness} />}
+        {!missingFrames && selectedRun.rawFrames?.length ? <ToolResults frames={selectedRun.rawFrames} /> : null}
+        <details className="cb-run-details">
+          <summary>{tp('runDetails')}</summary>
+          <dl className="cb-wb-meta-dl">
+            {metaRows.map((row) => (
+              <div key={row.label} className="cb-wb-meta-dl-row">
+                <dt>{row.label}</dt>
+                <dd>{row.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
 
         {linkedHolds.length > 0 && (
           <div className="cb-wb-stack">

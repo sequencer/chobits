@@ -6,6 +6,8 @@ import {
   MeterChart as RawMeterChart,
   SimpleBarChart as RawSimpleBarChart,
   StackedBarChart as RawStackedBarChart,
+  TreemapChart as RawTreemapChart,
+  type TreemapChartOptions,
   ScaleTypes,
   type BarChartOptions,
   type DonutChartOptions,
@@ -76,6 +78,7 @@ function withChartCleanup<T extends abstract new (...args: never[]) => CarbonBas
 
 const MeterChart = withChartCleanup(RawMeterChart);
 const DonutChart = withChartCleanup(RawDonutChart);
+const TreemapChart = withChartCleanup(RawTreemapChart);
 const SimpleBarChart = withChartCleanup(RawSimpleBarChart);
 const StackedBarChart = withChartCleanup(RawStackedBarChart);
 import { useStudioSelector } from '../api/studioContext';
@@ -83,6 +86,7 @@ import type {
   CarbonDonutBreakdownProps,
   CarbonQuotaMeterProps,
   CarbonSimpleBarChartProps,
+  CarbonTreemapProps,
   CarbonStackedBarChartProps,
 } from './CarbonCharts';
 
@@ -143,15 +147,7 @@ export function CarbonDonutBreakdownImpl({
   return <DonutChart data={nonEmpty} options={options} />;
 }
 
-export function CarbonSimpleBarChartImpl({
-  title,
-  data,
-  formatValue,
-  height = '180px',
-  horizontal = false,
-}: CarbonSimpleBarChartProps) {
-  const chartTheme = useCarbonChartTheme();
-  const ref = useRef<RawSimpleBarChart>(null);
+function useChartResize(ref: React.RefObject<RawTreemapChart | RawSimpleBarChart | null>) {
   // Carbon's internal observer stays attached after destroy. Disconnect ours
   // when switching runs and ignore height changes caused by the chart itself.
   useEffect(() => {
@@ -169,7 +165,36 @@ export function CarbonSimpleBarChartImpl({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, []);
+  }, [ref]);
+}
+
+export function CarbonTreemapImpl({ data, height = '132px' }: CarbonTreemapProps) {
+  const chartTheme = useCarbonChartTheme();
+  const ref = useRef<RawTreemapChart>(null);
+  useChartResize(ref);
+  const leaves = useMemo(() => data.map((d) => ({ ...d, showLabel: true })), [data]);
+  const options = useMemo<TreemapChartOptions>(() => ({
+    theme: chartTheme,
+    height,
+    resizable: false,
+    animations: false,
+    toolbar: { enabled: false },
+    legend: { enabled: false },
+    tooltip: { enabled: false },
+  }), [chartTheme, height]);
+  return <TreemapChart ref={ref} data={leaves} options={options} />;
+}
+
+export function CarbonSimpleBarChartImpl({
+  title,
+  data,
+  formatValue,
+  height = '180px',
+  horizontal = false,
+}: CarbonSimpleBarChartProps) {
+  const chartTheme = useCarbonChartTheme();
+  const ref = useRef<RawSimpleBarChart>(null);
+  useChartResize(ref);
   const options = useMemo<BarChartOptions>(() => {
     const max = data.reduce((m, d) => Math.max(m, d.value), 0);
     const smallIntegers = max > 0 && max <= 6 && data.every((d) => Number.isInteger(d.value));

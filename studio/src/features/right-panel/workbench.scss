@@ -1,6 +1,7 @@
 @use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
+@use '@carbon/styles/scss/components/progress-bar';
 
 // Chobits Studio Right Workbench & DevTools — IBM Carbon v11
 
@@ -275,25 +276,33 @@
 }
 .cb-run-steer { @include col($spacing-02); }
 
-// Reported usage and execution summary
-.cb-run-usage.cds--data-table {
-  th, td {
-    padding-inline: $spacing-02;
-    background: transparent;
-    border-block-end: 1px solid var(--cds-border-subtle-01);
-    overflow-wrap: anywhere;
-  }
-  th { @include type.type-style('label-01'); color: var(--cds-text-secondary); text-align: start; }
-  td { @include mono-code; text-align: end; color: var(--cds-text-primary); }
-  tr:last-child > * { border-block-end: 0; }
+// Execution summary
+.cb-run-duration, .cb-run-share, .cb-run-breakdown, .cb-run-details {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-primary);
 }
-figure.cb-wb-chart-box { margin: 0; }
+.cb-run-share { @include col($spacing-01); }
+.cb-run-percent { @include mono-code; color: var(--cds-text-primary); }
+.cb-run-breakdown {
+  @include col($spacing-03);
+  margin: 0;
+  min-inline-size: 0;
+  padding-block-start: $spacing-03;
+  border-block-start: 1px solid var(--cds-border-subtle-01);
+  figcaption { @include type.type-style('heading-compact-01'); }
+  ol { @include col($spacing-02); }
+  li span:first-child { @include mono-code; overflow-wrap: anywhere; }
+  li span:last-child { flex: none; }
+}
+.cb-run-rank { margin-inline-end: $spacing-03; color: var(--cds-text-secondary); }
+.cb-run-details > summary {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+  cursor: pointer;
+  padding-block: $spacing-02;
+  &:focus-visible { @include focus-inset; }
+}
 .cb-wb-chart-box { position: relative; width: 100%; min-width: 0; padding: $spacing-02 0; overflow: hidden; flex-shrink: 0; }
-.cb-wb-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: $spacing-02; }
-.cb-wb-kpi-tile { @include col($spacing-01); padding: $spacing-03; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-01); min-width: 0; }
-.cb-wb-kpi-num { font-family: var(--mono); @include type.type-style('heading-compact-02'); color: var(--cds-text-primary); }
-.cb-wb-kpi-label { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
-
 .cb-wb-meta-dl { @include col($spacing-02); margin: 0; padding: $spacing-03; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-00); }
 .cb-wb-meta-dl-row {
   @include row($spacing-02, center);

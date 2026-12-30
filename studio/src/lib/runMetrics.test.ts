@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ThreadRunItem } from '../types/models';
 import {
   computeCacheHitPct,
-  computeRunEventStats,
+  tokenDistribution,
+  tokenPercentage,
   computeRunTimings,
   formatDurationMs,
   parseDurationMsStrict,
@@ -66,38 +67,29 @@ describe('runMetrics utilities', () => {
     expect(computeRunTimings(running, Date.parse('2026-12-25T10:00:03.500Z')).wallMs).toBe(3500);
   });
 
-  it('aggregates exact event stats, tool durations, and cache hit pct', () => {
-    const run = makeRun({
-      events: [
-        { time: '10:00:01', kind: 'thought', status: 'done', label: 'plan', detail: '' },
-        { time: '10:00:02', kind: 'tool', status: 'done', label: 'read_file', detail: 'a.ts', durationMs: 100 },
-        { time: '10:00:03', kind: 'tool', status: 'error', label: 'read_file', detail: 'b.ts', durationMs: 50 },
-        { time: '10:00:04', kind: 'tool', status: 'done', label: 'bash', detail: 'echo ok' },
-      ],
-    });
-    const stats = computeRunEventStats(run);
-    expect(stats.totalEvents).toBe(4);
-    expect(stats.toolCount).toBe(3);
-    expect(stats.thoughtCount).toBe(1);
-    expect(stats.errorCount).toBe(1);
-    expect(stats.topTools).toEqual([
-      { name: 'read_file', count: 2, errorCount: 1, measuredDurationMs: 150 },
-      { name: 'bash', count: 1, errorCount: 0, measuredDurationMs: null },
-    ]);
-
-    expect(computeCacheHitPct({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 10, reasoningTokens: 0 })).toBeNull();
-    expect(computeCacheHitPct({ inputTokens: 200, cachedInputTokens: 800, outputTokens: 50, reasoningTokens: 0 })).toBe(80);
+  it('uses the reported context window and handles empty or unavailable counters', () => {
+    expect(tokenPercentage(0, 100)).toBe(0);
+    expect(tokenPercentage(2, 3)).toBe(66.7);
+    expect(tokenPercentage(5, 0)).toBeNull();
+    expect(tokenPercentage(undefined, 100)).toBeNull();
+    expect(tokenPercentage(-2, 5)).toBeNull();
+    expect(computeCacheHitPct({ inputTokens: 0, cachedInputTokens: 0 })).toBeNull();
+    expect(computeCacheHitPct({ inputTokens: 200, cachedInputTokens: 800 })).toBe(80);
+    expect(computeCacheHitPct({ inputTokens: 200, cachedInputTokens: 0 })).toBe(0);
   });
 
-  it('ranks measured time across all tools even when a slow tool is rarely called', () => {
-    const step = { time: '10:00:01', kind: 'tool' as const, detail: '' };
-    const events = Array.from({ length: 8 }, (_, i) => ({ ...step, label: `tool-${i}`, durationMs: i }));
-    const stats = computeRunEventStats(makeRun({
-      events: [...events, ...events, { ...step, label: 'build', durationMs: 5000 }],
-    }));
-    expect(stats.topTools).toHaveLength(8);
-    expect(stats.topTools.some((tool) => tool.name === 'build')).toBe(false);
-    expect(stats.topToolsByTime).toHaveLength(8);
-    expect(stats.topToolsByTime[0]).toMatchObject({ name: 'build', measuredDurationMs: 5000 });
+  it('counts cached input and reasoning output once in each distribution', () => {
+    const usage = { inputTokens: 800, cachedInputTokens: 600, outputTokens: 200, reasoningTokens: 125 };
+    expect(computeCacheHitPct(usage, 'codex')).toBe(75);
+    expect(tokenDistribution(usage, 'codex')).toEqual([
+      { key: 'dtInputLabel', count: 800, percent: 80 },
+      { key: 'runReasoningLabel', count: 125, percent: 12.5 },
+      { key: 'runOtherOutput', count: 75, percent: 7.5 },
+    ]);
+    expect(tokenDistribution({ ...usage, inputTokens: 200 }, 'claude')).toEqual(tokenDistribution(usage, 'codex'));
+    expect(tokenDistribution({ inputTokens: 1 })).toEqual([]);
+    expect(tokenDistribution({ inputTokens: 0, outputTokens: 0 })).toEqual([]);
+    expect(tokenDistribution({ inputTokens: 0, outputTokens: 10, reasoningTokens: 15 }))
+      .toEqual([{ key: 'dtOutputLabel', count: 10, percent: 100 }]);
   });
 });

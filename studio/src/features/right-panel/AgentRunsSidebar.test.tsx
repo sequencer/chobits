@@ -75,13 +75,14 @@ it('keeps reconciliation and steering drafts scoped to their run', async () => {
   expect(steer()?.value).toBe('');
 });
 
-it('shows the selected identity once, with usage between the live turn and summary', async () => {
+it('shows the selected identity once, with one percentage-based summary below the live turn', async () => {
   await mount([{
     ...running, deliveryStage: 'running', streamPreview: 'Checking @alice@laptop~abcdef',
-    usage: { inputTokens: 10, outputTokens: 3, cachedInputTokens: 5, reasoningTokens: 1 },
+    usage: { inputTokens: 10, outputTokens: 5, cachedInputTokens: 5, reasoningTokens: 1,
+      contextUsedTokens: 12000, contextLimitTokens: 20000, costUsd: 0.42 },
   }]);
   const cards = Array.from(container.querySelectorAll<HTMLElement>('[data-runs-card]'));
-  expect(cards.map((card) => card.dataset.runsCard)).toEqual(['selector', 'turn', 'usage', 'summary']);
+  expect(cards.map((card) => card.dataset.runsCard)).toEqual(['selector', 'turn', 'summary']);
   expect(picker().querySelector('img')).toBeTruthy();
   for (const text of ['qwen-coder', 'opencode', 'qwen3-coder-480b', 'running']) {
     expect(picker().textContent).toContain(text);
@@ -96,33 +97,46 @@ it('shows the selected identity once, with usage between the live turn and summa
   expect(steps.tabIndex).toBe(0);
   expect(steps.contains(cards[1]!.querySelector('.cb-turn-note'))).toBe(false);
   expect(steps.contains(steer())).toBe(false);
-  const usage = cards[2]!.querySelector('table')!;
-  expect(Array.from(usage.rows, (row) => Array.from(row.cells, (cell) => cell.textContent)))
-    .toContainEqual(['Cache Hit', '33.3%']);
-  expect(cards[2]!.querySelector('.cb-wb-card-head')?.textContent).toBe('Reported Usage');
-  expect(cards[3]!.querySelectorAll('figure')).toHaveLength(1);
+  const summary = cards[2]!;
+  expect(summary.querySelector('.cb-wb-card-head')?.textContent).toBe('Execution Summary');
+  expect(summary.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('60');
+  expect(Array.from(summary.querySelectorAll('.cb-run-percent'), (el) => el.textContent))
+    .toEqual(['60%', '33.3%', '75%', '5%', '20%']);
+  const context = summary.querySelector('button')!;
+  expect(document.getElementById(context.getAttribute('aria-describedby')!)?.textContent).toContain('12,000 / 20,000 tokens');
+  expect(summary.textContent).not.toMatch(/Cost|\$0.42|Claim latency|Total tool time|Steps|Time by tool|Top Tool Calls/);
   expect(container.textContent).not.toContain('DevTools');
 });
 
-it('charts calls and measured tool time independently and leaves unknown usage unset', async () => {
+it('ranks captured tool results by estimated token share independently of time or frequency', async () => {
   const step = { time: '10:01', kind: 'tool' as const, status: 'done' as const, detail: '' };
   await mount([{
     ...running,
     events: [
       { ...step, label: 'read_file', durationMs: 60 },
       { ...step, label: 'read_file', durationMs: 40 },
-      { ...step, label: 'build', durationMs: 2500 },
-      { ...step, label: 'test' },
-      { ...step, kind: 'thought', label: 'plan', durationMs: 500 },
+      { ...step, label: 'build', durationMs: 5 },
     ],
-    usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 2, reasoningTokens: 0 },
+    rawFrames: ['a', 'b', 'abcdef'].map((result, i) => ({
+      frameSeq: i + 1, rawJson: JSON.stringify({ type: 'tool_execution_end',
+        toolCallId: String(i), toolName: i === 2 ? 'build' : 'read_file', result }),
+    })),
+    usage: { inputTokens: 0, cachedInputTokens: 0, contextUsedTokens: 100 },
   }]);
-  const charts = container.querySelectorAll('[data-runs-card="summary"] figure');
-  expect(charts).toHaveLength(2);
-  expect(charts[0]!.textContent).toContain('read_file 2, build 1, test 1');
-  expect(charts[1]!.textContent).toContain('build 2.5s, read_file 100ms');
-  expect(charts[1]!.textContent).not.toContain('test');
-  expect(container.querySelector('[data-runs-card="usage"] table')?.textContent).toContain('Cache Hit—');
+  const summary = container.querySelector('[data-runs-card="summary"]')!;
+  expect(summary.textContent).toContain('Tool result tokens (estimated)');
+  expect(Array.from(summary.querySelectorAll('li'), (li) => li.textContent)).toEqual(['1.build75%', '2.read_file25%']);
+  expect(summary.textContent).not.toMatch(/Cache reuse|Context used|Token distribution|abcdef/);
+});
+
+it('does not interpret tool arguments or incomplete frame pages as output', async () => {
+  await mount([{
+    ...running, turnId: 't', lastFrameSeq: 2, usage: undefined,
+    rawFrames: [{ frameSeq: 1, rawJson: JSON.stringify({ type: 'tool_execution_end', toolName: 'read', result: 'content' }) }],
+  }]);
+  const summary = container.querySelector('[data-runs-card="summary"]')!;
+  expect(summary.textContent).toContain('Duration');
+  expect(summary.querySelector('figure')).toBeNull();
 });
 
 it('jumps to the selected turn’s trigger and output from the turn header', async () => {

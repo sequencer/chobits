@@ -64,6 +64,23 @@ export function sameDemoIdentity(a?: string | null, b?: string | null): boolean 
   return pa.includes('@') && pa === parseIdentityAddress(b).shortAtSite.toLowerCase();
 }
 
+const sampleToolResults: Record<string, Record<string, string>> = {
+  'r-101': {
+    read_file: 'let mut reader = store.reader(path).await?;\nlet mut digest = Sha256::new();\nwhile let Some(chunk) = reader.next().await { digest.update(chunk?); }',
+    edit_file: 'Applied patch to src/federation/blobs.rs',
+    write_file: 'Created rtl/cache_ctrl.sv',
+    bash: 'running 26 tests\ntest result: ok. 26 passed; 0 failed; 0 ignored',
+  },
+  'r-103': {
+    read_file: 'async def test_backpressure(dut):\n    for cycle in range(50000):\n        dut.rready.value = rng.getrandbits(1)\n        await RisingEdge(dut.clk)',
+    bash: 'pytest collected 1 item\ntb/axi_stress_tb.py . [100%]',
+  },
+  'r-104': {
+    read_file: 'let staging = root.join(".staging").join(format!(".part-{id}"));\nlet mut file = File::create(&staging).await?;',
+    bash: 'test blobs::tests::partial_cleanup ... ok',
+  },
+};
+
 function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
   const frames: ThreadRunFrame[] = [{
     frameSeq: 1,
@@ -87,6 +104,7 @@ function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
           state: ev.status === 'running' ? 'running' : ev.status === 'error' ? 'failed' : 'completed',
           duration_seconds: ev.durationMs === undefined ? undefined : ev.durationMs / 1000,
           ...(stepType === 'tool' ? { tool_name: ev.label, detail: ev.detail } : {}),
+          ...(ev.kind === 'tool' && ev.status !== 'running' ? { result: sampleToolResults[run.runId]?.[ev.label] } : {}),
           ...(stepType === 'thought' ? { thought: ev.detail || ev.label } : {}),
           ...(stepType === 'agent_response' ? { response: ev.detail } : {}),
         },

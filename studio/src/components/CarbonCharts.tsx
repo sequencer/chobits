@@ -20,6 +20,11 @@ export interface CarbonDonutBreakdownProps {
   height?: string;
 }
 
+export interface CarbonTreemapProps {
+  data: { name: string; value: number }[];
+  height?: string;
+}
+
 export interface CarbonSimpleBarChartProps {
   formatValue?: (value: number) => string;
   title?: string;
@@ -40,6 +45,9 @@ const LazyQuotaMeter = lazy(() =>
 );
 const LazyDonutBreakdown = lazy(() =>
   import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonDonutBreakdownImpl })),
+);
+const LazyTreemap = lazy(() =>
+  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonTreemapImpl })),
 );
 const LazySimpleBarChart = lazy(() =>
   import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonSimpleBarChartImpl })),
@@ -71,6 +79,11 @@ export function CarbonQuotaMeter(props: CarbonQuotaMeterProps) {
 export function CarbonDonutBreakdown(props: CarbonDonutBreakdownProps) {
   if (!props.data.some((d) => Number.isFinite(d.value) && d.value > 0)) return null;
   return renderLazyChart(LazyDonutBreakdown, props, '210px');
+}
+
+export function CarbonTreemap(props: CarbonTreemapProps) {
+  if (props.data.length < 2) return null;
+  return renderLazyChart(LazyTreemap, props, '132px');
 }
 
 export function CarbonSimpleBarChart(props: CarbonSimpleBarChartProps) {
