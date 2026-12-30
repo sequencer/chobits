@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, InlineLoading, InlineNotification, TextArea } from '@carbon/react';
 import { FastIconButton as IconButton } from '../../components/FastCarbon';
-import { AiGenerate, Checkmark, ChevronDown, Edit, Renew } from '@carbon/icons-react';
+import { AiGenerate, Checkmark, ChevronDown, ChevronRight, Edit, Renew } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { useI18n, useSliceT } from '../../i18n/index';
@@ -47,6 +47,7 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
     [thread, identities, executionHolds],
   );
 
+  const [isExpanded, setIsExpanded] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [draftSummary, setDraftSummary] = useState(() => prettifyComposerText(thread.summary));
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -103,6 +104,18 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const isAuto = summaryMode === 'auto';
   const pillLabel = isAuto ? (effectiveName ? t('summaryAutoAgentPill', { agent: effectiveName }) : t('summaryAutoIdlePill')) : effectiveName;
   const canConfigure = canAdmin && localActiveAgents.length > 0;
+  const hasSummary = Boolean(thread.summary.trim());
+  const panelId = `thread-summary-panel-${thread.id}`;
+  const showEditor = isExpanded && isEditing && canTalk;
+  const showBody = isExpanded && !showEditor && hasSummary;
+  const showEmpty = isExpanded && !showEditor && !hasSummary && !summaryRun;
+  const hasPanel = showEditor || showBody || showEmpty;
+
+  const handleToggleExpanded = () => {
+    if (savingSummary) return;
+    if (isExpanded && isEditing) setIsEditing(false);
+    setIsExpanded((prev) => !prev);
+  };
   const handleManualRefresh = async () => {
     const reqThreadId = thread.id;
     setSummaryError(null);
@@ -138,16 +151,28 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   };
 
   return (
-    <section className="cb-summary-box">
+    <section className={`cb-summary-box${isExpanded ? '' : ' is-collapsed'}`}>
       <div className="cb-summary-head">
-        <h2 className="cb-summary-heading">{t('summaryTitle')}</h2>
+        <h2 className="cb-summary-heading">
+          <button
+            type="button"
+            className="cb-summary-toggle"
+            aria-expanded={isExpanded}
+            aria-controls={hasPanel ? panelId : undefined}
+            title={isExpanded ? t('summaryCollapse') : t('summaryExpand')}
+            onClick={handleToggleExpanded}
+          >
+            {isExpanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
+            <span>{t('summaryTitle')}</span>
+          </button>
+        </h2>
         <div className="cb-summary-head-actions">
           {canTalk && (
             <>
               <IconButton kind="ghost" size="sm" disabled={isRefreshing} label={t('summaryRefresh')} onClick={() => void handleManualRefresh()}><Renew size={16} /></IconButton>
               <IconButton
                 kind={isEditing ? 'tertiary' : 'ghost'} size="sm" disabled={savingSummary} label={isEditing ? t('summaryEditing') : t('summaryEdit')} aria-pressed={isEditing}
-                onClick={() => { setSummaryError(null); if (!isEditing) setDraftSummary(prettifyComposerText(thread.summary)); setIsEditing((prev) => !prev); }}
+                onClick={() => { setSummaryError(null); if (!isEditing) { setDraftSummary(prettifyComposerText(thread.summary)); setIsExpanded(true); } setIsEditing((prev) => !prev); }}
               ><Edit size={16} /></IconButton>
             </>
           )}
@@ -205,8 +230,8 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
         />
       )}
 
-      {isEditing && canTalk ? (
-        <div className="cb-summary-editor">
+      {showEditor ? (
+        <div id={panelId} className="cb-summary-editor">
           <TextArea
             id={`thread-summary-${thread.id}`} labelText={t('summaryTitle')} hideLabel rows={5}
             disabled={savingSummary}
@@ -223,8 +248,8 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
             <Button kind="primary" size="sm" disabled={savingSummary} onClick={() => void handleSaveSummary()}>{t('summarySaveContext')}</Button>
           </div>
         </div>
-      ) : thread.summary.trim() && (
-        <div className="cb-summary-body">
+      ) : showBody ? (
+        <div id={panelId} className="cb-summary-body">
           <MarkdownBody
             text={thread.summary}
             authorSite={thread.summaryAuthor ? (getIdentity(thread.summaryAuthor)?.site ?? extractSiteFromAddress(thread.summaryAuthor)) : null}
@@ -233,6 +258,8 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
             onJumpSeq={(seq) => actions.openThread(thread.id, seq)}
           />
         </div>
+      ) : showEmpty && (
+        <p id={panelId} className="cb-summary-empty">{t('summaryEmpty')}</p>
       )}
     </section>
   );
