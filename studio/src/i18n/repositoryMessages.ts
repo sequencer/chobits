@@ -2,6 +2,9 @@ import { definePairs } from './common';
 
 export const REPOSITORY_MESSAGES = definePairs({
   title: ['Git 仓库', 'Git repositories'],
+  noGitRepository: ['未附加 Git 仓库', 'No Git repository'],
+  attachedCount: ['已附加 {count} 个仓库', '{count} repositories attached'],
+  detachRepo: ['移除仓库 {name}', 'Remove repository {name}'],
   managedTitle: ['受管 Git 仓库', 'Managed repositories'],
   changesTitle: ['工作区变更', 'Working tree changes'],
   scratchpadHint: ['每个话题工作区默认从干净的暂存目录开始。可添加多个 Git 仓库克隆到独立子目录，并由站点代为管理凭据，智能体可通过 `erza git` 执行克隆、拉取与推送而无需接触明文密钥。', 'Every thread starts with a clean scratchpad workspace. Register one or more Git repositories in top-level subdirectories; the site brokers credentials so agents can run `erza git` without seeing plaintext secrets.'],

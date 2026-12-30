@@ -252,6 +252,17 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     expect(submitBtn.classList.contains('cds--btn--primary')).toBe(true);
     expect(submitBtn.classList.contains('cds--btn--icon-only')).toBe(true);
 
+    const summary = bottomBar.querySelector('[role="status"]')!;
+    expect(summary.textContent).toMatch(/No Git repository|未附加 Git 仓库/);
+    const mention = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-mention-btn"]')!;
+    const secret = bottomBar.querySelector<HTMLButtonElement>('[data-testid="new-thread-secret-btn"]')!;
+    await act(async () => mention.click());
+    expect(document.querySelector('[data-testid="nt-completion-menu"]')).not.toBeNull();
+    await act(async () => secret.click());
+    expect(document.querySelector('[data-testid="nt-completion-menu"]')).toBeNull();
+    expect(document.querySelector('[data-testid="nt-slash-menu"]')?.getAttribute('data-stage')).toBe('secrets');
+    await act(async () => secret.click());
+
     await act(async () => {
       addRepoBtn.click();
     });
@@ -269,7 +280,15 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     await act(async () => {
       histBtn!.click();
     });
-    expect(document.querySelector('[data-testid="new-thread-selected-repos"]')?.textContent).toContain('rtl');
+    expect(selectedRepos.textContent).toContain('rtl');
+    expect(summary.textContent).toBe('axi-cache-rtl');
+    const secondRepo = repoHistory.querySelector<HTMLButtonElement>('[data-testid="new-thread-history-tb"]')!;
+    await act(async () => secondRepo.click());
+    expect(summary.textContent).toMatch(/2 repositories attached|已附加 2 个仓库/);
+    expect(secondRepo.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => selectedRepos.querySelectorAll('button')[1]!.click());
+    expect(secondRepo.getAttribute('aria-pressed')).toBe('false');
+    expect(summary.textContent).toBe('axi-cache-rtl');
 
     const textarea = document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
     await act(async () => {

@@ -4,7 +4,6 @@ import {
   Button,
   Checkbox,
   ComposedModal,
-  DismissibleTag,
   IconButton,
   InlineNotification,
   ModalBody,
@@ -14,7 +13,7 @@ import {
   Theme,
   Toggle,
 } from '@carbon/react';
-import { Add, Attachment as AttachmentIcon, Branch, RecentlyViewed, SendAlt } from '@carbon/icons-react';
+import { Add, At, Attachment as AttachmentIcon, Branch, Checkmark, Close, Locked, RecentlyViewed, SendAlt } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { MentionCompletionMenu, useMentionCompletionWizard } from '../../components/MentionCompletionWizard';
 import { DraftSecretGrants, SlashCommandMenu, useSlashCommandWizard } from '../../components/SlashCommandWizard';
@@ -26,6 +25,7 @@ import { apiUploadBlob, testGitRepository } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
@@ -72,6 +72,7 @@ function repoInputFromHistory(entry: GitCloneHistoryEntry, secrets: readonly { i
 const NewThreadModalBody = memo(function NewThreadModalBody() {
   const { locale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const thread = useSliceT(THREAD_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
   const repoIdPrefix = useId();
@@ -439,6 +440,12 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     ((customAuth !== 'token' && customAuth !== 'password') || customUsername.trim()),
   );
 
+  const repoSummary = repositories.length === 0
+    ? git('noGitRepository')
+    : repositories.length === 1
+      ? deriveClientRepoDir(repositories[0]!.repoUrl)
+      : git('attachedCount', { count: repositories.length });
+
   const mainModalNode = (
     <Theme theme={carbonTheme}>
       <ComposedModal
@@ -532,21 +539,28 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                     <span>{git('title')}</span>
                   </div>
                   {repositories.length === 0 ? (
-                    <div className="cb-modal-helper">{git('noReposRegistered')}</div>
+                    <div className="cb-modal-helper">{git('noGitRepository')}</div>
                   ) : (
-                    <div className="cb-nt-repo-tag-list">
+                    <div className="cb-nt-repo-list">
                       {repositories.map((repo) => {
                         const dir = deriveClientRepoDir(repo.repoUrl, repo.dir);
                         const modeLabel = repo.accessMode === 'push' ? git('accessPushTag') : git('accessReadOnlyTag');
                         const cloneLabel = repo.autoClone === false ? ` · ${git('onDemandTag')}` : '';
                         return (
-                          <DismissibleTag
+                          <button
                             key={`${dir}:${repo.repoUrl}`}
-                            size="sm"
-                            type="blue"
-                            text={`${dir}${repo.baseRef ? ` (${repo.baseRef})` : ''} · ${modeLabel}${cloneLabel}`}
-                            onClose={() => setRepositories((prev) => prev.filter((r) => r !== repo))}
-                          />
+                            type="button"
+                            className="cb-nt-repo-item"
+                            disabled={submitting}
+                            aria-label={git('detachRepo', { name: dir })}
+                            onClick={() => setRepositories((prev) => prev.filter((r) => r !== repo))}
+                          >
+                            <span>
+                              <span className="cb-nt-repo-dir">{dir}</span>
+                              {repo.baseRef && ` (${repo.baseRef})`} · {modeLabel}{cloneLabel}
+                            </span>
+                            <Close size={16} aria-hidden="true" />
+                          </button>
                         );
                       })}
                     </div>
@@ -561,7 +575,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                   {gitCloneHistory.length === 0 ? (
                     <div className="cb-modal-helper">{git('recentHistoryEmpty')}</div>
                   ) : (
-                    <div className="cb-nt-repo-history-list">
+                    <div className="cb-nt-repo-list">
                       {gitCloneHistory.slice(0, 6).map((entry) => {
                         const dirKey = deriveClientRepoDir(entry.repoUrl, entry.dir).toLowerCase();
                         const selected = repositories.some(
@@ -571,14 +585,17 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                           <button
                             key={entry.repoUrl}
                             type="button"
-                            className={`cb-nt-repo-history-item${selected ? ' is-selected' : ''}`}
+                            className="cb-nt-repo-item"
                             disabled={submitting}
                             aria-pressed={selected}
                             data-testid={`new-thread-history-${entry.dir}`}
                             onClick={() => toggleHistoryRepo(entry)}
                           >
-                            <span className="cb-nt-repo-history-dir">{entry.dir}</span>
-                            {entry.baseRef && <span className="cb-nt-repo-history-ref">({entry.baseRef})</span>}
+                            <span>
+                              <span className="cb-nt-repo-dir">{entry.dir}</span>
+                              {entry.baseRef && ` (${entry.baseRef})`}
+                            </span>
+                            {selected && <Checkmark size={16} aria-hidden="true" />}
                           </button>
                         );
                       })}
@@ -781,6 +798,34 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
                 size="md"
                 align="top-start"
                 className="cb-nt-tool-btn"
+                label={thread('btnMention')}
+                isSelected={mentionWizard.isOpen}
+                aria-expanded={mentionWizard.isOpen}
+                disabled={submitting || mentionWizard.spawningAgent || slashWizard.mintingLease}
+                data-testid="new-thread-mention-btn"
+                onClick={mentionWizard.toggleAtCursor}
+              >
+                <At size={16} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="md"
+                align="top-start"
+                className="cb-nt-tool-btn"
+                label={thread('btnInsertSecret')}
+                isSelected={slashWizard.isOpen}
+                aria-expanded={slashWizard.isOpen}
+                disabled={submitting || mentionWizard.spawningAgent || slashWizard.mintingLease}
+                data-testid="new-thread-secret-btn"
+                onClick={slashWizard.toggleAtCursor}
+              >
+                <Locked size={16} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="md"
+                align="top-start"
+                className="cb-nt-tool-btn"
                 isSelected={addingCustomRepo}
                 aria-expanded={addingCustomRepo}
                 label={git('addRepo')}
@@ -790,6 +835,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               >
                 <Branch size={16} />
               </IconButton>
+              <span className="cb-nt-repo-summary" role="status" title={repoSummary}>{repoSummary}</span>
             </div>
             <div className="cb-nt-toolbar-right">
               <IconButton
