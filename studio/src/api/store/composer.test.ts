@@ -167,7 +167,7 @@ it.each([
 ])('restores composer draft and attachments on %s (%i, remote=%s)', async (code, status, message, remote) => {
   const att: Attachment = {
     name: 'design.patch',
-    uri: `/fed/v1/blobs/${'b'.repeat(64)}`,
+    uri: `/api/v1/blobs/${'b'.repeat(64)}`,
     path: 'design.patch',
     size: '12 B',
     kind: 'diff',

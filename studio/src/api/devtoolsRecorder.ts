@@ -150,7 +150,7 @@ export function recordHttpFailure(id: number, status: number | null, errorMessag
 
 export function recordSseFrame(eventType: string, rawData: string, parsedPayload: unknown): void {
   appendEntry((id, startedAtIso, timeShort) => ({
-    id, kind: 'sse', methodOrEvent: eventType || 'message', urlOrChannel: '/fed/v1/studio/events',
+    id, kind: 'sse', methodOrEvent: eventType || 'message', urlOrChannel: '/api/v1/studio/events',
     status: 200, statusLabel: 'SSE', ok: true, durationMs: null, sizeBytes: rawData.length,
     startedAtIso, timeShort, responseBody: parsedPayload ?? rawData,
   }));

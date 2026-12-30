@@ -75,7 +75,7 @@ pub fn is_valid_slot_external_policy(s: &str) -> bool {
 }
 
 // ============================================================================
-// Wire DTOs — Worker (`snake_case`, `/fed/v1/worker/accounts/*`)
+// Wire DTOs — Worker (`snake_case`, `/worker/v1/accounts/*`)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,7 +330,7 @@ pub struct WorkerBalanceBatchRequest {
 }
 
 // ============================================================================
-// Wire DTOs — Studio (`camelCase`, `/fed/v1/studio/*`)
+// Wire DTOs — Studio (`camelCase`, `/api/v1/studio/*`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3003,7 +3003,7 @@ impl FederationEngine {
     }
 
     // ------------------------------------------------------------------------
-    // Worker Endpoints (`/fed/v1/worker/accounts/*`)
+    // Worker Endpoints (`/worker/v1/accounts/*`)
     // ------------------------------------------------------------------------
 
     pub async fn worker_poll_account_commands(
@@ -3860,7 +3860,7 @@ impl FederationEngine {
     }
 
     // ------------------------------------------------------------------------
-    // Signed Peer Slot Sync (`POST /fed/v1/peer/worker-accounts/sync`)
+    // Signed Peer Slot Sync (`POST /peer/v1/worker-accounts/sync`)
     // ------------------------------------------------------------------------
 
     pub(crate) async fn dispatch_peer_slot_sync(
@@ -3911,7 +3911,7 @@ impl FederationEngine {
 
         let client = self.http_client_for_pinned_peer(target_site).await?;
         let url = format!(
-            "{}/fed/v1/peer/worker-accounts/sync",
+            "{}/peer/v1/worker-accounts/sync",
             pinned.endpoint.trim_end_matches('/')
         );
         let resp = client

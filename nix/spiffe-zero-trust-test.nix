@@ -497,13 +497,13 @@ pkgs.testers.runNixOSTest {
       siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
       siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
 
-      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/peer/threads/submit", {}, expect_ok=False)
+      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/peer/v1/threads/submit", {}, expect_ok=False)
       assert st_unauth == 403, f"Expected 403 for unauthenticated peer thread submit, got {st_unauth}"
 
       st_hdr, _ = https_api(
           siteA,
           "POST",
-          "https://siteB:8788/fed/v1/peer/threads/invite",
+          "https://siteB:8788/peer/v1/threads/invite",
           {},
           headers={"x-chobits-peer-site": "site-c"},
           cert="/tmp/roguesite/svid.0.pem",
@@ -515,7 +515,7 @@ pkgs.testers.runNixOSTest {
       st_wk, _ = https_api(
           siteA,
           "POST",
-          "https://siteB:8788/fed/v1/worker/claim",
+          "https://siteB:8788/worker/v1/claim",
           {
               "worker_id": "rogue",
               "worker_instance_id": "11111111-1111-4111-8111-111111111111",
@@ -529,8 +529,8 @@ pkgs.testers.runNixOSTest {
           expect_ok=False,
       )
       assert st_wk == 404, f"Expected 404 for worker claim on peer listener, got {st_wk}"
-      siteA.succeed("curl -fsS http://127.0.0.1:8787/fed/v1/site")
-      code, _ = siteB.execute("curl -sS --max-time 2 http://siteA:8787/fed/v1/site")
+      siteA.succeed("curl -fsS http://127.0.0.1:8787/worker/v1/site")
+      code, _ = siteB.execute("curl -sS --max-time 2 http://siteA:8787/worker/v1/site")
       assert code in (7, 28), f"Expected connection refused or timeout, got curl exit {code}"
       print("  [ok] Split-listener SPIFFE rejections passed")
 
@@ -547,23 +547,23 @@ pkgs.testers.runNixOSTest {
                     "grep -zqx BAO_TOKEN=test-only-canary /proc/$pid/environ")
 
       print("=== Scene 3: Publish resources, cross-site Execution Gate release, & bwrap sandbox SPIRE isolation ===")
-      _, ops = local_api(siteA, "POST", "/fed/v1/users/map", {
+      _, ops = local_api(siteA, "POST", "/api/v1/users/map", {
           "name": "ops",
           "displayName": "Ops Admin",
       })
       siteA.succeed("chobits person admin ops --admin-socket /run/chobits/admin.sock --non-interactive")
-      local_api(siteA, "POST", "/fed/v1/site/resources/publish", {
+      local_api(siteA, "POST", "/api/v1/site/resources/publish", {
           "address": "planner@site-a",
           "kind": "agent",
           "description": "Planner on Site A",
           "capabilities": {"harness": "codex-planner"},
       })
-      local_api(siteB, "POST", "/fed/v1/users/map", {
+      local_api(siteB, "POST", "/api/v1/users/map", {
           "name": "secadmin",
           "displayName": "Security Admin",
       })
       siteB.succeed("chobits person admin secadmin --admin-socket /run/chobits/admin.sock --non-interactive")
-      local_api(siteB, "POST", "/fed/v1/site/resources/publish", {
+      local_api(siteB, "POST", "/api/v1/site/resources/publish", {
           "address": "codex-deploy@site-b",
           "kind": "service",
           "description": "Privileged deploy service on Site B",
@@ -573,10 +573,10 @@ pkgs.testers.runNixOSTest {
       pairing = json.loads(siteA.succeed("chobits peer pair https://siteB:8788 --admin-socket /run/chobits/admin.sock"))
       assert pairing["status"] == "approved", pairing
       admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/ops", "x-auth-subject": "sec-admin"}
-      _, t_b_anchor = local_api(siteB, "POST", "/fed/v1/threads", {
+      _, t_b_anchor = local_api(siteB, "POST", "/api/v1/threads", {
           "title": "Sandbox isolation probe",
       }, headers=admin_b_hdrs)
-      _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
+      _, deploy = local_api(siteB, "POST", "/api/v1/studio/agents", {
           "threadId": t_b_anchor["id"],
           "name": "deployer",
           "workerAddress": "codex-deploy@site-b",
@@ -585,34 +585,34 @@ pkgs.testers.runNixOSTest {
       # The agent stays bound to the thread it was created in. The human joins from A.
       home_id = t_b_anchor["id"]
       assert deploy["threadId"] == home_id and deploy["homeSite"] == "site-b"
-      _, inv = local_api(siteB, "POST", f"/fed/v1/threads/{home_id}/invitations", {
+      _, inv = local_api(siteB, "POST", f"/api/v1/threads/{home_id}/invitations", {
           "invitee": ops["address"], "role": "talk", "discloseHistoryConfirmed": True,
       })
       inv_id = inv["invitationId"]
       wait_for("remote invitation", lambda: any(
           i["invitationId"] == inv_id and i["status"] == "pending"
-          for i in local_api(siteA, "GET", "/fed/v1/invitations")[1]
+          for i in local_api(siteA, "GET", "/api/v1/invitations")[1]
       ))
-      _, accepted = local_api(siteA, "POST", f"/fed/v1/invitations/{inv_id}/decide", {"decision": "accept"})
+      _, accepted = local_api(siteA, "POST", f"/api/v1/invitations/{inv_id}/decide", {"decision": "accept"})
       assert accepted["status"] == "accepted", accepted
       thread_id = accepted["threadLocalId"]
       body = f"@{deploy['address']} [PROBE_SANDBOX]"
-      local_api(siteA, "POST", f"/fed/v1/threads/{thread_id}/posts", {"body": body})
+      local_api(siteA, "POST", f"/api/v1/threads/{thread_id}/posts", {"body": body})
       probe = wait_for("authenticated remote post at home", lambda: next((
-          p for p in local_api(siteB, "GET", f"/fed/v1/threads/{home_id}/posts")[1]
+          p for p in local_api(siteB, "GET", f"/api/v1/threads/{home_id}/posts")[1]
           if p["author"] == ops["address"] and p["body"] == body
       ), None))
       probe_seq = probe["seq"]
       holds = wait_for("independent agent and worker holds", lambda:
-                       local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+                       local_api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1])
       assert len(holds) == 2 and len({h["wakeId"] for h in holds}) == 1, holds
       for hold in holds:
           assert hold["thread"] == {"home_site": "site-b", "thread_id": home_id}
           assert hold["triggerPostSeq"] == probe_seq and hold["requesterAddress"] == ops["address"]
           assert hold["targetAddress"] == deploy["address"] and hold["status"] == "pending"
           assert not any(p["author"] == deploy["address"] for p in
-                         local_api(siteB, "GET", f"/fed/v1/threads/{home_id}/posts")[1])
-          _, decision = local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold['id']}/decision", {
+                         local_api(siteB, "GET", f"/api/v1/threads/{home_id}/posts")[1])
+          _, decision = local_api(siteB, "POST", f"/api/v1/gate/holds/{hold['id']}/decision", {
               "action": "release", "wakeId": hold["wakeId"],
               "authorizedInputHash": hold["authorizedInputHash"], "permissionCeiling": hold["permissionCeiling"],
           })
@@ -620,7 +620,7 @@ pkgs.testers.runNixOSTest {
 
       def result_text():
           def found():
-              posts_resp = local_api(siteA, "GET", f"/fed/v1/threads/{thread_id}/posts")[1]
+              posts_resp = local_api(siteA, "GET", f"/api/v1/threads/{thread_id}/posts")[1]
               posts = posts_resp if isinstance(posts_resp, list) else []
               for p in posts:
                   if p.get("author") == deploy["address"] and p.get("inReplyTo") == probe_seq:

@@ -1677,7 +1677,7 @@ where
         lock_unpoisoned(&self.active_logins).len()
     }
 
-    /// Dispatch a single `WorkerAccountCommand` received from `/fed/v1/worker/accounts/poll`.
+    /// Dispatch a single `WorkerAccountCommand` received from `/worker/v1/accounts/poll`.
     pub fn handle_command(self: &Arc<Self>, cmd: WorkerAccountCommand) {
         match cmd {
             WorkerAccountCommand::StartLogin {

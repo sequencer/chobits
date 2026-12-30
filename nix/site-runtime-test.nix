@@ -81,7 +81,7 @@ pkgs.testers.runNixOSTest {
     base = "/etc/chobits"
     native = base + "/config.json"
     cred = "/run/secrets/chobits-worker-token"
-    proxy_ready = "http://127.0.0.1:8789/readyz"
+    proxy_ready = "http://127.0.0.1:8789/api/v1/ready"
     worker_ready = "http://127.0.0.1:8787/readyz"
 
     def write(path, text):
@@ -131,10 +131,11 @@ pkgs.testers.runNixOSTest {
     ws_env = site.succeed("systemctl show -p Environment --value aigis.service")
     assert "git-minimal" in ws_env and "openssh" in ws_env, ws_env
 
-    # Verify /etc/chobits/config.json includes site.babylon, site.aigis, and site.internal.
+    # Verify /etc/chobits/config.json includes site.studio_static, site.babylon, site.aigis, and site.internal.
     site.succeed(
         "jq -e '"
         ".site.auth_gateway.listen_addr == \"127.0.0.1:8789\" and "
+        ".site.studio_static.socket_path == \"/run/chobits/studio/http.sock\" and "
         ".site.worker_api.listen_addr == \"127.0.0.1:8787\" and "
         ".site.babylon.listen_addr == \"127.0.0.1:8791\" and "
         ".site.babylon.internal_listen_addr == \"127.0.0.1:18791\" and "
@@ -212,15 +213,24 @@ pkgs.testers.runNixOSTest {
     site.succeed("systemctl restart chobits")
     site.wait_until_succeeds(f"curl -fsS {proxy_ready}", timeout=30)
 
-    # 4. Wrapped Studio SPA (CHOBITS_STUDIO_DIST -> $out/share/chobits/studio) works without setting studioDist.
+    # 4. Wrapped Studio SPA (CHOBITS_STUDIO_DIST -> $out/share/chobits/studio) is served on
+    #    site.studio_static only, never on site.auth_gateway.
+    assert site.succeed(
+        "curl -sS -o /dev/null -w '%{http_code}' -H 'X-Auth-Issuer: https://idp.example.com' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/"
+    ).strip() == "404"
     studio_html = site.succeed(
-        "curl -fsS -H 'X-Auth-Issuer: https://idp.example.com' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/"
+        "curl -fsS --unix-socket /run/chobits/studio/http.sock http://localhost/"
     )
     assert '<div id="root"></div>' in studio_html, studio_html[:300]
     entry = re.search(r'<script[^>]+type="module"[^>]+src="(/assets/[^"]+\.js)"', studio_html)
     assert entry, studio_html[:300]
-    site.succeed(f"curl -fsS -D /tmp/js-headers -o /tmp/entry.js http://127.0.0.1:8789{quote(entry[1])}")
+    site.succeed(
+        f"curl -fsS --unix-socket /run/chobits/studio/http.sock -D /tmp/js-headers -o /tmp/entry.js http://localhost{quote(entry[1])}"
+    )
     site.succeed("grep -iq '^content-type: .*javascript' /tmp/js-headers && test -s /tmp/entry.js")
+    assert site.succeed(
+        "curl -sS --unix-socket /run/chobits/studio/http.sock -o /dev/null -w '%{http_code}' http://localhost/api/v1/ready"
+    ).strip() == "404"
 
     # Loading the correct file alone does not prove the worker listener enforces its contents.
     def claim_status(token):
@@ -228,7 +238,7 @@ pkgs.testers.runNixOSTest {
                                   harness="codex", supports_steer=False, lease_seconds=30, wait_ms=0))
         return site.succeed(
             "curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' "
-            f"-H 'Authorization: Bearer {token}' -d {quote(payload)} http://127.0.0.1:8787/fed/v1/worker/claim"
+            f"-H 'Authorization: Bearer {token}' -d {quote(payload)} http://127.0.0.1:8787/worker/v1/claim"
         ).strip()
 
     assert claim_status("wrong-token") == "401"
@@ -269,7 +279,7 @@ pkgs.testers.runNixOSTest {
     assert proxy_status() == "403"
     assert site.succeed(
         "curl -sS -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 127.0.0.1' "
-        "-H 'X-Auth-Issuer: demo' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/fed/v1/studio/bootstrap"
+        "-H 'X-Auth-Issuer: demo' -H 'X-Auth-Subject: alice' http://127.0.0.1:8789/api/v1/studio/bootstrap"
     ).strip() == "403"
     site.succeed("chobits status --json | jq -e '.healthy'")
 

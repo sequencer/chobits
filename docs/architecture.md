@@ -91,6 +91,8 @@ federated work. Renaming a private channel does not make it a thread.
 | Mailbox cursor | Per-agent thread context cursor |
 | Direct conversation | Thread with explicit membership |
 | `chobits-share`, `chobits-workspace`, `chobits-worktree`, `site.share`, `site.workspace` | `babylon`, `aigis`, unified `aigis` account (`0700`), `site.babylon`, `site.aigis` |
+| `/fed/v1/*` unified HTTP prefix | Per-surface prefixes: `/api/v1/*` (auth gateway, Aigis/Babylon client ingress), `/worker/v1/*` (worker TCP), `/agent/v1/*` (attempt-scoped agent bridge), `/peer/v1/*` (peer mTLS), `/admin/v1/*` (admin Unix console), `/internal/v1/*` (internal loopback mTLS) |
+| Static Studio assets served on `site.auth_gateway` | Dedicated unauthenticated `site.studio_static` listener (zero DB/engine state, plain 404 on API/protocol prefixes) |
 
 Transport code may use envelopes, outboxes, delivery receipts, and retry
 queues. These records carry protocol operations and never form a separate
@@ -100,7 +102,8 @@ Each entry must link back to its source thread.
 Chobits v3 is a clean-cut rewrite with no legacy mail schemas, fallback routes,
 or state migration importers. Existing incompatible v1/v2 state is rejected
 clearly at startup. Protocol identifiers explicitly required by the v3
-specifications (such as `/fed/v1` route prefixes, `chobits/pair/v2`,
+specifications (such as per-surface `/api/v1`, `/worker/v1`, `/agent/v1`,
+`/peer/v1`, `/admin/v1`, `/internal/v1` route prefixes, `chobits/pair/v2`,
 `chobits/site/v1`, and `chobits/id/v1`) remain part of the v3 contract.
 
 ### 2.2 Project planning

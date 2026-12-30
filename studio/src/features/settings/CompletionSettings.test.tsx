@@ -60,7 +60,7 @@ it('enables site completion, clears the key and removes it without capturing any
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(password, 'test-private-credential');
   await act(async () => { password.dispatchEvent(new Event('input', { bubbles: true })); });
   await act(async () => save.click());
-  expect(fetchMock).toHaveBeenCalledWith('/fed/v1/studio/predict/provider', expect.objectContaining({
+  expect(fetchMock).toHaveBeenCalledWith('/api/v1/studio/predict/provider', expect.objectContaining({
     method: 'PATCH', body: JSON.stringify({ action: 'enable', mode: 'completion', baseUrl: 'https://api.deepseek.com/beta', model: 'deepseek-flash', apiKey: 'test-private-credential' }),
   }));
   expect(container.querySelector<HTMLInputElement>('#completion-api-key')?.value).toBe('');

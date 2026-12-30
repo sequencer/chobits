@@ -116,7 +116,7 @@ pkgs.testers.runNixOSTest {
         timeout=20,
     )
 
-    status, site = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
+    status, site = http_call("GET", "http://127.0.0.1:8787/worker/v1/site")
     assert status == 200 and site["site_id"] == "workstation" and site["protocol_version"] == 3, (status, site)
 
     # Confirm runtime EnvironmentFile enforced CHOBITS_WORKER_TOKEN.
@@ -128,12 +128,12 @@ pkgs.testers.runNixOSTest {
         "lease_seconds": 30,
         "wait_ms": 0,
     }
-    status_no_auth, _ = http_call("POST", "http://127.0.0.1:8787/fed/v1/worker/claim", claim_body)
+    status_no_auth, _ = http_call("POST", "http://127.0.0.1:8787/worker/v1/claim", claim_body)
     assert status_no_auth == 401, status_no_auth
 
     status_bad_auth, _ = http_call(
         "POST",
-        "http://127.0.0.1:8787/fed/v1/worker/claim",
+        "http://127.0.0.1:8787/worker/v1/claim",
         claim_body,
         headers={"Authorization": "Bearer wrong-secret"},
     )
@@ -141,7 +141,7 @@ pkgs.testers.runNixOSTest {
 
     status_good_auth, _ = http_call(
         "POST",
-        "http://127.0.0.1:8787/fed/v1/worker/claim",
+        "http://127.0.0.1:8787/worker/v1/claim",
         claim_body,
         headers={"Authorization": "Bearer local-env-secret"},
     )
@@ -152,14 +152,14 @@ pkgs.testers.runNixOSTest {
         padded = json.dumps(claim_body).ljust(size)
         cmd = ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
                "-H", "Content-Type: application/json", "-H", "Authorization: Bearer local-env-secret",
-               "--data-binary", padded, "http://127.0.0.1:8787/fed/v1/worker/claim"]
+               "--data-binary", padded, "http://127.0.0.1:8787/worker/v1/claim"]
         py = f"import subprocess; print(subprocess.check_output({cmd!r}).decode())"
         assert workstation.succeed(f"python3 -c {shlex.quote(py)}").strip() == expected
 
     # Map owner human identity over the reverse-proxy Unix socket.
     st_map, _ = http_call(
         "POST",
-        "http://localhost/fed/v1/users/map",
+        "http://localhost/api/v1/users/map",
         {"name": "owner", "displayName": "Workstation Owner"},
         headers=OWNER_HDRS,
         unix_socket=PROXY_SOCK,
@@ -172,7 +172,7 @@ pkgs.testers.runNixOSTest {
     # Register and publish a local resource.
     status, pub = http_call(
         "POST",
-        "http://localhost/fed/v1/site/resources/publish",
+        "http://localhost/api/v1/site/resources/publish",
         {
             "address": "assistant@workstation",
             "kind": "agent",
@@ -186,7 +186,7 @@ pkgs.testers.runNixOSTest {
 
     status, dir_res = http_call(
         "GET",
-        "http://localhost/fed/v1/site/resources",
+        "http://localhost/api/v1/site/resources",
         headers=OWNER_HDRS,
         unix_socket=PROXY_SOCK,
     )
@@ -195,7 +195,7 @@ pkgs.testers.runNixOSTest {
 
     # Persist user-owned data and signing key across restart.
     def owner_call(method, path, body=None, socket=PROXY_SOCK):
-        return http_call(method, "http://localhost/fed/v1/" + path, body, headers=OWNER_HDRS, unix_socket=socket)
+        return http_call(method, "http://localhost/api/v1/" + path, body, headers=OWNER_HDRS, unix_socket=socket)
 
     st, before = owner_call("POST", "threads", {"title": "Persistence", "body": "Survives restart"})
     assert st == 200, before
@@ -205,13 +205,13 @@ pkgs.testers.runNixOSTest {
     workstation.wait_for_unit("chobits.service")
     workstation.wait_for_open_port(8787)
 
-    status, site_after = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
+    status, site_after = http_call("GET", "http://127.0.0.1:8787/worker/v1/site")
     assert status == 200 and site_after["public_key_b64"] == pubkey_before, site_after
     st, persisted = owner_call("GET", f"threads/{before['id']}/posts")
     assert st == 200 and [(p["seq"], p["body"]) for p in persisted] == [(1, "Survives restart")], persisted
     status, discovered = http_call(
         "GET",
-        "http://localhost/fed/v1/discover?q=assistant",
+        "http://localhost/api/v1/discover?q=assistant",
         headers=OWNER_HDRS,
         unix_socket=PROXY_SOCK,
     )
@@ -223,17 +223,17 @@ pkgs.testers.runNixOSTest {
     assert "Chobits Studio" in html and "bundle not mounted" not in html, html[:200]
     status, wk_list = http_call(
         "GET",
-        "http://localhost/fed/v1/studio/workers",
+        "http://localhost/api/v1/studio/workers",
         headers=OWNER_HDRS,
         unix_socket=PROXY_SOCK,
     )
     assert status == 200 and isinstance(wk_list, list), (status, wk_list)
     tcp_human_code = workstation.succeed(
-        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap"
+        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v1/studio/bootstrap"
     ).strip()
     assert tcp_human_code == "404", tcp_human_code
     not_found_code = workstation.succeed(
-        f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket {PROXY_SOCK} http://localhost/fed/v1/does-not-exist"
+        f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket {PROXY_SOCK} http://localhost/api/v1/does-not-exist"
     ).strip()
     assert not_found_code == "404", not_found_code
 
@@ -313,7 +313,7 @@ pkgs.testers.runNixOSTest {
 
     _, mapped_owner = http_call(
         "POST",
-        "http://localhost/fed/v1/users/map",
+        "http://localhost/api/v1/users/map",
         {
             "name": "owner",
             "displayName": "Local Owner",
@@ -344,7 +344,7 @@ pkgs.testers.runNixOSTest {
 
     st_worker, worker = http_call(
         "POST",
-        "http://localhost/fed/v1/site/resources/publish",
+        "http://localhost/api/v1/site/resources/publish",
         {
             "address": "codex@solo",
             "kind": "service",
@@ -357,7 +357,7 @@ pkgs.testers.runNixOSTest {
     assert st_worker == 200, worker
     st_thread, thread_res = http_call(
         "POST",
-        "http://localhost/fed/v1/threads",
+        "http://localhost/api/v1/threads",
         {
             "title": "Solo workspace check",
             "prompt": "Initialize solo workspace thread.",
@@ -370,7 +370,7 @@ pkgs.testers.runNixOSTest {
 
     st_agent, agent = http_call(
         "POST",
-        "http://localhost/fed/v1/studio/agents",
+        "http://localhost/api/v1/studio/agents",
         {
             "threadId": thread_id,
             "name": "assistant",
@@ -385,7 +385,7 @@ pkgs.testers.runNixOSTest {
     challenge = uuid.uuid4().hex
     st_post, post_res = http_call(
         "POST",
-        f"http://localhost/fed/v1/threads/{thread_id}/posts",
+        f"http://localhost/api/v1/threads/{thread_id}/posts",
         {"body": f"@{agent['address']} hello solo workspace {challenge}"},
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
@@ -398,7 +398,7 @@ pkgs.testers.runNixOSTest {
     while time.monotonic() < deadline:
         status, posts_body = http_call(
             "GET",
-            f"http://localhost/fed/v1/threads/{thread_id}/posts",
+            f"http://localhost/api/v1/threads/{thread_id}/posts",
             headers=OWNER_HDRS,
             unix_socket=SOLO_SOCK,
         )
@@ -436,7 +436,7 @@ pkgs.testers.runNixOSTest {
         assert grant["aigisOrigin"] == "http://127.0.0.1:28793", grant
         return grant["aigisOrigin"] + path, {"Authorization": "Bearer " + grant["grant"]}
 
-    path = f"/fed/v1/threads/{thread_id}/files/received.txt"
+    path = f"/api/v1/threads/{thread_id}/files/received.txt"
     response_headers = {}
     url, headers = workspace_grant("GET", path)
     st, actual = http_call("GET", url, headers=headers, response_headers=response_headers)
@@ -445,7 +445,7 @@ pkgs.testers.runNixOSTest {
     assert len(version) > 2 and version.startswith('"') and version.endswith('"'), version
     st_json_put, _ = http_call("PUT", url, {"content": "retired"}, headers=headers)
     assert st_json_put == 415, st_json_put
-    new_path = f"/fed/v1/threads/{thread_id}/files/reviewed.txt"
+    new_path = f"/api/v1/threads/{thread_id}/files/reviewed.txt"
     intent = {"size_bytes": 8, "sha256": hashlib.sha256(b"reviewed").hexdigest(), "ifNoneMatch": "*"}
     for expected_code in ("201", "409"):
         url, headers = workspace_grant("PUT", new_path, intent)

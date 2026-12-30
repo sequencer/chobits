@@ -2,7 +2,7 @@
 //! resolved into the settings for the selected service.
 mod site;
 
-pub use chobits_config::{AuthGateway, parse_gateway_net};
+pub use chobits_config::{AuthGateway, StudioStatic, StudioStaticConfig, parse_gateway_net};
 pub use site::{
     AigisSiteSettings, BabylonSiteSettings, ResolvedAigisSettings, ResolvedBabylonSettings,
     ResolvedInternalSettings, SiteSettings, is_trusted_gateway_peer,
@@ -403,6 +403,50 @@ impl Settings {
             }
             _ => anyhow::bail!(
                 "Choose one auth gateway mode: disabled, Unix socket, or TCP with trusted IPs"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Apply one source at a time for `site.studio_static`. Switching transport
+    /// replaces all settings of the previous mode. A TCP override can refine an
+    /// existing TCP listener.
+    pub fn apply_studio_static(
+        &mut self,
+        socket_path: Option<String>,
+        listen_addr: Option<String>,
+        allow_non_loopback: Option<bool>,
+        disabled: bool,
+    ) -> Result<()> {
+        use chobits_config::StudioStaticConfig;
+        let current = &mut self.site.studio_static;
+        match (
+            disabled,
+            socket_path,
+            listen_addr.is_some() || allow_non_loopback.is_some(),
+        ) {
+            (false, None, false) => {}
+            (true, None, false) => *current = Some(None),
+            (false, Some(path), false) => {
+                *current = Some(Some(StudioStaticConfig {
+                    socket_path: Some(path),
+                    ..Default::default()
+                }));
+            }
+            (false, None, true) => {
+                let old = current
+                    .take()
+                    .flatten()
+                    .filter(|studio| studio.socket_path.is_none())
+                    .unwrap_or_default();
+                *current = Some(Some(StudioStaticConfig {
+                    socket_path: None,
+                    listen_addr: listen_addr.or(old.listen_addr),
+                    allow_non_loopback: allow_non_loopback.or(old.allow_non_loopback),
+                }));
+            }
+            _ => anyhow::bail!(
+                "Choose one studio_static mode: disabled, Unix socket, or TCP listen address"
             ),
         }
         Ok(())

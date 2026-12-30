@@ -89,7 +89,7 @@ describe('Chobits v3 Studio features', () => {
     expect(snapHtml).toContain('tar.zst');
     expect(snapHtml).toContain('42 个文件');
     expect(snapHtml).toContain('82de141');
-    expect(snapHtml).toContain('/fed/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+    expect(snapHtml).toContain('/api/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
   });
 
   it('renders pending remote invitations on ActivityDashboard with disclosure note', () => {

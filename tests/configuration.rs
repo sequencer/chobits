@@ -606,3 +606,137 @@ fn former_studio_config_is_canonicalized_on_edit_without_changing_access() {
         .is_err()
     );
 }
+
+#[test]
+fn studio_static_config_defaults_validation_and_collisions() {
+    use chobits::config::{Settings, StudioStatic};
+    use chobits_config::{ConfigOp, apply_mutation, describe_keys, parse_document};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // 1. Default when auth_gateway is enabled -> Unix <runtime_dir>/studio/http.sock
+    let default_cfg = dir.join("default.json");
+    fs::write(
+        &default_cfg,
+        json!({
+            "paths": { "state_dir": dir, "runtime_dir": dir.join("run") },
+            "site": { "id": "dev" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let site = Settings::load_with_override(Some(&default_cfg), |_| None)
+        .unwrap()
+        .site()
+        .unwrap();
+    assert_eq!(
+        site.studio_static,
+        StudioStatic::Unix {
+            socket_path: dir.join("run/studio/http.sock"),
+        }
+    );
+
+    // 2. Default when auth_gateway is disabled -> Disabled
+    let headless_cfg = dir.join("headless.json");
+    fs::write(
+        &headless_cfg,
+        json!({
+            "paths": { "state_dir": dir, "runtime_dir": dir.join("run") },
+            "site": { "id": "dev", "auth_gateway": null }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let headless = Settings::load_with_override(Some(&headless_cfg), |_| None)
+        .unwrap()
+        .site()
+        .unwrap();
+    assert_eq!(headless.studio_static, StudioStatic::Disabled);
+
+    // 3. Explicit null disables studio_static even when auth_gateway is enabled
+    let null_cfg = dir.join("null.json");
+    fs::write(
+        &null_cfg,
+        json!({
+            "paths": { "state_dir": dir, "runtime_dir": dir.join("run") },
+            "site": { "id": "dev", "studio_static": null }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let disabled = Settings::load_with_override(Some(&null_cfg), |_| None)
+        .unwrap()
+        .site()
+        .unwrap();
+    assert_eq!(disabled.studio_static, StudioStatic::Disabled);
+
+    // 4. TCP loopback allowed; non-loopback rejected without allow_non_loopback; accepted with true
+    assert!(
+        parse_document(
+            r#"{"site":{"id":"dev","studio_static":{"listen_addr":"127.0.0.1:8795"}}}"#
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_document(
+            r#"{"site":{"id":"dev","studio_static":{"listen_addr":"10.233.2.2:8795"}}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_document(
+            r#"{"site":{"id":"dev","studio_static":{"listen_addr":"10.233.2.2:8795","allow_non_loopback":true}}}"#
+        )
+        .is_ok()
+    );
+    // Mixing socket_path and listen_addr rejected
+    assert!(
+        parse_document(
+            r#"{"site":{"id":"dev","studio_static":{"socket_path":"/tmp/s.sock","listen_addr":"127.0.0.1:8795"}}}"#
+        )
+        .is_err()
+    );
+
+    // 5. Port collision with auth_gateway / worker_api / internal.core_listen_addr rejected
+    for colliding in [
+        json!({"site":{"id":"dev","worker_api":{"listen_addr":"127.0.0.1:8787"},"studio_static":{"listen_addr":"127.0.0.1:8787"}}}),
+        json!({"site":{"id":"dev","auth_gateway":{"listen_addr":"127.0.0.1:8789","trusted_ips":["127.0.0.1"]},"studio_static":{"listen_addr":"127.0.0.1:8789"}}}),
+        json!({"site":{"id":"dev","internal":{"core_listen_addr":"127.0.0.1:8790"},"studio_static":{"listen_addr":"127.0.0.1:8790"}}}),
+        json!({"site":{"id":"dev","auth_gateway":{"socket_path":"/tmp/same.sock"},"studio_static":{"socket_path":"/tmp/same.sock"}}}),
+        json!({"site":{"id":"dev","admin_socket_path":"/tmp/admin.sock","studio_static":{"socket_path":"/tmp/admin.sock"}}}),
+    ] {
+        let p = dir.join("collide.json");
+        fs::write(&p, colliding.to_string()).unwrap();
+        assert!(
+            Settings::load_with_override(Some(&p), |_| None)
+                .unwrap()
+                .site()
+                .is_err(),
+            "expected collision error for {colliding}"
+        );
+    }
+
+    // 6. Schema nullability and ConfigOp mutations
+    let keys = describe_keys(Some("site.studio_static"));
+    let root_key = keys.iter().find(|k| k.key == "site.studio_static").unwrap();
+    assert!(root_key.nullable, "site.studio_static must be nullable");
+    let doc = parse_document(r#"{"site":{"id":"dev"}}"#).unwrap();
+    let doc = apply_mutation(
+        &doc,
+        ConfigOp::Set {
+            key: "site.studio_static".into(),
+            value: "null".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(doc.site.as_ref().unwrap().studio_static, Some(None));
+    let doc = apply_mutation(
+        &doc,
+        ConfigOp::Unset {
+            key: "site.studio_static".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(doc.site.as_ref().unwrap().studio_static, None);
+}

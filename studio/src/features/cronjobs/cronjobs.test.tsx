@@ -16,7 +16,7 @@ import {
 import type { Cronjob } from '../../types/models';
 import { CronjobsPage } from './CronjobsPage';
 
-describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => {
+describe('CronjobsPage & DemoVirtualServer /api/v1/cronjobs integration', () => {
   it('renders CronjobsPage empty state and job cards with Carbon indicators and tags', () => {
     const emptyHtml = renderToStaticMarkup(
       <StudioFeatureFlags>
@@ -154,7 +154,7 @@ describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => 
   it('supports full CRUD and manual run simulation in DemoVirtualServer', async () => {
     const server = new DemoVirtualServer({ storageKey: null });
 
-    const createRes = await server.handleRequest('POST', '/fed/v1/cronjobs', {
+    const createRes = await server.handleRequest('POST', '/api/v1/cronjobs', {
       name: 'Incident Feed',
       triggerKind: 'url_poll',
       intervalSecs: 45,
@@ -170,18 +170,18 @@ describe('CronjobsPage & DemoVirtualServer /fed/v1/cronjobs integration', () => 
     expect(created.name).toBe('Incident Feed');
     expect(created.triggerKind).toBe('url_poll');
 
-    const runRes = await server.handleRequest('POST', `/fed/v1/cronjobs/${created.id}/run`, {
+    const runRes = await server.handleRequest('POST', `/api/v1/cronjobs/${created.id}/run`, {
       forcePrompt: true,
     });
     expect(runRes.status).toBe(200);
 
-    const detailRes = await server.handleRequest('GET', `/fed/v1/cronjobs/${created.id}`);
+    const detailRes = await server.handleRequest('GET', `/api/v1/cronjobs/${created.id}`);
     expect(detailRes.status).toBe(200);
     const detail = detailRes.body as { job: Cronjob; runs: unknown[] };
     expect(detail.job.triggerCount).toBe(1);
     expect(detail.runs.length).toBe(1);
 
-    const delRes = await server.handleRequest('DELETE', `/fed/v1/cronjobs/${created.id}`);
+    const delRes = await server.handleRequest('DELETE', `/api/v1/cronjobs/${created.id}`);
     expect(delRes.status).toBe(200);
   });
 });

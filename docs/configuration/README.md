@@ -93,7 +93,8 @@ of the Nix store and restrict access to the account running the process.
 | Purpose | Setting | Default |
 |---|---|---|
 | Worker and attempt API | `site.worker_api.listen_addr` | `127.0.0.1:8787` |
-| Studio and human APIs behind an auth gateway | `site.auth_gateway` | Unix socket at `<runtime_dir>/proxy/http.sock` |
+| Authenticated human APIs behind an auth gateway (`/api/v1/*`) | `site.auth_gateway` | Unix socket at `<runtime_dir>/proxy/http.sock` |
+| Public static Studio SPA assets | `site.studio_static` | Unix socket at `<runtime_dir>/studio/http.sock` (or `null` when `auth_gateway` is `null`) |
 | Local administrative commands | `site.admin_socket_path` | `<runtime_dir>/admin.sock` |
 | Site peering | `site.federation` | Off |
 | Babylon artifact ingress | `site.babylon.listen_addr` | `127.0.0.1:8791` |
@@ -113,9 +114,26 @@ one `X-Auth-Subject`. Choose a single mode.
 | TCP gateway | Set `listen_addr` and a nonempty `trusted_ips` list | `--auth-gateway-listen IP:PORT --trusted-auth-gateway IP_OR_CIDR` |
 | Disabled | `null` | `--no-auth-gateway` |
 
-Disabling the gateway also disables Studio and the human HTTP APIs. The worker,
+Disabling the gateway disables the human HTTP APIs (and disables
+`site.studio_static` by default unless configured explicitly). The worker,
 admin and peer listeners are independent. Use `site.admin_socket_path: null`
 to disable the admin socket separately.
+
+### Studio static assets
+
+`site.studio_static` serves prebuilt Studio SPA files (`site.studio_assets_dir`)
+with zero database or engine state and returns plain `404` on `/api`, `/oauth2`,
+`/worker`, `/agent`, `/peer`, `/admin`, and `/internal` prefixes.
+
+| Mode | `site.studio_static` | `chobits serve` flags |
+|---|---|---|
+| Local static socket | Omit for the default, or set `{"socket_path":"/run/chobits/studio/http.sock"}` | `--studio-static-socket PATH` |
+| TCP static listener | Set `listen_addr` (plus `allow_non_loopback: true` outside loopback) | `--studio-static-listen IP:PORT [--studio-static-allow-non-loopback]` |
+| Disabled | `null` | `--no-studio-static` |
+
+Use `CHOBITS_STUDIO_STATIC_SOCKET`, or `CHOBITS_STUDIO_STATIC_LISTEN` (with
+optional `CHOBITS_STUDIO_STATIC_ALLOW_NON_LOOPBACK=true`), or
+`CHOBITS_NO_STUDIO_STATIC=true`.
 
 For a local gateway, restrict access to the socket and its parent directory.
 For TCP, the trust list identifies the immediate gateway peers allowed to

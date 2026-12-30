@@ -299,7 +299,6 @@ export default defineConfig(({ mode }) => {
       proxy: isDemo
         ? undefined
         : {
-            '/fed': { target: gateway },
             '/api': { target: gateway, ws: true },
           },
     },

@@ -16,9 +16,11 @@ pub fn routes(engine: FederationEngine) -> Router {
                 authenticate_test_local_middleware,
             ));
     let worker = worker_routes_inner(engine.clone());
-    let agent = agent_only_routes_inner(engine.clone());
+    let agent = agent_routes_inner(engine.clone());
     Router::new()
-        .route("/fed/v1/users/map", post(map_human_user))
+        .merge(prefixed_probe_routes("api", false))
+        .merge(prefixed_probe_routes("worker", false))
+        .route("/api/v1/users/map", post(map_human_user))
         .merge(authed)
         .merge(worker)
         .merge(agent)
@@ -29,7 +31,7 @@ pub fn routes(engine: FederationEngine) -> Router {
 pub fn peer_routes(engine: FederationEngine) -> Router {
     super::peer_routes(engine.clone()).merge(
         Router::new()
-            .route("/fed/v1/peer/blobs/{sha256}", get(peer_download_blob))
+            .route("/peer/v1/blobs/{sha256}", get(peer_download_blob))
             .route_layer(middleware::from_fn_with_state(
                 engine.clone(),
                 verify_peer_spiffe_layer,
@@ -41,30 +43,30 @@ pub fn peer_routes(engine: FederationEngine) -> Router {
 fn file_routes() -> Router<FederationEngine> {
     Router::new()
         .route(
-            "/fed/v1/blobs",
+            "/api/v1/blobs",
             post(upload_blob_human).layer(DefaultBodyLimit::disable()),
         )
-        .route("/fed/v1/blobs/{sha256}", get(download_blob_human))
+        .route("/api/v1/blobs/{sha256}", get(download_blob_human))
         .route(
-            "/fed/v1/threads/{thread_id}/files",
+            "/api/v1/threads/{thread_id}/files",
             get(list_thread_files).delete(delete_thread_files_batch),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/files/{*path}",
+            "/api/v1/threads/{thread_id}/files/{*path}",
             get(read_thread_file)
                 .put(put_thread_file.layer(DefaultBodyLimit::disable()))
                 .delete(delete_thread_file_path),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/folders",
+            "/api/v1/threads/{thread_id}/folders",
             post(create_thread_folder),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/files-rename",
+            "/api/v1/threads/{thread_id}/files-rename",
             post(rename_thread_file),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/git/status",
+            "/api/v1/threads/{thread_id}/git/status",
             get(get_thread_git_status),
         )
 }

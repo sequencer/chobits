@@ -190,6 +190,11 @@ let
       addr = cfg.authGatewayListenAddress;
       port = cfg.authGatewayPort;
     }
+    ++ lib.optional (cfg.studioStaticListenAddress != null) {
+      name = "studio static (studioStaticListenAddress/studioStaticPort)";
+      addr = cfg.studioStaticListenAddress;
+      port = cfg.studioStaticPort;
+    }
     ++ lib.optional (effectivePeerListenAddress != null) {
       name = "peer mTLS (peerListenAddress/peerPort)";
       addr = effectivePeerListenAddress;
@@ -331,8 +336,60 @@ in
       defaultText = lib.literalExpression ''"${config.services.chobits.runtimeDir}/proxy/http.sock" unless TCP is configured'';
       description = ''
         Unix socket for a local authentication gateway (`site.auth_gateway.socket_path`).
-        Select TCP with authGatewayListenAddress, or set both options to null to disable Studio.
+        Select TCP with authGatewayListenAddress, or set both options to null to disable Studio APIs.
       '';
+    };
+
+    studioStaticListenAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional dedicated IP address for unauthenticated static Studio SPA assets
+        (`site.studio_static.listen_addr`). Independent of `auth_gateway` so reverse proxies
+        can serve Studio HTML/JS/CSS without OAuth bypass rules or cookie forwarding.
+      '';
+    };
+
+    studioStaticPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8795;
+      description = "TCP port for the dedicated Studio static asset listener when `studioStaticListenAddress != null`.";
+    };
+
+    allowNonLoopbackStudioStatic = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Allow binding `services.chobits.studioStaticListenAddress` outside loopback (`site.studio_static.allow_non_loopback`).";
+    };
+
+    openStudioStaticFirewall = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether to open `services.chobits.studioStaticPort` in the NixOS firewall when `studioStaticListenAddress != null`.";
+    };
+
+    studioStaticSocket = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default =
+        if
+          cfg.studioStaticListenAddress == null
+          && (cfg.authGatewayListenAddress != null || cfg.authGatewaySocket != null)
+        then
+          "${cfg.runtimeDir}/studio/http.sock"
+        else
+          null;
+      defaultText = lib.literalExpression ''"${config.services.chobits.runtimeDir}/studio/http.sock" when auth_gateway is enabled and studioStaticListenAddress is null'';
+      description = ''
+        Unix socket for unauthenticated static Studio SPA assets (`site.studio_static.socket_path`).
+        Select TCP with `studioStaticListenAddress`, or set both options to `null` to disable static Studio serving.
+      '';
+    };
+
+    studioStaticGroup = lib.mkOption {
+      type = lib.types.str;
+      default = cfg.authGatewayGroup;
+      defaultText = lib.literalExpression "config.services.chobits.authGatewayGroup";
+      description = "Unix group granted read/write access to `services.chobits.studioStaticSocket`.";
     };
 
     adminSocket = lib.mkOption {
@@ -421,7 +478,7 @@ in
     runtimeDir = lib.mkOption {
       type = lib.types.str;
       default = "/run/chobits";
-      description = "Ephemeral runtime directory for `admin.sock` and `proxy/http.sock` (`paths.runtime_dir`).";
+      description = "Ephemeral runtime directory for `admin.sock`, `proxy/http.sock`, and `studio/http.sock` (`paths.runtime_dir`).";
     };
 
     workspacesDir = lib.mkOption {
@@ -800,7 +857,7 @@ in
       requireForPeers = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/fed/v1/peer/threads/*` and other `/fed/v1/peer/*` routes.";
+        description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/peer/v1/threads/*` and other `/peer/v1/*` routes.";
       };
 
       autoAcceptPeers = lib.mkOption {
@@ -834,6 +891,20 @@ in
         assertion =
           cfg.enable -> (cfg.authGatewayListenAddress == null || cfg.authGatewaySocket == null);
         message = "Choose either authGatewaySocket or authGatewayListenAddress.";
+      }
+      {
+        assertion =
+          cfg.enable -> (cfg.studioStaticListenAddress == null || cfg.studioStaticSocket == null);
+        message = "Choose either studioStaticSocket or studioStaticListenAddress.";
+      }
+      {
+        assertion =
+          (cfg.enable && cfg.studioStaticListenAddress != null)
+          -> (isLoopback cfg.studioStaticListenAddress || cfg.allowNonLoopbackStudioStatic);
+        message = ''
+          services.chobits.studioStaticListenAddress (${cfg.studioStaticListenAddress}) is not a loopback address.
+          Set services.chobits.allowNonLoopbackStudioStatic = true to expose Studio static assets outside localhost.
+        '';
       }
       {
         assertion = (cfg.enable && effectivePeerListenAddress != null) -> cfg.siteEndpoint != null;
@@ -942,7 +1013,12 @@ in
       };
 
     users.groups.${cfg.authGatewayGroup} = lib.mkIf (
-      cfg.enable && cfg.authGatewaySocket != null && cfg.createAuthGatewayGroup
+      cfg.enable
+      && cfg.createAuthGatewayGroup
+      && (
+        cfg.authGatewaySocket != null
+        || (cfg.studioStaticSocket != null && cfg.studioStaticGroup == cfg.authGatewayGroup)
+      )
     ) { };
 
     environment.systemPackages = lib.optional cfg.enable cfg.package;
@@ -975,6 +1051,19 @@ in
               else if cfg.authGatewaySocket != null then
                 {
                   socket_path = cfg.authGatewaySocket;
+                }
+              else
+                null
+            );
+            studio_static = lib.mkDefault (
+              if cfg.studioStaticListenAddress != null then
+                {
+                  listen_addr = "${formatHost cfg.studioStaticListenAddress}:${toString cfg.studioStaticPort}";
+                  allow_non_loopback = cfg.allowNonLoopbackStudioStatic;
+                }
+              else if cfg.studioStaticSocket != null then
+                {
+                  socket_path = cfg.studioStaticSocket;
                 }
               else
                 null
@@ -1086,7 +1175,12 @@ in
         cfg.enable
         && cfg.authGatewaySocket != null
         && lib.hasPrefix "${cfg.runtimeDir}/proxy/" cfg.authGatewaySocket
-      ) "d '${cfg.runtimeDir}/proxy' 2750 ${cfg.user} ${cfg.authGatewayGroup} -";
+      ) "d '${cfg.runtimeDir}/proxy' 2750 ${cfg.user} ${cfg.authGatewayGroup} -"
+      ++ lib.optional (
+        cfg.enable
+        && cfg.studioStaticSocket != null
+        && lib.hasPrefix "${cfg.runtimeDir}/studio/" cfg.studioStaticSocket
+      ) "d '${cfg.runtimeDir}/studio' 2750 ${cfg.user} ${cfg.studioStaticGroup} -";
 
     systemd.services = {
       chobits-internal-mtls-init = lib.mkIf (cfg.enable && autoInternalMtls) {
@@ -1316,6 +1410,9 @@ EOF
       ++ lib.optional (
         cfg.enable && cfg.authGatewayListenAddress != null && cfg.openAuthGatewayFirewall
       ) cfg.authGatewayPort
+      ++ lib.optional (
+        cfg.enable && cfg.studioStaticListenAddress != null && cfg.openStudioStaticFirewall
+      ) cfg.studioStaticPort
       ++ lib.optional (
         cfg.enable && effectivePeerListenAddress != null && cfg.openPeerFirewall
       ) cfg.peerPort

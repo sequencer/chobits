@@ -181,7 +181,7 @@ describe('Studio media Service Worker (/media-sw.js) and client bridge', () => {
     });
 
     // 1. Non-media URLs must be ignored synchronously (no respondWith).
-    expect(dispatchFetch(new Request('https://studio.example.org/fed/v1/studio/bootstrap'))).toBeNull();
+    expect(dispatchFetch(new Request('https://studio.example.org/api/v1/studio/bootstrap'))).toBeNull();
     expect(dispatchFetch(new Request('https://studio.example.org/threads/th-42'))).toBeNull();
 
     // 2. Top-level navigations and disallowed MIME types (including SVG) must return 403.
@@ -224,7 +224,7 @@ describe('Studio media Service Worker (/media-sw.js) and client bridge', () => {
     expect(new Uint8Array(await resConcurrent!.arrayBuffer())).toEqual(new Uint8Array([3, 4, 5]));
     expect(mockSelf.clients.matchAll).toHaveBeenCalledTimes(1);
     expect(upstreamFetch).toHaveBeenLastCalledWith(
-      `https://share.example.org/fed/v1/blobs/${sha}`,
+      `https://share.example.org/api/v1/blobs/${sha}`,
       expect.objectContaining({ credentials: 'omit' }),
     );
 
@@ -251,7 +251,7 @@ describe('Studio media Service Worker (/media-sw.js) and client bridge', () => {
     const wsRes = await dispatchFetch(new Request(wsUrl, { headers: { Range: 'bytes=0-1' } }), 'client-1');
     expect(wsRes?.status).toBe(206);
     const lastWsCall = upstreamFetch.mock.calls.at(-1)!;
-    expect(lastWsCall[0]).toBe('https://ws.example.org/fed/v1/threads/th-42/files/video/clip.mp4');
+    expect(lastWsCall[0]).toBe('https://ws.example.org/api/v1/threads/th-42/files/video/clip.mp4');
     expect(new Headers(lastWsCall[1].headers).get('Accept')).toBe('application/octet-stream');
     expect(new Headers(lastWsCall[1].headers).get('Range')).toBe('bytes=0-1');
 

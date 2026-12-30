@@ -109,12 +109,12 @@ impl WorkerClient {
         }
     }
 
-    /// `POST /fed/v1/worker/claim` (`worker-spec.md` §3.1).
+    /// `POST /worker/v1/claim` (`worker-spec.md` §3.1).
     pub async fn claim(
         &self,
         req: &ClaimTurnRequest,
     ) -> std::result::Result<Option<ClaimedTurn>, WorkerClientError> {
-        let url = format!("{}/fed/v1/worker/claim", self.base_url);
+        let url = format!("{}/worker/v1/claim", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url))
             .json(req)
@@ -162,7 +162,7 @@ impl WorkerClient {
             .map_err(|e| WorkerClientError::ProtocolError(format!("invalid ClaimedTurn JSON: {e}")))
     }
 
-    /// `POST /fed/v1/worker/attempts/{attempt_id}/checkpoint` (`worker-spec.md` §3.2).
+    /// `POST /worker/v1/attempts/{attempt_id}/checkpoint` (`worker-spec.md` §3.2).
     pub async fn checkpoint(
         &self,
         attempt_id: Uuid,
@@ -180,7 +180,7 @@ impl WorkerClient {
         }
 
         let url = format!(
-            "{}/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+            "{}/worker/v1/attempts/{attempt_id}/checkpoint",
             self.base_url
         );
         let resp = self
@@ -2479,7 +2479,7 @@ mod tests {
         assert!(prompt.contains("<secrets>"));
         assert!(prompt.contains("- $GITEA_TOKEN@site-a (run: `erza secret GITEA_TOKEN@site-a`)"));
         assert!(!prompt.contains(&format!("chobits-secret://{tok}/GITEA_TOKEN")));
-        assert!(!prompt.contains("/fed/v1/secret-leases/"));
+        assert!(!prompt.contains("/secret-leases/"));
         assert!(!prompt.contains("agent-secret-tok"));
     }
 

@@ -135,7 +135,7 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
     if (post.type === 'post') {
       expect(post.attachments[0]?.sha256).toBe(sha);
       expect(post.attachments[0]?.sizeBytes).toBe(120);
-      expect(post.attachments[0]?.uri).toBe(`/fed/v1/blobs/${sha}`);
+      expect(post.attachments[0]?.uri).toBe(`/api/v1/blobs/${sha}`);
       const wire = toWireAttachments(post.attachments);
       expect(wire).toEqual({
         attachments: [{

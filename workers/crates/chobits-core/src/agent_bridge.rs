@@ -53,7 +53,7 @@ const MAX_IDEMPOTENT_RETRIES: usize = 3;
 
 static HTTP_SECRET_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\$([A-Za-z_][A-Za-z0-9_]*)\s*\((?:https?://[^\s\)]+)?/fed/v1/secret-leases/([A-Za-z0-9_-]{16,128})\)"#,
+        r#"\$([A-Za-z_][A-Za-z0-9_]*)\s*\((?:https?://[^\s\)]+)?/(?:fed|api|agent)/v1/secret-leases/([A-Za-z0-9_-]{16,128})\)"#,
     )
     .expect("HTTP_SECRET_URL_RE must compile")
 });
@@ -1121,7 +1121,7 @@ fn scrub_posts_and_roster(
 }
 
 // ---------------------------------------------------------------------------
-// 1. `GET /thread` -> `GET /fed/v1/agent/thread`
+// 1. `GET /thread` -> `GET /agent/v1/thread`
 // ---------------------------------------------------------------------------
 
 fn handle_get_thread(
@@ -1149,7 +1149,7 @@ fn handle_get_thread(
     if query_bool(query, "summary") {
         params.push("summary=true".to_owned());
     }
-    let url = format!("{}/fed/v1/agent/thread?{}", inner.server_url, params.join("&"));
+    let url = format!("{}/agent/v1/thread?{}", inner.server_url, params.join("&"));
     let mut val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1218,7 +1218,7 @@ fn handle_get_thread(
 }
 
 // ---------------------------------------------------------------------------
-// 2. `GET /post/{seq}` -> `GET /fed/v1/agent/posts/{seq}`
+// 2. `GET /post/{seq}` -> `GET /agent/v1/posts/{seq}`
 // ---------------------------------------------------------------------------
 
 fn format_post_xml(p: &Value, fallback_seq: u64, participants: &ParticipantDirectory) -> String {
@@ -1441,7 +1441,7 @@ fn handle_get_post(
     } else {
         format!("?{}", params.join("&"))
     };
-    let url = format!("{}/fed/v1/agent/posts/{seq}{qs}", inner.server_url);
+    let url = format!("{}/agent/v1/posts/{seq}{qs}", inner.server_url);
     let mut val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1492,7 +1492,7 @@ fn handle_get_post(
 }
 
 // ---------------------------------------------------------------------------
-// 3. `POST /reply` -> `POST /fed/v1/agent/reply`
+// 3. `POST /reply` -> `POST /agent/v1/reply`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1579,7 +1579,7 @@ fn handle_post_reply(
         Err(e) => return BridgeResponse::err_json_or_text(500, "encode_error", e.to_string(), as_json),
     };
 
-    let url = format!("{}/fed/v1/agent/reply", inner.server_url);
+    let url = format!("{}/agent/v1/reply", inner.server_url);
     let (status, val) = match post_idempotent_upstream(
         inner,
         &active.agent_token,
@@ -1617,7 +1617,7 @@ fn handle_post_reply(
 }
 
 // ---------------------------------------------------------------------------
-// 4. `GET /harnesses` -> `GET /fed/v1/agent/workers`
+// 4. `GET /harnesses` -> `GET /agent/v1/workers`
 // ---------------------------------------------------------------------------
 
 fn handle_get_harnesses(
@@ -1626,7 +1626,7 @@ fn handle_get_harnesses(
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
     let as_json = want_json(query);
-    let url = format!("{}/fed/v1/agent/workers", inner.server_url);
+    let url = format!("{}/agent/v1/workers", inner.server_url);
     let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1722,8 +1722,8 @@ fn handle_get_harnesses(
 }
 
 // ---------------------------------------------------------------------------
-// 5 & 6. `POST /spawn` -> `POST /fed/v1/agent/spawn`,
-//        `GET /status` -> `GET /fed/v1/agent/thread/status`
+// 5 & 6. `POST /spawn` -> `POST /agent/v1/spawn`,
+//        `GET /status` -> `GET /agent/v1/thread/status`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1842,7 +1842,7 @@ fn handle_post_spawn(
             );
         }
     };
-    let url = format!("{}/fed/v1/agent/spawn", inner.server_url);
+    let url = format!("{}/agent/v1/spawn", inner.server_url);
     let (_status, val) = match post_idempotent_upstream(
         inner,
         &active.agent_token,
@@ -1866,7 +1866,7 @@ fn handle_get_status(
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
     let as_json = want_json(query);
-    let url = format!("{}/fed/v1/agent/thread/status", inner.server_url);
+    let url = format!("{}/agent/v1/thread/status", inner.server_url);
     let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1945,7 +1945,7 @@ fn validate_babylon_origin(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Request a short-lived Babylon transfer grant from core (`POST /fed/v1/agent/grants`)
+/// Request a short-lived Babylon transfer grant from core (`POST /agent/v1/grants`)
 /// authenticated with the live attempt `agent_token`. Core derives the thread from the attempt
 /// (so `threadId` is intentionally omitted) and returns `{ grant, babylonOrigin }`.
 fn request_share_grant(
@@ -1957,7 +1957,7 @@ fn request_share_grant(
     intent: Option<Map<String, Value>>,
     as_json_err: bool,
 ) -> Result<BabylonTransferGrant, BridgeResponse> {
-    let grant_url = format!("{}/fed/v1/agent/grants", inner.server_url);
+    let grant_url = format!("{}/agent/v1/grants", inner.server_url);
     let mut payload = Map::new();
     payload.insert("service".into(), Value::String("babylon".to_owned()));
     payload.insert("method".into(), Value::String(method.to_owned()));
@@ -2063,7 +2063,7 @@ fn request_share_grant(
 }
 
 // ---------------------------------------------------------------------------
-// 7. `POST /upload` -> grant from core + direct streaming `POST {babylonOrigin}/fed/v1/blobs`
+// 7. `POST /upload` -> grant from core + direct streaming `POST {babylonOrigin}/api/v1/blobs`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -2129,14 +2129,14 @@ fn stream_blob_upload_upstream(
         inner,
         agent_token,
         "POST",
-        "/fed/v1/blobs",
+        "/api/v1/blobs",
         grant_query,
         Some(intent),
         as_json_err,
     )?;
 
-    // Step 2: Stream bytes directly to {babylonOrigin}/fed/v1/blobs?... authenticated ONLY with Bearer <grant>.
-    let url = format!("{}/fed/v1/blobs?name={encoded_name}", transfer.babylon_origin);
+    // Step 2: Stream bytes directly to {babylonOrigin}/api/v1/blobs?... authenticated ONLY with Bearer <grant>.
+    let url = format!("{}/api/v1/blobs?name={encoded_name}", transfer.babylon_origin);
     let mut builder = inner
         .http
         .post(&url)
@@ -2495,7 +2495,7 @@ fn stream_blob_to_temp_file(
     }
 
     // Step 1: Request read grant from core using the attempt agent_token (omit threadId and intent).
-    let blob_path = format!("/fed/v1/blobs/{}", manifest.sha256);
+    let blob_path = format!("/api/v1/blobs/{}", manifest.sha256);
     let transfer = request_share_grant(
         inner,
         &active.agent_token,
@@ -2506,7 +2506,7 @@ fn stream_blob_to_temp_file(
         as_json_err,
     )?;
 
-    // Step 2: Stream bytes directly from {babylonOrigin}/fed/v1/blobs/<sha256> with ONLY Bearer <grant>.
+    // Step 2: Stream bytes directly from {babylonOrigin}/api/v1/blobs/<sha256> with ONLY Bearer <grant>.
     let url = format!("{}{blob_path}", transfer.babylon_origin);
     let mut resp = match inner
         .http
@@ -2859,7 +2859,7 @@ fn handle_get_blob(
 }
 
 // ---------------------------------------------------------------------------
-// 10. `GET /secret/{name}` -> `GET /fed/v1/agent/secrets/{name}`
+// 10. `GET /secret/{name}` -> `GET /agent/v1/secrets/{name}`
 // ---------------------------------------------------------------------------
 
 fn handle_get_secret(
@@ -2879,7 +2879,7 @@ fn handle_get_secret(
         return BridgeResponse::err(400, "Invalid secret reference");
     }
     let encoded_name: String = form_urlencoded::byte_serialize(name.as_bytes()).collect();
-    let url = format!("{}/fed/v1/agent/secrets/{encoded_name}", inner.server_url);
+    let url = format!("{}/agent/v1/secrets/{encoded_name}", inner.server_url);
     let mut builder = inner.http.get(&url);
     if !active.agent_token.trim().is_empty() {
         builder = builder.header(AUTHORIZATION, format!("Bearer {}", active.agent_token.trim()));
@@ -2910,7 +2910,7 @@ fn handle_get_secret(
 }
 
 // ---------------------------------------------------------------------------
-// 10. Brokered Git commands (`/git/{repos,clone,fetch,push}` -> `/fed/v1/agent/git/*`)
+// 10. Brokered Git commands (`/git/{repos,clone,fetch,push}` -> `/agent/v1/git/*`)
 // ---------------------------------------------------------------------------
 
 fn infer_repo_dir_from_cwd(working_dir: &Path, cwd_opt: Option<&str>) -> Option<String> {
@@ -2985,7 +2985,7 @@ fn handle_git_list_repos(
     query: &HashMap<String, String>,
 ) -> BridgeResponse {
     let as_json = want_json(query);
-    let url = format!("{}/fed/v1/agent/git/repos", inner.server_url);
+    let url = format!("{}/agent/v1/git/repos", inner.server_url);
     let val = match fetch_json_upstream(inner, &active.agent_token, &url, as_json) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -3081,7 +3081,7 @@ fn handle_git_clone(
         forward.insert("shallow".into(), Value::Bool(sh));
     }
     let payload_bytes = serde_json::to_vec(&Value::Object(forward)).unwrap_or_default();
-    let url = format!("{}/fed/v1/agent/git/clone", inner.server_url);
+    let url = format!("{}/agent/v1/git/clone", inner.server_url);
     let (_status, resp_val) = match post_json_upstream_once(
         inner,
         &active.agent_token,
@@ -3152,7 +3152,7 @@ fn handle_git_fetch(
         forward.insert("unshallow".into(), Value::Bool(true));
     }
     let payload_bytes = serde_json::to_vec(&Value::Object(forward)).unwrap_or_default();
-    let url = format!("{}/fed/v1/agent/git/fetch", inner.server_url);
+    let url = format!("{}/agent/v1/git/fetch", inner.server_url);
     let (_status, resp_val) = match post_json_upstream_once(
         inner,
         &active.agent_token,
@@ -3227,7 +3227,7 @@ fn handle_git_push(
         forward.insert("force".into(), Value::Bool(true));
     }
     let payload_bytes = serde_json::to_vec(&Value::Object(forward)).unwrap_or_default();
-    let url = format!("{}/fed/v1/agent/git/push", inner.server_url);
+    let url = format!("{}/agent/v1/git/push", inner.server_url);
     let (_status, resp_val) = match post_json_upstream_once(
         inner,
         &active.agent_token,
@@ -3427,7 +3427,7 @@ mod tests {
     fn bridge_reply_idempotency_spawn_initial_post_seq_and_error_json() {
         let up = MockUpstream::start(|method, target, headers| {
             match (method, target) {
-                ("POST", "/fed/v1/agent/reply") => {
+                ("POST", "/agent/v1/reply") => {
                     assert!(headers.get("idempotency-key").is_some_and(|s| !s.is_empty()));
                     (
                         200,
@@ -3435,7 +3435,7 @@ mod tests {
                         br#"{"post_seq":19,"operation_id":"op-1"}"#.to_vec(),
                     )
                 }
-                ("GET", "/fed/v1/agent/workers") => (
+                ("GET", "/agent/v1/workers") => (
                     200,
                     "application/json",
                     serde_json::to_vec(&json!([{
@@ -3451,7 +3451,7 @@ mod tests {
                     }]))
                     .unwrap(),
                 ),
-                ("POST", "/fed/v1/agent/spawn") => (
+                ("POST", "/agent/v1/spawn") => (
                     201,
                     "application/json",
                     serde_json::to_vec(&json!({
@@ -3468,7 +3468,7 @@ mod tests {
                     }))
                     .unwrap(),
                 ),
-                ("GET", "/fed/v1/agent/thread/status") => (
+                ("GET", "/agent/v1/thread/status") => (
                     200,
                     "application/json",
                     serde_json::to_vec(&json!({
@@ -3496,14 +3496,14 @@ mod tests {
                     }))
                     .unwrap(),
                 ),
-                ("GET", "/fed/v1/agent/secrets/API_KEY%40home") => {
+                ("GET", "/agent/v1/secrets/API_KEY%40home") => {
                     (200, "text/plain", b"remote-value".to_vec())
                 }
-                ("GET", "/fed/v1/agent/secrets/API_KEY") => {
+                ("GET", "/agent/v1/secrets/API_KEY") => {
                     assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer tok"));
                     (200, "text/plain", b"super-secret".to_vec())
                 }
-                ("GET", "/fed/v1/agent/posts/5?chain=true&replies=true") => (
+                ("GET", "/agent/v1/posts/5?chain=true&replies=true") => (
                     200,
                     "application/json",
                     serde_json::to_vec(&json!({
@@ -3555,7 +3555,7 @@ mod tests {
         let reply_xml = reply.text().unwrap();
         assert!(reply_xml.contains("post_seq=\"19\""));
 
-        // A new grant can be redeemed after the turn has started. Always call /fed/v1/agent/secrets/API_KEY
+        // A new grant can be redeemed after the turn has started. Always call /agent/v1/secrets/API_KEY
         let sec = client.get(format!("{}/secret/API_KEY", guard.url())).send().unwrap();
         assert_eq!(sec.status().as_u16(), 200);
         assert_eq!(sec.text().unwrap(), "super-secret");
@@ -3637,9 +3637,9 @@ mod tests {
                 Some("Bearer share-grant-dl"),
                 "Share Server must receive ONLY the transfer grant"
             );
-            if method == "GET" && target == format!("/fed/v1/blobs/{sha_big_resp}") {
+            if method == "GET" && target == format!("/api/v1/blobs/{sha_big_resp}") {
                 (200, "text/plain", b"hello world".to_vec())
-            } else if method == "GET" && target == format!("/fed/v1/blobs/{sha_empty_resp}") {
+            } else if method == "GET" && target == format!("/api/v1/blobs/{sha_empty_resp}") {
                 (200, "text/plain", b"abc".to_vec())
             } else {
                 (404, "text/plain", b"not found".to_vec())
@@ -3648,7 +3648,7 @@ mod tests {
         let share_origin = share.addr.clone();
 
         let core = MockUpstream::start_full(move |method, target, headers, _body| {
-            if method == "POST" && target == "/fed/v1/agent/grants" {
+            if method == "POST" && target == "/agent/v1/grants" {
                 assert_eq!(
                     headers.get("authorization").map(String::as_str),
                     Some("Bearer tok")
@@ -3706,13 +3706,13 @@ mod tests {
         let resp_empty = client.get(format!("{}/blob/{sha_empty}", guard.url())).send().unwrap();
         assert_eq!(resp_empty.status().as_u16(), 502);
 
-        // Core must never receive /fed/v1/blobs traffic
+        // Core must never receive /api/v1/blobs traffic
         assert!(
             core.requests
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|(_, path, _)| !path.starts_with("/fed/v1/blobs"))
+                .all(|(_, path, _)| !path.starts_with("/api/v1/blobs"))
         );
     }
 
@@ -3768,7 +3768,7 @@ mod tests {
         let uploaded_sha = h.finalize_hex();
         let uploaded_sha_resp = uploaded_sha.clone();
         let share = MockUpstream::start(move |method, target, headers| match (method, target) {
-            ("POST", t) if t.starts_with("/fed/v1/blobs?") => {
+            ("POST", t) if t.starts_with("/api/v1/blobs?") => {
                 assert_eq!(
                     headers.get("authorization").map(String::as_str),
                     Some("Bearer share-grant-upload"),
@@ -3792,11 +3792,11 @@ mod tests {
 
         let up = MockUpstream::start_full(move |method, target, headers, _body| {
             match (method, target) {
-                ("POST", "/fed/v1/agent/grants") => {
+                ("POST", "/agent/v1/grants") => {
                     assert_eq!(
                         headers.get("authorization").map(String::as_str),
                         Some("Bearer tok"),
-                        "Core /fed/v1/agent/grants must receive Bearer <agent_token>"
+                        "Core /agent/v1/grants must receive Bearer <agent_token>"
                     );
                     (
                         200,
@@ -3810,13 +3810,13 @@ mod tests {
                         .unwrap(),
                     )
                 }
-                ("POST", "/fed/v1/agent/reply") => (
+                ("POST", "/agent/v1/reply") => (
                     200,
                     "application/json",
                     Vec::new(),
                     br#"{"post_seq":21,"operation_id":"op-attach"}"#.to_vec(),
                 ),
-                ("GET", "/fed/v1/agent/posts/3") => (
+                ("GET", "/agent/v1/posts/3") => (
                     200,
                     "application/json",
                     Vec::new(),
@@ -3825,7 +3825,7 @@ mod tests {
                             "seq": 3,
                             "author": "alice@site-a~11111111-2222-4333-8444-555555555555",
                             "body": format!(
-                                "Old ref chobits-blob://sha256/{}/old.txt and http://host/fed/v1/blobs/{} with chobits-secret://AbCdEfGhIjKlMnOpQrSt/API_TOKEN",
+                                "Old ref chobits-blob://sha256/{}/old.txt and http://host/api/v1/blobs/{} with chobits-secret://AbCdEfGhIjKlMnOpQrSt/API_TOKEN",
                                 "a".repeat(64),
                                 "a".repeat(64),
                             ),
@@ -3964,7 +3964,7 @@ mod tests {
         assert!(dup_body.contains(&sha_dup1), "{dup_body}");
         assert!(dup_body.contains(&sha_dup2), "{dup_body}");
 
-        // 5. Historical chobits-blob:// and /fed/v1/blobs/<sha> prose stays intact & inert, while chobits-secret:// is scrubbed
+        // 5. Historical chobits-blob:// and /api/v1/blobs/<sha> prose stays intact & inert, while chobits-secret:// is scrubbed
         let post_xml = client
             .get(format!("{}/post/3", guard.url()))
             .send()
@@ -3972,7 +3972,7 @@ mod tests {
             .text()
             .unwrap();
         assert!(post_xml.contains(&format!("chobits-blob://sha256/{sha_a}/old.txt")), "{post_xml}");
-        assert!(post_xml.contains(&format!("http://host/fed/v1/blobs/{sha_a}")), "{post_xml}");
+        assert!(post_xml.contains(&format!("http://host/api/v1/blobs/{sha_a}")), "{post_xml}");
         assert!(post_xml.contains("$API_TOKEN"), "{post_xml}");
         assert!(!post_xml.contains("AbCdEfGhIjKlMnOpQrSt"), "{post_xml}");
         assert!(
@@ -3980,8 +3980,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|(_, path, _)| !path.starts_with("/fed/v1/blobs")),
-            "Core must never receive /fed/v1/blobs bytes"
+                .all(|(_, path, _)| !path.starts_with("/api/v1/blobs")),
+            "Core must never receive /api/v1/blobs bytes"
         );
         assert_eq!(share.requests.lock().unwrap().len(), 2);
     }
@@ -4017,7 +4017,7 @@ mod tests {
                 "agent_token must NEVER be sent to Share Server!"
             );
             match (method, target) {
-                ("POST", t) if t.starts_with("/fed/v1/blobs?name=") => {
+                ("POST", t) if t.starts_with("/api/v1/blobs?name=") => {
                     assert_eq!(auth, format!("Bearer {upload_grant}"));
                     let parsed = Url::parse(&format!("http://127.0.0.1{t}")).unwrap();
                     let name = parsed
@@ -4058,9 +4058,9 @@ mod tests {
                         serde_json::to_vec(&manifest).unwrap(),
                     )
                 }
-                ("GET", t) if t.starts_with("/fed/v1/blobs/") => {
+                ("GET", t) if t.starts_with("/api/v1/blobs/") => {
                     assert_eq!(auth, format!("Bearer {download_grant}"));
-                    let sha = t.trim_start_matches("/fed/v1/blobs/");
+                    let sha = t.trim_start_matches("/api/v1/blobs/");
                     if let Some(bytes) = stored_for_share.lock().unwrap().get(sha).cloned() {
                         (200, "text/plain", Vec::new(), bytes)
                     } else {
@@ -4075,15 +4075,15 @@ mod tests {
         let use_origin_fallback = Arc::new(AtomicBool::new(false));
         let use_origin_fallback_core = Arc::clone(&use_origin_fallback);
 
-        // Core mock: accepts ONLY Bearer <agent_token> on /fed/v1/agent/grants; never accepts /fed/v1/blobs
+        // Core mock: accepts ONLY Bearer <agent_token> on /agent/v1/grants; never accepts /api/v1/blobs
         let core = MockUpstream::start_full(move |method, target, headers, body| {
             assert!(
-                !target.starts_with("/fed/v1/blobs"),
-                "Core must NEVER receive /fed/v1/blobs traffic (got {method} {target})"
+                !target.starts_with("/api/v1/blobs"),
+                "Core must NEVER receive /api/v1/blobs traffic (got {method} {target})"
             );
             let auth = headers.get("authorization").map(String::as_str).unwrap_or("");
             assert_eq!(auth, format!("Bearer {agent_tok}"));
-            if method == "POST" && target == "/fed/v1/agent/grants" {
+            if method == "POST" && target == "/agent/v1/grants" {
                 let req: Value = serde_json::from_slice(body).unwrap();
                 assert_eq!(req["service"], "babylon");
                 assert!(
@@ -4092,7 +4092,7 @@ mod tests {
                 );
                 let grant_val = match req["method"].as_str() {
                     Some("POST") => {
-                        assert_eq!(req["path"], "/fed/v1/blobs");
+                        assert_eq!(req["path"], "/api/v1/blobs");
                         assert!(req["query"]["name"].is_string());
                         assert!(req["intent"]["size_bytes"].is_u64());
                         assert!(is_sha256_lower(req["intent"]["sha256"].as_str().unwrap()));
@@ -4100,7 +4100,7 @@ mod tests {
                         upload_grant
                     }
                     Some("GET") => {
-                        assert!(req["path"].as_str().unwrap().starts_with("/fed/v1/blobs/"));
+                        assert!(req["path"].as_str().unwrap().starts_with("/api/v1/blobs/"));
                         assert_eq!(req["query"], json!({}));
                         assert!(
                             req.get("intent").is_none(),
@@ -4266,7 +4266,7 @@ mod tests {
 
         // 5. Core error codes (`503 babylon_unavailable`, `403 attempt_fenced`, `409 stage_expired`) surface cleanly
         let err_core = MockUpstream::start_full(|method, target, _h, body| {
-            if method == "POST" && target == "/fed/v1/agent/grants" {
+            if method == "POST" && target == "/agent/v1/grants" {
                 let req: Value = serde_json::from_slice(body).unwrap();
                 if req["method"] == "POST" {
                     (
@@ -4293,7 +4293,7 @@ mod tests {
                         .unwrap(),
                     )
                 }
-            } else if method == "POST" && target == "/fed/v1/agent/reply" {
+            } else if method == "POST" && target == "/agent/v1/reply" {
                 (
                     409,
                     "application/json",

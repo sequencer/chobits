@@ -94,7 +94,7 @@ pub struct SiteConfig {
     /// Optional base64/hex 256-bit AES-GCM user secrets key (useful for deterministic tests).
     #[builder(default, setter(into))]
     pub secrets_key_b64: Option<String>,
-    /// Bearer token required on `/fed/v1/worker/*` endpoints.
+    /// Bearer token required on `/worker/v1/*` endpoints.
     #[builder(default, setter(into))]
     pub worker_token: Option<String>,
     /// Outbox polling interval (minimum backoff).
@@ -106,7 +106,7 @@ pub struct SiteConfig {
     /// Trust domains authorized to connect over SPIFFE mTLS (defaults to local SVID trust domain if empty).
     #[builder(default)]
     pub spiffe_trust_domains: Vec<String>,
-    /// Require verified SPIFFE `/site/<origin_site>` mTLS identity on `/fed/v1/peer/*`.
+    /// Require verified SPIFFE `/site/<origin_site>` mTLS identity on `/peer/v1/*`.
     #[builder(default)]
     pub require_spiffe_peers: bool,
     /// Allow loopback peer endpoints during pairing/outbox (for local multi-site testing).
@@ -296,7 +296,7 @@ impl Drop for HarnessWaiterGuard {
 /// Background readiness probe cache for Share Server and Workspace Service (`server-spec.md` §8.4).
 ///
 /// Probes run every 5 seconds with a 2-second per-probe timeout and 7-second staleness expiry.
-/// Concurrent probe requests coalesce so `/readyz` and `/fed/v1/ready` never block on downstream I/O.
+/// Concurrent probe requests coalesce so `/readyz` and `/*/v1/ready` never block on downstream I/O.
 pub struct ServiceReadinessCache {
     state: Mutex<CachedServiceTimestamps>,
     probe_in_flight: std::sync::atomic::AtomicBool,
@@ -417,7 +417,7 @@ pub struct FederationEngine {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Coarse, non-leaking operator readiness snapshot (`GET /fed/v1/ready`, `GET /readyz`, §8.4).
+/// Coarse, non-leaking operator readiness snapshot (`GET /*/v1/ready`, `GET /readyz`, §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadinessReport {
     pub ready: bool,

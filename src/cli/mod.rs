@@ -12,7 +12,7 @@ pub use person::{
     run_person_command,
 };
 
-use crate::config::{AuthGateway, Settings, is_trusted_gateway_peer};
+use crate::config::{AuthGateway, Settings, StudioStatic, is_trusted_gateway_peer};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -41,9 +41,21 @@ pub struct ServeArgs {
     /// Receive Studio HTTP requests from a local auth gateway on this Unix socket.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["auth_gateway_listen", "trusted_auth_gateway"])]
     pub auth_gateway_socket: Option<String>,
-    /// Disable the auth gateway and Studio HTTP interface.
+    /// Disable the auth gateway HTTP interface.
     #[arg(long, conflicts_with_all = ["auth_gateway_socket", "auth_gateway_listen", "trusted_auth_gateway"])]
     pub no_auth_gateway: bool,
+    /// TCP address for unauthenticated static Studio SPA assets.
+    #[arg(long, value_name = "IP:PORT")]
+    pub studio_static_listen: Option<String>,
+    /// Allow binding --studio-static-listen to a non-loopback address.
+    #[arg(long)]
+    pub studio_static_allow_non_loopback: bool,
+    /// Serve unauthenticated static Studio SPA assets on this Unix socket.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["studio_static_listen", "studio_static_allow_non_loopback"])]
+    pub studio_static_socket: Option<String>,
+    /// Disable the static Studio SPA asset listener.
+    #[arg(long, conflicts_with_all = ["studio_static_socket", "studio_static_listen", "studio_static_allow_non_loopback"])]
+    pub no_studio_static: bool,
     /// Console control Unix socket path (default: <runtime_dir>/admin.sock, mode 0600).
     #[arg(long)]
     pub admin_socket: Option<PathBuf>,
@@ -578,11 +590,11 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         AuthGateway::Unix { socket_path } => {
             #[cfg(unix)]
             {
-                let result = probe_unix_http_status(socket_path, "/readyz").await;
+                let result = probe_unix_http_status(socket_path, "/api/v1/ready").await;
                 let ok = matches!(result, Ok(200..=299));
                 healthy &= ok;
                 let detail = match result {
-                    Ok(code) => format!("unix://{}/readyz -> {code}", socket_path.display()),
+                    Ok(code) => format!("unix://{}/api/v1/ready -> {code}", socket_path.display()),
                     Err(err) => err.to_string(),
                 };
                 checks.push(json!({"name": "auth_gateway", "ok": ok, "detail": detail}));
@@ -595,20 +607,51 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         } => {
             let target = chobits_config::connect_target_for_bind_addr(*listen_addr);
             let trusted = is_trusted_gateway_peer(trusted_ips, target.ip());
-            let (ok, detail) = match probe_tcp_http_status(target, "/readyz").await {
+            let (ok, detail) = match probe_tcp_http_status(target, "/api/v1/ready").await {
                 Ok(403) if !trusted => (
                     true,
-                    format!("http://{target}/readyz -> 403 (trusted-peer gate active)"),
+                    format!("http://{target}/api/v1/ready -> 403 (trusted-peer gate active)"),
                 ),
                 Ok(code) => (
                     trusted && (200..300).contains(&code),
-                    format!("http://{target}/readyz -> {code}"),
+                    format!("http://{target}/api/v1/ready -> {code}"),
                 ),
                 Err(err) => (false, err.to_string()),
             };
             healthy &= ok;
             checks.push(json!({"name": "auth_gateway", "ok": ok, "detail": detail}));
             json!({"listen_addr": listen_addr.to_string(), "trusted_ips": trusted_ips.iter().map(ToString::to_string).collect::<Vec<_>>()})
+        }
+    };
+
+    let studio_static = match &site.studio_static {
+        StudioStatic::Disabled => Value::Null,
+        StudioStatic::Unix { socket_path } => {
+            #[cfg(unix)]
+            {
+                let result = probe_unix_http_status(socket_path, "/").await;
+                let ok = matches!(result, Ok(200..=299));
+                healthy &= ok;
+                let detail = match result {
+                    Ok(code) => format!("unix://{}/ -> {code}", socket_path.display()),
+                    Err(err) => err.to_string(),
+                };
+                checks.push(json!({"name": "studio_static", "ok": ok, "detail": detail}));
+            }
+            json!({"socket_path": socket_path})
+        }
+        StudioStatic::Tcp { listen_addr } => {
+            let target = chobits_config::connect_target_for_bind_addr(*listen_addr);
+            let (ok, detail) = match probe_tcp_http_status(target, "/").await {
+                Ok(code) => (
+                    (200..=299).contains(&code),
+                    format!("http://{target}/ -> {code}"),
+                ),
+                Err(err) => (false, err.to_string()),
+            };
+            healthy &= ok;
+            checks.push(json!({"name": "studio_static", "ok": ok, "detail": detail}));
+            json!({"listen_addr": listen_addr.to_string()})
         }
     };
 
@@ -647,6 +690,7 @@ pub async fn run_status_command(args: StatusArgs) -> Result<()> {
         "config_path": active_cfg_path.as_ref().map(|p| p.display().to_string()),
         "listen_addr": site.listen_addr.to_string(),
         "auth_gateway": gateway,
+        "studio_static": studio_static,
         "checks": checks,
     });
 
@@ -718,6 +762,10 @@ mod tests {
                 trusted_auth_gateway: None,
                 auth_gateway_socket: None,
                 no_auth_gateway: false,
+                studio_static_listen: None,
+                studio_static_allow_non_loopback: false,
+                studio_static_socket: None,
+                no_studio_static: false,
                 admin_socket: None,
                 no_admin_socket: true,
                 state_dir: None,

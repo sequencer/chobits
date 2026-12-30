@@ -406,9 +406,9 @@ mod tests {
             claimed_turn: build_turn(""),
         };
         let app = Router::new()
-            .route("/fed/v1/worker/claim", post(handle_claim))
+            .route("/worker/v1/claim", post(handle_claim))
             .route(
-                "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+                "/worker/v1/attempts/{attempt_id}/checkpoint",
                 post(handle_checkpoint),
             )
             .with_state(state.clone());
@@ -456,9 +456,9 @@ mod tests {
             claimed_turn: build_turn("missing-sess-42"),
         };
         let app = Router::new()
-            .route("/fed/v1/worker/claim", post(handle_claim))
+            .route("/worker/v1/claim", post(handle_claim))
             .route(
-                "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+                "/worker/v1/attempts/{attempt_id}/checkpoint",
                 post(handle_checkpoint),
             )
             .with_state(state.clone());

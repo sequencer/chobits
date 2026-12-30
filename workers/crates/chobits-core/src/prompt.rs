@@ -1335,7 +1335,7 @@ mod tests {
         let prompt = build_turn_prompt("http://127.0.0.1:8787/", &claimed);
         assert!(prompt.contains("Use $GITEA_TOKEN to clone"));
         assert!(!prompt.contains(tok));
-        assert!(!prompt.contains("/fed/v1/secret-leases/"));
+        assert!(!prompt.contains("/secret-leases/"));
         assert!(!prompt.contains("agent-bearer-xyz"));
         assert!(!prompt.contains("<secrets>"));
         claimed.secret_leases.insert("GITEA_TOKEN".into(), "private-grant-id".into());

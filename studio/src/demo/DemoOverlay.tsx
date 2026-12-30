@@ -228,7 +228,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
       else if (cmd.type === 'chobits-demo:simulate') handleSimulateLiveActivity();
       else if (cmd.type === 'chobits-demo:reset') handleReset();
       else if (cmd.type === 'chobits-demo:theme') {
-        void server.handleRequest('PATCH', '/fed/v1/me/preferences', { theme: cmd.theme })
+        void server.handleRequest('PATCH', '/api/v1/me/preferences', { theme: cmd.theme })
           .then(() => server.setPersona(server.getInspectorSnapshot().viewer));
       } else if (cmd.type === 'chobits-demo:locale') {
         if (typeof document !== 'undefined') document.documentElement.lang = cmd.locale;

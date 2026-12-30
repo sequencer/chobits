@@ -460,9 +460,9 @@ EOF
         node.wait_for_file("/run/chobits/proxy/http.sock")
         node.wait_for_file("/run/chobits/admin.sock")
 
-    api(siteA, "POST", "/fed/v1/users/map", {"name": "alice", "displayName": "Alice (Site A)"})
-    api(siteB, "POST", "/fed/v1/users/map", {"name": "admin", "displayName": "Bob Admin (Site B)"})
-    api(siteC, "POST", "/fed/v1/users/map", {"name": "carol", "displayName": "Carol (Site C)"})
+    api(siteA, "POST", "/api/v1/users/map", {"name": "alice", "displayName": "Alice (Site A)"})
+    api(siteB, "POST", "/api/v1/users/map", {"name": "admin", "displayName": "Bob Admin (Site B)"})
+    api(siteC, "POST", "/api/v1/users/map", {"name": "carol", "displayName": "Carol (Site C)"})
     siteA.succeed("runuser -u chobits -- chobits person admin alice --non-interactive")
     siteB.succeed("runuser -u chobits -- chobits person admin admin --non-interactive")
     siteC.succeed("runuser -u chobits -- chobits person admin carol --non-interactive")
@@ -488,58 +488,58 @@ EOF
         expected = {address for address, _, _ in resources}
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            workers = api(node, "GET", "/fed/v1/studio/workers")
+            workers = api(node, "GET", "/api/v1/studio/workers")
             if expected <= {w["address"] for w in workers if w["status"] == "online"}:
                 break
             time.sleep(0.25)
         else:
             raise AssertionError(f"Workers did not connect: {expected}")
         for address, description, capabilities in resources:
-            api(node, "POST", "/fed/v1/site/resources/publish", {
+            api(node, "POST", "/api/v1/site/resources/publish", {
                 "address": address,
                 "kind": "service",
                 "description": description,
                 "capabilities": capabilities,
             })
 
-    proj = api(siteA, "POST", "/fed/v1/projects", {
+    proj = api(siteA, "POST", "/api/v1/projects", {
         "name": "Federation Sandbox",
         "description": "Live QEMU multi-site federation project backed by real SQLite & worker processes",
     })
     proj_id = proj.get("id")
-    welcome_thread = api(siteA, "POST", "/fed/v1/threads", {
+    welcome_thread = api(siteA, "POST", "/api/v1/threads", {
         "title": "Welcome to live QEMU Chobits Studio",
         "projectId": proj_id,
     })
     welcome_thread_id = welcome_thread["id"]
-    planner = api(siteA, "POST", "/fed/v1/studio/agents", {
+    planner = api(siteA, "POST", "/api/v1/studio/agents", {
         "threadId": welcome_thread_id,
         "name": "planner",
         "workerAddress": "codex-work@site-a",
         "harness": "codex-work",
         "sandboxMode": "workspace-write",
     })
-    api(siteA, "POST", "/fed/v1/studio/agents", {
+    api(siteA, "POST", "/api/v1/studio/agents", {
         "threadId": welcome_thread_id,
         "name": "omp-helper",
         "workerAddress": "omp@site-a",
         "harness": "omp",
         "sandboxMode": "workspace-write",
     })
-    site_b_thread = api(siteB, "POST", "/fed/v1/threads", {
+    site_b_thread = api(siteB, "POST", "/api/v1/threads", {
         "title": "Site B Review Sandbox",
     })
-    api(siteB, "POST", "/fed/v1/studio/agents", {
+    api(siteB, "POST", "/api/v1/studio/agents", {
         "threadId": site_b_thread["id"],
         "name": "reviewer",
         "workerAddress": "codex@site-b",
         "harness": "codex",
         "sandboxMode": "workspace-write",
     })
-    site_c_thread = api(siteC, "POST", "/fed/v1/threads", {
+    site_c_thread = api(siteC, "POST", "/api/v1/threads", {
         "title": "Site C Analysis Sandbox",
     })
-    api(siteC, "POST", "/fed/v1/studio/agents", {
+    api(siteC, "POST", "/api/v1/studio/agents", {
         "threadId": site_c_thread["id"],
         "name": "analyzer",
         "workerAddress": "omp@site-c",
@@ -548,13 +548,13 @@ EOF
     })
 
     for node in (siteA, siteB, siteC):
-        api(node, "GET", "/fed/v1/discover")
+        api(node, "GET", "/api/v1/discover")
 
     planner_addr = planner["address"]
-    api(siteA, "PUT", f"/fed/v1/threads/{welcome_thread_id}/summary-agent", {
+    api(siteA, "PUT", f"/api/v1/threads/{welcome_thread_id}/summary-agent", {
         "summaryAgent": planner_addr,
     })
-    api(siteA, "POST", f"/fed/v1/threads/{welcome_thread_id}/posts", {
+    api(siteA, "POST", f"/api/v1/threads/{welcome_thread_id}/posts", {
         "body": f"@{planner_addr} Hello from the live 4-VM QEMU federation cluster!",
     })
 
@@ -692,7 +692,7 @@ pkgs.testers.runNixOSTest {
         node.fail("runuser -u aigis -- ls /var/lib/chobits/blobs")
 
     def account(node, name):
-        _, user = api(node, "POST", "/fed/v1/users/map", {"name": name, "displayName": name})
+        _, user = api(node, "POST", "/api/v1/users/map", {"name": name, "displayName": name})
         node.succeed(f"runuser -u chobits -- chobits person admin {name} --non-interactive")
         return user["address"]
 
@@ -702,7 +702,7 @@ pkgs.testers.runNixOSTest {
         assert request["status"] == "approved", request
 
     def publish(node, worker, harness, description):
-        _, resource = api(node, "POST", "/fed/v1/site/resources/publish", {
+        _, resource = api(node, "POST", "/api/v1/site/resources/publish", {
             "address": worker, "kind": "service", "description": description,
             "capabilities": {"harness": harness, "permission": "workspace-write"},
         })
@@ -712,8 +712,8 @@ pkgs.testers.runNixOSTest {
     def agent(node, thread_id, name, worker):
         wait_for(f"{worker} online", lambda: any(
             w["address"] == worker and w["status"] == "online"
-            for w in api(node, "GET", "/fed/v1/studio/workers")[1]))
-        _, result = api(node, "POST", "/fed/v1/studio/agents", {
+            for w in api(node, "GET", "/api/v1/studio/workers")[1]))
+        _, result = api(node, "POST", "/api/v1/studio/agents", {
             "threadId": thread_id,
             "name": name,
             "workerAddress": worker,
@@ -726,18 +726,18 @@ pkgs.testers.runNixOSTest {
         payload = {"title": title}
         if prompt is not None:
             payload["prompt"] = prompt
-        _, created = api(node, "POST", "/fed/v1/threads", payload, headers=headers)
+        _, created = api(node, "POST", "/api/v1/threads", payload, headers=headers)
         return created
 
     def invite(home_node, thread_id, invitee, role="talk", headers=None):
-        _, inv = api(home_node, "POST", f"/fed/v1/threads/{thread_id}/invitations", {
+        _, inv = api(home_node, "POST", f"/api/v1/threads/{thread_id}/invitations", {
             "invitee": invitee, "discloseHistoryConfirmed": True,
             "role": role,
         }, headers=headers)
         return inv
 
     def decide_invitation(node, invitation_id, decision="accept", headers=None):
-        _, res = api(node, "POST", f"/fed/v1/invitations/{invitation_id}/decide", {
+        _, res = api(node, "POST", f"/api/v1/invitations/{invitation_id}/decide", {
             "decision": decision,
         }, headers=headers)
         return res
@@ -748,16 +748,16 @@ pkgs.testers.runNixOSTest {
             payload["inReplyTo"] = in_reply_to
         if attachments:
             payload["attachments"] = attachments
-        _, resp = api(home_node, "POST", f"/fed/v1/threads/{thread_id}/posts", payload, headers=headers)
+        _, resp = api(home_node, "POST", f"/api/v1/threads/{thread_id}/posts", payload, headers=headers)
         return resp
 
     def thread_posts(node, thread_id, headers=None):
-        _, resp = api(node, "GET", f"/fed/v1/threads/{thread_id}/posts", headers=headers)
+        _, resp = api(node, "GET", f"/api/v1/threads/{thread_id}/posts", headers=headers)
         assert isinstance(resp, list), resp
         return resp
 
     def thread_runs(node, thread_id, headers=None):
-        _, resp = api(node, "GET", f"/fed/v1/threads/{thread_id}", headers=headers)
+        _, resp = api(node, "GET", f"/api/v1/threads/{thread_id}", headers=headers)
         return resp["runs"]
 
     def wait_for_reply(node, thread_id, author, in_reply_to=None, timeout=45):
@@ -770,9 +770,9 @@ pkgs.testers.runNixOSTest {
 
     def upload_blob(node, name, data_bytes, thread_id=None, media_type="text/plain"):
         from urllib.parse import urlencode
-        path = "/fed/v1/blobs"
+        path = "/api/v1/blobs"
         query = {"name": name}
-        _, grant = api(node, "POST", "/fed/v1/studio/grants", {
+        _, grant = api(node, "POST", "/api/v1/studio/grants", {
             "service": "babylon", "method": "POST", "path": path, "query": query,
             "threadId": thread_id, "intent": {"media_type": media_type,
                 "size_bytes": len(data_bytes), "sha256": hashlib.sha256(data_bytes).hexdigest()},
@@ -793,7 +793,7 @@ pkgs.testers.runNixOSTest {
     alice = account(siteA, "alice")
     observer_hdrs = {"x-auth-subject": "observer-sub"}
     observer = api(
-        siteA, "POST", "/fed/v1/users/map", {"name": "observer", "displayName": "Observer"},
+        siteA, "POST", "/api/v1/users/map", {"name": "observer", "displayName": "Observer"},
         headers=observer_hdrs
     )[1]["address"]
     admin_b = account(siteB, "admin")
@@ -814,11 +814,11 @@ pkgs.testers.runNixOSTest {
         assert inv["status"] == "pending", inv
         wait_for("invitation delivered", lambda: any(
             i["invitationId"] == iid and i["status"] == "pending"
-            for i in api(siteA, "GET", "/fed/v1/invitations", headers=headers)[1]
+            for i in api(siteA, "GET", "/api/v1/invitations", headers=headers)[1]
         ))
 
         def listed():
-            rows = api(siteA, "GET", "/fed/v1/studio/bootstrap", headers=headers)[1]["threads"]
+            rows = api(siteA, "GET", "/api/v1/studio/bootstrap", headers=headers)[1]["threads"]
             return next((r for r in rows if (r["homeSite"], r["threadId"]) ==
                          (inv["homeSite"], target["id"])), None)
 
@@ -837,19 +837,19 @@ pkgs.testers.runNixOSTest {
         return wait_for("canonical post at home", find)
 
     def set_gate(node, enabled):
-        _, policy = api(node, "PATCH", "/fed/v1/gate/policy", {"gateCrossSite": enabled})
+        _, policy = api(node, "PATCH", "/api/v1/gate/policy", {"gateCrossSite": enabled})
         assert policy["gateCrossSite"] == enabled, policy
 
     print("=== Scene 2: Remote post, artifact transfer and read-only observer ===")
     review_worker = publish(siteB, "codex@site-b", "codex", "Code review service")
     wait_for("worker discovery", lambda: any(r["address"] == review_worker for r in
-             api(siteB, "GET", "/fed/v1/discover?q=review")[1]), timeout=30)
+             api(siteB, "GET", "/api/v1/discover?q=review")[1]), timeout=30)
     set_gate(siteB, False)
     t1 = create_thread(siteB, "PR #42 review", "Opening thread for PR #42 review.")
     review = agent(siteB, t1["id"], "reviewer", review_worker)
     t1_id = join_from_a(siteB, t1, alice)
     observer_id = join_from_a(siteB, t1, observer, role="read", headers=observer_hdrs)
-    denied, _ = api(siteA, "POST", f"/fed/v1/threads/{observer_id}/posts",
+    denied, _ = api(siteA, "POST", f"/api/v1/threads/{observer_id}/posts",
                     {"body": "observer cannot post"}, headers=observer_hdrs, expect_ok=False)
     assert denied == 403, denied
     patch_bytes = b"--- a/main.rs\n+++ b/main.rs\n+fn federation_works() {}\n" + uuid.uuid4().bytes
@@ -870,8 +870,8 @@ pkgs.testers.runNixOSTest {
 
     # The uploader site (core and Babylon) is offline. The home must serve the actual bytes including binary data.
     siteA.succeed("systemctl stop chobits.service babylon.service")
-    path = f"/fed/v1/blobs/{digest}"
-    _, download = api(siteB, "POST", "/fed/v1/studio/grants", {
+    path = f"/api/v1/blobs/{digest}"
+    _, download = api(siteB, "POST", "/api/v1/studio/grants", {
         "service": "babylon", "method": "GET", "path": path, "query": {}, "threadId": t1["id"],
     })
     siteB.succeed(shlex.join(["curl", "-fsS", "-H", "Authorization: Bearer " + download["grant"],
@@ -892,7 +892,7 @@ pkgs.testers.runNixOSTest {
     post(siteA, t_held_id, sensitive)
     trigger = committed(siteB, held["id"], alice, sensitive)
     holds = wait_for("pending execution gate holds", lambda:
-                     api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+                     api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1])
     assert len(holds) == 2 and len({h["wakeId"] for h in holds}) == 1, holds
     # The local administrator is allowed. Both authors use the same worker.
     p_fast = post(siteB, held["id"], f"@{fast} Ordinary unheld request")
@@ -904,7 +904,7 @@ pkgs.testers.runNixOSTest {
         before_release = thread_posts(siteB, held["id"])
         assert not any(p["author"] == held_review for p in before_release), before_release
         assert [r["triggeredBySeq"] for r in thread_runs(siteB, held["id"]) if r["agent"] == held_review] == [trigger["seq"]]
-        path = f"/fed/v1/gate/holds/{hold['id']}/decision"
+        path = f"/api/v1/gate/holds/{hold['id']}/decision"
         decision = {"action": "release", "wakeId": hold["wakeId"], "permissionCeiling": hold["permissionCeiling"],
                     "authorizedInputHash": hold["authorizedInputHash"]}
         wrong = dict(decision, authorizedInputHash="0" * 64)
@@ -925,7 +925,7 @@ pkgs.testers.runNixOSTest {
     )
     run_id = running["runId"]
     p_correction = post(siteA, t_steer_id, "Highlight PostgreSQL fencing")
-    steer_url = f"/fed/v1/threads/{t_steer_id}/runs/{run_id}/steer"
+    steer_url = f"/api/v1/threads/{t_steer_id}/runs/{run_id}/steer"
     api(siteA, "POST", steer_url, {"post_seq": p_correction["seq"]})
     reply = wait_for_reply(siteA, t_steer_id, planner, in_reply_to=p_slow_seq)["body"]
     assert "[codex-work]" in reply and "steered: Highlight PostgreSQL fencing" in reply, reply
@@ -955,7 +955,7 @@ pkgs.testers.runNixOSTest {
         return [json.loads(line) for line in log.splitlines()]
 
     def roster(remote_tid):
-        detail = api(siteA, "GET", f"/fed/v1/threads/{remote_tid}")[1]
+        detail = api(siteA, "GET", f"/api/v1/threads/{remote_tid}")[1]
         return [p["address"] for p in detail["participants"]]
 
     def pending_review(name):
@@ -964,7 +964,7 @@ pkgs.testers.runNixOSTest {
         nonce = uuid.uuid4().hex
         ask = post(siteA, remote_tid, f"@{coordinator} [REQUEST_REVIEW:{name}:{nonce}:task]")
         ack = wait_for_reply(siteA, remote_tid, coordinator, ask["seq"])
-        home_holds = [h for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1]
+        home_holds = [h for h in api(siteA, "GET", "/api/v1/gate/holds?status=pending")[1]
                       if h["thread"]["thread_id"] == remote_tid and h.get("resourceKind") == "spawn"]
         assert len(home_holds) == 1, (home_holds, ack)
         pending = home_holds[0]
@@ -974,14 +974,14 @@ pkgs.testers.runNixOSTest {
     pending, remote_tid, coordinator, nonce, ack = pending_review("remote-reviewer")
     reviewer = pending["targetAddress"]
     seq = pending["triggerPostSeq"]
-    api(siteA, "POST", f"/fed/v1/gate/holds/{pending['id']}/decision", {
+    api(siteA, "POST", f"/api/v1/gate/holds/{pending['id']}/decision", {
         "action": "release", "wakeId": pending["wakeId"],
         "permissionCeiling": pending["permissionCeiling"],
         "authorizedInputHash": pending["authorizedInputHash"],
     })
 
     def reviewer_holds():
-        pending_holds = api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1]
+        pending_holds = api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1]
         return [h for h in pending_holds if h["targetAddress"] == reviewer]
 
     approvals = wait_for("remote execution approval on site B", reviewer_holds)
@@ -990,7 +990,7 @@ pkgs.testers.runNixOSTest {
         assert h["thread"] == {"home_site": "site-a", "thread_id": remote_tid}, h
         assert h["triggerPostSeq"] == seq and h["requesterAddress"] == coordinator, h
         assert not evidence(siteB, nonce)
-        api(siteB, "POST", f"/fed/v1/gate/holds/{h['id']}/decision", {
+        api(siteB, "POST", f"/api/v1/gate/holds/{h['id']}/decision", {
             "action": "release", "wakeId": h["wakeId"], "permissionCeiling": h["permissionCeiling"],
             "authorizedInputHash": h["authorizedInputHash"],
         })
@@ -1012,7 +1012,7 @@ pkgs.testers.runNixOSTest {
     declined_hold, tid, owner, token, _ = pending_review("declined")
     declined = declined_hold["targetAddress"]
     before = thread_posts(siteA, tid)
-    denied = api(siteA, "POST", f"/fed/v1/gate/holds/{declined_hold['id']}/decision", {
+    denied = api(siteA, "POST", f"/api/v1/gate/holds/{declined_hold['id']}/decision", {
         "action": "reject",
         "wakeId": declined_hold["wakeId"],
         "permissionCeiling": declined_hold["permissionCeiling"],
@@ -1026,8 +1026,8 @@ pkgs.testers.runNixOSTest {
     assert {r["agent"] for r in declined_runs} == {owner, declined}, declined_runs
     assert [r["status"] for r in declined_runs if r["agent"] == declined] == ["cancelled"], declined_runs
     assert not evidence(siteB, token)
-    assert not any(h["thread"]["thread_id"] == tid for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1])
-    assert not any(h["thread"]["thread_id"] == tid for h in api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+    assert not any(h["thread"]["thread_id"] == tid for h in api(siteA, "GET", "/api/v1/gate/holds?status=pending")[1])
+    assert not any(h["thread"]["thread_id"] == tid for h in api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1])
 
     idle_tid = create_thread(siteA, "Review by standby")["id"]
     idle_owner = agent(siteA, idle_tid, "ask-standby", work)
@@ -1035,7 +1035,7 @@ pkgs.testers.runNixOSTest {
     idle_ask = post(siteA, idle_tid, f"@{idle_owner} [REQUEST_REVIEW:standby:{idle_token}:idle]")
     idle_ack = wait_for_reply(siteA, idle_tid, idle_owner, idle_ask["seq"])
     assert " reserved standby@site-b~" in idle_ack["body"], idle_ack
-    idle_detail = api(siteA, "GET", f"/fed/v1/threads/{idle_tid}")[1]
+    idle_detail = api(siteA, "GET", f"/api/v1/threads/{idle_tid}")[1]
     reserved_parts = [p for p in idle_detail["participants"] if p.get("reserved")]
     active_parts = [p["address"] for p in idle_detail["participants"] if not p.get("reserved")]
     assert len(reserved_parts) == 1 and reserved_parts[0]["address"].startswith("standby@site-b~"), reserved_parts
@@ -1043,8 +1043,8 @@ pkgs.testers.runNixOSTest {
     assert sorted(active_parts) == sorted([alice, idle_owner]), active_parts
     assert [r["agent"] for r in thread_runs(siteA, idle_tid)] == [idle_owner]
     assert not evidence(siteB, idle_token)
-    assert not any(h["thread"]["thread_id"] == idle_tid for h in api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1])
-    assert not any(h["thread"]["thread_id"] == idle_tid for h in api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1])
+    assert not any(h["thread"]["thread_id"] == idle_tid for h in api(siteA, "GET", "/api/v1/gate/holds?status=pending")[1])
+    assert not any(h["thread"]["thread_id"] == idle_tid for h in api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1])
 
     print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()
@@ -1093,7 +1093,7 @@ pkgs.testers.runNixOSTest {
     c_worker = publish(siteC, "omp@site-c", "omp", "Benchmark analyzer")
     analyze = agent(siteC, t_c["id"], "analyzer", c_worker)
     wait_for("site C discovery", lambda: any(r["address"] == c_worker for r in
-             api(siteC, "GET", "/fed/v1/discover?q=benchmark")[1]), timeout=30)
+             api(siteC, "GET", "/api/v1/discover?q=benchmark")[1]), timeout=30)
     joined_c = join_from_a(siteC, t_c, alice)
     body_c = f"@{analyze} Benchmark fleet throughput"
     post(siteA, joined_c, body_c)
@@ -1116,7 +1116,7 @@ pkgs.testers.runNixOSTest {
     assert thread_posts(siteA, t1_id) == posts_before
 
     print("=== Scene 7: Fold a real reply chain and inspect the sources from the other site ===")
-    drafts_path = f"/fed/v1/threads/{t1['id']}/fuse-drafts"
+    drafts_path = f"/api/v1/threads/{t1['id']}/fuse-drafts"
     sources = [p1["seq"], reply_post["seq"]]
     markdown = f"Review complete by @{review}"
     _, draft = api(siteB, "POST", drafts_path, {"sourceSeqs": sources, "draftMarkdown": markdown})
@@ -1133,7 +1133,7 @@ pkgs.testers.runNixOSTest {
     assert agreement["body"] == markdown and agreement["mentions"] == [], agreement
     assert not any(p["seq"] in sources for p in thread_posts(siteA, t1_id))
     _, originals = api(siteA, "GET",
-                       f"/fed/v1/threads/{observer_id}/posts?include_folded=true&before={agreement_seq}&limit=2",
+                       f"/api/v1/threads/{observer_id}/posts?include_folded=true&before={agreement_seq}&limit=2",
                        headers=observer_hdrs)
     assert [p["seq"] for p in originals] == sources, originals
     for current, original in zip(originals, [p1, reply_post]):

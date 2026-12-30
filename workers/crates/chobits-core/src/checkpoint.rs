@@ -1779,7 +1779,7 @@ mod tests {
         assert_eq!(s2.steer_seq, 2);
         assert_eq!(s2.instruction, "second $PAT_TOKEN");
         assert!(!s2.instruction.contains("chobits-secret://"));
-        assert!(!s2.instruction.contains("/fed/v1/secret-leases/"));
+        assert!(!s2.instruction.contains("/secret-leases/"));
         assert!(cp.poll_control(None).is_none());
 
         // Ack steer and finish terminal commit (drains "line-b" first or includes it).

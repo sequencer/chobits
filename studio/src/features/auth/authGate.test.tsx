@@ -110,7 +110,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
       calls.push({ url, method, body });
 
-      if (url === '/fed/v1/studio/bootstrap') {
+      if (url === '/api/v1/studio/bootstrap') {
         if (!mapped) {
           return new Response(
             JSON.stringify({
@@ -130,7 +130,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
         });
       }
 
-      if (url === '/fed/v1/users/map' && method === 'POST') {
+      if (url === '/api/v1/users/map' && method === 'POST') {
         mapped = true;
         return new Response(
           JSON.stringify({ user_id: 'uid-eve', address: 'eve@laptop', is_human: true }),
@@ -164,7 +164,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     expect(container.querySelector('.cds--header')).toBeNull();
     expect(consoleErr).not.toHaveBeenCalled();
 
-    // Invalid ID characters should be blocked client-side without calling POST /fed/v1/users/map
+    // Invalid ID characters should be blocked client-side without calling POST /api/v1/users/map
     await act(async () => {
       setInputValue(idInput!, 'bad user@site');
     });
@@ -172,10 +172,10 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     await flushAsync();
-    expect(calls.some((c) => c.url === '/fed/v1/users/map')).toBe(false);
+    expect(calls.some((c) => c.url === '/api/v1/users/map')).toBe(false);
     expect(idInput!.getAttribute('aria-invalid')).toBe('true');
 
-    // Valid ID + Display Name submits /fed/v1/users/map and boots authenticated workspace
+    // Valid ID + Display Name submits /api/v1/users/map and boots authenticated workspace
     await act(async () => {
       setInputValue(idInput!, 'eve');
       setInputValue(displayInput!, 'Eve Chen');
@@ -185,9 +185,9 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     });
     await flushAsync();
 
-    expect(calls.filter((c) => c.url === '/fed/v1/users/map')).toEqual([
+    expect(calls.filter((c) => c.url === '/api/v1/users/map')).toEqual([
       {
-        url: '/fed/v1/users/map',
+        url: '/api/v1/users/map',
         method: 'POST',
         body: {
           issuer: '',
@@ -235,7 +235,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     const startMedia = vi.spyOn(mediaStreaming, 'initStudioMediaStreaming').mockReturnValue(stopMedia);
     globalThis.fetch = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === '/fed/v1/studio/bootstrap') {
+      if (url === '/api/v1/studio/bootstrap') {
         return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -500,7 +500,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       maxUses: 1,
       expiresAt: '2099-01-01T00:00:00Z',
     }]);
-    recordHttpStart({ method: 'GET', url: '/fed/v1/studio/bootstrap' });
+    recordHttpStart({ method: 'GET', url: '/api/v1/studio/bootstrap' });
     expect(getDevtoolsCaptureSnapshot().entries.length).toBeGreaterThan(0);
 
     root = createRoot(container);
@@ -527,7 +527,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
 
     globalThis.fetch = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === '/fed/v1/studio/bootstrap') {
+      if (url === '/api/v1/studio/bootstrap') {
         return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -573,14 +573,14 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     globalThis.fetch = vi.fn(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const method = init?.method ?? 'GET';
-      if (url === '/fed/v1/studio/bootstrap') {
+      if (url === '/api/v1/studio/bootstrap') {
         bootstrapCount += 1;
         return new Response(JSON.stringify(serverBootstrap), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url === '/fed/v1/projects' && method === 'POST') {
+      if (url === '/api/v1/projects' && method === 'POST') {
         return new Response(JSON.stringify({ error: 'Project quota exceeded' }), {
           status: 400,
           headers: { 'Content-Type': 'application/json' },
@@ -860,7 +860,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     let expired = false;
     globalThis.fetch = vi.fn(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === '/fed/v1/studio/bootstrap') {
+      if (url === '/api/v1/studio/bootstrap') {
         return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -907,7 +907,7 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
 
     globalThis.fetch = vi.fn(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === '/fed/v1/studio/bootstrap') {
+      if (url === '/api/v1/studio/bootstrap') {
         return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },

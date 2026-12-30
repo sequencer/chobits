@@ -340,7 +340,7 @@ it('stages device uploads as immutable Share Server attachments and inserts file
   const uploadWs = vi.spyOn(api, 'apiUploadWorkspaceFile');
   const uploadBlob = vi.spyOn(api, 'apiUploadBlob').mockResolvedValue({
     name: 'copy.bin',
-    uri: `/fed/v1/blobs/${'c'.repeat(64)}`,
+    uri: `/api/v1/blobs/${'c'.repeat(64)}`,
     path: 'copy.bin',
     size: '3 B',
     kind: 'binary',
@@ -486,7 +486,7 @@ it('renders inline image thumbnails and lightbox previews in Composer for staged
     const sha = isPng ? shaShot : shaBin;
     return {
       name: file.name,
-      uri: `/fed/v1/blobs/${sha}`,
+      uri: `/api/v1/blobs/${sha}`,
       path: file.name,
       size: '4 KB',
       kind: isPng ? 'image' : 'binary',
@@ -557,7 +557,7 @@ it('renders inline image previews and stacked lightbox inside NewThreadModal wit
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   vi.spyOn(api, 'apiUploadBlob').mockResolvedValue({
     name: 'wireframe.png',
-    uri: `/fed/v1/blobs/${shaNt}`,
+    uri: `/api/v1/blobs/${shaNt}`,
     path: 'wireframe.png',
     size: '8 KB',
     kind: 'image',

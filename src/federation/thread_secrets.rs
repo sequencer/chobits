@@ -311,7 +311,7 @@ impl FederationEngine {
         let client = self.http_client_for_pinned_peer(site).await?;
         let mut response = client
             .post(format!(
-                "{}/fed/v1/peer/threads/secret",
+                "{}/peer/v1/threads/secret",
                 peer.endpoint.trim_end_matches('/')
             ))
             .json(&op)

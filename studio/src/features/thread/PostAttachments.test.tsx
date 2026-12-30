@@ -95,11 +95,11 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     });
 
     const attachments: Attachment[] = [
-      { name: 'chart.png', uri: `/fed/v1/blobs/${shaImg}`, path: 'chart.png', size: '12 KB', kind: 'image', isText: false, sha256: shaImg, mediaType: 'image/png', sizeBytes: 12000 },
-      { name: 'diagram.svg', uri: `/fed/v1/blobs/${shaSvg}`, path: 'diagram.svg', size: '4 KB', kind: 'image', isText: false, sha256: shaSvg, mediaType: 'image/svg+xml', sizeBytes: 4000 },
-      { name: 'voice.mp3', uri: `/fed/v1/blobs/${shaAudio}`, path: 'voice.mp3', size: '80 KB', kind: 'audio', isText: false, sha256: shaAudio, mediaType: 'audio/mpeg', sizeBytes: 80000 },
-      { name: 'clip.mp4', uri: `/fed/v1/blobs/${shaVideo}`, path: 'clip.mp4', size: '1.2 MB', kind: 'video', isText: false, sha256: shaVideo, mediaType: 'video/mp4', sizeBytes: 1200000 },
-      { name: 'archive.tar.zst', uri: `/fed/v1/blobs/${shaBin}`, path: 'archive.tar.zst', size: '2 MB', kind: 'binary', isText: false, sha256: shaBin, mediaType: 'application/zstd', sizeBytes: 2000000 },
+      { name: 'chart.png', uri: `/api/v1/blobs/${shaImg}`, path: 'chart.png', size: '12 KB', kind: 'image', isText: false, sha256: shaImg, mediaType: 'image/png', sizeBytes: 12000 },
+      { name: 'diagram.svg', uri: `/api/v1/blobs/${shaSvg}`, path: 'diagram.svg', size: '4 KB', kind: 'image', isText: false, sha256: shaSvg, mediaType: 'image/svg+xml', sizeBytes: 4000 },
+      { name: 'voice.mp3', uri: `/api/v1/blobs/${shaAudio}`, path: 'voice.mp3', size: '80 KB', kind: 'audio', isText: false, sha256: shaAudio, mediaType: 'audio/mpeg', sizeBytes: 80000 },
+      { name: 'clip.mp4', uri: `/api/v1/blobs/${shaVideo}`, path: 'clip.mp4', size: '1.2 MB', kind: 'video', isText: false, sha256: shaVideo, mediaType: 'video/mp4', sizeBytes: 1200000 },
+      { name: 'archive.tar.zst', uri: `/api/v1/blobs/${shaBin}`, path: 'archive.tar.zst', size: '2 MB', kind: 'binary', isText: false, sha256: shaBin, mediaType: 'application/zstd', sizeBytes: 2000000 },
     ];
 
     await renderConnected(attachments);
@@ -122,7 +122,7 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     expect(createdMimeTypes).toContain('audio/mpeg');
     expect(createdMimeTypes).toContain('video/mp4');
 
-    // Never emit unauthenticated /fed/v1/blobs src on media elements
+    // Never emit unauthenticated /api/v1/blobs src on media elements
     const imgs = Array.from(container.querySelectorAll('img.cb-image-thumb'));
     for (const img of imgs) {
       expect(img.getAttribute('src')).toMatch(/^blob:test-media-/);
@@ -149,7 +149,7 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     await renderConnected([
       {
         name: 'recording.mp4',
-        uri: `/fed/v1/blobs/${shaBig}`,
+        uri: `/api/v1/blobs/${shaBig}`,
         path: 'recording.mp4',
         size: '48.0 MB',
         kind: 'video',

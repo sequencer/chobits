@@ -1957,10 +1957,10 @@ impl FederationEngine {
     }
 
     // -----------------------------------------------------------------------
-    // Incoming peer endpoint handlers (`/fed/v1/peer/threads/*`)
+    // Incoming peer endpoint handlers (`/peer/v1/threads/*`)
     // -----------------------------------------------------------------------
 
-    /// `POST /fed/v1/peer/threads/invite` (home -> invited site).
+    /// `POST /peer/v1/threads/invite` (home -> invited site).
     pub async fn handle_peer_thread_invite(
         &self,
         op: ThreadOpPayload,
@@ -2063,7 +2063,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/decide` (invitee site -> home).
+    /// `POST /peer/v1/threads/decide` (invitee site -> home).
     pub async fn handle_peer_thread_decide(
         &self,
         op: ThreadOpPayload,
@@ -2348,7 +2348,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/sync` (member site -> home).
+    /// `POST /peer/v1/threads/sync` (member site -> home).
     /// Uses a consistent read transaction, bounded delta pages, and signs OUTSIDE the transaction (Finding 25).
     pub async fn handle_peer_thread_sync(
         &self,
@@ -2468,7 +2468,7 @@ impl FederationEngine {
             .map_err(FedError::from)
     }
 
-    /// `POST /fed/v1/peer/threads/changes` (home -> member site).
+    /// `POST /peer/v1/threads/changes` (home -> member site).
     pub async fn handle_peer_thread_changes(
         &self,
         op: ThreadOpPayload,
@@ -2738,7 +2738,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/wake` (home -> executing site).
+    /// `POST /peer/v1/threads/wake` (home -> executing site).
     pub async fn handle_peer_thread_wake(
         &self,
         op: ThreadOpPayload,
@@ -2999,7 +2999,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/control` (home -> executing site).
+    /// `POST /peer/v1/threads/control` (home -> executing site).
     pub async fn handle_peer_thread_control(
         &self,
         op: ThreadOpPayload,
@@ -3264,7 +3264,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/workers` (requester's site -> home, or home -> resource site) (Finding 18).
+    /// `POST /peer/v1/threads/workers` (requester's site -> home, or home -> resource site) (Finding 18).
     pub async fn handle_peer_thread_workers(
         &self,
         op: ThreadOpPayload,
@@ -3375,7 +3375,7 @@ impl FederationEngine {
             .map_err(FedError::from)
     }
 
-    /// `POST /fed/v1/peer/threads/provision` (home -> resource site) (Finding 18, 25).
+    /// `POST /peer/v1/threads/provision` (home -> resource site) (Finding 18, 25).
     pub async fn handle_peer_thread_provision(
         &self,
         op: ThreadOpPayload,
@@ -3658,7 +3658,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/run` (executing site -> home) (Findings 15, 16, 19, 21).
+    /// `POST /peer/v1/threads/run` (executing site -> home) (Findings 15, 16, 19, 21).
     pub async fn handle_peer_thread_run(
         &self,
         op: ThreadOpPayload,
@@ -4261,7 +4261,7 @@ impl FederationEngine {
         Ok(receipt)
     }
 
-    /// `POST /fed/v1/peer/threads/submit` (member site -> home) (Findings 10, 15, 16, 21, 22; `server-spec.md` §4.4).
+    /// `POST /peer/v1/threads/submit` (member site -> home) (Findings 10, 15, 16, 21, 22; `server-spec.md` §4.4).
     pub async fn handle_peer_thread_submit(
         &self,
         op: ThreadOpPayload,

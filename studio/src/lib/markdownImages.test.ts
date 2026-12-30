@@ -90,7 +90,7 @@ describe('extractMarkdownImageEmbeds', () => {
       '![tilde](https://cdn.example.com/tilde.png)',
       '~~~',
       '![http](http://cdn.example.com/insecure.png)',
-      '![blob](/fed/v1/blobs/1111111111111111111111111111111111111111111111111111111111111111)',
+      '![blob](/api/v1/blobs/1111111111111111111111111111111111111111111111111111111111111111)',
       '![file](file:///src/logo.png)',
       '![video](https://cdn.example.com/demo.mp4)',
       '![audio](https://cdn.example.com/clip.mp3)',

@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// Request body for `POST /fed/v1/studio/grants` and `POST /fed/v1/agent/grants`.
+/// Request body for `POST /api/v1/studio/grants` and `POST /agent/v1/grants`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GrantRequest {
@@ -19,7 +19,7 @@ pub struct GrantRequest {
     pub intent: Option<Value>,
 }
 
-/// Response body returned by `POST /fed/v1/studio/grants` and `POST /fed/v1/agent/grants`.
+/// Response body returned by `POST /api/v1/studio/grants` and `POST /agent/v1/grants`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantResponse {

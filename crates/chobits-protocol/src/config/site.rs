@@ -2,7 +2,7 @@ use super::{Settings, TextSetting, detect_site_features};
 use crate::blobs::BlobStorageConfig;
 use crate::types::{SiteFeatures, normalize_permission};
 use anyhow::{Context, Result};
-use chobits_config::{AuthGateway, WorkspacePreviewConfig};
+use chobits_config::{AuthGateway, StudioStatic, WorkspacePreviewConfig};
 use ipnet::IpNet;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -108,6 +108,7 @@ pub struct BabylonSiteSettings {
 pub struct SiteSettings {
     pub listen_addr: SocketAddr,
     pub auth_gateway: AuthGateway,
+    pub studio_static: StudioStatic,
     pub admin_socket: PathBuf,
     pub enable_admin_socket: bool,
     pub peer_listen_addr: Option<SocketAddr>,
@@ -279,6 +280,19 @@ impl Settings {
             !matches!(&auth_gateway, AuthGateway::Unix { socket_path } if enable_admin_socket && *socket_path == admin_socket),
             "site.admin_socket_path must differ from site.auth_gateway.socket_path"
         );
+        let studio_static = match &self.site.studio_static {
+            None => {
+                if matches!(auth_gateway, AuthGateway::Disabled) {
+                    StudioStatic::Disabled
+                } else {
+                    StudioStatic::Unix {
+                        socket_path: runtime_dir.join("studio/http.sock"),
+                    }
+                }
+            }
+            Some(None) => StudioStatic::Disabled,
+            Some(Some(config)) => config.resolve()?,
+        };
         let (site_id, database_url) = self.site_database()?;
         for (harness, permission) in &self.site.harness_permission_limits {
             normalize_permission(permission)
@@ -326,9 +340,50 @@ impl Settings {
         let babylon = self.babylon_settings()?;
         let aigis = self.aigis_settings(&state_dir)?;
         let internal = self.internal_settings()?;
+        match &studio_static {
+            StudioStatic::Tcp { listen_addr: addr } => {
+                anyhow::ensure!(
+                    !socket_addrs_collide(*addr, listen_addr),
+                    "site.studio_static.listen_addr ({addr}) collides with site.worker_api.listen_addr ({listen_addr})"
+                );
+                if let Some(peer) = peer_listen_addr {
+                    anyhow::ensure!(
+                        !socket_addrs_collide(*addr, peer),
+                        "site.studio_static.listen_addr ({addr}) collides with site.federation.listen_addr ({peer})"
+                    );
+                }
+                if let AuthGateway::Tcp {
+                    listen_addr: gateway_addr,
+                    ..
+                } = &auth_gateway
+                {
+                    anyhow::ensure!(
+                        !socket_addrs_collide(*addr, *gateway_addr),
+                        "site.studio_static.listen_addr ({addr}) collides with site.auth_gateway.listen_addr ({gateway_addr})"
+                    );
+                }
+                anyhow::ensure!(
+                    !socket_addrs_collide(*addr, internal.core_listen_addr),
+                    "site.studio_static.listen_addr ({addr}) collides with site.internal.core_listen_addr ({})",
+                    internal.core_listen_addr
+                );
+            }
+            StudioStatic::Unix { socket_path } => {
+                anyhow::ensure!(
+                    !(enable_admin_socket && *socket_path == admin_socket),
+                    "site.studio_static.socket_path must differ from site.admin_socket_path"
+                );
+                anyhow::ensure!(
+                    !matches!(&auth_gateway, AuthGateway::Unix { socket_path: gw } if gw == socket_path),
+                    "site.studio_static.socket_path must differ from site.auth_gateway.socket_path"
+                );
+            }
+            StudioStatic::Disabled => {}
+        }
         Ok(SiteSettings {
             listen_addr,
             auth_gateway,
+            studio_static,
             admin_socket,
             enable_admin_socket,
             peer_listen_addr,

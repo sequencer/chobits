@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Minimal local development reverse auth proxy for Chobits.
 
-Listens on TCP (default 127.0.0.1:8080), strips any client-supplied
-`x-chobits-*` and `x-auth-*` headers, injects `X-Auth-Issuer` and
-`X-Auth-Subject`, and streams requests/responses (including SSE) over the
-Chobits reverse-proxy Unix domain socket (`CHOBITS_AUTH_GATEWAY_SOCKET`).
+Listens on TCP (default 127.0.0.1:8080):
+- Routes `/api` and `/api/*` to the authenticated gateway Unix domain socket
+  (`CHOBITS_AUTH_GATEWAY_SOCKET`), stripping client-supplied `x-chobits-*` /
+  `x-auth-*` headers and injecting `X-Auth-Issuer` and `X-Auth-Subject`.
+- Routes all other paths (Studio SPA static files) to the unauthenticated
+  static Unix domain socket (`CHOBITS_STUDIO_STATIC_SOCKET`), stripping
+  `x-chobits-*`, `x-auth-*`, and `cookie`.
 """
 
 from __future__ import annotations
@@ -48,6 +51,7 @@ class DevAuthProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     proxy_socket: str = ".chobits/run/proxy/http.sock"
+    studio_static_socket: str = ".chobits/run/studio/http.sock"
     issuer: str = "https://dev.local"
     subject: str = "dev-user"
 
@@ -79,6 +83,10 @@ class DevAuthProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _forward(self) -> None:
         body = self._read_request_body()
+        raw_path = self.path.split("?", 1)[0]
+        is_api = raw_path == "/api" or raw_path.startswith("/api/")
+        target_socket = self.proxy_socket if is_api else self.studio_static_socket
+
         out_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             lk = k.lower()
@@ -86,18 +94,21 @@ class DevAuthProxyHandler(http.server.BaseHTTPRequestHandler):
                 continue
             if lk.startswith("x-chobits-") or lk.startswith("x-auth-"):
                 continue
+            if not is_api and lk in ("cookie", "authorization"):
+                continue
             out_headers[k] = v
-        out_headers["X-Auth-Issuer"] = self.issuer
-        out_headers["X-Auth-Subject"] = self.subject
+        if is_api:
+            out_headers["X-Auth-Issuer"] = self.issuer
+            out_headers["X-Auth-Subject"] = self.subject
         if body is not None:
             out_headers["Content-Length"] = str(len(body))
 
-        conn = UnixHTTPConnection(self.proxy_socket)
+        conn = UnixHTTPConnection(target_socket)
         try:
             conn.request(self.command, self.path, body=body, headers=out_headers)
             resp = conn.getresponse()
         except OSError as exc:
-            err = f"Upstream proxy socket unavailable ({self.proxy_socket}): {exc}\n".encode()
+            err = f"Upstream socket unavailable ({target_socket}): {exc}\n".encode()
             self.send_response(502)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(err)))
@@ -173,12 +184,16 @@ def main() -> int:
     DevAuthProxyHandler.proxy_socket = os.environ.get(
         "CHOBITS_AUTH_GATEWAY_SOCKET", ".chobits/run/proxy/http.sock"
     )
+    DevAuthProxyHandler.studio_static_socket = os.environ.get(
+        "CHOBITS_STUDIO_STATIC_SOCKET", ".chobits/run/studio/http.sock"
+    )
     DevAuthProxyHandler.issuer = os.environ.get("CHOBITS_DEV_ISSUER", "https://dev.local")
     DevAuthProxyHandler.subject = os.environ.get("CHOBITS_DEV_SUBJECT", "dev-user")
 
     server = http.server.ThreadingHTTPServer((host, port), DevAuthProxyHandler)
     sys.stderr.write(
-        f"[dev-auth-proxy] http://{host}:{port} -> unix://{DevAuthProxyHandler.proxy_socket} "
+        f"[dev-auth-proxy] http://{host}:{port} -> api=unix://{DevAuthProxyHandler.proxy_socket} "
+        f"static=unix://{DevAuthProxyHandler.studio_static_socket} "
         f"(issuer={DevAuthProxyHandler.issuer}, subject={DevAuthProxyHandler.subject})\n"
     )
     try:

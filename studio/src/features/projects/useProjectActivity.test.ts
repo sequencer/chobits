@@ -14,7 +14,7 @@ it('uses local IDs and keeps partial previews out of the thread history', async 
   const fetch = vi.fn(async () => Response.json({ local: items, closed: items, other: items }));
   vi.stubGlobal('fetch', fetch);
   const activity = await apiGetProjectActivity('project/a', new AbortController().signal);
-  expect(fetch).toHaveBeenCalledWith('/fed/v1/studio/project-activity?projectId=project%2Fa', expect.anything());
+  expect(fetch).toHaveBeenCalledWith('/api/v1/studio/project-activity?projectId=project%2Fa', expect.anything());
   const active = normalizeThread({ id: 'local', threadId: 'canonical' });
   const closed = normalizeThread({ id: 'closed', status: 'closed' });
   const rows = withActivity([active, closed], activity);

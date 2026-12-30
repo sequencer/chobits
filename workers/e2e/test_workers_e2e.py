@@ -78,7 +78,7 @@ def _publish_worker_and_spawn_agent(
     worker_address = f"{worker_short_name}@{site.site_id}"
     site.api(
         "POST",
-        "/fed/v1/site/resources/publish",
+        "/api/v1/site/resources/publish",
         {
             "address": worker_address,
             "kind": "service",
@@ -90,7 +90,7 @@ def _publish_worker_and_spawn_agent(
         f"{worker_address} connected",
         lambda: any(
             row["address"] == worker_address and row["status"] == "online"
-            for row in site.api("GET", "/fed/v1/studio/workers")
+            for row in site.api("GET", "/api/v1/studio/workers")
         ),
     )
     payload: dict[str, Any] = {
@@ -104,7 +104,7 @@ def _publish_worker_and_spawn_agent(
         payload["model"] = model
     if reasoning_effort is not None:
         payload["reasoningEffort"] = reasoning_effort
-    agent = site.api("POST", "/fed/v1/studio/agents", payload)
+    agent = site.api("POST", "/api/v1/studio/agents", payload)
     assert agent["threadId"] == thread_id
     assert agent["homeSite"] == site.site_id
     assert agent["harness"] == harness
@@ -157,7 +157,7 @@ def test_connect_requires_authentication_before_idle_worker_appears(
         )
 
     def catalog() -> list[dict[str, Any]]:
-        return site.api("GET", "/fed/v1/studio/workers")
+        return site.api("GET", "/api/v1/studio/workers")
 
     # Local preflight never contacts the site. An actual connection must use
     # the explicit token file even though the environment has a valid token.
@@ -186,7 +186,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     site = start_live_site("v3-contract-site", "v3-contract-secret")
 
     # Verify retired legacy mail routes do not exist on either human proxy or worker listeners.
-    for retired_path in ("/fed/v1/messages", "/fed/v1/mailbox"):
+    for retired_path in ("/api/v1/messages", "/api/v1/mailbox", "/fed/v1/messages", "/fed/v1/mailbox"):
         st_human, _ = site.raw_api("GET", retired_path)
         assert st_human == 404, f"Expected 404 for retired human route {retired_path}, got {st_human}"
         st_worker, _ = site.worker_raw_api("GET", retired_path)
@@ -231,7 +231,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         "lease_seconds": 30,
         "wait_ms": 0,
     }
-    assert site.worker_raw_api("POST", "/fed/v1/worker/claim", claim) == (204, None)
+    assert site.worker_raw_api("POST", "/worker/v1/claim", claim) == (204, None)
 
     agent_addr = _publish_worker_and_spawn_agent(
         site,
@@ -245,12 +245,12 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         reasoning_effort="medium",
     )
 
-    # Upload a blob via Babylon (Studio grant -> babylonOrigin) and verify core rejects /fed/v1/blobs.
+    # Upload a blob via Babylon (Studio grant -> babylonOrigin) and verify core rejects /api/v1/blobs.
     blob_bytes = b"v3 attachment payload\n"
     blob_sha = hashlib.sha256(blob_bytes).hexdigest()
-    st_core_human_post, _ = site.raw_api("POST", "/fed/v1/blobs?name=note.txt", {"raw": "rejected"})
+    st_core_human_post, _ = site.raw_api("POST", "/api/v1/blobs?name=note.txt", {"raw": "rejected"})
     assert st_core_human_post == 404, (
-        f"Expected core human listener to reject /fed/v1/blobs with 404, got {st_core_human_post}"
+        f"Expected core human listener to reject /api/v1/blobs with 404, got {st_core_human_post}"
     )
     uploaded = site.upload_blob("note.txt", blob_bytes, thread_id=thread_id, media_type="text/plain")
     assert uploaded["sha256"] == blob_sha
@@ -275,7 +275,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert len(posted["wakes"]) == 1
     expected_wake_id = posted["wakes"][0]
 
-    claimed = site.worker_api("POST", "/fed/v1/worker/claim", dict(claim, wait_ms=1000))
+    claimed = site.worker_api("POST", "/worker/v1/claim", dict(claim, wait_ms=1000))
     assert claimed["conversation_address"] == agent_addr
     assert claimed["thread"] == {"home_site": site.site_id, "thread_id": thread_id}
     assert claimed["wake_id"] == expected_wake_id
@@ -313,7 +313,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     # seq=0 running barrier before sending prompt or calling agent bridge.
     cp0 = site.worker_api(
         "POST",
-        f"/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+        f"/worker/v1/attempts/{attempt_id}/checkpoint",
         {
             "state": "running",
             "checkpoint_seq": 0,
@@ -331,42 +331,42 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert isinstance(cp0["steers"], list)
 
     # Exercise attempt-scoped agent bridge routes backing erza CLI commands.
-    agent_thread = site.worker_api("GET", "/fed/v1/agent/thread", token=agent_token)
+    agent_thread = site.worker_api("GET", "/agent/v1/thread", token=agent_token)
     assert agent_thread["homeSite"] == site.site_id
     assert agent_thread["threadId"] == thread_id
     assert any(p["seq"] == trigger_seq for p in agent_thread["posts"])
 
     agent_post = site.worker_api(
         "GET",
-        f"/fed/v1/agent/posts/{trigger_seq}?chain=true&replies=true",
+        f"/agent/v1/posts/{trigger_seq}?chain=true&replies=true",
         token=agent_token,
     )
     assert agent_post["post"]["seq"] == trigger_seq
 
-    agent_workers = site.worker_api("GET", "/fed/v1/agent/workers", token=agent_token)
+    agent_workers = site.worker_api("GET", "/agent/v1/workers", token=agent_token)
     assert isinstance(agent_workers, list)
 
-    # Verify zero artifact bytes are accepted by core's /fed/v1/blobs routes on worker or human listeners.
+    # Verify zero artifact bytes are accepted by core's /api/v1/blobs routes on worker or human listeners.
     st_core_worker_post, _ = site.worker_raw_api(
         "POST",
-        "/fed/v1/blobs?name=direct-core.txt",
+        "/api/v1/blobs?name=direct-core.txt",
         {"raw": "rejected"},
         token=agent_token,
     )
     assert st_core_worker_post == 404, (
-        f"Expected core worker listener to reject POST /fed/v1/blobs with 404, got {st_core_worker_post}"
+        f"Expected core worker listener to reject POST /api/v1/blobs with 404, got {st_core_worker_post}"
     )
-    st_core_worker_get, _ = site.worker_raw_api("GET", f"/fed/v1/blobs/{blob_sha}", token=agent_token)
+    st_core_worker_get, _ = site.worker_raw_api("GET", f"/api/v1/blobs/{blob_sha}", token=agent_token)
     assert st_core_worker_get == 404, (
-        f"Expected core worker listener to reject GET /fed/v1/blobs/{{sha}} with 404, got {st_core_worker_get}"
+        f"Expected core worker listener to reject GET /api/v1/blobs/{{sha}} with 404, got {st_core_worker_get}"
     )
-    st_core_human_get, _ = site.raw_api("GET", f"/fed/v1/blobs/{blob_sha}")
+    st_core_human_get, _ = site.raw_api("GET", f"/api/v1/blobs/{blob_sha}")
     assert st_core_human_get == 404, (
-        f"Expected core human listener to reject GET /fed/v1/blobs/{{sha}} with 404, got {st_core_human_get}"
+        f"Expected core human listener to reject GET /api/v1/blobs/{{sha}} with 404, got {st_core_human_get}"
     )
 
     # Verify Share Server rejects raw attempt agent_token (requires a core-issued transfer grant).
-    st_share_bad_tok, _ = site.share_raw_api("GET", f"/fed/v1/blobs/{blob_sha}", token=agent_token)
+    st_share_bad_tok, _ = site.share_raw_api("GET", f"/api/v1/blobs/{blob_sha}", token=agent_token)
     assert st_share_bad_tok in (401, 403), (
         f"Expected Share Server to reject raw agent_token with 401/403, got {st_share_bad_tok}"
     )
@@ -376,7 +376,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         agent_token,
         "babylon",
         "GET",
-        f"/fed/v1/blobs/{blob_sha}",
+        f"/api/v1/blobs/{blob_sha}",
         query={},
     )
     grant_origin = str(grant_check.get("babylonOrigin") or grant_check.get("origin") or "")
@@ -396,7 +396,7 @@ def test_v3_worker_claim_and_agent_bridge_contract(
 
     explicit_reply = site.worker_api(
         "POST",
-        "/fed/v1/agent/reply",
+        "/agent/v1/reply",
         {
             "inReplyTo": trigger_seq,
             "body": "Explicit mid-turn reply",
@@ -414,14 +414,14 @@ def test_v3_worker_claim_and_agent_bridge_contract(
     assert explicit_reply["status"] == "committed"
     assert explicit_reply["post_seq"] == explicit_reply["seq"]
 
-    status_view = site.worker_api("GET", "/fed/v1/agent/thread/status", token=agent_token)
+    status_view = site.worker_api("GET", "/agent/v1/thread/status", token=agent_token)
     assert isinstance(status_view.get("runs"), list)
     assert isinstance(status_view.get("reservations"), list)
 
     # Progress checkpoint persists opaque frames.
     cp1 = site.worker_api(
         "POST",
-        f"/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+        f"/worker/v1/attempts/{attempt_id}/checkpoint",
         {
             "state": "running",
             "checkpoint_seq": 1,
@@ -432,13 +432,13 @@ def test_v3_worker_claim_and_agent_bridge_contract(
         },
     )
     assert cp1["last_checkpoint_seq"] == 1
-    frames_resp = site.api("GET", f"/fed/v1/turns/{turn_id}/frames")
+    frames_resp = site.api("GET", f"/api/v1/turns/{turn_id}/frames")
     assert len(frames_resp["frames"]) == 2
 
     # Terminal completed checkpoint.
     cp2 = site.worker_api(
         "POST",
-        f"/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+        f"/worker/v1/attempts/{attempt_id}/checkpoint",
         {
             "state": "completed",
             "checkpoint_seq": 2,
@@ -510,7 +510,7 @@ def test_worker_agy_against_live_server(
     assert completed_runs[0]["agent"] == agent_addr
     assert completed_runs[0]["producedPostSeq"] is not None
     if completed_runs[0].get("turnId"):
-        frames_resp = site.api("GET", f"/fed/v1/turns/{completed_runs[0]['turnId']}/frames")
+        frames_resp = site.api("GET", f"/api/v1/turns/{completed_runs[0]['turnId']}/frames")
         assert len(frames_resp["frames"]) >= 2
 
     # 2. Trigger session_lost -> worker commits session_lost and recovers on agy-sid-002.
@@ -538,10 +538,10 @@ def test_worker_agy_against_live_server(
     )
     site.api(
         "PUT",
-        f"/fed/v1/threads/{thread_id}/summary-agent",
+        f"/api/v1/threads/{thread_id}/summary-agent",
         {"summaryAgent": recovered_addr},
     )
-    site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
+    site.api("POST", f"/api/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
         "agy /btw summary refresh",
         lambda: "AGY BTW SUMMARY" in site.get_thread(thread_id).get("summary", ""),
@@ -680,10 +680,10 @@ def test_worker_codex_against_live_server(
     # Assign summaryAgent explicitly (v3 refresh_thread_summary requires it) and verify /btw fork summary.
     site.api(
         "PUT",
-        f"/fed/v1/threads/{thread_id}/summary-agent",
+        f"/api/v1/threads/{thread_id}/summary-agent",
         {"summaryAgent": agent_addr},
     )
-    site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
+    site.api("POST", f"/api/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
         "codex /btw ephemeral fork summary",
         lambda: "CODEX BTW SUMMARY on fork-codex-th-001"
@@ -724,7 +724,7 @@ def test_worker_omp_against_live_server(
     )
     site.api(
         "PUT",
-        f"/fed/v1/threads/{thread_id}/summary-agent",
+        f"/api/v1/threads/{thread_id}/summary-agent",
         {"summaryAgent": agent_addr},
     )
 
@@ -745,7 +745,7 @@ def test_worker_omp_against_live_server(
     assert any(r.get("status") == "completed" for r in th_after_1["runs"])
 
     # 2. Refresh summary via native /btw RPC (preserves omp-sess-001).
-    site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
+    site.api("POST", f"/api/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
         "omp native /btw summary refresh",
         lambda: "OMP BTW SUMMARY on omp-sess-001"
@@ -773,7 +773,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     worker_address = f"codex@{site.site_id}"
     site.api(
         "POST",
-        "/fed/v1/site/resources/publish",
+        "/api/v1/site/resources/publish",
         {
             "address": worker_address,
             "kind": "service",
@@ -802,7 +802,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     # 1. Start guided OAuth login session and wait for sanitized device-code challenge from codex-chan.
     session = site.api(
         "POST",
-        "/fed/v1/studio/worker-accounts/login-sessions",
+        "/api/v1/studio/worker-accounts/login-sessions",
         {"workerAddress": worker_address, "label": "alice-pro"},
     )
     login_id = session["id"]
@@ -814,7 +814,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         lambda: (
             s
             if (
-                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                (s := site.api("GET", f"/api/v1/studio/worker-accounts/login-sessions/{login_id}"))
                 and s.get("challenge")
                 and s["challenge"].get("deviceCode") == "ABCD-1234"
             )
@@ -827,7 +827,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     # 2. Submit single browser-completion confirmation -> fake_codex writes auth.json -> slot commits!
     site.api(
         "POST",
-        f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
+        f"/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
         {"confirm": True},
     )
     completed = site.wait_for(
@@ -835,7 +835,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         lambda: (
             s
             if (
-                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                (s := site.api("GET", f"/api/v1/studio/worker-accounts/login-sessions/{login_id}"))
                 and s.get("status") == "completed"
             )
             else None
@@ -849,7 +849,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         lambda: next(
             (
                 acc
-                for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+                for acc in site.api("GET", "/api/v1/studio/worker-accounts")
                 if acc["id"] == slot_id and acc.get("health") == "ready"
             ),
             None,
@@ -868,14 +868,14 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
             and [m.get("id") for m in (w.get("models") or [])]
             == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"]
             and "ultra" in (w["models"][0].get("reasoningEfforts") or [])
-            for w in site.api("GET", "/fed/v1/studio/workers")
+            for w in site.api("GET", "/api/v1/studio/workers")
         ),
     )
 
     # 2b. Verify direct non-PTY API key login seals a second slot with custom initial access policy and never leaks apiKey.
     api_login = site.api(
         "POST",
-        "/fed/v1/studio/worker-accounts/login-sessions",
+        "/api/v1/studio/worker-accounts/login-sessions",
         {
             "workerAddress": worker_address,
             "authMethod": "api_key",
@@ -891,7 +891,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         lambda: (
             s
             if (
-                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{api_login_id}"))
+                (s := site.api("GET", f"/api/v1/studio/worker-accounts/login-sessions/{api_login_id}"))
                 and s.get("status") == "completed"
             )
             else None
@@ -901,14 +901,14 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     api_slot_id = api_completed["committedSlot"]["id"]
     assert api_slot_id != slot_id
     assert api_completed["committedSlot"]["localPolicy"] == "owner_only"
-    site.api("POST", f"/fed/v1/studio/worker-accounts/{api_slot_id}/logout")
+    site.api("POST", f"/api/v1/studio/worker-accounts/{api_slot_id}/logout")
 
     # 3. Create thread, spawn bound agent (auto-balances onto slot_id), and execute turn reporting 82% quota left.
     created = site.create_thread("Pooled Codex slot E2E")
     thread_id = created["id"]
     agent = site.api(
         "POST",
-        "/fed/v1/studio/agents",
+        "/api/v1/studio/agents",
         {
             "threadId": thread_id,
             "name": "pooled-codex",
@@ -932,7 +932,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
             acc["id"] == slot_id
             and abs(acc["remainingPct"] - 82.0) < 0.01
             and acc.get("resetAt") is not None
-            for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+            for acc in site.api("GET", "/api/v1/studio/worker-accounts")
         ),
     )
 
@@ -951,7 +951,7 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         "slot marked exhausted with 0% remaining",
         lambda: any(
             acc["id"] == slot_id and acc["health"] == "exhausted" and acc["remainingPct"] == 0.0
-            for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+            for acc in site.api("GET", "/api/v1/studio/worker-accounts")
         ),
     )
 
@@ -964,7 +964,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     worker_address = f"claude@{site.site_id}"
     site.api(
         "POST",
-        "/fed/v1/site/resources/publish",
+        "/api/v1/site/resources/publish",
         {
             "address": worker_address,
             "kind": "service",
@@ -989,7 +989,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     #    and extracts the sanitized OAuth URL from the OSC 8 hyperlink without exposing raw terminal output.
     session = site.api(
         "POST",
-        "/fed/v1/studio/worker-accounts/login-sessions",
+        "/api/v1/studio/worker-accounts/login-sessions",
         {"workerAddress": worker_address, "label": "carol-claude-max"},
     )
     login_id = session["id"]
@@ -1000,7 +1000,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         lambda: (
             s
             if (
-                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                (s := site.api("GET", f"/api/v1/studio/worker-accounts/login-sessions/{login_id}"))
                 and s.get("challenge")
                 and s["challenge"].get("phase") == "oauth_code"
                 and s["challenge"].get("awaitingCode") is True
@@ -1016,7 +1016,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     # 2. Submit real Claude `code#state` authorization token -> PTY receives code -> slot commits!
     site.api(
         "POST",
-        f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
+        f"/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
         {"code": "claudeOAuthCodeE2E#claudeStatePartE2E"},
     )
     completed = site.wait_for(
@@ -1024,7 +1024,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         lambda: (
             s
             if (
-                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                (s := site.api("GET", f"/api/v1/studio/worker-accounts/login-sessions/{login_id}"))
                 and s.get("status") == "completed"
             )
             else None
@@ -1037,7 +1037,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         lambda: next(
             (
                 acc
-                for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+                for acc in site.api("GET", "/api/v1/studio/worker-accounts")
                 if acc["id"] == slot_id and acc.get("health") == "ready"
             ),
             None,
@@ -1052,14 +1052,14 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
             w.get("address") == worker_address
             and [m.get("id") for m in (w.get("models") or [])]
             == ["claude-opus-4-6", "claude-sonnet-4-6"]
-            for w in site.api("GET", "/fed/v1/studio/workers")
+            for w in site.api("GET", "/api/v1/studio/workers")
         ),
     )
 
     # 2b. Verify direct non-PTY API key login writes isolated settings.json and never leaks apiKey.
     api_login = site.api(
         "POST",
-        "/fed/v1/studio/worker-accounts/login-sessions",
+        "/api/v1/studio/worker-accounts/login-sessions",
         {
             "workerAddress": worker_address,
             "authMethod": "api_key",
@@ -1075,7 +1075,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         lambda: (
             s
             if (
-                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{api_login_id}"))
+                (s := site.api("GET", f"/api/v1/studio/worker-accounts/login-sessions/{api_login_id}"))
                 and s.get("status") == "completed"
             )
             else None
@@ -1083,14 +1083,14 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
     )
     assert "sk-ant-e2e-direct-secret-7777" not in json.dumps(api_completed)
     api_slot_id = api_completed["committedSlot"]["id"]
-    site.api("POST", f"/fed/v1/studio/worker-accounts/{api_slot_id}/logout")
+    site.api("POST", f"/api/v1/studio/worker-accounts/{api_slot_id}/logout")
 
     # 3. Create thread, spawn bound agent on the logged-in Claude OAuth slot, and run initial turn + attachment + quota telemetry.
     created = site.create_thread("claude-chan worker E2E")
     thread_id = created["id"]
     agent = site.api(
         "POST",
-        "/fed/v1/studio/agents",
+        "/api/v1/studio/agents",
         {
             "threadId": thread_id,
             "name": "clauder",
@@ -1121,17 +1121,17 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         "Claude rate_limit_event remainingPct updated to 75%",
         lambda: any(
             acc["id"] == slot_id and abs(acc["remainingPct"] - 75.0) < 0.01
-            for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+            for acc in site.api("GET", "/api/v1/studio/worker-accounts")
         ),
     )
 
     # 4. Assign summaryAgent explicitly and verify /btw summary refresh forks claude-sid-001 ephemerally.
     site.api(
         "PUT",
-        f"/fed/v1/threads/{thread_id}/summary-agent",
+        f"/api/v1/threads/{thread_id}/summary-agent",
         {"summaryAgent": agent_addr},
     )
-    site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
+    site.api("POST", f"/api/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
         "claude /btw ephemeral fork summary",
         lambda: "CLAUDE BTW SUMMARY on fork-claude-sid-001"

@@ -4,6 +4,10 @@
     "auth_gateway": {
       "listen_addr": "10.233.2.2:8789",
       "trusted_ips": ["10.233.2.1"]
+    },
+    "studio_static": {
+      "listen_addr": "10.233.2.2:8795",
+      "allow_non_loopback": true
     }
   }
 }

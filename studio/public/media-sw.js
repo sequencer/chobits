@@ -106,7 +106,7 @@ function parseMediaRoute(url, mediaPrefix) {
       threadId,
       target: sha256,
       grantKey: `blob:${threadId}:${sha256}`,
-      upstreamPath: `/fed/v1/blobs/${sha256}`,
+      upstreamPath: `/api/v1/blobs/${sha256}`,
     };
   }
 
@@ -131,7 +131,7 @@ function parseMediaRoute(url, mediaPrefix) {
       threadId,
       target: relPath,
       grantKey: `ws:${threadId}`,
-      upstreamPath: `/fed/v1/threads/${encodeURIComponent(threadId)}/files/${encodePathSegments(relPath)}`,
+      upstreamPath: `/api/v1/threads/${encodeURIComponent(threadId)}/files/${encodePathSegments(relPath)}`,
     };
   }
 

@@ -380,7 +380,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
 
   it('supports secret CRUD, compound TTL lease minting, and lease revocation in DemoVirtualServer', async () => {
     const server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
-    const createdRes = await server.handleRequest('POST', '/fed/v1/me/secrets', {
+    const createdRes = await server.handleRequest('POST', '/api/v1/me/secrets', {
       name: 'GITEA_TOKEN',
       description: 'Demo token',
       value: 'gitea_demo_secret',
@@ -389,7 +389,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     const created = createdRes.body as UserSecret;
     expect(created.name).toBe('GITEA_TOKEN');
 
-    const leaseRes = await server.handleRequest('POST', '/fed/v1/me/secrets/leases', {
+    const leaseRes = await server.handleRequest('POST', '/api/v1/me/secrets/leases', {
       scope: 'thread', scopeVersion: 1,
       secretIds: [created.id],
       ttl: '1mo1w1d1h30m',
@@ -400,18 +400,18 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     expect(leases).toHaveLength(1);
     expect(leases[0]!.uri).toBe(`chobits-secret-ref://GITEA_TOKEN@${leases[0]!.siteId}`);
     expect(leases[0]!.siteId).toBeTruthy();
-    const detail = () => server.handleRequest('GET', `/fed/v1/me/secrets/${created.id}/accesses`);
+    const detail = () => server.handleRequest('GET', `/api/v1/me/secrets/${created.id}/accesses`);
     expect((await detail()).body).toMatchObject({ leases: [{ status: 'pending' }] });
-    const thread = await server.handleRequest('POST', '/fed/v1/threads', {
+    const thread = await server.handleRequest('POST', '/api/v1/threads', {
       title: 'No mentions', prompt: `Use 🔒$GITEA_TOKEN@${leases[0]!.siteId}`, secretLeaseIds: [leases[0]!.leaseId],
     });
-    const list = () => server.handleRequest('GET', `/fed/v1/threads/${(thread.body as { thread: { id: string } }).thread.id}/secret-grants`);
+    const list = () => server.handleRequest('GET', `/api/v1/threads/${(thread.body as { thread: { id: string } }).thread.id}/secret-grants`);
     expect((await list()).body).toMatchObject([{ leaseId: leases[0]!.leaseId, postSeq: 1, secretName: 'GITEA_TOKEN', usedCount: 0 }]);
     expect((await detail()).body).toMatchObject({ leases: [{ status: 'active' }] });
 
     const revokeRes = await server.handleRequest(
       'POST',
-      `/fed/v1/me/secret-leases/${leases[0]!.leaseId}/revoke`,
+      `/api/v1/me/secret-leases/${leases[0]!.leaseId}/revoke`,
       {},
     );
     expect(revokeRes.status).toBe(200);

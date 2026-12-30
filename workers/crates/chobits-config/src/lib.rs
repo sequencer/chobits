@@ -142,6 +142,13 @@ pub struct SiteConfig {
         deserialize_with = "deserialize_nullable"
     )]
     pub auth_gateway: Option<Option<AuthGatewayConfig>>,
+    /// Public static Studio SPA asset listener. Omit for the default Unix socket (or disabled when auth_gateway is disabled), use null to disable, or specify one transport.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable"
+    )]
+    pub studio_static: Option<Option<StudioStaticConfig>>,
     /// Console control Unix socket path (default: `<runtime_dir>/admin.sock`). Set to `null` to disable.
     #[serde(
         default,
@@ -340,8 +347,8 @@ pub struct AuthGatewayConfig {
     pub trusted_ips: Option<Vec<String>>,
 }
 
-/// Resolved listener for the human APIs and Studio. The editable document can
-/// be partial, but a running site always uses exactly one of these modes.
+/// Resolved listener for the human APIs behind the authentication gateway.
+/// The editable document can be partial, but a running site always uses exactly one of these modes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthGateway {
     Disabled,
@@ -352,6 +359,58 @@ pub enum AuthGateway {
         listen_addr: SocketAddr,
         trusted_ips: Vec<IpNet>,
     },
+}
+
+/// Public static asset listener for the Studio SPA (`site.studio_static`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudioStaticConfig {
+    /// Absolute Unix socket path, mutually exclusive with TCP settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    /// IP:port for unauthenticated static Studio SPA assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    /// Allow binding `listen_addr` to a non-loopback address (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_non_loopback: Option<bool>,
+}
+
+/// Resolved listener for unauthenticated static Studio SPA assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StudioStatic {
+    Disabled,
+    Unix { socket_path: PathBuf },
+    Tcp { listen_addr: SocketAddr },
+}
+
+impl StudioStaticConfig {
+    pub fn resolve(&self) -> Result<StudioStatic> {
+        match (
+            &self.socket_path,
+            &self.listen_addr,
+            self.allow_non_loopback,
+        ) {
+            (Some(path), None, None) => {
+                check_abs_path("site.studio_static.socket_path", path)?;
+                Ok(StudioStatic::Unix {
+                    socket_path: path.into(),
+                })
+            }
+            (Some(_), _, _) => bail!(
+                "site.studio_static.socket_path cannot be combined with listen_addr or allow_non_loopback"
+            ),
+            (None, Some(addr), allow_non_loopback) => {
+                let bind = check_addr("site.studio_static.listen_addr", addr)?;
+                ensure!(
+                    bind.ip().is_loopback() || allow_non_loopback == Some(true),
+                    "site.studio_static.listen_addr needs a loopback address or explicit allow_non_loopback"
+                );
+                Ok(StudioStatic::Tcp { listen_addr: bind })
+            }
+            _ => bail!("site.studio_static requires socket_path or listen_addr"),
+        }
+    }
 }
 
 pub fn parse_gateway_net(raw: &str) -> Result<IpNet> {
@@ -720,6 +779,10 @@ impl ConfigDocument {
         if let Some(Some(gateway)) = self.site.as_ref().and_then(|s| s.auth_gateway.as_ref()) {
             gateway.resolve()?;
         }
+        if let Some(Some(studio_static)) = self.site.as_ref().and_then(|s| s.studio_static.as_ref())
+        {
+            studio_static.resolve()?;
+        }
         Ok(())
     }
 
@@ -795,6 +858,11 @@ impl ConfigDocument {
                 && let Some(Some(gateway)) = &site.auth_gateway
             {
                 gateway.resolve()?;
+            }
+            if role == Role::All
+                && let Some(Some(studio_static)) = &site.studio_static
+            {
+                studio_static.resolve()?;
             }
             if let Some(Some(admin_sock)) = &site.admin_socket_path {
                 check_abs_path("site.admin_socket_path", admin_sock)?;
@@ -1178,6 +1246,7 @@ const FIELDS: &[(&str, &str)] = &[
         "site.http.allow_non_loopback",
     ),
     ("site.auth_gateway", "site.auth_gateway"),
+    ("site.studio_static", "site.studio_static"),
     ("site.admin_socket_path", "site.http.admin_socket"),
     ("site.federation.listen_addr", "site.http.peer_listen_addr"),
     ("site.federation.advertised_url", "site.http.public_url"),
@@ -1431,7 +1500,7 @@ fn structural_document(value: &Value) -> Result<ConfigDocument> {
     // Option. Neither should be silently rewritten when editing JSON.
     ensure!(
         serde_json::to_value(&doc)? == *value,
-        "Expected JSON objects for settings and null only for site.auth_gateway, site.admin_socket_path, or site.aigis"
+        "Expected JSON objects for settings and null only for site.auth_gateway, site.studio_static, site.admin_socket_path, or site.aigis"
     );
     if let Some(limits) = doc
         .site
@@ -1788,7 +1857,7 @@ fn get_at_path<'a>(root: &'a Value, segments: &[&str]) -> Option<&'a Value> {
 fn nullable_key(key: &str) -> bool {
     matches!(
         key,
-        "site.auth_gateway" | "site.admin_socket_path" | "site.aigis"
+        "site.auth_gateway" | "site.studio_static" | "site.admin_socket_path" | "site.aigis"
     )
 }
 

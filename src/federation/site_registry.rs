@@ -622,7 +622,7 @@ impl FederationEngine {
         )))
     }
 
-    /// Probe a target Chobits server's public `/fed/v1/health` endpoint.
+    /// Probe a target Chobits server's public `/peer/v1/health` endpoint.
     pub async fn check_site_health(&self, target_site: &str) -> SiteConnectivity {
         if target_site == self.site_id() {
             return SiteConnectivity {
@@ -657,7 +657,7 @@ impl FederationEngine {
                 error: Some(format!("Site '{target_site}' is blocked locally")),
             };
         }
-        let health_url = format!("{}/fed/v1/health", peer.endpoint.trim_end_matches('/'));
+        let health_url = format!("{}/peer/v1/health", peer.endpoint.trim_end_matches('/'));
         let client = match self.http_client_for_pinned_peer(target_site).await {
             Ok(c) => c,
             Err(err) => {

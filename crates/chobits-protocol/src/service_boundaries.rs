@@ -213,7 +213,7 @@ pub struct StoredBlobResult {
     pub size_bytes: u64,
 }
 
-/// Request for the Share Server to ingest a raw byte stream (`POST /fed/v1/blobs` or internal import).
+/// Request for the Share Server to ingest a raw byte stream (`POST /api/v1/blobs` or internal import).
 pub struct ShareIngestStreamReq {
     pub max_bytes: u64,
     pub expected_sha256: Option<String>,

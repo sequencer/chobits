@@ -6,7 +6,7 @@
 //! - Write / mutate grants (workspace PUT/folders/rename/DELETE, share POST):
 //!   single-use, consumed atomically at admission in Core (`verify-grant`), binding exact
 //!   `method`, `path`, `query`, `threadId`, `workspaceId`, and `intent`.
-//! - Agent grants (`POST /fed/v1/agent/grants`): restricted strictly to `service: "share"`,
+//! - Agent grants (`POST /agent/v1/grants`): restricted strictly to `service: "babylon"`,
 //!   bound to the live attempt (immediately rejected on expiry, cancellation, or fencing).
 
 use crate::federation::FederationEngine;
@@ -34,8 +34,8 @@ pub use chobits_protocol::grants::*;
 #[derive(Debug, Clone)]
 enum PathMatchMode {
     Exact(String),
-    /// Matches `/fed/v1/threads/{id}/files`, `/fed/v1/threads/{id}/files/{*path}`,
-    /// and `/fed/v1/threads/{id}/git/status` for read-only Monaco browsing.
+    /// Matches `/api/v1/threads/{id}/files`, `/api/v1/threads/{id}/files/{*path}`,
+    /// and `/api/v1/threads/{id}/git/status` for read-only Monaco browsing.
     WorkspaceThreadReadPrefix {
         thread_route_id: String,
     },
@@ -116,9 +116,9 @@ impl GrantStore {
         let path_matches = match &existing.path_mode {
             PathMatchMode::Exact(p) => p == &req.path,
             PathMatchMode::WorkspaceThreadReadPrefix { thread_route_id } => {
-                let files_base = format!("/fed/v1/threads/{thread_route_id}/files");
-                let files_prefix = format!("/fed/v1/threads/{thread_route_id}/files/");
-                let git_path = format!("/fed/v1/threads/{thread_route_id}/git/status");
+                let files_base = format!("/api/v1/threads/{thread_route_id}/files");
+                let files_prefix = format!("/api/v1/threads/{thread_route_id}/files/");
+                let git_path = format!("/api/v1/threads/{thread_route_id}/git/status");
                 req.path == files_base
                     || req.path.starts_with(&files_prefix)
                     || req.path == git_path
@@ -179,7 +179,7 @@ fn generate_grant_token() -> String {
 
 fn validate_clean_api_path(path: &str) -> FedResult<&str> {
     let trimmed = path.trim();
-    if !trimmed.starts_with("/fed/v1/")
+    if !trimmed.starts_with("/api/v1/")
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.contains('\0')
@@ -194,7 +194,7 @@ fn validate_clean_api_path(path: &str) -> FedResult<&str> {
 }
 
 fn parse_thread_route_from_workspace_path(path: &str) -> FedResult<(String, String)> {
-    let rest = path.strip_prefix("/fed/v1/threads/").ok_or_else(|| {
+    let rest = path.strip_prefix("/api/v1/threads/").ok_or_else(|| {
         FedError::BadRequest(format!("Path '{path}' is outside workspace allowlist"))
     })?;
     let (tid, tail) = rest.split_once('/').ok_or_else(|| {
@@ -228,7 +228,7 @@ fn validate_sha256_hex(raw: &str) -> FedResult<String> {
     Ok(norm)
 }
 
-/// Issue a scoped grant for an authenticated Studio human (`POST /fed/v1/studio/grants`).
+/// Issue a scoped grant for an authenticated Studio human (`POST /api/v1/studio/grants`).
 pub async fn issue_studio_grant(
     engine: &FederationEngine,
     actor: &Actor,
@@ -249,7 +249,7 @@ pub async fn issue_studio_grant(
     }
 }
 
-/// Issue a scoped grant for an active worker agent attempt (`POST /fed/v1/agent/grants`).
+/// Issue a scoped grant for an active worker agent attempt (`POST /agent/v1/grants`).
 /// Restricted strictly to `service == "babylon"` and bound to the live attempt.
 pub async fn issue_agent_grant(
     engine: &FederationEngine,
@@ -279,7 +279,7 @@ pub async fn issue_agent_grant(
     req.thread_id = Some(attempt_local_id);
 
     let method = req.method.trim().to_ascii_uppercase();
-    if method == "POST" && req.path.trim() == "/fed/v1/blobs" && ctx.read_only {
+    if method == "POST" && req.path.trim() == "/api/v1/blobs" && ctx.read_only {
         return Err(FedError::Forbidden(
             "Artifact upload disabled on read-only or side-query attempts".into(),
         ));
@@ -639,7 +639,7 @@ async fn issue_share_grant(
     let path = validate_clean_api_path(&req.path)?.to_owned();
     let method = req.method.trim().to_ascii_uppercase();
 
-    if method == "POST" && path == "/fed/v1/blobs" {
+    if method == "POST" && path == "/api/v1/blobs" {
         if is_site_gc_active(engine.db.pool(), engine.site_id()).await? {
             return Err(FedError::babylon_unavailable(
                 "Share Server writes are paused during offline garbage collection",
@@ -837,14 +837,14 @@ async fn issue_share_grant(
         });
     }
 
-    // Read / streaming form-POST download: `GET /fed/v1/blobs/{sha256}` or `POST /fed/v1/blobs/{sha256}/download`.
+    // Read / streaming form-POST download: `GET /api/v1/blobs/{sha256}` or `POST /api/v1/blobs/{sha256}/download`.
     let (sha_raw, single_use, ttl_secs) = if method == "GET"
-        && let Some(rest) = path.strip_prefix("/fed/v1/blobs/")
+        && let Some(rest) = path.strip_prefix("/api/v1/blobs/")
         && !rest.contains('/')
     {
         (rest, false, DEFAULT_GRANT_TTL_SECS)
     } else if method == "POST"
-        && let Some(rest) = path.strip_prefix("/fed/v1/blobs/")
+        && let Some(rest) = path.strip_prefix("/api/v1/blobs/")
         && let Some(sha_part) = rest.strip_suffix("/download")
         && !sha_part.contains('/')
     {

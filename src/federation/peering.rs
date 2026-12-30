@@ -1720,7 +1720,7 @@ impl FederationEngine {
         })
     }
 
-    /// Verify and process a raw JSON `SignedPeerPair` (`POST /fed/v1/peer/pair`, §3.1)
+    /// Verify and process a raw JSON `SignedPeerPair` (`POST /peer/v1/pair`, §3.1)
     /// using verbatim RFC 8785 canonical JSON bytes.
     pub async fn receive_peer_pair_request_raw(
         &self,
@@ -1750,7 +1750,7 @@ impl FederationEngine {
             .await
     }
 
-    /// Receive a `SignedPeerPair` request (`POST /fed/v1/peer/pair`, §3.1):
+    /// Receive a `SignedPeerPair` request (`POST /peer/v1/pair`, §3.1):
     /// - Verifies `payload.site_id == peer_site`, `payload.site_id != local_site`,
     ///   `payload.trust_domain == cert_trust_domain`, `payload.spiffe_id == cert_spiffe_id`,
     ///   valid 1312-byte ML-DSA-44 key, `derive_site_uuid(pk) == site_uuid`, PoP signature (`"chobits/pair/v2"`),
@@ -1997,7 +1997,7 @@ impl FederationEngine {
     }
 
     /// Approve or reject a pending peer pairing request from the local console control socket.
-    /// On inbound request decision, transmits `SignedPeerPairAck` over SPIFFE mTLS to `/fed/v1/peer/pair/ack`.
+    /// On inbound request decision, transmits `SignedPeerPairAck` over SPIFFE mTLS to `/peer/v1/pair/ack`.
     pub async fn decide_peer_request(
         &self,
         request_id: &str,
@@ -2131,7 +2131,7 @@ impl FederationEngine {
             &record.peer_endpoint,
         )?;
         let ack_url = format!(
-            "{}/fed/v1/peer/pair/ack",
+            "{}/peer/v1/pair/ack",
             record.peer_endpoint.trim_end_matches('/')
         );
         client.post(ack_url)
@@ -2146,7 +2146,7 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Verify and apply a raw JSON `SignedPeerPairAck` (`POST /fed/v1/peer/pair/ack`, §3.1).
+    /// Verify and apply a raw JSON `SignedPeerPairAck` (`POST /peer/v1/pair/ack`, §3.1).
     pub async fn apply_peer_pair_ack_raw(
         &self,
         raw_body: &[u8],
@@ -2336,7 +2336,7 @@ impl FederationEngine {
         } else {
             self.http_client.clone()
         };
-        let site_url = format!("{endpoint}/fed/v1/site");
+        let site_url = format!("{endpoint}/peer/v1/site");
         let site_info: Value = discovery_client
             .get(&site_url)
             .send()
@@ -2353,7 +2353,7 @@ impl FederationEngine {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| FedError::Unavailable("Peer /fed/v1/site missing site_id".into()))?
+            .ok_or_else(|| FedError::Unavailable("Peer /peer/v1/site missing site_id".into()))?
             .to_owned();
         if peer_site_id == self.site_id() {
             return Err(FedError::BadRequest("Cannot pair a site with itself".into()));
@@ -2364,11 +2364,11 @@ impl FederationEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                FedError::Unavailable("Peer /fed/v1/site missing public_key_b64".into())
+                FedError::Unavailable("Peer /peer/v1/site missing public_key_b64".into())
             })?
             .to_owned();
         let _ = decode_ml_dsa_44_public_key(&peer_pk)
-            .map_err(|e| FedError::BadRequest(format!("Peer /fed/v1/site invalid ML-DSA-44 key: {e}")))?;
+            .map_err(|e| FedError::BadRequest(format!("Peer /peer/v1/site invalid ML-DSA-44 key: {e}")))?;
 
         let peer_uuid = site_info
             .get("site_uuid")
@@ -2377,7 +2377,7 @@ impl FederationEngine {
             .unwrap_or_else(|| derive_site_uuid(&peer_pk));
         if peer_uuid != derive_site_uuid(&peer_pk) {
             return Err(FedError::conflict(
-                "Peer /fed/v1/site site_uuid does not match public_key_b64 derivation",
+                "Peer /peer/v1/site site_uuid does not match public_key_b64 derivation",
             ));
         }
 
@@ -2484,7 +2484,7 @@ impl FederationEngine {
             peer_td.as_deref(),
             &endpoint,
         )?;
-        let pair_url = format!("{endpoint}/fed/v1/peer/pair");
+        let pair_url = format!("{endpoint}/peer/v1/pair");
         let resp = match client
             .post(&pair_url)
             .header("x-chobits-peer-site", self.site_id())

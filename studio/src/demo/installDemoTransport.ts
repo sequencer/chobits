@@ -62,7 +62,7 @@ export function installDemoTransport(
 
   globalThis.fetch = (async (input, init) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (!fedPathname(rawUrl).includes('/fed/v1/')) {
+    if (!fedPathname(rawUrl).includes('/api/v1/')) {
       if (typeof originalFetch === 'function') return originalFetch(input, init);
       throw new Error(`Unhandled non-federation fetch in demo environment: ${rawUrl}`);
     }
@@ -108,7 +108,7 @@ export function installDemoTransport(
     static readonly OPEN = 1;
     static readonly CLOSED = 2;
     constructor(url: string | URL, init?: EventSourceInit) {
-      if (!fedPathname(String(url)).endsWith('/fed/v1/studio/events') && typeof OriginalEventSource === 'function') {
+      if (!fedPathname(String(url)).endsWith('/api/v1/studio/events') && typeof OriginalEventSource === 'function') {
         return new OriginalEventSource(url, init) as unknown as PatchedEventSource;
       }
       return new DemoEventSource(server, url, init) as unknown as PatchedEventSource;

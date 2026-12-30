@@ -1103,7 +1103,7 @@ async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
     let blob_client_b = spiffe_client_for(&site_b, "site-a").await;
     let peer_blob_resp = blob_client_b
         .get(format!(
-            "{}/fed/v1/peer/blobs/{}?home_site=site-a&thread_id={home_tid}",
+            "{}/peer/v1/blobs/{}?home_site=site-a&thread_id={home_tid}",
             site_a.config.endpoint, att.sha256
         ))
         .send()
@@ -1114,7 +1114,7 @@ async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
 
     let http = reqwest::Client::new();
     let alice_blob = http
-        .get(format!("{url_a}/fed/v1/blobs/{}", att.sha256))
+        .get(format!("{url_a}/api/v1/blobs/{}", att.sha256))
         .header("x-chobits-actor", alice.address.as_canonical())
         .send()
         .await
@@ -1133,14 +1133,14 @@ async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
     assert!(site_b.get_studio_thread_detail(&outsider_b, &b_local_id, true).await.is_err());
 
     let denied_a = http
-        .get(format!("{url_a}/fed/v1/blobs/{}", att.sha256))
+        .get(format!("{url_a}/api/v1/blobs/{}", att.sha256))
         .header("x-chobits-actor", outsider_a.address.as_canonical())
         .send()
         .await
         .unwrap();
     assert!(matches!(denied_a.status().as_u16(), 403 | 404));
     let denied_b = http
-        .get(format!("{url_b}/fed/v1/blobs/{}", att.sha256))
+        .get(format!("{url_b}/api/v1/blobs/{}", att.sha256))
         .header("x-chobits-actor", outsider_b.address.as_canonical())
         .send()
         .await
@@ -1285,7 +1285,7 @@ async fn e2e_same_thread_id_at_two_homes_disjoint_state() {
     let client_b = spiffe_client_for(&site_b, "site-a").await;
     let b_blob_resp = client_b
         .get(format!(
-            "{}/fed/v1/peer/blobs/{}?home_site=site-a&thread_id={}",
+            "{}/peer/v1/blobs/{}?home_site=site-a&thread_id={}",
             site_a.config.endpoint, blob_a.sha256, shared_tid
         ))
         .send()
@@ -1540,14 +1540,14 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     assert!(!wire.contains("home-test-value") && !wire.contains(&home_lease));
     let http = reqwest::Client::new();
     let redeem = |name: &str| {
-        http.get(format!("{exec_url}/fed/v1/agent/secrets/{name}"))
+        http.get(format!("{exec_url}/agent/v1/secrets/{name}"))
             .bearer_auth(&claimed.agent_token)
     };
     assert_eq!(redeem("API_KEY@home").send().await.unwrap().status(), 403);
 
     // Only explicit owner consent enables use through the pinned mTLS peer.
     let allow_sites = |sites: &[&str], expected: &[&str], version: u64| {
-        http.put(format!("{home_url}/fed/v1/me/secret-leases/{home_lease}/sites"))
+        http.put(format!("{home_url}/api/v1/me/secret-leases/{home_lease}/sites"))
             .header("x-auth-issuer", "iss")
             .header("x-auth-subject", "alice")
             .json(&json!({
@@ -1579,7 +1579,7 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
         }),
     }).unwrap();
     let header_only = http
-        .post(format!("{home_url}/fed/v1/peer/threads/secret"))
+        .post(format!("{home_url}/peer/v1/threads/secret"))
         .header("x-chobits-peer-site", "exec")
         .json(&signed)
         .send()
@@ -1587,7 +1587,7 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
         .unwrap();
     assert_eq!(header_only.status(), 403);
     let mtls = spiffe_client_for(&exec, "home").await;
-    let peer_request = || mtls.post(format!("{home_peer}/fed/v1/peer/threads/secret")).json(&signed);
+    let peer_request = || mtls.post(format!("{home_peer}/peer/v1/threads/secret")).json(&signed);
     let first = peer_request().send().await.unwrap().error_for_status().unwrap();
     assert_eq!(first.text().await.unwrap(), "home-test-value");
     assert_eq!(peer_request().send().await.unwrap().status(), 403);
@@ -3550,7 +3550,7 @@ async fn e2e_joined_member_downloads_older_attachment_locally_via_home() {
     // Bob does NOT have the blob locally yet; GET via site-b's human API fetches from home & caches it.
     let http = reqwest::Client::new();
     let bob_dl = http
-        .get(format!("{url_b}/fed/v1/blobs/{}", att.sha256))
+        .get(format!("{url_b}/api/v1/blobs/{}", att.sha256))
         .header("x-chobits-actor", bob.address.as_canonical())
         .send()
         .await
@@ -3560,7 +3560,7 @@ async fn e2e_joined_member_downloads_older_attachment_locally_via_home() {
 
     // Non-member Eve on site-b is still denied even after blob is cached locally.
     let eve_dl = http
-        .get(format!("{url_b}/fed/v1/blobs/{}", att.sha256))
+        .get(format!("{url_b}/api/v1/blobs/{}", att.sha256))
         .header("x-chobits-actor", eve.address.as_canonical())
         .send()
         .await
@@ -3592,7 +3592,7 @@ async fn e2e_idempotency_key_dedup_conflict_and_raw_secret_rejection() {
     let http = reqwest::Client::new();
     let body1 = json!({ "body": "Exactly once reply", "inReplyTo": 1 });
     let r1 = http
-        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .post(format!("{url_a}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .header("idempotency-key", "idem-key-1")
         .json(&body1)
@@ -3604,7 +3604,7 @@ async fn e2e_idempotency_key_dedup_conflict_and_raw_secret_rejection() {
 
     // Identical retry with same Idempotency-Key returns same seq without duplicating.
     let r2 = http
-        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .post(format!("{url_a}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .header("idempotency-key", "idem-key-1")
         .json(&body1)
@@ -3619,7 +3619,7 @@ async fn e2e_idempotency_key_dedup_conflict_and_raw_secret_rejection() {
 
     // Same key with changed intent MUST return 409 Conflict.
     let r3 = http
-        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .post(format!("{url_a}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .header("idempotency-key", "idem-key-1")
         .json(&json!({ "body": "Different reply", "inReplyTo": 1 }))
@@ -3630,7 +3630,7 @@ async fn e2e_idempotency_key_dedup_conflict_and_raw_secret_rejection() {
 
     // Raw chobits-secret:// capability URI in post body MUST be rejected with 400.
     let r_sec = http
-        .post(format!("{url_a}/fed/v1/threads/{tid}/posts"))
+        .post(format!("{url_a}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .json(&json!({ "body": "Use chobits-secret://deadbeefdeadbeef/API_KEY", "inReplyTo": 1 }))
         .send()
@@ -3696,7 +3696,7 @@ async fn e2e_streaming_upload_without_content_length_enforces_limit() {
     let host_port = url.strip_prefix("http://").unwrap();
     let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
     let head = format!(
-        "POST /fed/v1/blobs?name=big.bin HTTP/1.1\r\nHost: {host_port}\r\nX-Chobits-Actor: {}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        "POST /api/v1/blobs?name=big.bin HTTP/1.1\r\nHost: {host_port}\r\nX-Chobits-Actor: {}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         alice.address.as_canonical()
     );
     stream.write_all(head.as_bytes()).await.unwrap();
@@ -3742,7 +3742,7 @@ async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
 
     // Empty-account bootstrap must include viewer/me, currentSeq/eventSeq, workers/workerResources, threads.
     let empty_boot: Value = http
-        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .get(format!("{url}/api/v1/studio/bootstrap"))
         .header("x-chobits-actor", bob.address.as_canonical())
         .send()
         .await
@@ -3758,7 +3758,7 @@ async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
 
     // Create thread + invite Bob with { invitee, role, discloseHistoryConfirmed } + set summaryAgent.
     let created: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .json(&json!({ "title": "Wire check", "body": "Hello wire" }))
         .send()
@@ -3770,7 +3770,7 @@ async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
     let tid = created["id"].as_str().unwrap().to_owned();
 
     let inv_resp = http
-        .post(format!("{url}/fed/v1/threads/{tid}/invitations"))
+        .post(format!("{url}/api/v1/threads/{tid}/invitations"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .json(&json!({
             "invitee": bob.address.as_canonical(),
@@ -3783,7 +3783,7 @@ async fn e2e_bootstrap_v3_wire_and_invitation_contract() {
     assert_eq!(inv_resp.status().as_u16(), 200);
 
     let sum_resp = http
-        .put(format!("{url}/fed/v1/threads/{tid}/summary-agent"))
+        .put(format!("{url}/api/v1/threads/{tid}/summary-agent"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .json(&json!({ "summaryAgent": null }))
         .send()
@@ -4385,7 +4385,7 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
 
     let client = reqwest::Client::new();
     let local_silent: Value = client
-        .post(format!("{home_url}/fed/v1/threads/{tid}/posts"))
+        .post(format!("{home_url}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .json(&json!({
             "body": format!("@{explicit} @{} local silent note", bob.address.as_canonical()),
@@ -4411,7 +4411,7 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
         "skippedTargets": [explicit, &remote_auto, &bob.address.as_canonical()],
     });
     let local_post = client
-        .post(format!("{home_url}/fed/v1/threads/{tid}/posts"))
+        .post(format!("{home_url}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .header("Idempotency-Key", "selective-local");
     let first: Value = local_post
@@ -4450,7 +4450,7 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
     // human and local auto agent remain suppressed, while the remote auto
     // agent still receives one wake.
     let remote_post = client
-        .post(format!("{remote_url}/fed/v1/threads/{remote_id}/posts"))
+        .post(format!("{remote_url}/api/v1/threads/{remote_id}/posts"))
         .header("x-chobits-actor", bob.address.as_canonical());
     let second_body = json!({
         "body": format!("@{explicit} @{} selective reply", alice.address.as_canonical()),
@@ -4502,7 +4502,7 @@ async fn e2e_silent_notes_and_skipped_targets_preserve_attention_policy_across_s
         .unwrap();
     assert_eq!(silent["seq"], 4);
 
-    let normal: Value = client.post(format!("{home_url}/fed/v1/threads/{tid}/posts"))
+    let normal: Value = client.post(format!("{home_url}/api/v1/threads/{tid}/posts"))
         .header("x-chobits-actor", alice.address.as_canonical())
         .json(&json!({ "body": format!("@{explicit} @{} normal request", bob.address.as_canonical()) }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();

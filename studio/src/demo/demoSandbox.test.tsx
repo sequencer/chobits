@@ -377,9 +377,9 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(bootstrap.babylonOrigin).toBe('https://babylon.demo.local');
 
     // Direct call without Bearer grant is rejected with 401
-    const unauthWs = await server.handleRequest('GET', 'https://aigis.demo.local/fed/v1/threads/th-42/files');
+    const unauthWs = await server.handleRequest('GET', 'https://aigis.demo.local/api/v1/threads/th-42/files');
     expect(unauthWs.status).toBe(401);
-    const unauthBlob = await server.handleRequest('POST', 'https://babylon.demo.local/fed/v1/blobs?name=test.txt', 'abc');
+    const unauthBlob = await server.handleRequest('POST', 'https://babylon.demo.local/api/v1/blobs?name=test.txt', 'abc');
     expect(unauthBlob.status).toBe(401);
 
     // Authenticated workspace reads via httpClient succeed and survive grant expiry via transparent refresh
@@ -401,10 +401,10 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     await apiDeleteWorkspaceFile('th-42', 'notes/renamed.txt');
 
     // Replaying a consumed single-use write grant directly fails with 401
-    const minted = await server.handleRequest('POST', '/fed/v1/studio/grants', {
+    const minted = await server.handleRequest('POST', '/api/v1/studio/grants', {
       service: 'aigis',
       method: 'POST',
-      path: '/fed/v1/threads/th-42/folders',
+      path: '/api/v1/threads/th-42/folders',
       query: {},
       threadId: 'th-42',
       intent: { path: 'once-folder' },
@@ -412,9 +412,9 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(minted.status).toBe(200);
     const token = (minted.body as { grant: string }).grant;
     const hdrs = new Headers({ Authorization: `Bearer ${token}` });
-    const firstUse = await server.handleRequest('POST', 'https://aigis.demo.local/fed/v1/threads/th-42/folders', { path: 'once-folder' }, hdrs);
+    const firstUse = await server.handleRequest('POST', 'https://aigis.demo.local/api/v1/threads/th-42/folders', { path: 'once-folder' }, hdrs);
     expect(firstUse.status).toBe(200);
-    const replayUse = await server.handleRequest('POST', 'https://aigis.demo.local/fed/v1/threads/th-42/folders', { path: 'once-folder' }, hdrs);
+    const replayUse = await server.handleRequest('POST', 'https://aigis.demo.local/api/v1/threads/th-42/folders', { path: 'once-folder' }, hdrs);
     expect(replayUse.status).toBe(401);
 
     // Babylon upload + download

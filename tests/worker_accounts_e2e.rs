@@ -72,7 +72,7 @@ async fn create_thread_id(
     title: &str,
 ) -> String {
     let th: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", sub)
         .json(&json!({
@@ -100,7 +100,7 @@ async fn complete_web_login(
     remaining_pct: f64,
 ) -> (String, Value) {
     let start_resp = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/login-sessions"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/login-sessions"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", sub)
         .json(&json!({
@@ -116,7 +116,7 @@ async fn complete_web_login(
     let target_slot_id = sess["targetSlotId"].as_str().unwrap().to_owned();
 
     let poll_resp: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/poll"))
+        .post(format!("{url}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-codex",
@@ -139,7 +139,7 @@ async fn complete_web_login(
 
     let snap_resp: Value = http
         .post(format!(
-            "{url}/fed/v1/worker/accounts/login/{login_id}/snapshot"
+            "{url}/worker/v1/accounts/login/{login_id}/snapshot"
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
@@ -159,7 +159,7 @@ async fn complete_web_login(
 
     let comp_resp: Value = http
         .post(format!(
-            "{url}/fed/v1/worker/accounts/login/{login_id}/complete"
+            "{url}/worker/v1/accounts/login/{login_id}/complete"
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
@@ -201,7 +201,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     // 1. Non-admin Alice starts append-only web login session -> worker polls -> snapshot -> submit -> complete.
     let start_resp: Value = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/login-sessions"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/login-sessions"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -225,7 +225,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     // Bob cannot view or send input to Alice's private login session (403).
     let bob_get = http
         .get(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
@@ -236,7 +236,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     // Alice cannot start a second concurrent login session (cap = 1 per user -> 409).
     let second_start = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/login-sessions"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/login-sessions"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "workerAddress": worker_addr.as_canonical() }))
@@ -247,7 +247,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     // Worker polls start_login and posts snapshot.
     let poll1: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/poll"))
+        .post(format!("{url}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-codex",
@@ -265,7 +265,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     let _: Value = http
         .post(format!(
-            "{url}/fed/v1/worker/accounts/login/{login_id}/snapshot"
+            "{url}/worker/v1/accounts/login/{login_id}/snapshot"
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
@@ -285,7 +285,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     // GET login session returns sanitized challenge only — never raw terminal screen.
     let sess_view: Value = http
         .get(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -307,7 +307,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     // Legacy raw terminal /input route is removed (404).
     let legacy_input = http
         .post(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/input"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}/input"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -320,7 +320,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     // Malicious multi-line / command injection or non-localhost URLs are rejected (400).
     let bad_newline = http
         .post(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -332,7 +332,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     let bad_remote_url = http
         .post(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -345,7 +345,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     // Alice submits validated localhost OAuth callback URL once -> worker receives submit_login_code.
     let submit_resp = http
         .post(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -358,7 +358,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     // Duplicate submission on the same session is rejected (409 Conflict).
     let dup_submit = http
         .post(format!(
-            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+            "{url}/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -369,7 +369,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     assert_eq!(dup_submit.status(), StatusCode::CONFLICT);
 
     let poll2: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/poll"))
+        .post(format!("{url}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-codex",
@@ -393,7 +393,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     let fp = "a".repeat(64);
     let comp: Value = http
         .post(format!(
-            "{url}/fed/v1/worker/accounts/login/{login_id}/complete"
+            "{url}/worker/v1/accounts/login/{login_id}/complete"
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
@@ -420,7 +420,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     // Verify committed slot defaults: owner = alice, localPolicy = allow_borrow, externalPolicy = local_only.
     let accounts: Value = http
-        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -457,7 +457,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     // 3. Bob cannot logout Alice's slot (403); Alice logs out -> worker receives logout_slot -> balance report won't resurrect logged_out.
     let bob_logout = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}/logout"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/{slot_id}/logout"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -466,7 +466,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     assert_eq!(bob_logout.status(), StatusCode::FORBIDDEN);
 
     let alice_logout: Value = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}/logout"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/{slot_id}/logout"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -478,7 +478,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     assert_eq!(alice_logout["health"], "logged_out");
 
     let poll3: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/poll"))
+        .post(format!("{url}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-codex",
@@ -501,7 +501,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     );
 
     let ack: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/logout/{slot_id}/ack"))
+        .post(format!("{url}/worker/v1/accounts/logout/{slot_id}/ack"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({ "harness": "codex", "wiped": true }))
         .send()
@@ -514,7 +514,7 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
 
     // Balance report must NOT overwrite logged_out back to ready.
     let bal_upd: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/balance"))
+        .post(format!("{url}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "codex",
@@ -569,7 +569,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 
     // Tier 1: owner_only -> Bob gets 403 on borrow (zero hold spam!) and 403 on spawn.
     let patch_owner: Value = http
-        .patch(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "localPolicy": "owner_only" }))
@@ -582,7 +582,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(patch_owner["localPolicy"], "owner_only");
 
     let bob_borrow_denied = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}/borrow"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/{slot_id}/borrow"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "reason": "please" }))
@@ -592,7 +592,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(bob_borrow_denied.status(), StatusCode::FORBIDDEN);
 
     let bob_spawn_denied = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({
@@ -607,9 +607,9 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(bob_spawn_denied.status(), StatusCode::FORBIDDEN);
 
     // Tier 2: allow_borrow -> Bob requests borrow hold recorded in `execution_holds`,
-    // Alice approves via `/fed/v1/gate/holds/{hold_id}/decision` with 1d lease, then Bob spawns!
+    // Alice approves via `/api/v1/gate/holds/{hold_id}/decision` with 1d lease, then Bob spawns!
     let _ = http
-        .patch(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "localPolicy": "allow_borrow" }))
@@ -618,7 +618,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .unwrap();
 
     let borrow_resp: Value = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}/borrow"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/{slot_id}/borrow"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "reason": "Need codex for bugfix" }))
@@ -644,7 +644,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 
     // Alice sees pending borrow hold in Studio bootstrap (`executionHolds`) and approves with 1d lease.
     let bootstrap: Value = http
-        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .get(format!("{url}/api/v1/studio/bootstrap"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -662,7 +662,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(hold["thread"]["thread_id"], "_slot_borrow");
 
     let approve_resp = http
-        .post(format!("{url}/fed/v1/gate/holds/{hold_id}/decision"))
+        .post(format!("{url}/api/v1/gate/holds/{hold_id}/decision"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -679,7 +679,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 
     // Bob can now spawn on Alice's slot!
     let bob_spawn_ok = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({
@@ -695,7 +695,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 
     // Tier 3: allow_team -> Alice creates team with Carol -> Carol is allowed, Dave is rejected/held on borrow.
     let team: Value = http
-        .post(format!("{url}/fed/v1/studio/teams"))
+        .post(format!("{url}/api/v1/studio/teams"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -713,7 +713,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(team["members"].as_array().unwrap().len(), 2);
 
     let _ = http
-        .patch(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "localPolicy": "allow_team", "teamIds": [team_id] }))
@@ -721,9 +721,9 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .await
         .unwrap();
 
-    // Check viewerAccess via `/fed/v1/studio/worker-accounts` for Carol vs Dave.
+    // Check viewerAccess via `/api/v1/studio/worker-accounts` for Carol vs Dave.
     let carol_accounts: Value = http
-        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-carol")
         .send()
@@ -735,7 +735,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(carol_accounts[0]["viewerAccess"], "allow");
 
     let dave_accounts: Value = http
-        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-dave")
         .send()
@@ -747,7 +747,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(dave_accounts[0]["viewerAccess"], "borrowable");
 
     let carol_spawn = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-carol")
         .json(&json!({
@@ -761,7 +761,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
     assert_eq!(carol_spawn.status(), StatusCode::OK);
 
     let dave_spawn_held = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-dave")
         .json(&json!({
@@ -776,7 +776,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 
     // Tier 4: allow_global -> Dave spawns immediately!
     let _ = http
-        .patch(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "localPolicy": "allow_global" }))
@@ -785,7 +785,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .unwrap();
 
     let dave_spawn_ok = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-dave")
         .json(&json!({
@@ -837,7 +837,7 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
 
     // Auto-balance #1: picks slot_b (90.0 / 1.0 > 40.0 / 1.0).
     let agent1: Value = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -871,7 +871,7 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
 
     // Lower slot_b balance to 60.0 -> score 60 / (1+1) = 30.0 < slot_a score 40 / (1+0) = 40.0.
     let bal_resp: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/balance"))
+        .post(format!("{url}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "codex",
@@ -887,7 +887,7 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
 
     // Worker claims queued turn and receives ClaimedTurn.account_slot_id == Some(slot_b).
     let claimed: ClaimedTurn = http
-        .post(format!("{url}/fed/v1/worker/claim"))
+        .post(format!("{url}/worker/v1/claim"))
         .bearer_auth(WORKER_TOKEN)
         .json(&ClaimTurnRequest {
             worker_id: "chobits-codex".into(),
@@ -908,7 +908,7 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
 
     // Exhaust slot_a -> explicit spawn on slot_a returns 409 Conflict.
     let _ = http
-        .post(format!("{url}/fed/v1/worker/accounts/balance"))
+        .post(format!("{url}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "codex",
@@ -919,7 +919,7 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
         .unwrap();
 
     let exhausted_spawn = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1005,7 +1005,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
     let slot_id = comp["committed_slot_id"].as_str().unwrap().to_owned();
 
     let patch_a = http
-        .patch(format!("{url_a}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url_a}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1022,7 +1022,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
     // 2. Verify site-b received signed PeerSlotSync and mirrored the slot with Bob as custodian.
     let b_slots: Value = http
-        .get(format!("{url_b}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url_b}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -1045,7 +1045,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
     // 3. Live balance update on site-a automatically syncs to site-b!
     let _ = http
-        .post(format!("{url_a}/fed/v1/worker/accounts/balance"))
+        .post(format!("{url_a}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "codex",
@@ -1056,7 +1056,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .unwrap();
 
     let b_slots_after: Value = http
-        .get(format!("{url_b}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url_b}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -1069,7 +1069,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
     // 4. Bob cannot logout or re-delegate on site-b (403), but CAN set site-b's localPolicy.
     let bob_bad_logout = http
-        .post(format!("{url_b}/fed/v1/studio/worker-accounts/{slot_id}/logout"))
+        .post(format!("{url_b}/api/v1/studio/worker-accounts/{slot_id}/logout"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -1078,7 +1078,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
     assert_eq!(bob_bad_logout.status(), StatusCode::FORBIDDEN);
 
     let bob_set_owner_only = http
-        .patch(format!("{url_b}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url_b}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "localPolicy": "owner_only" }))
@@ -1089,7 +1089,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
     // Dave on site-b sees viewerAccess = reject while custodian policy is owner_only.
     let dave_slots: Value = http
-        .get(format!("{url_b}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url_b}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-dave")
         .send()
@@ -1102,7 +1102,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 
     // 5. Bob sets site-b's localPolicy to allow_global -> Dave sees allow.
     let _ = http
-        .patch(format!("{url_b}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url_b}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "localPolicy": "allow_global" }))
@@ -1111,7 +1111,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .unwrap();
 
     let dave_slots_allow: Value = http
-        .get(format!("{url_b}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url_b}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-dave")
         .send()
@@ -1125,7 +1125,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
     // 6. Alice revokes share_control (`local_only`): site-b's mirrored slot is deleted immediately,
     //    and site-a denies cross-site access for Dave even with stale Bob sponsor!
     let revoke_a = http
-        .patch(format!("{url_a}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url_a}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "externalPolicy": "local_only" }))
@@ -1135,7 +1135,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
     assert_eq!(revoke_a.status(), StatusCode::OK);
 
     let b_slots_revoked: Value = http
-        .get(format!("{url_b}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url_b}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -1160,7 +1160,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .unwrap();
     let th_a_id = th_a["id"].as_str().unwrap().to_owned();
     let local_agent: Value = http
-        .post(format!("{url_a}/fed/v1/studio/agents"))
+        .post(format!("{url_a}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1273,7 +1273,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
 
     // 1. An unmeasured credential-only probe (measured = false, remaining_pct = 100.0) MUST NOT clobber 14.0%!
     let probe_res = http
-        .post(format!("{url_a}/fed/v1/worker/accounts/balance"))
+        .post(format!("{url_a}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "codex",
@@ -1290,7 +1290,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
     assert_eq!(probe_res.status(), StatusCode::OK);
 
     let a_slots: Value = http
-        .get(format!("{url_a}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url_a}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1303,7 +1303,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
 
     // 2. Delegate slot to Bob on site-b, then report real Codex models + efforts from worker on site-a.
     let patch_a = http
-        .patch(format!("{url_a}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .patch(format!("{url_a}/api/v1/studio/worker-accounts/{slot_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1319,7 +1319,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
     assert_eq!(patch_a.status(), StatusCode::OK);
 
     let models_res = http
-        .post(format!("{url_a}/fed/v1/worker/models"))
+        .post(format!("{url_a}/worker/v1/models"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-codex",
@@ -1354,9 +1354,9 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
         .unwrap();
     assert_eq!(models_res.status(), StatusCode::OK);
 
-    // Verify local site-a /fed/v1/studio/workers exposes real models & efforts.
+    // Verify local site-a /api/v1/studio/workers exposes real models & efforts.
     let a_workers: Value = http
-        .get(format!("{url_a}/fed/v1/studio/workers"))
+        .get(format!("{url_a}/api/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1380,7 +1380,7 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
 
     // Verify remote site-b received the live model catalog via PeerSlotSync.
     let b_workers: Value = http
-        .get(format!("{url_b}/fed/v1/studio/workers"))
+        .get(format!("{url_b}/api/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -1415,7 +1415,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
 
     // A site without worker presence starts empty.
     let initial_workers: Value = http
-        .get(format!("{url}/fed/v1/studio/workers"))
+        .get(format!("{url}/api/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1429,7 +1429,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
     // External workers (`codex` and `agy`) announce presence with an idle claim poll.
     for harness in ["codex", "agy"] {
         let resp = http
-            .post(format!("{url}/fed/v1/worker/claim"))
+            .post(format!("{url}/worker/v1/claim"))
             .bearer_auth(WORKER_TOKEN)
             .json(&ClaimTurnRequest {
                 worker_id: format!("chobits-{harness}"),
@@ -1457,7 +1457,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
 
     // Studio immediately sees both external workers without any static config!
     let workers: Value = http
-        .get(format!("{url}/fed/v1/studio/workers"))
+        .get(format!("{url}/api/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1493,7 +1493,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
 
     let th_id = create_thread_id(&http, &url, "sub-alice", "Ext worker thread").await;
     let spawn_res = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1542,7 +1542,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
 
     // 1. Start Web CLI login session and complete it in `loading` state (pre-fetch phase).
     let sess: Value = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/login-sessions"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/login-sessions"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1562,7 +1562,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
 
     let comp: Value = http
         .post(format!(
-            "{url}/fed/v1/worker/accounts/login/{login_id}/complete"
+            "{url}/worker/v1/accounts/login/{login_id}/complete"
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
@@ -1591,7 +1591,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
 
     // 2. Verify slot is `loading` and worker resource reports `modelsLoading: true`.
     let slots: Value = http
-        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1603,7 +1603,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
     assert_eq!(slots[0]["health"], "loading");
 
     let workers: Value = http
-        .get(format!("{url}/fed/v1/studio/workers"))
+        .get(format!("{url}/api/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1622,7 +1622,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
 
     // 3. Spawning an agent on the `loading` slot returns 409 Conflict.
     let spawn_loading = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1637,7 +1637,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
     assert_eq!(spawn_loading.status(), StatusCode::CONFLICT);
 
     // 4. Worker reports real models + ready balance (75.0%).
-    http.post(format!("{url}/fed/v1/worker/models"))
+    http.post(format!("{url}/worker/v1/models"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-agy",
@@ -1656,7 +1656,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    http.post(format!("{url}/fed/v1/worker/accounts/balance"))
+    http.post(format!("{url}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "agy",
@@ -1676,7 +1676,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
 
     // 5. Spawn agent on ready slot.
     let agent: Value = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1698,7 +1698,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
     let agent_addr = agent["address"].as_str().unwrap().to_owned();
 
     // 6. Simulate timeout -> `unavailable` with `measured: false` (must NOT clobber 75.0%).
-    http.post(format!("{url}/fed/v1/worker/accounts/balance"))
+    http.post(format!("{url}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "agy",
@@ -1717,7 +1717,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
         .unwrap();
 
     let slots_unavail: Value = http
-        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1737,7 +1737,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
 
     // 7. Manual Recheck triggers ProbeSlot command for worker.
     let probe_res = http
-        .post(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}/probe"))
+        .post(format!("{url}/api/v1/studio/worker-accounts/{slot_id}/probe"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1746,7 +1746,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
     assert_eq!(probe_res.status(), StatusCode::OK);
 
     let polled: Value = http
-        .post(format!("{url}/fed/v1/worker/accounts/poll"))
+        .post(format!("{url}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "chobits-agy",
@@ -1772,7 +1772,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
     );
 
     // 8. Worker recovers to ready with measured 72.0% and quota_hint=null -> stale error cleared & mention succeeds.
-    http.post(format!("{url}/fed/v1/worker/accounts/balance"))
+    http.post(format!("{url}/worker/v1/accounts/balance"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "agy",
@@ -1791,7 +1791,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
         .unwrap();
 
     let slots_ready: Value = http
-        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .get(format!("{url}/api/v1/studio/worker-accounts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1805,7 +1805,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
     assert!(slots_ready[0]["quotaHint"].is_null());
 
     let ok_post = http
-        .post(format!("{url}/fed/v1/threads/{th_id}/posts"))
+        .post(format!("{url}/api/v1/threads/{th_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "body": format!("@{agent_addr} hello again") }))
@@ -1859,7 +1859,7 @@ async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
         });
 
         let http = reqwest::Client::new();
-        http.post(format!("{endpoint}/fed/v1/worker/models"))
+        http.post(format!("{endpoint}/worker/v1/models"))
             .bearer_auth(WORKER_TOKEN)
             .json(&json!({
                 "worker_id": "w-codex",
@@ -1915,7 +1915,7 @@ async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
 
     let start = std::time::Instant::now();
     let poll1: Value = http
-        .post(format!("{endpoint}/fed/v1/worker/accounts/poll"))
+        .post(format!("{endpoint}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "w-codex",
@@ -1940,7 +1940,7 @@ async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
 
     // Cooldown prevents tight retry loop on immediately subsequent poll while worker is reporting.
     let poll2: Value = http
-        .post(format!("{endpoint}/fed/v1/worker/accounts/poll"))
+        .post(format!("{endpoint}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "w-codex",
@@ -1959,7 +1959,7 @@ async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
     assert_ne!(poll2.get("models_needed"), Some(&json!(true)));
 
     // Worker re-reports cached models -> catalog becomes ready and polls stay quiet.
-    http.post(format!("{endpoint}/fed/v1/worker/models"))
+    http.post(format!("{endpoint}/worker/v1/models"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "w-codex",
@@ -1982,7 +1982,7 @@ async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
     assert_eq!(codex_recovered.default_model.as_deref(), Some("gpt-5.4"));
 
     let poll3: Value = http
-        .post(format!("{endpoint}/fed/v1/worker/accounts/poll"))
+        .post(format!("{endpoint}/worker/v1/accounts/poll"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "w-codex",

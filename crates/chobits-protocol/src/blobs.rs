@@ -3,7 +3,7 @@ use crate::types::{FedError, FedResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-/// Attachments up to 256 KiB stay inline over JSON; larger ones transfer via `/fed/v1/peer/blobs/{sha256}`.
+/// Attachments up to 256 KiB stay inline over JSON; larger ones transfer via `/peer/v1/blobs/{sha256}`.
 pub const INLINE_ATTACHMENT_THRESHOLD_BYTES: u64 = 256 * 1024;
 /// Default maximum single-blob size (512 MiB) enforced on streaming uploads and fetches.
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;

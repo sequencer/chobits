@@ -81,9 +81,9 @@ describe('httpClient v2 wire contracts', () => {
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     globalThis.fetch = requests;
     expect(await fetchThreadSecretGrants('home/123')).toEqual([{ secretName: 'TOKEN' }]);
-    expect(requests.mock.calls[0]![0]).toBe('/fed/v1/threads/home%2F123/secret-grants');
+    expect(requests.mock.calls[0]![0]).toBe('/api/v1/threads/home%2F123/secret-grants');
     await apiSetSecretGrantSites('lease', ['new'], ['old'], 1);
-    expect(requests.mock.calls[1]![0]).toBe('/fed/v1/me/secret-leases/lease/sites');
+    expect(requests.mock.calls[1]![0]).toBe('/api/v1/me/secret-leases/lease/sites');
     expect(requests.mock.calls[1]![1].method).toBe('PUT');
     expect(JSON.parse(requests.mock.calls[1]![1].body)).toEqual({ allowedSites: ['new'], expectedAllowedSites: ['old'], expectedSecretVersion: 1 });
   });
@@ -152,15 +152,15 @@ describe('httpClient v2 wire contracts', () => {
     await fetchThreadRepositoryRemote('th-1', 'app', true);
     await removeThreadRepository('th-1', 'app');
 
-    expect(fetchMock.mock.calls[2]![0]).toBe('/fed/v1/me/git/test');
-    expect(fetchMock.mock.calls[3]![0]).toBe('/fed/v1/me/git-history');
-    expect(fetchMock.mock.calls[4]![0]).toBe('/fed/v1/me/git-history?repoUrl=https%3A%2F%2Fexample.org%2Forg%2Fapp.git');
-    expect(fetchMock.mock.calls[5]![0]).toBe('/fed/v1/threads/th-1/repositories');
-    expect(fetchMock.mock.calls[6]![0]).toBe('/fed/v1/threads/th-1/repositories');
-    expect(fetchMock.mock.calls[7]![0]).toBe('/fed/v1/threads/th-1/repositories/app');
-    expect(fetchMock.mock.calls[8]![0]).toBe('/fed/v1/threads/th-1/repositories/app/clone');
-    expect(fetchMock.mock.calls[9]![0]).toBe('/fed/v1/threads/th-1/repositories/app/fetch');
-    expect(fetchMock.mock.calls[10]![0]).toBe('/fed/v1/threads/th-1/repositories/app');
+    expect(fetchMock.mock.calls[2]![0]).toBe('/api/v1/me/git/test');
+    expect(fetchMock.mock.calls[3]![0]).toBe('/api/v1/me/git-history');
+    expect(fetchMock.mock.calls[4]![0]).toBe('/api/v1/me/git-history?repoUrl=https%3A%2F%2Fexample.org%2Forg%2Fapp.git');
+    expect(fetchMock.mock.calls[5]![0]).toBe('/api/v1/threads/th-1/repositories');
+    expect(fetchMock.mock.calls[6]![0]).toBe('/api/v1/threads/th-1/repositories');
+    expect(fetchMock.mock.calls[7]![0]).toBe('/api/v1/threads/th-1/repositories/app');
+    expect(fetchMock.mock.calls[8]![0]).toBe('/api/v1/threads/th-1/repositories/app/clone');
+    expect(fetchMock.mock.calls[9]![0]).toBe('/api/v1/threads/th-1/repositories/app/fetch');
+    expect(fetchMock.mock.calls[10]![0]).toBe('/api/v1/threads/th-1/repositories/app');
   });
 
   it('submits a new thread and selected agent in the same create request', async () => {
@@ -171,7 +171,7 @@ describe('httpClient v2 wire contracts', () => {
     const spawnAgent = { workerAddress: 'codex@site', name: 'reviewer', model: 'reviewer-v1', reasoningEffort: 'medium' };
     await apiCreateThread({ title: 'Review', prompt: '@reviewer@site Review the patch.', projectId: null, summaryAgent: null, spawnAgent });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]![0]).toBe('/fed/v1/threads');
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/threads');
     expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toMatchObject({
       prompt: '@reviewer@site Review the patch.', spawnAgent,
     });
@@ -250,7 +250,7 @@ describe('httpClient v2 wire contracts', () => {
     const unsubscribe = openStudioEventStream((ev) => received.push(ev), undefined, {
       bootId: 'boot-1', currentSeq: 0,
     });
-    expect(streamUrl).toBe('/fed/v1/studio/events?after=boot-1%3A0');
+    expect(streamUrl).toBe('/api/v1/studio/events?after=boot-1%3A0');
 
     for (const expectedEvent of [
       'hello',
@@ -303,7 +303,7 @@ describe('httpClient v2 wire contracts', () => {
     first.readyState = FakeEventSource.CLOSED;
     first.onerror?.(new Event('error'));
     vi.advanceTimersByTime(2000);
-    expect(streams[1]?.url).toBe('/fed/v1/studio/events?after=boot-2%3A99');
+    expect(streams[1]?.url).toBe('/api/v1/studio/events?after=boot-2%3A99');
     streams[1]!.readyState = FakeEventSource.CLOSED;
     streams[1]!.onerror?.(new Event('error'));
     vi.advanceTimersByTime(3999);
@@ -316,7 +316,7 @@ describe('httpClient v2 wire contracts', () => {
   it('calls v2 run, turn frames, read watermarks, files-rename, agent patch, and snake_case hold decision routes', async () => {
     const fetchMock = vi.fn().mockImplementation((input) => {
       const url = String(input);
-      if (url === '/fed/v1/studio/grants') {
+      if (url === '/api/v1/studio/grants') {
         return Promise.resolve(
           new Response(JSON.stringify({ grant: 'grant-rename-1', expiresAt: '2099-01-01T00:00:00Z', origin: '' }), {
             status: 200,
@@ -372,65 +372,65 @@ describe('httpClient v2 wire contracts', () => {
     }));
 
     expect(calls[0]).toEqual({
-      url: '/fed/v1/turns/turn-uuid-1/frames?attempt_id=att-1&after_seq=12',
+      url: '/api/v1/turns/turn-uuid-1/frames?attempt_id=att-1&after_seq=12',
       method: 'GET',
       body: undefined,
     });
     expect(calls[1]).toEqual({
-      url: '/fed/v1/threads/th-1/runs/r-1/steer',
+      url: '/api/v1/threads/th-1/runs/r-1/steer',
       method: 'POST',
       body: { postSeq: 7, reason: 'check logs' },
     });
     expect(calls[2]).toEqual({
-      url: '/fed/v1/threads/th-1/runs/r-1/cancel',
+      url: '/api/v1/threads/th-1/runs/r-1/cancel',
       method: 'POST',
       body: { reason: 'stop' },
     });
     expect(calls[3]).toEqual({
-      url: '/fed/v1/threads/th-1/runs/r-1/reconcile',
+      url: '/api/v1/threads/th-1/runs/r-1/reconcile',
       method: 'POST',
       body: { outcome: 'uncertain', summary: 'worker lost' },
     });
     expect(calls[4]).toEqual({
-      url: '/fed/v1/studio/grants',
+      url: '/api/v1/studio/grants',
       method: 'POST',
       body: {
         service: 'aigis',
         method: 'POST',
-        path: '/fed/v1/threads/th-1/files-rename',
+        path: '/api/v1/threads/th-1/files-rename',
         query: {},
         threadId: 'th-1',
         intent: { from: 'src/a.ts', to: 'src/b.ts' },
       },
     });
     expect(calls[5]).toEqual({
-      url: '/fed/v1/threads/th-1/files-rename',
+      url: '/api/v1/threads/th-1/files-rename',
       method: 'POST',
       body: { from: 'src/a.ts', to: 'src/b.ts' },
     });
     expect(new Headers((fetchMock.mock.calls[5]![1] as RequestInit).headers).get('Authorization')).toBe('Bearer grant-rename-1');
     expect(calls[6]).toEqual({
-      url: '/fed/v1/threads/th-1/read',
+      url: '/api/v1/threads/th-1/read',
       method: 'POST',
       body: { up_to_seq: 9 },
     });
     expect(calls[7]).toEqual({
-      url: '/fed/v1/inbox/read-all',
+      url: '/api/v1/inbox/read-all',
       method: 'POST',
       body: { watermarks: { 'th-1': 9, 'th-2': 4 } },
     });
     expect(calls[8]).toEqual({
-      url: '/fed/v1/inbox/mentions/handle-all',
+      url: '/api/v1/inbox/mentions/handle-all',
       method: 'POST',
       body: { watermarks: { 'th-1': 9 } },
     });
     expect(calls[9]).toEqual({
-      url: '/fed/v1/studio/agents/agent%40site~uuid',
+      url: '/api/v1/studio/agents/agent%40site~uuid',
       method: 'PATCH',
       body: { name: 'renamed', displayName: 'Renamed' },
     });
     expect(calls[10]).toEqual({
-      url: '/fed/v1/gate/holds/hold-1/decision',
+      url: '/api/v1/gate/holds/hold-1/decision',
       method: 'POST',
       body: {
         action: 'release',
@@ -451,7 +451,7 @@ describe('httpClient v2 wire contracts', () => {
     });
   });
 
-  it('maps human user via /fed/v1/users/map without x-chobits-actor header', async () => {
+  it('maps human user via /api/v1/users/map without x-chobits-actor header', async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ user_id: 'u-1', address: 'alice@site~u-1' }), {
         status: 200,
@@ -464,7 +464,7 @@ describe('httpClient v2 wire contracts', () => {
     expect(mapped).toEqual({ user_id: 'u-1', address: 'alice@site~u-1' });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('/fed/v1/users/map');
+    expect(url).toBe('/api/v1/users/map');
     expect(init.method).toBe('POST');
     const hdrs = init.headers as Record<string, string>;
     expect(hdrs['x-chobits-actor']).toBeUndefined();
@@ -524,9 +524,9 @@ describe('httpClient v2 wire contracts', () => {
     }));
 
     expect(calls).toEqual([
-      { url: '/fed/v1/studio/worker-accounts', method: 'GET', body: undefined },
+      { url: '/api/v1/studio/worker-accounts', method: 'GET', body: undefined },
       {
-        url: '/fed/v1/studio/worker-accounts/slot-1',
+        url: '/api/v1/studio/worker-accounts/slot-1',
         method: 'PATCH',
         body: {
           localPolicy: 'allow_team',
@@ -535,14 +535,14 @@ describe('httpClient v2 wire contracts', () => {
           delegations: [{ peerSiteId: 'site-b', custodianAddress: 'bob@site-b~1234' }],
         },
       },
-      { url: '/fed/v1/studio/worker-accounts/slot-1/logout', method: 'POST', body: undefined },
+      { url: '/api/v1/studio/worker-accounts/slot-1/logout', method: 'POST', body: undefined },
       {
-        url: '/fed/v1/studio/worker-accounts/slot-1/borrow',
+        url: '/api/v1/studio/worker-accounts/slot-1/borrow',
         method: 'POST',
         body: { reason: 'need codex quota' },
       },
       {
-        url: '/fed/v1/studio/worker-accounts/login-sessions',
+        url: '/api/v1/studio/worker-accounts/login-sessions',
         method: 'POST',
         body: {
           workerAddress: 'codex@site-a',
@@ -552,31 +552,31 @@ describe('httpClient v2 wire contracts', () => {
           teamIds: ['team-1'],
         },
       },
-      { url: '/fed/v1/studio/worker-accounts/login-sessions/login-1', method: 'GET', body: undefined },
+      { url: '/api/v1/studio/worker-accounts/login-sessions/login-1', method: 'GET', body: undefined },
       {
-        url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/submit',
+        url: '/api/v1/studio/worker-accounts/login-sessions/login-1/submit',
         method: 'POST',
         body: { code: 'http://localhost:1455/auth/callback?code=abc123' },
       },
       {
-        url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/cancel',
+        url: '/api/v1/studio/worker-accounts/login-sessions/login-1/cancel',
         method: 'POST',
         body: undefined,
       },
-      { url: '/fed/v1/studio/teams', method: 'GET', body: undefined },
-      { url: '/fed/v1/studio/teams', method: 'POST', body: { name: 'rtl', description: 'RTL team' } },
-      { url: '/fed/v1/studio/teams/team-1', method: 'PATCH', body: { name: 'rtl-v2' } },
+      { url: '/api/v1/studio/teams', method: 'GET', body: undefined },
+      { url: '/api/v1/studio/teams', method: 'POST', body: { name: 'rtl', description: 'RTL team' } },
+      { url: '/api/v1/studio/teams/team-1', method: 'PATCH', body: { name: 'rtl-v2' } },
       {
-        url: '/fed/v1/studio/teams/team-1/members',
+        url: '/api/v1/studio/teams/team-1/members',
         method: 'POST',
         body: { address: 'carol@site-a~3333', role: 'member' },
       },
       {
-        url: '/fed/v1/studio/teams/team-1/members/carol%40site-a~3333',
+        url: '/api/v1/studio/teams/team-1/members/carol%40site-a~3333',
         method: 'DELETE',
         body: undefined,
       },
-      { url: '/fed/v1/studio/teams/team-1', method: 'DELETE', body: undefined },
+      { url: '/api/v1/studio/teams/team-1', method: 'DELETE', body: undefined },
     ]);
   });
 
@@ -664,7 +664,7 @@ describe('httpClient v2 wire contracts', () => {
         requestStudioGrant({
           service: 'babylon',
           method: 'GET',
-          path: '/fed/v1/blobs/abc',
+          path: '/api/v1/blobs/abc',
           query: {},
           threadId: null,
         }),

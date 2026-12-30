@@ -123,25 +123,25 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
       expect(git.branch).toBe('main');
 
       // Grant request #1 omitted intent and used files* wildcard
-      expect(fetchMock.mock.calls[0]?.[0]).toBe('/fed/v1/studio/grants');
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/studio/grants');
       expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
         service: 'aigis',
         method: 'GET',
-        path: '/fed/v1/threads/th/files*',
+        path: '/api/v1/threads/th/files*',
         query: {},
         threadId: 'th',
       });
       // Direct reads targeted aigisOrigin with Bearer grant and credentials: 'omit'
-      expect(fetchMock.mock.calls[1]?.[0]).toBe('https://aigis.example.org/fed/v1/threads/th/files');
+      expect(fetchMock.mock.calls[1]?.[0]).toBe('https://aigis.example.org/api/v1/threads/th/files');
       expect((fetchMock.mock.calls[1]?.[1] as RequestInit).credentials).toBe('omit');
       expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-read-1');
 
-      expect(fetchMock.mock.calls[2]?.[0]).toBe('https://aigis.example.org/fed/v1/threads/th/files/src/a.txt');
+      expect(fetchMock.mock.calls[2]?.[0]).toBe('https://aigis.example.org/api/v1/threads/th/files/src/a.txt');
       expect(new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-read-1');
 
       // Refresh happened after 401 and retried with ws-read-2
-      expect(fetchMock.mock.calls[4]?.[0]).toBe('/fed/v1/studio/grants');
-      expect(fetchMock.mock.calls[5]?.[0]).toBe('https://aigis.example.org/fed/v1/threads/th/git/status');
+      expect(fetchMock.mock.calls[4]?.[0]).toBe('/api/v1/studio/grants');
+      expect(fetchMock.mock.calls[5]?.[0]).toBe('https://aigis.example.org/api/v1/threads/th/git/status');
       expect(new Headers(fetchMock.mock.calls[5]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-read-2');
       // Direct workspace 401 did NOT trigger Studio OIDC logout
       expect(authErrors).toEqual([]);
@@ -181,11 +181,11 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     const uploaded = await apiUploadWorkspaceFile('th', 'uploads/sample.txt', file);
     expect(uploaded).toEqual({ path: 'uploads/sample.txt', sizeBytes: 3, etag: `"${expectedSha}"` });
 
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('/fed/v1/studio/grants');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/studio/grants');
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       service: 'aigis',
       method: 'PUT',
-      path: '/fed/v1/threads/th/files/uploads/sample.txt',
+      path: '/api/v1/threads/th/files/uploads/sample.txt',
       query: {},
       threadId: 'th',
       intent: {
@@ -195,7 +195,7 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
       },
     });
 
-    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://ws.example.org/fed/v1/threads/th/files/uploads/sample.txt');
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://ws.example.org/api/v1/threads/th/files/uploads/sample.txt');
     const putInit = fetchMock.mock.calls[1]?.[1] as RequestInit;
     expect(putInit.method).toBe('PUT');
     expect(putInit.credentials).toBe('omit');
@@ -208,12 +208,12 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
 
     // Second upload MUST mint a fresh single-use grant (ws-put-2)
     await expect(apiUploadWorkspaceFile('th', 'uploads/sample.txt', file)).rejects.toMatchObject({ status: 409 });
-    expect(fetchMock.mock.calls[2]?.[0]).toBe('/fed/v1/studio/grants');
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/v1/studio/grants');
     expect(new Headers(fetchMock.mock.calls[3]?.[1]?.headers).get('Authorization')).toBe('Bearer ws-put-2');
 
     const blob = await apiDownloadWorkspaceFile('th', 'uploads/sample.txt');
     expect(blob.size).toBe(3);
-    expect(fetchMock.mock.calls[5]?.[0]).toBe('https://ws.example.org/fed/v1/threads/th/files/uploads/sample.txt');
+    expect(fetchMock.mock.calls[5]?.[0]).toBe('https://ws.example.org/api/v1/threads/th/files/uploads/sample.txt');
     const dlHeaders = new Headers(fetchMock.mock.calls[5]?.[1]?.headers);
     expect(dlHeaders.get('Accept')).toBe('application/octet-stream');
     expect(dlHeaders.get('Authorization')).toBe('Bearer ws-read-dl');
@@ -224,7 +224,7 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     let seq = 0;
     const fetchMock = vi.fn().mockImplementation(async (input) => {
       const url = String(input);
-      if (url === '/fed/v1/studio/grants') {
+      if (url === '/api/v1/studio/grants') {
         seq += 1;
         return grantResponse(`ws-write-${seq}`, 'https://ws.example.org');
       }
@@ -238,14 +238,14 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     await apiDeleteWorkspaceEntries('th', ['docs/c.md']);
 
     const grantCalls = fetchMock.mock.calls
-      .filter(([url]) => url === '/fed/v1/studio/grants')
+      .filter(([url]) => url === '/api/v1/studio/grants')
       .map(([, init]) => JSON.parse(String(init?.body)));
 
     expect(grantCalls).toEqual([
       {
         service: 'aigis',
         method: 'POST',
-        path: '/fed/v1/threads/th/folders',
+        path: '/api/v1/threads/th/folders',
         query: {},
         threadId: 'th',
         intent: { path: 'docs' },
@@ -253,7 +253,7 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
       {
         service: 'aigis',
         method: 'POST',
-        path: '/fed/v1/threads/th/files-rename',
+        path: '/api/v1/threads/th/files-rename',
         query: {},
         threadId: 'th',
         intent: { from: 'docs/a.md', to: 'docs/b.md' },
@@ -261,14 +261,14 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
       {
         service: 'aigis',
         method: 'DELETE',
-        path: '/fed/v1/threads/th/files/docs/b.md',
+        path: '/api/v1/threads/th/files/docs/b.md',
         query: {},
         threadId: 'th',
       },
       {
         service: 'aigis',
         method: 'DELETE',
-        path: '/fed/v1/threads/th/files',
+        path: '/api/v1/threads/th/files',
         query: {},
         threadId: 'th',
         intent: { paths: ['docs/c.md'] },
@@ -301,17 +301,17 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       service: 'babylon',
       method: 'POST',
-      path: '/fed/v1/blobs',
+      path: '/api/v1/blobs',
       query: { name: 'report.txt', thread_id: 'th' },
       threadId: 'th',
       intent: { media_type: 'text/plain', size_bytes: size, sha256 },
     });
-    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://babylon.example.org/fed/v1/blobs?name=report.txt&thread_id=th');
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://babylon.example.org/api/v1/blobs?name=report.txt&thread_id=th');
     expect((fetchMock.mock.calls[1]?.[1] as RequestInit).credentials).toBe('omit');
     expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBe('Bearer babylon-up-1');
     expect(threadBlob).toMatchObject({
       name: 'report.txt',
-      uri: `/fed/v1/blobs/${sha256}`,
+      uri: `/api/v1/blobs/${sha256}`,
       sha256,
       sizeBytes: size,
     });
@@ -320,13 +320,13 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({
       service: 'babylon',
       method: 'POST',
-      path: '/fed/v1/blobs',
+      path: '/api/v1/blobs',
       query: { name: 'intro.txt' },
       threadId: null,
       intent: { media_type: 'text/plain', size_bytes: size, sha256 },
     });
-    expect(fetchMock.mock.calls[3]?.[0]).toBe('https://babylon.example.org/fed/v1/blobs?name=intro.txt');
-    expect(preThreadBlob.uri).toBe(`/fed/v1/blobs/${sha256}`);
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('https://babylon.example.org/api/v1/blobs?name=intro.txt');
+    expect(preThreadBlob.uri).toBe(`/api/v1/blobs/${sha256}`);
 
     await apiCreatePost('th', { body: 'Here is the file', inReplyTo: null, attachments: [threadBlob] });
     const postPayload = JSON.parse(fetchMock.mock.calls[4]?.[1]?.body as string) as Record<string, unknown>;
@@ -341,12 +341,12 @@ describe('aigis & babylon direct grant HTTP contracts', () => {
     expect(dlGrantBody).toEqual({
       service: 'babylon',
       method: 'GET',
-      path: `/fed/v1/blobs/${sha256}`,
+      path: `/api/v1/blobs/${sha256}`,
       query: {},
       threadId: 'th',
     });
     expect('intent' in dlGrantBody).toBe(false);
-    expect(fetchMock.mock.calls[6]?.[0]).toBe(`https://babylon.example.org/fed/v1/blobs/${sha256}`);
+    expect(fetchMock.mock.calls[6]?.[0]).toBe(`https://babylon.example.org/api/v1/blobs/${sha256}`);
     expect((fetchMock.mock.calls[6]?.[1] as RequestInit).credentials).toBe('omit');
     expect(new Headers(fetchMock.mock.calls[6]?.[1]?.headers).get('Authorization')).toBe('Bearer babylon-dl-1');
   });

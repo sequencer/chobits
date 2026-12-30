@@ -193,13 +193,13 @@ pub(super) fn permits_studio_mutation(
 
 pub(super) fn routes() -> Router<FederationEngine> {
     Router::new()
-        .route("/fed/v1/studio/previews", get(catalog))
-        .route("/fed/v1/threads/{thread}/previews/files", get(files))
-        .route("/fed/v1/studio/previews/{plugin}", put(configure))
-        .route("/fed/v1/threads/{thread}/previews", get(list).post(start))
-        .route("/fed/v1/threads/{thread}/previews/{id}", delete(stop))
+        .route("/api/v1/studio/previews", get(catalog))
+        .route("/api/v1/threads/{thread}/previews/files", get(files))
+        .route("/api/v1/studio/previews/{plugin}", put(configure))
+        .route("/api/v1/threads/{thread}/previews", get(list).post(start))
+        .route("/api/v1/threads/{thread}/previews/{id}", delete(stop))
         .route(
-            "/fed/v1/threads/{thread}/previews/{id}/ticket",
+            "/api/v1/threads/{thread}/previews/{id}/ticket",
             post(ticket),
         )
         .layer(DefaultBodyLimit::max(32768))

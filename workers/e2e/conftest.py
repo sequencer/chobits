@@ -291,10 +291,10 @@ class LiveSite:
                 raise RuntimeError(f"chobits exited early ({self.server_proc.returncode})")
             if not self.proxy_socket.exists():
                 return False
-            with urllib.request.urlopen(f"{self.worker_url}/fed/v1/health", timeout=2) as resp:
+            with urllib.request.urlopen(f"{self.worker_url}/worker/v1/health", timeout=2) as resp:
                 if resp.status != 200:
                     return False
-            health = self.api("GET", "/fed/v1/health")
+            health = self.api("GET", "/api/v1/health")
             return bool(health)
 
         self.wait_for(f"{self.site_id} server startup", _ready, timeout=15.0)
@@ -458,7 +458,7 @@ class LiveSite:
         return dict(
             self.api(
                 "POST",
-                "/fed/v1/studio/grants",
+                "/api/v1/studio/grants",
                 payload,
                 issuer=issuer,
                 subject=subject,
@@ -486,7 +486,7 @@ class LiveSite:
         return dict(
             self.worker_api(
                 "POST",
-                "/fed/v1/agent/grants",
+                "/agent/v1/grants",
                 payload,
                 token=agent_token,
             )
@@ -530,7 +530,7 @@ class LiveSite:
         grant_resp = self.request_studio_grant(
             "babylon",
             "POST",
-            "/fed/v1/blobs",
+            "/api/v1/blobs",
             query={"name": name},
             thread_id=thread_id,
             intent={
@@ -550,7 +550,7 @@ class LiveSite:
         encoded_name = urllib.parse.quote(name, safe="")
         status, raw = self.share_raw_api(
             "POST",
-            f"/fed/v1/blobs?name={encoded_name}",
+            f"/api/v1/blobs?name={encoded_name}",
             body=data,
             token=grant,
             extra_headers={"Content-Type": media_type},
@@ -558,7 +558,7 @@ class LiveSite:
         )
         if not (200 <= status < 300):
             raise RuntimeError(
-                f"POST {origin}/fed/v1/blobs failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}"
+                f"POST {origin}/api/v1/blobs failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}"
             )
         return dict(json.loads(raw.decode("utf-8")))
 
@@ -575,7 +575,7 @@ class LiveSite:
             agent_token,
             "babylon",
             "POST",
-            "/fed/v1/blobs",
+            "/api/v1/blobs",
             query={"name": name},
             intent={
                 "media_type": media_type,
@@ -588,7 +588,7 @@ class LiveSite:
         encoded_name = urllib.parse.quote(name, safe="")
         status, raw = self.share_raw_api(
             "POST",
-            f"/fed/v1/blobs?name={encoded_name}",
+            f"/api/v1/blobs?name={encoded_name}",
             body=data,
             token=grant,
             extra_headers={"Content-Type": media_type},
@@ -596,7 +596,7 @@ class LiveSite:
         )
         if not (200 <= status < 300):
             raise RuntimeError(
-                f"POST {origin}/fed/v1/blobs (agent) failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}"
+                f"POST {origin}/api/v1/blobs (agent) failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}"
             )
         return dict(json.loads(raw.decode("utf-8")))
 
@@ -609,14 +609,14 @@ class LiveSite:
             agent_token,
             "babylon",
             "GET",
-            f"/fed/v1/blobs/{sha256}",
+            f"/api/v1/blobs/{sha256}",
             query={},
         )
         grant = str(grant_resp["grant"])
         origin = str(grant_resp.get("babylonOrigin") or grant_resp.get("origin"))
         return self.share_raw_api(
             "GET",
-            f"/fed/v1/blobs/{sha256}",
+            f"/api/v1/blobs/{sha256}",
             token=grant,
             origin=origin,
         )
@@ -638,7 +638,7 @@ class LiveSite:
             payload["projectId"] = project_id
         if summary_agent is not None:
             payload["summaryAgent"] = summary_agent
-        return dict(self.api("POST", "/fed/v1/threads", payload, issuer=issuer, subject=subject))
+        return dict(self.api("POST", "/api/v1/threads", payload, issuer=issuer, subject=subject))
 
     def get_thread(
         self,
@@ -649,7 +649,7 @@ class LiveSite:
         subject: str = DEFAULT_SUBJECT,
     ) -> dict[str, Any]:
         qs = "?include_folded=true" if include_folded else ""
-        return dict(self.api("GET", f"/fed/v1/threads/{thread_id}{qs}", issuer=issuer, subject=subject))
+        return dict(self.api("GET", f"/api/v1/threads/{thread_id}{qs}", issuer=issuer, subject=subject))
 
     def create_post(
         self,
@@ -669,7 +669,7 @@ class LiveSite:
         return dict(
             self.api(
                 "POST",
-                f"/fed/v1/threads/{thread_id}/posts",
+                f"/api/v1/threads/{thread_id}/posts",
                 payload,
                 issuer=issuer,
                 subject=subject,
@@ -688,7 +688,7 @@ class LiveSite:
         return dict(
             self.api(
                 "POST",
-                f"/fed/v1/threads/{thread_id}/invitations",
+                f"/api/v1/threads/{thread_id}/invitations",
                 {"invitee": invitee, "role": role},
                 issuer=issuer,
                 subject=subject,
@@ -706,7 +706,7 @@ class LiveSite:
         return dict(
             self.api(
                 "POST",
-                f"/fed/v1/invitations/{invitation_id}/decide",
+                f"/api/v1/invitations/{invitation_id}/decide",
                 {"decision": decision},
                 issuer=issuer,
                 subject=subject,
@@ -936,7 +936,7 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         site.wait_for_services_ready()
         mapped = site.api(
             "POST",
-            "/fed/v1/users/map",
+            "/api/v1/users/map",
             {"name": "owner", "displayName": "Owner"},
         )
         site.owner_address = mapped["address"]

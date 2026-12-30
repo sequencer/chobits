@@ -1003,7 +1003,7 @@ impl FederationEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Human HTTP Handlers (`/fed/v1/me/git*`, `/fed/v1/threads/{thread_id}/repositories*`)
+// Human HTTP Handlers (`/api/v1/me/git*`, `/api/v1/threads/{thread_id}/repositories*`)
 // ---------------------------------------------------------------------------
 
 pub(super) async fn test_git_repository(
@@ -1579,7 +1579,7 @@ pub(super) async fn fetch_thread_repository(
 }
 
 // ---------------------------------------------------------------------------
-// Agent HTTP Handlers on Worker TCP (`/fed/v1/agent/git/*`)
+// Agent HTTP Handlers on Worker TCP (`/agent/v1/git/*`)
 // ---------------------------------------------------------------------------
 
 pub(super) async fn agent_list_git_repos(

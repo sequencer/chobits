@@ -13,7 +13,7 @@ import { briefing, hasNewerPosts, recentArtifacts } from './projectKnowledgeData
 
 const projectId = 'proj-axi';
 const file: Attachment = {
-  name: 'review.patch', uri: '/fed/v1/blobs/' + 'a'.repeat(64),
+  name: 'review.patch', uri: '/api/v1/blobs/' + 'a'.repeat(64),
   sha256: 'a'.repeat(64),
   path: 'review.patch', size: '42 B', kind: 'diff', isText: true,
 };
@@ -83,7 +83,7 @@ it('retains distinct files from folded posts, links to the agreement, and search
   const threads = [{ ...thread, items: [source, post] }];
   expect(recentArtifacts({ threads, projectId }).map(({ file }) => file.name)).toEqual(['review.patch', 'changes.txt']);
   await render(<ProjectArtifacts threads={threads} projectId={projectId} />);
-  expect(container.querySelector('a[download]')?.getAttribute('href')).toBe('/fed/v1/blobs/' + 'a'.repeat(64));
+  expect(container.querySelector('a[download]')?.getAttribute('href')).toBe('/api/v1/blobs/' + 'a'.repeat(64));
   expect(container.querySelector('a[href^="https"]')).toBeNull();
   const input = container.querySelector('input')!;
   await act(async () => {

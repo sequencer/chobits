@@ -163,7 +163,7 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     const html = renderBody(md);
     expect(html).toContain('src="https://cdn.example.com/pic.png"');
     expect(html).toContain('referrerPolicy="no-referrer"');
-    expect(html).not.toContain(`/fed/v1/blobs/${sha}`);
+    expect(html).not.toContain(`/api/v1/blobs/${sha}`);
     expect(html).not.toContain('http://cdn.example.com/pic.png"');
     expect(html).not.toContain('src="file://');
     expect(html).not.toContain('src="/home/user');
@@ -186,29 +186,29 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(partialFenceHtml).toContain('data-language="rust"');
   });
 
-  it('blocks direct /fed/v1/blobs/ bypasses, path traversal, and unsafe reference-style images/links', () => {
+  it('blocks direct /api/v1/blobs/ bypasses, path traversal, and unsafe reference-style images/links', () => {
     const sha = 'b'.repeat(64);
     const md = [
-      `DirectSpoofLink: [steal](/fed/v1/blobs/${sha})`,
-      'TraversalLink: [api](/fed/v1/blobs/../../api/secret)',
+      `DirectSpoofLink: [steal](/api/v1/blobs/${sha})`,
+      'TraversalLink: [api](/api/v1/blobs/../../api/secret)',
       'RefSpoofImg: ![SpoofImg][spoofImg]',
       'RefTraversalImg: ![TravImg][travImg]',
       'RefProtoRelLink: [Phish][protoRel]',
       'RefTelLink: [Call][telRef]',
       'RefRetiredBlob: [Old][oldBlob]',
       '',
-      `[spoofImg]: /fed/v1/blobs/${sha}`,
-      '[travImg]: /fed/v1/blobs/../../api/secret',
+      `[spoofImg]: /api/v1/blobs/${sha}`,
+      '[travImg]: /api/v1/blobs/../../api/secret',
       '[protoRel]: //evil.example/phish',
       '[telRef]: tel:+123456789',
       `[oldBlob]: chobits-blob://sha256/${sha}/ok.png`,
     ].join('\n');
 
     const html = renderBody(md);
-    expect(html).not.toContain(`src="/fed/v1/blobs/${sha}`);
-    expect(html).not.toContain(`href="/fed/v1/blobs/${sha}`);
-    expect(html).not.toContain('src="/fed/v1/blobs/../../api/secret');
-    expect(html).not.toContain('href="/fed/v1/blobs/../../api/secret');
+    expect(html).not.toContain(`src="/api/v1/blobs/${sha}`);
+    expect(html).not.toContain(`href="/api/v1/blobs/${sha}`);
+    expect(html).not.toContain('src="/api/v1/blobs/../../api/secret');
+    expect(html).not.toContain('href="/api/v1/blobs/../../api/secret');
     expect(html).not.toContain('href="//evil.example/phish');
     expect(html).not.toContain('href="tel:+123456789');
     expect(html).not.toContain('href="chobits-blob://');

@@ -33,7 +33,7 @@ const TH37_TITLE = 'laptop <-> idc mTLS 隧道的 SPIFFE SVID 轮换间隔验证
 const mkAtt = (path: string, hash: string, size: string, kind: Attachment['kind'] = 'code'): Attachment => {
   const name = path.split('/').pop()!;
   const sha256 = hash.toLowerCase().padEnd(64, '0').slice(0, 64);
-  return { name, uri: `/fed/v1/blobs/${sha256}`, path, size, kind, isText: true, sha256 };
+  return { name, uri: `/api/v1/blobs/${sha256}`, path, size, kind, isText: true, sha256 };
 };
 
 const mkEv = (
@@ -243,7 +243,7 @@ export const INITIAL_THREADS: Thread[] = [
         { mentions: ['alice@laptop'], unreadFor: ['alice@laptop'], unhandledMentionFor: ['alice@laptop'] }),
       mkEvent('ev-42-04', '16:13:02', 'carol@idc', '已更新 @codex-5.3@laptop 触发策略：free -> mention'),
       mkRun('r-103', 'qwen-coder@laptop', 4, '16:12:30', '已运行 28s', '正在对 cache_ctrl.sv 执行周期精确反压扫描', [
-        mkEv('16:12:31', 'blob', 'fetch_remote_blob', 'GET /fed/v1/peer/blobs/8f3a1c9e (SPIFFE mTLS)'),
+        mkEv('16:12:31', 'blob', 'fetch_remote_blob', 'GET /api/v1/peer/blobs/8f3a1c9e (SPIFFE mTLS)'),
         mkEv('16:12:32', 'tool', 'read_file', 'tb/axi_stress_tb.py'),
         mkEv('16:12:35', 'tool', 'bash', 'pytest tb/axi_stress_tb.py --cycles 50000'),
       ], { status: 'running', streamPreview: '正在以 64 拍阻塞从设备随机种子运行 tb/axi_stress_tb.py...' }),
@@ -939,7 +939,7 @@ Studio 中的智能体默认以 **仅提及 (mention)** 策略参与话题，确
 
 ### Blob 拉取超时
 
-- 检查对端站点的 \`/fed/v1/peer/blobs/:digest\` mTLS 连通性。
+- 检查对端站点的 \`/api/v1/peer/blobs/:digest\` mTLS 连通性。
 - 确认 \`blobs/.staging/.part-*\` 无残留孤立锁文件。`),
   ],
   'proj-sec': [
@@ -1108,7 +1108,7 @@ export const REMOTE_JOINED_THREAD_SEED: Thread = {
       attachments: [
         {
           name: 'bench-snapshot.tar.zst',
-          uri: '/fed/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+          uri: '/api/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
           path: 'bench-snapshot.tar.zst',
           size: '2.4 MB',
           kind: 'binary',

@@ -150,7 +150,7 @@ impl FederationEngine {
             )));
         }
         let client = self.http_client_for_pinned_peer(dest).await?;
-        let url = format!("{endpoint}/fed/v1/peer{path}");
+        let url = format!("{endpoint}/peer/v1{path}");
         let req_hash = crate::federation::crypto::canonical_hash(&signed.payload)?;
 
         let resp = client

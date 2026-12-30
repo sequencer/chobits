@@ -108,7 +108,7 @@ from [bootstrap](../src/federation/studio_store.rs#L5892).
 I observed empty views in Chromium. Some records appeared during a live
 session through events or mutation responses.
 
-| View | GET under `/fed/v1` | Missing bootstrap key | Additional evidence |
+| View | GET under `/api/v1` | Missing bootstrap key | Additional evidence |
 |---|---|---|---|
 | Automations | `/cronjobs` | `cronjobs` | Running the job published post 3. Reload kept the post and changed the thread's job count from one to zero. The list helper reads `.cronjobs` from an array. |
 | Secrets | `/me/secrets` | `secrets` | The list helper reads `.secrets` from an array, so a refresh also drops existing entries. |
@@ -220,7 +220,7 @@ approval scenario.
 
 ## HTTP inventory
 
-The paths below share the `/fed/v1` prefix. Status codes are observations from
+The paths below share the `/api/v1` prefix. Status codes are observations from
 the local probes, including selected negative cases. A 200 establishes that
 the server accepted a request. Refer to the findings for response handling,
 persistence and UI behavior. Direct spawn returned 404 with Studio's input,

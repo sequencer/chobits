@@ -881,7 +881,7 @@ pub struct InputSnapshot {
     pub session_recovery_count: u32,
 }
 
-/// Worker turn claim request (`POST /fed/v1/worker/claim`, all 6 fields required).
+/// Worker turn claim request (`POST /worker/v1/claim`, all 6 fields required).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimTurnRequest {
     pub worker_id: String,
@@ -1233,7 +1233,7 @@ pub struct HarnessModelSpec {
     pub default_reasoning_effort: Option<String>,
 }
 
-/// Worker catalog entry returned by `GET /fed/v1/agent/workers` (`server-spec.md` §5.2, `worker-spec.md` §4.5).
+/// Worker catalog entry returned by `GET /agent/v1/workers` (`server-spec.md` §5.2, `worker-spec.md` §4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerCatalogEntry {

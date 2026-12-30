@@ -3,7 +3,7 @@ use crate::types::SiteFeatures;
 use anyhow::{Context, Result};
 use chobits_config::{
     AigisServiceConfig, AuthGatewayConfig, BabylonServiceConfig, InternalMtlsConfig,
-    McpServerConfig, deserialize_nullable,
+    McpServerConfig, StudioStaticConfig, deserialize_nullable,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -58,6 +58,11 @@ pub(crate) struct SiteOptions {
         deserialize_with = "deserialize_nullable"
     )]
     pub(crate) auth_gateway: Option<Option<AuthGatewayConfig>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable"
+    )]
+    pub(crate) studio_static: Option<Option<StudioStaticConfig>>,
     #[serde(skip_serializing_if = "SiteHttpOptions::is_empty")]
     pub(crate) http: SiteHttpOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,6 +104,7 @@ impl SiteOptions {
             && self.description.is_none()
             && self.features.is_none()
             && self.auth_gateway.is_none()
+            && self.studio_static.is_none()
             && self.http.is_empty()
             && self.database_url.is_none()
             && self.state_dir.is_none()
@@ -520,6 +526,19 @@ impl Settings {
             env.text("CHOBITS_AUTH_GATEWAY_LISTEN"),
             trusted_ips,
             disabled.unwrap_or(false),
+        )?;
+        let mut studio_static_disabled = None;
+        env.flag("CHOBITS_NO_STUDIO_STATIC", &mut studio_static_disabled)?;
+        let mut studio_static_allow_non_loopback = None;
+        env.flag(
+            "CHOBITS_STUDIO_STATIC_ALLOW_NON_LOOPBACK",
+            &mut studio_static_allow_non_loopback,
+        )?;
+        self.apply_studio_static(
+            env.text("CHOBITS_STUDIO_STATIC_SOCKET"),
+            env.text("CHOBITS_STUDIO_STATIC_LISTEN"),
+            studio_static_allow_non_loopback,
+            studio_static_disabled.unwrap_or(false),
         )?;
         env.path("CHOBITS_ADMIN_SOCKET", &mut self.site.http.admin_socket);
         env.flag(

@@ -287,7 +287,7 @@ async function requestJson<T>(path: string, init?: RequestInit, transform?: (val
   // contain unsent drafts and must also stay out of the diagnostics recorder.
   // Launch inputs, single-use tickets, and service grants must stay out of Studio diagnostics.
   const captureId =
-    path === '/fed/v1/studio/grants' || path.startsWith('/fed/v1/studio/predict/') || path.includes('/previews')
+    path === '/api/v1/studio/grants' || path.startsWith('/api/v1/studio/predict/') || path.includes('/previews')
       ? -1
       : recordHttpStart({
           method: init?.method ?? 'GET',
@@ -380,7 +380,7 @@ const SSE_EVENTS = [
 
 // Bootstrap, Readiness, SSE & Preferences
 export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> => {
-  const bootstrap = normalizeStudioBootstrap(await get<unknown>('/fed/v1/studio/bootstrap'));
+  const bootstrap = normalizeStudioBootstrap(await get<unknown>('/api/v1/studio/bootstrap'));
   setStudioServiceOrigins({
     aigisOrigin: bootstrap.aigisOrigin,
     babylonOrigin: bootstrap.babylonOrigin,
@@ -391,7 +391,7 @@ export const fetchStudioBootstrap = async (): Promise<StudioBootstrapResponse> =
 export async function fetchSiteReadiness(signal?: AbortSignal): Promise<SiteReadinessResponse | null> {
   if (typeof fetch !== 'function') return null;
   try {
-    const res = await fetch('/fed/v1/ready', {
+    const res = await fetch('/api/v1/ready', {
       method: 'GET',
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
@@ -407,7 +407,7 @@ export async function fetchSiteReadiness(signal?: AbortSignal): Promise<SiteRead
 
 export async function apiGetProjectActivity(projectId: string | null, signal: AbortSignal) {
   const query = projectId === null ? '' : `?projectId=${enc(projectId)}`;
-  const data = await get<Record<string, unknown[]>>(`/fed/v1/studio/project-activity${query}`, { signal });
+  const data = await get<Record<string, unknown[]>>(`/api/v1/studio/project-activity${query}`, { signal });
   return new Map(Object.entries(data).map(([id, items]) => [id, normalizeThread({ items }).items]));
 }
 
@@ -436,7 +436,7 @@ export function openStudioEventStream(
   };
 
   function connect() {
-    const es = new EventSource('/fed/v1/studio/events' + (cursor ? '?after=' + enc(cursor) : ''));
+    const es = new EventSource('/api/v1/studio/events' + (cursor ? '?after=' + enc(cursor) : ''));
     current = es;
     es.onmessage = (e) => emit('message', e);
     for (const name of SSE_EVENTS) {
@@ -464,7 +464,7 @@ export function openStudioEventStream(
 }
 
 export const apiUpdatePreferences = (p: Partial<UserPreferences>) =>
-  patch<UserPreferences>('/fed/v1/me/preferences', p);
+  patch<UserPreferences>('/api/v1/me/preferences', p);
 
 // Projects & Members
 export const apiCreateProject = async (input: {
@@ -473,7 +473,7 @@ export const apiCreateProject = async (input: {
   icon?: ProjectIconKey;
   color?: ProjectColorKey | null;
   initialMembers?: { address: string; permission: ProjectPermission }[];
-}) => normalizeCreateProjectResponse(await post<unknown>('/fed/v1/projects', input));
+}) => normalizeCreateProjectResponse(await post<unknown>('/api/v1/projects', input));
 
 export const apiUpdateProject = (
   projectId: string,
@@ -484,44 +484,44 @@ export const apiUpdateProject = (
     icon: ProjectIconKey | null;
     color: ProjectColorKey | null;
   }>,
-) => patch<Project>(`/fed/v1/projects/${enc(projectId)}`, p);
+) => patch<Project>(`/api/v1/projects/${enc(projectId)}`, p);
 
 export const apiDeleteProject = (projectId: string) =>
-  del<void>(`/fed/v1/projects/${enc(projectId)}`);
+  del<void>(`/api/v1/projects/${enc(projectId)}`);
 
 type ProjectMemberResult = { projectId: string; address: string; permission: ProjectPermission };
 
 export const apiAddProjectMember = (
   projectId: string,
   input: { address: string; permission: ProjectPermission },
-) => post<ProjectMemberResult>(`/fed/v1/projects/${enc(projectId)}/members`, input);
+) => post<ProjectMemberResult>(`/api/v1/projects/${enc(projectId)}/members`, input);
 
 export const apiUpdateProjectMember = (
   projectId: string,
   addr: string,
   input: { permission: ProjectPermission },
-) => patch<ProjectMemberResult>(`/fed/v1/projects/${enc(projectId)}/members/${enc(addr)}`, input);
+) => patch<ProjectMemberResult>(`/api/v1/projects/${enc(projectId)}/members/${enc(addr)}`, input);
 
 export const apiRemoveProjectMember = (projectId: string, addr: string) =>
-  del<void>(`/fed/v1/projects/${enc(projectId)}/members/${enc(addr)}`);
+  del<void>(`/api/v1/projects/${enc(projectId)}/members/${enc(addr)}`);
 
 export const apiUpdateThreadPlan = (projectId: string, threadId: string, plan: ThreadPlan) =>
-  put<ThreadPlan>(`/fed/v1/projects/${enc(projectId)}/threads/${enc(threadId)}/plan`, plan);
+  put<ThreadPlan>(`/api/v1/projects/${enc(projectId)}/threads/${enc(threadId)}/plan`, plan);
 
 // Project Wiki
 export const apiCreateWikiPage = (
   projectId: string,
   input: { slug?: string; group: string; title: string; body: string },
-) => post<ProjectWikiPage>(`/fed/v1/projects/${enc(projectId)}/wiki`, input);
+) => post<ProjectWikiPage>(`/api/v1/projects/${enc(projectId)}/wiki`, input);
 
 export const apiUpsertWikiPage = (
   projectId: string,
   slug: string,
   input: { group: string; title: string; body: string },
-) => put<ProjectWikiPage>(`/fed/v1/projects/${enc(projectId)}/wiki/${enc(slug)}`, input);
+) => put<ProjectWikiPage>(`/api/v1/projects/${enc(projectId)}/wiki/${enc(slug)}`, input);
 
 export const apiDeleteWikiPage = (projectId: string, slug: string) =>
-  del<void>(`/fed/v1/projects/${enc(projectId)}/wiki/${enc(slug)}`);
+  del<void>(`/api/v1/projects/${enc(projectId)}/wiki/${enc(slug)}`);
 
 // Threads, Posts, Agents & Runs
 export const apiCreateThread = async (input: {
@@ -547,13 +547,13 @@ export const apiCreateThread = async (input: {
     ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
   };
   return normalizeCreateThreadResponse(
-    await post<unknown>('/fed/v1/threads', body, withIdempotencyKey(input.idempotencyKey)),
+    await post<unknown>('/api/v1/threads', body, withIdempotencyKey(input.idempotencyKey)),
   );
 };
 
 export const apiGetThread = async (threadId: string, options?: { includeFolded?: boolean }): Promise<Thread> => {
   const qs = options?.includeFolded ? '?include_folded=true' : '';
-  return normalizeThread(await get<unknown>(`/fed/v1/threads/${enc(threadId)}${qs}`));
+  return normalizeThread(await get<unknown>(`/api/v1/threads/${enc(threadId)}${qs}`));
 };
 
 export const apiUpdateThread = async (
@@ -561,12 +561,12 @@ export const apiUpdateThread = async (
   p: Partial<Pick<Thread, 'status' | 'projectId' | 'title'>>,
 ): Promise<Thread> =>
   // The server treats null as an omitted field. An empty project ID clears the assignment.
-  normalizeThread(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}`, p.projectId === null ? { ...p, projectId: '' } : p));
+  normalizeThread(await patch<unknown>(`/api/v1/threads/${enc(threadId)}`, p.projectId === null ? { ...p, projectId: '' } : p));
 
 export const apiPinThread = (threadId: string): Promise<{ pinned: boolean }> =>
-  put<{ pinned: boolean }>(`/fed/v1/threads/${enc(threadId)}/pin`);
+  put<{ pinned: boolean }>(`/api/v1/threads/${enc(threadId)}/pin`);
 export const apiUnpinThread = (threadId: string): Promise<{ pinned: boolean }> =>
-  del<{ pinned: boolean }>(`/fed/v1/threads/${enc(threadId)}/pin`);
+  del<{ pinned: boolean }>(`/api/v1/threads/${enc(threadId)}/pin`);
 
 export const apiListThreadPosts = async (
   threadId: string,
@@ -578,7 +578,7 @@ export const apiListThreadPosts = async (
   if (typeof options?.limit === 'number') params.set('limit', String(options.limit));
   if (options?.includeFolded) params.set('include_folded', 'true');
   const qs = params.toString();
-  return normalizeListPostsResponse(await get<unknown>(`/fed/v1/threads/${enc(threadId)}/posts${qs ? `?${qs}` : ''}`));
+  return normalizeListPostsResponse(await get<unknown>(`/api/v1/threads/${enc(threadId)}/posts${qs ? `?${qs}` : ''}`));
 };
 
 export const apiGetThreadPost = async (
@@ -592,7 +592,7 @@ export const apiGetThreadPost = async (
   if (options?.includeFolded) params.set('include_folded', 'true');
   const qs = params.toString();
   const raw = await get<{ post?: unknown; chain?: unknown[]; replies?: unknown[] }>(
-    `/fed/v1/threads/${enc(threadId)}/posts/${seq}${qs ? `?${qs}` : ''}`,
+    `/api/v1/threads/${enc(threadId)}/posts/${seq}${qs ? `?${qs}` : ''}`,
   );
   return {
     post: normalizePostFromWire(raw.post),
@@ -623,7 +623,7 @@ export const apiCreatePost = async (
     ...(input.secretLeaseIds?.length ? { secretLeaseIds: input.secretLeaseIds } : {}),
   };
   return normalizeCreatePostResponse(
-    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/posts`, payload, withIdempotencyKey(input.idempotencyKey)),
+    await post<unknown>(`/api/v1/threads/${enc(threadId)}/posts`, payload, withIdempotencyKey(input.idempotencyKey)),
   );
 };
 
@@ -650,7 +650,7 @@ export const apiEditPost = async (
   };
   return normalizeEditPostResponse(
     await patch<unknown>(
-      `/fed/v1/threads/${enc(threadId)}/posts/${seq}`,
+      `/api/v1/threads/${enc(threadId)}/posts/${seq}`,
       payload,
       withIdempotencyKey(input.idempotencyKey),
     ),
@@ -658,16 +658,16 @@ export const apiEditPost = async (
 };
 
 export const apiSetThreadSummaryAgent = async (threadId: string, agentAddress: string | null): Promise<SummaryMutationResult> =>
-  normalizeSummaryMutationResult(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary-agent`, { summaryAgent: agentAddress }));
+  normalizeSummaryMutationResult(await put<unknown>(`/api/v1/threads/${enc(threadId)}/summary-agent`, { summaryAgent: agentAddress }));
 
 export const apiRefreshThreadSummary = async (threadId: string): Promise<SummaryMutationResult> =>
-  normalizeSummaryMutationResult(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/summary/refresh`));
+  normalizeSummaryMutationResult(await post<unknown>(`/api/v1/threads/${enc(threadId)}/summary/refresh`));
 
 export const apiUpdateThreadSummary = async (threadId: string, summary: string): Promise<SummaryMutationResult> =>
-  normalizeSummaryMutationResult(await put<unknown>(`/fed/v1/threads/${enc(threadId)}/summary`, { summary }));
+  normalizeSummaryMutationResult(await put<unknown>(`/api/v1/threads/${enc(threadId)}/summary`, { summary }));
 
 export const apiListFuseDrafts = async (threadId: string): Promise<ThreadFuseDraft[]> => {
-  const raw = await get<unknown[]>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts`);
+  const raw = await get<unknown[]>(`/api/v1/threads/${enc(threadId)}/fuse-drafts`);
   return Array.isArray(raw) ? raw.map(normalizeFuseDraft) : [];
 };
 
@@ -675,21 +675,21 @@ export const apiCreateFuseDraft = async (
   threadId: string,
   input: { sourceSeqs: number[]; agentAddress?: string | null; draftMarkdown?: string; instruction?: string },
 ): Promise<ThreadFuseDraft> =>
-  normalizeFuseDraft(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts`, input));
+  normalizeFuseDraft(await post<unknown>(`/api/v1/threads/${enc(threadId)}/fuse-drafts`, input));
 
 export const apiUpdateFuseDraft = async (
   threadId: string,
   draftId: string,
   input: { draftMarkdown?: string; comments?: FuseReviewComment[]; expectedVersion: number },
 ): Promise<ThreadFuseDraft> =>
-  normalizeFuseDraft(await patch<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`, input));
+  normalizeFuseDraft(await patch<unknown>(`/api/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`, input));
 
 export const apiReviseFuseDraft = async (
   threadId: string,
   draftId: string,
   input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null; expectedVersion: number },
 ): Promise<ThreadFuseDraft> =>
-  normalizeFuseDraft(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/revise`, input));
+  normalizeFuseDraft(await post<unknown>(`/api/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/revise`, input));
 
 export const apiCommitFuseDraft = async (
   threadId: string,
@@ -698,7 +698,7 @@ export const apiCommitFuseDraft = async (
 ): Promise<FuseCommitResult> =>
   normalizeFuseCommitResult(
     await post<unknown>(
-      `/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`,
+      `/api/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`,
       {
         ...(input.draftMarkdown !== undefined ? { draftMarkdown: input.draftMarkdown } : {}),
         expectedVersion: input.expectedVersion,
@@ -708,30 +708,30 @@ export const apiCommitFuseDraft = async (
   );
 
 export const apiDiscardFuseDraft = async (threadId: string, draftId: string): Promise<ThreadFuseDraft> =>
-  normalizeFuseDraft(await post<unknown>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/discard`));
+  normalizeFuseDraft(await post<unknown>(`/api/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/discard`));
 
 export const apiUpsertThreadParticipant = async (
   threadId: string,
   addr: string,
   input: { subscribed: boolean } | { triggerPolicy: AgentTriggerPolicy } | { role: ThreadRole },
 ): Promise<void> => {
-  await put(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`, input);
+  await put(`/api/v1/threads/${enc(threadId)}/participants/${enc(addr)}`, input);
 };
 
 export const apiRemoveThreadParticipant = async (threadId: string, addr: string): Promise<void> => {
-  await del(`/fed/v1/threads/${enc(threadId)}/participants/${enc(addr)}`);
+  await del(`/api/v1/threads/${enc(threadId)}/participants/${enc(addr)}`);
 };
 
 // Thread Invitations
 export const apiListThreadInvitations = async (threadId: string): Promise<{ invitations: ThreadInvitation[] }> =>
-  normalizeListInvitationsResponse(await get<unknown>(`/fed/v1/threads/${enc(threadId)}/invitations`));
+  normalizeListInvitationsResponse(await get<unknown>(`/api/v1/threads/${enc(threadId)}/invitations`));
 
 export const apiCreateThreadInvitation = async (
   threadId: string,
   input: { inviteeAddress: string; role: ThreadRole; confirmFullHistoryDisclosure: boolean },
 ): Promise<{ invitation: ThreadInvitation; thread?: Thread }> =>
   normalizeInvitationEnvelope(
-    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/invitations`, {
+    await post<unknown>(`/api/v1/threads/${enc(threadId)}/invitations`, {
       invitee: input.inviteeAddress,
       role: input.role,
       discloseHistoryConfirmed: input.confirmFullHistoryDisclosure,
@@ -744,28 +744,28 @@ export const apiDecideThreadInvitation = async (
   decision: 'accept' | 'decline',
 ): Promise<{ invitation: ThreadInvitation; thread?: Thread }> =>
   normalizeInvitationEnvelope(
-    await post<unknown>(`/fed/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}/decide`, { decision }),
+    await post<unknown>(`/api/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}/decide`, { decision }),
   );
 
 export const apiWithdrawThreadInvitation = (threadId: string, invitationId: string) =>
-  del<void>(`/fed/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}`);
+  del<void>(`/api/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}`);
 
-export const apiListWorkerResources = () => get<WorkerResource[]>('/fed/v1/studio/workers');
+export const apiListWorkerResources = () => get<WorkerResource[]>('/api/v1/studio/workers');
 export const apiSpawnStudioAgent = (input: SpawnAgentInput) => {
   const { originThreadId, ...settings } = input;
-  return post<Identity>('/fed/v1/studio/agents', { ...settings, threadId: originThreadId });
+  return post<Identity>('/api/v1/studio/agents', { ...settings, threadId: originThreadId });
 };
 export const apiUpdateStudioAgent = (addr: string, input: UpdateAgentInput) => {
   const { workerAddress: _w, ...rest } = input as UpdateAgentInput & { workerAddress?: string };
-  return patch<Identity>(`/fed/v1/studio/agents/${enc(addr)}`, rest);
+  return patch<Identity>(`/api/v1/studio/agents/${enc(addr)}`, rest);
 };
 export const apiArchiveStudioAgent = (addr: string) =>
-  post<Identity>(`/fed/v1/studio/agents/${enc(addr)}/archive`);
+  post<Identity>(`/api/v1/studio/agents/${enc(addr)}/archive`);
 export const apiUnarchiveStudioAgent = (addr: string) =>
-  post<Identity>(`/fed/v1/studio/agents/${enc(addr)}/unarchive`);
+  post<Identity>(`/api/v1/studio/agents/${enc(addr)}/unarchive`);
 export const apiDeleteStudioAgent = (addr: string) =>
-  del<{ deleted?: boolean; address?: string }>(`/fed/v1/studio/agents/${enc(addr)}`);
-export const apiListApprovalHistory = () => get<ApprovalHistoryItem[]>('/fed/v1/me/approval-history');
+  del<{ deleted?: boolean; address?: string }>(`/api/v1/studio/agents/${enc(addr)}`);
+export const apiListApprovalHistory = () => get<ApprovalHistoryItem[]>('/api/v1/me/approval-history');
 
 export interface TurnFrameEntry {
   frame_seq: number;
@@ -790,7 +790,7 @@ export function apiGetTurnFrames(
     params.set('after_seq', String(options.afterSeq));
   }
   const qs = params.toString();
-  return get<TurnFramesResponse>(`/fed/v1/turns/${enc(turnId)}/frames${qs ? `?${qs}` : ''}`, {
+  return get<TurnFramesResponse>(`/api/v1/turns/${enc(turnId)}/frames${qs ? `?${qs}` : ''}`, {
     signal: options?.signal,
   });
 }
@@ -801,14 +801,14 @@ export const apiSteerStudioRun = (
   reason: string,
   { postSeq }: { postSeq: number },
 ) =>
-  post<unknown>(`/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/steer`, {
+  post<unknown>(`/api/v1/threads/${enc(threadId)}/runs/${enc(runId)}/steer`, {
     postSeq,
     ...(reason ? { reason } : {}),
   });
 
 export const apiCancelStudioRun = (threadId: string, runId: string, reason?: string) =>
   post<unknown>(
-    `/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/cancel`,
+    `/api/v1/threads/${enc(threadId)}/runs/${enc(runId)}/cancel`,
     reason !== undefined ? { reason } : {},
   );
 
@@ -819,39 +819,39 @@ export const apiReconcileStudioRun = (
   summary?: string,
 ) =>
   post<unknown>(
-    `/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/reconcile`,
+    `/api/v1/threads/${enc(threadId)}/runs/${enc(runId)}/reconcile`,
     summary !== undefined ? { outcome, summary } : { outcome },
   );
 
 // Inbox, Mentions & Personal Sidebar
 export const apiMarkThreadRead = (threadId: string, upToSeq?: number) =>
-  post<void>(`/fed/v1/threads/${enc(threadId)}/read`, typeof upToSeq === 'number' ? { up_to_seq: upToSeq } : {});
+  post<void>(`/api/v1/threads/${enc(threadId)}/read`, typeof upToSeq === 'number' ? { up_to_seq: upToSeq } : {});
 
 export const apiMarkAllRead = (watermarks?: Record<string, number>) =>
-  post<void>('/fed/v1/inbox/read-all', watermarks ? { watermarks } : {});
+  post<void>('/api/v1/inbox/read-all', watermarks ? { watermarks } : {});
 
 export const apiMarkMentionHandled = (threadId: string, seq: number) =>
-  post<void>(`/fed/v1/threads/${enc(threadId)}/posts/${seq}/mention-handled`);
+  post<void>(`/api/v1/threads/${enc(threadId)}/posts/${seq}/mention-handled`);
 
 export const apiHandleAllMentions = (watermarks?: Record<string, number>) =>
-  post<void>('/fed/v1/inbox/mentions/handle-all', watermarks ? { watermarks } : {});
+  post<void>('/api/v1/inbox/mentions/handle-all', watermarks ? { watermarks } : {});
 
-export const apiPinUserThread = (threadId: string) => put<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`);
-export const apiUnpinUserThread = (threadId: string) => del<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`);
+export const apiPinUserThread = (threadId: string) => put<void>(`/api/v1/me/pinned-threads/${enc(threadId)}`);
+export const apiUnpinUserThread = (threadId: string) => del<void>(`/api/v1/me/pinned-threads/${enc(threadId)}`);
 
 type ThreadDraftInput = Omit<NewThreadDraft, 'id' | 'updatedAt'>;
 
 export const apiCreateThreadDraft = (input: ThreadDraftInput) =>
-  post<NewThreadDraft>('/fed/v1/me/thread-drafts', input);
+  post<NewThreadDraft>('/api/v1/me/thread-drafts', input);
 
 export const apiUpdateThreadDraft = (draftId: string, input: ThreadDraftInput) =>
-  put<NewThreadDraft>(`/fed/v1/me/thread-drafts/${enc(draftId)}`, input);
+  put<NewThreadDraft>(`/api/v1/me/thread-drafts/${enc(draftId)}`, input);
 
-export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/fed/v1/me/thread-drafts/${enc(draftId)}`);
+export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/api/v1/me/thread-drafts/${enc(draftId)}`);
 
 // Execution Gate Policy & Holds
 export const apiListGateHolds = () =>
-  get<unknown[]>('/fed/v1/gate/holds').then((holds) => holds.map(normalizeExecutionHold));
+  get<unknown[]>('/api/v1/gate/holds').then((holds) => holds.map(normalizeExecutionHold));
 
 export interface HoldHashBinding {
   hold_id: string;
@@ -892,22 +892,22 @@ export interface HoldDecisionRequest {
 }
 
 export const apiDecideExecutionHold = async (holdId: string, req: HoldDecisionRequest) => {
-  const res = await post<{ hold?: unknown; thread?: Thread }>(`/fed/v1/gate/holds/${enc(holdId)}/decision`, req);
+  const res = await post<{ hold?: unknown; thread?: Thread }>(`/api/v1/gate/holds/${enc(holdId)}/decision`, req);
   return { ...res, hold: res.hold ? normalizeExecutionHold(res.hold) : undefined };
 };
 
 // Resource Shares & Workspace Files
 export const apiCreateResourceShare = (input: { resourceAddress: string; granteeAddress: string }) =>
-  post<ResourceShare>('/fed/v1/resources/shares', input);
+  post<ResourceShare>('/api/v1/resources/shares', input);
 
 export const apiDeleteResourceShare = (shareId: string) =>
-  del<void>(`/fed/v1/resources/shares/${enc(shareId)}`);
+  del<void>(`/api/v1/resources/shares/${enc(shareId)}`);
 
 export const apiSetResourceSharePolicy = (input: {
   resourceAddress: string;
   granteeAddress: string;
   policy: ResourceSharePolicy;
-}) => put<ResourceShare>('/fed/v1/resources/shares/policy', input);
+}) => put<ResourceShare>('/api/v1/resources/shares/policy', input);
 
 export interface WorkspaceUploadResult {
   path: string;
@@ -1056,7 +1056,7 @@ async function parseApiErrorResponse(
 }
 
 /**
- * Request a short-lived direct service grant from core (`POST /fed/v1/studio/grants`).
+ * Request a short-lived direct service grant from core (`POST /api/v1/studio/grants`).
  * Grant tokens are kept strictly in memory and excluded from URLs, storage, logs, and DevTools.
  */
 export async function requestStudioGrant(req: StudioGrantRequest): Promise<StudioGrantResponse> {
@@ -1074,7 +1074,7 @@ export async function requestStudioGrant(req: StudioGrantRequest): Promise<Studi
     threadId: req.threadId,
     ...(req.intent !== undefined ? { intent: req.intent } : {}),
   };
-  const res = await fetch('/fed/v1/studio/grants', {
+  const res = await fetch('/api/v1/studio/grants', {
     method: 'POST',
     credentials: 'same-origin',
     headers: {
@@ -1141,7 +1141,7 @@ export async function getWorkspaceReadGrant(threadId: string, forceRefresh = fal
     const granted = await requestStudioGrant({
       service: 'aigis',
       method: 'GET',
-      path: `/fed/v1/threads/${enc(threadId)}/files*`,
+      path: `/api/v1/threads/${enc(threadId)}/files*`,
       query: {},
       threadId,
     });
@@ -1268,7 +1268,7 @@ async function requestWorkspaceWriteJson<T>(
 export const apiListWorkspaceFiles = async (
   threadId: string,
 ): Promise<{ files: WorkspaceFile[]; folders?: string[] }> => {
-  const path = `/fed/v1/threads/${enc(threadId)}/files`;
+  const path = `/api/v1/threads/${enc(threadId)}/files`;
   const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/json');
   if (!res.ok) {
     const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
@@ -1285,7 +1285,7 @@ export const apiListWorkspaceFiles = async (
 };
 
 export const apiGetWorkspaceFile = async (threadId: string, filePath: string): Promise<WorkspaceFile> => {
-  const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(filePath)}`;
+  const path = `/api/v1/threads/${enc(threadId)}/files/${encodePathSegments(filePath)}`;
   const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/json');
   if (!res.ok) {
     const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
@@ -1302,7 +1302,7 @@ export const apiGetWorkspaceFile = async (threadId: string, filePath: string): P
 };
 
 /**
- * Create-only raw workspace file upload (`PUT /fed/v1/threads/{id}/files/{*path}` with
+ * Create-only raw workspace file upload (`PUT /api/v1/threads/{id}/files/{*path}` with
  * `application/octet-stream`, `If-None-Match: *`, and a single-use core grant).
  * Never sends `If-Match` or `Idempotency-Key`, and never caches or reuses write grants.
  */
@@ -1314,7 +1314,7 @@ export async function apiUploadWorkspaceFile(
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
   const bytes = await blobToBytes(file);
   const sha256 = await sha256Hex(bytes);
-  const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
+  const path = `/api/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
   const granted = await requestStudioGrant({
     service: 'aigis',
     method: 'PUT',
@@ -1384,10 +1384,10 @@ export async function apiUploadWorkspaceFile(
 }
 
 /**
- * Raw workspace file download (`GET /fed/v1/threads/{id}/files/{*path}` with `Accept: application/octet-stream`).
+ * Raw workspace file download (`GET /api/v1/threads/{id}/files/{*path}` with `Accept: application/octet-stream`).
  */
 export async function apiDownloadWorkspaceFile(threadId: string, relPath: string): Promise<Blob> {
-  const path = `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
+  const path = `/api/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`;
   const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/octet-stream');
   if (!res.ok) {
     const apiErr = await parseApiErrorResponse(res, `Download failed (HTTP ${res.status})`, {
@@ -1405,7 +1405,7 @@ export const apiCreateWorkspaceFolder = (threadId: string, folderPath: string) =
   requestWorkspaceWriteJson<{ path: string }>(
     'POST',
     threadId,
-    `/fed/v1/threads/${enc(threadId)}/folders`,
+    `/api/v1/threads/${enc(threadId)}/folders`,
     { path: folderPath },
     { path: folderPath },
   );
@@ -1414,7 +1414,7 @@ export const apiRenameWorkspaceEntry = (threadId: string, fromPath: string, toPa
   requestWorkspaceWriteJson<{ ok: boolean }>(
     'POST',
     threadId,
-    `/fed/v1/threads/${enc(threadId)}/files-rename`,
+    `/api/v1/threads/${enc(threadId)}/files-rename`,
     { from: fromPath, to: toPath },
     { from: fromPath, to: toPath },
   );
@@ -1423,20 +1423,20 @@ export const apiDeleteWorkspaceFile = (threadId: string, relPath: string) =>
   requestWorkspaceWriteJson<void>(
     'DELETE',
     threadId,
-    `/fed/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`,
+    `/api/v1/threads/${enc(threadId)}/files/${encodePathSegments(relPath)}`,
   );
 
 export const apiDeleteWorkspaceEntries = (threadId: string, paths: string[]) =>
   requestWorkspaceWriteJson<void>(
     'DELETE',
     threadId,
-    `/fed/v1/threads/${enc(threadId)}/files`,
+    `/api/v1/threads/${enc(threadId)}/files`,
     { paths },
     { paths },
   );
 
 export const apiGetWorkspaceGitStatus = async (threadId: string): Promise<WorkspaceGitRepo> => {
-  const path = `/fed/v1/threads/${enc(threadId)}/git/status`;
+  const path = `/api/v1/threads/${enc(threadId)}/git/status`;
   const { res, captureId } = await fetchWorkspaceReadDirect(threadId, path, 'application/json');
   if (!res.ok) {
     const apiErr = await parseApiErrorResponse(res, undefined, { notifyAuthOn401: false });
@@ -1450,7 +1450,7 @@ export const apiGetWorkspaceGitStatus = async (threadId: string): Promise<Worksp
 };
 
 export const mapHumanUser = (req: { local_name: string; display_name: string }) =>
-  post<{ user_id: string; address: string }>('/fed/v1/users/map', {
+  post<{ user_id: string; address: string }>('/api/v1/users/map', {
     issuer: '',
     subject: '',
     local_name: req.local_name,
@@ -1487,41 +1487,41 @@ export interface SubmitWorkerLoginInput {
   confirm?: boolean;
 }
 
-export const fetchWorkerAccounts = () => get<WorkerAccountSlot[]>('/fed/v1/studio/worker-accounts');
+export const fetchWorkerAccounts = () => get<WorkerAccountSlot[]>('/api/v1/studio/worker-accounts');
 export const updateWorkerAccountSlot = (slotId: string, p: UpdateWorkerAccountSlotPatch) =>
-  patch<WorkerAccountSlot>(`/fed/v1/studio/worker-accounts/${enc(slotId)}`, p);
+  patch<WorkerAccountSlot>(`/api/v1/studio/worker-accounts/${enc(slotId)}`, p);
 export const logoutWorkerAccountSlot = (slotId: string) =>
-  post<WorkerAccountSlot>(`/fed/v1/studio/worker-accounts/${enc(slotId)}/logout`);
+  post<WorkerAccountSlot>(`/api/v1/studio/worker-accounts/${enc(slotId)}/logout`);
 export const probeWorkerAccountSlot = (slotId: string) =>
-  post<{ ok: boolean; slotId: string }>(`/fed/v1/studio/worker-accounts/${enc(slotId)}/probe`);
+  post<{ ok: boolean; slotId: string }>(`/api/v1/studio/worker-accounts/${enc(slotId)}/probe`);
 export const requestBorrowWorkerAccountSlot = (slotId: string, reason?: string) =>
   post<BorrowWorkerAccountResponse>(
-    `/fed/v1/studio/worker-accounts/${enc(slotId)}/borrow`,
+    `/api/v1/studio/worker-accounts/${enc(slotId)}/borrow`,
     reason !== undefined ? { reason } : {},
   );
 export const startWorkerLoginSession = (input: StartWorkerLoginSessionInput) =>
-  post<WorkerLoginSession>('/fed/v1/studio/worker-accounts/login-sessions', input);
+  post<WorkerLoginSession>('/api/v1/studio/worker-accounts/login-sessions', input);
 export const getWorkerLoginSession = (loginId: string) =>
-  get<WorkerLoginSession>(`/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}`);
+  get<WorkerLoginSession>(`/api/v1/studio/worker-accounts/login-sessions/${enc(loginId)}`);
 export const submitWorkerLoginSession = (loginId: string, input: SubmitWorkerLoginInput) =>
-  post<WorkerLoginSession>(`/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/submit`, input);
+  post<WorkerLoginSession>(`/api/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/submit`, input);
 export const cancelWorkerLoginSession = (loginId: string) =>
-  post<WorkerLoginSession>(`/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/cancel`);
+  post<WorkerLoginSession>(`/api/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/cancel`);
 
-export const fetchStudioTeams = () => get<StudioTeam[]>('/fed/v1/studio/teams');
+export const fetchStudioTeams = () => get<StudioTeam[]>('/api/v1/studio/teams');
 export const createStudioTeam = (input: { name: string; description?: string; memberAddresses?: string[] }) =>
-  post<StudioTeam>('/fed/v1/studio/teams', input);
+  post<StudioTeam>('/api/v1/studio/teams', input);
 export const updateStudioTeam = (teamId: string, p: { name?: string; description?: string }) =>
-  patch<StudioTeam>(`/fed/v1/studio/teams/${enc(teamId)}`, p);
+  patch<StudioTeam>(`/api/v1/studio/teams/${enc(teamId)}`, p);
 export const deleteStudioTeam = (teamId: string) =>
-  del<{ deleted: true }>(`/fed/v1/studio/teams/${enc(teamId)}`);
+  del<{ deleted: true }>(`/api/v1/studio/teams/${enc(teamId)}`);
 export const addStudioTeamMember = (teamId: string, address: string, role?: 'member' | 'admin') =>
   post<StudioTeam>(
-    `/fed/v1/studio/teams/${enc(teamId)}/members`,
+    `/api/v1/studio/teams/${enc(teamId)}/members`,
     role !== undefined ? { address, role } : { address },
   );
 export const removeStudioTeamMember = (teamId: string, address: string) =>
-  del<StudioTeam>(`/fed/v1/studio/teams/${enc(teamId)}/members/${enc(address)}`);
+  del<StudioTeam>(`/api/v1/studio/teams/${enc(teamId)}/members/${enc(address)}`);
 
 // Word Prediction
 export interface PredictWordCompleteInput {
@@ -1535,7 +1535,7 @@ export interface PredictWordCompleteResponse {
 }
 
 export const completeWordPrediction = (input: PredictWordCompleteInput) =>
-  post<PredictWordCompleteResponse>('/fed/v1/studio/predict/complete', {
+  post<PredictWordCompleteResponse>('/api/v1/studio/predict/complete', {
     before: input.before ?? '',
     prefix: input.prefix,
   });
@@ -1549,13 +1549,13 @@ export interface CompletionProvider {
 export type ProviderChange = ({ action: 'enable'; apiKey: string } & CompletionProvider) | { action: 'disable' };
 
 export const fetchCompletionProvider = (signal: AbortSignal) =>
-  get<CompletionProvider | null>('/fed/v1/studio/predict/provider', { signal });
+  get<CompletionProvider | null>('/api/v1/studio/predict/provider', { signal });
 
 export const configureCompletion = (change: ProviderChange) =>
-  patch<{ completionModel: string | null }>('/fed/v1/studio/predict/provider', change);
+  patch<{ completionModel: string | null }>('/api/v1/studio/predict/provider', change);
 
 export const completePhrase = (prompt: string, signal: AbortSignal) =>
-  post<{ suffix: string | null }>('/fed/v1/studio/predict/continue', { prompt }, { signal });
+  post<{ suffix: string | null }>('/api/v1/studio/predict/continue', { prompt }, { signal });
 
 // Cronjobs & URL Event Pollers
 export interface CronjobDetailResponse {
@@ -1569,39 +1569,39 @@ export interface CronjobRunNowApiResponse {
 }
 
 export const fetchCronjobs = async (): Promise<Cronjob[]> =>
-  get<Cronjob[]>('/fed/v1/cronjobs');
+  get<Cronjob[]>('/api/v1/cronjobs');
 export const fetchCronjobDetail = (jobId: string) =>
-  get<CronjobDetailResponse>(`/fed/v1/cronjobs/${enc(jobId)}`);
-export const apiCreateCronjob = (input: CronjobInput) => post<Cronjob>('/fed/v1/cronjobs', input);
+  get<CronjobDetailResponse>(`/api/v1/cronjobs/${enc(jobId)}`);
+export const apiCreateCronjob = (input: CronjobInput) => post<Cronjob>('/api/v1/cronjobs', input);
 export const apiUpdateCronjob = (jobId: string, p: CronjobPatch) =>
-  patch<Cronjob>(`/fed/v1/cronjobs/${enc(jobId)}`, p);
+  patch<Cronjob>(`/api/v1/cronjobs/${enc(jobId)}`, p);
 export const apiDeleteCronjob = (jobId: string) =>
-  del<{ deleted: boolean; id: string }>(`/fed/v1/cronjobs/${enc(jobId)}`);
+  del<{ deleted: boolean; id: string }>(`/api/v1/cronjobs/${enc(jobId)}`);
 export const apiRunCronjobNow = (jobId: string, forcePrompt = false) =>
-  post<CronjobRunNowApiResponse>(`/fed/v1/cronjobs/${enc(jobId)}/run`, { forcePrompt });
+  post<CronjobRunNowApiResponse>(`/api/v1/cronjobs/${enc(jobId)}/run`, { forcePrompt });
 
 // Encrypted user secrets and thread grants
 export const fetchThreadSecretGrants = (threadId: string) =>
-  get<ThreadSecretGrant[]>(`/fed/v1/threads/${enc(threadId)}/secret-grants`);
+  get<ThreadSecretGrant[]>(`/api/v1/threads/${enc(threadId)}/secret-grants`);
 export const apiSetSecretGrantSites = (leaseId: string, allowedSites: string[], expectedAllowedSites: string[], expectedSecretVersion: number) =>
-  put<void>(`/fed/v1/me/secret-leases/${enc(leaseId)}/sites`, { allowedSites, expectedAllowedSites, expectedSecretVersion });
+  put<void>(`/api/v1/me/secret-leases/${enc(leaseId)}/sites`, { allowedSites, expectedAllowedSites, expectedSecretVersion });
 export const fetchUserSecrets = async (): Promise<UserSecret[]> =>
-  get<UserSecret[]>('/fed/v1/me/secrets');
+  get<UserSecret[]>('/api/v1/me/secrets');
 export const apiCreateUserSecret = (input: CreateUserSecretInput) =>
-  post<UserSecret>('/fed/v1/me/secrets', input);
+  post<UserSecret>('/api/v1/me/secrets', input);
 export const apiUpdateUserSecret = (secretId: string, p: UpdateUserSecretInput) =>
-  patch<UserSecret>(`/fed/v1/me/secrets/${enc(secretId)}`, p);
+  patch<UserSecret>(`/api/v1/me/secrets/${enc(secretId)}`, p);
 export const apiDeleteUserSecret = (secretId: string) =>
-  del<{ deleted: boolean; id: string }>(`/fed/v1/me/secrets/${enc(secretId)}`);
+  del<{ deleted: boolean; id: string }>(`/api/v1/me/secrets/${enc(secretId)}`);
 export const fetchUserSecretAccesses = (secretId: string) =>
-  get<SecretAccessDetail>(`/fed/v1/me/secrets/${enc(secretId)}/accesses`);
+  get<SecretAccessDetail>(`/api/v1/me/secrets/${enc(secretId)}/accesses`);
 export const apiMintSecretLeases = async (input: MintSecretLeasesInput): Promise<MintedSecretLease[]> =>
-  post<MintedSecretLease[]>('/fed/v1/me/secrets/leases', input);
+  post<MintedSecretLease[]>('/api/v1/me/secrets/leases', input);
 export const apiRevokeSecretLease = (leaseId: string) =>
-  post<SecretLease>(`/fed/v1/me/secret-leases/${enc(leaseId)}/revoke`);
+  post<SecretLease>(`/api/v1/me/secret-leases/${enc(leaseId)}/revoke`);
 
 export const apiUpdateGatePolicy = (p: { gateCrossHarness?: boolean; defaultUnmatchedAction?: 'allow' | 'hold' | 'deny' }) =>
-  patch<ExecutionGatePolicy>('/fed/v1/gate/policy', p);
+  patch<ExecutionGatePolicy>('/api/v1/gate/policy', p);
 
 export async function apiUploadBlob(file: File, threadId?: string): Promise<Attachment> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
@@ -1613,7 +1613,7 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
   const granted = await requestStudioGrant({
     service: 'babylon',
     method: 'POST',
-    path: '/fed/v1/blobs',
+    path: '/api/v1/blobs',
     query,
     threadId: threadId ?? null,
     intent: {
@@ -1624,7 +1624,7 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
   });
   const origin = resolveDirectOrigin('babylon', granted.origin);
   const params = new URLSearchParams(query);
-  const url = `${origin}/fed/v1/blobs?${params.toString()}`;
+  const url = `${origin}/api/v1/blobs?${params.toString()}`;
   const headers: Record<string, string> = {
     'Content-Type': mediaType,
     Authorization: `Bearer ${granted.grant}`,
@@ -1662,7 +1662,7 @@ export async function requestBlobReadGrant(
   threadId?: string | null,
 ): Promise<CachedWorkspaceReadGrant> {
   const sha = sha256.trim().toLowerCase();
-  const path = `/fed/v1/blobs/${enc(sha)}`;
+  const path = `/api/v1/blobs/${enc(sha)}`;
   const granted = await requestStudioGrant({
     service: 'babylon',
     method: 'GET',
@@ -1680,7 +1680,7 @@ export async function requestBlobReadGrant(
 export async function apiDownloadBlob(sha256: string, threadId?: string | null): Promise<Blob> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
   const sha = sha256.trim().toLowerCase();
-  const path = `/fed/v1/blobs/${enc(sha)}`;
+  const path = `/api/v1/blobs/${enc(sha)}`;
   const { grant, origin } = await requestBlobReadGrant(sha, threadId ?? null);
   const url = `${origin}${path}`;
   const headers: Record<string, string> = {
@@ -1725,32 +1725,32 @@ export interface TestGitRepoInput {
 }
 
 export const testGitRepository = (input: TestGitRepoInput) =>
-  post<RepositoryProbeResult>('/fed/v1/me/git/test', input);
+  post<RepositoryProbeResult>('/api/v1/me/git/test', input);
 
 export const fetchGitCloneHistory = (signal?: AbortSignal) =>
-  get<GitCloneHistoryEntry[]>('/fed/v1/me/git-history', { signal });
+  get<GitCloneHistoryEntry[]>('/api/v1/me/git-history', { signal });
 
 export const deleteGitCloneHistory = (repoUrl: string) =>
-  del<{ deleted?: boolean }>(`/fed/v1/me/git-history?repoUrl=${enc(repoUrl)}`);
+  del<{ deleted?: boolean }>(`/api/v1/me/git-history?repoUrl=${enc(repoUrl)}`);
 
 export const fetchThreadRepositories = (threadId: string, signal?: AbortSignal) =>
-  get<ThreadManagedRepository[]>(`/fed/v1/threads/${enc(threadId)}/repositories`, { signal });
+  get<ThreadManagedRepository[]>(`/api/v1/threads/${enc(threadId)}/repositories`, { signal });
 
 export const addThreadRepository = (threadId: string, input: ThreadRepositoryInput) =>
-  post<ThreadManagedRepository>(`/fed/v1/threads/${enc(threadId)}/repositories`, input);
+  post<ThreadManagedRepository>(`/api/v1/threads/${enc(threadId)}/repositories`, input);
 
 export const updateThreadRepository = (threadId: string, dir: string, patchInput: ThreadRepositoryPatch) =>
-  patch<ThreadManagedRepository>(`/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}`, patchInput);
+  patch<ThreadManagedRepository>(`/api/v1/threads/${enc(threadId)}/repositories/${enc(dir)}`, patchInput);
 
 export const removeThreadRepository = (threadId: string, dir: string) =>
-  del<{ deleted?: boolean }>(`/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}`);
+  del<{ deleted?: boolean }>(`/api/v1/threads/${enc(threadId)}/repositories/${enc(dir)}`);
 
 export const cloneThreadRepository = (threadId: string, dir: string) =>
-  post<ThreadManagedRepository>(`/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}/clone`);
+  post<ThreadManagedRepository>(`/api/v1/threads/${enc(threadId)}/repositories/${enc(dir)}/clone`);
 
 export const fetchThreadRepositoryRemote = (threadId: string, dir: string, unshallow = false) =>
   post<{ dir: string; head_commit?: string | null; headCommit?: string | null; shallow: boolean }>(
-    `/fed/v1/threads/${enc(threadId)}/repositories/${enc(dir)}/fetch`,
+    `/api/v1/threads/${enc(threadId)}/repositories/${enc(dir)}/fetch`,
     { unshallow },
   );
 
@@ -1771,10 +1771,10 @@ export interface PreviewWorkspace {
   site: string; user: string; workspace: string;
   active: Array<{ id: string; plugin: string; name: string }>;
 }
-const previewRoot = (thread: string) => `/fed/v1/threads/${enc(thread)}/previews`;
+const previewRoot = (thread: string) => `/api/v1/threads/${enc(thread)}/previews`;
 export const previewApi = {
-  catalog: (signal?: AbortSignal) => get<PreviewCatalog>('/fed/v1/studio/previews', { signal }),
-  enable: (id: string, enabled: boolean) => put(`/fed/v1/studio/previews/${enc(id)}`, { enabled }),
+  catalog: (signal?: AbortSignal) => get<PreviewCatalog>('/api/v1/studio/previews', { signal }),
+  enable: (id: string, enabled: boolean) => put(`/api/v1/studio/previews/${enc(id)}`, { enabled }),
   list: (thread: string) => get<PreviewWorkspace>(previewRoot(thread)),
   files: (thread: string) => get<string[]>(`${previewRoot(thread)}/files`),
   launch: (thread: string, plugin: string, name: string, inputs: PreviewInputs) =>

@@ -746,8 +746,8 @@ mod tests {
                 "INSERT INTO peer_outbox
                  (id, site_id, operation_id, destination_site, path, home_site, thread_id, signed_op_json, status, next_attempt_at, created_at, updated_at)
                  VALUES
-                 ('ob-1', 'home', 'op-1', 'peer', '/fed/v1/peer/threads/submit', 'home', 'th-1', '{}', 'pending', 1000, 1000, 1000),
-                 ('ob-2', 'home', 'op-2', 'peer', '/fed/v1/peer/threads/submit', 'home', 'th-1', '{}', 'pending', 1000, 1000, 1000)",
+                 ('ob-1', 'home', 'op-1', 'peer', '/peer/v1/threads/submit', 'home', 'th-1', '{}', 'pending', 1000, 1000, 1000),
+                 ('ob-2', 'home', 'op-2', 'peer', '/peer/v1/threads/submit', 'home', 'th-1', '{}', 'pending', 1000, 1000, 1000)",
             )
             .execute(&pool)
             .await

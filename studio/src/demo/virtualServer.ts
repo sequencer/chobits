@@ -437,7 +437,7 @@ export class DemoVirtualServer {
   }
 
   private normalizeGrantPath(rawPath: string): string {
-    const idx = rawPath.indexOf('/fed/v1/');
+    const idx = rawPath.indexOf('/api/v1/');
     const subPath = idx >= 0 ? rawPath.slice(idx) : rawPath;
     return subPath
       .split('/')
@@ -469,7 +469,7 @@ export class DemoVirtualServer {
         ? (body.intent as Record<string, unknown>)
         : undefined;
 
-    if (!method || !path.startsWith('/fed/v1/') || threadId === undefined) {
+    if (!method || !path.startsWith('/api/v1/') || threadId === undefined) {
       return err(400, 'Invalid grant request');
     }
 
@@ -484,8 +484,8 @@ export class DemoVirtualServer {
     } else if (
       !(
         service === 'babylon' &&
-        ((method === 'POST' && path === '/fed/v1/blobs') ||
-          (method === 'GET' && /^\/fed\/v1\/blobs\/[0-9a-f]{64}$/i.test(path)))
+        ((method === 'POST' && path === '/api/v1/blobs') ||
+          (method === 'GET' && /^\/api\/v1\/blobs\/[0-9a-f]{64}$/i.test(path)))
       )
     ) {
       return err(400, 'threadId may only be null for pre-thread Babylon blob operations');
@@ -496,7 +496,7 @@ export class DemoVirtualServer {
 
     if (service === 'aigis') {
       if (!threadId) return err(400, 'Workspace grant requires threadId');
-      const threadPrefix = `/fed/v1/threads/${threadId}/`;
+      const threadPrefix = `/api/v1/threads/${threadId}/`;
       if (!decodedPath.startsWith(threadPrefix)) {
         return err(400, 'Workspace grant path does not match threadId');
       }
@@ -523,10 +523,10 @@ export class DemoVirtualServer {
         return err(400, 'Unsupported workspace grant route');
       }
     } else {
-      if (method === 'POST' && decodedPath === '/fed/v1/blobs') {
+      if (method === 'POST' && decodedPath === '/api/v1/blobs') {
         if (!query.name) return err(400, 'Share upload grant requires query.name');
         singleUse = true;
-      } else if (method === 'GET' && /^\/fed\/v1\/blobs\/[0-9a-f]{64}$/.test(decodedPath)) {
+      } else if (method === 'GET' && /^\/api\/v1\/blobs\/[0-9a-f]{64}$/.test(decodedPath)) {
         singleUse = false;
       } else {
         return err(400, 'Unsupported Share Server grant route');
@@ -595,9 +595,9 @@ export class DemoVirtualServer {
     }
 
     const decodedPathname = this.normalizeGrantPath(pathname);
-    if (service === 'aigis' && method === 'GET' && grant.path === `/fed/v1/threads/${grant.threadId}/files*`) {
-      const filesPrefix = `/fed/v1/threads/${grant.threadId}/files`;
-      const gitPath = `/fed/v1/threads/${grant.threadId}/git/status`;
+    if (service === 'aigis' && method === 'GET' && grant.path === `/api/v1/threads/${grant.threadId}/files*`) {
+      const filesPrefix = `/api/v1/threads/${grant.threadId}/files`;
+      const gitPath = `/api/v1/threads/${grant.threadId}/git/status`;
       const allowed =
         decodedPathname === filesPrefix ||
         decodedPathname.startsWith(`${filesPrefix}/`) ||
@@ -623,7 +623,7 @@ export class DemoVirtualServer {
   }
 
   async handleRequest(method: string, rawUrl: string, rawBody?: unknown, headers = new Headers()): Promise<VirtualHttpResponse> {
-    const parsedUrl = new URL(rawUrl, 'http://demo.chobits.local'), idx = parsedUrl.pathname.indexOf('/fed/v1/');
+    const parsedUrl = new URL(rawUrl, 'http://demo.chobits.local'), idx = parsedUrl.pathname.indexOf('/api/v1/');
     const segments = (idx >= 0 ? parsedUrl.pathname.slice(idx + 7) : parsedUrl.pathname).split('/').filter(Boolean).map((s) => decodeURIComponent(s));
     const upper = method.toUpperCase(), body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>, root = segments[0], sub = segments.slice(1);
     if (root === 'ready' && upper === 'GET') {

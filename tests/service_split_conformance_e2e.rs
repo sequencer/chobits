@@ -330,7 +330,7 @@ async fn request_studio_grant(
     sub: &str,
     payload: Value,
 ) -> reqwest::Response {
-    http.post(format!("{auth_url}/fed/v1/studio/grants"))
+    http.post(format!("{auth_url}/api/v1/studio/grants"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", sub)
         .json(&payload)
@@ -350,7 +350,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
 
     // 1. Readiness reports healthy across database, babylon, aigis; bootstrap advertises separated origins.
     let ready: Value = http
-        .get(format!("{}/readyz", site.auth_url()))
+        .get(format!("{}/api/v1/ready", site.auth_url()))
         .send()
         .await
         .unwrap()
@@ -371,7 +371,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .await
         .unwrap();
     let boot: Value = http
-        .get(format!("{}/fed/v1/studio/bootstrap", site.auth_url()))
+        .get(format!("{}/api/v1/studio/bootstrap", site.auth_url()))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -407,7 +407,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
 
     // 2. Core production routers MUST NOT carry direct blob or workspace file routes (404).
     let core_blob_404 = http
-        .post(format!("{}/fed/v1/blobs?name=nope.txt", site.auth_url()))
+        .post(format!("{}/api/v1/blobs?name=nope.txt", site.auth_url()))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .body("forbidden-on-core")
@@ -416,7 +416,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .unwrap();
     assert_eq!(core_blob_404.status().as_u16(), 404);
     let core_files_404 = http
-        .get(format!("{}/fed/v1/threads/{tid}/files", site.auth_url()))
+        .get(format!("{}/api/v1/threads/{tid}/files", site.auth_url()))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -437,7 +437,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "aigis",
             "method": "PUT",
-            "path": format!("/fed/v1/threads/{tid}/files/src/lib.rs"),
+            "path": format!("/api/v1/threads/{tid}/files/src/lib.rs"),
             "query": {},
             "threadId": tid,
             "intent": {
@@ -458,7 +458,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // Wrong digest rejected before writing; Wait: first verify single-use consumption on valid PUT (201).
     let put_resp = http
         .put(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&put_token)
@@ -475,7 +475,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // Replaying the consumed single-use write grant MUST be rejected (401/403)!
     let replay_resp = http
         .put(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&put_token)
@@ -499,7 +499,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "aigis",
             "method": "GET",
-            "path": format!("/fed/v1/threads/{tid}/files*"),
+            "path": format!("/api/v1/threads/{tid}/files*"),
             "query": {},
             "threadId": tid
         }),
@@ -513,7 +513,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     let read_token = read_grant["grant"].as_str().unwrap().to_owned();
 
     let listed: Value = http
-        .get(format!("{}/fed/v1/threads/{tid}/files", site.ws_url()))
+        .get(format!("{}/api/v1/threads/{tid}/files", site.ws_url()))
         .bearer_auth(&read_token)
         .send()
         .await
@@ -533,7 +533,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
 
     let raw_bytes = http
         .get(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -581,7 +581,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "aigis",
             "method": "POST",
-            "path": format!("/fed/v1/threads/{tid}/files-import"),
+            "path": format!("/api/v1/threads/{tid}/files-import"),
             "query": {},
             "threadId": tid,
             "intent": { "path": "src/lib.rs" }
@@ -595,7 +595,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     );
     let retired_ws = http
         .post(format!(
-            "{}/fed/v1/threads/{tid}/files-import",
+            "{}/api/v1/threads/{tid}/files-import",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -625,7 +625,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         "Aigis and Babylon must never communicate directly"
     );
 
-    // Direct Studio upload to Babylon (`POST /fed/v1/blobs?name=patch.diff`) using a single-use Babylon grant.
+    // Direct Studio upload to Babylon (`POST /api/v1/blobs?name=patch.diff`) using a single-use Babylon grant.
     let patch_bytes = b"--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
     let patch_sha = sha256_hex(patch_bytes);
     let upload_grant: Value = request_studio_grant(
@@ -635,7 +635,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "babylon",
             "method": "POST",
-            "path": "/fed/v1/blobs",
+            "path": "/api/v1/blobs",
             "query": { "name": "patch.diff" },
             "threadId": tid,
             "intent": {
@@ -653,7 +653,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     .unwrap();
     let upload_token = upload_grant["grant"].as_str().unwrap().to_owned();
     let upload_resp = http
-        .post(format!("{}/fed/v1/blobs?name=patch.diff", site.share_url()))
+        .post(format!("{}/api/v1/blobs?name=patch.diff", site.share_url()))
         .bearer_auth(&upload_token)
         .header(reqwest::header::CONTENT_TYPE, "text/plain")
         .body(patch_bytes.to_vec())
@@ -670,7 +670,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
 
     // Replaying the single-use Share write grant MUST fail (401/403).
     let upload_replay = http
-        .post(format!("{}/fed/v1/blobs?name=patch.diff", site.share_url()))
+        .post(format!("{}/api/v1/blobs?name=patch.diff", site.share_url()))
         .bearer_auth(&upload_token)
         .header(reqwest::header::CONTENT_TYPE, "text/plain")
         .body(patch_bytes.to_vec())
@@ -687,7 +687,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "babylon",
             "method": "GET",
-            "path": format!("/fed/v1/blobs/{patch_sha}"),
+            "path": format!("/api/v1/blobs/{patch_sha}"),
             "query": {},
             "threadId": tid
         }),
@@ -700,7 +700,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     .unwrap();
     let dl_token = dl_grant["grant"].as_str().unwrap();
     let dl_resp = http
-        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .get(format!("{}/api/v1/blobs/{patch_sha}", site.share_url()))
         .bearer_auth(dl_token)
         .send()
         .await
@@ -742,7 +742,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         ),
     ] {
         let r = http
-            .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+            .get(format!("{}/api/v1/blobs/{patch_sha}", site.share_url()))
             .bearer_auth(dl_token)
             .header(reqwest::header::RANGE, range_hdr)
             .send()
@@ -764,7 +764,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         assert_eq!(r.bytes().await.unwrap().as_ref(), expected_slice);
     }
     let share_416 = http
-        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .get(format!("{}/api/v1/blobs/{patch_sha}", site.share_url()))
         .bearer_auth(dl_token)
         .header(reqwest::header::RANGE, "bytes=999999-")
         .send()
@@ -782,7 +782,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // Share Server strong ETag + If-Range + zero-I/O HEAD range probe.
     let share_etag = format!("\"{patch_sha}\"");
     let share_if_range_ok = http
-        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .get(format!("{}/api/v1/blobs/{patch_sha}", site.share_url()))
         .bearer_auth(dl_token)
         .header(reqwest::header::RANGE, "bytes=0-1")
         .header(reqwest::header::IF_RANGE, &share_etag)
@@ -800,7 +800,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(share_if_range_ok.bytes().await.unwrap().as_ref(), &patch_bytes[0..2]);
 
     let share_if_range_stale = http
-        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .get(format!("{}/api/v1/blobs/{patch_sha}", site.share_url()))
         .bearer_auth(dl_token)
         .header(reqwest::header::RANGE, "bytes=0-1")
         .header(reqwest::header::IF_RANGE, "\"stale-blob-etag\"")
@@ -811,7 +811,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(share_if_range_stale.bytes().await.unwrap().as_ref(), patch_bytes);
 
     let share_head = http
-        .head(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .head(format!("{}/api/v1/blobs/{patch_sha}", site.share_url()))
         .bearer_auth(dl_token)
         .header(reqwest::header::RANGE, "bytes=0-1")
         .send()
@@ -837,7 +837,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // Workspace binary RFC 9110 single-range reads (`206 Partial Content`, `If-Range`, & `416`).
     let ws_full_resp = http
         .get(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -856,7 +856,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     let ws_full = ws_full_resp.bytes().await.unwrap();
     let ws_206 = http
         .get(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -886,7 +886,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // Mismatched If-Range MUST ignore Range and serve full 200 OK per RFC 9110 §13.1.5.
     let ws_if_range_mismatch = http
         .get(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -903,7 +903,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     );
     let ws_416 = http
         .get(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -916,7 +916,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
 
     let ws_head = http
         .head(format!(
-            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            "{}/api/v1/threads/{tid}/files/src/lib.rs",
             site.ws_url()
         ))
         .bearer_auth(&read_token)
@@ -947,7 +947,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     let cors_ok = http
         .request(
             reqwest::Method::OPTIONS,
-            format!("{}/fed/v1/threads/{tid}/files", site.ws_url()),
+            format!("{}/api/v1/threads/{tid}/files", site.ws_url()),
         )
         .header(reqwest::header::ORIGIN, STUDIO_ORIGIN)
         .header("Access-Control-Request-Method", "GET")
@@ -997,7 +997,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     let cors_bad = http
         .request(
             reqwest::Method::OPTIONS,
-            format!("{}/fed/v1/threads/{tid}/files", site.ws_url()),
+            format!("{}/api/v1/threads/{tid}/files", site.ws_url()),
         )
         .header(
             reqwest::header::ORIGIN,
@@ -1030,7 +1030,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(prev_resp.text().await.unwrap(), "preview-gateway-hit");
 
     let unknown_host = http
-        .get(format!("{}/fed/v1/threads/{tid}/files", site.ws_url()))
+        .get(format!("{}/api/v1/threads/{tid}/files", site.ws_url()))
         .header(reqwest::header::HOST, "evil.example.test")
         .header(
             "X-Forwarded-Host",
@@ -1046,7 +1046,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // 6a. Stop Babylon -> core stays ready:true, status:"degraded", babylon:"unavailable", aigis:"ok".
     site.stop_share().await;
     let deg_share: Value = http
-        .get(format!("{}/readyz", site.auth_url()))
+        .get(format!("{}/api/v1/ready", site.auth_url()))
         .send()
         .await
         .unwrap()
@@ -1069,7 +1069,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "babylon",
             "method": "GET",
-            "path": format!("/fed/v1/blobs/{file_sha}"),
+            "path": format!("/api/v1/blobs/{file_sha}"),
             "query": {},
             "threadId": tid
         }),
@@ -1080,7 +1080,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     assert_eq!(share_down_body["details"]["code"], "babylon_unavailable");
 
     let ws_still_ok = http
-        .get(format!("{}/fed/v1/threads/{tid}/files", site.ws_url()))
+        .get(format!("{}/api/v1/threads/{tid}/files", site.ws_url()))
         .bearer_auth(&read_token)
         .send()
         .await
@@ -1090,7 +1090,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     // 6b. Stop Aigis too -> Aigis grants return `503 aigis_unavailable` and Babylon grants `503 babylon_unavailable`!
     site.stop_workspace().await;
     let deg_both: Value = http
-        .get(format!("{}/readyz", site.auth_url()))
+        .get(format!("{}/api/v1/ready", site.auth_url()))
         .send()
         .await
         .unwrap()
@@ -1111,7 +1111,7 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         json!({
             "service": "aigis",
             "method": "GET",
-            "path": format!("/fed/v1/threads/{tid}/files*"),
+            "path": format!("/api/v1/threads/{tid}/files*"),
             "query": {},
             "threadId": tid
         }),
@@ -1181,7 +1181,7 @@ async fn transfer_grant_requires_the_paired_trust_domain() {
         let identity = SpiffeId::parse(&format!("spiffe://{domain}/site/site-a/babylon")).unwrap();
         let request = Request::builder()
             .uri(format!(
-                "/fed/v1/peer/blobs/{sha}?home_site=site-a&thread_id=thread&operation_id=op"
+                "/peer/v1/blobs/{sha}?home_site=site-a&thread_id=thread&operation_id=op"
             ))
             .extension(PeerSpiffeId(identity))
             .body(Body::empty())

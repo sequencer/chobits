@@ -393,7 +393,7 @@ impl ShareService for LocalShareService {
                 )));
             }
             let mut url =
-                reqwest::Url::parse(&format!("{origin}/fed/v1/peer/blobs/{sha_lower}"))
+                reqwest::Url::parse(&format!("{origin}/peer/v1/blobs/{sha_lower}"))
                     .map_err(|e| FedError::BadRequest(format!("Invalid peer blob URL: {e}")))?;
             {
                 let mut pairs = url.query_pairs_mut();
@@ -568,18 +568,18 @@ fn sanitize_download_media_type(mt: &str) -> &str {
     }
 }
 
-/// Build the Share Server client ingress router (`/fed/v1/blobs`, `/fed/v1/blobs/{sha256}`,
-/// `/fed/v1/blobs/{sha256}/download`) with exact Studio-origin CORS and Core grant callbacks.
+/// Build the Share Server client ingress router (`/api/v1/blobs`, `/api/v1/blobs/{sha256}`,
+/// `/api/v1/blobs/{sha256}/download`) with exact Studio-origin CORS and Core grant callbacks.
 pub fn share_ingress_router(state: ShareIngressState) -> Router {
     let cors_cfg = state.cors.clone();
     Router::new()
         .route(
-            "/fed/v1/blobs",
+            "/api/v1/blobs",
             post(share_ingress_upload_blob).layer(DefaultBodyLimit::disable()),
         )
-        .route("/fed/v1/blobs/{sha256}", get(share_ingress_download_blob))
+        .route("/api/v1/blobs/{sha256}", get(share_ingress_download_blob))
         .route(
-            "/fed/v1/blobs/{sha256}/download",
+            "/api/v1/blobs/{sha256}/download",
             post(share_ingress_download_blob_form).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
@@ -613,7 +613,7 @@ async fn share_ingress_upload_blob(
             token,
             service: "babylon".to_owned(),
             method: "POST".to_owned(),
-            path: "/fed/v1/blobs".to_owned(),
+            path: "/api/v1/blobs".to_owned(),
             query: query.clone(),
             if_none_match: None,
             content_type: content_type.clone(),
@@ -791,7 +791,7 @@ async fn share_ingress_download_blob(
             token,
             service: "babylon".to_owned(),
             method: "GET".to_owned(),
-            path: format!("/fed/v1/blobs/{sha}"),
+            path: format!("/api/v1/blobs/{sha}"),
             query,
             if_none_match: None,
             content_type: None,
@@ -827,7 +827,7 @@ async fn share_ingress_download_blob_form(
             token: form.grant,
             service: "babylon".to_owned(),
             method: "POST".to_owned(),
-            path: format!("/fed/v1/blobs/{sha}/download"),
+            path: format!("/api/v1/blobs/{sha}/download"),
             query,
             if_none_match: None,
             content_type: None,
@@ -844,11 +844,11 @@ struct SharePeerBlobQuery {
     operation_id: Option<String>,
 }
 
-/// Build the Share Server peer mTLS router (`GET /fed/v1/peer/blobs/{sha256}`) requiring
+/// Build the Share Server peer mTLS router (`GET /peer/v1/blobs/{sha256}`) requiring
 /// strictly `spiffe://<trust_domain>/site/<peer_site>/share` client certificates.
 pub fn share_peer_router(state: SharePeerIngressState) -> Router {
     Router::new()
-        .route("/fed/v1/peer/blobs/{sha256}", get(share_peer_download_blob))
+        .route("/peer/v1/blobs/{sha256}", get(share_peer_download_blob))
         .route(
             "/{*rest}",
             any(|| async {

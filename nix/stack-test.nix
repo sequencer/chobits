@@ -243,13 +243,13 @@ EOF
             page.wait_for_url(lambda u: u.startswith("https://${domain}/") and "/oauth2/" not in u, timeout=20000)
 
             # A new OIDC identity must onboard through the packaged Studio.
-            bootstrap = "https://${domain}/fed/v1/studio/bootstrap"
+            bootstrap = "https://${domain}/api/v1/studio/bootstrap"
             first = context.request.get(bootstrap, max_redirects=0)
             assert first.status == 401, first.status
             assert first.json()["details"]["code"] == "unmapped_user"
             page.locator("#chobits-onboard-id").fill("alice")
             page.locator("#chobits-onboard-display").fill("Alice")
-            with page.expect_response(lambda r: r.url.endswith("/fed/v1/users/map") and r.request.method == "POST") as mapped:
+            with page.expect_response(lambda r: r.url.endswith("/api/v1/users/map") and r.request.method == "POST") as mapped:
                 page.locator(".cb-auth-screen button[type=submit]").click()
             assert mapped.value.status == 200, mapped.value.status
             address = mapped.value.json()["address"]
@@ -262,7 +262,7 @@ EOF
                 assert response.json()["viewer"] == address, "Proxy changed the authenticated identity"
 
             # Persist through the real ingress, then require the rendered client to find the thread.
-            created = context.request.post("https://${domain}/fed/v1/threads", data={
+            created = context.request.post("https://${domain}/api/v1/threads", data={
                 "title": "Passkey integration check", "body": "First authenticated post",
             })
             assert created.ok, created.status
@@ -521,7 +521,7 @@ EOF
                 reverse_proxy 127.0.0.1:4180
               }
 
-              @workspace path_regexp ^/fed/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
+              @workspace path_regexp ^/api/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
               handle @workspace {
                 reverse_proxy 127.0.0.1:${toString config.services.chobits.aigis.ingressPort} {
                   header_up -Cookie
@@ -529,7 +529,7 @@ EOF
                 }
               }
 
-              @blobs path /fed/v1/blobs /fed/v1/blobs/*
+              @blobs path /api/v1/blobs /api/v1/blobs/*
               handle @blobs {
                 reverse_proxy 127.0.0.1:${toString config.services.chobits.babylon.ingressPort} {
                   header_up -Cookie
@@ -537,7 +537,7 @@ EOF
                 }
               }
 
-              handle /fed/* {
+              handle /api/* {
                 forward_auth 127.0.0.1:4180 {
                   uri /oauth2/auth
                   copy_headers X-Auth-Request-User X-Auth-Request-Email
@@ -551,7 +551,10 @@ EOF
               }
 
               handle {
-                reverse_proxy unix/${config.services.chobits.authGatewaySocket}
+                reverse_proxy unix/${config.services.chobits.studioStaticSocket} {
+                  header_up -Cookie
+                  header_up -Authorization
+                }
               }
             '';
           };
@@ -648,15 +651,18 @@ EOF
         "curl -fsS http://127.0.0.1:8787/readyz | jq -e '.ready == true and .status == \"ready\" and .database == \"ok\" and .babylon == \"ok\" and .aigis == \"ok\"'",
         timeout=30,
     )
-    assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/health").strip() == "200"
-    tcp_studio = site.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap").strip()
+    assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/worker/v1/health").strip() == "200"
+    tcp_studio = site.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v1/studio/bootstrap").strip()
     assert tcp_studio == "404", f"Expected 404 on worker TCP listener, got {tcp_studio}"
 
     assert site.succeed("stat -c '%a %U:%G' /run/chobits/proxy").strip() == "2750 chobits:chobits-proxy"
     assert site.succeed("stat -c '%a' /run/chobits/proxy/http.sock").strip() == "660"
-    assert site.succeed("curl -sf --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/fed/v1/health").strip() == "200"
+    assert site.succeed("stat -c '%a %U:%G' /run/chobits/studio").strip() == "2750 chobits:chobits-proxy"
+    assert site.succeed("stat -c '%a' /run/chobits/studio/http.sock").strip() == "660"
+    assert site.succeed("curl -sf --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/api/v1/health").strip() == "200"
+    assert site.succeed("curl -s --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/").strip() == "404"
 
-    # 4. Verify Studio SPA shell is served unauthenticated while /fed/* enforces forward_auth & anti-spoofing.
+    # 4. Verify Studio SPA shell is served unauthenticated via studio_static while /api/* enforces forward_auth & anti-spoofing.
     unauth_root = site.succeed("curl -s --cacert /run/pebble-root.pem -w '\\n%{http_code}' https://${domain}/")
     root_body, unauth_code = unauth_root.rsplit("\n", 1)
     assert unauth_code.strip() == "200" and '<div id="root"></div>' in root_body, unauth_root[:300]
@@ -665,7 +671,7 @@ EOF
         "-H 'X-Auth-Issuer: ${kanidmIssuer}' "
         "-H 'X-Auth-Subject: test-admin' "
         "-H 'X-Chobits-Actor: alice@test-site' "
-        "https://${domain}/fed/v1/studio/bootstrap"
+        "https://${domain}/api/v1/studio/bootstrap"
     )
     assert "401" in spoof_headers.splitlines()[0], spoof_headers
 
@@ -674,7 +680,7 @@ EOF
         "curl -s --unix-socket /run/chobits/proxy/http.sock -w '\\n%{http_code}' "
         "-H 'X-Auth-Issuer: ${kanidmIssuer}' "
         "-H 'X-Auth-Subject: alice-sub' "
-        "http://localhost/fed/v1/studio/bootstrap"
+        "http://localhost/api/v1/studio/bootstrap"
     )
     body, code = unmapped_resp.rsplit("\n", 1)
     assert code.strip() == "401" and "unmapped_user" in body, unmapped_resp
@@ -682,7 +688,7 @@ EOF
     smuggle_code = site.succeed(
         "curl -s --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' "
         "-H 'X-Chobits-Actor: spoof@test-site' "
-        "http://localhost/fed/v1/studio/bootstrap"
+        "http://localhost/api/v1/studio/bootstrap"
     ).strip()
     assert smuggle_code == "400", f"Expected 400 on legacy actor smuggling, got {smuggle_code}"
 

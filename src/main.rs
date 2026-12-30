@@ -4,7 +4,7 @@ use chobits::cli::{
     Cli, CliCommand, run_blobs_command, run_config_command, run_peer_command, run_person_command,
     run_status_command,
 };
-use chobits::config::{AuthGateway, Settings};
+use chobits::config::{AuthGateway, Settings, StudioStatic};
 use chobits::federation::internal_rpc::{
     HttpShareClient, HttpWorkspaceClient, InternalRpcBudgets, core_internal_routes,
 };
@@ -20,7 +20,6 @@ use clap::Parser;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tower_http::services::{ServeDir, ServeFile};
 
 fn resolve_studio_dist(explicit: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     match explicit {
@@ -113,6 +112,12 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         serve_args.auth_gateway_listen,
         serve_args.trusted_auth_gateway,
         serve_args.no_auth_gateway,
+    )?;
+    config.apply_studio_static(
+        serve_args.studio_static_socket,
+        serve_args.studio_static_listen,
+        serve_args.studio_static_allow_non_loopback.then_some(true),
+        serve_args.no_studio_static,
     )?;
     config.apply_cli_serve_overrides(
         serve_args.listen.as_deref(),
@@ -227,19 +232,12 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     let admin_console_app = chobits::federation::http::admin_console_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
 
-    // Bind the selected listener before announcing readiness. Headless sites
-    // skip both Studio asset discovery and construction of the human routes.
+    // Bind the selected listeners before announcing readiness.
+    // auth_gateway serves authenticated human APIs only (/api/v1/*);
+    // studio_static serves unauthenticated Studio SPA static files only.
     let gateway_app = || {
-        let dist = resolve_studio_dist(site.studio_dist.as_deref());
-        let app = chobits::federation::http::auth_gateway_routes(engine.clone())
-            .merge(local_ui_support_routes(dist.is_none()))
-            .layer(DefaultBodyLimit::max(site.max_body_bytes));
-        match dist {
-            Some((dir, index)) => {
-                app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
-            }
-            None => app,
-        }
+        chobits::federation::http::auth_gateway_routes(engine.clone())
+            .layer(DefaultBodyLimit::max(site.max_body_bytes))
     };
     let gateway_shutdown = srv_shutdown_rx.clone();
     let gateway_fut: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> =
@@ -277,6 +275,39 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             }
         };
 
+    let studio_static_shutdown = srv_shutdown_rx.clone();
+    let studio_static_fut: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> =
+        match &site.studio_static {
+            StudioStatic::Disabled => Box::pin(std::future::ready(Ok(()))),
+            StudioStatic::Tcp { listen_addr } => {
+                let dist = resolve_studio_dist(site.studio_dist.as_deref());
+                let app = chobits::federation::http::studio_static_routes(dist);
+                let listener = tokio::net::TcpListener::bind(listen_addr)
+                    .await
+                    .with_context(|| format!("Binding TCP studio_static at {listen_addr}"))?;
+                Box::pin(serve_axum_connect_info_until(
+                    listener,
+                    app,
+                    studio_static_shutdown,
+                ))
+            }
+            #[cfg(unix)]
+            StudioStatic::Unix { socket_path } => {
+                let dist = resolve_studio_dist(site.studio_dist.as_deref());
+                let app = chobits::federation::http::studio_static_routes(dist);
+                let listener = bind_unix_socket_with_mode(socket_path, 0o750, 0o660)?;
+                Box::pin(serve_axum_unix_until(
+                    listener,
+                    app,
+                    studio_static_shutdown,
+                ))
+            }
+            #[cfg(not(unix))]
+            StudioStatic::Unix { .. } => {
+                anyhow::bail!("Unix studio_static sockets are unsupported on this platform")
+            }
+        };
+
     #[cfg(unix)]
     let admin_unix_listener = if site.enable_admin_socket {
         Some(bind_unix_socket_with_mode(
@@ -310,6 +341,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             tracing::info!(
                 worker_address = %local_addr,
                 auth_gateway = ?site.auth_gateway,
+                studio_static = ?site.studio_static,
                 admin_socket = %if site.enable_admin_socket { site.admin_socket.display().to_string() } else { "disabled".to_owned() },
                 peer_address = %peer_addr,
                 spiffe_id = %svid.current_spiffe_id(),
@@ -318,6 +350,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             let mut m_rx = srv_shutdown_rx.clone();
             tokio::try_join!(
                 gateway_fut,
+                studio_static_fut,
                 internal_cb_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
@@ -343,12 +376,14 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             tracing::info!(
                 worker_address = %local_addr,
                 auth_gateway = ?site.auth_gateway,
+                studio_static = ?site.studio_static,
                 admin_socket = %if site.enable_admin_socket { site.admin_socket.display().to_string() } else { "disabled".to_owned() },
                 protocol = "http",
                 "Site listening (console admin + worker/agent HTTP; peer mTLS inactive)"
             );
             tokio::try_join!(
                 gateway_fut,
+                studio_static_fut,
                 internal_cb_fut,
                 admin_unix_fut,
                 serve_axum_connect_info_until(
@@ -362,6 +397,10 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
 
     #[cfg(unix)]
     if let AuthGateway::Unix { socket_path } = &site.auth_gateway {
+        cleanup_unix_socket(socket_path);
+    }
+    #[cfg(unix)]
+    if let StudioStatic::Unix { socket_path } = &site.studio_static {
         cleanup_unix_socket(socket_path);
     }
     #[cfg(unix)]
@@ -444,27 +483,6 @@ async fn serve_axum_unix_until(
             }
         }
     }
-}
-
-fn local_ui_support_routes(serve_unmounted_placeholder: bool) -> axum::Router {
-    use axum::{
-        Router,
-        http::{StatusCode, header::CONTENT_TYPE},
-        response::IntoResponse,
-        routing::get,
-    };
-    async fn unmounted_studio_root() -> impl IntoResponse {
-        (
-            StatusCode::OK,
-            [(CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Chobits Studio — Chobits Console</title></head><body>Chobits Studio bundle not mounted; build studio/dist.</body></html>",
-        )
-    }
-    let mut router = Router::new();
-    if serve_unmounted_placeholder {
-        router = router.route("/", get(unmounted_studio_root));
-    }
-    router
 }
 
 async fn wait_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {

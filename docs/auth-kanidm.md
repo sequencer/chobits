@@ -6,17 +6,23 @@ This document provides a complete, CI-tested **example NixOS workload** composin
 
 ```text
 Browser (Face ID / YubiKey)
-  └─HTTPS─► Caddy (TLS + header stripping + forward_auth)
-              ├─subrequest─► oauth2-proxy ──OIDC──► Kanidm (passkey-only)
-              └─unix socket─► /run/chobits/proxy/http.sock (X-Auth-Issuer, X-Auth-Subject)
+  └─HTTPS─► Reverse Proxy (TLS + header stripping)
+              ├─/oauth2/*──► oauth2-proxy ──OIDC──► Kanidm (passkey-only)
+              ├─/api/*────► oauth2-proxy (api-route=^/api/) ──► /run/chobits/proxy/http.sock (X-Auth-Issuer, X-Auth-Subject)
+              └─/*────────► /run/chobits/studio/http.sock (unauthenticated SPA assets; Cookie/Authorization stripped)
 ```
 
-The local proxy connects to `/run/chobits/proxy/http.sock` (mode `0660`).
-The NixOS module creates the parent directory with mode `2750` and group
-`chobits-proxy`. A TCP proxy can use `authGatewayListenAddress` with
-`trustedAuthGateways`. The loopback worker listener at `127.0.0.1:8787` serves
-operator probes, workers, and the attempt-scoped agent bridge. Human
-identity headers are accepted only at the proxy boundary.
+The local proxy connects to `/run/chobits/proxy/http.sock` (mode `0660`) for
+authenticated `/api/v1/*` requests and `/run/chobits/studio/http.sock` (mode
+`0660`) for unauthenticated Studio SPA static files. Because static SPA assets
+live on a separate stateless listener with zero database or engine state, no
+`--skip-auth-route` regex bypass is needed on `oauth2-proxy`.
+The NixOS module creates both parent directories with mode `2750` and group
+`chobits-proxy`. A remote TCP proxy can use `authGatewayListenAddress` with
+`trustedAuthGateways` (port `8789`) alongside `studioStaticListenAddress`
+(port `8795`). The loopback worker listener at `127.0.0.1:8787` serves
+operator probes, `/worker/v1/*` workers, and the `/agent/v1/*` attempt-scoped
+agent bridge. Human identity headers are accepted only at the proxy boundary.
 
 ---
 
@@ -96,6 +102,7 @@ in
     extraConfig = {
       code-challenge-method = "S256";
       cookie-samesite = "lax";
+      cookie-expire = "168h";
       skip-provider-button = true;
     };
   };
@@ -125,14 +132,14 @@ in
       }
 
       # Direct grants authorize these requests at Aigis and Babylon.
-      @workspace path_regexp ^/fed/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
+      @workspace path_regexp ^/api/v1/threads/[^/]+/(files(/.*)?|folders|files-rename|git/status)$
       handle @workspace {
         reverse_proxy 127.0.0.1:${toString config.services.chobits.aigis.ingressPort} {
           header_up -Cookie
           flush_interval -1
         }
       }
-      @blobs path /fed/v1/blobs /fed/v1/blobs/*
+      @blobs path /api/v1/blobs /api/v1/blobs/*
       handle @blobs {
         reverse_proxy 127.0.0.1:${toString config.services.chobits.babylon.ingressPort} {
           header_up -Cookie
@@ -140,7 +147,7 @@ in
         }
       }
 
-      handle /fed/* {
+      handle /api/* {
         forward_auth 127.0.0.1:4180 {
           uri /oauth2/auth
           copy_headers X-Auth-Request-User X-Auth-Request-Email
@@ -154,7 +161,10 @@ in
       }
 
       handle {
-        reverse_proxy unix/${config.services.chobits.authGatewaySocket}
+        reverse_proxy unix/${config.services.chobits.studioStaticSocket} {
+          header_up -Cookie
+          header_up -Authorization
+        }
       }
     '';
   };
@@ -183,15 +193,18 @@ sudo -u chobits chobits person admin
 ## 2. Connecting to a Remote Kanidm IdP or Remote Ingress Proxy
 
 - **Central / Remote Kanidm IdP:** Skip `services.kanidm` and the `${idpDomain}` Caddy virtual host on the Chobits node. Register a dedicated OAuth2 client (for example `chobits-canary`) on your central Kanidm server and point `services.oauth2-proxy.oidcIssuerUrl` and Caddy's `X-Auth-Issuer` header at `https://id.team.example.com/oauth2/openid/chobits-canary`.
-- **Proxying over a Dedicated Network / WireGuard Interface:** If your OIDC reverse proxy runs on a separate gateway host, select the TCP listener and restrict `trustedAuthGateways` to that host. Selecting TCP disables the default Unix socket.
+- **Proxying over a Dedicated Network / WireGuard Interface:** If your OIDC reverse proxy runs on a separate gateway host (for example Nginx + `oauth2-proxy`), enable TCP listeners for both `auth_gateway` (port `8789`, restricted via `trustedAuthGateways` and host firewall/nftables to the `oauth2-proxy` service account) and `studio_static` (port `8795`, reachable by the public Nginx worker). Configure `oauth2-proxy` with `--api-route=^/api/` and `--cookie-expire=168h` (with zero `--skip-auth-route`), and route `/oauth2/` and `/api/` to `oauth2-proxy` while routing `/` directly to `studio_static` with `Cookie`, `Authorization`, and `X-Auth-*` stripped.
 
 ```nix
 services.chobits = {
   enable = true;
   siteId = "team-a.example.com";
-  authGatewayListenAddress = "10.233.1.2";
+  authGatewayListenAddress = "10.233.2.2";
   authGatewayPort = 8789;
-  trustedAuthGateways = [ "10.233.1.1/32" ];
+  trustedAuthGateways = [ "10.233.2.1/32" ];
+  studioStaticListenAddress = "10.233.2.2";
+  studioStaticPort = 8795;
+  allowNonLoopbackStudioStatic = true;
   workerTokenFile = "/run/secrets/chobits-worker-token";
 };
 ```

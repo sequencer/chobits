@@ -113,17 +113,17 @@ sequenceDiagram
     participant W as Worker
     participant S as Site Server
 
-    W->>S: POST /fed/v1/worker/claim (wait_ms: 25000, lease_seconds: 30)
+    W->>S: POST /worker/v1/claim (wait_ms: 25000, lease_seconds: 30)
     S-->>W: 200 ClaimedTurn
     W->>H: Preflight and buffer new session ID or output without sending the prompt
     alt Native session_id missing on pre-flight
-        W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: session_lost)
+        W->>S: POST /worker/v1/attempts/{attempt_id}/checkpoint (state: session_lost)
         S-->>W: 200 CheckpointResponse (server coordinates replacement)
     else Harness spawn or setup failed
-        W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: failed)
+        W->>S: POST /worker/v1/attempts/{attempt_id}/checkpoint (state: failed)
         S-->>W: 200 CheckpointResponse
     else Pre-flight ready
-        W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: running, seq: 0)
+        W->>S: POST /worker/v1/attempts/{attempt_id}/checkpoint (state: running, seq: 0)
         S-->>W: 200 CheckpointResponse (claimed -> running)
         opt Buffered session ID or frames
             W->>S: Flush preflight data starting at sequence 1
@@ -132,16 +132,16 @@ sequenceDiagram
         W->>H: Deliver prompt if still authorized
         loop Active execution (batched sealed raw_frames / session_id, or idle heartbeat)
             H-->>W: Emit session_id / raw_frames
-            W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: running)
+            W->>S: POST /worker/v1/attempts/{attempt_id}/checkpoint (state: running)
             S-->>W: 200 CheckpointResponse (last_checkpoint_seq, lease_expires_at, cancel_requested, steers)
         end
         H-->>W: Terminal result & trailing raw_frames
-        W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: completed | failed | cancelled)
+        W->>S: POST /worker/v1/attempts/{attempt_id}/checkpoint (state: completed | failed | cancelled)
         S-->>W: 200 CheckpointResponse
     end
 ```
 
-### 3.1 `POST /fed/v1/worker/claim`
+### 3.1 `POST /worker/v1/claim`
 
 Claim the oldest eligible queued turn whose immutable harness matches the
 worker. All six request fields are required.
@@ -290,7 +290,7 @@ function worker_claim_loop(config: WorkerConfig, adapter: HarnessAdapter):
             lease_seconds = 30, wait_ms = 25000
         )
         try:
-            status, body = http_post("/fed/v1/worker/claim", req)
+            status, body = http_post("/worker/v1/claim", req)
         catch network_error:
             slots.release()
             sleep_jittered(1000ms .. 3000ms)
@@ -324,7 +324,7 @@ function worker_claim_loop(config: WorkerConfig, adapter: HarnessAdapter):
             sleep_jittered(1000ms .. 3000ms)
 ```
 
-### 3.2 `POST /fed/v1/worker/attempts/{attempt_id}/checkpoint`
+### 3.2 `POST /worker/v1/attempts/{attempt_id}/checkpoint`
 
 Use this endpoint for start, progress, heartbeat, controls, lost sessions,
 and completion. Serialize one request at a time per attempt. Limit the
@@ -792,7 +792,7 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | `secret NAME` | Read a local thread grant during an ordinary execution. Never publish the value. |
 | `secret NAME@SITE` | Select the local issuer or an explicitly approved thread home. |
 
-The bridge must ask `GET /fed/v1/agent/secrets/{name}` with the active attempt
+The bridge must ask `GET /agent/v1/secrets/{name}` with the active attempt
 token on every read, including a name absent at claim time. Forward access
 errors to the CLI. A post, a copied placeholder, a claim entry and a steer
 cannot authorize access by themselves. Do not discover grants by parsing

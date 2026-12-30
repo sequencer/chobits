@@ -1,4 +1,4 @@
-//! HTTP client speaking `/fed/v1/worker/*` to a Chobits site server.
+//! HTTP client speaking `/worker/v1/*` to a Chobits site server.
 
 use crate::types::{
     AccountControlPollRequest, AccountControlPollResponse, BatchBalanceReportRequest,
@@ -11,19 +11,19 @@ use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use std::time::Duration;
 
-/// Transport interface for `/fed/v1/worker/claim` and `/checkpoint`.
+/// Transport interface for `/worker/v1/claim` and `/checkpoint`.
 pub trait WorkerApi: Send + Sync {
-    /// POST `/fed/v1/worker/claim`. Returns `Ok(None)` on HTTP 204 No Content.
+    /// POST `/worker/v1/claim`. Returns `Ok(None)` on HTTP 204 No Content.
     fn claim(&self, req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError>;
 
-    /// POST `/fed/v1/worker/attempts/{attempt_id}/checkpoint` with exact serialized bytes.
+    /// POST `/worker/v1/attempts/{attempt_id}/checkpoint` with exact serialized bytes.
     fn checkpoint(
         &self,
         attempt_id: &str,
         raw_body: &[u8],
     ) -> Result<CheckpointResponse, WorkerError>;
 
-    /// POST `/fed/v1/worker/accounts/poll`. Returns `Ok(None)` when the endpoint returns 404 (unsupported).
+    /// POST `/worker/v1/accounts/poll`. Returns `Ok(None)` when the endpoint returns 404 (unsupported).
     fn poll_account_commands(
         &self,
         _req: &AccountControlPollRequest,
@@ -31,7 +31,7 @@ pub trait WorkerApi: Send + Sync {
         Ok(None)
     }
 
-    /// POST `/fed/v1/worker/accounts/login/{login_id}/snapshot`.
+    /// POST `/worker/v1/accounts/login/{login_id}/snapshot`.
     fn post_login_snapshot(
         &self,
         _login_id: &str,
@@ -40,7 +40,7 @@ pub trait WorkerApi: Send + Sync {
         Ok(LoginSnapshotAck::default())
     }
 
-    /// POST `/fed/v1/worker/accounts/login/{login_id}/complete`.
+    /// POST `/worker/v1/accounts/login/{login_id}/complete`.
     fn post_login_complete(
         &self,
         _login_id: &str,
@@ -53,7 +53,7 @@ pub trait WorkerApi: Send + Sync {
         })
     }
 
-    /// POST `/fed/v1/worker/accounts/logout/{slot_id}/ack`.
+    /// POST `/worker/v1/accounts/logout/{slot_id}/ack`.
     fn post_logout_ack(
         &self,
         _slot_id: &str,
@@ -62,7 +62,7 @@ pub trait WorkerApi: Send + Sync {
         Ok(LogoutSlotAckResponse { ok: true })
     }
 
-    /// POST `/fed/v1/worker/accounts/balance`.
+    /// POST `/worker/v1/accounts/balance`.
     fn report_slot_balances(
         &self,
         _req: &BatchBalanceReportRequest,
@@ -70,7 +70,7 @@ pub trait WorkerApi: Send + Sync {
         Ok(BatchBalanceReportResponse::default())
     }
 
-    /// POST `/fed/v1/worker/models`.
+    /// POST `/worker/v1/models`.
     fn report_harness_models(
         &self,
         _req: &HarnessModelsReportRequest,
@@ -262,7 +262,7 @@ impl WorkerClient {
 
 impl WorkerApi for WorkerClient {
     fn claim(&self, req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
-        let path = "/fed/v1/worker/claim";
+        let path = "/worker/v1/claim";
         let body_bytes = encode_checkpoint_json(req);
         let (status, maybe_body) = self.post_raw(path, &body_bytes, true)?;
         if status == 204 {
@@ -286,7 +286,7 @@ impl WorkerApi for WorkerClient {
         attempt_id: &str,
         raw_body: &[u8],
     ) -> Result<CheckpointResponse, WorkerError> {
-        let path = format!("/fed/v1/worker/attempts/{attempt_id}/checkpoint");
+        let path = format!("/worker/v1/attempts/{attempt_id}/checkpoint");
         let (status, maybe_body) = self.post_raw(&path, raw_body, false)?;
         if status == 204 {
             return Err(WorkerError::Transient(format!(
@@ -312,7 +312,7 @@ impl WorkerApi for WorkerClient {
         &self,
         req: &AccountControlPollRequest,
     ) -> Result<Option<AccountControlPollResponse>, WorkerError> {
-        let path = "/fed/v1/worker/accounts/poll";
+        let path = "/worker/v1/accounts/poll";
         let body_bytes = encode_checkpoint_json(req);
         let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
         if status == 404 {
@@ -339,7 +339,7 @@ impl WorkerApi for WorkerClient {
         login_id: &str,
         payload: &LoginSnapshotPayload,
     ) -> Result<LoginSnapshotAck, WorkerError> {
-        let path = format!("/fed/v1/worker/accounts/login/{login_id}/snapshot");
+        let path = format!("/worker/v1/accounts/login/{login_id}/snapshot");
         let body_bytes = encode_checkpoint_json(payload);
         let (status, maybe_body) = self.post_account_raw(&path, &body_bytes)?;
         if status == 404 {
@@ -363,7 +363,7 @@ impl WorkerApi for WorkerClient {
         login_id: &str,
         payload: &LoginCompletePayload,
     ) -> Result<LoginCompleteAck, WorkerError> {
-        let path = format!("/fed/v1/worker/accounts/login/{login_id}/complete");
+        let path = format!("/worker/v1/accounts/login/{login_id}/complete");
         let body_bytes = encode_checkpoint_json(payload);
         let (status, maybe_body) = self.post_account_raw(&path, &body_bytes)?;
         if status == 404 || status == 204 {
@@ -385,7 +385,7 @@ impl WorkerApi for WorkerClient {
         slot_id: &str,
         payload: &LogoutSlotAckPayload,
     ) -> Result<LogoutSlotAckResponse, WorkerError> {
-        let path = format!("/fed/v1/worker/accounts/logout/{slot_id}/ack");
+        let path = format!("/worker/v1/accounts/logout/{slot_id}/ack");
         let body_bytes = encode_checkpoint_json(payload);
         let (status, maybe_body) = self.post_account_raw(&path, &body_bytes)?;
         if status == 404 || status == 204 {
@@ -406,7 +406,7 @@ impl WorkerApi for WorkerClient {
         &self,
         req: &BatchBalanceReportRequest,
     ) -> Result<BatchBalanceReportResponse, WorkerError> {
-        let path = "/fed/v1/worker/accounts/balance";
+        let path = "/worker/v1/accounts/balance";
         let body_bytes = encode_checkpoint_json(req);
         let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
         if status == 404 || status == 204 {
@@ -427,7 +427,7 @@ impl WorkerApi for WorkerClient {
         &self,
         req: &HarnessModelsReportRequest,
     ) -> Result<HarnessModelsReportResponse, WorkerError> {
-        let path = "/fed/v1/worker/models";
+        let path = "/worker/v1/models";
         let body_bytes = encode_checkpoint_json(req);
         let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
         if status == 404 || status == 204 {

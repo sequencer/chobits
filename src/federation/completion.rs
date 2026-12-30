@@ -431,7 +431,7 @@ mod tests {
         use tower::ServiceExt;
         let router = crate::federation::http::fixtures::routes(engine.clone());
         let enable = |subject| {
-            Request::patch("/fed/v1/studio/predict/provider")
+            Request::patch("/api/v1/studio/predict/provider")
                 .header("content-type", "application/json")
                 .header("x-auth-issuer", "idp")
                 .header("x-auth-subject", subject)

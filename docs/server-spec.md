@@ -5,8 +5,9 @@ Version 3.0 · Target specification
 The [architecture](architecture.md) defines the terms and collaboration rules.
 This specification describes what a site must persist, authorize, replicate, and
 schedule. The [worker specification](worker-spec.md) defines the exact claim and
-checkpoint bodies. These are implementation requirements for v3. Existing HTTP
-prefixes such as `/fed/v1` identify route families, independently of this document's version.
+checkpoint bodies. These are implementation requirements for v3. Each HTTP
+listener owns a dedicated versioned prefix (`/api/v1`, `/worker/v1`, `/agent/v1`,
+`/peer/v1`, `/admin/v1`, `/internal/v1`), independently of this document's version.
 
 **Authority follows the operation.** For a thread hosted at A and an agent at B,
 A commits the request and the reply. B authorizes execution, selects a worker,
@@ -122,35 +123,45 @@ recovery in section 6 may transfer live work to a replacement.
 
 | Listener | Authentication | Permitted operations |
 |---|---|---|
-| Auth gateway TCP or Unix socket | Trusted gateway with exactly one nonempty `X-Auth-Issuer` and `X-Auth-Subject` | Studio, account mapping, human APIs |
-| Workspace ingress | Scoped Studio grant checked with core | Workspace Files actions, reads and Git status |
-| Share Server ingress | Scoped Studio or agent grant checked with core | Local blob uploads and downloads |
-| Share Server peer mTLS | Pinned transfer identity and source core authorization | [Peer blob GET](#direct-artifact-transfers) only |
+| Studio static (`site.studio_static`) TCP or Unix socket | None (public static assets; zero DB/engine state) | Prebuilt Studio SPA assets and SPA fallback; plain 404 on `/api`, `/oauth2`, `/worker`, `/agent`, `/peer`, `/admin`, `/internal` |
+| Auth gateway (`site.auth_gateway`) TCP or Unix socket | Trusted gateway with exactly one nonempty `X-Auth-Issuer` and `X-Auth-Subject` | `/api/v1/*` account mapping, Studio/human APIs, and `/api/v1/{health,ready,version,site}` (404 on `/` and all other prefixes) |
+| Workspace ingress (Aigis) | Scoped Studio grant checked with core | `/api/v1/threads/{id}/*` workspace files actions, reads and Git status |
+| Share Server ingress (Babylon) | Scoped Studio or agent grant checked with core | `/api/v1/blobs*` local blob uploads and downloads |
+| Share Server peer mTLS (Babylon) | Pinned transfer identity and source core authorization | `GET /peer/v1/blobs/{sha256}` ([Peer blob GET](#direct-artifact-transfers)) only |
 | Preview host on workspace ingress | One-use ticket or instance cookie and current core decision | [Preview sessions](#81-local-http-surface) |
-| Worker TCP | Configured worker bearer token | Claim and checkpoint |
-| Agent on worker TCP | Server-issued attempt bearer token held by the worker bridge | Operations scoped to the active thread and attempt |
-| Admin Unix socket | Local OS access, socket mode 0600 | Human identity management and peer pairing decisions |
-| Peer mTLS | SPIFFE identity and pinned site key after pairing | Pairing and thread operations |
+| Worker TCP | Configured worker bearer token | `/worker/v1/*` claim, checkpoint, and worker account control |
+| Agent on worker TCP | Server-issued attempt bearer token held by the worker bridge | `/agent/v1/*` operations scoped to the active thread and attempt |
+| Admin Unix socket | Local OS access, socket mode 0600 | `/admin/v1/*` human identity management, offline GC, and peer pairing decisions |
+| Peer mTLS | SPIFFE identity and pinned site key after pairing | `/peer/v1/*` pairing, thread sync, and worker account sync |
 
-The auth gateway authenticates humans through the site's OIDC frontend.
-Resolve `site.auth_gateway` to one mode after environment and CLI overrides.
-Omission selects the local Unix socket. An explicit socket path is exclusive
-with TCP settings. A null value disables Studio and human HTTP routes,
-including browser grants and preview access.
-On TCP require a bind address and a nonempty `site.auth_gateway.trusted_ips`
-list. Deny requests without a known and trusted immediate socket peer.
-Ignore forwarded client addresses for this decision. The proxy strips incoming
-`x-auth-*` and `x-chobits-*`. Reject duplicate, partial, control-character or
-hop-by-hop identity headers and `X-Chobits-Actor` with 400. Missing identity
-returns 401. Only `POST /fed/v1/users/map` may provision an unmapped identity.
-Otherwise return 401 with `details.code = "unmapped_user"` or 403 for archived users.
+The auth gateway authenticates humans through the site's OIDC frontend and
+serves exclusively `/api/v1/*` human APIs (returning JSON 404 on `/` and any
+non-`/api/v1/*` path). Static Studio SPA assets are served on the separate
+`site.studio_static` listener, which holds no database or engine state and
+never accepts cookies or identity headers. Resolve `site.auth_gateway` and
+`site.studio_static` each to one mode after environment and CLI overrides.
+Omission selects the local Unix sockets (`<runtime_dir>/proxy/http.sock` and
+`<runtime_dir>/studio/http.sock`, with `studio_static` disabled by default when
+`auth_gateway` is disabled). An explicit socket path is exclusive with TCP
+settings. A null `auth_gateway` disables human HTTP routes, including browser
+grants and preview access.
+On TCP `auth_gateway`, require a bind address and a nonempty
+`site.auth_gateway.trusted_ips` list. Deny requests without a known and trusted
+immediate socket peer. Ignore forwarded client addresses for this decision.
+The proxy strips incoming `x-auth-*` and `x-chobits-*`. Reject duplicate,
+partial, control-character or hop-by-hop identity headers and
+`X-Chobits-Actor` with 400. Missing identity returns 401. Only
+`POST /api/v1/users/map` may provision an unmapped identity. Otherwise return
+401 with `details.code = "unmapped_user"` or 403 for archived users.
 
 Require a nonempty [worker token](deployment-and-ci.md#worker-token) at startup.
 Worker TCP defaults to loopback and rejects proxy identity headers. Operator
-probes under `/fed/v1/{health,ready,version,site}` expose no private data.
-Never accept a worker credential on a peer or human route. Check live attempt,
-owner, lease, membership, and permitted action on every agent request. A
-superseded attempt loses access even if its bearer token has yet to expire.
+probes under each listener's own prefix (`/{api,worker,peer,admin}/v1/{health,ready,version,site}`,
+plus `/healthz`, `/readyz`, `/version` on worker, peer, and admin listeners)
+expose no private data. Never accept a worker credential on a peer or human
+route. Check live attempt, owner, lease, membership, and permitted action on
+every agent request. A superseded attempt loses access even if its bearer token
+has yet to expire.
 
 Return JSON errors with `error` (string), `status` (HTTP status), and optional
 `details` (object). Use 400 for malformed input, 401 for invalid credentials,
@@ -184,7 +195,7 @@ canonical JSON. A blob digest instead covers the raw bytes.
 
 ### 2.3 Pairing and discovery
 
-Only an explicit console request initiates pairing. Startup never initiates a request. Send a signed pairing request to `POST /fed/v1/peer/pair`. The payload
+Only an explicit console request initiates pairing. Startup never initiates a request. Send a signed pairing request to `POST /peer/v1/pair`. The payload
 contains `site_id`, `site_uuid`, `endpoint`, `public_key_b64`, `description`,
 `features`, `spiffe_id`, `trust_domain`, a fresh UUID `pair_nonce`, and the UTC
 RFC 3339 timestamp `issued_at`. Both sites retain the signed issue time as
@@ -201,7 +212,7 @@ cannot reset the deadline and completed decisions keep their status.
    to approve unless `site.federation.auto_accept_peers` matches the verified
    initiator or an identical pin already exists. Return the inbound request
    ID and status. For a manual decision send the local site tuple, decision
-   and original nonce as a signed acknowledgment to `POST /fed/v1/peer/pair/ack`.
+   and original nonce as a signed acknowledgment to `POST /peer/v1/pair/ack`.
    Match the outbound request by peer identity and nonce. Check expiry inside
    the write transaction for every decision, including automatic acceptance,
    the initiating site's response handling and signed acknowledgments.
@@ -218,7 +229,7 @@ and decide an inbound request at `POST /admin/v1/peers/requests/{id}/decision`.
 The two IDs are local to their respective sites. The initiating CLI waits
 for its own request and exits successfully only on approval.
 
-Authenticate `GET /fed/v1/discover?q=...`. Match all whitespace-separated tokens
+Authenticate `GET /api/v1/discover?q=...` (human) or `GET /agent/v1/discover?q=...` (agent). Match all whitespace-separated tokens
 case-insensitively across locally published site resources and mirrored peer
 services. Publish only discoverable, active resources.
 For agents, discovery reads the local cache of thread participants.
@@ -287,7 +298,7 @@ search, dashboard counts, and live events by current access. File routes
 always address the viewer's local workspace under local authorization.
 
 Studio thread detail includes the latest 50 posts. For a history page, use
-`GET /fed/v1/threads/{id}/posts` with an exclusive `before` or `after` sequence
+`GET /api/v1/threads/{id}/posts` with an exclusive `before` or `after` sequence
 cursor. Supplying both returns HTTP 400. With neither cursor the server returns
 the latest page. The server returns the nearest matching posts in ascending
 sequence order, applies `include_folded` before paging, and clamps `limit` to
@@ -309,16 +320,16 @@ direct links. Reopening restores the thread to open lists.
 
 Studio bootstrap groups authorized wiki pages in `wikiByProject`. Project
 administrators can
-pin threads for the project with `PUT` or `DELETE /fed/v1/threads/{id}/pin`.
-Personal pins use `/fed/v1/me/pinned-threads/{id}`.
+pin threads for the project with `PUT` or `DELETE /api/v1/threads/{id}/pin`.
+Personal pins use `/api/v1/me/pinned-threads/{id}`.
 
-`GET /fed/v1/studio/project-activity?projectId={id}` requires project access.
+`GET /api/v1/studio/project-activity?projectId={id}` requires project access.
 Omit the parameter to list visible Uncategorized activity. Each local thread
 ID maps to previews of up to six recent unfolded posts and any running agents.
 Post bodies over 600 characters are excerpted. These previews never mark
 posts read or replace full thread detail.
 
-`PUT /fed/v1/projects/{id}/threads/{localId}/plan` replaces and returns the
+`PUT /api/v1/projects/{id}/threads/{localId}/plan` replaces and returns the
 shared plan of an open thread hosted in that project. Require project admin
 rights. Reject a closed thread with 409 and an unrelated local ID with 404.
 For example, a coordinator can place a thread into review with this request.
@@ -344,7 +355,7 @@ The cronjob, secret, lease minting and gate hold list responses are JSON arrays.
 #### Thread secret grants
 
 Only the local human owner may prepare a grant with
-`POST /fed/v1/me/secrets/leases`. Studio supplies `threadId` for a reply
+`POST /api/v1/me/secrets/leases`. Studio supplies `threadId` for a reply
 and omits it for a new thread. For example, a draft for five shared reads
 over one hour uses this request.
 
@@ -373,7 +384,7 @@ site. A rename preserves published names and cancels drafts. On upgrade
 revoke legacy execution leases and all drafts prepared before explicit
 scope consent. Preserve saved secrets, published thread grants and prior reads.
 
-Bind a grant to the saved secret version. `PATCH /fed/v1/me/secrets/{id}`
+Bind a grant to the saved secret version. `PATCH /api/v1/me/secrets/{id}`
 with a new value advances the version and revokes all grants by default.
 An optional `preserveGrantIds` array explicitly selects published grants to
 carry forward. Require unique, unrevoked, unexpired, unexhausted grants of
@@ -393,12 +404,12 @@ Recheck the attempt, thread and membership inside the write transaction.
 
 | Operation | Behavior |
 |---|---|
-| `GET /fed/v1/threads/{thread_id}/secret-grants` | Thread readers see active local names, owner, source post, grant time, issuing and approved sites, expiry and usage. Only the owner sees the lease ID and eligible sites. |
-| `POST /fed/v1/me/secret-leases/{lease_id}/revoke` | Owner revokes a draft or grant and receives the updated metadata. |
-| `PUT /fed/v1/me/secret-leases/{lease_id}/sites` | Home grant owner replaces extra executing sites with `allowedSites`. Compare required `expectedSecretVersion` and `expectedAllowedSites` (default empty) with the current version and approvals and reject stale updates with 409. Return 204 on success. |
-| `GET /fed/v1/me/secrets/{id}/accesses` | Owner-only grant metadata, successful accesses and latest 200 audit events, newest first. Events remain accessible by ID after deletion. |
-| `GET /fed/v1/agent/secrets/{name}` | Authenticate the current agent attempt and return plaintext with `Cache-Control: no-store` only on success. |
-| `POST /fed/v1/peer/threads/secret` | Live redemption of an explicitly approved home grant by a participating executing site. |
+| `GET /api/v1/threads/{thread_id}/secret-grants` | Thread readers see active local names, owner, source post, grant time, issuing and approved sites, expiry and usage. Only the owner sees the lease ID and eligible sites. |
+| `POST /api/v1/me/secret-leases/{lease_id}/revoke` | Owner revokes a draft or grant and receives the updated metadata. |
+| `PUT /api/v1/me/secret-leases/{lease_id}/sites` | Home grant owner replaces extra executing sites with `allowedSites`. Compare required `expectedSecretVersion` and `expectedAllowedSites` (default empty) with the current version and approvals and reject stale updates with 409. Return 204 on success. |
+| `GET /api/v1/me/secrets/{id}/accesses` | Owner-only grant metadata, successful accesses and latest 200 audit events, newest first. Events remain accessible by ID after deletion. |
+| `GET /agent/v1/secrets/{name}` | Authenticate the current agent attempt and return plaintext with `Cache-Control: no-store` only on success. |
+| `POST /peer/v1/threads/secret` | Live redemption of an explicitly approved home grant by a participating executing site. |
 
 Require an active ordinary execution, active agent membership, an open thread,
 continued owner access, and an unrevoked, unexpired grant with uses left.
@@ -434,7 +445,7 @@ Thread summaries include the visible post count, running agents, unread
 count and unhandled mention sequences. Each unhandled mention also includes
 its sequence, author, timestamp, viewer flags and up to 300 characters of
 text for Activity. Opening the thread loads its paginated timeline separately.
-For `POST /fed/v1/inbox/read-all` and `POST /fed/v1/inbox/mentions/handle-all`,
+For `POST /api/v1/inbox/read-all` and `POST /api/v1/inbox/mentions/handle-all`,
 an explicit `watermarks` object maps local thread IDs to inclusive post
 sequences. Omitted threads and later posts are untouched. An empty map
 acknowledges nothing. Omitting the map applies the operation to the current
@@ -447,7 +458,7 @@ color. Omitting the field preserves it. A saved new-thread draft can carry
 the same optional `spawnAgent` settings as thread creation. Saving the draft
 does not provision an agent. Validate the settings when creating the thread.
 
-For `GET /fed/v1/studio/events`, sample `bootId` and `currentSeq` before the
+For `GET /api/v1/studio/events`, sample `bootId` and `currentSeq` before the
 first bootstrap read. Connect with `?after=<bootId>:<currentSeq>`. On reconnect
 prefer `Last-Event-ID`. The first event is `hello` with `bootId`, `currentSeq`,
 and one of the following `resume` values.
@@ -492,7 +503,7 @@ cursor in one transaction. A local read must never see half a Fuse operation.
 
 ### 4.2 Peer operations
 
-All paths below are relative to `/fed/v1/peer`. Use POST with signed JSON except
+All paths below are relative to `/api/v1/peer`. Use POST with signed JSON except
 for blob reads. A request payload has these fields. The example submits a
 reply to a thread hosted on another site.
 
@@ -679,7 +690,7 @@ author, and parent stable.
 #### Post edits (append-only)
 
 An active human author (`talk` or higher) on an open thread may edit their own
-unfolded, non-agreement post via `PATCH /fed/v1/threads/{id}/posts/{seq}` (or
+unfolded, non-agreement post via `PATCH /api/v1/threads/{id}/posts/{seq}` (or
 peer `/threads/submit` with `kind: "edit_post"`), supplying `body`, optional
 replacement `attachments` (structured manifests resolved against `blob_stages`
 or existing thread publications), optional `silent` / `skippedTargets`, and
@@ -779,7 +790,7 @@ to remote sites, and starts no worker harness session. An account is
 materialized lazily only when a post targets the reserved agent, gated by one
 unified Execution Gate hold.
 
-| Local HTTP route under `/fed/v1` | Caller and result |
+| Local HTTP route under `/api/v1` | Caller and result |
 |---|---|
 | `GET /agent/workers` | An active agent reads the catalog for its thread. Return 200 and an array. |
 | `POST /agent/spawn` | An ordinary writable attempt reserves an agent identity in this thread. Return 201 and the reservation record (including `address` and `handle`). |
@@ -1181,7 +1192,7 @@ single-segment top-level subdirectories `<workspace_id>/<dir>` (`dir` matching
 per workspace). Repository registrations and credentials are site-local and
 never replicate to peers.
 
-| Method and path (relative to `/fed/v1`) | Access and effect |
+| Method and path (relative to `/api/v1`) | Access and effect |
 |---|---|
 | `POST /me/git/test` | Authenticated human. Probe `{repoUrl, auth, username, secretId}` with `git ls-remote --symref` using the caller's own secret. Return `branches`, `baseRef`, and derived `dirName` without saving. |
 | `GET /me/git-history` | Authenticated human. List the caller's private recent clone presets (metadata only; clears `secretId` and flags `secretMissing: true` if a referenced secret was deleted). |
@@ -1252,7 +1263,7 @@ dirtying the Git working tree on unsent drafts.
    Create missing parent folders using the same contained folder operation as
    Files.
 2. Stream directly to the workspace origin using
-   `PUT /fed/v1/threads/{id}/files/{path}` with `application/octet-stream`
+   `PUT /api/v1/threads/{id}/files/{path}` with `application/octet-stream`
    and `If-None-Match: *`. Reject JSON editor bodies with 415 and missing
    or conflicting preconditions with 400. Never replace an existing entry.
 3. Stream to a private temporary file on the same filesystem. Return 413
@@ -1353,7 +1364,7 @@ The [worker commands](worker-spec.md#46-portable-work-products) define
 selection, download and extraction.
 
 1. [Stage an explicit copy](#75-object-storage-and-garbage-collection).
-   Studio streams a device file directly to the Share Server (`POST /fed/v1/blobs`);
+   Studio streams a device file directly to the Share Server (`POST /api/v1/blobs`);
    agents use `erza blob upload`. Both return a verified manifest for the
    draft. Pre-thread human uploads store a private `blob_stages` row with
    `home_site = ''` and `thread_id = ''` scoped to `actor_address`, consumed
@@ -1395,16 +1406,16 @@ selection, download and extraction.
 - **Agents.** Show the [attachment metadata and CLI commands](worker-spec.md#46-portable-work-products).
   Keep service credentials and endpoint selection in the worker bridge.
 - **HTTP clients and streaming browser downloads.** After obtaining a
-  [grant](#direct-studio-requests), send `POST {babylonOrigin}/fed/v1/blobs` with
-  raw bytes to stage a copy or `GET {babylonOrigin}/fed/v1/blobs/{sha256}` to
+  [grant](#direct-studio-requests), send `POST {babylonOrigin}/api/v1/blobs` with
+  raw bytes to stage a copy or `GET {babylonOrigin}/api/v1/blobs/{sha256}` to
   download one. Include the display basename as the `name` query parameter on
   the upload and in its grant request. Download grants may carry optional
   `intent.name` and `intent.media_type` from the committed manifest so
   deduplicated blobs serve accurate `Content-Disposition` and `Content-Type`
   headers. POST returns a verified manifest for the post's `attachments` array.
   GET returns the authorized bytes using `Authorization: Bearer <grant>`. Both
-  `GET {babylonOrigin}/fed/v1/blobs/{sha256}` and raw binary
-  `GET {aigisOrigin}/fed/v1/threads/{id}/files/{path}` (with
+  `GET {babylonOrigin}/api/v1/blobs/{sha256}` and raw binary
+  `GET {aigisOrigin}/api/v1/threads/{id}/files/{path}` (with
   `Accept: application/octet-stream`) advertise `Accept-Ranges: bytes`, emit
   strong quoted SHA-256 `ETag` headers, and honor RFC 9110 single-range
   `Range: bytes=...` and strong-ETag `If-Range` headers (`206 Partial Content`
@@ -1419,8 +1430,8 @@ selection, download and extraction.
   large browser downloads (up to 512 MiB) without buffering the full response
   in JavaScript memory or placing credentials in URLs, Studio may submit a
   single-use, 30-second grant in a form `POST` body to
-  `POST {babylonOrigin}/fed/v1/blobs/{sha256}/download` (or
-  `POST {aigisOrigin}/fed/v1/threads/{id}/files/{path}/download` for raw
+  `POST {babylonOrigin}/api/v1/blobs/{sha256}/download` (or
+  `POST {aigisOrigin}/api/v1/threads/{id}/files/{path}/download` for raw
   workspace files), returning a streamed attachment download. Use HTTPS for
   public origins. Plain HTTP is limited to explicit loopback development
   deployments. Never embed a credential in a URL.
@@ -1521,7 +1532,7 @@ Core handles decisions and transfer metadata only. No upload or download
 body traverses core. Use bounded streams with backpressure. Reject redirects
 and keep external credentials out of internal requests.
 
-- **Worker.** The bridge calls `POST /fed/v1/agent/grants` on worker TCP with
+- **Worker.** The bridge calls `POST /agent/v1/grants` on worker TCP with
   its attempt token. Use the [Studio grant schema](#direct-studio-requests)
   restricted to `babylon` and derive the thread from the attempt. Omit
   `threadId`. Bind the grant to the live attempt and return the configured
@@ -1537,7 +1548,7 @@ and keep external credentials out of internal requests.
   peer control routes. Keep site signing keys in core.
 - **Fetch.** For missing bytes the receiving core authorizes the source site,
   ThreadRef, digest, expected length and pending operation ID if applicable.
-  Its Share Server uses only the configured peer origin and `GET /fed/v1/peer/blobs/{sha256}`
+  Its Share Server uses only the configured peer origin and `GET /peer/v1/blobs/{sha256}`
   with `home_site`, `thread_id` and, for pending transfers, `operation_id`.
   The source Share Server sends the authenticated identity and request
   scope to its core. Require a published reference and active membership
@@ -1554,21 +1565,21 @@ Bind TCP to loopback by default. Explicit non-loopback ingress must leave
 internal listeners on loopback. Keep OAuth cookies host-only on Studio.
 Bootstrap returns `aigisOrigin` (null when disabled) and `babylonOrigin`.
 Operators may either route `aigisOrigin` and `babylonOrigin` on the same
-origin as Studio by path at the reverse proxy (forwarding `/fed/v1/blobs*` to
-Babylon and `/fed/v1/threads/*/files*`, `/fed/v1/threads/*/folders`,
-`/fed/v1/threads/*/files-rename`, `/fed/v1/threads/*/git/status` directly to
+origin as Studio by path at the reverse proxy (forwarding `/api/v1/blobs*` to
+Babylon and `/api/v1/threads/*/files*`, `/api/v1/threads/*/folders`,
+`/api/v1/threads/*/files-rename`, `/api/v1/threads/*/git/status` directly to
 Aigis, bypassing core and eliminating CORS preflights) or expose dedicated
 origins. Direct transfers always bypass the Studio listener on core.
 
 Before a direct request, Studio sends the intended operation to the core
-with an authenticated `POST /fed/v1/studio/grants`. For example, to create
+with an authenticated `POST /api/v1/studio/grants`. For example, to create
 `uploads/sample.txt` containing the three bytes `abc`, send the following body.
 
 ```json
 {
   "service": "aigis",
   "method": "PUT",
-  "path": "/fed/v1/threads/th-42/files/uploads/sample.txt",
+  "path": "/api/v1/threads/th-42/files/uploads/sample.txt",
   "query": {},
   "threadId": "th-42",
   "intent": {
@@ -1587,7 +1598,7 @@ published artifact uses the following form.
 {
   "service": "babylon",
   "method": "GET",
-  "path": "/fed/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "path": "/api/v1/blobs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "query": {},
   "threadId": "th-42"
 }
@@ -1602,9 +1613,9 @@ published artifact uses the following form.
   segment after decoding each once. Reject malformed escapes and encoded
   separators before applying the [file rules](#71-local-files).
 - Omit `intent` for single-path DELETE and workspace reads. For Studio
-  workspace browsing (`GET /fed/v1/threads/{id}/files*`,
-  `GET /fed/v1/threads/{id}/git/status`), `POST /fed/v1/studio/grants` may
-  issue a short-TTL (60-second) thread-scoped read grant (`path: "/fed/v1/threads/{id}/files*"`)
+  workspace browsing (`GET /api/v1/threads/{id}/files*`,
+  `GET /api/v1/threads/{id}/git/status`), `POST /api/v1/studio/grants` may
+  issue a short-TTL (60-second) thread-scoped read grant (`path: "/api/v1/threads/{id}/files*"`)
   so browsing multiple files in read-only Monaco does not mint a grant per
   click; write and mutate grants remain single-use and bound to exact method,
   path, query and intent. For JSON Files actions use the exact body from
@@ -1819,7 +1830,7 @@ and [manual blob collection](#manual-garbage-collection).
 The running server selects the site and database. An explicit offline
 `person bootstrap` can provision a first administrator when none exists.
 
-The following routes are relative to `/fed/v1`. Route IDs resolve locally to
+The following routes are relative to `/api/v1`. Route IDs resolve locally to
 ThreadRefs. Forward shared mutations to the home with authenticated attribution.
 Do not expose peer credentials to browsers or harnesses.
 
@@ -2043,9 +2054,9 @@ implement the v3 claim schema and reject any claim without a `ThreadRef`.
 
 ### 8.4 Service availability
 
-Core liveness (`/healthz`, `/fed/v1/health`) returns 200 while live and 503
+Core liveness (`/healthz`, `/{api,worker,peer,admin}/v1/health`) returns 200 while live and 503
 during shutdown. Apply the first matching row to both `/readyz` and
-`/fed/v1/ready`. Route collaboration by `ready`. Never restart core for
+`/{api,worker,peer,admin}/v1/ready`. Route collaboration by `ready`. Never restart core for
 dependency degradation.
 
 | Condition | HTTP | `ready` | `status` |

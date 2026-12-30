@@ -1100,26 +1100,26 @@ pub fn workspace_api_router(state: WorkspaceIngressState) -> Router {
     let cors_cfg = state.cors.clone();
     Router::new()
         .route(
-            "/fed/v1/threads/{thread_id}/files",
+            "/api/v1/threads/{thread_id}/files",
             get(ws_ingress_list_files).delete(ws_ingress_delete_batch),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/files/{*path}",
+            "/api/v1/threads/{thread_id}/files/{*path}",
             get(ws_ingress_read_file)
                 .put(ws_ingress_put_file.layer(DefaultBodyLimit::disable()))
                 .post(ws_ingress_download_file_form.layer(DefaultBodyLimit::max(4096)))
                 .delete(ws_ingress_delete_single),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/folders",
+            "/api/v1/threads/{thread_id}/folders",
             post(ws_ingress_create_folder),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/files-rename",
+            "/api/v1/threads/{thread_id}/files-rename",
             post(ws_ingress_rename),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/git/status",
+            "/api/v1/threads/{thread_id}/git/status",
             get(ws_ingress_git_status),
         )
         .route(
@@ -1235,7 +1235,7 @@ async fn ws_ingress_list_files(
             token,
             service: "aigis".to_owned(),
             method: "GET".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files"),
+            path: format!("/api/v1/threads/{thread_id}/files"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1262,7 +1262,7 @@ async fn ws_ingress_read_file(
             token,
             service: "aigis".to_owned(),
             method: "GET".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files/{rel}"),
+            path: format!("/api/v1/threads/{thread_id}/files/{rel}"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1358,7 +1358,7 @@ async fn ws_ingress_download_file_form(
             token: form.grant,
             service: "aigis".to_owned(),
             method: "POST".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files/{rel}/download"),
+            path: format!("/api/v1/threads/{thread_id}/files/{rel}/download"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1424,7 +1424,7 @@ async fn ws_ingress_put_file(
             token,
             service: "aigis".to_owned(),
             method: "PUT".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files/{rel}"),
+            path: format!("/api/v1/threads/{thread_id}/files/{rel}"),
             query,
             if_none_match: Some("*".to_owned()),
             content_type: Some("application/octet-stream".to_owned()),
@@ -1484,7 +1484,7 @@ async fn ws_ingress_create_folder(
             token,
             service: "aigis".to_owned(),
             method: "POST".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/folders"),
+            path: format!("/api/v1/threads/{thread_id}/folders"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1527,7 +1527,7 @@ async fn ws_ingress_rename(
             token,
             service: "aigis".to_owned(),
             method: "POST".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files-rename"),
+            path: format!("/api/v1/threads/{thread_id}/files-rename"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1572,7 +1572,7 @@ async fn ws_ingress_delete_single(
             token,
             service: "aigis".to_owned(),
             method: "DELETE".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files/{rel}"),
+            path: format!("/api/v1/threads/{thread_id}/files/{rel}"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1603,7 +1603,7 @@ async fn ws_ingress_delete_batch(
             token,
             service: "aigis".to_owned(),
             method: "DELETE".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/files"),
+            path: format!("/api/v1/threads/{thread_id}/files"),
             query,
             if_none_match: None,
             content_type: None,
@@ -1644,7 +1644,7 @@ async fn ws_ingress_git_status(
             token,
             service: "aigis".to_owned(),
             method: "GET".to_owned(),
-            path: format!("/fed/v1/threads/{thread_id}/git/status"),
+            path: format!("/api/v1/threads/{thread_id}/git/status"),
             query,
             if_none_match: None,
             content_type: None,

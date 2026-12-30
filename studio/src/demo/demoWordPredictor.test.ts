@@ -64,14 +64,14 @@ describe('demo-only browser Norvig WebPrior & per-persona N-gram predictor', () 
     server.setPersona('alice@hq');
 
     // Prime hydration for alice@hq
-    const initial = await server.handleRequest('POST', '/fed/v1/studio/predict/complete', {
+    const initial = await server.handleRequest('POST', '/api/v1/studio/predict/complete', {
       before: 'Inspect the ',
       prefix: 'quasiflux',
     });
     expect((initial.body as { suffix?: string }).suffix).toBeUndefined();
 
     // Alice posts twice using a novel domain noun (meets min_count = 2 eligibility)
-    await server.handleRequest('POST', '/fed/v1/threads', {
+    await server.handleRequest('POST', '/api/v1/threads', {
       title: 'Quasifluxordinator calibration',
       prompt:
         'Please audit the quasifluxordinator handshake and quasifluxordinator telemetry.',
@@ -81,7 +81,7 @@ describe('demo-only browser Norvig WebPrior & per-persona N-gram predictor', () 
 
     const aliceLearned = await server.handleRequest(
       'POST',
-      '/fed/v1/studio/predict/complete',
+      '/api/v1/studio/predict/complete',
       {
         before: 'Please audit the ',
         prefix: 'quasiflux',
@@ -93,7 +93,7 @@ describe('demo-only browser Norvig WebPrior & per-persona N-gram predictor', () 
     server.setPersona('bob@laptop');
     const bobIsolated = await server.handleRequest(
       'POST',
-      '/fed/v1/studio/predict/complete',
+      '/api/v1/studio/predict/complete',
       {
         before: 'Please audit the ',
         prefix: 'quasiflux',
@@ -106,7 +106,7 @@ describe('demo-only browser Norvig WebPrior & per-persona N-gram predictor', () 
     server.setPersona('alice@hq');
     const afterReset = await server.handleRequest(
       'POST',
-      '/fed/v1/studio/predict/complete',
+      '/api/v1/studio/predict/complete',
       {
         before: 'Please audit the ',
         prefix: 'quasiflux',

@@ -70,7 +70,7 @@ async fn map_user(
     name: &str,
 ) -> Address {
     let v: Value = http
-        .post(format!("{url}/fed/v1/users/map"))
+        .post(format!("{url}/api/v1/users/map"))
         .header("x-auth-issuer", issuer)
         .header("x-auth-subject", subject)
         .json(&json!({ "name": name, "displayName": name }))
@@ -151,7 +151,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 
     // 1. Alice creates a project with custom icon/color, adds Bob as `read`, creates a Wiki page.
     let proj_resp: Value = http
-        .post(format!("{url}/fed/v1/projects"))
+        .post(format!("{url}/api/v1/projects"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -176,7 +176,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     assert!(proj_resp["members"].as_array().unwrap().iter().any(|m| {
         m["address"] == bob.as_canonical() && m["permission"] == "talk"
     }));
-    http.patch(format!("{url}/fed/v1/projects/{proj_id}/members/{}", bob.as_canonical()))
+    http.patch(format!("{url}/api/v1/projects/{proj_id}/members/{}", bob.as_canonical()))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "permission": "read" }))
@@ -187,7 +187,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .unwrap();
 
     let updated_proj: Value = http
-        .patch(format!("{url}/fed/v1/projects/{proj_id}"))
+        .patch(format!("{url}/api/v1/projects/{proj_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "icon": "flame" }))
@@ -205,14 +205,14 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         m["address"] == bob.as_canonical() && m["permission"] == "read"
     }));
     let cleared: Value = http
-        .patch(format!("{url}/fed/v1/projects/{proj_id}"))
+        .patch(format!("{url}/api/v1/projects/{proj_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "color": null }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(cleared.get("color"), Some(&Value::Null));
 
-    http.put(format!("{url}/fed/v1/projects/{proj_id}/wiki/arch"))
+    http.put(format!("{url}/api/v1/projects/{proj_id}/wiki/arch"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "groupName": "Design", "title": "Architecture", "body": "# Arch" }))
@@ -222,7 +222,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .error_for_status()
         .unwrap();
     let wiki_list: Value = http
-        .get(format!("{url}/fed/v1/projects/{proj_id}/wiki"))
+        .get(format!("{url}/api/v1/projects/{proj_id}/wiki"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -238,7 +238,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 
     // Personal draft CRUD (`user_thread_drafts`).
     let draft: Value = http
-        .post(format!("{url}/fed/v1/me/thread-drafts"))
+        .post(format!("{url}/api/v1/me/thread-drafts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -262,14 +262,14 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .await
         .unwrap();
     let draft_id = draft["id"].as_str().unwrap().to_owned();
-    let fresh: Value = http.get(format!("{url}/fed/v1/studio/bootstrap"))
+    let fresh: Value = http.get(format!("{url}/api/v1/studio/bootstrap"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(fresh["userThreadDrafts"][0]["repositories"][0]["baseRef"], "feature/test");
     assert_eq!(fresh["userThreadDrafts"][0]["spawnAgent"]["model"], "test-model");
     assert_eq!(fresh["userThreadDrafts"][0]["spawnAgent"], draft["spawnAgent"]);
-    http.delete(format!("{url}/fed/v1/me/thread-drafts/{draft_id}"))
+    http.delete(format!("{url}/api/v1/me/thread-drafts/{draft_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -280,7 +280,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 
     // 2. Bob (`read` project member) can read project thread but CANNOT post (403).
     let th_proj: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -298,7 +298,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .unwrap();
     let th_proj_id = th_proj["id"].as_str().unwrap().to_owned();
     assert_eq!(
-        http.get(format!("{url}/fed/v1/threads/{th_proj_id}"))
+        http.get(format!("{url}/api/v1/threads/{th_proj_id}"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
             .send()
@@ -309,7 +309,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         200
     );
     assert_eq!(
-        http.post(format!("{url}/fed/v1/threads/{th_proj_id}/posts"))
+        http.post(format!("{url}/api/v1/threads/{th_proj_id}/posts"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
             .json(&json!({ "body": "read-only cannot post" }))
@@ -323,7 +323,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 
     // 3. Unassigned thread (`projectId: null`) is private to creator/members/site_admin.
     let th_priv: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "title": "Private thread", "body": "Private" }))
@@ -337,7 +337,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .unwrap();
     let th_priv_id = th_priv["id"].as_str().unwrap().to_owned();
     assert_eq!(
-        http.get(format!("{url}/fed/v1/threads/{th_priv_id}"))
+        http.get(format!("{url}/api/v1/threads/{th_priv_id}"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
             .send()
@@ -348,7 +348,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         403
     );
     assert_eq!(
-        http.get(format!("{url}/fed/v1/threads/{th_priv_id}"))
+        http.get(format!("{url}/api/v1/threads/{th_priv_id}"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-admin")
             .send()
@@ -363,7 +363,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let as_user = |request: reqwest::RequestBuilder, subject: &str| {
         request.header("x-auth-issuer", "idp").header("x-auth-subject", subject)
     };
-    let plan_url = format!("{url}/fed/v1/projects/{proj_id}/threads/{th_proj_id}/plan");
+    let plan_url = format!("{url}/api/v1/projects/{proj_id}/threads/{th_proj_id}/plan");
     let plan = json!({"stage":"in_review", "priority":"high", "owner":bob.as_canonical()});
     let put_plan = |subject: &str, body: &Value| as_user(http.put(&plan_url), subject).json(body);
     assert_eq!(put_plan("sub-bob", &plan).send().await.unwrap().status(), 403);
@@ -377,7 +377,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let saved: Value = put_plan("sub-alice", &plan).send().await.unwrap()
         .error_for_status().unwrap().json().await.unwrap();
     assert_eq!(saved, plan);
-    let thread_url = format!("{url}/fed/v1/threads/{th_proj_id}");
+    let thread_url = format!("{url}/api/v1/threads/{th_proj_id}");
     let pin_url = format!("{thread_url}/pin");
     assert_eq!(as_user(http.put(&pin_url), "sub-bob").send().await.unwrap().status(), 403);
     as_user(http.put(&pin_url), "sub-alice").send().await.unwrap().error_for_status().unwrap();
@@ -387,7 +387,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     assert_eq!(detail["pinned"], true);
     assert_eq!(detail["currentSeq"], th_proj["currentSeq"]);
     assert_eq!(detail["revision"], th_proj["revision"]);
-    let activity_url = format!("{url}/fed/v1/studio/project-activity");
+    let activity_url = format!("{url}/api/v1/studio/project-activity");
     let scope = format!("{activity_url}?projectId={proj_id}");
     let activity: Value = as_user(http.get(&scope), "sub-bob").send().await.unwrap()
         .error_for_status().unwrap().json().await.unwrap();
@@ -402,7 +402,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     assert!(own.get(&th_proj_id).is_none());
 
     // 4. Closed thread rejects new posts (409 Conflict).
-    http.patch(format!("{url}/fed/v1/threads/{th_priv_id}"))
+    http.patch(format!("{url}/api/v1/threads/{th_priv_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "status": "closed" }))
@@ -412,7 +412,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .error_for_status()
         .unwrap();
     assert_eq!(
-        http.post(format!("{url}/fed/v1/threads/{th_priv_id}/posts"))
+        http.post(format!("{url}/api/v1/threads/{th_priv_id}/posts"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&json!({ "body": "closed!" }))
@@ -427,7 +427,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     // Closed threads remain available to every authorized viewer via bootstrap.
     for subject in ["sub-alice", "sub-admin"] {
         let bootstrap: Value = http
-            .get(format!("{url}/fed/v1/studio/bootstrap"))
+            .get(format!("{url}/api/v1/studio/bootstrap"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", subject)
             .send()
@@ -452,7 +452,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let hidden: Value = as_user(http.get(&activity_url), "sub-alice").send().await.unwrap()
         .error_for_status().unwrap().json().await.unwrap();
     assert!(hidden.get(&th_priv_id).is_none());
-    let member_url = format!("{url}/fed/v1/projects/{proj_id}/members/{}", bob.as_canonical());
+    let member_url = format!("{url}/api/v1/projects/{proj_id}/members/{}", bob.as_canonical());
     as_user(http.delete(member_url), "sub-alice").send().await.unwrap().error_for_status().unwrap();
     assert_eq!(as_user(http.get(&scope), "sub-bob").send().await.unwrap().status(), 403);
     let patch_thread = |body: Value| as_user(http.patch(&thread_url), "sub-alice").json(&body);
@@ -497,7 +497,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     let http = reqwest::Client::new();
 
     let th: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "title": "Workspace FS", "body": "Start" }))
@@ -515,7 +515,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // JSON editor PUT is retired -> 415 Unsupported Media Type.
     let json_put = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .put(format!("{url}/api/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "content": "pub fn answer() -> u32 { 42 }\n" }))
@@ -526,7 +526,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // Binary PUT without If-None-Match: * or with If-Match -> 400 Bad Request.
     let missing_precond = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .put(format!("{url}/api/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -537,7 +537,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     assert_eq!(missing_precond.status().as_u16(), 400);
 
     let bad_if_match = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .put(format!("{url}/api/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -550,7 +550,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // Create-only raw binary PUT -> 201 Created with strong ETag and size_bytes.
     let put1 = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .put(format!("{url}/api/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -575,7 +575,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     // Upload a binary file and create a >512 KiB file on disk; both must be listed in metadata.
     let bin_bytes: Vec<u8> = vec![0x00, 0x01, 0x89, 0x50, 0x4e, 0x47, 0xff];
     let put_bin = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/bin%2Fdata.bin"))
+        .put(format!("{url}/api/v1/threads/{thread_id}/files/bin%2Fdata.bin"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -595,7 +595,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     fs::write(ws_root.join("large.txt"), &big_bytes).unwrap();
 
     let listed: Value = http
-        .get(format!("{url}/fed/v1/threads/{thread_id}/files"))
+        .get(format!("{url}/api/v1/threads/{thread_id}/files"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -634,7 +634,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // Raw binary GET downloads binary and >512 KiB files with ETag.
     let raw_bin_resp = http
-        .get(format!("{url}/fed/v1/threads/{thread_id}/files/bin%2Fdata.bin"))
+        .get(format!("{url}/api/v1/threads/{thread_id}/files/bin%2Fdata.bin"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::ACCEPT, "application/octet-stream")
@@ -649,7 +649,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     // Local worker edits `src/lib.rs` directly; create-only PUT onto occupied path -> 409 preserving bytes.
     fs::write(ws_root.join("src/lib.rs"), "local change\n").unwrap();
     let duplicate_create = http
-        .put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .put(format!("{url}/api/v1/threads/{thread_id}/files/src%2Flib.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -665,7 +665,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     );
 
     let rename_resp: Value = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/files-rename"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/files-rename"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "from": "src/lib.rs", "to": "src/renamed.rs" }))
@@ -681,7 +681,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     assert!(!ws_root.join("src/lib.rs").exists());
 
     let read_file = http
-        .get(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Frenamed.rs"))
+        .get(format!("{url}/api/v1/threads/{thread_id}/files/src%2Frenamed.rs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -699,7 +699,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // Retired `POST /files-import` route MUST be absent (Workspace never pushes into Share Server).
     let retired_import = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/files-import"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/files-import"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "path": "bin/data.bin", "expected_version": bin_etag }))
@@ -712,7 +712,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     // even after workspace files change.
     let intro_bytes = b"immutable opening attachment\x00\xff".to_vec();
     let staged_intro: Value = http
-        .post(format!("{url}/fed/v1/blobs?name=intro.bin"))
+        .post(format!("{url}/api/v1/blobs?name=intro.bin"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -730,7 +730,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     assert_eq!(staged_intro["size_bytes"], intro_bytes.len() as u64);
 
     let th_with_att: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({
@@ -753,7 +753,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .unwrap();
     let att_tid = th_with_att["id"].as_str().unwrap().to_owned();
     let dl_intro = http
-        .get(format!("{url}/fed/v1/blobs/{intro_sha}?thread_id={att_tid}"))
+        .get(format!("{url}/api/v1/blobs/{intro_sha}?thread_id={att_tid}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -767,7 +767,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     assert_eq!(dl_intro.as_ref(), intro_bytes.as_slice());
 
     // Updating thread summary persists and returns committed `summaryAuthor`.
-    http.put(format!("{url}/fed/v1/threads/{thread_id}/summary"))
+    http.put(format!("{url}/api/v1/threads/{thread_id}/summary"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "summary": "Updated summary citing file:///src/renamed.rs" }))
@@ -777,7 +777,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .error_for_status()
         .unwrap();
     let detail_after_summary: Value = http
-        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .get(format!("{url}/api/v1/threads/{thread_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -798,7 +798,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     // Reject path traversal & `.git` paths (400).
     assert_eq!(
         http.put(format!(
-            "{url}/fed/v1/threads/{thread_id}/files/..%2Fescape.txt"
+            "{url}/api/v1/threads/{thread_id}/files/..%2Fescape.txt"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
@@ -814,7 +814,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     );
     assert_eq!(
         http.put(format!(
-            "{url}/fed/v1/threads/{thread_id}/files/.git%2Fconfig"
+            "{url}/api/v1/threads/{thread_id}/files/.git%2Fconfig"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
@@ -839,7 +839,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
             .success()
     );
     let git_real: Value = http
-        .get(format!("{url}/fed/v1/threads/{thread_id}/git/status"))
+        .get(format!("{url}/api/v1/threads/{thread_id}/git/status"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -855,7 +855,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     #[cfg(unix)]
     {
         let th_sym: Value = http
-            .post(format!("{url}/fed/v1/threads"))
+            .post(format!("{url}/api/v1/threads"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-owner")
             .json(&json!({ "title": "Symlink git", "body": "Start" }))
@@ -871,7 +871,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         let sym_ws_id = th_sym["workspaceId"].as_str().unwrap().to_owned();
         // Initialize the scratch workspace via the API first (per §7.4, a pre-existing uninitialized
         // directory on disk is preserved as a conflict), then plant a symlinked `.git` inside it.
-        http.get(format!("{url}/fed/v1/threads/{sym_id}/files"))
+        http.get(format!("{url}/api/v1/threads/{sym_id}/files"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-owner")
             .send()
@@ -882,7 +882,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         let sym_ws = engine.config.effective_workspaces_dir().join(&sym_ws_id);
         std::os::unix::fs::symlink(ws_root.join(".git"), sym_ws.join(".git")).unwrap();
         let git_sym: Value = http
-            .get(format!("{url}/fed/v1/threads/{sym_id}/git/status"))
+            .get(format!("{url}/api/v1/threads/{sym_id}/git/status"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-owner")
             .send()
@@ -898,7 +898,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // Upload blob staged for this thread; manifest contains no custom `ref`/`uri`.
     let uploaded: Value = http
-        .post(format!("{url}/fed/v1/blobs?name=renamed.rs&thread_id={thread_id}"))
+        .post(format!("{url}/api/v1/blobs?name=renamed.rs&thread_id={thread_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .header(reqwest::header::CONTENT_TYPE, "text/plain")
@@ -917,7 +917,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 
     // Retired `attachRefs` and string `attachments` entries MUST be rejected with 400.
     let retired_refs = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({
@@ -930,7 +930,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     assert_eq!(retired_refs.status().as_u16(), 400);
 
     let retired_str_att = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({
@@ -942,7 +942,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .unwrap();
     assert_eq!(retired_str_att.status().as_u16(), 400);
 
-    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+    http.post(format!("{url}/api/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({
@@ -956,7 +956,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
         .unwrap();
 
     let persisted_posts: Value = http
-        .get(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .get(format!("{url}/api/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -975,7 +975,7 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
     fs::remove_file(ws_root.join("src/renamed.rs")).unwrap();
 
     let downloaded = http
-        .get(format!("{url}/fed/v1/blobs/{blob_sha}"))
+        .get(format!("{url}/api/v1/blobs/{blob_sha}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -1038,7 +1038,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
         .unwrap();
 
     let proj: Value = http
-        .post(format!("{url}/fed/v1/projects"))
+        .post(format!("{url}/api/v1/projects"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "name": "Context Proj" }))
@@ -1051,7 +1051,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
         .await
         .unwrap();
     let proj_id = proj["id"].as_str().unwrap().to_owned();
-    http.post(format!("{url}/fed/v1/projects/{proj_id}/members"))
+    http.post(format!("{url}/api/v1/projects/{proj_id}/members"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "address": bob_hold.address.as_canonical(), "permission": "talk" }))
@@ -1490,7 +1490,7 @@ async fn e2e_studio_sse_replay_cursor_reboot_and_lag() {
     };
     let bootstrap = router
         .clone()
-        .oneshot(get("/fed/v1/studio/bootstrap").body(Body::empty()).unwrap())
+        .oneshot(get("/api/v1/studio/bootstrap").body(Body::empty()).unwrap())
         .await
         .unwrap();
     let value: Value =
@@ -1502,7 +1502,7 @@ async fn e2e_studio_sse_replay_cursor_reboot_and_lag() {
     assert_eq!(value["eventSeq"], seq);
 
     let subscribe = |last_id: Option<String>| {
-        let mut req = get(&format!("/fed/v1/studio/events?after={boot}:{seq}"));
+        let mut req = get(&format!("/api/v1/studio/events?after={boot}:{seq}"));
         if let Some(last_id) = last_id {
             req = req.header("last-event-id", last_id);
         }
@@ -1664,7 +1664,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     let agent_addr = agent["address"].as_str().unwrap().to_owned();
 
     // Plain email / address without leading `@` still produces zero mentions & zero wakes.
-    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+    http.post(format!("{url}/api/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "body": "Email alice@example.com or agy-delta-302@local" }))
@@ -1682,7 +1682,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     assert!(th_mid["runs"].as_array().unwrap().is_empty());
 
     // `@<name>@<site>` resolves to canonical address and queues a wake/run.
-    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+    http.post(format!("{url}/api/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .json(&json!({ "body": "Please review @agy-delta-302@local" }))
@@ -1832,6 +1832,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
             context_used_tokens: Some(1_800),
             context_limit_tokens: Some(200_000),
             cost_micros_usd: Some(4_500),
+            ..Default::default()
         }),
     };
     // Exact duplicate replay at same seq must succeed without duplicating frames.
@@ -1878,7 +1879,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
         .unwrap();
 
     let frames: TurnFramesResponse = http
-        .get(format!("{url}/fed/v1/turns/{}/frames", claimed.turn_id))
+        .get(format!("{url}/api/v1/turns/{}/frames", claimed.turn_id))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -1894,7 +1895,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     assert_eq!(frames.frames[4].raw_json, r#"{"line":5}"#);
 
     let activities: Value = http
-        .get(format!("{url}/fed/v1/turns/{}/activities", claimed.turn_id))
+        .get(format!("{url}/api/v1/turns/{}/activities", claimed.turn_id))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-owner")
         .send()
@@ -1919,7 +1920,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     assert_eq!(th_after["runs"][0]["usage"]["cachedInputTokens"], 600);
     assert_eq!(th_after["runs"][0]["usage"]["inputTokens"], 1500);
     assert_eq!(th_after["runs"][0]["usage"]["costMicrosUsd"], 6250);
-    let frames_path = format!("{url}/fed/v1/turns/{}/frames", claimed.turn_id);
+    let frames_path = format!("{url}/api/v1/turns/{}/frames", claimed.turn_id);
     let request = |attempt: Uuid, after: u64| {
         http.get(format!("{frames_path}?attempt_id={attempt}&after_seq={after}"))
             .header("x-auth-issuer", "idp")
@@ -2017,7 +2018,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
     complete_turn(&worker_client, &c1, "sid-sum-1", "[NO_REPLY]", "[NO_REPLY]").await;
 
     // Assign summaryAgent and add unseen post #3 without mentioning @coder.
-    http.put(format!("{url}/fed/v1/threads/{thread_id}/summary-agent"))
+    http.put(format!("{url}/api/v1/threads/{thread_id}/summary-agent"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "summaryAgent": coder_addr }))
@@ -2041,7 +2042,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
         .unwrap();
 
     let ref_resp: Value = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/summary/refresh"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/summary/refresh"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -2184,7 +2185,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
 
     // 1. Create Fuse draft on [2, 3] and an overlapping draft B that must become `superseded`.
     let draft_a: Value = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/fuse-drafts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2204,7 +2205,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     assert_eq!(draft_a["status"], "reviewing");
 
     let draft_b: Value = http
-        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts"))
+        .post(format!("{url}/api/v1/threads/{thread_id}/fuse-drafts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "sourceSeqs": [2, 3] }))
@@ -2221,7 +2222,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     // Stale expectedVersion -> 409 Conflict.
     let stale_patch = http
         .patch(format!(
-            "{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}"
+            "{url}/api/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -2234,7 +2235,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     // Revise with comment -> bumps version & round.
     let rev_res: Value = http
         .post(format!(
-            "{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}/revise"
+            "{url}/api/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}/revise"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -2253,7 +2254,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     // Update draft Markdown then commit agreement #4.
     let upd_res: Value = http
         .patch(format!(
-            "{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}"
+            "{url}/api/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -2273,7 +2274,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
 
     let commit_res: Value = http
         .post(format!(
-            "{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}/commit"
+            "{url}/api/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}/commit"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -2332,7 +2333,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     for (include_folded, expected_seq) in [(false, 4), (true, 2)] {
         let page: Value = http
             .get(format!(
-                "{url}/fed/v1/threads/{thread_id}/posts?after=1&limit=1&include_folded={include_folded}"
+                "{url}/api/v1/threads/{thread_id}/posts?after=1&limit=1&include_folded={include_folded}"
             ))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
@@ -2405,7 +2406,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     assert_eq!(c_rev.input_snapshot.unseen_agreement_seqs, vec![4]);
 
     let agent_default: Value = http
-        .get(format!("{url}/fed/v1/agent/thread"))
+        .get(format!("{url}/agent/v1/thread"))
         .bearer_auth(&c_rev.agent_token)
         .send()
         .await
@@ -2424,7 +2425,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
     assert_eq!(default_seqs, vec![1, 4, 5]);
 
     let agent_folded: Value = http
-        .get(format!("{url}/fed/v1/agent/thread?include_folded=true"))
+        .get(format!("{url}/agent/v1/thread?include_folded=true"))
         .bearer_auth(&c_rev.agent_token)
         .send()
         .await
@@ -2583,7 +2584,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
 
     // 1. Invalid cron expression -> 400.
     let bad_cron = http
-        .post(format!("{url}/fed/v1/cronjobs"))
+        .post(format!("{url}/api/v1/cronjobs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2601,7 +2602,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
 
     // 2. Valid cronjob + RBAC isolation + manual trigger.
     let cron_job: Value = http
-        .post(format!("{url}/fed/v1/cronjobs"))
+        .post(format!("{url}/api/v1/cronjobs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2627,7 +2628,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     assert!(cron_job["nextRunAt"].as_str().is_some());
 
     let bob_list: Value = http
-        .get(format!("{url}/fed/v1/cronjobs"))
+        .get(format!("{url}/api/v1/cronjobs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -2641,7 +2642,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     assert!(bob_list.as_array().unwrap().is_empty());
 
     let bob_run = http
-        .post(format!("{url}/fed/v1/cronjobs/{cron_job_id}/run"))
+        .post(format!("{url}/api/v1/cronjobs/{cron_job_id}/run"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -2650,7 +2651,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     assert_eq!(bob_run.status(), reqwest::StatusCode::FORBIDDEN);
 
     let run_cron: Value = http
-        .post(format!("{url}/fed/v1/cronjobs/{cron_job_id}/run"))
+        .post(format!("{url}/api/v1/cronjobs/{cron_job_id}/run"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({}))
@@ -2684,7 +2685,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
 
     // 3. on_change URL poller with masked Authorization header, baseline noop, 304 noop, and change trigger.
     let poll_job: Value = http
-        .post(format!("{url}/fed/v1/cronjobs"))
+        .post(format!("{url}/api/v1/cronjobs"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2717,7 +2718,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     assert_eq!(poll_job["pollHeaders"]["Authorization"], "••••••••");
 
     let poll_1: Value = http
-        .post(format!("{url}/fed/v1/cronjobs/{poll_job_id}/run"))
+        .post(format!("{url}/api/v1/cronjobs/{poll_job_id}/run"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "forcePrompt": false }))
@@ -2736,7 +2737,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     );
 
     let poll_2: Value = http
-        .post(format!("{url}/fed/v1/cronjobs/{poll_job_id}/run"))
+        .post(format!("{url}/api/v1/cronjobs/{poll_job_id}/run"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "forcePrompt": false }))
@@ -2758,7 +2759,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     *upstream_state.etag.lock().unwrap() = "\"v2\"".to_owned();
     *upstream_state.body.lock().unwrap() = "{\"release\":\"2.0.0\"}".to_owned();
     let poll_3: Value = http
-        .post(format!("{url}/fed/v1/cronjobs/{poll_job_id}/run"))
+        .post(format!("{url}/api/v1/cronjobs/{poll_job_id}/run"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "forcePrompt": false }))
@@ -2774,7 +2775,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
     assert_eq!(poll_3["job"]["triggerCount"], 1);
 
     // Delete job -> 404.
-    http.delete(format!("{url}/fed/v1/cronjobs/{poll_job_id}"))
+    http.delete(format!("{url}/api/v1/cronjobs/{poll_job_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -2783,7 +2784,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
         .error_for_status()
         .unwrap();
     let after_del = http
-        .get(format!("{url}/fed/v1/cronjobs/{poll_job_id}"))
+        .get(format!("{url}/api/v1/cronjobs/{poll_job_id}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -2832,7 +2833,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // 1. Create encrypted secrets for Alice; verify ciphertext at rest in `user_secrets`.
     let gitea_sec: Value = http
-        .post(format!("{url}/fed/v1/me/secrets"))
+        .post(format!("{url}/api/v1/me/secrets"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2852,7 +2853,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     assert!(gitea_sec.get("value").is_none());
 
     let npm_sec: Value = http
-        .post(format!("{url}/fed/v1/me/secrets"))
+        .post(format!("{url}/api/v1/me/secrets"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2871,7 +2872,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     let npm_id = npm_sec["id"].as_str().unwrap().to_owned();
 
     let dup_res = http
-        .post(format!("{url}/fed/v1/me/secrets"))
+        .post(format!("{url}/api/v1/me/secrets"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "name": "GITEA_TOKEN", "value": "another" }))
@@ -2891,7 +2892,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // Bob isolation.
     let bob_list: Value = http
-        .get(format!("{url}/fed/v1/me/secrets"))
+        .get(format!("{url}/api/v1/me/secrets"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -2904,7 +2905,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
     assert!(bob_list.as_array().unwrap().is_empty());
     let bob_detail = http
-        .get(format!("{url}/fed/v1/me/secrets/{gitea_id}/accesses"))
+        .get(format!("{url}/api/v1/me/secrets/{gitea_id}/accesses"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -2957,7 +2958,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         });
         request.as_object_mut().unwrap().extend(consent.as_object().unwrap().clone());
         let response = http
-            .post(format!("{url}/fed/v1/me/secrets/leases"))
+            .post(format!("{url}/api/v1/me/secrets/leases"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&request)
@@ -2974,7 +2975,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // Reject ISO `P1M` TTL.
     let bad_ttl = http
-        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .post(format!("{url}/api/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -2988,7 +2989,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // Do not silently widen a caller's request for narrower access.
     let targeted = http
-        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .post(format!("{url}/api/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -3003,7 +3004,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // Minting returns safe references. Only the committed post activates the grants.
     let minted: Value = http
-        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .post(format!("{url}/api/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -3078,8 +3079,8 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     assert!(!prompt.contains("chobits-secret://"), "{prompt}");
     assert!(!prompt.contains(&claimed.agent_token), "{prompt}");
 
-    let redeem_gitea_url = format!("{agent_base}/fed/v1/agent/secrets/GITEA_TOKEN");
-    let redeem_npm_url = format!("{agent_base}/fed/v1/agent/secrets/NPM_TOKEN");
+    let redeem_gitea_url = format!("{agent_base}/agent/v1/secrets/GITEA_TOKEN");
+    let redeem_npm_url = format!("{agent_base}/agent/v1/secrets/NPM_TOKEN");
     // Unauth and human x-auth-* fail 401 without consuming uses.
     assert_eq!(http.get(&redeem_gitea_url).send().await.unwrap().status(), 401);
     assert_eq!(
@@ -3095,7 +3096,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // A new thread can use the same saved secret while the first lease is active.
     let opening_post = |lease_id: &str| {
-        http.post(format!("{url}/fed/v1/threads"))
+        http.post(format!("{url}/api/v1/threads"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&json!({
@@ -3108,7 +3109,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     let reused = opening_post(&gitea_lease_id).send().await.unwrap();
     assert_eq!(reused.status(), reqwest::StatusCode::CONFLICT);
     let fresh: Value = http
-        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .post(format!("{url}/api/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -3155,7 +3156,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     );
 
     // Revoke NPM lease -> denied.
-    http.post(format!("{url}/fed/v1/me/secret-leases/{npm_lease_id}/revoke"))
+    http.post(format!("{url}/api/v1/me/secret-leases/{npm_lease_id}/revoke"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -3179,7 +3180,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     );
 
     let audit: Value = http
-        .get(format!("{url}/fed/v1/me/secrets/{gitea_id}/accesses"))
+        .get(format!("{url}/api/v1/me/secrets/{gitea_id}/accesses"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -3203,7 +3204,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     // Expire an active replacement grant deterministically, without relying on sleeps.
     let short_lease: Value = http
-        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .post(format!("{url}/api/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -3308,7 +3309,7 @@ async fn thread_secret_rotation_requires_selecting_grants_and_retains_owner_audi
     let owner = |req: reqwest::RequestBuilder| {
         req.header("x-auth-issuer", "idp").header("x-auth-subject", "alice")
     };
-    let base = format!("{url}/fed/v1/me/secrets");
+    let base = format!("{url}/api/v1/me/secrets");
     let saved = json_response(owner(http.post(&base)).json(&json!({
         "name": "DEPLOY_KEY", "value": "first-test-credential"
     }))).await;
@@ -3319,7 +3320,7 @@ async fn thread_secret_rotation_requires_selecting_grants_and_retains_owner_audi
         "secretIds": [id], "scope": "thread", "scopeVersion": 1, "ttl": "1h", "maxUses": 5
     }));
     let publish = |title: &str, lease: &Value| {
-        owner(http.post(format!("{url}/fed/v1/threads"))).json(&json!({
+        owner(http.post(format!("{url}/api/v1/threads"))).json(&json!({
             "title": title, "prompt": "Use 🔒$DEPLOY_KEY@rotation",
             "secretLeaseIds": [lease["leaseId"]]
         }))
@@ -3333,7 +3334,7 @@ async fn thread_secret_rotation_requires_selecting_grants_and_retains_owner_audi
     let drop_id = &drop[0]["leaseId"];
     let draft_id = &draft[0]["leaseId"];
     let grants = |thread: &Value| {
-        owner(http.get(format!("{url}/fed/v1/threads/{}/secret-grants", thread["id"].as_str().unwrap())))
+        owner(http.get(format!("{url}/api/v1/threads/{}/secret-grants", thread["id"].as_str().unwrap())))
     };
     let before = json_response(detail()).await;
     let rotate = |preserve: Value| owner(http.patch(&key_url)).json(&json!({
@@ -3367,7 +3368,7 @@ async fn thread_secret_rotation_requires_selecting_grants_and_retains_owner_audi
         thread_id: tid.into(), harness: Some("codex".into()), name: Some("deployer".into()),
         sandbox_mode: Some("workspace-write".into()), ..Default::default()
     }).await.unwrap();
-    json_response(owner(http.post(format!("{url}/fed/v1/threads/{tid}/posts"))).json(&json!({
+    json_response(owner(http.post(format!("{url}/api/v1/threads/{tid}/posts"))).json(&json!({
         "body": format!("@{} deploy", agent["address"].as_str().unwrap())
     }))).await;
     let turn = engine.claim_turn(ClaimTurnRequest {
@@ -3378,7 +3379,7 @@ async fn thread_secret_rotation_requires_selecting_grants_and_retains_owner_audi
         lease_seconds: 60,
         wait_ms: 0,
     }).await.unwrap().unwrap();
-    let redeem = || http.get(format!("{url}/fed/v1/agent/secrets/DEPLOY_KEY@rotation"))
+    let redeem = || http.get(format!("{url}/agent/v1/secrets/DEPLOY_KEY@rotation"))
         .bearer_auth(&turn.agent_token);
     let read = redeem().send().await.unwrap().error_for_status().unwrap();
     assert_eq!(read.text().await.unwrap(), "second-test-credential");
@@ -3430,12 +3431,12 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
             .header("x-auth-subject", who)
     };
     let thread = json_response(
-        as_user(http.post(format!("{url}/fed/v1/threads")), "alice")
+        as_user(http.post(format!("{url}/api/v1/threads")), "alice")
             .json(&json!({"title":"Team build", "prompt":"Set up a build"})),
     )
     .await;
     let tid = thread["id"].as_str().unwrap();
-    let thread_url = format!("{url}/fed/v1/threads/{tid}");
+    let thread_url = format!("{url}/api/v1/threads/{tid}");
     let invitation = engine
         .create_invitation(
             &alice,
@@ -3455,11 +3456,11 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
         .unwrap();
 
     let create = |who: &str, value: &str| {
-        as_user(http.post(format!("{url}/fed/v1/me/secrets")), who)
+        as_user(http.post(format!("{url}/api/v1/me/secrets")), who)
             .json(&json!({"name":"BUILD_KEY","value":value}))
     };
     let mint = |who: &str, id: &Value| {
-        as_user(http.post(format!("{url}/fed/v1/me/secrets/leases")), who)
+        as_user(http.post(format!("{url}/api/v1/me/secrets/leases")), who)
             .json(&json!({
                 "scope": "thread", "scopeVersion": 1,
                 "secretIds": [id], "threadId": tid, "ttl": "1h", "maxUses": 8
@@ -3471,7 +3472,7 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
             .json(&json!({"body":body, "secretLeaseIds":ids}))
     };
     let redeem = |turn: &ClaimedTurn| {
-        http.get(format!("{url}/fed/v1/agent/secrets/BUILD_KEY"))
+        http.get(format!("{url}/agent/v1/secrets/BUILD_KEY"))
             .bearer_auth(&turn.agent_token)
     };
     let worker = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
@@ -3516,7 +3517,7 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
 
     // Another thread cannot redeem by name while Bob's grant is active.
     json_response(
-        as_user(http.post(format!("{url}/fed/v1/threads")), "alice").json(&json!({
+        as_user(http.post(format!("{url}/api/v1/threads")), "alice").json(&json!({
             "title": "Independent work",
             "prompt": "@other@grants inspect 🔒$BUILD_KEY",
             "spawnAgent": { "workerAddress": "codex@grants", "name": "other" },
@@ -3577,7 +3578,7 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
     }
     let logs = json_response(as_user(
         http.get(format!(
-            "{url}/fed/v1/me/secrets/{}/accesses",
+            "{url}/api/v1/me/secrets/{}/accesses",
             secret["id"].as_str().unwrap()
         )),
         "bob",
@@ -3612,7 +3613,7 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
     assert_eq!(grants("bob").send().await.unwrap().status(), 403);
 
     let denied = json_response(as_user(
-        http.get(format!("{url}/fed/v1/me/secrets/{}/accesses", secret["id"].as_str().unwrap())),
+        http.get(format!("{url}/api/v1/me/secrets/{}/accesses", secret["id"].as_str().unwrap())),
         "bob",
     )).await;
     assert!(denied["events"].as_array().unwrap().iter().any(|event| {
@@ -3849,7 +3850,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .unwrap();
 
     // Populate loaded model catalog so spawn requests pass `models_loading` / `invalid_model`.
-    http.post(format!("{url}/fed/v1/worker/models"))
+    http.post(format!("{url}/worker/v1/models"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "w-codex",
@@ -4006,9 +4007,9 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         (c2, c1)
     };
 
-    // 1. `/fed/v1/discover`: humans see local site resources; agent_token sees thread participants only.
+    // 1. `/api/v1/discover`: humans see local site resources; agent_token sees thread participants only.
     let human_disc: Value = http
-        .get(format!("{url}/fed/v1/discover"))
+        .get(format!("{url}/api/v1/discover"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -4028,7 +4029,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     );
 
     let agent_disc: Value = http
-        .get(format!("{url}/fed/v1/discover"))
+        .get(format!("{url}/agent/v1/discover"))
         .bearer_auth(&alpha_claim.agent_token)
         .send()
         .await
@@ -4042,9 +4043,9 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert!(agent_entries.iter().any(|e| e["address"] == alpha_addr));
     assert!(!agent_entries.iter().any(|e| e["address"] == beta_addr));
 
-    // 2. `/fed/v1/agent/workers` returns loaded catalog.
+    // 2. `/agent/v1/workers` returns loaded catalog.
     let catalog: Value = http
-        .get(format!("{url}/fed/v1/agent/workers"))
+        .get(format!("{url}/agent/v1/workers"))
         .bearer_auth(&alpha_claim.agent_token)
         .send()
         .await
@@ -4060,8 +4061,8 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
 
     // 3. Retired spawn-requests routes return 404; read-only agent cannot reserve (403).
     for retired in [
-        format!("{url}/fed/v1/agent/spawn-requests"),
-        format!("{url}/fed/v1/agent/spawn-requests/sr-1"),
+        format!("{url}/agent/v1/spawn-requests"),
+        format!("{url}/agent/v1/spawn-requests/sr-1"),
     ] {
         let r = http
             .get(&retired)
@@ -4072,7 +4073,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         assert_eq!(r.status().as_u16(), 404, "expected 404 for {retired}");
     }
     let retired_studio = http
-        .get(format!("{url}/fed/v1/studio/spawn-requests"))
+        .get(format!("{url}/api/v1/studio/spawn-requests"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -4081,7 +4082,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(retired_studio.status().as_u16(), 404);
 
     let ro_resp = http
-        .post(format!("{url}/fed/v1/agent/spawn"))
+        .post(format!("{url}/agent/v1/spawn"))
         .bearer_auth(&beta_claim.agent_token)
         .json(&json!({ "harness": "codex", "reason": "forbidden" }))
         .send()
@@ -4100,7 +4101,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         "reason": "Audit auth flow"
     });
     let r1_resp = http
-        .post(format!("{url}/fed/v1/agent/spawn"))
+        .post(format!("{url}/agent/v1/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .header("Idempotency-Key", "spawn-key-1")
         .json(&body1)
@@ -4125,7 +4126,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(agents_for_res1, 0, "spawn must NOT create an agents row before first mention");
 
     let r1_replay: Value = http
-        .post(format!("{url}/fed/v1/agent/spawn"))
+        .post(format!("{url}/agent/v1/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .header("Idempotency-Key", "spawn-key-1")
         .json(&body1)
@@ -4138,7 +4139,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(r1_replay["id"], res1_id);
 
     let r1_conflict = http
-        .post(format!("{url}/fed/v1/agent/spawn"))
+        .post(format!("{url}/agent/v1/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .header("Idempotency-Key", "spawn-key-1")
         .json(&json!({ "harness": "codex", "name": "different-name" }))
@@ -4148,7 +4149,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(r1_conflict.status().as_u16(), 409);
 
     let res2: Value = http
-        .post(format!("{url}/fed/v1/agent/spawn"))
+        .post(format!("{url}/agent/v1/spawn"))
         .bearer_auth(&alpha_claim.agent_token)
         .json(&json!({
             "harness": "codex",
@@ -4167,7 +4168,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     // 4b. Single reply mentioning TWO reserved agents must create TWO distinct unified `spawn`
     //     holds without any SQLite unique constraint collision!
     let reply_resp: Value = http
-        .post(format!("{url}/fed/v1/agent/reply"))
+        .post(format!("{url}/agent/v1/reply"))
         .bearer_auth(&alpha_claim.agent_token)
         .json(&json!({
             "inReplyTo": 1,
@@ -4194,9 +4195,9 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     .unwrap();
     assert_eq!(agents_still_zero, 0);
 
-    // `GET /fed/v1/agent/thread/status` reports both held runs and pending_approval reservations.
+    // `GET /agent/v1/thread/status` reports both held runs and pending_approval reservations.
     let status_view: Value = http
-        .get(format!("{url}/fed/v1/agent/thread/status"))
+        .get(format!("{url}/agent/v1/thread/status"))
         .bearer_auth(&alpha_claim.agent_token)
         .send()
         .await
@@ -4234,7 +4235,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     );
 
     let pending_holds: Vec<Value> = http
-        .get(format!("{url}/fed/v1/gate/holds?status=pending"))
+        .get(format!("{url}/api/v1/gate/holds?status=pending"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -4255,7 +4256,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     // 5. Release h1 with overridden model/effort/name/permission -> SINGLE approval materializes
     //    `agents` preserving immutable `agent_id`, NO second hold is created, and worker claims immediately!
     let dec1: Value = http
-        .post(format!("{url}/fed/v1/gate/holds/{}/decision", h1["id"].as_str().unwrap()))
+        .post(format!("{url}/api/v1/gate/holds/{}/decision", h1["id"].as_str().unwrap()))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -4303,7 +4304,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
 
     // 6. Reject h2 -> reservation rejected, ZERO `agents` rows created, zero wake!
     let dec2: Value = http
-        .post(format!("{url}/fed/v1/gate/holds/{}/decision", h2["id"].as_str().unwrap()))
+        .post(format!("{url}/api/v1/gate/holds/{}/decision", h2["id"].as_str().unwrap()))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -4345,7 +4346,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     // 6b. Verify reservation cap (MAX_ACTIVE_RESERVATIONS_PER_THREAD = 10 -> 409 reservation_limit_exceeded).
     for i in 0..10 {
         let r = http
-            .post(format!("{url}/fed/v1/studio/agents"))
+            .post(format!("{url}/api/v1/studio/agents"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&json!({
@@ -4359,7 +4360,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         assert_eq!(r.status().as_u16(), 200, "reservation {i} failed");
     }
     let over_cap = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -4373,7 +4374,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(over_cap.status().as_u16(), 409);
 
     // Studio's mutation response and bootstrap use the same complete identity.
-    let studio_agent_endpoint = format!("{url}/fed/v1/studio/agents/{alpha_addr}");
+    let studio_agent_endpoint = format!("{url}/api/v1/studio/agents/{alpha_addr}");
     let edited: Value = http.patch(&studio_agent_endpoint)
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
@@ -4394,7 +4395,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(edited["workerAddress"], "codex@iso-spawn");
     assert_eq!(edited["originThreadId"], thread_a);
 
-    let invalid = http.patch(format!("{url}/fed/v1/studio/agents/{renamed}"))
+    let invalid = http.patch(format!("{url}/api/v1/studio/agents/{renamed}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "displayName": "Must not be stored", "reasoningEffort": "high" }))
@@ -4412,7 +4413,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
 
     // 7. Archive / unarchive / delete lifecycle.
     let arch = http
-        .post(format!("{url}/fed/v1/studio/agents/{spawned1}/archive"))
+        .post(format!("{url}/api/v1/studio/agents/{spawned1}/archive"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -4428,7 +4429,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(archived["originThreadId"], thread_a);
 
     let unarch: Value = http
-        .post(format!("{url}/fed/v1/studio/agents/{spawned1}/unarchive"))
+        .post(format!("{url}/api/v1/studio/agents/{spawned1}/unarchive"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -4442,7 +4443,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     assert_eq!(unarch["workerAddress"], "codex@iso-spawn");
 
     let del = http
-        .delete(format!("{url}/fed/v1/studio/agents/{spawned1}"))
+        .delete(format!("{url}/api/v1/studio/agents/{spawned1}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -4614,7 +4615,7 @@ async fn e2e_r01_workspace_init_worker_first_concurrent_failure_and_reconcile() 
     };
     let claim_fut = worker_client.claim(&claim_req);
     let files_fut = http
-        .get(format!("{url}/fed/v1/threads/{tid}/files"))
+        .get(format!("{url}/api/v1/threads/{tid}/files"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send();
@@ -4873,7 +4874,7 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
 
     // Explicit reply rejects retired string `attachRefs` with 400.
     let retired_reply = http
-        .post(format!("{url}/fed/v1/agent/reply"))
+        .post(format!("{url}/agent/v1/reply"))
         .bearer_auth(&claimed.agent_token)
         .header("idempotency-key", "r02-retired")
         .json(&json!({
@@ -4888,7 +4889,7 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
 
     // Explicit reply with another actor's private stage manifest MUST be rejected with 403.
     let bad_reply = http
-        .post(format!("{url}/fed/v1/agent/reply"))
+        .post(format!("{url}/agent/v1/reply"))
         .bearer_auth(&claimed.agent_token)
         .header("idempotency-key", "r02-steal-bob")
         .json(&json!({
@@ -4933,7 +4934,7 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
         ],
     });
     let reply1: Value = http
-        .post(format!("{url}/fed/v1/agent/reply"))
+        .post(format!("{url}/agent/v1/reply"))
         .bearer_auth(&claimed.agent_token)
         .header("idempotency-key", "r02-explicit-attach")
         .json(&valid_reply_body)
@@ -4972,7 +4973,7 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
         .await
         .unwrap();
     let reply_replay: Value = http
-        .post(format!("{url}/fed/v1/agent/reply"))
+        .post(format!("{url}/agent/v1/reply"))
         .bearer_auth(&claimed.agent_token)
         .header("idempotency-key", "r02-explicit-attach")
         .json(&valid_reply_body)
@@ -4988,7 +4989,7 @@ async fn e2e_r02_worker_final_with_staged_file_dir_retry_and_actor_isolation() {
 
     // Completed checkpoint stays strictly text-only: links, local images, digests, URLs and retired URIs produce 0 attachments.
     let final_body = format!(
-        "Fixed in file:///src/client.rs, ![plot](plot.png), chobits-file://report.txt, chobits-blob://sha256/{bob_sha}/secret.txt, {file_sha}, https://studio.example.org/fed/v1/blobs/{file_sha}"
+        "Fixed in file:///src/client.rs, ![plot](plot.png), chobits-file://report.txt, chobits-blob://sha256/{bob_sha}/secret.txt, {file_sha}, https://studio.example.org/api/v1/blobs/{file_sha}"
     );
     let final_req = CheckpointRequest::Completed {
         checkpoint_seq: 1,
@@ -5641,9 +5642,9 @@ async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
         .await
         .unwrap();
 
-    // R12: Duplicate POST /fed/v1/threads with same Idempotency-Key returns same thread ID.
+    // R12: Duplicate POST /api/v1/threads with same Idempotency-Key returns same thread ID.
     let t1: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .header("idempotency-key", "create-key-1")
@@ -5657,7 +5658,7 @@ async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
         .await
         .unwrap();
     let t2: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .header("idempotency-key", "create-key-1")
@@ -5674,7 +5675,7 @@ async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
 
     // R12: Changed input with same key returns 409.
     let conflict = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .header("idempotency-key", "create-key-1")
@@ -5716,7 +5717,7 @@ async fn e2e_r12_r14_create_thread_idempotency_and_spawn_agent_validation() {
 
     // R14: CreateThreadReq.spawnAgent enrolls agent atomically with thread creation.
     let t_spawn: Value = http
-        .post(format!("{url}/fed/v1/threads"))
+        .post(format!("{url}/api/v1/threads"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -5965,7 +5966,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     let ag_addr = ag["address"].as_str().unwrap().to_owned();
 
     // R10: Create 55 posts -> default detail returns latest 50, `before` pagination reaches #1,
-    // and GET /fed/v1/threads/{id}/posts/1 succeeds for thread members.
+    // and GET /api/v1/threads/{id}/posts/1 succeeds for thread members.
     for i in 2..=55 {
         let body = if i == 55 {
             format!("Post #{i} @{}", bob.address.as_canonical())
@@ -5990,7 +5991,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     let detail_bob = engine.get_studio_thread_detail(&bob, &tid, false).await.unwrap();
     assert_eq!(detail_bob["posts"].as_array().unwrap().len(), 50);
     let older: Value = http
-        .get(format!("{url}/fed/v1/threads/{tid}/posts?before=6&limit=10"))
+        .get(format!("{url}/api/v1/threads/{tid}/posts?before=6&limit=10"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -6003,7 +6004,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
         .unwrap();
     assert!(older.as_array().unwrap().iter().any(|p| p["seq"] == 1));
     let page = |query: &str| {
-        http.get(format!("{url}/fed/v1/threads/{tid}/posts?{query}"))
+        http.get(format!("{url}/api/v1/threads/{tid}/posts?{query}"))
             .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
     };
@@ -6031,7 +6032,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     assert_eq!(capped.as_array().unwrap().len(), 50);
     assert_eq!(page("before=7&after=2").send().await.unwrap().status(), 400);
     let p1: Value = http
-        .get(format!("{url}/fed/v1/threads/{tid}/posts/55?chain=true&replies=true"))
+        .get(format!("{url}/api/v1/threads/{tid}/posts/55?chain=true&replies=true"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -6058,7 +6059,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     let bob_th = bob_list.iter().find(|t| t["id"] == tid).unwrap();
     assert_eq!(bob_th["unreadCount"], 55);
     assert_eq!(bob_th["unhandledMentionSeqs"], json!([55]));
-    http.post(format!("{url}/fed/v1/threads/{tid}/read"))
+    http.post(format!("{url}/api/v1/threads/{tid}/read"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "up_to_seq": 50 }))
@@ -6091,7 +6092,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     .unwrap();
     for bounds in [json!({}), json!({ (tid.clone()): 51 })] {
         for path in ["read-all", "mentions/handle-all"] {
-            http.post(format!("{url}/fed/v1/inbox/{path}"))
+            http.post(format!("{url}/api/v1/inbox/{path}"))
                 .header("x-auth-issuer", "idp")
                 .header("x-auth-subject", "sub-bob")
                 .json(&json!({ "watermarks": bounds }))
@@ -6105,7 +6106,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
         assert_eq!(summary["unreadCount"], if bounds.get(&tid).is_some() { 4 } else { 5 });
     }
 
-    http.post(format!("{url}/fed/v1/inbox/mentions/handle-all"))
+    http.post(format!("{url}/api/v1/inbox/mentions/handle-all"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -6231,9 +6232,9 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     assert!(snap_raw.contains("Clarify owner"), "snapshot missing comments: {snap_raw}");
     assert!(snap_raw.contains("Add risks section"), "snapshot missing instruction: {snap_raw}");
 
-    // GET /fed/v1/threads/{id}/fuse-drafts returns active drafts.
+    // GET /api/v1/threads/{id}/fuse-drafts returns active drafts.
     let fds: Value = http
-        .get(format!("{url}/fed/v1/threads/{tid}/fuse-drafts"))
+        .get(format!("{url}/api/v1/threads/{tid}/fuse-drafts"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -6295,7 +6296,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
         .await
         .unwrap();
     let rec_resp: Value = http
-        .post(format!("{url}/fed/v1/threads/{tid}/runs/{run_id}/reconcile"))
+        .post(format!("{url}/api/v1/threads/{tid}/runs/{run_id}/reconcile"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "outcome": "failed", "summary": "operator marked failed" }))
@@ -6557,15 +6558,15 @@ esac
         serde_json::from_str::<Value>(&body).unwrap()
     };
 
-    let project = ok(user(http.post(format!("{url}/fed/v1/projects")), "alice")
+    let project = ok(user(http.post(format!("{url}/api/v1/projects")), "alice")
         .json(&json!({"name":"Git", "initialMembers":[{"address":bob.as_canonical(),"permission":"talk"}]}))).await;
     let pid = project["id"].as_str().unwrap();
-    let secret = ok(user(http.post(format!("{url}/fed/v1/me/secrets")), "alice")
+    let secret = ok(user(http.post(format!("{url}/api/v1/me/secrets")), "alice")
         .json(&json!({"name":"DEPLOY_KEY","value":"test-private-key"})))
     .await;
 
-    // 1. User-level `/fed/v1/me/git/test` probes remote branches & derives dir name.
-    let probe_url = format!("{url}/fed/v1/me/git/test");
+    // 1. User-level `/api/v1/me/git/test` probes remote branches & derives dir name.
+    let probe_url = format!("{url}/api/v1/me/git/test");
     let repo_url = "git@example.test:team/project.git";
     assert_eq!(
         user(http.post(&probe_url), "alice")
@@ -6583,7 +6584,7 @@ esac
     assert_eq!(probe["baseRef"], "main");
     assert_eq!(probe["dir"], "project");
 
-    let threads = format!("{url}/fed/v1/threads");
+    let threads = format!("{url}/api/v1/threads");
     let ws_of = async |tid: &str| {
         let key: String =
             sqlx::query_scalar("SELECT workspace_id FROM thread_workspaces WHERE thread_id=$1")
@@ -6637,12 +6638,12 @@ esac
     let tid = multi_resp["id"].as_str().unwrap().to_owned();
 
     // Per-user clone history is persisted for Alice and strictly private from Bob.
-    let alice_hist = ok(user(http.get(format!("{url}/fed/v1/me/git-history")), "alice")).await;
+    let alice_hist = ok(user(http.get(format!("{url}/api/v1/me/git-history")), "alice")).await;
     assert_eq!(alice_hist.as_array().unwrap().len(), 1);
     assert_eq!(alice_hist[0]["repoUrl"], repo_url);
-    let bob_hist = ok(user(http.get(format!("{url}/fed/v1/me/git-history")), "bob")).await;
+    let bob_hist = ok(user(http.get(format!("{url}/api/v1/me/git-history")), "bob")).await;
     assert_eq!(bob_hist, json!([]));
-    let alice_boot = ok(user(http.get(format!("{url}/fed/v1/studio/bootstrap")), "alice")).await;
+    let alice_boot = ok(user(http.get(format!("{url}/api/v1/studio/bootstrap")), "alice")).await;
     assert_eq!(alice_boot["gitCloneHistory"][0]["repoUrl"], repo_url);
 
     // Opening files initializes scratchpad & auto-clones `app/` only; `docs/` remains registered.
@@ -6683,7 +6684,7 @@ esac
         403
     );
 
-    // 5. Agent brokered `/fed/v1/agent/git/{repos,fetch,push}` with poisoned `.git/config` isolation.
+    // 5. Agent brokered `/agent/v1/git/{repos,fetch,push}` with poisoned `.git/config` isolation.
     let agent = engine.spawn_direct_agent(&admin, SpawnAgentDirectReq {
         thread_id: tid.clone(), harness: Some("codex".into()), name: Some("gitbot".into()),
         sandbox_mode: Some("workspace-write".into()), ..Default::default()
@@ -6701,7 +6702,7 @@ esac
     assert_eq!(claimed.input_snapshot.payload.metadata["git_repos"].as_array().unwrap().len(), 2);
     let agent_tok = claimed.agent_token.clone();
 
-    let agent_repos = ok(http.get(format!("{url}/fed/v1/agent/git/repos")).bearer_auth(&agent_tok)).await;
+    let agent_repos = ok(http.get(format!("{url}/agent/v1/git/repos")).bearer_auth(&agent_tok)).await;
     assert_eq!(agent_repos["repositories"].as_array().unwrap().len(), 2);
     assert!(!agent_repos.to_string().contains("test-private-key"));
 
@@ -6730,7 +6731,7 @@ esac
 
     // Push rejected while accessMode is readOnly.
     let denied_push = http
-        .post(format!("{url}/fed/v1/agent/git/push"))
+        .post(format!("{url}/agent/v1/git/push"))
         .bearer_auth(&agent_tok)
         .json(&json!({"dir": "app", "branch": "agent-fix"}))
         .send()
@@ -6745,7 +6746,7 @@ esac
 
     // Fast-forward push succeeds despite poisoned `.git/config`.
     let pushed = ok(http
-        .post(format!("{url}/fed/v1/agent/git/push"))
+        .post(format!("{url}/agent/v1/git/push"))
         .bearer_auth(&agent_tok)
         .json(&json!({"dir": "app", "branch": "agent-fix"}))).await;
     assert_eq!(pushed["dir"], "app");
@@ -6761,7 +6762,7 @@ esac
     git_in_app(&["add", "fix.txt"]);
     git_in_app(&["commit", "--amend", "-m", "agent fix v2"]);
     let denied_force = http
-        .post(format!("{url}/fed/v1/agent/git/push"))
+        .post(format!("{url}/agent/v1/git/push"))
         .bearer_auth(&agent_tok)
         .json(&json!({"dir": "app", "branch": "agent-fix", "force": true}))
         .send()
@@ -6773,22 +6774,22 @@ esac
     ok(user(http.patch(format!("{threads}/{tid}/repositories/app")), "alice")
         .json(&json!({"accessMode": "push", "allowForcePush": true}))).await;
     ok(http
-        .post(format!("{url}/fed/v1/agent/git/push"))
+        .post(format!("{url}/agent/v1/git/push"))
         .bearer_auth(&agent_tok)
         .json(&json!({"dir": "app", "branch": "agent-fix", "force": true}))).await;
 
     // Agent fetch with unshallow works through config-isolated Aigis remote.
     ok(http
-        .post(format!("{url}/fed/v1/agent/git/fetch"))
+        .post(format!("{url}/agent/v1/git/fetch"))
         .bearer_auth(&agent_tok)
         .json(&json!({"dir": "app", "unshallow": true}))).await;
     assert!(!app_dir.join(".git/shallow").exists());
 
     // 6. Revoking Alice's secret immediately blocks further brokered Git ops while keeping workspace files readable.
-    let del_secret = http.delete(format!("{url}/fed/v1/me/secrets/{}", secret["id"].as_str().unwrap()));
+    let del_secret = http.delete(format!("{url}/api/v1/me/secrets/{}", secret["id"].as_str().unwrap()));
     assert!(user(del_secret, "alice").send().await.unwrap().status().is_success());
     let revoked_fetch = http
-        .post(format!("{url}/fed/v1/agent/git/fetch"))
+        .post(format!("{url}/agent/v1/git/fetch"))
         .bearer_auth(&agent_tok)
         .json(&json!({"dir": "app"}))
         .send()
@@ -6799,12 +6800,12 @@ esac
 
     // Deleting clone history clears it.
     ok(user(
-        http.delete(format!("{url}/fed/v1/me/git-history"))
+        http.delete(format!("{url}/api/v1/me/git-history"))
             .query(&[("repoUrl", repo_url)]),
         "alice",
     ))
     .await;
-    assert_eq!(ok(user(http.get(format!("{url}/fed/v1/me/git-history")), "alice")).await, json!([]));
+    assert_eq!(ok(user(http.get(format!("{url}/api/v1/me/git-history")), "alice")).await, json!([]));
 
     for h in handles {
         h.abort();
@@ -7374,7 +7375,7 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
     .unwrap();
     assert_eq!(sec_steers, 1, "a grant should not prevent ordinary steering");
     let token = reqwest::Client::new()
-        .get(format!("{url}/fed/v1/agent/secrets/AUTO_STEER_TOK"))
+        .get(format!("{url}/agent/v1/secrets/AUTO_STEER_TOK"))
         .bearer_auth(&cg.agent_token)
         .send()
         .await
@@ -7473,7 +7474,7 @@ async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
         .unwrap();
-    http.post(format!("{url}/fed/v1/worker/models"))
+    http.post(format!("{url}/worker/v1/models"))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "worker_id": "w-lazy",
@@ -7516,7 +7517,7 @@ async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
 
     // 1. Human spawn reserves namespace only: 0 agents, 0 agent memberships, nothing claimable.
     let res1: Value = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -7572,7 +7573,7 @@ async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
 
     // 2. Editing reservation before first mention updates name/model/effort/sandbox with still 0 rows.
     let edited: Value = http
-        .patch(format!("{url}/fed/v1/studio/agents/{addr1}"))
+        .patch(format!("{url}/api/v1/studio/agents/{addr1}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -7604,7 +7605,7 @@ async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
 
     // 3. Spawning and deleting a second reserved agent removes it cleanly with 0 agents rows.
     let res2: Value = http
-        .post(format!("{url}/fed/v1/studio/agents"))
+        .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -7622,7 +7623,7 @@ async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
         .await
         .unwrap();
     let addr2 = res2["address"].as_str().unwrap().to_owned();
-    http.delete(format!("{url}/fed/v1/studio/agents/{addr2}"))
+    http.delete(format!("{url}/api/v1/studio/agents/{addr2}"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()

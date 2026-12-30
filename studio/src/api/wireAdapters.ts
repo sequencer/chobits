@@ -109,7 +109,7 @@ export function normalizeAttachmentFromWire(raw: unknown): Attachment {
     typeof obj.uri === 'string' && obj.uri.trim()
       ? obj.uri
       : sha256
-        ? `/fed/v1/blobs/${sha256.toLowerCase()}`
+        ? `/api/v1/blobs/${sha256.toLowerCase()}`
         : name;
   const classified = classifyBlobKind(name, mediaType);
   const rawKind =

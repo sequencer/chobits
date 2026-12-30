@@ -24,9 +24,9 @@ def test_core_and_other_service_survive_outage(
     ready = site.worker_api("GET", "/readyz")
     assert ready["ready"] and ready["status"] == "degraded"
     thread_id = site.create_thread("Separate services", "Core remains available.")["id"]
-    path = f"/fed/v1/threads/{thread_id}/files/sample.txt"
+    path = f"/api/v1/threads/{thread_id}/files/sample.txt"
     # The core gateway must never start serving the data paths itself.
-    for route in (path, "/fed/v1/blobs"):
+    for route in (path, "/api/v1/blobs"):
         assert site.raw_api("GET", route)[0] == 404
 
     data = b"independent service"
@@ -34,7 +34,7 @@ def test_core_and_other_service_survive_outage(
         assert ready["babylon"] == "ok"
         manifest = site.upload_blob("sample.txt", data, thread_id=thread_id)
         site.create_post(thread_id, "Attached.", attachments=[manifest])
-        blob = "/fed/v1/blobs/" + manifest["sha256"]
+        blob = "/api/v1/blobs/" + manifest["sha256"]
         grant = site.request_studio_grant("babylon", "GET", blob, thread_id=thread_id)
         assert grant["babylonOrigin"] == site.share_origin
         assert site.share_raw_api("GET", blob, token=grant["grant"]) == (200, data)

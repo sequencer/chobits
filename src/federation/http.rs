@@ -1,10 +1,11 @@
-//! Clean-cut Chobits v3 HTTP API routers (`/fed/v1/*`, `/admin/v1/*`).
+//! Clean-cut Chobits v3 HTTP API routers (`/api/v1/*`, `/worker/v1/*`, `/agent/v1/*`, `/peer/v1/*`, `/admin/v1/*`).
 //!
 //! Listener isolation (`docs/server-spec.md` §2.1):
-//! - Auth gateway (TCP with `trusted_ips` or Unix socket): Studio, invitations, human APIs.
-//! - Worker TCP: `/fed/v1/worker/*` (worker bearer token) + attempt-scoped agent bridge routes.
-//! - Peer mTLS: `/fed/v1/peer/pair*`, `/fed/v1/peer/threads/*`.
-//! - Admin Unix console: `/admin/v1/peers/*`, `/admin/v1/persons`.
+//! - Studio static (`site.studio_static`): unauthenticated SPA assets only (no DB/engine state).
+//! - Auth gateway (TCP with `trusted_ips` or Unix socket): `/api/v1/*` human APIs only.
+//! - Worker TCP: `/worker/v1/*` (worker bearer token) + `/agent/v1/*` attempt-scoped agent bridge routes.
+//! - Peer mTLS: `/peer/v1/pair*`, `/peer/v1/threads/*`, `/peer/v1/worker-accounts/sync`.
+//! - Admin Unix console: `/admin/v1/peers/*`, `/admin/v1/persons`, `/admin/v1/blobs/gc`.
 //! Zero retired v1/v2 mail, mailbox, envelope, or sender-pause routes exist.
 
 use crate::config::is_trusted_gateway_peer;
@@ -52,20 +53,69 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-fn operator_probe_routes() -> Router<FederationEngine> {
-    Router::new()
-        .route("/fed/v1/health", get(health_info))
-        .route("/healthz", get(health_info))
-        .route("/fed/v1/ready", get(readiness_info))
-        .route("/readyz", get(readiness_info))
-        .route("/fed/v1/version", get(version_info))
-        .route("/version", get(version_info))
+async fn unmounted_studio_root() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Chobits Studio — Chobits Console</title></head><body>Chobits Studio bundle not mounted; build studio/dist.</body></html>",
+    )
+}
+
+async fn static_surface_not_found() -> impl IntoResponse {
+    StatusCode::NOT_FOUND
+}
+
+/// Public static asset router for `site.studio_static`.
+/// Holds zero `FederationEngine` or database state and refuses all API/protocol
+/// prefixes with a plain 404 instead of SPA `index.html` fallback.
+pub fn studio_static_routes(studio_dist: Option<(PathBuf, PathBuf)>) -> Router {
+    let mut router = Router::new()
+        .route("/api", any(static_surface_not_found))
+        .route("/api/{*rest}", any(static_surface_not_found))
+        .route("/oauth2", any(static_surface_not_found))
+        .route("/oauth2/{*rest}", any(static_surface_not_found))
+        .route("/worker", any(static_surface_not_found))
+        .route("/worker/{*rest}", any(static_surface_not_found))
+        .route("/agent", any(static_surface_not_found))
+        .route("/agent/{*rest}", any(static_surface_not_found))
+        .route("/peer", any(static_surface_not_found))
+        .route("/peer/{*rest}", any(static_surface_not_found))
+        .route("/admin", any(static_surface_not_found))
+        .route("/admin/{*rest}", any(static_surface_not_found))
+        .route("/internal", any(static_surface_not_found))
+        .route("/internal/{*rest}", any(static_surface_not_found));
+    match studio_dist {
+        Some((dir, index)) => {
+            router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+        }
+        None => {
+            router = router.route("/", get(unmounted_studio_root));
+            router
+        }
+    }
+}
+
+fn prefixed_probe_routes(prefix: &str, include_root_aliases: bool) -> Router<FederationEngine> {
+    let mut router = Router::new()
+        .route(&format!("/{prefix}/v1/health"), get(health_info))
+        .route(&format!("/{prefix}/v1/ready"), get(readiness_info))
+        .route(&format!("/{prefix}/v1/version"), get(version_info))
+        .route(&format!("/{prefix}/v1/site"), get(site_info));
+    if include_root_aliases {
+        router = router
+            .route("/healthz", get(health_info))
+            .route("/readyz", get(readiness_info))
+            .route("/version", get(version_info));
+    }
+    router
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -77,11 +127,11 @@ pub fn auth_gateway_routes(engine: FederationEngine) -> Router {
         authenticate_proxy_middleware,
     ));
     Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
-        .route("/fed/v1/users/map", post(map_human_user))
+        .merge(prefixed_probe_routes("api", false))
+        .route("/api/v1/users/map", post(map_human_user))
         .merge(authed)
-        .route("/fed/{*rest}", any(api_not_found))
+        .route("/", any(api_not_found))
+        .route("/{*rest}", any(api_not_found))
         .with_state(engine)
 }
 
@@ -97,28 +147,26 @@ pub fn worker_agent_routes(engine: FederationEngine) -> Router {
     let worker = worker_routes_inner(engine.clone());
     let agent = agent_routes_inner(engine.clone());
     Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
+        .merge(prefixed_probe_routes("worker", true))
         .merge(worker)
         .merge(agent)
-        .route("/fed/{*rest}", any(api_not_found))
+        .route("/", any(api_not_found))
+        .route("/{*rest}", any(api_not_found))
         .with_state(engine)
 }
 
 pub fn peer_routes(engine: FederationEngine) -> Router {
-
     Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
+        .merge(prefixed_probe_routes("peer", true))
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
-        .route("/fed/{*rest}", any(api_not_found))
+        .route("/", any(api_not_found))
+        .route("/{*rest}", any(api_not_found))
 }
 
 pub fn admin_console_routes(engine: FederationEngine) -> Router {
     Router::new()
-        .merge(operator_probe_routes())
-        .route("/fed/v1/site", get(site_info))
+        .merge(prefixed_probe_routes("admin", true))
         .route(
             "/admin/v1/peers/requests",
             get(list_peer_requests).post(initiate_peer_pairing_req),
@@ -132,31 +180,32 @@ pub fn admin_console_routes(engine: FederationEngine) -> Router {
             post(decide_peer_request),
         )
         .with_state(engine)
+        .route("/", any(api_not_found))
         .route("/{*rest}", any(api_not_found))
 }
 
 fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
     Router::new()
-        .route("/fed/v1/worker/claim", post(worker_claim))
+        .route("/worker/v1/claim", post(worker_claim))
         .route(
-            "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+            "/worker/v1/attempts/{attempt_id}/checkpoint",
             post(worker_checkpoint).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
-        .route("/fed/v1/worker/accounts/poll", post(worker_accounts_poll))
+        .route("/worker/v1/accounts/poll", post(worker_accounts_poll))
         .route(
-            "/fed/v1/worker/accounts/login/{login_id}/snapshot",
+            "/worker/v1/accounts/login/{login_id}/snapshot",
             post(worker_login_snapshot),
         )
         .route(
-            "/fed/v1/worker/accounts/login/{login_id}/complete",
+            "/worker/v1/accounts/login/{login_id}/complete",
             post(worker_login_complete),
         )
         .route(
-            "/fed/v1/worker/accounts/logout/{slot_id}/ack",
+            "/worker/v1/accounts/logout/{slot_id}/ack",
             post(worker_logout_ack),
         )
-        .route("/fed/v1/worker/accounts/balance", post(worker_accounts_balance))
-        .route("/fed/v1/worker/models", post(worker_report_models))
+        .route("/worker/v1/accounts/balance", post(worker_accounts_balance))
+        .route("/worker/v1/models", post(worker_report_models))
         .route_layer(middleware::from_fn_with_state(
             engine,
             verify_worker_token_middleware,
@@ -165,28 +214,28 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
 
 fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
     Router::new()
-        .route("/fed/v1/agent/grants", post(issue_agent_grant_http))
-        .route("/fed/v1/agent/thread", get(agent_get_thread))
-        .route("/fed/v1/agent/thread/status", get(agent_get_thread_status))
-        .route("/fed/v1/agent/posts/{seq}", get(agent_get_post))
-        .route("/fed/v1/agent/reply", post(agent_submit_reply))
-        .route("/fed/v1/agent/secrets/{name}", get(agent_redeem_secret_by_name))
-        .route("/fed/v1/agent/workers", get(agent_list_workers))
-        .route("/fed/v1/agent/spawn", post(agent_spawn_reserve))
+        .route("/agent/v1/grants", post(issue_agent_grant_http))
+        .route("/agent/v1/thread", get(agent_get_thread))
+        .route("/agent/v1/thread/status", get(agent_get_thread_status))
+        .route("/agent/v1/posts/{seq}", get(agent_get_post))
+        .route("/agent/v1/reply", post(agent_submit_reply))
+        .route("/agent/v1/secrets/{name}", get(agent_redeem_secret_by_name))
+        .route("/agent/v1/workers", get(agent_list_workers))
+        .route("/agent/v1/spawn", post(agent_spawn_reserve))
         .route(
-            "/fed/v1/agent/git/repos",
+            "/agent/v1/git/repos",
             get(super::repositories::agent_list_git_repos),
         )
         .route(
-            "/fed/v1/agent/git/clone",
+            "/agent/v1/git/clone",
             post(super::repositories::agent_git_clone),
         )
         .route(
-            "/fed/v1/agent/git/fetch",
+            "/agent/v1/git/fetch",
             post(super::repositories::agent_git_fetch),
         )
         .route(
-            "/fed/v1/agent/git/push",
+            "/agent/v1/git/push",
             post(super::repositories::agent_git_push),
         )
         .route_layer(middleware::from_fn_with_state(
@@ -196,7 +245,8 @@ fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine>
 }
 
 fn agent_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
-    Router::new().route("/fed/v1/discover", get(discover))
+    Router::new()
+        .route("/agent/v1/discover", get(discover))
         .route_layer(middleware::from_fn_with_state(
             engine.clone(),
             authenticate_agent_middleware,
@@ -208,355 +258,355 @@ fn human_routes_inner() -> Router<FederationEngine> {
     Router::new()
         .merge(super::preview::routes())
         // Studio bootstrap, grants, live SSE, personal preferences & activity dashboard
-        .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
-        .route("/fed/v1/studio/grants", post(issue_studio_grant_http))
-        .route("/fed/v1/studio/project-activity", get(project_activity))
+        .route("/api/v1/studio/bootstrap", get(studio_bootstrap))
+        .route("/api/v1/studio/grants", post(issue_studio_grant_http))
+        .route("/api/v1/studio/project-activity", get(project_activity))
         .route(
-            "/fed/v1/projects/{project_id}/threads/{thread_id}/plan",
+            "/api/v1/projects/{project_id}/threads/{thread_id}/plan",
             put(update_thread_plan),
         )
-        .route("/fed/v1/studio/events", get(studio_events_sse))
-        .route("/fed/v1/studio/predict/complete", post(studio_predict_complete))
-        .route("/fed/v1/studio/predict/provider", get(super::completion::settings).patch(super::completion::configure))
-        .route("/fed/v1/studio/predict/continue", post(super::completion::suggest))
-        .route("/fed/v1/me/preferences", patch(update_my_preferences))
-        .route("/fed/v1/me/approval-history", get(list_approval_history))
-        .route("/fed/v1/inbox/dashboard", get(get_activity_dashboard))
+        .route("/api/v1/studio/events", get(studio_events_sse))
+        .route("/api/v1/studio/predict/complete", post(studio_predict_complete))
+        .route("/api/v1/studio/predict/provider", get(super::completion::settings).patch(super::completion::configure))
+        .route("/api/v1/studio/predict/continue", post(super::completion::suggest))
+        .route("/api/v1/me/preferences", patch(update_my_preferences))
+        .route("/api/v1/me/approval-history", get(list_approval_history))
+        .route("/api/v1/inbox/dashboard", get(get_activity_dashboard))
         .route(
-            "/fed/v1/me/pinned-threads/{thread_id}",
+            "/api/v1/me/pinned-threads/{thread_id}",
             put(pin_user_thread).delete(unpin_user_thread),
         )
-        .route("/fed/v1/me/thread-drafts", post(create_thread_draft))
+        .route("/api/v1/me/thread-drafts", post(create_thread_draft))
         .route(
-            "/fed/v1/me/thread-drafts/{draft_id}",
+            "/api/v1/me/thread-drafts/{draft_id}",
             put(update_thread_draft).delete(delete_thread_draft),
         )
         .route(
-            "/fed/v1/me/git/test",
+            "/api/v1/me/git/test",
             post(super::repositories::test_git_repository),
         )
         .route(
-            "/fed/v1/me/git-history",
+            "/api/v1/me/git-history",
             get(super::repositories::list_my_git_history)
                 .delete(super::repositories::delete_my_git_history),
         )
         // Discovery, peers & site resources
-        .route("/fed/v1/discover", get(discover))
-        .route("/fed/v1/site/peers", get(list_site_peers))
-        .route("/fed/v1/site/resources/publish", post(publish_resource))
+        .route("/api/v1/discover", get(discover))
+        .route("/api/v1/site/peers", get(list_site_peers))
+        .route("/api/v1/site/resources/publish", post(publish_resource))
         .route(
-            "/fed/v1/site/resources",
+            "/api/v1/site/resources",
             get(list_site_resources).post(upsert_site_resource),
         )
-        .route("/fed/v1/peers/{site_id}/health", get(peer_health))
+        .route("/api/v1/peers/{site_id}/health", get(peer_health))
         // Projects & wikis (home-only)
         .route(
-            "/fed/v1/projects",
+            "/api/v1/projects",
             get(list_studio_projects).post(create_studio_project),
         )
         .route(
-            "/fed/v1/projects/{project_id}",
+            "/api/v1/projects/{project_id}",
             get(get_studio_project)
                 .patch(update_studio_project)
                 .delete(delete_studio_project),
         )
         .route(
-            "/fed/v1/projects/{project_id}/members",
+            "/api/v1/projects/{project_id}/members",
             get(list_studio_project_members).post(upsert_studio_project_member),
         )
         .route(
-            "/fed/v1/projects/{project_id}/members/{addr}",
+            "/api/v1/projects/{project_id}/members/{addr}",
             patch(update_studio_project_member).delete(delete_studio_project_member),
         )
         .route(
-            "/fed/v1/projects/{project_id}/wiki",
+            "/api/v1/projects/{project_id}/wiki",
             get(list_project_wiki).post(create_project_wiki),
         )
         .route(
-            "/fed/v1/projects/{project_id}/wiki/{slug}",
+            "/api/v1/projects/{project_id}/wiki/{slug}",
             put(upsert_project_wiki).delete(delete_project_wiki),
         )
-        .route("/fed/v1/wikis", get(list_global_wikis))
+        .route("/api/v1/wikis", get(list_global_wikis))
         // Threads, invitations, memberships, posts, Fuse, summary, runs
         .route(
-            "/fed/v1/threads",
+            "/api/v1/threads",
             get(list_studio_threads).post(create_studio_thread),
         )
         .route(
-            "/fed/v1/threads/{thread_id}",
+            "/api/v1/threads/{thread_id}",
             get(get_studio_thread).patch(update_studio_thread),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/repositories",
+            "/api/v1/threads/{thread_id}/repositories",
             get(super::repositories::list_thread_repositories)
                 .post(super::repositories::add_thread_repository),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/repositories/{dir}",
+            "/api/v1/threads/{thread_id}/repositories/{dir}",
             patch(super::repositories::update_thread_repository)
                 .delete(super::repositories::remove_thread_repository),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/repositories/{dir}/clone",
+            "/api/v1/threads/{thread_id}/repositories/{dir}/clone",
             post(super::repositories::clone_thread_repository),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/repositories/{dir}/fetch",
+            "/api/v1/threads/{thread_id}/repositories/{dir}/fetch",
             post(super::repositories::fetch_thread_repository),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/pin",
+            "/api/v1/threads/{thread_id}/pin",
             put(set_project_thread_pin).delete(set_project_thread_pin),
         )
-        .route("/fed/v1/threads/{thread_id}/read", post(mark_thread_read))
+        .route("/api/v1/threads/{thread_id}/read", post(mark_thread_read))
         .route(
-            "/fed/v1/threads/{thread_id}/posts/{seq}/mention-handled",
+            "/api/v1/threads/{thread_id}/posts/{seq}/mention-handled",
             post(mark_mention_handled),
         )
-        .route("/fed/v1/inbox/read-all", post(mark_all_threads_read))
-        .route("/fed/v1/inbox/mentions/handle-all", post(handle_all_mentions))
+        .route("/api/v1/inbox/read-all", post(mark_all_threads_read))
+        .route("/api/v1/inbox/mentions/handle-all", post(handle_all_mentions))
         .route(
-            "/fed/v1/threads/{thread_id}/invitations",
+            "/api/v1/threads/{thread_id}/invitations",
             get(list_thread_invitations).post(create_thread_invitation),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/invitations/{invitation_id}",
+            "/api/v1/threads/{thread_id}/invitations/{invitation_id}",
             delete(withdraw_thread_invitation),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/invitations/{invitation_id}/decide",
+            "/api/v1/threads/{thread_id}/invitations/{invitation_id}/decide",
             post(decide_thread_invitation),
         )
-        .route("/fed/v1/invitations", get(list_my_invitations))
+        .route("/api/v1/invitations", get(list_my_invitations))
         .route(
-            "/fed/v1/invitations/{invitation_id}/decide",
+            "/api/v1/invitations/{invitation_id}/decide",
             post(decide_my_invitation),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/participants/{addr}",
+            "/api/v1/threads/{thread_id}/participants/{addr}",
             put(upsert_thread_participant).delete(remove_thread_participant),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/posts",
+            "/api/v1/threads/{thread_id}/posts",
             get(list_studio_posts).post(create_studio_post),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/posts/{seq}",
+            "/api/v1/threads/{thread_id}/posts/{seq}",
             get(get_studio_post).patch(edit_studio_post),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/fuse-drafts",
+            "/api/v1/threads/{thread_id}/fuse-drafts",
             get(list_thread_fuse_drafts).post(create_thread_fuse_draft),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}",
+            "/api/v1/threads/{thread_id}/fuse-drafts/{draft_id}",
             patch(update_thread_fuse_draft),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/revise",
+            "/api/v1/threads/{thread_id}/fuse-drafts/{draft_id}/revise",
             post(revise_thread_fuse_draft),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/commit",
+            "/api/v1/threads/{thread_id}/fuse-drafts/{draft_id}/commit",
             post(commit_thread_fuse_draft),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/discard",
+            "/api/v1/threads/{thread_id}/fuse-drafts/{draft_id}/discard",
             post(discard_thread_fuse_draft),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/summary",
+            "/api/v1/threads/{thread_id}/summary",
             put(update_thread_summary),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/summary/refresh",
+            "/api/v1/threads/{thread_id}/summary/refresh",
             post(refresh_thread_summary),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/summary-agent",
+            "/api/v1/threads/{thread_id}/summary-agent",
             put(set_thread_summary_agent),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/runs/{run_id}/steer",
+            "/api/v1/threads/{thread_id}/runs/{run_id}/steer",
             post(steer_studio_run),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/runs/{run_id}/cancel",
+            "/api/v1/threads/{thread_id}/runs/{run_id}/cancel",
             post(cancel_studio_run),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/runs/{run_id}/reconcile",
+            "/api/v1/threads/{thread_id}/runs/{run_id}/reconcile",
             post(reconcile_studio_run),
         )
         // Workers, agents, spawn requests
-        .route("/fed/v1/studio/workers", get(list_studio_workers))
-        .route("/fed/v1/studio/agents", post(spawn_studio_agent))
+        .route("/api/v1/studio/workers", get(list_studio_workers))
+        .route("/api/v1/studio/agents", post(spawn_studio_agent))
         .route(
-            "/fed/v1/studio/agents/{addr}/archive",
+            "/api/v1/studio/agents/{addr}/archive",
             post(archive_studio_agent),
         )
         .route(
-            "/fed/v1/studio/agents/{addr}/unarchive",
+            "/api/v1/studio/agents/{addr}/unarchive",
             post(unarchive_studio_agent),
         )
         .route(
-            "/fed/v1/studio/agents/{addr}",
+            "/api/v1/studio/agents/{addr}",
             patch(update_studio_agent).delete(delete_studio_agent),
         )
-        .route("/fed/v1/turns/{turn_id}/frames", get(get_turn_frames_http))
+        .route("/api/v1/turns/{turn_id}/frames", get(get_turn_frames_http))
         .route(
-            "/fed/v1/turns/{turn_id}/activities",
+            "/api/v1/turns/{turn_id}/activities",
             get(get_turn_activities_http),
         )
         // Execution Gate & standing resource shares
-        .route("/fed/v1/gate/holds", get(list_holds))
-        .route("/fed/v1/gate/holds/{hold_id}/decision", post(decide_hold))
+        .route("/api/v1/gate/holds", get(list_holds))
+        .route("/api/v1/gate/holds/{hold_id}/decision", post(decide_hold))
         .route(
-            "/fed/v1/gate/policy",
+            "/api/v1/gate/policy",
             get(get_studio_gate_policy).patch(update_studio_gate_policy),
         )
         .route(
-            "/fed/v1/resources/shares",
+            "/api/v1/resources/shares",
             get(list_resource_shares).post(create_resource_share),
         )
         .route(
-            "/fed/v1/resources/shares/policy",
+            "/api/v1/resources/shares/policy",
             put(set_resource_share_policy),
         )
         .route(
-            "/fed/v1/resources/shares/{share_id}",
+            "/api/v1/resources/shares/{share_id}",
             delete(delete_resource_share),
         )
         // Worker accounts & teams
         .route(
-            "/fed/v1/studio/worker-accounts",
+            "/api/v1/studio/worker-accounts",
             get(list_studio_worker_accounts),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/login-sessions",
+            "/api/v1/studio/worker-accounts/login-sessions",
             post(start_studio_worker_login_session),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}",
+            "/api/v1/studio/worker-accounts/login-sessions/{login_id}",
             get(get_studio_worker_login_session),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
+            "/api/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
             post(submit_studio_worker_login_session),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/cancel",
+            "/api/v1/studio/worker-accounts/login-sessions/{login_id}/cancel",
             post(cancel_studio_worker_login_session),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/{slot_id}",
+            "/api/v1/studio/worker-accounts/{slot_id}",
             patch(update_studio_worker_account),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/{slot_id}/logout",
+            "/api/v1/studio/worker-accounts/{slot_id}/logout",
             post(logout_studio_worker_account),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/{slot_id}/probe",
+            "/api/v1/studio/worker-accounts/{slot_id}/probe",
             post(probe_studio_worker_account),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/{slot_id}/borrow",
+            "/api/v1/studio/worker-accounts/{slot_id}/borrow",
             post(borrow_studio_worker_account),
         )
         .route(
-            "/fed/v1/studio/teams",
+            "/api/v1/studio/teams",
             get(list_studio_teams).post(create_studio_team),
         )
         .route(
-            "/fed/v1/studio/teams/{team_id}",
+            "/api/v1/studio/teams/{team_id}",
             patch(update_studio_team).delete(delete_studio_team),
         )
         .route(
-            "/fed/v1/studio/teams/{team_id}/members",
+            "/api/v1/studio/teams/{team_id}/members",
             post(upsert_studio_team_member),
         )
         .route(
-            "/fed/v1/studio/teams/{team_id}/members/{addr}",
+            "/api/v1/studio/teams/{team_id}/members/{addr}",
             delete(remove_studio_team_member),
         )
         // Cronjobs & encrypted user secrets
-        .route("/fed/v1/cronjobs", get(list_cronjobs).post(create_cronjob))
+        .route("/api/v1/cronjobs", get(list_cronjobs).post(create_cronjob))
         .route(
-            "/fed/v1/cronjobs/{job_id}",
+            "/api/v1/cronjobs/{job_id}",
             get(get_cronjob_detail)
                 .patch(update_cronjob)
                 .delete(delete_cronjob),
         )
-        .route("/fed/v1/cronjobs/{job_id}/run", post(run_cronjob_now))
+        .route("/api/v1/cronjobs/{job_id}/run", post(run_cronjob_now))
         .route(
-            "/fed/v1/me/secrets",
+            "/api/v1/me/secrets",
             get(list_my_secrets).post(create_my_secret),
         )
-        .route("/fed/v1/me/secrets/leases", post(mint_my_secret_leases))
-        .route("/fed/v1/threads/{thread_id}/secret-grants", get(thread_secret_grants))
-        .route("/fed/v1/me/secret-leases/{lease_id}/sites", put(set_secret_sites))
+        .route("/api/v1/me/secrets/leases", post(mint_my_secret_leases))
+        .route("/api/v1/threads/{thread_id}/secret-grants", get(thread_secret_grants))
+        .route("/api/v1/me/secret-leases/{lease_id}/sites", put(set_secret_sites))
         .route(
-            "/fed/v1/me/secrets/{secret_id}",
+            "/api/v1/me/secrets/{secret_id}",
             patch(update_my_secret).delete(delete_my_secret),
         )
         .route(
-            "/fed/v1/me/secrets/{secret_id}/accesses",
+            "/api/v1/me/secrets/{secret_id}/accesses",
             get(get_my_secret_accesses),
         )
         .route(
-            "/fed/v1/me/secret-leases/{lease_id}/revoke",
+            "/api/v1/me/secret-leases/{lease_id}/revoke",
             post(revoke_my_secret_lease),
         )
 }
 
 fn peer_only_routes(engine: FederationEngine) -> Router {
     Router::new()
-        .route("/fed/v1/peer/pair", post(peer_pair_receive))
-        .route("/fed/v1/peer/threads/secret", post(peer_thread_secret).layer(DefaultBodyLimit::max(32 * 1024)))
-        .route("/fed/v1/peer/pair/ack", post(peer_pair_ack))
+        .route("/peer/v1/pair", post(peer_pair_receive))
+        .route("/peer/v1/threads/secret", post(peer_thread_secret).layer(DefaultBodyLimit::max(32 * 1024)))
+        .route("/peer/v1/pair/ack", post(peer_pair_ack))
         .route(
-            "/fed/v1/peer/threads/invite",
+            "/peer/v1/threads/invite",
             post(peer_thread_invite).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/decide",
+            "/peer/v1/threads/decide",
             post(peer_thread_decide).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/submit",
+            "/peer/v1/threads/submit",
             post(peer_thread_submit).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/changes",
+            "/peer/v1/threads/changes",
             post(peer_thread_changes).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/sync",
+            "/peer/v1/threads/sync",
             post(peer_thread_sync).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/workers",
+            "/peer/v1/threads/workers",
             post(peer_thread_workers).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/provision",
+            "/peer/v1/threads/provision",
             post(peer_thread_provision).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/control",
+            "/peer/v1/threads/control",
             post(peer_thread_control).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/wake",
+            "/peer/v1/threads/wake",
             post(peer_thread_wake).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/threads/run",
+            "/peer/v1/threads/run",
             post(peer_thread_run).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
-            "/fed/v1/peer/worker-accounts/sync",
+            "/peer/v1/worker-accounts/sync",
             post(peer_worker_accounts_sync),
         )
         .route_layer(middleware::from_fn_with_state(
@@ -664,7 +714,7 @@ async fn authenticate_proxy_middleware(
             next.run(req).await
         }
         Ok(None) => FedError::unauthorized_with_details(
-            "User identity not yet mapped; call POST /fed/v1/users/map",
+            "User identity not yet mapped; call POST /api/v1/users/map",
             json!({ "code": "unmapped_user" }),
         )
         .into_response(),
@@ -1153,7 +1203,7 @@ async fn agent_spawn_reserve(
 }
 
 // ---------------------------------------------------------------------------
-// Peer v3 Endpoints (`/fed/v1/peer/*`)
+// Peer v3 Endpoints (`/peer/v1/*`)
 // ---------------------------------------------------------------------------
 
 async fn peer_pair_receive(

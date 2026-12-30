@@ -132,7 +132,7 @@ impl BlobStore {
         }
     }
 
-    /// Bounded, non-mutating readiness probe for operator `/fed/v1/ready` checks.
+    /// Bounded, non-mutating readiness probe for operator `/*/v1/ready` checks.
     pub async fn check_ready(&self) -> bool {
         if !self.is_fs_root_available() {
             return false;

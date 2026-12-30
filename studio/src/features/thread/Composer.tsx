@@ -320,7 +320,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     actions.insertTextIntoComposer(thread.id, `${formatWorkspaceLink(wf.path)} `);
   };
 
-  /** Stage device files as immutable thread attachments on the Share Server (`POST /fed/v1/blobs`). */
+  /** Stage device files as immutable thread attachments on the Share Server (`POST /api/v1/blobs`). */
   const handleAttachDeviceFiles = async (files: readonly File[] | FileList | null) => {
     const list = files ? Array.from(files) : [];
     if (uploadingFiles || list.length === 0) return;
