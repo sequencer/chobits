@@ -2295,7 +2295,7 @@ impl ClaudeWorkerAdapter {
                         ctx_out.report_usage(u);
                     }
                 },
-                MAX_FRAME_LINE_BYTES,
+                16 * 1024 * 1024,
             );
             cleanup.out_join = Some(h);
             cleanup.out_done = Some(rx);

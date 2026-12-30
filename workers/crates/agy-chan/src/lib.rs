@@ -348,6 +348,7 @@ const AUTH_REQUIRED_MARKERS: &[&str] = &[
 ];
 
 const MAX_STDERR_TAIL_LINES: usize = 32;
+const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const CONTROL_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 const BTW_CLEAN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2526,7 +2527,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
                         ctx_out.report_usage(u);
                     }
                 },
-                MAX_FRAME_LINE_BYTES,
+                MAX_NDJSON_LINE_BYTES,
             );
             cleanup.out_join = Some(h);
             cleanup.out_done = Some(rx);
@@ -4079,7 +4080,7 @@ impl AgyWorkerAdapter {
                         ctx_out.report_usage(u);
                     }
                 },
-                MAX_FRAME_LINE_BYTES,
+                MAX_NDJSON_LINE_BYTES,
             );
             cleanup.out_join = Some(h);
             cleanup.out_done = Some(rx);
@@ -7226,5 +7227,58 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         assert_eq!(reported_usage["contextUsedTokens"], 1600);
 
         adapter.shutdown();
+    }
+
+    #[test]
+    fn large_ndjson_result_line_parses_while_raw_frames_stay_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_pipe_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-large"),
+            r#"
+import json, sys
+_ = sys.stdin.read()
+big = "A" * 330000
+print(json.dumps({
+    "event": "result",
+    "result": {
+        "conversation_id": "conv-big-1",
+        "status": "OK",
+        "response": big
+    }
+}), flush=True)
+"#,
+        );
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-big", "", json!({"permission": "read-only"})),
+            Arc::new(AgyWorkerAdapter::new(
+                cfg.clone(),
+                fake_agy.to_string_lossy(),
+            )),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        let terminal = st.checkpoints.last().unwrap();
+        assert_eq!(terminal["final_text"].as_str().unwrap().len(), 330_000);
+        for cp in &st.checkpoints {
+            if let Some(frames) = cp.get("raw_frames").and_then(Value::as_array) {
+                for f in frames {
+                    assert!(
+                        f.as_str().unwrap_or("").len() <= MAX_FRAME_LINE_BYTES,
+                        "raw frame must remain capped at 256 KiB"
+                    );
+                }
+            }
+        }
     }
 }
