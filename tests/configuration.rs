@@ -19,6 +19,19 @@ fn documented_configurations_round_trip() {
 }
 
 #[test]
+fn studio_banner_trims_custom_text_and_ignores_blank_values() {
+    for (value, expected) in [("  Lab East  ", Some("Lab East")), ("   ", None)] {
+        let raw = json!({"site":{"id":"dev","studio_banner":value}});
+        let settings = parse_settings_str(&raw.to_string(), None).unwrap();
+        assert_eq!(settings.site().unwrap().studio_banner.as_deref(), expected);
+        assert_eq!(
+            chobits_config::encode(serde_json::to_value(settings).unwrap()).unwrap(),
+            raw
+        );
+    }
+}
+
+#[test]
 fn studio_transport_and_permission_defaults() {
     let site = parse_settings_str(r#"{"site":{"id":"dev"}}"#, None)
         .unwrap()

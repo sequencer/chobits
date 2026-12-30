@@ -118,6 +118,7 @@ pub struct SiteSettings {
     pub runtime_dir: PathBuf,
     pub workspaces_dir: PathBuf,
     pub secrets_key_file: Option<PathBuf>,
+    pub studio_banner: Option<String>,
     pub studio_dist: Option<PathBuf>,
     pub harness_permission_limits: BTreeMap<String, String>,
     pub default_worker_permission: Option<String>,
@@ -397,6 +398,7 @@ impl Settings {
                 .secrets_key_file
                 .clone()
                 .filter(|p| !p.as_os_str().is_empty()),
+            studio_banner: self.site.studio_banner.trimmed_string(),
             studio_dist: self.site.studio_dist.clone(),
             harness_permission_limits: self.site.harness_permission_limits.clone(),
             default_worker_permission,

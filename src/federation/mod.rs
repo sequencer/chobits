@@ -61,6 +61,8 @@ pub struct SiteConfig {
     /// Optional human-authored description of this site's hardware/software/network capabilities.
     #[builder(default, setter(into))]
     pub description: String,
+    #[builder(default)]
+    pub studio_banner: Option<String>,
     /// Static host/site features advertised during peer discovery.
     #[builder(default)]
     pub features: SiteFeatures,
@@ -153,6 +155,7 @@ impl SiteConfig {
         let builder = SiteConfig::builder()
             .site_id(&settings.site_id)
             .description(settings.description.clone())
+            .studio_banner(settings.studio_banner.clone())
             .features(settings.features.clone())
             .endpoint(
                 settings

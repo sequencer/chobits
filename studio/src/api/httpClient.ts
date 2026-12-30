@@ -193,6 +193,7 @@ export interface StudioBootstrapResponse {
   readiness?: SiteReadinessResponse;
   viewer: string;
   isSiteAdmin?: boolean;
+  studioBanner?: string;
   previewsConfigured?: boolean;
   completionModel?: string | null;
   sites: SiteInfo[];

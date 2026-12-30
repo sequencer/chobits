@@ -168,6 +168,7 @@ export interface StudioContextValue extends StudioApi {
   aigisOrigin?: string | null;
   babylonOrigin?: string | null;
   serviceReadiness: SiteReadinessResponse | null;
+  studioBanner?: string;
   previewsConfigured?: boolean;
   completionModel?: string | null;
   isSiteAdmin: boolean; actionErrors: Array<{ id: number; message: string }>; actionError: { id: number; message: string } | null;

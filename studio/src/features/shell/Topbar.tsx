@@ -44,6 +44,7 @@ export const Topbar = memo(function Topbar({
   const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
   const session = useOptionalSession();
+  const banner = useStudioSelector((s) => s.studioBanner?.trim());
   const accountMenuId = useId();
   const viewerBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLUListElement | null>(null);
@@ -187,13 +188,19 @@ export const Topbar = memo(function Topbar({
 
   return (
     <Theme theme="g100">
-      <Header aria-label="Chobits Studio">
+      <Header aria-label={banner || 'Chobits Studio'}>
         {mobileNavAvailable && onToggleMobileNav && (
           <HeaderMenuButton aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')} isActive={mobileNavOpen} onClick={onToggleMobileNav} isCollapsible />
         )}
 
-        <HeaderName className="cb-header-brand" href="#" prefix="Chobits" title={t('topbarBrandTooltip')} onClick={navClick(() => actions.openDashboard())}>
-          Studio
+        <HeaderName
+          className={banner ? 'cb-header-brand cb-header-brand--custom' : 'cb-header-brand'}
+          href="#"
+          prefix={banner ? '' : 'Chobits'}
+          title={banner ? `${banner} — ${t('topbarBrandTooltip')}` : t('topbarBrandTooltip')}
+          onClick={navClick(() => actions.openDashboard())}
+        >
+          {banner || 'Studio'}
         </HeaderName>
 
         <HeaderNavigation aria-label={t('topbarNavAria')}>

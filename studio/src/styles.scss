@@ -228,6 +228,11 @@ html[data-vv-shifted='true'] .cb-shell-frame {
 .cb-auth-subtitle { @include type.type-style('body-compact-01'); margin: $spacing-03 0 0; color: var(--cds-text-secondary); }
 
 .cb-header-badge { margin-left: $spacing-03; vertical-align: middle; }
+.cb-header-brand--custom {
+  min-inline-size: 0;
+  max-inline-size: min(30vw, 20rem);
+  > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
 .cb-header-inline-icon, .cb-row-inline { display: inline-flex; align-items: center; gap: $spacing-03; }
 
 .cb-header-viewer, .cb-header-reconnecting {

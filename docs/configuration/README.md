@@ -66,6 +66,7 @@ chobits config set site.max_agent_hop_depth 32
 chobits config set worker.sandbox.mask_paths '["/run/spire","/run/openbao"]'
 chobits config append worker.sandbox.mask_paths /run/private
 chobits config remove worker.sandbox.mask_paths /run/private
+chobits config set site.studio_banner "Lab East"
 chobits config unset site.description
 chobits config describe worker.harnesses
 chobits serve --check
@@ -73,6 +74,11 @@ chobits serve --check
 
 `chobits serve --check` checks the site's startup settings and credentials
 without starting listeners. Workers have their own startup checks.
+
+`site.studio_banner` sets the text of the dashboard link in the signed-in
+Studio header for everyone on the site. Restart the site and reload Studio
+to see changes. Leave the value blank or run `chobits config unset site.studio_banner`
+to restore “Chobits Studio”.
 
 Core and workers use the first configured worker credential source.
 Aigis and Babylon never need the worker token.
