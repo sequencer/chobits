@@ -245,4 +245,6 @@ lifecycle rule for complete objects. It cannot see the site's references.
 
 [Nixbot](../nixbot.toml) builds all flake `checks`. Pull requests have effects disabled. Successful pushes to `master` run [the publication effect](../nix/ci/default.nix) under the `chobits-closures` lock.
 
-[Origami](https://github.com/xinpian-tech/origami) supplies `mkPublishClosuresEffect`. It uploads and verifies both `x86_64-linux` package closures before updating the `chobits-site-package` and `chobits-worker-package` pins in `https://niks3.example.org`. Each changed pin retains its previous target under the `-previous` suffix (`chobits-site-package-previous`, `chobits-worker-package-previous`).
+[Origami](https://github.com/xinpian-tech/origami) supplies `mkPublishClosuresEffect`. The effect uses the `cache` URL for both the niks3 upload endpoint and the ID token audience.
+
+It uploads and verifies both `x86_64-linux` package closures before updating the `chobits-site-package` and `chobits-worker-package` pins. Each changed pin retains its previous target under the `-previous` suffix (`chobits-site-package-previous`, `chobits-worker-package-previous`).

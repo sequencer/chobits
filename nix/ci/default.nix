@@ -7,7 +7,7 @@
 let
   system = "x86_64-linux";
   packages = self.packages.${system};
-  cache = "https://niks3.example.org";
+  cache = "https://niks3.wuh.xinpian.tech";
   closures = {
     chobits-site-package = packages.chobits-site-package;
     chobits-worker-package = packages.chobits-worker-package;
@@ -45,6 +45,7 @@ in
         assert effectsFor { } == { };
         assert effectsFor { branch = "feature/test"; } == { };
         assert publish.lock == "chobits-closures";
+        assert !(lib.hasInfix ".example.org" cache);
         assert builtins.fromJSON publish.idTokenAudiences == [ cache ];
         assert lib.hasInfix (builtins.unsafeDiscardStringContext (
           builtins.toJSON closures
