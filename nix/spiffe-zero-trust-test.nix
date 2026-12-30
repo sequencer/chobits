@@ -603,20 +603,21 @@ pkgs.testers.runNixOSTest {
           if p["author"] == ops["address"] and p["body"] == body
       ), None))
       probe_seq = probe["seq"]
-      holds = wait_for("independent agent and worker holds", lambda:
+      holds = wait_for("pending agent approval", lambda:
                        local_api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1])
-      assert len(holds) == 2 and len({h["wakeId"] for h in holds}) == 1, holds
-      for hold in holds:
-          assert hold["thread"] == {"home_site": "site-b", "thread_id": home_id}
-          assert hold["triggerPostSeq"] == probe_seq and hold["requesterAddress"] == ops["address"]
-          assert hold["targetAddress"] == deploy["address"] and hold["status"] == "pending"
-          assert not any(p["author"] == deploy["address"] for p in
-                         local_api(siteB, "GET", f"/api/v1/threads/{home_id}/posts")[1])
-          _, decision = local_api(siteB, "POST", f"/api/v1/gate/holds/{hold['id']}/decision", {
-              "action": "release", "wakeId": hold["wakeId"],
-              "authorizedInputHash": hold["authorizedInputHash"], "permissionCeiling": hold["permissionCeiling"],
-          })
-          assert decision["status"] == "released" and decision["releasedHoldIds"] == [hold["id"]], decision
+      assert len(holds) == 1, holds
+      hold = holds[0]
+      assert hold["resourceKind"] == "agent" and hold["resourceAddress"] == deploy["address"], hold
+      assert hold["thread"] == {"home_site": "site-b", "thread_id": home_id}
+      assert hold["triggerPostSeq"] == probe_seq and hold["requesterAddress"] == ops["address"]
+      assert hold["targetAddress"] == deploy["address"] and hold["status"] == "pending"
+      assert not any(p["author"] == deploy["address"] for p in
+                     local_api(siteB, "GET", f"/api/v1/threads/{home_id}/posts")[1])
+      _, decision = local_api(siteB, "POST", f"/api/v1/gate/holds/{hold['id']}/decision", {
+          "action": "release", "wakeId": hold["wakeId"],
+          "authorizedInputHash": hold["authorizedInputHash"], "permissionCeiling": hold["permissionCeiling"],
+      })
+      assert decision["status"] == "released" and decision["releasedHoldIds"] == [hold["id"]], decision
 
       def result_text():
           def found():

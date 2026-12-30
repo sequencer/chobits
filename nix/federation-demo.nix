@@ -891,26 +891,27 @@ pkgs.testers.runNixOSTest {
     sensitive = f"@{held_review} Sensitive deployment review"
     post(siteA, t_held_id, sensitive)
     trigger = committed(siteB, held["id"], alice, sensitive)
-    holds = wait_for("pending execution gate holds", lambda:
+    holds = wait_for("pending agent approval", lambda:
                      api(siteB, "GET", "/api/v1/gate/holds?status=pending")[1])
-    assert len(holds) == 2 and len({h["wakeId"] for h in holds}) == 1, holds
+    assert len(holds) == 1, holds
+    hold = holds[0]
+    assert hold["resourceKind"] == "agent" and hold["resourceAddress"] == held_review, hold
     # The local administrator is allowed. Both authors use the same worker.
     p_fast = post(siteB, held["id"], f"@{fast} Ordinary unheld request")
     assert "Ordinary unheld request" in wait_for_reply(siteA, t_held_id, fast, p_fast["seq"])["body"]
     assert shared_post(trigger, admin_b) in [shared_post(p, alice) for p in thread_posts(siteA, t_held_id)]
-    for hold in holds:
-        assert hold["requesterAddress"] == alice and hold["targetAddress"] == held_review, hold
-        assert hold["triggerPostSeq"] == trigger["seq"] and hold["thread"]["thread_id"] == held["id"]
-        before_release = thread_posts(siteB, held["id"])
-        assert not any(p["author"] == held_review for p in before_release), before_release
-        assert [r["triggeredBySeq"] for r in thread_runs(siteB, held["id"]) if r["agent"] == held_review] == [trigger["seq"]]
-        path = f"/api/v1/gate/holds/{hold['id']}/decision"
-        decision = {"action": "release", "wakeId": hold["wakeId"], "permissionCeiling": hold["permissionCeiling"],
-                    "authorizedInputHash": hold["authorizedInputHash"]}
-        wrong = dict(decision, authorizedInputHash="0" * 64)
-        assert api(siteB, "POST", path, wrong, expect_ok=False)[0] == 409
-        _, rel = api(siteB, "POST", path, decision)
-        assert rel["status"] == "released" and rel["releasedHoldIds"] == [hold["id"]], rel
+    assert hold["requesterAddress"] == alice and hold["targetAddress"] == held_review, hold
+    assert hold["triggerPostSeq"] == trigger["seq"] and hold["thread"]["thread_id"] == held["id"]
+    before_release = thread_posts(siteB, held["id"])
+    assert not any(p["author"] == held_review for p in before_release), before_release
+    assert [r["triggeredBySeq"] for r in thread_runs(siteB, held["id"]) if r["agent"] == held_review] == [trigger["seq"]]
+    path = f"/api/v1/gate/holds/{hold['id']}/decision"
+    decision = {"action": "release", "wakeId": hold["wakeId"], "permissionCeiling": hold["permissionCeiling"],
+                "authorizedInputHash": hold["authorizedInputHash"]}
+    wrong = dict(decision, authorizedInputHash="0" * 64)
+    assert api(siteB, "POST", path, wrong, expect_ok=False)[0] == 409
+    _, rel = api(siteB, "POST", path, decision)
+    assert rel["status"] == "released" and rel["releasedHoldIds"] == [hold["id"]], rel
     assert "Sensitive deployment review" in wait_for_reply(siteA, t_held_id, held_review, trigger["seq"])["body"]
 
     print("=== Scene 4: Steering (referencing a committed post) and separate immutable worker bindings ===")
@@ -985,15 +986,16 @@ pkgs.testers.runNixOSTest {
         return [h for h in pending_holds if h["targetAddress"] == reviewer]
 
     approvals = wait_for("remote execution approval on site B", reviewer_holds)
-    assert len(approvals) == 2 and len({h["wakeId"] for h in approvals}) == 1, approvals
-    for h in approvals:
-        assert h["thread"] == {"home_site": "site-a", "thread_id": remote_tid}, h
-        assert h["triggerPostSeq"] == seq and h["requesterAddress"] == coordinator, h
-        assert not evidence(siteB, nonce)
-        api(siteB, "POST", f"/api/v1/gate/holds/{h['id']}/decision", {
-            "action": "release", "wakeId": h["wakeId"], "permissionCeiling": h["permissionCeiling"],
-            "authorizedInputHash": h["authorizedInputHash"],
-        })
+    assert len(approvals) == 1, approvals
+    approval = approvals[0]
+    assert approval["resourceKind"] == "agent" and approval["resourceAddress"] == reviewer, approval
+    assert approval["thread"] == {"home_site": "site-a", "thread_id": remote_tid}, approval
+    assert approval["triggerPostSeq"] == seq and approval["requesterAddress"] == coordinator, approval
+    assert not evidence(siteB, nonce)
+    api(siteB, "POST", f"/api/v1/gate/holds/{approval['id']}/decision", {
+        "action": "release", "wakeId": approval["wakeId"], "permissionCeiling": approval["permissionCeiling"],
+        "authorizedInputHash": approval["authorizedInputHash"],
+    })
     result = wait_for_reply(siteA, remote_tid, reviewer, seq)
     records = evidence(siteB, nonce)
     assert len(records) == 1 and not evidence(siteA, nonce), records
@@ -1004,7 +1006,7 @@ pkgs.testers.runNixOSTest {
     assert [p for p in posts if p["author"] == reviewer] == [result], posts
     runs = [r for r in thread_runs(siteA, remote_tid) if r["agent"] == reviewer]
     assert len(runs) == 1 and runs[0]["executingSite"] == "site-b", runs
-    assert runs[0]["wakeId"] == approvals[0]["wakeId"] and runs[0]["triggeredBySeq"] == seq, runs
+    assert runs[0]["wakeId"] == approval["wakeId"] and runs[0]["triggeredBySeq"] == seq, runs
     assert runs[0]["status"] == "completed" and runs[0]["publicationStatus"] == "committed", runs
     assert runs[0]["producedPostSeq"] == result["seq"] and result["sourceWakeId"] == runs[0]["wakeId"], runs
 
