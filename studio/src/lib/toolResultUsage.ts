@@ -266,6 +266,32 @@ function parseFrameOps(frame: ThreadRunFrame): FrameOp[] {
     return ops;
   }
 
+  // 2b. Antigravity ACP JSON-RPC session/update (tool_call / tool_call_update)
+  if (method === 'session/update') {
+    const update = record(record(obj.params)?.update);
+    const kind = text(update?.sessionUpdate);
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const id = text(update?.toolCallId) || text(update?.id) || `acp-${frame.frameSeq}`;
+      const rawName = text(record(update?.rawInput)?.name) || text(update?.title) || text(update?.kind);
+      const rawInput = update?.rawInput;
+      const rawOutput = update?.rawOutput ?? update?.content;
+      const status = text(update?.status).toLowerCase();
+      const completed = status === 'completed' || status === 'failed' || status === 'error';
+      ops.push({
+        kind: 'call',
+        id,
+        name: rawName || undefined,
+        sub: rawName && isShellTool(rawName) ? extractShellSubcommand(rawInput) : undefined,
+        callBytes: rawInput !== undefined ? payloadBytes(rawInput) : undefined,
+        resultBytes: completed || rawOutput !== undefined
+          ? (num(update?.untruncated_bytes) ?? payloadBytes(rawOutput))
+          : undefined,
+        completed,
+      });
+    }
+    return ops;
+  }
+
   // 3. Claude stream-json & PTY JSONL transcript messages
   if (type === 'assistant' || type === 'user') {
     const blocks = record(obj.message)?.content;

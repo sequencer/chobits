@@ -509,6 +509,11 @@ def test_worker_agy_against_live_server(
     assert len(completed_runs) == 1
     assert completed_runs[0]["agent"] == agent_addr
     assert completed_runs[0]["producedPostSeq"] is not None
+    assert (completed_runs[0].get("usage") or {}).get("inputTokens") == 1200
+    assert (completed_runs[0].get("usage") or {}).get("cachedInputTokens") == 300
+    assert (completed_runs[0].get("usage") or {}).get("outputTokens") == 45
+    assert (completed_runs[0].get("usage") or {}).get("reasoningTokens") == 15
+    assert (completed_runs[0].get("usage") or {}).get("contextLimitTokens") == 1048576
     if completed_runs[0].get("turnId"):
         frames_resp = site.api("GET", f"/fed/v1/turns/{completed_runs[0]['turnId']}/frames")
         assert len(frames_resp["frames"]) >= 2
@@ -547,8 +552,41 @@ def test_worker_agy_against_live_server(
         lambda: "AGY BTW SUMMARY" in site.get_thread(thread_id).get("summary", ""),
     )
 
+    # 4. Trigger background task + mid-turn auto-steer over ACP and verify both complete cleanly.
+    site.create_post(thread_id, f"@{recovered_addr} TRIGGER_BG_STEER")
+    site.wait_for(
+        "agy ACP background turn running",
+        lambda: next(
+            (
+                r
+                for r in site.get_thread(thread_id)["runs"]
+                if r.get("status") == "running"
+                and any(
+                    ev.get("kind") == "tool" and ev.get("status") == "running"
+                    for ev in r.get("events", [])
+                )
+            ),
+            None,
+        ),
+    )
+    site.create_post(thread_id, f"@{recovered_addr} check-status")
+    _wait_thread(
+        site,
+        thread_id,
+        "agy ACP background task + steer reply",
+        lambda th: any(
+            "bg-started" in p.get("body", "")
+            and "STEER-ACK:" in p.get("body", "")
+            and "check-status" in p.get("body", "")
+            and "BG-STEER-DONE" in p.get("body", "")
+            for p in th["posts"]
+        ),
+    )
+
     # The ephemeral session must be cleaned up without resuming the bound session.
     entries = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+    assert any(entry.get("transport") == "acp" for entry in entries), entries
+    assert any(entry.get("is_steer") is True for entry in entries), entries
     assert any(
         entry.get("clean_args") == ["conversations", "clean", "--yes", "agy-btw-ephem"]
         for entry in entries

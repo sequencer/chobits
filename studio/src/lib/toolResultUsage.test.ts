@@ -148,4 +148,38 @@ describe('toolResultShares', () => {
     expect(ompRows).toHaveLength(1);
     expect(ompRows[0]).toMatchObject({ name: 'read', callBytes: 9, resultBytes: 11, bytes: 20, calls: 1, percent: 100 });
   });
+
+  it('measures Antigravity ACP session/update tool_call and tool_call_update frames', () => {
+    const rows = toolResultShares(frames(
+      {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-1',
+            title: 'run_command',
+            status: 'in_progress',
+            rawInput: { name: 'run_command', command: 'rg -n foo src' },
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-1',
+            status: 'completed',
+            rawOutput: 'src/lib.rs:10:foo',
+          },
+        },
+      },
+    ));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ name: 'run_command', resultBytes: 17, calls: 1, percent: 100 });
+  });
 });
