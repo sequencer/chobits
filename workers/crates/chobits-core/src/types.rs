@@ -480,6 +480,18 @@ pub struct WorkerStatusEvent {
     pub duration_ms: Option<u64>,
 }
 
+/// Per-tool call/byte telemetry accumulated by a worker adapter during a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerToolUsage {
+    pub name: String,
+    pub calls: u64,
+    #[serde(default)]
+    pub call_bytes: u64,
+    #[serde(default)]
+    pub result_bytes: u64,
+}
+
 /// Real usage/cost telemetry reported by a harness worker on checkpoints.
 /// Uses exact integer micro-USD so `CheckpointRequest` retains `Eq` and deterministic hashing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +512,8 @@ pub struct WorkerRunUsage {
     /// Total cost in micro-USD (`1_000_000` == `$1.00`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_micros_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_usage: Option<Vec<WorkerToolUsage>>,
 }
 
 impl WorkerRunUsage {
@@ -511,6 +525,7 @@ impl WorkerRunUsage {
             && self.context_used_tokens.is_none()
             && self.context_limit_tokens.is_none()
             && self.cost_micros_usd.is_none()
+            && self.tool_usage.as_ref().is_none_or(Vec::is_empty)
     }
 
     pub fn merge_from(&mut self, next: &WorkerRunUsage) {
@@ -534,6 +549,11 @@ impl WorkerRunUsage {
         }
         if let Some(v) = next.cost_micros_usd {
             self.cost_micros_usd = Some(v);
+        }
+        if let Some(ref tools) = next.tool_usage
+            && !tools.is_empty()
+        {
+            self.tool_usage = Some(tools.clone());
         }
     }
 }

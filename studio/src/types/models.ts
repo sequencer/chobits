@@ -157,9 +157,17 @@ export interface ThreadEventItem {
   type: 'event'; id: string; createdAt: string; actor: string; action: string; detail?: string;
 }
 
+export interface RunToolUsageEntry {
+  name: string;
+  calls: number;
+  callBytes: number;
+  resultBytes: number;
+}
+
 export interface RunUsageMetrics {
   inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningTokens?: number;
   contextUsedTokens?: number; contextLimitTokens?: number; costUsd?: number;
+  toolUsage?: RunToolUsageEntry[];
 }
 
 export interface ThreadRunFrame { frameSeq: number; rawJson: string; createdAt?: string; }

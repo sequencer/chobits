@@ -118,63 +118,8 @@ struct State {
     abort_handler: Option<AbortCallback>,
 }
 
-const COMPACT_OVERSIZED_FIELD_BYTES: usize = 4 * 1024;
-
-fn compact_json_value(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Object(map) => {
-            let mut max_truncated: usize = 0;
-            for (k, v) in map.iter_mut() {
-                if k == "untruncated_bytes" || k == "untruncated_content_bytes" {
-                    continue;
-                }
-                match v {
-                    serde_json::Value::String(s) if s.len() > COMPACT_OVERSIZED_FIELD_BYTES => {
-                        max_truncated = max_truncated.max(s.len());
-                        *s = truncate_valid_utf8(s, COMPACT_OVERSIZED_FIELD_BYTES);
-                    }
-                    other => compact_json_value(other),
-                }
-            }
-            if max_truncated > 0
-                && !map.contains_key("untruncated_bytes")
-                && !map.contains_key("untruncated_content_bytes")
-            {
-                map.insert(
-                    "untruncated_bytes".to_owned(),
-                    serde_json::Value::from(max_truncated as u64),
-                );
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                match item {
-                    serde_json::Value::String(s) if s.len() > COMPACT_OVERSIZED_FIELD_BYTES => {
-                        *s = truncate_valid_utf8(s, COMPACT_OVERSIZED_FIELD_BYTES);
-                    }
-                    other => compact_json_value(other),
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn compact_oversized_json_frame(scrubbed: &str, max_bytes: usize) -> String {
-    if scrubbed.len() <= max_bytes {
-        return scrubbed.to_owned();
-    }
-    if scrubbed.trim_start().starts_with('{')
-        && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(scrubbed)
-    {
-        compact_json_value(&mut parsed);
-        if let Ok(compact) = serde_json::to_string(&parsed)
-            && compact.len() <= max_bytes
-        {
-            return compact;
-        }
-    }
-    truncate_valid_utf8(scrubbed, max_bytes)
+    crate::json_stream::compact_json_str_for_frame(scrubbed, max_bytes)
 }
 
 struct ControlQueue {
@@ -2452,7 +2397,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_json_frame_is_compacted_valid_json_with_untruncated_bytes() {
+    fn oversized_json_frame_is_compacted_to_valid_json_without_synthetic_keys() {
         let big = "a".repeat(300_000);
         let raw = serde_json::json!({
             "method": "item/completed",
@@ -2473,7 +2418,24 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&compacted).expect("compacted frame must remain valid JSON");
         let item = &parsed["params"]["item"];
-        assert_eq!(item["untruncated_bytes"], 300_000);
-        assert!(item["aggregatedOutput"].as_str().unwrap().len() <= COMPACT_OVERSIZED_FIELD_BYTES);
+        assert!(item.get("untruncated_bytes").is_none());
+        assert!(
+            item["aggregatedOutput"].as_str().unwrap().len()
+                <= crate::json_stream::COMPACT_STRING_PREVIEW_BYTES
+        );
+
+        let turns: Vec<serde_json::Value> = (0..4000)
+            .map(|i| serde_json::json!({"turnId": format!("t-{i}"), "detail": "x".repeat(80)}))
+            .collect();
+        let big_arr_raw = format!(
+            "{{\"result\":{{\"turns\":{}}},\"id\":42}}",
+            serde_json::to_string(&turns).unwrap()
+        );
+        assert!(big_arr_raw.len() > MAX_FRAME_LINE_BYTES);
+        let compacted_arr = compact_oversized_json_frame(&big_arr_raw, MAX_FRAME_LINE_BYTES);
+        assert!(compacted_arr.len() <= MAX_FRAME_LINE_BYTES);
+        let parsed_arr: serde_json::Value =
+            serde_json::from_str(&compacted_arr).expect("compacted array frame must be valid JSON");
+        assert_eq!(parsed_arr["id"], 42);
     }
 }

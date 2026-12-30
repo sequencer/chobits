@@ -4,20 +4,19 @@ use anyhow::{Result, anyhow};
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
     ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
-    ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
-    SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
-    WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, JsonStreamConfig,
+    JsonStreamLine, MAX_FRAME_LINE_BYTES, SlotBalanceReport, TurnContext, TurnResult, TurnState,
+    WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report,
-    build_unavailable_balance_report, decode_utf8_lossy, ensure_slot_home_dir, expand_user,
-    get_default_spawner, hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
-    is_timeout_or_unavailable_error, make_status_event,
-    resolve_slot_home, scrub_child_environment,
-    sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
-    validate_slot_id, which, wipe_dir_contents_safe,
+    build_logged_out_balance_report, build_unavailable_balance_report, decode_utf8_lossy,
+    ensure_slot_home_dir, expand_user, get_default_spawner, hash_slot_home_contents,
+    is_auth_expired_error, is_rate_limit_error, is_timeout_or_unavailable_error, make_status_event,
+    resolve_slot_home, scrub_child_environment, sha256_hex, slot_home_has_credentials,
+    stream_process_pipes_json, terminate_child_process_group, validate_slot_id, which,
+    wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
@@ -768,9 +767,14 @@ struct OmpRpcState {
     active_session_file: Option<String>,
 }
 
+struct OmpInboundMsg {
+    value: Value,
+    truncated_strings: BTreeMap<String, u64>,
+}
+
 struct StdoutEofGuard {
     flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<Option<Value>>,
+    tx: mpsc::Sender<Option<OmpInboundMsg>>,
 }
 
 impl Drop for StdoutEofGuard {
@@ -789,8 +793,8 @@ struct OmpRpcInner {
     stdout_eof: Arc<AtomicBool>,
     agent_session: Option<AgentSessionHandle>,
     state: Mutex<OmpRpcState>,
-    tx: mpsc::Sender<Option<Value>>,
-    rx: Mutex<mpsc::Receiver<Option<Value>>>,
+    tx: mpsc::Sender<Option<OmpInboundMsg>>,
+    rx: Mutex<mpsc::Receiver<Option<OmpInboundMsg>>>,
     _reader_threads: Mutex<(Option<JoinHandle<()>>, Option<JoinHandle<()>>)>,
 }
 
@@ -856,12 +860,12 @@ impl OmpRpcInner {
         let _ = self.send(&resp);
     }
 
-    fn on_stdout_line(&self, line: String) {
-        self.emit_raw_frame(&line);
-        if line.trim().is_empty() {
+    fn on_stdout_line(&self, stream_line: JsonStreamLine) {
+        self.emit_raw_frame(&stream_line.line);
+        if stream_line.line.trim().is_empty() {
             return;
         }
-        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+        let Ok(parsed) = serde_json::from_str::<Value>(&stream_line.line) else {
             return;
         };
         let Some(obj) = parsed.as_object() else {
@@ -871,7 +875,10 @@ impl OmpRpcInner {
             self.handle_extension_ui_request(obj);
             return;
         }
-        let _ = self.tx.send(Some(parsed));
+        let _ = self.tx.send(Some(OmpInboundMsg {
+            value: parsed,
+            truncated_strings: stream_line.truncated_string_bytes,
+        }));
     }
 
     fn on_stderr_line(&self, line: String) {
@@ -958,7 +965,7 @@ impl OmpRpcProcess {
         let stdin = proc.stdin.take();
         let stdout = proc.stdout.take();
         let stderr = proc.stderr.take();
-        let (tx, rx) = mpsc::channel::<Option<Value>>();
+        let (tx, rx) = mpsc::channel::<Option<OmpInboundMsg>>();
         let stdout_eof = Arc::new(AtomicBool::new(false));
 
         let inner = Arc::new(OmpRpcInner {
@@ -988,7 +995,7 @@ impl OmpRpcProcess {
             flag: stdout_eof,
             tx,
         };
-        let on_stdout: Box<dyn FnMut(String) + Send> = Box::new(move |line: String| {
+        let on_stdout: Box<dyn FnMut(JsonStreamLine) + Send> = Box::new(move |line: JsonStreamLine| {
             let _keep_eof = &eof_guard;
             if let Some(strong) = weak_out.upgrade() {
                 strong.on_stdout_line(line);
@@ -1002,12 +1009,12 @@ impl OmpRpcProcess {
             }
         });
 
-        let threads = stream_process_pipes(
+        let threads = stream_process_pipes_json(
             stdout,
             stderr,
             Some(on_stdout),
             Some(on_stderr),
-            MAX_FRAME_LINE_BYTES,
+            JsonStreamConfig::pipe_rpc(),
             MAX_FRAME_LINE_BYTES,
         );
         *lock_unpoisoned(&inner._reader_threads) = threads;
@@ -1071,7 +1078,10 @@ impl OmpRpcProcess {
         self.inner.terminate_and_reap(grace);
     }
 
-    fn read_next(&self, timeout: Option<Duration>) -> std::result::Result<Value, ReadNextError> {
+    fn read_next_inbound(
+        &self,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<OmpInboundMsg, ReadNextError> {
         let rx = lock_unpoisoned(&self.inner.rx);
         let item = match timeout {
             Some(dur) => match rx.recv_timeout(dur) {
@@ -1087,6 +1097,10 @@ impl OmpRpcProcess {
                 self.inner.disconnected_error("omp RPC disconnected"),
             )),
         }
+    }
+
+    fn read_next(&self, timeout: Option<Duration>) -> std::result::Result<Value, ReadNextError> {
+        self.read_next_inbound(timeout).map(|m| m.value)
     }
 
     pub fn rpc(
@@ -1531,7 +1545,7 @@ impl OmpWorkerAdapter {
                 break;
             }
 
-            let msg = match child.read_next(Some(PROMPT_POLL_INTERVAL)) {
+            let inbound = match child.read_next_inbound(Some(PROMPT_POLL_INTERVAL)) {
                 Ok(m) => m,
                 Err(ReadNextError::Timeout) => {
                     if child.poll_exit() {
@@ -1565,6 +1579,9 @@ impl OmpWorkerAdapter {
                     break;
                 }
             };
+            let msg = inbound.value;
+            let truncated_strings = inbound.truncated_strings;
+            let truncated_opt = (!truncated_strings.is_empty()).then_some(&truncated_strings);
 
             let Some(obj) = msg.as_object() else {
                 continue;
@@ -1727,7 +1744,8 @@ impl OmpWorkerAdapter {
             }
 
             if ev_type == "message_end" {
-                if let Some(u) = usage_acc.observe_omp_event(&ev_type, obj) {
+                if let Some(u) = usage_acc.observe_omp_event_with_meta(&ev_type, obj, truncated_opt)
+                {
                     ctx.report_usage(u);
                 }
                 let txt = extract_assistant_text_from_message(obj.get("message"));
@@ -1743,6 +1761,10 @@ impl OmpWorkerAdapter {
             }
 
             if matches!(ev_type, "tool_execution_start" | "tool_execution_end") {
+                if let Some(u) = usage_acc.observe_omp_event_with_meta(&ev_type, obj, truncated_opt)
+                {
+                    ctx.report_usage(u);
+                }
                 if let Some(status_ev) =
                     translate_omp_event(&msg, &mut tool_started_at, &mut tool_meta)
                 {
@@ -1752,14 +1774,16 @@ impl OmpWorkerAdapter {
             }
 
             if ev_type == "turn_end" {
-                if let Some(u) = usage_acc.observe_omp_event(&ev_type, obj) {
+                if let Some(u) = usage_acc.observe_omp_event_with_meta(&ev_type, obj, truncated_opt)
+                {
                     ctx.report_usage(u);
                 }
                 continue;
             }
 
             if ev_type == "agent_end" {
-                if let Some(u) = usage_acc.observe_omp_event(&ev_type, obj) {
+                if let Some(u) = usage_acc.observe_omp_event_with_meta(&ev_type, obj, truncated_opt)
+                {
                     ctx.report_usage(u);
                 }
                 if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {

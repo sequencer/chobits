@@ -10,11 +10,11 @@
 //!
 //! Never fabricates or estimates missing metrics; unreported fields remain `None`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde_json::{Map, Value};
 
-use crate::types::WorkerRunUsage;
+use crate::types::{WorkerRunUsage, WorkerToolUsage};
 
 #[derive(Debug, Clone, Default)]
 struct StepUsage {
@@ -27,7 +27,17 @@ struct StepUsage {
     cost_micros: Option<u64>,
 }
 
-/// Accumulates real usage telemetry reported by a harness CLI during a single turn.
+#[derive(Debug, Clone, Default)]
+struct TrackedToolCall {
+    name: String,
+    sub: Option<String>,
+    call_bytes: u64,
+    result_bytes: u64,
+    completed: bool,
+}
+
+/// Accumulates real usage telemetry and per-tool byte/call counts reported by a harness CLI during
+/// a single turn.
 #[derive(Debug, Clone, Default)]
 pub struct UsageAccumulator {
     claude_steps: BTreeMap<String, StepUsage>,
@@ -36,8 +46,275 @@ pub struct UsageAccumulator {
     agy_steps: Vec<StepUsage>,
     agy_transcript_steps: BTreeMap<u64, StepUsage>,
     agy_transcript_anon_seq: u64,
+    tool_calls: BTreeMap<String, TrackedToolCall>,
+    agy_pipe_tool_calls: BTreeMap<String, TrackedToolCall>,
+    tool_deltas: HashMap<String, u64>,
+    pending_agy_queue: VecDeque<String>,
+    tool_seq: u64,
     latest: WorkerRunUsage,
     saw_authoritative_result: bool,
+}
+
+fn is_binary_block_type(t: &str) -> bool {
+    matches!(
+        t.trim().to_ascii_lowercase().as_str(),
+        "image" | "audio" | "binary" | "video"
+    )
+}
+
+fn is_envelope_key(k: &str) -> bool {
+    matches!(
+        k,
+        "id" | "type"
+            | "tool_use_id"
+            | "toolUseId"
+            | "toolCallId"
+            | "callId"
+            | "is_error"
+            | "isError"
+            | "status"
+            | "durationMs"
+            | "duration_ms"
+            | "untruncated_bytes"
+            | "untruncated_content_bytes"
+            | "args_bytes"
+    )
+}
+
+fn is_shell_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "shell" | "bash" | "run_command"
+    )
+}
+
+fn is_shell_wrapper(tok: &str) -> bool {
+    matches!(tok, "sh" | "bash" | "zsh" | "dash" | "fish" | "ash")
+}
+
+fn is_cmd_prefix(tok: &str) -> bool {
+    matches!(
+        tok,
+        "env" | "sudo" | "time" | "exec" | "nohup" | "nice" | "command"
+    )
+}
+
+fn is_trivial_chained(tok: &str) -> bool {
+    matches!(
+        tok,
+        "cd" | "export" | "unset" | "set" | "umask" | "true" | "ulimit"
+    )
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = lhs.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn basename_token(raw: &str) -> &str {
+    let unquoted = raw.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+    match unquoted.rfind('/') {
+        Some(pos) => &unquoted[pos + 1..],
+        None => unquoted,
+    }
+}
+
+fn is_valid_subcommand_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 24
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn extract_command_from_string(raw: &str) -> Option<String> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    for _ in 0..4 {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < tokens.len()
+            && (is_env_assignment(tokens[idx]) || is_cmd_prefix(basename_token(tokens[idx])))
+        {
+            idx += 1;
+        }
+        let head = tokens.get(idx).map(|t| basename_token(t)).unwrap_or("");
+        if is_trivial_chained(head) {
+            let sep_pos = rest
+                .find("&&")
+                .into_iter()
+                .chain(rest.find(';'))
+                .chain(rest.find('\n'))
+                .min();
+            let Some(pos) = sep_pos else {
+                break;
+            };
+            rest = rest[pos..]
+                .trim_start_matches(|c| matches!(c, '&' | ';' | '\n' | '\r'))
+                .trim();
+            continue;
+        }
+        if head.is_empty() {
+            return None;
+        }
+        let clean = head.trim_end_matches(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>'));
+        return is_valid_subcommand_token(clean).then(|| clean.to_owned());
+    }
+    None
+}
+
+fn is_shell_dash_c_flag(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase()) && rest.contains('c')
+}
+
+fn extract_shell_subcommand(raw_command: Option<&Value>) -> Option<String> {
+    match raw_command? {
+        Value::String(s) => extract_command_from_string(s),
+        Value::Array(arr) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            let first = basename_token(parts.first()?);
+            if is_shell_wrapper(first)
+                && let Some(flag_idx) = parts
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, p)| is_shell_dash_c_flag(p))
+                    .map(|(i, _)| i)
+                && let Some(script) = parts.get(flag_idx + 1)
+            {
+                return extract_command_from_string(script);
+            }
+            let mut idx = 0usize;
+            while idx < parts.len()
+                && (is_env_assignment(parts[idx]) || is_cmd_prefix(basename_token(parts[idx])))
+            {
+                idx += 1;
+            }
+            let head = parts.get(idx).map(|t| basename_token(t))?;
+            is_valid_subcommand_token(head).then(|| head.to_owned())
+        }
+        Value::Object(obj) => {
+            let cmd = obj
+                .get("CommandLine")
+                .or_else(|| obj.get("command"))
+                .or_else(|| obj.get("cmd"));
+            extract_shell_subcommand(cmd)
+        }
+        _ => None,
+    }
+}
+
+fn join_path(prefix: &str, seg: &str) -> String {
+    if prefix.is_empty() {
+        seg.to_owned()
+    } else {
+        format!("{prefix}.{seg}")
+    }
+}
+
+fn payload_bytes(
+    val: Option<&Value>,
+    path: &str,
+    truncated: Option<&BTreeMap<String, u64>>,
+    depth: usize,
+) -> u64 {
+    if depth > 8 {
+        return 0;
+    }
+    if !path.is_empty()
+        && let Some(orig) = truncated.and_then(|m| m.get(path))
+    {
+        return *orig;
+    }
+    let Some(v) = val else {
+        return 0;
+    };
+    match v {
+        Value::Null => 0,
+        Value::String(s) => s.len() as u64,
+        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Number(n) => n.to_string().len() as u64,
+        Value::Array(arr) => {
+            let mut total = 0u64;
+            for (idx, el) in arr.iter().enumerate() {
+                let child_path = join_path(path, &idx.to_string());
+                if let Some(item) = el.as_object() {
+                    let btype = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if is_binary_block_type(&btype) {
+                        continue;
+                    }
+                    if btype == "text"
+                        || btype == "inputtext"
+                        || item.get("text").is_some_and(Value::is_string)
+                    {
+                        let text_path = join_path(&child_path, "text");
+                        total = total.saturating_add(payload_bytes(
+                            item.get("text"),
+                            &text_path,
+                            truncated,
+                            depth + 1,
+                        ));
+                        continue;
+                    }
+                }
+                total = total.saturating_add(payload_bytes(Some(el), &child_path, truncated, depth + 1));
+            }
+            total
+        }
+        Value::Object(obj) => {
+            let btype = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+            if is_binary_block_type(btype) {
+                return 0;
+            }
+            if let Some(content) = obj.get("content") {
+                let content_path = join_path(path, "content");
+                return payload_bytes(Some(content), &content_path, truncated, depth + 1);
+            }
+            let mut total = 0u64;
+            for (k, child) in obj {
+                if is_envelope_key(k) {
+                    continue;
+                }
+                let child_path = join_path(path, k);
+                total = total.saturating_add(payload_bytes(Some(child), &child_path, truncated, depth + 1));
+            }
+            total
+        }
+    }
+}
+
+fn first_present_with_path<'a>(
+    obj: &'a Map<String, Value>,
+    base_path: &str,
+    keys: &[&str],
+) -> Option<(&'a Value, String)> {
+    for k in keys {
+        if let Some(v) = obj.get(*k)
+            && !v.is_null()
+        {
+            return Some((v, join_path(base_path, k)));
+        }
+    }
+    None
 }
 
 fn as_u64(val: Option<&Value>) -> Option<u64> {
@@ -208,6 +485,7 @@ fn sum_steps(steps: impl Iterator<Item = StepUsage>, previous: &WorkerRunUsage) 
         } else {
             previous.cost_micros_usd
         },
+        tool_usage: previous.tool_usage.clone(),
     }
 }
 
@@ -220,38 +498,243 @@ impl UsageAccumulator {
         (!self.latest.is_empty()).then(|| self.latest.clone())
     }
 
-    /// Observe a Claude CLI `stream-json` event object.
+    fn next_synthetic_tool_id(&mut self, prefix: &str) -> String {
+        self.tool_seq = self.tool_seq.saturating_add(1);
+        format!("{prefix}-{}", self.tool_seq)
+    }
+
+    fn upsert_tool_call(
+        target: &mut BTreeMap<String, TrackedToolCall>,
+        id: String,
+        name: Option<&str>,
+        sub: Option<String>,
+        call_bytes: Option<u64>,
+        result_bytes: Option<u64>,
+        completed: bool,
+        delta_fallback: u64,
+    ) {
+        let entry = target.entry(id).or_default();
+        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.name = n.to_owned();
+        }
+        if entry.sub.is_none() && sub.is_some() {
+            entry.sub = sub;
+        }
+        if let Some(cb) = call_bytes {
+            entry.call_bytes = entry.call_bytes.max(cb);
+        }
+        let mut next_res = result_bytes.unwrap_or(0);
+        if completed && next_res == 0 && delta_fallback > 0 {
+            next_res = delta_fallback;
+        }
+        if next_res > 0 {
+            entry.result_bytes = entry.result_bytes.max(next_res);
+        }
+        if completed {
+            entry.completed = true;
+        }
+    }
+
+    fn compute_tool_usage(&self) -> Option<Vec<WorkerToolUsage>> {
+        let source = if self
+            .tool_calls
+            .values()
+            .any(|c| c.completed && !c.name.is_empty() && (c.call_bytes + c.result_bytes) > 0)
+        {
+            &self.tool_calls
+        } else {
+            &self.agy_pipe_tool_calls
+        };
+
+        let completed: Vec<&TrackedToolCall> = source
+            .values()
+            .filter(|c| c.completed && !c.name.is_empty() && (c.call_bytes + c.result_bytes) > 0)
+            .collect();
+        if completed.is_empty() {
+            return None;
+        }
+
+        let distinct_names: BTreeSet<&str> = completed.iter().map(|c| c.name.as_str()).collect();
+        let split_shell = if distinct_names.len() == 1 && is_shell_tool(completed[0].name.as_str())
+        {
+            let subs: BTreeSet<&str> = completed
+                .iter()
+                .filter_map(|c| c.sub.as_deref())
+                .collect();
+            subs.len() >= 2
+        } else {
+            false
+        };
+
+        let mut totals: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        for call in completed {
+            let bucket = if split_shell {
+                format!("{} ({})", call.name, call.sub.as_deref().unwrap_or("other"))
+            } else {
+                call.name.clone()
+            };
+            let agg = totals.entry(bucket).or_insert((0, 0, 0));
+            agg.0 = agg.0.saturating_add(1);
+            agg.1 = agg.1.saturating_add(call.call_bytes);
+            agg.2 = agg.2.saturating_add(call.result_bytes);
+        }
+
+        let mut out: Vec<WorkerToolUsage> = totals
+            .into_iter()
+            .map(|(name, (calls, call_bytes, result_bytes))| WorkerToolUsage {
+                name,
+                calls,
+                call_bytes,
+                result_bytes,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let total_b = b.call_bytes.saturating_add(b.result_bytes);
+            let total_a = a.call_bytes.saturating_add(a.result_bytes);
+            total_b.cmp(&total_a).then_with(|| a.name.cmp(&b.name))
+        });
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn refresh_tool_usage(&mut self) -> bool {
+        let next = self.compute_tool_usage();
+        if self.latest.tool_usage != next {
+            self.latest.tool_usage = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Observe a Claude CLI `stream-json` or PTY transcript event object.
     pub fn observe_claude_event(&mut self, obj: &Map<String, Value>) -> Option<WorkerRunUsage> {
+        self.observe_claude_event_with_meta(obj, None)
+    }
+
+    /// Observe a Claude CLI `stream-json` event with optional streaming truncation metadata.
+    pub fn observe_claude_event_with_meta(
+        &mut self,
+        obj: &Map<String, Value>,
+        truncated: Option<&BTreeMap<String, u64>>,
+    ) -> Option<WorkerRunUsage> {
         let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        let mut changed = false;
         match ev_type {
             "assistant" => {
-                if self.saw_authoritative_result {
-                    return None;
+                if let Some(msg) = obj.get("message").and_then(Value::as_object) {
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for (idx, block) in blocks.iter().enumerate() {
+                            let Some(item) = block.as_object() else {
+                                continue;
+                            };
+                            if item.get("type").and_then(Value::as_str) == Some("tool_use")
+                                && let Some(id) = item
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                let name = item
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let input = item.get("input");
+                                let sub = is_shell_tool(name)
+                                    .then(|| extract_shell_subcommand(input))
+                                    .flatten();
+                                let input_path = format!("message.content.{idx}.input");
+                                let call_bytes = payload_bytes(input, &input_path, truncated, 0);
+                                Self::upsert_tool_call(
+                                    &mut self.tool_calls,
+                                    id.to_owned(),
+                                    Some(name),
+                                    sub,
+                                    Some(call_bytes),
+                                    None,
+                                    false,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+
+                    if !self.saw_authoritative_result
+                        && let Some(usage_obj) = msg.get("usage").and_then(Value::as_object)
+                        && let Some(mut step) = parse_usage_object(usage_obj)
+                    {
+                        let prompt_ctx = step.input.saturating_add(step.cached);
+                        if prompt_ctx > 0 {
+                            step.context_used = Some(prompt_ctx);
+                        }
+                        let key = msg
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                self.claude_anon_seq += 1;
+                                format!("anon-{}", self.claude_anon_seq)
+                            });
+                        self.claude_steps.insert(key, step);
+                        let out = sum_steps(self.claude_steps.values().cloned(), &self.latest);
+                        if !out.is_empty() {
+                            self.latest.merge_from(&out);
+                            changed = true;
+                        }
+                    }
                 }
-                let msg = obj.get("message").and_then(Value::as_object)?;
-                let usage_obj = msg.get("usage").and_then(Value::as_object)?;
-                let mut step = parse_usage_object(usage_obj)?;
-                let prompt_ctx = step.input.saturating_add(step.cached);
-                if prompt_ctx > 0 {
-                    step.context_used = Some(prompt_ctx);
+            }
+            "user" => {
+                if let Some(blocks) = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                {
+                    let tool_result_count = blocks
+                        .iter()
+                        .filter(|b| {
+                            b.as_object()
+                                .and_then(|o| o.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("tool_result")
+                        })
+                        .count();
+                    for (idx, block) in blocks.iter().enumerate() {
+                        let Some(item) = block.as_object() else {
+                            continue;
+                        };
+                        if item.get("type").and_then(Value::as_str) != Some("tool_result") {
+                            continue;
+                        }
+                        let Some(id) = item
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let content_path = format!("message.content.{idx}.content");
+                        let direct =
+                            payload_bytes(item.get("content"), &content_path, truncated, 0);
+                        let result_bytes = if direct == 0 && tool_result_count == 1 {
+                            payload_bytes(obj.get("toolUseResult"), "toolUseResult", truncated, 0)
+                        } else {
+                            direct
+                        };
+                        Self::upsert_tool_call(
+                            &mut self.tool_calls,
+                            id.to_owned(),
+                            None,
+                            None,
+                            None,
+                            Some(result_bytes),
+                            true,
+                            0,
+                        );
+                    }
                 }
-                let key = msg
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| {
-                        self.claude_anon_seq += 1;
-                        format!("anon-{}", self.claude_anon_seq)
-                    });
-                self.claude_steps.insert(key, step);
-                let out = sum_steps(self.claude_steps.values().cloned(), &self.latest);
-                if out.is_empty() {
-                    return None;
-                }
-                self.latest.merge_from(&out);
-                Some(self.latest.clone())
             }
             "result" => {
                 let mut next = WorkerRunUsage::default();
@@ -312,15 +795,75 @@ impl UsageAccumulator {
                         next.cost_micros_usd = Some(mu_cost);
                     }
                 }
-                if next.is_empty() {
-                    return None;
+                if !next.is_empty() {
+                    self.saw_authoritative_result = true;
+                    self.latest.merge_from(&next);
+                    changed = true;
                 }
-                self.saw_authoritative_result = true;
-                self.latest.merge_from(&next);
-                Some(self.latest.clone())
             }
-            _ => None,
+            _ => {}
         }
+        if self.refresh_tool_usage() {
+            changed = true;
+        }
+        changed.then(|| self.latest.clone())
+    }
+
+    /// Observe a Claude PTY hook payload (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`).
+    pub fn observe_claude_hook(
+        &mut self,
+        event_name: &str,
+        payload: &Value,
+    ) -> Option<WorkerRunUsage> {
+        if !matches!(
+            event_name,
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+        ) {
+            return None;
+        }
+        let obj = payload.as_object()?;
+        let name = obj
+            .get("tool_name")
+            .or_else(|| obj.get("toolName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let id = obj
+            .get("tool_use_id")
+            .or_else(|| obj.get("toolUseId"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.next_synthetic_tool_id("claude-hook"));
+        let input = obj
+            .get("tool_input")
+            .or_else(|| obj.get("toolInput"))
+            .or_else(|| obj.get("input"));
+        let sub = is_shell_tool(name)
+            .then(|| extract_shell_subcommand(input))
+            .flatten();
+        let call_bytes = payload_bytes(input, "", None, 0);
+        let completed = event_name != "PreToolUse";
+        let result_bytes = completed.then(|| {
+            let resp = obj
+                .get("tool_response")
+                .or_else(|| obj.get("toolResponse"))
+                .or_else(|| obj.get("error"));
+            payload_bytes(resp, "", None, 0)
+        });
+        Self::upsert_tool_call(
+            &mut self.tool_calls,
+            id,
+            Some(name),
+            sub,
+            Some(call_bytes),
+            result_bytes,
+            completed,
+            0,
+        );
+        self.refresh_tool_usage().then(|| self.latest.clone())
     }
 
     /// Observe a Codex app-server JSON-RPC notification (`method`, `params`).
@@ -329,7 +872,168 @@ impl UsageAccumulator {
         method: &str,
         params: &Value,
     ) -> Option<WorkerRunUsage> {
+        self.observe_codex_notification_with_meta(method, params, None)
+    }
+
+    /// Observe a Codex app-server JSON-RPC notification with optional streaming truncation metadata.
+    pub fn observe_codex_notification_with_meta(
+        &mut self,
+        method: &str,
+        params: &Value,
+        truncated: Option<&BTreeMap<String, u64>>,
+    ) -> Option<WorkerRunUsage> {
         let p = params.as_object()?;
+        if method == "item/commandExecution/outputDelta" || method == "item/fileChange/outputDelta"
+        {
+            if let Some(id) = p
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let bytes = payload_bytes(p.get("delta"), "params.delta", truncated, 0);
+                if bytes > 0 {
+                    let entry = self.tool_deltas.entry(id.to_owned()).or_insert(0);
+                    *entry = entry.saturating_add(bytes);
+                }
+            }
+            return None;
+        }
+
+        if method == "item/completed" {
+            let item = p.get("item").and_then(Value::as_object)?;
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| self.next_synthetic_tool_id("codex"));
+            let delta_fallback = self.tool_deltas.get(&id).copied().unwrap_or(0);
+            match item_type {
+                "commandExecution" => {
+                    let cmd = item.get("command");
+                    let call_bytes = payload_bytes(cmd, "params.item.command", truncated, 0);
+                    let result_bytes = payload_bytes(
+                        item.get("aggregatedOutput"),
+                        "params.item.aggregatedOutput",
+                        truncated,
+                        0,
+                    );
+                    Self::upsert_tool_call(
+                        &mut self.tool_calls,
+                        id,
+                        Some("shell"),
+                        extract_shell_subcommand(cmd),
+                        Some(call_bytes),
+                        Some(result_bytes),
+                        true,
+                        delta_fallback,
+                    );
+                }
+                "fileChange" => {
+                    let (val, path) =
+                        first_present_with_path(item, "params.item", &["changes", "path"])
+                            .map(|(v, p)| (Some(v), p))
+                            .unwrap_or((None, "params.item.changes".to_owned()));
+                    let call_bytes = payload_bytes(val, &path, truncated, 0);
+                    Self::upsert_tool_call(
+                        &mut self.tool_calls,
+                        id,
+                        Some("file_change"),
+                        None,
+                        Some(call_bytes),
+                        Some(0),
+                        true,
+                        delta_fallback,
+                    );
+                }
+                "webSearch" => {
+                    let call_bytes =
+                        payload_bytes(item.get("query"), "params.item.query", truncated, 0);
+                    let (res_v, res_p) = first_present_with_path(
+                        item,
+                        "params.item",
+                        &["result", "results", "output"],
+                    )
+                    .map(|(v, p)| (Some(v), p))
+                    .unwrap_or((None, "params.item.result".to_owned()));
+                    let result_bytes = payload_bytes(res_v, &res_p, truncated, 0);
+                    Self::upsert_tool_call(
+                        &mut self.tool_calls,
+                        id,
+                        Some("web_search"),
+                        None,
+                        Some(call_bytes),
+                        Some(result_bytes),
+                        true,
+                        delta_fallback,
+                    );
+                }
+                "mcpToolCall" => {
+                    let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+                    let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+                    let name = match (server.trim(), tool.trim()) {
+                        ("", "") => "mcp_tool".to_owned(),
+                        (s, "") => s.to_owned(),
+                        ("", t) => t.to_owned(),
+                        (s, t) => format!("{s}.{t}"),
+                    };
+                    let (arg_v, arg_p) =
+                        first_present_with_path(item, "params.item", &["arguments", "args"])
+                            .map(|(v, p)| (Some(v), p))
+                            .unwrap_or((None, "params.item.arguments".to_owned()));
+                    let (res_v, res_p) =
+                        first_present_with_path(item, "params.item", &["result", "error"])
+                            .map(|(v, p)| (Some(v), p))
+                            .unwrap_or((None, "params.item.result".to_owned()));
+                    let call_bytes = payload_bytes(arg_v, &arg_p, truncated, 0);
+                    let result_bytes = payload_bytes(res_v, &res_p, truncated, 0);
+                    Self::upsert_tool_call(
+                        &mut self.tool_calls,
+                        id,
+                        Some(&name),
+                        None,
+                        Some(call_bytes),
+                        Some(result_bytes),
+                        true,
+                        delta_fallback,
+                    );
+                }
+                "dynamicToolCall" => {
+                    let name = item
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("tool");
+                    let (arg_v, arg_p) =
+                        first_present_with_path(item, "params.item", &["arguments", "input"])
+                            .map(|(v, p)| (Some(v), p))
+                            .unwrap_or((None, "params.item.arguments".to_owned()));
+                    let (res_v, res_p) =
+                        first_present_with_path(item, "params.item", &["contentItems", "result"])
+                            .map(|(v, p)| (Some(v), p))
+                            .unwrap_or((None, "params.item.contentItems".to_owned()));
+                    let call_bytes = payload_bytes(arg_v, &arg_p, truncated, 0);
+                    let result_bytes = payload_bytes(res_v, &res_p, truncated, 0);
+                    Self::upsert_tool_call(
+                        &mut self.tool_calls,
+                        id,
+                        Some(name),
+                        None,
+                        Some(call_bytes),
+                        Some(result_bytes),
+                        true,
+                        delta_fallback,
+                    );
+                }
+                _ => return None,
+            }
+            return self.refresh_tool_usage().then(|| self.latest.clone());
+        }
+
         let mut next = WorkerRunUsage::default();
 
         if method == "thread/tokenUsage/updated" {
@@ -425,33 +1129,110 @@ impl UsageAccumulator {
         ev_name: &str,
         obj: &Map<String, Value>,
     ) -> Option<WorkerRunUsage> {
+        self.observe_agy_event_with_meta(ev_name, obj, None)
+    }
+
+    /// Observe an Antigravity (`agy`) pipe JSON event with optional streaming truncation metadata.
+    pub fn observe_agy_event_with_meta(
+        &mut self,
+        ev_name: &str,
+        obj: &Map<String, Value>,
+        truncated: Option<&BTreeMap<String, u64>>,
+    ) -> Option<WorkerRunUsage> {
+        let mut changed = false;
         match ev_name {
             "step_update" => {
-                let su = obj
-                    .get("step_update")
-                    .and_then(Value::as_object)
-                    .unwrap_or(obj);
-                let usage_obj = su
+                let (su, su_path) = match obj.get("step_update").and_then(Value::as_object) {
+                    Some(inner) => (inner, "step_update"),
+                    None => (obj, ""),
+                };
+                if su
+                    .get("step_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("tool"))
+                {
+                    let state = su
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    if matches!(
+                        state.as_str(),
+                        "completed" | "done" | "succeeded" | "failed" | "error"
+                    ) {
+                        let info = su.get("tool_info").and_then(Value::as_object);
+                        let name = su
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                info.and_then(|i| i.get("name"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                            });
+                        if let Some(tool_name) = name {
+                            let id = su
+                                .get("step_index")
+                                .and_then(Value::as_u64)
+                                .map(|idx| format!("agy-step-{idx}"))
+                                .unwrap_or_else(|| self.next_synthetic_tool_id("agy-pipe"));
+                            let info_path = join_path(su_path, "tool_info");
+                            let (param_v, param_p) = info
+                                .and_then(|i| {
+                                    first_present_with_path(i, &info_path, &["parameters", "args"])
+                                })
+                                .map(|(v, p)| (Some(v), p))
+                                .unwrap_or((None, join_path(&info_path, "parameters")));
+                            let (res_v, res_p) =
+                                first_present_with_path(su, su_path, &["result", "output"])
+                                    .or_else(|| {
+                                        info.and_then(|i| {
+                                            first_present_with_path(i, &info_path, &["result"])
+                                        })
+                                    })
+                                    .map(|(v, p)| (Some(v), p))
+                                    .unwrap_or((None, join_path(su_path, "result")));
+                            let sub = is_shell_tool(tool_name)
+                                .then(|| extract_shell_subcommand(param_v))
+                                .flatten();
+                            let call_bytes = payload_bytes(param_v, &param_p, truncated, 0);
+                            let result_bytes = payload_bytes(res_v, &res_p, truncated, 0);
+                            Self::upsert_tool_call(
+                                &mut self.agy_pipe_tool_calls,
+                                id,
+                                Some(tool_name),
+                                sub,
+                                Some(call_bytes),
+                                Some(result_bytes),
+                                true,
+                                0,
+                            );
+                        }
+                    }
+                }
+
+                if let Some(usage_obj) = su
                     .get("usage")
                     .or_else(|| obj.get("usage"))
-                    .and_then(Value::as_object)?;
-                let mut step = parse_usage_object(usage_obj)?;
-                if step.cost_micros.is_none() {
-                    step.cost_micros = first_cost_micros(
-                        su,
-                        &["total_cost_usd", "cost_usd", "costUsd", "cost"],
-                    );
+                    .and_then(Value::as_object)
+                    && let Some(mut step) = parse_usage_object(usage_obj)
+                {
+                    if step.cost_micros.is_none() {
+                        step.cost_micros = first_cost_micros(
+                            su,
+                            &["total_cost_usd", "cost_usd", "costUsd", "cost"],
+                        );
+                    }
+                    self.agy_steps.push(step);
+                    if !self.saw_authoritative_result {
+                        let out = sum_steps(self.agy_steps.iter().cloned(), &self.latest);
+                        if !out.is_empty() {
+                            self.latest.merge_from(&out);
+                            changed = true;
+                        }
+                    }
                 }
-                self.agy_steps.push(step);
-                if self.saw_authoritative_result {
-                    return None;
-                }
-                let out = sum_steps(self.agy_steps.iter().cloned(), &self.latest);
-                if out.is_empty() {
-                    return None;
-                }
-                self.latest.merge_from(&out);
-                Some(self.latest.clone())
             }
             "result" => {
                 let res_obj = obj
@@ -482,49 +1263,161 @@ impl UsageAccumulator {
                         first_cost_micros(obj, &["total_cost_usd", "cost_usd", "costUsd"])
                     });
                 }
-                if next.is_empty() {
-                    return None;
+                if !next.is_empty() {
+                    self.saw_authoritative_result = true;
+                    self.latest.merge_from(&next);
+                    changed = true;
                 }
-                self.saw_authoritative_result = true;
-                self.latest.merge_from(&next);
-                Some(self.latest.clone())
             }
-            _ => None,
+            _ => {}
         }
+        if self.refresh_tool_usage() {
+            changed = true;
+        }
+        changed.then(|| self.latest.clone())
     }
 
-    /// Observe an Antigravity (`agy`) PTY `transcript.jsonl` record (`PLANNER_RESPONSE`).
+    /// Observe an Antigravity (`agy`) transcript record (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`).
     pub fn observe_agy_transcript_record(
         &mut self,
         obj: &Map<String, Value>,
     ) -> Option<WorkerRunUsage> {
-        let is_planner = obj
+        self.observe_agy_transcript_record_with_full(obj, None)
+    }
+
+    /// Observe an Antigravity (`agy`) transcript record alongside its optional full untruncated
+    /// counterpart from `transcript_full.jsonl`.
+    pub fn observe_agy_transcript_record_with_full(
+        &mut self,
+        compact_obj: &Map<String, Value>,
+        full_obj: Option<&Map<String, Value>>,
+    ) -> Option<WorkerRunUsage> {
+        let rec_type = compact_obj
             .get("type")
-            .or_else(|| obj.get("step_type"))
+            .or_else(|| compact_obj.get("step_type"))
             .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("PLANNER_RESPONSE"));
-        if !is_planner {
+            .unwrap_or_default();
+        let src = full_obj.unwrap_or(compact_obj);
+        let mut changed = false;
+
+        if rec_type.eq_ignore_ascii_case("USER_INPUT") {
+            self.pending_agy_queue.clear();
             return None;
         }
-        let mut step = parse_usage_object(obj)?;
-        if step.context_used.is_none() {
-            let prompt_ctx = step.input.saturating_add(step.cached);
-            if prompt_ctx > 0 {
-                step.context_used = Some(prompt_ctx);
+
+        if rec_type.eq_ignore_ascii_case("GENERIC") {
+            if let Some(id) = self.pending_agy_queue.pop_front() {
+                let result_bytes = payload_bytes(src.get("content"), "", None, 0);
+                Self::upsert_tool_call(
+                    &mut self.tool_calls,
+                    id,
+                    None,
+                    None,
+                    None,
+                    Some(result_bytes),
+                    true,
+                    0,
+                );
+                if self.refresh_tool_usage() {
+                    changed = true;
+                }
+            }
+            return changed.then(|| self.latest.clone());
+        }
+
+        if !rec_type.eq_ignore_ascii_case("PLANNER_RESPONSE") {
+            return None;
+        }
+
+        self.pending_agy_queue.clear();
+        let raw_calls = src
+            .get("tool_calls")
+            .or_else(|| src.get("toolCalls"))
+            .or_else(|| compact_obj.get("tool_calls"))
+            .or_else(|| compact_obj.get("toolCalls"))
+            .and_then(Value::as_array);
+        if let Some(calls) = raw_calls {
+            let step_tag = compact_obj
+                .get("step_index")
+                .and_then(Value::as_u64)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| self.next_synthetic_tool_id("step"));
+            for (idx, entry) in calls.iter().enumerate() {
+                let Some(tc) = entry.as_object() else {
+                    continue;
+                };
+                let Some(name) = tc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("agy-{step_tag}-{idx}"));
+                let args = tc.get("args").or_else(|| tc.get("parameters"));
+                let sub = is_shell_tool(name)
+                    .then(|| extract_shell_subcommand(args))
+                    .flatten();
+                let call_bytes = payload_bytes(args, "", None, 0);
+                Self::upsert_tool_call(
+                    &mut self.tool_calls,
+                    id.clone(),
+                    Some(name),
+                    sub,
+                    Some(call_bytes),
+                    None,
+                    false,
+                    0,
+                );
+                self.pending_agy_queue.push_back(id);
             }
         }
-        let key = obj.get("step_index").and_then(Value::as_u64).unwrap_or_else(|| {
-            let k = (1u64 << 62).saturating_add(self.agy_transcript_anon_seq);
-            self.agy_transcript_anon_seq = self.agy_transcript_anon_seq.saturating_add(1);
-            k
-        });
-        self.agy_transcript_steps.insert(key, step);
-        let out = sum_steps(self.agy_transcript_steps.values().cloned(), &self.latest);
-        if out.is_empty() {
-            return None;
+
+        if let Some(mut step) = parse_usage_object(compact_obj) {
+            if step.context_used.is_none() {
+                let prompt_ctx = step.input.saturating_add(step.cached);
+                if prompt_ctx > 0 {
+                    step.context_used = Some(prompt_ctx);
+                }
+            }
+            let key = compact_obj
+                .get("step_index")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| {
+                    let k = (1u64 << 62).saturating_add(self.agy_transcript_anon_seq);
+                    self.agy_transcript_anon_seq = self.agy_transcript_anon_seq.saturating_add(1);
+                    k
+                });
+            self.agy_transcript_steps.insert(key, step);
+            if !self.saw_authoritative_result {
+                let out = sum_steps(self.agy_transcript_steps.values().cloned(), &self.latest);
+                if !out.is_empty() {
+                    self.latest.merge_from(&out);
+                    changed = true;
+                }
+            } else if self.latest.context_used_tokens.is_none()
+                && let Some(cu) = self
+                    .agy_transcript_steps
+                    .values()
+                    .rev()
+                    .find_map(|s| s.context_used)
+            {
+                self.latest.context_used_tokens = Some(cu);
+                changed = true;
+            }
         }
-        self.latest.merge_from(&out);
-        Some(self.latest.clone())
+
+        if self.refresh_tool_usage() {
+            changed = true;
+        }
+        changed.then(|| self.latest.clone())
     }
 
     /// Observe an OMP (`oh-my-pi`) JSON event object.
@@ -533,52 +1426,189 @@ impl UsageAccumulator {
         ev_type: &str,
         obj: &Map<String, Value>,
     ) -> Option<WorkerRunUsage> {
+        self.observe_omp_event_with_meta(ev_type, obj, None)
+    }
+
+    /// Observe an OMP (`oh-my-pi`) JSON event object with optional streaming truncation metadata.
+    pub fn observe_omp_event_with_meta(
+        &mut self,
+        ev_type: &str,
+        obj: &Map<String, Value>,
+        truncated: Option<&BTreeMap<String, u64>>,
+    ) -> Option<WorkerRunUsage> {
+        let mut changed = false;
         match ev_type {
+            "tool_execution_start" | "tool_execution_end" => {
+                let id = obj
+                    .get("toolCallId")
+                    .or_else(|| obj.get("callId"))
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.next_synthetic_tool_id("omp"));
+                let name = obj
+                    .get("toolName")
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let arg_pair = first_present_with_path(obj, "", &["args", "arguments", "input"]);
+                let sub = name
+                    .filter(|n| is_shell_tool(n))
+                    .and_then(|_| extract_shell_subcommand(arg_pair.as_ref().map(|(v, _)| *v)));
+                let call_bytes = arg_pair
+                    .as_ref()
+                    .map(|(v, p)| payload_bytes(Some(*v), p, truncated, 0));
+                let completed = ev_type == "tool_execution_end";
+                let result_bytes = completed.then(|| {
+                    let (res_v, res_p) =
+                        first_present_with_path(obj, "", &["result", "output", "error"])
+                            .map(|(v, p)| (Some(v), p))
+                            .unwrap_or((None, "result".to_owned()));
+                    payload_bytes(res_v, &res_p, truncated, 0)
+                });
+                Self::upsert_tool_call(
+                    &mut self.tool_calls,
+                    id,
+                    name,
+                    sub,
+                    call_bytes,
+                    result_bytes,
+                    completed,
+                    0,
+                );
+            }
             "message_end" => {
-                if self.saw_authoritative_result {
-                    return None;
-                }
-                let msg = obj.get("message").and_then(Value::as_object)?;
-                if msg.get("role").and_then(Value::as_str) != Some("assistant") {
-                    return None;
-                }
-                let usage_obj = msg.get("usage").and_then(Value::as_object)?;
-                let mut step = parse_usage_object(usage_obj)?;
-                if step.context_used.is_none() {
-                    let prompt_ctx = step.input.saturating_add(step.cached);
-                    if prompt_ctx > 0 {
-                        step.context_used = Some(prompt_ctx);
+                if let Some(msg) = obj.get("message").and_then(Value::as_object) {
+                    let role = msg
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if role == "assistant" {
+                        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                            for (idx, block) in blocks.iter().enumerate() {
+                                let Some(item) = block.as_object() else {
+                                    continue;
+                                };
+                                let btype = item
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if (btype == "toolCall" || btype == "tool_use")
+                                    && let Some(id) = item
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                {
+                                    let name = item
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let block_path = format!("message.content.{idx}");
+                                    let (arg_v, arg_p) = first_present_with_path(
+                                        item,
+                                        &block_path,
+                                        &["arguments", "input"],
+                                    )
+                                    .map(|(v, p)| (Some(v), p))
+                                    .unwrap_or((None, join_path(&block_path, "arguments")));
+                                    let sub = is_shell_tool(name)
+                                        .then(|| extract_shell_subcommand(arg_v))
+                                        .flatten();
+                                    let call_bytes = payload_bytes(arg_v, &arg_p, truncated, 0);
+                                    Self::upsert_tool_call(
+                                        &mut self.tool_calls,
+                                        id.to_owned(),
+                                        Some(name),
+                                        sub,
+                                        Some(call_bytes),
+                                        None,
+                                        false,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+
+                        if !self.saw_authoritative_result
+                            && let Some(usage_obj) = msg.get("usage").and_then(Value::as_object)
+                            && let Some(mut step) = parse_usage_object(usage_obj)
+                        {
+                            if step.context_used.is_none() {
+                                let prompt_ctx = step.input.saturating_add(step.cached);
+                                if prompt_ctx > 0 {
+                                    step.context_used = Some(prompt_ctx);
+                                }
+                            }
+                            self.omp_steps.push(step);
+                            let out = sum_steps(self.omp_steps.iter().cloned(), &self.latest);
+                            if !out.is_empty() {
+                                self.latest.merge_from(&out);
+                                changed = true;
+                            }
+                        }
+                    } else if role == "toolresult" || role == "tool" {
+                        let id = msg
+                            .get("toolCallId")
+                            .or_else(|| msg.get("tool_use_id"))
+                            .or_else(|| msg.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| self.next_synthetic_tool_id("omp-msg"));
+                        let name = msg
+                            .get("toolName")
+                            .or_else(|| msg.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let result_bytes =
+                            payload_bytes(msg.get("content"), "message.content", truncated, 0);
+                        Self::upsert_tool_call(
+                            &mut self.tool_calls,
+                            id,
+                            name,
+                            None,
+                            None,
+                            Some(result_bytes),
+                            true,
+                            0,
+                        );
                     }
                 }
-                self.omp_steps.push(step);
-                let out = sum_steps(self.omp_steps.iter().cloned(), &self.latest);
-                if out.is_empty() {
-                    return None;
-                }
-                self.latest.merge_from(&out);
-                Some(self.latest.clone())
             }
             "turn_end" | "agent_end" => {
-                let usage_obj = obj.get("usage").and_then(Value::as_object)?;
-                let parsed = parse_usage_object(usage_obj)?;
-                let next = WorkerRunUsage {
-                    input_tokens: Some(parsed.input),
-                    cached_input_tokens: (parsed.cached > 0).then_some(parsed.cached),
-                    output_tokens: Some(parsed.output),
-                    reasoning_tokens: (parsed.reasoning > 0).then_some(parsed.reasoning),
-                    context_used_tokens: parsed.context_used,
-                    context_limit_tokens: parsed.context_limit,
-                    cost_micros_usd: parsed.cost_micros,
-                };
-                if next.is_empty() {
-                    return None;
+                if let Some(usage_obj) = obj.get("usage").and_then(Value::as_object)
+                    && let Some(parsed) = parse_usage_object(usage_obj)
+                {
+                    let next = WorkerRunUsage {
+                        input_tokens: Some(parsed.input),
+                        cached_input_tokens: (parsed.cached > 0).then_some(parsed.cached),
+                        output_tokens: Some(parsed.output),
+                        reasoning_tokens: (parsed.reasoning > 0).then_some(parsed.reasoning),
+                        context_used_tokens: parsed.context_used,
+                        context_limit_tokens: parsed.context_limit,
+                        cost_micros_usd: parsed.cost_micros,
+                        tool_usage: None,
+                    };
+                    if !next.is_empty() {
+                        self.saw_authoritative_result = true;
+                        self.latest.merge_from(&next);
+                        changed = true;
+                    }
                 }
-                self.saw_authoritative_result = true;
-                self.latest.merge_from(&next);
-                Some(self.latest.clone())
             }
-            _ => None,
+            _ => {}
         }
+        if self.refresh_tool_usage() {
+            changed = true;
+        }
+        changed.then(|| self.latest.clone())
     }
 }
 
@@ -801,5 +1831,135 @@ mod tests {
         assert_eq!(u2.cached_input_tokens, Some(13144));
         assert_eq!(u2.output_tokens, Some(1055));
         assert_eq!(u2.context_used_tokens, Some(19222));
+    }
+
+    #[test]
+    fn tracks_tool_usage_with_truncated_metadata_and_shell_subcommand_splitting() {
+        let mut codex = UsageAccumulator::new();
+        let mut trunc = BTreeMap::new();
+        trunc.insert("params.item.aggregatedOutput".to_owned(), 6_000_000);
+        let cmd1 = json!({
+            "item": {
+                "id": "c1",
+                "type": "commandExecution",
+                "command": ["sh", "-c", "cd /repo && rg needle src/"],
+                "aggregatedOutput": "preview"
+            }
+        });
+        let u1 = codex
+            .observe_codex_notification_with_meta("item/completed", &cmd1, Some(&trunc))
+            .unwrap();
+        assert_eq!(
+            u1.tool_usage,
+            Some(vec![WorkerToolUsage {
+                name: "shell".to_owned(),
+                calls: 1,
+                call_bytes: 30,
+                result_bytes: 6_000_000,
+            }])
+        );
+
+        let cmd2 = json!({
+            "item": {
+                "id": "c2",
+                "type": "commandExecution",
+                "command": ["cargo", "test"],
+                "aggregatedOutput": "ok"
+            }
+        });
+        let u2 = codex
+            .observe_codex_notification_with_meta("item/completed", &cmd2, None)
+            .unwrap();
+        let tools = u2.tool_usage.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "shell (rg)");
+        assert_eq!(tools[0].result_bytes, 6_000_000);
+        assert_eq!(tools[1].name, "shell (cargo)");
+        assert_eq!(tools[1].result_bytes, 2);
+
+        // Claude deduplicates hook and transcript tool_use/tool_result by ID.
+        let mut claude = UsageAccumulator::new();
+        claude.observe_claude_hook(
+            "PreToolUse",
+            &json!({"tool_use_id": "t1", "tool_name": "Read", "tool_input": {"path": "a.rs"}}),
+        );
+        let uc = claude
+            .observe_claude_event(
+                json!({
+                    "type": "user",
+                    "message": {
+                        "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "0123456789"}]
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            uc.tool_usage,
+            Some(vec![WorkerToolUsage {
+                name: "Read".to_owned(),
+                calls: 1,
+                call_bytes: 4,
+                result_bytes: 10,
+            }])
+        );
+
+        // Agy PTY pairs FIFO PLANNER_RESPONSE tool_calls with GENERIC full records.
+        let mut agy = UsageAccumulator::new();
+        let planner = json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "tool_calls": [{"name": "read_file", "args": {"Path": "lib.rs"}}]
+        });
+        agy.observe_agy_transcript_record_with_full(planner.as_object().unwrap(), None);
+        let generic_compact = json!({"step_index": 2, "type": "GENERIC", "content": "ab"});
+        let generic_full = json!({"step_index": 2, "type": "GENERIC", "content": "Z".repeat(5000)});
+        let ua = agy
+            .observe_agy_transcript_record_with_full(
+                generic_compact.as_object().unwrap(),
+                generic_full.as_object(),
+            )
+            .unwrap();
+        assert_eq!(
+            ua.tool_usage,
+            Some(vec![WorkerToolUsage {
+                name: "read_file".to_owned(),
+                calls: 1,
+                call_bytes: 6,
+                result_bytes: 5000,
+            }])
+        );
+
+        // OMP tracks tool_execution_start/end with truncated result metadata.
+        let mut omp = UsageAccumulator::new();
+        omp.observe_omp_event(
+            "tool_execution_start",
+            json!({"toolCallId": "o1", "toolName": "grep", "args": {"pattern": "foo"}})
+                .as_object()
+                .unwrap(),
+        );
+        let mut omp_trunc = BTreeMap::new();
+        omp_trunc.insert("result".to_owned(), 123_456);
+        let uo = omp
+            .observe_omp_event_with_meta(
+                "tool_execution_end",
+                json!({"toolCallId": "o1", "toolName": "grep", "result": "x"})
+                    .as_object()
+                    .unwrap(),
+                Some(&omp_trunc),
+            )
+            .unwrap();
+        assert_eq!(
+            uo.tool_usage,
+            Some(vec![WorkerToolUsage {
+                name: "grep".to_owned(),
+                calls: 1,
+                call_bytes: 3,
+                result_bytes: 123_456,
+            }])
+        );
     }
 }

@@ -344,6 +344,11 @@ For example, a tool can report `running` and then `done` with the same
 event ID. The server retains both entries in attempt order and Studio
 shows one tool with its latest state. Each reported usage counter replaces
 its prior value. Omitting a counter preserves its previous measurement.
+`usage` may also carry an optional `toolUsage` array of
+`{ name, calls, callBytes, resultBytes }` objects representing the cumulative
+per-tool call and result byte totals observed by the worker during the turn;
+sending `toolUsage` replaces the stored snapshot while omitting it preserves
+the previous snapshot.
 Retrying an acknowledged batch must not append duplicate activities or frames.
 
 Every 200 response includes `attempt_id`, `turn_id`, `state`,
@@ -409,8 +414,10 @@ struct AttemptCheckpointer:
     // Preserve start and finish transitions even within a single checkpoint.
     function emit_frames(lines: list<string>):
         // Child stdout and stderr MUST be read on separate concurrent non-blocking tasks using lossy UTF-8 decoding.
+        // Oversized JSON lines (> MAX_FRAME_LINE_BYTES) are compacted in streaming bounded memory so JSON-RPC
+        // parsing and persisted raw_frames previews remain valid JSON without polluting them with synthetic keys.
         for raw_line in lines:
-            line = truncate_valid_utf8(decode_utf8_lossy(raw_line), MAX_FRAME_LINE_BYTES)
+            line = compact_json_or_truncate_valid_utf8(decode_utf8_lossy(raw_line), MAX_FRAME_LINE_BYTES)
             line_bytes = byte_len(utf8(line))
             // Apply bounded 16 MiB backpressure before appending so runaway child output cannot OOM the worker.
             wait_while(with lock(state_mu): phase not in {"committing", "terminated"} and pending_frame_bytes + line_bytes > MAX_PENDING_FRAME_BYTES)
@@ -1174,10 +1181,12 @@ to every turn, including side queries.
 
 The `agy-chan` and `claude-chan` adapters default to pooled interactive PTYs
 with loopback hooks and JSONL output. Claude uses inline settings for session
-and tool events. Antigravity uses its bridge plugin and `transcript_full.jsonl`.
-Set `CHOBITS_AGY_TRANSPORT=pipe` or `CHOBITS_CLAUDE_TRANSPORT=pipe` for one-shot
-text input and streaming JSON. In Antigravity pipe mode resume with
-`--conversation <session_id>` and omit bare `--print`.
+and tool events. Antigravity uses its bridge plugin with `transcript.jsonl` as
+the primary cursor and lazy indexed lookups into `transcript_full.jsonl` when
+fields are truncated. Set `CHOBITS_AGY_TRANSPORT=pipe` or
+`CHOBITS_CLAUDE_TRANSPORT=pipe` for one-shot text input and streaming JSON. In
+Antigravity pipe mode resume with `--conversation <session_id>` and omit bare
+`--print`.
 
 ### 5.4 Ephemeral side queries
 

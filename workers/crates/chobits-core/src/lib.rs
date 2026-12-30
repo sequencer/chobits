@@ -9,6 +9,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod hook_bridge;
+pub mod json_stream;
 pub mod pool;
 pub mod prompt;
 pub mod pty;
@@ -58,6 +59,10 @@ pub use hook_bridge::{
     HookSessionHandle, TranscriptTailer, resolve_hook_relay_command, run_hook_relay_cli,
     sanitize_pty_prompt,
 };
+pub use json_stream::{
+    COMPACT_STRING_PREVIEW_BYTES, JsonStreamConfig, JsonStreamLine, compact_json_reader,
+    compact_json_str_for_frame, read_json_stream_lines,
+};
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{
     BTW_PURPOSES, BTW_WAKE_MODES, BtwRequest, build_btw_prompt, build_turn_prompt,
@@ -73,7 +78,8 @@ pub use runtime::{
 pub use sandbox::{
     ProcessSpawner, deliver_prompt_stdin, get_default_spawner,
     is_sensitive_sandbox_env, read_stream_lines, scrub_child_environment,
-    stream_process_pipes, terminate_child_process_group, terminate_process_group,
+    stream_process_pipes, stream_process_pipes_json, terminate_child_process_group,
+    terminate_process_group,
 };
 pub use types::*;
 pub use usage::UsageAccumulator;

@@ -185,6 +185,32 @@ it('renders the treemap for single-tool agy PTY runs using untruncated byte anno
   expect(tip).toContain('~1,003 tokens');
 });
 
+it('renders the treemap directly from worker usage.toolUsage without requiring rawFrames', async () => {
+  await mount([{
+    ...running,
+    turnId: 't-structured',
+    lastFrameSeq: 10,
+    rawFrames: undefined,
+    usage: {
+      inputTokens: 1000,
+      outputTokens: 200,
+      toolUsage: [
+        { name: 'shell (cargo)', calls: 2, callBytes: 80, resultBytes: 7920 },
+        { name: 'read_file', calls: 1, callBytes: 40, resultBytes: 1960 },
+      ],
+    },
+  }]);
+  const summary = container.querySelector('[data-runs-card="summary"]')!;
+  expect(summary.textContent).toContain('Tool call tokens (estimated)');
+  expect(summary.textContent).toContain('~2,500 tokens');
+  expect(Array.from(summary.querySelectorAll('li > span:first-child'), (el) => el.textContent))
+    .toEqual(['1.shell (cargo)', '2.read_file']);
+  const shareButtons = Array.from(summary.querySelectorAll<HTMLButtonElement>('.cb-run-tool-share'));
+  expect(shareButtons.map((btn) => btn.textContent)).toEqual(['80%', '20%']);
+  const cargoTip = document.getElementById(shareButtons[0]!.getAttribute('aria-describedby')!)?.textContent;
+  expect(cargoTip).toContain('~2,000 tokens (call 20 / result 1,980) · 2x');
+});
+
 it('does not interpret tool arguments or incomplete frame pages as output', async () => {
   await mount([{
     ...running, turnId: 't', lastFrameSeq: 2, usage: undefined,

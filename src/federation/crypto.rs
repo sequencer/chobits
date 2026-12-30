@@ -1003,6 +1003,16 @@ fn update_lp_usage(hasher: &mut Sha256, usage: Option<&WorkerRunUsage>) {
             None => hasher.update(&[0]),
         }
     }
+    if let Some(tools) = u.tool_usage.as_ref().filter(|t| !t.is_empty()) {
+        update_lp_str(hasher, "tool_usage_v1");
+        hasher.update(&(tools.len() as u64).to_be_bytes());
+        for t in tools {
+            update_lp_str(hasher, &t.name);
+            hasher.update(&t.calls.to_be_bytes());
+            hasher.update(&t.call_bytes.to_be_bytes());
+            hasher.update(&t.result_bytes.to_be_bytes());
+        }
+    }
 }
 
 /// Canonical length-prefixed checkpoint digest for idempotent replay (`worker-spec.md` §3.2).

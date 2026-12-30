@@ -288,6 +288,20 @@ export function normalizeUsage(raw: unknown): ThreadRunItem['usage'] {
     if (typeof raw[key] === 'number') usage[key] = raw[key];
   }
   if (typeof raw.costMicrosUsd === 'number') usage.costUsd = raw.costMicrosUsd / 1_000_000;
+  if (Array.isArray(raw.toolUsage)) {
+    const tools: NonNullable<NonNullable<ThreadRunItem['usage']>['toolUsage']> = [];
+    for (const entry of raw.toolUsage) {
+      if (!isRecord(entry) || typeof entry.name !== 'string') continue;
+      const name = entry.name.trim();
+      const calls = typeof entry.calls === 'number' && Number.isFinite(entry.calls) && entry.calls > 0 ? Math.round(entry.calls) : 0;
+      const callBytes = typeof entry.callBytes === 'number' && Number.isFinite(entry.callBytes) && entry.callBytes >= 0 ? entry.callBytes : 0;
+      const resultBytes = typeof entry.resultBytes === 'number' && Number.isFinite(entry.resultBytes) && entry.resultBytes >= 0 ? entry.resultBytes : 0;
+      if (name && calls > 0 && (callBytes + resultBytes) > 0) {
+        tools.push({ name, calls, callBytes, resultBytes });
+      }
+    }
+    if (tools.length > 0) usage.toolUsage = tools;
+  }
   return usage;
 }
 

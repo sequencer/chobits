@@ -19,16 +19,17 @@ use chobits_core::sandbox::{
 use chobits_core::{
     ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
     ControlKind, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer,
-    HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth, LoginSnapshotPayload, MAX_FRAME_LINE_BYTES, ParsedRateLimit, PtyConfig, PtySession,
-    ScreenSnapshot, SlotBalanceReport, SlotHealth, TerminalKey, TranscriptTailer, TurnContext,
-    TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
-    WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_unavailable_balance_report, decode_base64url,
-    ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge, hash_slot_home_contents,
-    is_auth_expired_error, is_local_oauth_callback_url, is_rate_limit_error,
-    is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    probe_anthropic_models_at, resolve_hook_relay_command,
-    resolve_slot_home, sanitize_pty_prompt, sha256_hex,
+    HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth, JsonStreamConfig,
+    JsonStreamLine, LoginSnapshotPayload, MAX_FRAME_LINE_BYTES, ParsedRateLimit, PtyConfig,
+    PtySession, ScreenSnapshot, SlotBalanceReport, SlotHealth, TerminalKey, TranscriptTailer,
+    TurnContext, TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
+    WorkerRunUsage, WorkerStatusEvent, build_auth_expired_balance_report,
+    build_exhausted_balance_report, build_logged_out_balance_report,
+    build_unavailable_balance_report, decode_base64url, ensure_slot_home_dir, expand_user,
+    extract_sanitized_login_challenge, hash_slot_home_contents, is_auth_expired_error,
+    is_local_oauth_callback_url, is_rate_limit_error, is_timeout_or_unavailable_error,
+    make_status_event, mask_email_or_label, probe_anthropic_models_at, read_json_stream_lines,
+    resolve_hook_relay_command, resolve_slot_home, sanitize_pty_prompt, sha256_hex,
     slot_home_has_credentials, try_deliver_local_oauth_callback, validate_oauth_login_submission,
     validate_slot_id, which, wipe_dir_contents_safe,
 };
@@ -1081,6 +1082,23 @@ where
     (handle, done_rx)
 }
 
+fn spawn_json_line_reader<R, F>(
+    stream: R,
+    on_line: F,
+    cfg: JsonStreamConfig,
+) -> (JoinHandle<()>, mpsc::Receiver<()>)
+where
+    R: Read + Send + 'static,
+    F: FnMut(JsonStreamLine) + Send + 'static,
+{
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        read_json_stream_lines(stream, on_line, cfg);
+        let _ = done_tx.send(());
+    });
+    (handle, done_rx)
+}
+
 fn join_reader_timeout(
     handle: Option<JoinHandle<()>>,
     done_rx: Option<mpsc::Receiver<()>>,
@@ -1256,6 +1274,7 @@ struct TurnParseState {
     suppress_session_bind: bool,
     held_frames: Vec<String>,
     held_status_events: Vec<WorkerStatusEvent>,
+    held_usage: Option<WorkerRunUsage>,
     observed_sid: String,
     streamed_deltas: Vec<String>,
     last_assistant_text: String,
@@ -1294,6 +1313,29 @@ impl TurnParseState {
         let frames = std::mem::take(&mut self.held_frames);
         let statuses = std::mem::take(&mut self.held_status_events);
         (frames, statuses)
+    }
+
+    fn take_held_usage(&mut self) -> Option<WorkerRunUsage> {
+        if self.resume_confirmed {
+            self.held_usage.take()
+        } else {
+            None
+        }
+    }
+
+    fn emit_usage_or_hold(
+        &mut self,
+        usage: Option<WorkerRunUsage>,
+        out: &mut Option<WorkerRunUsage>,
+    ) {
+        let Some(u) = usage else {
+            return;
+        };
+        if self.resume_confirmed {
+            *out = Some(u);
+        } else {
+            self.held_usage = Some(u);
+        }
     }
 
     fn emit_or_hold(&mut self, line: String, out: &mut Vec<String>) {
@@ -1535,6 +1577,7 @@ impl WarmChild for WarmClaudePtyHandle {
     fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         self.0.hook_session.set_responder(None);
+        lock_unpoisoned(&self.0.transcript).close_file();
         self.0.pty.terminate(TERMINATE_GRACE);
     }
 }
@@ -1871,9 +1914,12 @@ impl ClaudeWorkerAdapter {
         if let Some(stdout) = stdout_pipe {
             let ps = Arc::clone(&parse_state);
             let ctx_out = ctx.clone();
-            let (h, rx) = spawn_line_reader(
+            let (h, rx) = spawn_json_line_reader(
                 stdout,
-                move |line: String| {
+                move |stream_line: JsonStreamLine| {
+                    let line = stream_line.line;
+                    let truncated_opt = (!stream_line.truncated_string_bytes.is_empty())
+                        .then_some(&stream_line.truncated_string_bytes);
                     let mut to_emit: Vec<String> = Vec::new();
                     let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                     let mut sid_to_bind: Option<String> = None;
@@ -1914,6 +1960,9 @@ impl ClaudeWorkerAdapter {
                                         let (ff, fs) = st.confirm_resume();
                                         to_emit.extend(ff);
                                         status_to_emit.extend(fs);
+                                        if let Some(u) = st.take_held_usage() {
+                                            usage_report = Some(u);
+                                        }
                                         if !ev_sid.is_empty() && !st.suppress_session_bind {
                                             st.observed_sid = ev_sid.clone();
                                             sid_to_bind = Some(ev_sid);
@@ -1921,9 +1970,16 @@ impl ClaudeWorkerAdapter {
                                         st.emit_or_hold(line, &mut to_emit);
                                     }
                                     "assistant" => {
-                                        if let Some(u) = st.usage_acc.observe_claude_event(&map) {
+                                        let (ff, fs) = st.confirm_resume();
+                                        to_emit.extend(ff);
+                                        status_to_emit.extend(fs);
+                                        if let Some(u) = st.take_held_usage() {
                                             usage_report = Some(u);
                                         }
+                                        let u = st
+                                            .usage_acc
+                                            .observe_claude_event_with_meta(&map, truncated_opt);
+                                        st.emit_usage_or_hold(u, &mut usage_report);
                                         let is_api_err = map
                                             .get("is_api_error_message")
                                             .and_then(Value::as_bool)
@@ -1933,9 +1989,6 @@ impl ClaudeWorkerAdapter {
                                         {
                                             st.api_error_status = Some(code);
                                         }
-                                        let (ff, fs) = st.confirm_resume();
-                                        to_emit.extend(ff);
-                                        status_to_emit.extend(fs);
                                         if !ev_sid.is_empty() && !st.suppress_session_bind {
                                             st.observed_sid = ev_sid.clone();
                                             sid_to_bind = Some(ev_sid);
@@ -2065,6 +2118,13 @@ impl ClaudeWorkerAdapter {
                                         let (ff, fs) = st.confirm_resume();
                                         to_emit.extend(ff);
                                         status_to_emit.extend(fs);
+                                        if let Some(u) = st.take_held_usage() {
+                                            usage_report = Some(u);
+                                        }
+                                        let u = st
+                                            .usage_acc
+                                            .observe_claude_event_with_meta(&map, truncated_opt);
+                                        st.emit_usage_or_hold(u, &mut usage_report);
                                         if !ev_sid.is_empty() && !st.suppress_session_bind {
                                             st.observed_sid = ev_sid.clone();
                                             sid_to_bind = Some(ev_sid);
@@ -2168,13 +2228,14 @@ impl ClaudeWorkerAdapter {
                                         st.emit_or_hold(line, &mut to_emit);
                                     }
                                     "result" => {
-                                        if let Some(u) = st.usage_acc.observe_claude_event(&map) {
-                                            usage_report = Some(u);
-                                        }
                                         let is_err = map
                                             .get("is_error")
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
+                                        let u = st
+                                            .usage_acc
+                                            .observe_claude_event_with_meta(&map, truncated_opt);
+                                        st.emit_usage_or_hold(u, &mut usage_report);
                                         let subtype = map
                                             .get("subtype")
                                             .and_then(Value::as_str)
@@ -2250,6 +2311,9 @@ impl ClaudeWorkerAdapter {
                                                 let (ff, fs) = st.confirm_resume();
                                                 to_emit.extend(ff);
                                                 status_to_emit.extend(fs);
+                                                if let Some(u) = st.take_held_usage() {
+                                                    usage_report = Some(u);
+                                                }
                                                 if !ev_sid.is_empty() && !st.suppress_session_bind {
                                                     st.observed_sid = ev_sid.clone();
                                                     sid_to_bind = Some(ev_sid);
@@ -2295,7 +2359,7 @@ impl ClaudeWorkerAdapter {
                         ctx_out.report_usage(u);
                     }
                 },
-                MAX_FRAME_LINE_BYTES,
+                JsonStreamConfig::pipe_rpc(),
             );
             cleanup.out_join = Some(h);
             cleanup.out_done = Some(rx);
@@ -2565,6 +2629,18 @@ impl ClaudeWorkerAdapter {
         ))))
     }
 
+    fn release_warm_pty(
+        &self,
+        key: chobits_core::WarmPoolKey,
+        warm: WarmClaudePtyHandle,
+        outcome: TurnState,
+        cancelled_or_aborted: bool,
+    ) {
+        lock_unpoisoned(&warm.transcript).close_file();
+        self.warm_pool
+            .release(key, warm, outcome, cancelled_or_aborted);
+    }
+
     fn flush_held_pty_state(ctx: &TurnContext, st: &mut TurnParseState) {
         let (frames, statuses) = st.confirm_resume();
         if !frames.is_empty() {
@@ -2572,6 +2648,9 @@ impl ClaudeWorkerAdapter {
         }
         for ev in statuses {
             ctx.emit_status_event(ev);
+        }
+        if let Some(u) = st.take_held_usage() {
+            ctx.report_usage(u);
         }
     }
 
@@ -2598,6 +2677,7 @@ impl ClaudeWorkerAdapter {
         let mut to_emit: Vec<String> = Vec::new();
         let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
         let mut balance_reports: Vec<SlotBalanceReport> = Vec::new();
+        let mut usage_to_emit: Option<WorkerRunUsage> = None;
 
         for (raw_line, val) in records {
             let Some(map) = val.as_object() else {
@@ -2626,9 +2706,8 @@ impl ClaudeWorkerAdapter {
                     st.emit_or_hold(raw_line, &mut to_emit);
                 }
                 "assistant" => {
-                    if let Some(u) = st.usage_acc.observe_claude_event(map) {
-                        ctx.report_usage(u);
-                    }
+                    let u = st.usage_acc.observe_claude_event(map);
+                    st.emit_usage_or_hold(u, &mut usage_to_emit);
                     if let Some(content_arr) = map
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -2679,6 +2758,11 @@ impl ClaudeWorkerAdapter {
                     }
                     st.emit_or_hold(raw_line, &mut to_emit);
                 }
+                "user" => {
+                    let u = st.usage_acc.observe_claude_event(map);
+                    st.emit_usage_or_hold(u, &mut usage_to_emit);
+                    st.emit_or_hold(raw_line, &mut to_emit);
+                }
                 _ => {
                     st.emit_or_hold(raw_line, &mut to_emit);
                 }
@@ -2693,6 +2777,9 @@ impl ClaudeWorkerAdapter {
         }
         for report in balance_reports {
             ctx.report_slot_balance(report);
+        }
+        if let Some(u) = usage_to_emit {
+            ctx.report_usage(u);
         }
         saw_assistant_text
     }
@@ -2728,6 +2815,7 @@ impl ClaudeWorkerAdapter {
 
             let mut to_emit = Vec::new();
             let mut status_to_emit = Vec::new();
+            let mut usage_to_emit: Option<WorkerRunUsage> = None;
             match ev.event_name.as_str() {
                 "SessionStart" => {
                     if !ev_sid.is_empty() && st.resume_confirmed {
@@ -2753,6 +2841,8 @@ impl ClaudeWorkerAdapter {
                 }
                 "PreToolUse" => {
                     Self::flush_held_pty_state(ctx, st);
+                    let u = st.usage_acc.observe_claude_hook(&ev.event_name, &ev.payload);
+                    st.emit_usage_or_hold(u, &mut usage_to_emit);
                     if !ev_sid.is_empty() {
                         st.observed_sid = ev_sid.clone();
                         warm.set_observed_sid(&ev_sid);
@@ -2798,6 +2888,8 @@ impl ClaudeWorkerAdapter {
                 }
                 "PostToolUse" | "PostToolUseFailure" => {
                     Self::flush_held_pty_state(ctx, st);
+                    let u = st.usage_acc.observe_claude_hook(&ev.event_name, &ev.payload);
+                    st.emit_usage_or_hold(u, &mut usage_to_emit);
                     if !ev_sid.is_empty() {
                         st.observed_sid = ev_sid.clone();
                         warm.set_observed_sid(&ev_sid);
@@ -2915,6 +3007,9 @@ impl ClaudeWorkerAdapter {
             for s_ev in status_to_emit {
                 ctx.emit_status_event(s_ev);
             }
+            if let Some(u) = usage_to_emit {
+                ctx.report_usage(u);
+            }
         }
     }
 
@@ -2940,8 +3035,7 @@ impl ClaudeWorkerAdapter {
                 thread::sleep(CONTROL_POLL_TIMEOUT);
             }
         }
-        self.warm_pool
-            .release(pool_key, warm, TurnState::Cancelled, true);
+        self.release_warm_pty(pool_key, warm, TurnState::Cancelled, true);
         TurnResult::cancelled(reason, ctx.make_binding(binding_sid))
     }
 
@@ -3034,8 +3128,7 @@ impl ClaudeWorkerAdapter {
             let reason = lock_unpoisoned(&abort_reason)
                 .clone()
                 .unwrap_or_else(|| "Cancelled".to_owned());
-            self.warm_pool
-                .release(initial_pool_key, warm, TurnState::Cancelled, true);
+            self.release_warm_pty(initial_pool_key, warm, TurnState::Cancelled, true);
             return TurnResult::cancelled(reason, ctx.make_binding(bound_sid));
         }
 
@@ -3274,8 +3367,7 @@ impl ClaudeWorkerAdapter {
         {
             warm.hook_session.set_responder(None);
             let final_snap = drain_pty_screen_after_exit(&warm.pty, last_screen_gen.unwrap_or(0));
-            self.warm_pool
-                .release(initial_pool_key, warm, TurnState::Failed, true);
+            self.release_warm_pty(initial_pool_key, warm, TurnState::Failed, true);
             if is_resume && is_session_lost_message(&final_snap.visible_text) {
                 return TurnResult::session_lost(
                     final_snap.visible_text.trim().to_owned(),
@@ -3540,8 +3632,7 @@ impl ClaudeWorkerAdapter {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| st.last_assistant_text.clone());
 
-        self.warm_pool
-            .release(final_pool_key, warm, TurnState::Completed, false);
+        self.release_warm_pty(final_pool_key, warm, TurnState::Completed, false);
 
         TurnResult::completed(final_text, "", ctx.make_binding(&final_sid))
     }

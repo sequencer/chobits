@@ -870,6 +870,31 @@ pub fn stream_process_pipes(
     (t_out, t_err)
 }
 
+/// Start concurrent reader threads using streaming JSON compaction on stdout and bounded plain
+/// line reading on stderr.
+pub fn stream_process_pipes_json(
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    on_stdout: Option<Box<dyn FnMut(crate::json_stream::JsonStreamLine) + Send>>,
+    on_stderr: Option<Box<dyn FnMut(String) + Send>>,
+    stdout_cfg: crate::json_stream::JsonStreamConfig,
+    max_stderr_line_bytes: usize,
+) -> (Option<JoinHandle<()>>, Option<JoinHandle<()>>) {
+    let t_out = match (stdout, on_stdout) {
+        (Some(stream), Some(cb)) => Some(std::thread::spawn(move || {
+            crate::json_stream::read_json_stream_lines(stream, cb, stdout_cfg);
+        })),
+        _ => None,
+    };
+    let t_err = match (stderr, on_stderr) {
+        (Some(stream), Some(cb)) => Some(std::thread::spawn(move || {
+            read_stream_lines(stream, cb, max_stderr_line_bytes);
+        })),
+        _ => None,
+    };
+    (t_out, t_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

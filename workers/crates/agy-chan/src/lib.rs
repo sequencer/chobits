@@ -10,16 +10,17 @@ use chobits_core::{
     ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
     FullTranscriptLineCursor, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec,
     HookBridgeServer, HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth,
-    MAX_FRAME_LINE_BYTES, PtyConfig, PtySession, SlotBalanceReport, TerminalKey,
-    TranscriptTailer, TurnContext, TurnResult, TurnState, WarmChild, WarmSessionPool,
-    WorkerConfig, WorkerError, WorkerRunUsage, WorkerStatusEvent,
+    JsonStreamConfig, JsonStreamLine, MAX_FRAME_LINE_BYTES, PtyConfig, PtySession,
+    SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult, TurnState,
+    WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerRunUsage, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, realpath_best_effort, resolve_hook_relay_command, resolve_slot_home,
-    sanitize_pty_prompt, sha256_hex, slot_home_has_credentials, truncate_valid_utf8,
-    validate_slot_id, which, wipe_dir_contents_safe,
+    parse_agy_usage_json, read_json_stream_lines, realpath_best_effort,
+    resolve_hook_relay_command, resolve_slot_home, sanitize_pty_prompt, sha256_hex,
+    slot_home_has_credentials, truncate_valid_utf8, validate_slot_id, which,
+    wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -795,6 +796,23 @@ where
     let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         read_stream_lines(stream, on_line, max_bytes);
+        let _ = done_tx.send(());
+    });
+    (handle, done_rx)
+}
+
+fn spawn_json_line_reader<R, F>(
+    stream: R,
+    on_line: F,
+    cfg: JsonStreamConfig,
+) -> (JoinHandle<()>, mpsc::Receiver<()>)
+where
+    R: Read + Send + 'static,
+    F: FnMut(JsonStreamLine) + Send + 'static,
+{
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        read_json_stream_lines(stream, on_line, cfg);
         let _ = done_tx.send(());
     });
     (handle, done_rx)
@@ -1619,12 +1637,14 @@ impl PendingTools {
 const AGY_LARGE_TRANSCRIPT_LINE_BYTES: usize = 64 * 1024;
 const AGY_COMPACT_PREVIEW_BYTES: usize = 4 * 1024;
 
-fn serialized_value_bytes(val: Option<&Value>) -> usize {
-    match val {
-        None | Some(Value::Null) => 0,
-        Some(Value::String(s)) => s.len(),
-        Some(other) => serde_json::to_string(other).map(|s| s.len()).unwrap_or(0),
-    }
+fn agy_transcript_path(home: &Path, sid: &str) -> PathBuf {
+    home.join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(sid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
 }
 
 fn has_truncated_fields(val: &Value) -> bool {
@@ -1643,56 +1663,40 @@ fn step_indices_compatible(compact: &Value, full: &Value) -> bool {
     }
 }
 
-fn annotate_tool_call_args_bytes(compact: &mut Value, full: Option<&Value>, compact_large: bool) -> bool {
+fn compact_large_tool_call_args(frame_val: &mut Value) -> bool {
     let mut changed = false;
-    let key = if compact.get("tool_calls").and_then(Value::as_array).is_some() {
+    let key = if frame_val.get("tool_calls").and_then(Value::as_array).is_some() {
         "tool_calls"
-    } else if compact.get("toolCalls").and_then(Value::as_array).is_some() {
+    } else if frame_val.get("toolCalls").and_then(Value::as_array).is_some() {
         "toolCalls"
     } else {
         return false;
     };
-    let full_calls = full.and_then(|f| f.get(key).or_else(|| f.get("tool_calls")).or_else(|| f.get("toolCalls"))).and_then(Value::as_array);
-    let Some(arr) = compact.get_mut(key).and_then(Value::as_array_mut) else {
+    let Some(arr) = frame_val.get_mut(key).and_then(Value::as_array_mut) else {
         return false;
     };
-    for (idx, item) in arr.iter_mut().enumerate() {
+    for item in arr.iter_mut() {
         let Some(obj) = item.as_object_mut() else {
             continue;
         };
-        if let Some(full_tc) = full_calls.and_then(|fc| fc.get(idx)) {
-            let bytes = serialized_value_bytes(full_tc.get("args").or_else(|| full_tc.get("parameters")));
-            if bytes > 0 {
-                obj.insert("args_bytes".to_owned(), json!(bytes as u64));
-                changed = true;
-            }
-        } else if compact_large {
-            let bytes = serialized_value_bytes(obj.get("args").or_else(|| obj.get("parameters")));
-            if bytes > 0 && !obj.contains_key("args_bytes") {
-                obj.insert("args_bytes".to_owned(), json!(bytes as u64));
-                changed = true;
-            }
-        }
-        if compact_large {
-            for arg_key in ["args", "parameters"] {
-                if let Some(arg_val) = obj.get_mut(arg_key) {
-                    match arg_val {
-                        Value::String(s) if s.len() > AGY_COMPACT_PREVIEW_BYTES => {
-                            *s = truncate_valid_utf8(s, AGY_COMPACT_PREVIEW_BYTES);
-                            changed = true;
-                        }
-                        Value::Object(map) => {
-                            for v in map.values_mut() {
-                                if let Value::String(s) = v
-                                    && s.len() > AGY_COMPACT_PREVIEW_BYTES
-                                {
-                                    *s = truncate_valid_utf8(s, AGY_COMPACT_PREVIEW_BYTES);
-                                    changed = true;
-                                }
+        for arg_key in ["args", "parameters"] {
+            if let Some(arg_val) = obj.get_mut(arg_key) {
+                match arg_val {
+                    Value::String(s) if s.len() > AGY_COMPACT_PREVIEW_BYTES => {
+                        *s = truncate_valid_utf8(s, AGY_COMPACT_PREVIEW_BYTES);
+                        changed = true;
+                    }
+                    Value::Object(map) => {
+                        for v in map.values_mut() {
+                            if let Value::String(s) = v
+                                && s.len() > AGY_COMPACT_PREVIEW_BYTES
+                            {
+                                *s = truncate_valid_utf8(s, AGY_COMPACT_PREVIEW_BYTES);
+                                changed = true;
                             }
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }
@@ -1731,36 +1735,43 @@ impl AgyTranscriptState {
         self.full.snap_to_eof();
     }
 
-    fn read_enriched_records(&mut self) -> Vec<(String, Value, Option<String>)> {
+    fn close_files(&mut self) {
+        self.primary.close_file();
+        self.full.close_file();
+    }
+
+    #[cfg(test)]
+    fn has_open_files(&self) -> bool {
+        self.primary.has_open_file() || self.full.has_open_file()
+    }
+
+    fn read_enriched_records(&mut self) -> Vec<(String, Value, Option<Value>, Option<String>)> {
         let indexed = self.primary.read_new_indexed_records();
         let mut out = Vec::with_capacity(indexed.len());
-        for (line_idx, raw_line, mut val) in indexed {
-            let mut changed = false;
+        for (line_idx, raw_line, val) in indexed {
             let mut full_final_content: Option<String> = None;
+            let mut full_rec_opt: Option<Value> = None;
 
             if has_truncated_fields(&val)
                 && let Some(full_rec) = self.full.read_record_at(line_idx)
                 && step_indices_compatible(&val, &full_rec)
             {
-                if let Some(fc) = full_rec.get("content").and_then(Value::as_str) {
-                    if let Some(map) = val.as_object_mut() {
-                        map.insert("untruncated_content_bytes".to_owned(), json!(fc.len() as u64));
-                        changed = true;
-                    }
-                    if is_planner_response_record(&val) && !record_has_tool_calls(&val) && !fc.is_empty() {
-                        full_final_content = Some(fc.to_owned());
-                    }
+                if let Some(fc) = full_rec.get("content").and_then(Value::as_str)
+                    && is_planner_response_record(&val)
+                    && !record_has_tool_calls(&val)
+                    && !fc.is_empty()
+                {
+                    full_final_content = Some(fc.to_owned());
                 }
-                if annotate_tool_call_args_bytes(&mut val, Some(&full_rec), false) {
-                    changed = true;
-                }
+                full_rec_opt = Some(full_rec);
             }
 
-            if raw_line.len() > AGY_LARGE_TRANSCRIPT_LINE_BYTES {
-                if let Some(content) = val.get("content").and_then(Value::as_str)
+            let frame_line = if raw_line.len() > AGY_LARGE_TRANSCRIPT_LINE_BYTES {
+                let mut preview_val = val.clone();
+                let mut changed = false;
+                if let Some(content) = preview_val.get("content").and_then(Value::as_str)
                     && content.len() > AGY_COMPACT_PREVIEW_BYTES
                 {
-                    let orig_len = content.len();
                     if full_final_content.is_none()
                         && is_planner_response_record(&val)
                         && !record_has_tool_calls(&val)
@@ -1768,24 +1779,23 @@ impl AgyTranscriptState {
                         full_final_content = Some(content.to_owned());
                     }
                     let preview = truncate_valid_utf8(content, AGY_COMPACT_PREVIEW_BYTES);
-                    if let Some(map) = val.as_object_mut() {
-                        map.entry("untruncated_content_bytes".to_owned())
-                            .or_insert_with(|| json!(orig_len as u64));
+                    if let Some(map) = preview_val.as_object_mut() {
                         map.insert("content".to_owned(), Value::String(preview));
                         changed = true;
                     }
                 }
-                if annotate_tool_call_args_bytes(&mut val, None, true) {
+                if compact_large_tool_call_args(&mut preview_val) {
                     changed = true;
                 }
-            }
-
-            let frame_line = if changed {
-                serde_json::to_string(&val).unwrap_or(raw_line)
+                if changed {
+                    serde_json::to_string(&preview_val).unwrap_or(raw_line)
+                } else {
+                    raw_line
+                }
             } else {
                 raw_line
             };
-            out.push((frame_line, val, full_final_content));
+            out.push((frame_line, val, full_rec_opt, full_final_content));
         }
         out
     }
@@ -1806,6 +1816,7 @@ impl WarmAgyPty {
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.hook_session.set_responder(None);
+            lock_unpoisoned(&self.transcript).close_files();
             self.pty.terminate(TERMINATE_GRACE);
         }
     }
@@ -1843,6 +1854,7 @@ impl PtyTurnCleanup<'_> {
     fn finish(mut self, key: chobits_core::WarmPoolKey, outcome: TurnState, cancelled_or_aborted: bool) {
         if let Some(w) = self.warm.take() {
             w.hook_session.set_responder(None);
+            lock_unpoisoned(&w.transcript).close_files();
             self.adapter
                 .warm_pool
                 .release(key, w, outcome, cancelled_or_aborted);
@@ -2393,9 +2405,12 @@ impl HarnessAdapter for AgyWorkerAdapter {
             let eph = Arc::clone(&ephemeral_sid);
             let ctx_out = ctx.clone();
             let slot_out = Arc::clone(&proc_slot);
-            let (h, rx) = spawn_line_reader(
+            let (h, rx) = spawn_json_line_reader(
                 stdout,
-                move |line: String| {
+                move |stream_line: JsonStreamLine| {
+                    let line = stream_line.line;
+                    let truncated_opt = (!stream_line.truncated_string_bytes.is_empty())
+                        .then_some(&stream_line.truncated_string_bytes);
                     let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                     let mut should_kill_auth = false;
                     let mut emit_line = true;
@@ -2433,7 +2448,11 @@ impl HarnessAdapter for AgyWorkerAdapter {
                                     st.saw_structured_event = true;
                                 } else if ev_name == "step_update" {
                                     st.saw_structured_event = true;
-                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
+                                    if let Some(u) = st.usage_acc.observe_agy_event_with_meta(
+                                        &ev_name,
+                                        &map,
+                                        truncated_opt,
+                                    ) {
                                         usage_report = Some(u);
                                     }
                                     let su = map
@@ -2467,7 +2486,11 @@ impl HarnessAdapter for AgyWorkerAdapter {
                                     }
                                 } else if ev_name == "result" {
                                     st.saw_structured_event = true;
-                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
+                                    if let Some(u) = st.usage_acc.observe_agy_event_with_meta(
+                                        &ev_name,
+                                        &map,
+                                        truncated_opt,
+                                    ) {
                                         usage_report = Some(u);
                                     }
                                     let res_obj = map
@@ -2526,7 +2549,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
                         ctx_out.report_usage(u);
                     }
                 },
-                MAX_FRAME_LINE_BYTES,
+                JsonStreamConfig::pipe_rpc(),
             );
             cleanup.out_join = Some(h);
             cleanup.out_done = Some(rx);
@@ -3130,14 +3153,7 @@ impl AgyWorkerAdapter {
                 && !bound_sid.trim().is_empty()
                 && let Some(home_dir) = child_env.get("HOME").filter(|h| !h.trim().is_empty())
             {
-                let candidate = Path::new(home_dir)
-                    .join(".gemini")
-                    .join("antigravity-cli")
-                    .join("brain")
-                    .join(&bound_sid)
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript.jsonl");
+                let candidate = agy_transcript_path(Path::new(home_dir), &bound_sid);
                 if candidate.is_file() {
                     tailer.set_path(candidate);
                 }
@@ -3250,17 +3266,22 @@ impl AgyWorkerAdapter {
                                 out_statuses: &mut Vec<WorkerStatusEvent>,
                                 out_usage: &mut Option<WorkerRunUsage>| {
             let records = lock_unpoisoned(&warm.transcript).read_enriched_records();
-            for (raw_line, val, full_final_content) in records {
+            for (raw_line, val, full_rec, full_final_content) in records {
                 parse_state.emit_or_hold(raw_line, out_frames);
+                if let Some(obj) = val.as_object() {
+                    let u = parse_state
+                        .usage_acc
+                        .observe_agy_transcript_record_with_full(
+                            obj,
+                            full_rec.as_ref().and_then(Value::as_object),
+                        );
+                    parse_state.emit_usage_or_hold(u, out_usage);
+                }
                 if is_user_input_record(&val) {
                     *last_final = None;
                     continue;
                 }
                 if is_planner_response_record(&val) {
-                    if let Some(obj) = val.as_object() {
-                        let u = parse_state.usage_acc.observe_agy_transcript_record(obj);
-                        parse_state.emit_usage_or_hold(u, out_usage);
-                    }
                     if let Some(thinking) = val
                         .get("thinking")
                         .or_else(|| val.get("thought"))
@@ -3833,6 +3854,30 @@ impl AgyWorkerAdapter {
         }
 
         // 3. Launch child strictly after enter_running() returns Ok(true)
+        let effective_home = active_slot_home
+            .clone()
+            .or_else(|| {
+                child_env
+                    .get("HOME")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let mut pipe_transcript = AgyTranscriptState::new();
+        if is_resume
+            && let Some(ref home) = effective_home
+        {
+            let candidate = agy_transcript_path(home, &bound_sid);
+            if candidate.is_file() {
+                pipe_transcript.set_path(candidate);
+                pipe_transcript.snap_to_eof();
+                pipe_transcript.close_files();
+            }
+        }
         let parse_state = Arc::new(Mutex::new(TurnParseState::new(&bound_sid, is_resume)));
 
         let mut child = match ctx.spawner().spawn(
@@ -3865,9 +3910,12 @@ impl AgyWorkerAdapter {
             let ps = Arc::clone(&parse_state);
             let ctx_out = ctx.clone();
             let slot_out = Arc::clone(&proc_slot);
-            let (h, rx) = spawn_line_reader(
+            let (h, rx) = spawn_json_line_reader(
                 stdout,
-                move |line: String| {
+                move |stream_line: JsonStreamLine| {
+                    let line = stream_line.line;
+                    let truncated_opt = (!stream_line.truncated_string_bytes.is_empty())
+                        .then_some(&stream_line.truncated_string_bytes);
                     let mut to_emit: Vec<String> = Vec::new();
                     let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                     let mut sid_to_bind: Option<String> = None;
@@ -3908,6 +3956,9 @@ impl AgyWorkerAdapter {
                                     let (ff, fs) = st.confirm_resume();
                                     to_emit.extend(ff);
                                     status_to_emit.extend(fs);
+                                    if let Some(u) = st.take_held_usage() {
+                                        usage_report = Some(u);
+                                    }
                                     if !ev_sid.is_empty() {
                                         st.observed_sid = ev_sid.clone();
                                         sid_to_bind = Some(ev_sid);
@@ -3915,12 +3966,18 @@ impl AgyWorkerAdapter {
                                     st.emit_or_hold(line, &mut to_emit);
                                 } else if ev_name == "step_update" {
                                     st.saw_structured_event = true;
-                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
-                                        usage_report = Some(u);
-                                    }
                                     let (ff, fs) = st.confirm_resume();
                                     to_emit.extend(ff);
                                     status_to_emit.extend(fs);
+                                    if let Some(u) = st.take_held_usage() {
+                                        usage_report = Some(u);
+                                    }
+                                    let u = st.usage_acc.observe_agy_event_with_meta(
+                                        &ev_name,
+                                        &map,
+                                        truncated_opt,
+                                    );
+                                    st.emit_usage_or_hold(u, &mut usage_report);
                                     if !ev_sid.is_empty() {
                                         st.observed_sid = ev_sid.clone();
                                         sid_to_bind = Some(ev_sid);
@@ -3956,9 +4013,6 @@ impl AgyWorkerAdapter {
                                     st.emit_status_or_hold(translated, &mut status_to_emit);
                                 } else if ev_name == "result" {
                                     st.saw_structured_event = true;
-                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
-                                        usage_report = Some(u);
-                                    }
                                     let res_obj = map
                                         .get("result")
                                         .and_then(Value::as_object)
@@ -3988,6 +4042,12 @@ impl AgyWorkerAdapter {
                                         status_raw.as_str(),
                                         "ERROR" | "FAILED" | "NOT_FOUND"
                                     ) || !err_raw.is_empty();
+                                    let u = st.usage_acc.observe_agy_event_with_meta(
+                                        &ev_name,
+                                        &map,
+                                        truncated_opt,
+                                    );
+                                    st.emit_usage_or_hold(u, &mut usage_report);
                                     if is_err
                                         && !st.resume_confirmed
                                         && (is_session_lost_message(&err_raw)
@@ -4007,6 +4067,9 @@ impl AgyWorkerAdapter {
                                             let (ff, fs) = st.confirm_resume();
                                             to_emit.extend(ff);
                                             status_to_emit.extend(fs);
+                                            if let Some(u) = st.take_held_usage() {
+                                                usage_report = Some(u);
+                                            }
                                         }
                                         if !ev_sid.is_empty() && st.resume_confirmed {
                                             st.observed_sid = ev_sid.clone();
@@ -4043,6 +4106,9 @@ impl AgyWorkerAdapter {
                                             let (ff, fs) = st.confirm_resume();
                                             to_emit.extend(ff);
                                             status_to_emit.extend(fs);
+                                            if let Some(u) = st.take_held_usage() {
+                                                usage_report = Some(u);
+                                            }
                                             let txt = extract_assistant_text_from_message(&map);
                                             if !txt.is_empty() {
                                                 st.last_assistant_text = txt;
@@ -4051,6 +4117,9 @@ impl AgyWorkerAdapter {
                                             let (ff, fs) = st.confirm_resume();
                                             to_emit.extend(ff);
                                             status_to_emit.extend(fs);
+                                            if let Some(u) = st.take_held_usage() {
+                                                usage_report = Some(u);
+                                            }
                                         }
                                         if !ev_sid.is_empty() && st.resume_confirmed {
                                             st.observed_sid = ev_sid.clone();
@@ -4079,7 +4148,7 @@ impl AgyWorkerAdapter {
                         ctx_out.report_usage(u);
                     }
                 },
-                MAX_FRAME_LINE_BYTES,
+                JsonStreamConfig::pipe_rpc(),
             );
             cleanup.out_join = Some(h);
             cleanup.out_done = Some(rx);
@@ -4249,6 +4318,58 @@ impl AgyWorkerAdapter {
             ctx.emit_status_event(status_ev);
         }
 
+        // Drain new conversation transcript records (and lazy transcript_full.jsonl lookups) so
+        // pipe-mode turns and cold resumes report identical token and toolUsage metrics to PTY.
+        let mut transcript_final_text: Option<String> = None;
+        {
+            let target_sid = if !sid_final.trim().is_empty() {
+                sid_final.as_str()
+            } else {
+                bound_sid.as_str()
+            };
+            if pipe_transcript.path().is_none()
+                && !target_sid.is_empty()
+                && let Some(ref home) = effective_home
+            {
+                let candidate = agy_transcript_path(home, target_sid);
+                if candidate.is_file() {
+                    pipe_transcript.set_path(candidate);
+                }
+            }
+            let records = pipe_transcript.read_enriched_records();
+            pipe_transcript.close_files();
+            if !records.is_empty() {
+                let mut transcript_usage: Option<WorkerRunUsage> = None;
+                {
+                    let mut st = lock_unpoisoned(&parse_state);
+                    for (_, val, full_rec, full_final) in records {
+                        if let Some(obj) = val.as_object()
+                            && let Some(u) = st.usage_acc.observe_agy_transcript_record_with_full(
+                                obj,
+                                full_rec.as_ref().and_then(Value::as_object),
+                            )
+                        {
+                            transcript_usage = Some(u);
+                        }
+                        if is_user_input_record(&val) {
+                            transcript_final_text = None;
+                        } else if is_planner_response_record(&val) && !record_has_tool_calls(&val) {
+                            if let Some(fc) = full_final {
+                                transcript_final_text = Some(fc);
+                            } else if let Some(content) = val.get("content").and_then(Value::as_str)
+                                && !content.is_empty()
+                            {
+                                transcript_final_text = Some(content.to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(u) = transcript_usage {
+                    ctx.report_usage(u);
+                }
+            }
+        }
+
         if matches!(res_status.as_str(), "CANCELED" | "CANCELLED")
             || matches!(fin_reason.as_str(), "cancelled" | "canceled" | "interrupted")
         {
@@ -4279,8 +4400,10 @@ impl AgyWorkerAdapter {
                     deltas_joined
                 } else if !step_resp.is_empty() {
                     step_resp
-                } else {
+                } else if !asst_resp.is_empty() {
                     asst_resp
+                } else {
+                    transcript_final_text.unwrap_or_default()
                 }
             }
         };
@@ -7210,9 +7333,12 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
                 let v: Value = serde_json::from_str(raw).ok()?;
                 (v.get("type").and_then(Value::as_str) == Some("GENERIC")).then_some((raw.len(), v))
             })
-            .expect("expected enriched GENERIC frame");
+            .expect("expected compact GENERIC frame");
         assert!(generic_frame.0 < 8 * 1024, "GENERIC frame should stay compact: {} bytes", generic_frame.0);
-        assert_eq!(generic_frame.1["untruncated_content_bytes"], 20_000);
+        assert!(
+            generic_frame.1.get("untruncated_content_bytes").is_none(),
+            "raw_frames must not be polluted with synthetic byte-count keys"
+        );
 
         let reported_usage = st
             .checkpoints
@@ -7224,7 +7350,152 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         assert_eq!(reported_usage["cachedInputTokens"], 1200);
         assert_eq!(reported_usage["outputTokens"], 550);
         assert_eq!(reported_usage["contextUsedTokens"], 1600);
+        let tools = reported_usage["toolUsage"]
+            .as_array()
+            .expect("expected structured toolUsage in checkpoints");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "run_command");
+        assert_eq!(tools[0]["calls"], 1);
+        assert_eq!(tools[0]["resultBytes"], 20_000);
+        assert!(tools[0]["callBytes"].as_u64().unwrap() > 0);
+        drop(st);
 
+        // Idle pooled PTY must not keep transcript FDs open between turns.
+        if let Some(idle_warm) = adapter.warm_pool.take_existing_for_slot(
+            &chobits_core::parse_address("agy@home~1").unwrap(),
+            "sid-lazy-1",
+            "full-access",
+            root,
+            None,
+            None,
+            None,
+        ) {
+            assert!(
+                !lock_unpoisoned(&idle_warm.transcript).has_open_files(),
+                "idle pooled warm PTY should close cached transcript FDs"
+            );
+            idle_warm.close();
+        }
+
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn cold_resume_pipe_fallback_reads_new_transcript_usage_and_skips_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let sid = "sid-cold-resume-1";
+        let logs = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let compact_path = logs.join("transcript.jsonl");
+        let full_path = logs.join("transcript_full.jsonl");
+
+        // Pre-existing turn 1 history that cold resume MUST snap past.
+        let old_compact = [
+            json!({"step_index": 0, "type": "USER_INPUT", "content": "old prompt"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 9999, "output_tokens": 888, "tool_calls": [{"name": "old_tool", "args": {"x": 1}}]}),
+            json!({"step_index": 2, "type": "GENERIC", "content": "old output"}),
+        ];
+        fs::write(
+            &compact_path,
+            old_compact
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        fs::write(
+            &full_path,
+            old_compact
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let fake = write_fake_agy(
+            &root.join("fake-agy-cold-resume"),
+            &format!(
+                r#"import json, sys
+_ = sys.stdin.read()
+compact_p = {cp:?}
+full_p = {fp:?}
+big_out = "D" * 18000
+new_compact = [
+    {{"step_index": 3, "type": "USER_INPUT", "content": "turn 2"}},
+    {{"step_index": 4, "type": "PLANNER_RESPONSE", "input_tokens": 500, "cache_read_tokens": 300, "output_tokens": 120, "tool_calls": [{{"name": "read_file", "args": {{"Path": "Cargo.toml"}}}}]}},
+    {{"step_index": 5, "type": "GENERIC", "content": big_out[:4096], "truncated_fields": ["content"]}},
+    {{"step_index": 6, "type": "PLANNER_RESPONSE", "input_tokens": 200, "cache_read_tokens": 800, "output_tokens": 80, "content": "All set."}},
+]
+new_full = [
+    {{"step_index": 3, "type": "USER_INPUT", "content": "turn 2"}},
+    {{"step_index": 4, "type": "PLANNER_RESPONSE", "input_tokens": 500, "cache_read_tokens": 300, "output_tokens": 120, "tool_calls": [{{"name": "read_file", "args": {{"Path": "Cargo.toml"}}}}]}},
+    {{"step_index": 5, "type": "GENERIC", "content": big_out}},
+    {{"step_index": 6, "type": "PLANNER_RESPONSE", "input_tokens": 200, "cache_read_tokens": 800, "output_tokens": 80, "content": "All set."}},
+]
+with open(compact_p, "a", encoding="utf-8") as fh:
+    for r in new_compact:
+        fh.write(json.dumps(r) + "\n")
+with open(full_p, "a", encoding="utf-8") as fh:
+    for r in new_full:
+        fh.write(json.dumps(r) + "\n")
+print(json.dumps({{"event": "init", "session_id": {sid:?}}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 5, "step_type": "tool", "state": "completed", "tool_name": "read_file", "tool_info": {{"parameters": {{"Path": "Cargo.toml"}}}}}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "All set."}}}}), flush=True)
+"#,
+                cp = compact_path.to_string_lossy(),
+                fp = full_path.to_string_lossy(),
+                sid = sid,
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-cold-resume-1", sid, json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+
+        let st = lock_unpoisoned(&api.state);
+        let reported_usage = st
+            .checkpoints
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| !u.is_null()))
+            .expect("expected usage from cold-resume pipe transcript drain");
+        assert_eq!(reported_usage["inputTokens"], 700);
+        assert_eq!(reported_usage["cachedInputTokens"], 1100);
+        assert_eq!(reported_usage["outputTokens"], 200);
+        assert_eq!(reported_usage["contextUsedTokens"], 1000);
+        let tools = reported_usage["toolUsage"]
+            .as_array()
+            .expect("expected toolUsage from transcript_full.jsonl");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "read_file");
+        assert_eq!(tools[0]["calls"], 1);
+        assert_eq!(tools[0]["resultBytes"], 18_000);
         adapter.shutdown();
     }
 }

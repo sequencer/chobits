@@ -18,7 +18,7 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { needsRunFrames } from '../../api/runStream';
-import { toolResultShares } from '../../lib/toolResultUsage';
+import { toolResultShares, toolSharesFromUsage } from '../../lib/toolResultUsage';
 import { formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime, formatLocalTime } from '../../lib/localTime';
 import {
@@ -28,7 +28,9 @@ import {
   ACTIVITY_STATUS_INDICATOR, formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR,
 } from '../../lib/runStatus';
 import { useTransientValue } from '../../lib/useTimers';
-import type { RunToolEvent, RunUsageMetrics, Thread, ThreadRunFrame, ThreadRunItem } from '../../types/models';
+import type {
+  RunToolEvent, RunToolUsageEntry, RunUsageMetrics, Thread, ThreadRunFrame, ThreadRunItem,
+} from '../../types/models';
 import '../../styles/carbon-tooltip.scss';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
@@ -353,10 +355,15 @@ const UsageSummary = memo(function UsageSummary({ usage, harness }: { usage: Run
   );
 });
 
-const ToolResults = memo(function ToolResults({ frames }: { frames: ThreadRunFrame[] }) {
+const ToolResults = memo(function ToolResults({ toolUsage, frames }: {
+  toolUsage?: readonly RunToolUsageEntry[];
+  frames?: readonly ThreadRunFrame[];
+}) {
   const tp = useSliceT(PANEL_MESSAGES);
   const { locale } = useI18n();
-  const rows = useMemo(() => toolResultShares(frames), [frames]);
+  const rows = useMemo(() => (
+    toolUsage?.length ? toolSharesFromUsage(toolUsage) : frames?.length ? toolResultShares(frames) : []
+  ), [frames, toolUsage]);
   const totalTokens = useMemo(
     () => rows.reduce((sum, row) => sum + row.estimatedTokens, 0),
     [rows],
@@ -490,12 +497,13 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
 
   const wallMs = runDurationMs(selectedRun, isSelectedRunning ? nowMs : undefined);
   const { hydrateRunFrames } = actions;
+  const hasStructuredToolUsage = Boolean(selectedRun.usage?.toolUsage?.length);
   const missingFrames = needsRunFrames(selectedRun);
   useEffect(() => {
-    if (missingFrames && selectedRun.events.some((event) => event.kind === 'tool')) {
+    if (!hasStructuredToolUsage && missingFrames && selectedRun.events.some((event) => event.kind === 'tool')) {
       hydrateRunFrames(thread.id, selectedRun.runId);
     }
-  }, [hydrateRunFrames, missingFrames, selectedRun, thread.id]);
+  }, [hasStructuredToolUsage, hydrateRunFrames, missingFrames, selectedRun, thread.id]);
 
   const handleCopySession = useCallback((sid: string) => {
     void navigator.clipboard?.writeText(sid).catch(() => {});
@@ -595,7 +603,12 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
           <strong className="cb-wb-mono">{durationDisplay}</strong>
         </div>
         {selectedRun.usage && <UsageSummary usage={selectedRun.usage} harness={harness} />}
-        {!missingFrames && selectedRun.rawFrames?.length ? <ToolResults frames={selectedRun.rawFrames} /> : null}
+        {(hasStructuredToolUsage || (!missingFrames && Boolean(selectedRun.rawFrames?.length))) ? (
+          <ToolResults
+            toolUsage={selectedRun.usage?.toolUsage}
+            frames={!missingFrames ? selectedRun.rawFrames : undefined}
+          />
+        ) : null}
         <details className="cb-run-details">
           <summary>{tp('runDetails')}</summary>
           <dl className="cb-wb-meta-dl">

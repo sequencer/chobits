@@ -1,4 +1,4 @@
-import type { ThreadRunFrame } from '../types/models';
+import type { RunToolUsageEntry, ThreadRunFrame } from '../types/models';
 
 export const BYTES_PER_TOKEN_ESTIMATE = 4;
 
@@ -406,9 +406,70 @@ interface CallRecord {
   completed: boolean;
 }
 
+function groupToolShares(
+  totals: Map<string, { callBytes: number; resultBytes: number; calls: number }>,
+): ToolUsageShare[] {
+  const sorted = [...totals.entries()].sort(([a, x], [b, y]) => (
+    (y.callBytes + y.resultBytes) - (x.callBytes + x.resultBytes) || a.localeCompare(b)
+  ));
+  const totalBytes = sorted.reduce((sum, [, agg]) => sum + agg.callBytes + agg.resultBytes, 0);
+  if (totalBytes <= 0) return [];
+
+  const grouped: [string | null, { callBytes: number; resultBytes: number; calls: number }][] = sorted.slice(0, 5);
+  if (sorted.length > 5) {
+    const tail = sorted.slice(5).reduce(
+      (acc, [, agg]) => ({
+        callBytes: acc.callBytes + agg.callBytes,
+        resultBytes: acc.resultBytes + agg.resultBytes,
+        calls: acc.calls + agg.calls,
+      }),
+      { callBytes: 0, resultBytes: 0, calls: 0 },
+    );
+    grouped.push([null, tail]);
+  }
+
+  return grouped.map(([name, agg]) => {
+    const bytes = agg.callBytes + agg.resultBytes;
+    return {
+      name,
+      percent: (bytes / totalBytes) * 100,
+      bytes,
+      callBytes: agg.callBytes,
+      resultBytes: agg.resultBytes,
+      estimatedTokens: estimateTokensFromBytes(bytes),
+      callTokens: estimateTokensFromBytes(agg.callBytes),
+      resultTokens: estimateTokensFromBytes(agg.resultBytes),
+      calls: agg.calls,
+    };
+  });
+}
+
+/**
+ * Formats structured per-tool call/result usage reported directly by the worker on `run.usage.toolUsage`.
+ */
+export function toolSharesFromUsage(entries: readonly RunToolUsageEntry[] | undefined): ToolUsageShare[] {
+  if (!entries?.length) return [];
+  const totals = new Map<string, { callBytes: number; resultBytes: number; calls: number }>();
+  for (const entry of entries) {
+    const name = entry.name.trim();
+    const callBytes = Number.isFinite(entry.callBytes) && entry.callBytes > 0 ? entry.callBytes : 0;
+    const resultBytes = Number.isFinite(entry.resultBytes) && entry.resultBytes > 0 ? entry.resultBytes : 0;
+    const calls = Number.isFinite(entry.calls) && entry.calls > 0 ? Math.round(entry.calls) : 0;
+    if (!name || calls <= 0 || (callBytes + resultBytes) <= 0) continue;
+    const prev = totals.get(name) ?? { callBytes: 0, resultBytes: 0, calls: 0 };
+    totals.set(name, {
+      callBytes: prev.callBytes + callBytes,
+      resultBytes: prev.resultBytes + resultBytes,
+      calls: prev.calls + calls,
+    });
+  }
+  return groupToolShares(totals);
+}
+
 /**
  * Estimates per-tool token usage from captured tool call arguments and results across
- * Codex, Claude, Antigravity (PTY & pipe), and OMP frames. Never infers from call frequency.
+ * Codex, Claude, Antigravity (PTY & pipe), and OMP frames. Used as fallback for historical runs
+ * without structured `run.usage.toolUsage`. Never infers from call frequency.
  */
 export function toolResultShares(frames: readonly ThreadRunFrame[]): ToolUsageShare[] {
   const calls = new Map<string, CallRecord>();
@@ -485,37 +546,5 @@ export function toolResultShares(frames: readonly ThreadRunFrame[]): ToolUsageSh
     });
   }
 
-  const sorted = [...totals.entries()].sort(([a, x], [b, y]) => (
-    (y.callBytes + y.resultBytes) - (x.callBytes + x.resultBytes) || a.localeCompare(b)
-  ));
-  const totalBytes = sorted.reduce((sum, [, agg]) => sum + agg.callBytes + agg.resultBytes, 0);
-  if (totalBytes <= 0) return [];
-
-  const grouped: [string | null, { callBytes: number; resultBytes: number; calls: number }][] = sorted.slice(0, 5);
-  if (sorted.length > 5) {
-    const tail = sorted.slice(5).reduce(
-      (acc, [, agg]) => ({
-        callBytes: acc.callBytes + agg.callBytes,
-        resultBytes: acc.resultBytes + agg.resultBytes,
-        calls: acc.calls + agg.calls,
-      }),
-      { callBytes: 0, resultBytes: 0, calls: 0 },
-    );
-    grouped.push([null, tail]);
-  }
-
-  return grouped.map(([name, agg]) => {
-    const bytes = agg.callBytes + agg.resultBytes;
-    return {
-      name,
-      percent: (bytes / totalBytes) * 100,
-      bytes,
-      callBytes: agg.callBytes,
-      resultBytes: agg.resultBytes,
-      estimatedTokens: estimateTokensFromBytes(bytes),
-      callTokens: estimateTokensFromBytes(agg.callBytes),
-      resultTokens: estimateTokensFromBytes(agg.resultBytes),
-      calls: agg.calls,
-    };
-  });
+  return groupToolShares(totals);
 }

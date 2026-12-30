@@ -595,6 +595,17 @@ impl TranscriptTailer {
         }
     }
 
+    /// Release the cached open file handle while preserving cursor offset and file identity so
+    /// idle pooled sessions do not hold open FDs.
+    pub fn close_file(&mut self) {
+        self.file = None;
+    }
+
+    /// Returns `true` when an open file descriptor is currently cached.
+    pub fn has_open_file(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Advance `byte_offset` to the current EOF (or `0` if missing) and discard partial state.
     pub fn snap_to_eof(&mut self) {
         self.partial_line.clear();
@@ -759,6 +770,16 @@ impl FullTranscriptLineCursor {
             self.path = path;
             self.reset_cursor();
         }
+    }
+
+    /// Release the cached open file handle while preserving cursor offset and file identity.
+    pub fn close_file(&mut self) {
+        self.file = None;
+    }
+
+    /// Returns `true` when an open file descriptor is currently cached.
+    pub fn has_open_file(&self) -> bool {
+        self.file.is_some()
     }
 
     pub fn snap_to_eof(&mut self) {

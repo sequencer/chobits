@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimateTokensFromBytes, toolResultShares } from './toolResultUsage';
+import { estimateTokensFromBytes, toolResultShares, toolSharesFromUsage } from './toolResultUsage';
 
 const frames = (...items: unknown[]) => items.map((item, index) => ({
   frameSeq: index + 1, rawJson: typeof item === 'string' ? item : JSON.stringify(item),
@@ -147,5 +147,35 @@ describe('toolResultShares', () => {
     ));
     expect(ompRows).toHaveLength(1);
     expect(ompRows[0]).toMatchObject({ name: 'read', callBytes: 9, resultBytes: 11, bytes: 20, calls: 1, percent: 100 });
+  });
+
+  it('formats structured worker toolUsage entries and groups tail beyond top 5', () => {
+    const rows = toolSharesFromUsage([
+      { name: 't1', calls: 2, callBytes: 40, resultBytes: 4000 },
+      { name: 't2', calls: 1, callBytes: 20, resultBytes: 2000 },
+      { name: 't3', calls: 1, callBytes: 10, resultBytes: 1000 },
+      { name: 't4', calls: 1, callBytes: 10, resultBytes: 500 },
+      { name: 't5', calls: 1, callBytes: 10, resultBytes: 250 },
+      { name: 't6', calls: 1, callBytes: 10, resultBytes: 100 },
+      { name: 't7', calls: 3, callBytes: 20, resultBytes: 80 },
+    ]);
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toMatchObject({
+      name: 't1',
+      calls: 2,
+      callBytes: 40,
+      resultBytes: 4000,
+      callTokens: 10,
+      resultTokens: 1000,
+      estimatedTokens: 1010,
+    });
+    expect(rows.at(-1)).toMatchObject({
+      name: null,
+      calls: 4,
+      callBytes: 30,
+      resultBytes: 180,
+      bytes: 210,
+    });
+    expect(rows.reduce((sum, r) => sum + r.percent, 0)).toBeCloseTo(100);
   });
 });

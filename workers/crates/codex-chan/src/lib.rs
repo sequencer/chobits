@@ -3,22 +3,22 @@
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
     ActiveAgentTurn, ActiveTurnGuard, AgentBridgeServer, AgentSessionHandle, BtwRequest,
-    ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, SlotBalanceReport,
-    TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig,
-    WorkerError, WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report,
-    build_unavailable_balance_report, ensure_slot_home_dir,
+    ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, JsonStreamConfig,
+    JsonStreamLine, SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild,
+    WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
     get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
     is_rate_limit_error, is_timeout_or_unavailable_error, make_status_event,
-    merge_codex_rate_limit_snapshots, parse_codex_rate_limits,
-    resolve_slot_home, scrub_child_environment,
-    sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
-    validate_slot_id, which, wipe_dir_contents_safe,
+    merge_codex_rate_limit_snapshots, parse_codex_rate_limits, resolve_slot_home,
+    scrub_child_environment, sha256_hex, slot_home_has_credentials, stream_process_pipes,
+    stream_process_pipes_json, terminate_child_process_group, validate_slot_id, which,
+    wipe_dir_contents_safe,
 };
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -492,6 +492,11 @@ struct ProcessState {
     stderr_tail: VecDeque<String>,
 }
 
+struct CodexInboundMsg {
+    value: Value,
+    truncated_strings: BTreeMap<String, u64>,
+}
+
 struct ProcessInner {
     pid: u32,
     closed: AtomicBool,
@@ -501,8 +506,8 @@ struct ProcessInner {
     stdout_eof: AtomicBool,
     agent_session: Option<AgentSessionHandle>,
     state: Mutex<ProcessState>,
-    msg_tx: mpsc::Sender<Option<Value>>,
-    msg_rx: Mutex<mpsc::Receiver<Option<Value>>>,
+    msg_tx: mpsc::Sender<Option<CodexInboundMsg>>,
+    msg_rx: Mutex<mpsc::Receiver<Option<CodexInboundMsg>>>,
 }
 
 impl Drop for ProcessInner {
@@ -529,7 +534,7 @@ impl CodexAppServerProcess {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (msg_tx, msg_rx) = mpsc::channel::<Option<Value>>();
+        let (msg_tx, msg_rx) = mpsc::channel::<Option<CodexInboundMsg>>();
 
         let inner = Arc::new(ProcessInner {
             pid,
@@ -563,12 +568,12 @@ impl CodexAppServerProcess {
         let out_guard = InnerEofGuard(Arc::downgrade(&inner));
         let err_inner = Arc::downgrade(&inner);
 
-        let _ = stream_process_pipes(
+        let _ = stream_process_pipes_json(
             stdout,
             stderr,
-            Some(Box::new(move |line: String| {
+            Some(Box::new(move |stream_line: JsonStreamLine| {
                 if let Some(inner) = out_guard.0.upgrade() {
-                    inner.on_stdout_line(line);
+                    inner.on_stdout_line(stream_line);
                 }
             })),
             Some(Box::new(move |line: String| {
@@ -576,7 +581,7 @@ impl CodexAppServerProcess {
                     inner.on_stderr_line(line);
                 }
             })),
-            MAX_PIPE_LINE_BYTES,
+            JsonStreamConfig::pipe_rpc(),
             MAX_PIPE_LINE_BYTES,
         );
 
@@ -687,7 +692,7 @@ impl CodexAppServerProcess {
         CodexReadError::Disconnected(msg)
     }
 
-    pub fn read_next(&self, timeout: Duration) -> Result<Value, CodexReadError> {
+    fn read_next_inbound(&self, timeout: Duration) -> Result<CodexInboundMsg, CodexReadError> {
         let rx = lock_unpoisoned(&self.inner.msg_rx);
         match rx.recv_timeout(timeout) {
             Ok(Some(val)) => Ok(val),
@@ -699,7 +704,7 @@ impl CodexAppServerProcess {
         }
     }
 
-    pub fn try_read_next(&self) -> Result<Option<Value>, CodexReadError> {
+    fn try_read_next_inbound(&self) -> Result<Option<CodexInboundMsg>, CodexReadError> {
         let rx = lock_unpoisoned(&self.inner.msg_rx);
         match rx.try_recv() {
             Ok(Some(val)) => Ok(Some(val)),
@@ -709,6 +714,15 @@ impl CodexAppServerProcess {
             }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
         }
+    }
+
+    pub fn read_next(&self, timeout: Duration) -> Result<Value, CodexReadError> {
+        self.read_next_inbound(timeout).map(|m| m.value)
+    }
+
+    pub fn try_read_next(&self) -> Result<Option<Value>, CodexReadError> {
+        self.try_read_next_inbound()
+            .map(|opt| opt.map(|m| m.value))
     }
 
     pub fn stdout_eof(&self) -> bool {
@@ -839,13 +853,16 @@ impl ProcessInner {
         }
     }
 
-    fn on_stdout_line(&self, line: String) {
-        self.emit_raw_frame(line.clone());
-        if line.trim().is_empty() {
+    fn on_stdout_line(&self, stream_line: JsonStreamLine) {
+        self.emit_raw_frame(stream_line.line.clone());
+        if stream_line.line.trim().is_empty() {
             return;
         }
-        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
-            let _ = self.msg_tx.send(Some(parsed));
+        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(&stream_line.line) {
+            let _ = self.msg_tx.send(Some(CodexInboundMsg {
+                value: parsed,
+                truncated_strings: stream_line.truncated_string_bytes,
+            }));
         }
     }
 
@@ -1570,12 +1587,12 @@ impl CodexWorkerAdapter {
         &self,
         child: &CodexAppServerProcess,
         exited_at: &mut Option<Instant>,
-    ) -> Result<Option<Value>, CodexReadError> {
-        match child.read_next(Duration::from_millis(50)) {
+    ) -> Result<Option<CodexInboundMsg>, CodexReadError> {
+        match child.read_next_inbound(Duration::from_millis(50)) {
             Ok(msg) => Ok(Some(msg)),
             Err(CodexReadError::Timeout) => {
                 if child.has_exited() {
-                    if let Ok(Some(msg)) = child.try_read_next() {
+                    if let Ok(Some(msg)) = child.try_read_next_inbound() {
                         return Ok(Some(msg));
                     }
                     let since = *exited_at.get_or_insert_with(Instant::now);
@@ -1806,11 +1823,29 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     let mut resume_params = thread_opts;
                     resume_params
                         .insert("threadId".to_owned(), Value::String(bound_sid.clone()));
-                    let res = match child.rpc(
+                    let mut resume_with_exclude = resume_params.clone();
+                    resume_with_exclude.insert("excludeTurns".to_owned(), Value::Bool(true));
+                    let resume_res = match child.rpc(
                         "thread/resume",
-                        &Value::Object(resume_params),
+                        &Value::Object(resume_with_exclude),
                         handshake_timeout,
                     ) {
+                        Err(CodexRpcCallError::Rpc(err))
+                            if err.code == Some(-32602)
+                                || err
+                                    .to_string()
+                                    .to_ascii_lowercase()
+                                    .contains("excludeturns") =>
+                        {
+                            child.rpc(
+                                "thread/resume",
+                                &Value::Object(resume_params),
+                                handshake_timeout,
+                            )
+                        }
+                        other => other,
+                    };
+                    let res = match resume_res {
                         Ok(val) => val,
                         Err(CodexRpcCallError::Rpc(err)) => {
                             cancelled_or_aborted = true;
@@ -2042,7 +2077,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     break;
                 }
 
-                let msg = match self.read_next_or_exit(&child, &mut exited_at) {
+                let inbound = match self.read_next_or_exit(&child, &mut exited_at) {
                     Ok(Some(m)) => m,
                     Ok(None) => continue,
                     Err(CodexReadError::Disconnected(err)) => {
@@ -2059,6 +2094,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     }
                     Err(CodexReadError::Timeout) => continue,
                 };
+                let msg = inbound.value;
+                let truncated_strings = inbound.truncated_strings;
 
                 if let Some(method) = msg.get("method").and_then(Value::as_str) {
                     if let Some(req_id) = msg.get("id") {
@@ -2083,7 +2120,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     {
                         continue;
                     }
-                    if let Some(u) = usage_acc.observe_codex_notification(method, params) {
+                    if let Some(u) = usage_acc.observe_codex_notification_with_meta(
+                        method,
+                        params,
+                        (!truncated_strings.is_empty()).then_some(&truncated_strings),
+                    ) {
                         ctx.report_usage(u);
                     }
                     match method {
@@ -2447,7 +2488,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     break;
                 }
 
-                let msg = match self.read_next_or_exit(&child, &mut exited_at) {
+                let inbound = match self.read_next_or_exit(&child, &mut exited_at) {
                     Ok(Some(m)) => m,
                     Ok(None) => continue,
                     Err(CodexReadError::Disconnected(err)) => {
@@ -2462,6 +2503,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     }
                     Err(CodexReadError::Timeout) => continue,
                 };
+                let msg = inbound.value;
+                let truncated_strings = inbound.truncated_strings;
 
                 if let Some(method) = msg.get("method").and_then(Value::as_str) {
                     if let Some(req_id) = msg.get("id") {
@@ -2485,7 +2528,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     {
                         continue;
                     }
-                    if let Some(u) = usage_acc.observe_codex_notification(method, params) {
+                    if let Some(u) = usage_acc.observe_codex_notification_with_meta(
+                        method,
+                        params,
+                        (!truncated_strings.is_empty()).then_some(&truncated_strings),
+                    ) {
                         ctx.report_usage(u);
                     }
                     match method {

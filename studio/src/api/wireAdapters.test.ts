@@ -7,6 +7,7 @@ import {
   normalizeListPostsResponse,
   normalizeStudioBootstrap,
   normalizeThread,
+  normalizeUsage,
   normalizeWorkspaceFileFromWire,
   toWireAttachments,
 } from './wireAdapters';
@@ -198,5 +199,25 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
     expect(normalizeAttachmentFromWire({ name: 'photo.avif', media_type: 'application/octet-stream', size_bytes: 100, sha256: sha }).kind).toBe('image');
     expect(normalizeAttachmentFromWire({ name: 'legacy.mp4', kind: 'binary', media_type: 'video/mp4', size_bytes: 100, sha256: sha }).kind).toBe('video');
     expect(normalizeAttachmentFromWire({ name: 'legacy.mp3', kind: 'binary', media_type: 'audio/mpeg', size_bytes: 100, sha256: sha }).kind).toBe('audio');
+  });
+
+  it('normalizes structured worker toolUsage metrics on usage snapshots', () => {
+    const usage = normalizeUsage({
+      inputTokens: 1200,
+      costMicrosUsd: 5_500,
+      toolUsage: [
+        { name: 'shell (rg)', calls: 2, callBytes: 40, resultBytes: 8000 },
+        { name: 'ignored_empty', calls: 1, callBytes: 0, resultBytes: 0 },
+        { name: 'read_file', calls: 1, callBytes: 12, resultBytes: 400 },
+      ],
+    });
+    expect(usage).toEqual({
+      inputTokens: 1200,
+      costUsd: 0.0055,
+      toolUsage: [
+        { name: 'shell (rg)', calls: 2, callBytes: 40, resultBytes: 8000 },
+        { name: 'read_file', calls: 1, callBytes: 12, resultBytes: 400 },
+      ],
+    });
   });
 });
