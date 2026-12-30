@@ -2268,6 +2268,7 @@ mod tests {
                 },
                 session_recovery_count: 0,
             },
+            harness_config: None,
             harness_binding: HarnessBinding {
                 session_id: session_id.into(),
                 harness: "agy".into(),

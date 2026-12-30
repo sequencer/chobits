@@ -1029,7 +1029,7 @@ impl AgyWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let norm_perm = match normalize_permission(Some(&ctx.effective_permission)) {
+        let norm_perm = match normalize_permission(Some(&opts.permission)) {
             Ok(Some(p)) => p,
             Ok(None) => "full-access".to_owned(),
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
@@ -1043,7 +1043,12 @@ impl AgyWorkerAdapter {
         let is_resume = !bound_sid.is_empty();
         let (model_hint, effort_val) =
             self.resolve_cli_model_and_effort(ctx.model_hint().as_deref(), raw_effort_val.as_deref());
-        let pool_effort_key = effort_val.clone();
+        let cfg_fp = ctx.harness_config_fingerprint();
+        let pool_effort_key = if cfg_fp.is_empty() {
+            effort_val.clone()
+        } else {
+            Some(format!("{}|cfg:{cfg_fp}", effort_val.as_deref().unwrap_or("")))
+        };
 
         let allow_permissions =
             matches!(norm_perm.as_str(), "full-access" | "workspace-write") && !opts.require_approval;
@@ -1074,7 +1079,7 @@ impl AgyWorkerAdapter {
             remove_stale_agy_bridge_plugin(home);
         }
 
-        let cold_start = false;
+        let cold_start = ctx.harness_cold_start();
         let spawn_fresh = || {
             self.spawn_acp_process(
                 ctx,

@@ -1085,6 +1085,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 name: Some("helper".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -1303,6 +1304,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 name: Some("hop-a".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: None,
                 account_slot_id: None,
                 display_name: None,
@@ -1323,6 +1325,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
                 name: Some("hop-b".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: None,
                 account_slot_id: None,
                 display_name: None,
@@ -1654,6 +1657,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
                 name: Some("agy-delta-302".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -1749,6 +1753,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 name: Some("agy-status".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("full-access".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -1977,6 +1982,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
                 name: Some("coder".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -2358,6 +2364,7 @@ async fn e2e_thread_fuse_review_revise_commit_and_folded_isolation() {
                 name: Some("reviewer".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -2572,6 +2579,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 name: Some("sentinel".into()),
                 model: Some("gpt-5".into()),
                 reasoning_effort: Some("medium".into()),
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -2935,6 +2943,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
                 name: Some("coder".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -3683,6 +3692,7 @@ async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
                 name: Some("coder".into()),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -3907,6 +3917,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
                 name: Some("alpha-agent".into()),
                 model: Some("gpt-5.4".into()),
                 reasoning_effort: Some("medium".into()),
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -3938,6 +3949,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
                 name: Some("beta-agent".into()),
                 model: Some("gpt-5.4".into()),
                 reasoning_effort: Some("medium".into()),
+                harness_config: None,
                 sandbox_mode: Some("read-only".into()),
                 account_slot_id: None,
                 display_name: None,
@@ -8371,6 +8383,225 @@ async fn queued_same_thread_wakes_batch_and_track_multiple_produced_replies() {
     .await
     .unwrap();
     assert_eq!(bob_holds, 1, "Bob's post #5 must be held by Execution Gate after #3+#4 finishes");
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn agent_harness_config_persists_through_reservation_redaction_update_and_claim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "hcfg-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO gate_policy (site_id, gate_cross_harness, gate_cross_site, updated_at)
+         VALUES ('hcfg-site', 0, 0, 0)",
+    )
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Harness Config E2E".into(),
+                body: Some("Opening post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+
+    // Invite Bob with talk role (NOT admin / creator).
+    let inv = engine
+        .create_invitation(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                disclose_history_confirmed: true,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .decide_invitation(&bob, inv["invitationId"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+
+    let initial_cfg: chobits::federation::agent_config::AgentHarnessConfig =
+        serde_json::from_value(json!({
+            "kind": "codex",
+            "webSearch": "live",
+            "verbosity": "high",
+            "summary": "concise",
+            "coldStart": false,
+            "advanced": {
+                "systemPrompt": "Be concise and cite files.",
+                "promptPrefix": "PRE:"
+            }
+        }))
+        .unwrap();
+
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("coder".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                harness_config: Some(initial_cfg.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+    assert_eq!(ag["harnessConfig"]["verbosity"], "high");
+
+    // 1. Creator sees harnessConfig on unmaterialized reservation; ordinary talk member (Bob) gets it redacted.
+    let alice_boot = engine.get_studio_bootstrap(&alice).await.unwrap();
+    let alice_ag = alice_boot["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["address"].as_str() == Some(ag_addr.as_str()))
+        .expect("alice must see reserved agent");
+    assert_eq!(alice_ag["harnessConfig"]["webSearch"], "live");
+
+    let bob_boot = engine.get_studio_bootstrap(&bob).await.unwrap();
+    let bob_ag = bob_boot["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["address"].as_str() == Some(ag_addr.as_str()))
+        .expect("bob must see reserved agent in his thread");
+    assert!(
+        bob_ag.get("harnessConfig").is_none(),
+        "non-manager viewer must have harnessConfig redacted: {bob_ag}"
+    );
+
+    // 2. Edit harnessConfig on the unmaterialized reservation before first mention.
+    let updated_res = engine
+        .update_studio_agent(
+            &alice,
+            &ag_addr,
+            json!({
+                "harnessConfig": {
+                    "kind": "codex",
+                    "webSearch": "live",
+                    "verbosity": "medium",
+                    "summary": "detailed",
+                    "advanced": {
+                        "systemPrompt": "Be concise and cite files.",
+                        "promptSuffix": "SUF:"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_res["harnessConfig"]["verbosity"], "medium");
+    assert_eq!(updated_res["harnessConfig"]["summary"], "detailed");
+
+    // Invalid harnessConfig (wrong adapter kind) must be rejected with 400.
+    let bad_err = engine
+        .update_studio_agent(
+            &alice,
+            &ag_addr,
+            json!({
+                "harnessConfig": { "kind": "claude", "disableSkills": true }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err.status_code(), 400);
+
+    // 3. Mention @coder to materialize reservation -> agents row inherits harness_config -> worker receives it on claim!
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} check harness config")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let wc = WorkerClient::new(url.clone(), engine.config.worker_token.clone()).unwrap();
+    let worker_inst = Uuid::new_v4();
+    let claimed = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-hcfg".into(),
+            worker_instance_id: worker_inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("worker must claim materialized agent turn");
+
+    let claimed_hc = claimed
+        .harness_config
+        .as_ref()
+        .expect("ClaimedTurn must carry materialized harness_config");
+    assert_eq!(claimed_hc["kind"], "codex");
+    assert_eq!(claimed_hc["verbosity"], "medium");
+    assert_eq!(claimed_hc["summary"], "detailed");
+    assert_eq!(claimed_hc["advanced"]["promptSuffix"], "SUF:");
+
+    // Complete turn so agent becomes idle, then update harnessConfig on the materialized agents row.
+    complete_turn(&wc, &claimed, "sess-hcfg-1", "Done.", "done").await;
+
+    let updated_mat = engine
+        .update_studio_agent(
+            &alice,
+            &ag_addr,
+            json!({
+                "harnessConfig": {
+                    "kind": "codex",
+                    "coldStart": true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_mat["harnessConfig"]["coldStart"], true);
+
+    // Bob STILL cannot see harnessConfig after materialization.
+    let bob_boot2 = engine.get_studio_bootstrap(&bob).await.unwrap();
+    let bob_ag2 = bob_boot2["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["address"].as_str() == Some(ag_addr.as_str()))
+        .expect("bob must see materialized agent");
+    assert!(bob_ag2.get("harnessConfig").is_none());
 
     for h in handles {
         h.abort();

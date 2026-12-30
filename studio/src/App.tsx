@@ -65,6 +65,9 @@ const NewThreadModal = lazy(() =>
 const SpawnAgentModal = lazy(() =>
   import('./features/modals/SpawnAgentModal').then((m) => ({ default: m.SpawnAgentModal })),
 );
+const AgentConfigModal = lazy(() =>
+  import('./features/modals/AgentConfigModal').then((m) => ({ default: m.AgentConfigModal })),
+);
 const GlobalWikiDashboard = lazy(() =>
   import('./features/projects/GlobalWikiDashboard').then((m) => ({ default: m.GlobalWikiDashboard })),
 );
@@ -138,6 +141,7 @@ function StudioWorkspaceShell(): JSX.Element {
     newThreadModalOpen,
     newProjectModalOpen,
     spawnAgentModalOpen,
+    agentConfigModalOpen,
     cronjobModalOpen,
   } = useStudioSelector((s) => {
     const isUncat = s.centerView === 'project' && isUncategorizedProjectId(s.activeProjectId);
@@ -167,6 +171,7 @@ function StudioWorkspaceShell(): JSX.Element {
       newThreadModalOpen: s.newThreadModalOpen,
       newProjectModalOpen: s.newProjectModalOpen,
       spawnAgentModalOpen: s.spawnAgentModalOpen,
+      agentConfigModalOpen: s.agentConfigModalAddr !== null,
       cronjobModalOpen: s.cronjobModalState.open,
     };
   }, shallowEqual);
@@ -178,6 +183,7 @@ function StudioWorkspaceShell(): JSX.Element {
     closeNewThreadModal,
     setNewProjectModalOpen,
     closeSpawnAgentModal,
+    closeAgentConfigModal,
     closeCronjobModal,
   } = useStudioActions();
   const { registerCenterContainer, registerScrollContainer } = useStudioDom();
@@ -203,7 +209,7 @@ function StudioWorkspaceShell(): JSX.Element {
   const isThreadView = centerView === 'thread' && Boolean(activeThread);
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
   const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
-  const modalOpen = siteConsoleOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || cronjobModalOpen;
+  const modalOpen = siteConsoleOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || agentConfigModalOpen || cronjobModalOpen;
   // Discard transient panels when their route or available space changes.
   if (panel && (
     panel.view !== centerView || panel.project !== activeProjectId || panel.thread !== activeThreadId ||
@@ -561,13 +567,14 @@ function StudioWorkspaceShell(): JSX.Element {
 
       <ScopedErrorBoundary
         className="cb-scoped-error-overlay"
-        resetKey={`${identityPopoverOpen}:${siteConsoleOpen}:${newThreadModalOpen}:${newProjectModalOpen}:${spawnAgentModalOpen}:${cronjobModalOpen}`}
+        resetKey={`${identityPopoverOpen}:${siteConsoleOpen}:${newThreadModalOpen}:${newProjectModalOpen}:${spawnAgentModalOpen}:${agentConfigModalOpen}:${cronjobModalOpen}`}
         onDismiss={() => {
           setIdentityPopover(null);
           setSiteConsoleOpen(false);
           closeNewThreadModal();
           setNewProjectModalOpen(false);
           closeSpawnAgentModal();
+          closeAgentConfigModal();
           closeCronjobModal();
         }}
       >
@@ -577,6 +584,7 @@ function StudioWorkspaceShell(): JSX.Element {
           {newThreadModalOpen && <NewThreadModal />}
           {newProjectModalOpen && <NewProjectModal />}
           {spawnAgentModalOpen && <SpawnAgentModal />}
+          {agentConfigModalOpen && <AgentConfigModal />}
           {cronjobModalOpen && <CronjobModal />}
         </Suspense>
       </ScopedErrorBoundary>

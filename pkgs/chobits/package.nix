@@ -25,6 +25,7 @@ let
           ../../src
           ../../crates
           ../../preview-plugins
+          ../../studio/src/lib/harnessFields.json
           ../../workers/crates/chobits-config
           ../../sql
           ../../tests

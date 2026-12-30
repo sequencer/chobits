@@ -902,6 +902,8 @@ pub struct ClaimedTurn {
     pub thread: ThreadRef,
     pub wake_id: Uuid,
     pub input_snapshot: InputSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<Value>,
     pub harness_binding: HarnessBinding,
     pub agent_token: String,
     pub lease_expires_at: DateTime<Utc>,

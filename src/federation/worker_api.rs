@@ -2657,6 +2657,7 @@ impl FederationEngine {
                 "SELECT t.id, t.created_at AS turn_created_at, t.home_site, t.thread_id, t.wake_id, t.membership_id,
                         t.conversation_address,
                         a.harness_binding_json, a.account_slot_id, a.sandbox_mode,
+                        a.harness_config,
                         a.worker_address, a.permission_policy_version, a.home_site AS agent_home_site,
                         a.thread_id AS agent_thread_id
                  FROM turns t
@@ -3060,6 +3061,12 @@ impl FederationEngine {
                 .try_get::<String, _>("account_slot_id")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
+            let harness_config: Option<Value> = super::agent_config::parse_stored_harness_config(
+                trow.try_get::<Option<&str>, _>("harness_config")
+                    .ok()
+                    .flatten(),
+            )
+            .and_then(|cfg| serde_json::to_value(cfg).ok());
 
             let attempt_id = new_uuid_v4();
             let agent_token = generate_ephemeral_agent_token();
@@ -3141,6 +3148,7 @@ impl FederationEngine {
                 thread,
                 wake_id,
                 input_snapshot: snapshot,
+                harness_config,
                 harness_binding: binding,
                 agent_token,
                 lease_expires_at: expires_at,
@@ -3773,7 +3781,7 @@ impl FederationEngine {
 
                     let old_agent = sqlx::query(
                         "SELECT name, display_name, worker_address, harness, model,
-                                reasoning_effort, sandbox_mode, permission_policy_version,
+                                reasoning_effort, harness_config, sandbox_mode, permission_policy_version,
                                 creator_address, account_slot_id
                          FROM agents WHERE site_id = $1 AND address = $2",
                     )
@@ -3792,6 +3800,7 @@ impl FederationEngine {
                     let oa_harness: String = oa.try_get("harness")?;
                     let oa_model: String = oa.try_get("model")?;
                     let oa_effort: String = oa.try_get("reasoning_effort")?;
+                    let oa_harness_config: Option<String> = oa.try_get("harness_config")?;
                     let oa_sandbox: String = oa.try_get("sandbox_mode")?;
                     let oa_pver: i64 = oa.try_get("permission_policy_version")?;
                     let oa_creator: String = oa.try_get("creator_address")?;
@@ -3819,12 +3828,12 @@ impl FederationEngine {
                     sqlx::query(
                         "INSERT INTO agents (
                             address, site_id, agent_id, name, display_name, home_site, thread_id,
-                            worker_address, harness, model, reasoning_effort, sandbox_mode,
+                            worker_address, harness, model, reasoning_effort, harness_config, sandbox_mode,
                             permission_policy_version, permission_updated_at, creator_address,
                             account_slot_id, harness_binding_json, context_cursor_seq,
                             context_consumed_seqs_json, context_cursor_revision,
                             archived, retired, created_at, updated_at
-                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 0, '[]', 0, 0, 0, $18, $18)",
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 0, '[]', 0, 0, 0, $19, $19)",
                     )
                     .bind(new_addr.as_canonical())
                     .bind(self.site_id())
@@ -3837,6 +3846,7 @@ impl FederationEngine {
                     .bind(&oa_harness)
                     .bind(&oa_model)
                     .bind(&oa_effort)
+                    .bind(oa_harness_config.as_deref())
                     .bind(&oa_sandbox)
                     .bind(oa_pver)
                     .bind(now_ms)

@@ -10,21 +10,24 @@ import { runCatch, type ReadState, type ActionServices } from './services';
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loc' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'updateDrafts'
   | 'setIdentities' | 'setThreads' | 'setIdentityPopoverState' | 'setSpawnAgentModalOpen'
-  | 'setSpawnAgentOriginThreadId' | 'setLastAgentRename'
+  | 'setSpawnAgentOriginThreadId' | 'setAgentConfigModalAddr' | 'setLastAgentRename'
 > & ReadState<'identities' | 'workerResources'>;
 
 type Actions = Pick<StudioApi,
-  | 'closeSpawnAgentModal' | 'spawnAgent' | 'spawnAndOpenAgentProfile' | 'openSpawnAgentModal'
+  | 'closeSpawnAgentModal' | 'openAgentConfigModal' | 'closeAgentConfigModal'
+  | 'spawnAgent' | 'spawnAndOpenAgentProfile' | 'openSpawnAgentModal'
   | 'updateAgent' | 'archiveAgent' | 'unarchiveAgent' | 'deleteAgent'
 >;
 
 export function createAgentActions({
   read, connected, loc, formatActionError, refreshBootstrapFromBackend, updateDrafts, setIdentities,
   setThreads, setIdentityPopoverState, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
-  setLastAgentRename,
+  setAgentConfigModalAddr, setLastAgentRename,
 }: Dependencies): Actions {
   const actions: Actions = {
     closeSpawnAgentModal() { setSpawnAgentModalOpen(false); setSpawnAgentOriginThreadId(null); },
+    openAgentConfigModal(address) { setAgentConfigModalAddr(address); },
+    closeAgentConfigModal() { setAgentConfigModalAddr(null); },
     async spawnAgent(input) {
       const cur = read();
       const worker = cur.workerResources.find((w) => w.address === input.workerAddress);

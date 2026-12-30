@@ -12,7 +12,7 @@ import {
 } from '@carbon/react';
 import { DropdownField } from '../../components/DropdownField';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
-import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, Restart, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
+import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, Restart, SettingsAdjust, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
@@ -24,6 +24,7 @@ import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import { countHarnessOverrides, hasCustomInstructions } from '../../lib/agentHarness';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { PreviewSettings } from '../preview/PreviewSettings';
 import { CompletionSettings } from './CompletionSettings';
@@ -129,7 +130,7 @@ function BrowserNotificationSettings({ viewer }: { viewer: string }) {
 }
 
 export const UserSettingsPage = memo(function UserSettingsPage() {
-  const { localePreference, setLocale, tc } = useI18n();
+  const { locale, localePreference, setLocale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const tp = useSliceT(PANEL_MESSAGES);
   const {
@@ -145,7 +146,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     shallowEqual,
   );
   const {
-    setTheme, openDashboard, openUserSettings, openThread,
+    setTheme, openDashboard, openUserSettings, openThread, openAgentConfigModal,
     archiveAgent, unarchiveAgent, deleteAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
     fetchUserSecretAccesses, revokeSecretLease, refreshUserSecrets,
   } = useStudioActions();
@@ -555,7 +556,13 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                   <StructuredListCell>
                                     <span className="cb-inline-flex"><Avatar address={agent.address} size="sm" /><IdentityBadge address={agent.address} alwaysFull /></span>
                                   </StructuredListCell>
-                                  <StructuredListCell><span className="cb-mono-meta">{agent.harness ?? 'agent'} · {agent.model ?? '-'}</span></StructuredListCell>
+                                  <StructuredListCell>
+                                    <div className="cb-dir-tag-row">
+                                      <span className="cb-mono-meta">{agent.harness ?? 'agent'} · {agent.model ?? '-'}</span>
+                                      {countHarnessOverrides(agent.harnessConfig) > 0 && <Tag size="sm" type="blue">{countHarnessOverrides(agent.harnessConfig)} {locale === 'zh-CN' ? '项参数' : 'overrides'}</Tag>}
+                                      {hasCustomInstructions(agent.harnessConfig) && <Tag size="sm" type="teal">{locale === 'zh-CN' ? '提示词' : 'Prompt'}</Tag>}
+                                    </div>
+                                  </StructuredListCell>
                                   <StructuredListCell>
                                     {agent.originThreadId ? (
                                       <Button kind="ghost" size="sm" onClick={() => openThread(agent.originThreadId!)}>
@@ -569,7 +576,10 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                   <StructuredListCell>
                                     <span className="cb-inline-flex">
                                       {!isArchived ? (
-                                        <Button kind="ghost" size="sm" renderIcon={Archive} disabled={Boolean(agentActionBusyByAddr[agent.address])} onClick={() => void handleAgentArchiveToggle(agent.address, 'archive')}>{tp('archiveAgentBtn')}</Button>
+                                        <>
+                                          <Button kind="ghost" size="sm" renderIcon={SettingsAdjust} onClick={() => openAgentConfigModal(agent.address)}>{locale === 'zh-CN' ? '配置' : 'Configure'}</Button>
+                                          <Button kind="ghost" size="sm" renderIcon={Archive} disabled={Boolean(agentActionBusyByAddr[agent.address])} onClick={() => void handleAgentArchiveToggle(agent.address, 'archive')}>{tp('archiveAgentBtn')}</Button>
+                                        </>
                                       ) : (
                                         <Button kind="ghost" size="sm" renderIcon={Restart} disabled={Boolean(agentActionBusyByAddr[agent.address])} onClick={() => void handleAgentArchiveToggle(agent.address, 'unarchive')}>{t('settingsUnarchiveAgentBtn')}</Button>
                                       )}

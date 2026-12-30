@@ -1,10 +1,11 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { Button, InlineLoading, InlineNotification, Layer, Select, SelectItem, TextInput } from '@carbon/react';
-import { FastIconButton as IconButton } from './FastCarbon';
-import { Archive, Chat, Checkmark, Close, Copy, Edit } from '@carbon/icons-react';
+import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
+import { Archive, Chat, Checkmark, Close, Copy, Edit, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { sameIdentity } from '../api/studioPermissions';
 import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
+import { countHarnessOverrides, hasCustomInstructions } from '../lib/agentHarness';
 import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus } from '../i18n/common';
@@ -45,7 +46,8 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
     }),
     shallowEqual,
   );
-  const { tc } = useI18n();
+  const { locale, tc } = useI18n();
+  const zh = locale === 'zh-CN';
   const t = useSliceT(IDENTITY_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
 
@@ -254,6 +256,14 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                 {fieldRow('model', t('modelLabel'), info.model ?? '', models.map((model) => model.id))}
                 {fieldRow('reasoningEffort', t('effortLabel'), info.reasoningEffort ?? '', efforts.map((effort) => effort.value))}
                 {fieldRow('sandboxMode', t('permissionLabel'), info.sandboxMode ?? '', permissions)}
+                {countHarnessOverrides(info.harnessConfig) > 0 && (
+                  <InfoRow label={zh ? '自定义参数' : 'Overrides'}>
+                    <div className="cb-dir-tag-row">
+                      <Tag size="sm" type="blue">{countHarnessOverrides(info.harnessConfig)} {zh ? '项参数' : 'overrides'}</Tag>
+                      {hasCustomInstructions(info.harnessConfig) && <Tag size="sm" type="teal">{zh ? '提示词' : 'Prompt'}</Tag>}
+                    </div>
+                  </InfoRow>
+                )}
                 {info.originThreadId && (
                   <InfoRow label={t('createdInLabel')}>
                     <Button kind="ghost" size="sm" onClick={() => { actions.openThread(info.originThreadId!); actions.setIdentityPopover(null); }}>
@@ -271,12 +281,18 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
             <InlineNotification kind="error" lowContrast title={tc('errorTitle')} subtitle={actionError} onCloseButtonClick={() => setActionError(null)} />
           )}
         </div>
-        {(canMention || canArchive) && (
+        {(canMention || canEditAgent || canArchive) && (
           <div className="cb-identity-popover-actions">
             {canMention && (
               <Button kind="primary" size="xl" renderIcon={Chat} disabled={archiving || !!edit}
                 onClick={() => { if (activeThread) actions.insertTextIntoComposer(activeThread.id, `${formatMentionHandle(addr)} `); actions.setIdentityPopover(null); }}>
                 {t('mentionButton')}
+              </Button>
+            )}
+            {canEditAgent && info && (
+              <Button kind="tertiary" size="xl" data-testid="agent-detailed-config-btn" renderIcon={SettingsAdjust} disabled={archiving || !!edit}
+                onClick={() => { actions.openAgentConfigModal(info.address); actions.setIdentityPopover(null); }}>
+                {zh ? '详细参数配置' : 'Detailed settings'}
               </Button>
             )}
             {canArchive && (

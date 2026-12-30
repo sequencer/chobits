@@ -6,8 +6,10 @@ import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { hasAdvancedValidationError } from '../../lib/advancedHarness';
+import { configFor } from '../../lib/agentHarness';
 import { getSupportedModelsForHarness } from './newThreadIsland';
-import type { SpawnAgentInput } from '../../types/models';
+import type { AgentHarnessConfig, SpawnAgentInput } from '../../types/models';
 import {
   SpawnAgentFields,
   getMatchingWorkerAccountSlots,
@@ -25,7 +27,7 @@ export {
 };
 
 const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
-  const { tc } = useI18n();
+  const { locale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const ti = useSliceT(IDENTITY_MESSAGES);
   const actions = useStudioActions();
@@ -35,16 +37,30 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
   );
 
   const firstWorker = workerResources.find((w) => w.isLocal !== false && w.status !== 'offline' && w.status !== 'unknown');
-  const [form, setForm] = useState(() => ({
+  const [form, setForm] = useState<{
+    workerAddress: string;
+    accountSlotId: string;
+    name: string;
+    model: string;
+    reasoningEffort: string;
+    sandboxMode: string;
+    harnessConfig: AgentHarnessConfig | undefined;
+  }>(() => ({
     workerAddress: firstWorker?.address ?? '', accountSlotId: '', name: '',
     model: firstWorker?.defaultModel ?? '', reasoningEffort: '', sandboxMode: '',
+    harnessConfig: configFor(firstWorker),
   }));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!form.workerAddress && firstWorker) {
-      setForm((f) => ({ ...f, workerAddress: firstWorker.address, model: f.model || firstWorker.defaultModel || '' }));
+      setForm((f) => ({
+        ...f,
+        workerAddress: firstWorker.address,
+        model: f.model || firstWorker.defaultModel || '',
+        harnessConfig: f.harnessConfig ?? configFor(firstWorker),
+      }));
     }
   }, [form.workerAddress, firstWorker]);
 
@@ -60,10 +76,13 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
     if (cleanName && identities.some((id) => id.site === worker.site && parseIdentityAddress(id.address).name.toLowerCase() === cleanName.toLowerCase())) {
       return setError(t('spawnAgentNameHint'));
     }
+    const validationError = hasAdvancedValidationError(form.harnessConfig, locale === 'zh-CN');
+    if (validationError) return setError(validationError);
     const payload: SpawnAgentInput = {
       workerAddress: form.workerAddress, accountSlotId: form.accountSlotId || undefined, name: cleanName || undefined,
       model: form.model.trim() || undefined, reasoningEffort: form.reasoningEffort || undefined,
       sandboxMode: form.sandboxMode || undefined, originThreadId: originThreadId ?? undefined,
+      harnessConfig: form.harnessConfig,
     };
     setSubmitting(true); setError(null);
     const res = await actions.spawnAgent(payload);
@@ -89,6 +108,7 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
           model={form.model} onModelChange={(model) => setForm((f) => ({ ...f, model }))}
           reasoningEffort={form.reasoningEffort} onReasoningEffortChange={(reasoningEffort) => setForm((f) => ({ ...f, reasoningEffort }))}
           sandboxMode={form.sandboxMode} onSandboxModeChange={(sandboxMode) => setForm((f) => ({ ...f, sandboxMode }))}
+          harnessConfig={form.harnessConfig} onHarnessConfigChange={(harnessConfig) => setForm((f) => ({ ...f, harnessConfig }))}
           error={error}
         />
       </div>

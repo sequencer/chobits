@@ -1048,6 +1048,7 @@ mod tests {
             },
             lease_expires_at: "2026-12-25T07:15:30Z".to_owned(),
             account_slot_id: None,
+            harness_config: None,
             secret_leases: Default::default(),
         }
     }

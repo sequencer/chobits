@@ -29,6 +29,7 @@ pub(crate) struct PreparedDirectSpawn {
     pub harness: String,
     pub model: String,
     pub reasoning_effort: String,
+    pub harness_config: Option<super::agent_config::AgentHarnessConfig>,
     pub sandbox: String,
     pub account_slot_id: Option<String>,
 }
@@ -1713,6 +1714,14 @@ impl FederationEngine {
             }
         }
 
+        super::agent_config::validate(
+            &resolved_harness,
+            (!resolved_model.is_empty()).then_some(resolved_model.as_str()),
+            (!resolved_effort.is_empty()).then_some(resolved_effort.as_str()),
+            req.harness_config.as_ref(),
+        )?;
+        let harness_config = req.harness_config.clone();
+
         let agent_id = new_uuid_v4();
         let name = req
             .name
@@ -1737,6 +1746,7 @@ impl FederationEngine {
             harness: resolved_harness,
             model: resolved_model,
             reasoning_effort: resolved_effort,
+            harness_config,
             sandbox,
             account_slot_id: req.account_slot_id.clone(),
         })
@@ -1792,13 +1802,27 @@ impl FederationEngine {
         }
         let fields = body.as_object().ok_or_else(|| FedError::BadRequest("Expected agent settings object".into()))?;
         for (key, value) in fields {
-            if !matches!(key.as_str(), "name" | "displayName" | "display_name" | "model" |
-                "reasoningEffort" | "reasoning_effort" | "sandboxMode" | "sandbox_mode")
-                || !value.is_string()
-            {
-                return Err(FedError::BadRequest(format!("Unsupported or invalid agent setting '{key}'")));
+            match key.as_str() {
+                "name" | "displayName" | "display_name" | "model" | "reasoningEffort"
+                | "reasoning_effort" | "sandboxMode" | "sandbox_mode" if value.is_string() => {}
+                "harnessConfig" | "harness_config" if value.is_null() || value.is_object() => {}
+                _ => {
+                    return Err(FedError::BadRequest(format!(
+                        "Unsupported or invalid agent setting '{key}'"
+                    )));
+                }
             }
         }
+        let harness_cfg_input: Option<Option<super::agent_config::AgentHarnessConfig>> =
+            match fields.get("harnessConfig").or_else(|| fields.get("harness_config")) {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(val) => Some(Some(
+                    serde_json::from_value(val.clone()).map_err(|e| {
+                        FedError::BadRequest(format!("Invalid harnessConfig: {e}"))
+                    })?,
+                )),
+            };
         let field = |camel: &str, snake: &str| fields.get(camel).or_else(|| fields.get(snake))
             .and_then(Value::as_str).map(str::trim);
 
@@ -1868,6 +1892,37 @@ impl FederationEngine {
             if sandbox != old_sandbox && !allowed_permissions.iter().any(|p| p == sandbox) {
                 return Err(FedError::BadRequest(format!("Permission '{sandbox}' is not allowed for '{worker}'")));
             }
+            let (update_hc, next_hc_json) = match &harness_cfg_input {
+                Some(Some(cfg)) => {
+                    super::agent_config::validate(
+                        &harness,
+                        (!model.is_empty()).then_some(model),
+                        (!effort.is_empty()).then_some(effort.as_str()),
+                        Some(cfg),
+                    )?;
+                    let encoded = serde_json::to_string(cfg)
+                        .map_err(|e| FedError::BadRequest(format!("Invalid harnessConfig: {e}")))?;
+                    (true, Some(encoded))
+                }
+                Some(None) => {
+                    super::agent_config::validate(
+                        &harness,
+                        (!model.is_empty()).then_some(model),
+                        (!effort.is_empty()).then_some(effort.as_str()),
+                        None,
+                    )?;
+                    (true, None)
+                }
+                None => {
+                    super::agent_config::validate(
+                        &harness,
+                        (!model.is_empty()).then_some(model),
+                        (!effort.is_empty()).then_some(effort.as_str()),
+                        None,
+                    )?;
+                    (false, None)
+                }
+            };
             if name != old_name {
                 self.ensure_reservation_name_available_tx(
                     &mut *tx,
@@ -1885,7 +1940,9 @@ impl FederationEngine {
             sqlx::query(
                 "UPDATE thread_agent_reservations
                  SET name = $5, display_name = $6, address = $7, model = $8,
-                     reasoning_effort = NULLIF($9, ''), sandbox_mode = $10, updated_at = $11
+                     reasoning_effort = NULLIF($9, ''), sandbox_mode = $10,
+                     harness_config = CASE WHEN $11 != 0 THEN $12 ELSE harness_config END,
+                     updated_at = $13
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
             )
             .bind(self.site_id())
@@ -1898,6 +1955,8 @@ impl FederationEngine {
             .bind(model)
             .bind(&effort)
             .bind(sandbox)
+            .bind(i64::from(update_hc))
+            .bind(next_hc_json.as_deref())
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -1945,7 +2004,39 @@ impl FederationEngine {
         let (default_permission, allowed_permissions) = self.catalog_permissions(&harness);
         let sandbox = field("sandboxMode", "sandbox_mode").map(|v| if v.is_empty() { default_permission.as_str() } else { v })
             .unwrap_or(&old_sandbox);
-        let changes_config = model != old_model || effort != old_effort || sandbox != old_sandbox;
+        let (update_hc, next_hc_json) = match &harness_cfg_input {
+            Some(Some(cfg)) => {
+                super::agent_config::validate(
+                    &harness,
+                    (!model.is_empty()).then_some(model),
+                    (!effort.is_empty()).then_some(effort.as_str()),
+                    Some(cfg),
+                )?;
+                let encoded = serde_json::to_string(cfg)
+                    .map_err(|e| FedError::BadRequest(format!("Invalid harnessConfig: {e}")))?;
+                (true, Some(encoded))
+            }
+            Some(None) => {
+                super::agent_config::validate(
+                    &harness,
+                    (!model.is_empty()).then_some(model),
+                    (!effort.is_empty()).then_some(effort.as_str()),
+                    None,
+                )?;
+                (true, None)
+            }
+            None => {
+                super::agent_config::validate(
+                    &harness,
+                    (!model.is_empty()).then_some(model),
+                    (!effort.is_empty()).then_some(effort.as_str()),
+                    None,
+                )?;
+                (false, None)
+            }
+        };
+        let changes_config =
+            model != old_model || effort != old_effort || sandbox != old_sandbox || update_hc;
         if model != old_model || effort != old_effort {
             if let Some(error) = crate::federation::studio_store::validate_worker_selection_against_catalog(
                 &catalog, &harness, model, (!effort.is_empty()).then_some(effort.as_str()), sandbox,
@@ -2023,11 +2114,13 @@ impl FederationEngine {
             "UPDATE agents SET address = $3, name = $4, display_name = $5, model = $6,
               reasoning_effort = $7, sandbox_mode = $8, updated_at = $9,
               permission_policy_version = permission_policy_version + $10,
-              permission_updated_at = CASE WHEN $10 != 0 THEN $11 ELSE permission_updated_at END
+              permission_updated_at = CASE WHEN $10 != 0 THEN $11 ELSE permission_updated_at END,
+              harness_config = CASE WHEN $12 != 0 THEN $13 ELSE harness_config END
              WHERE site_id = $1 AND address = $2",
         ).bind(self.site_id()).bind(&old_address).bind(&address).bind(&name).bind(&display_name)
             .bind(model).bind(&effort).bind(sandbox).bind(&now).bind(i64::from(changes_config))
-            .bind(dt_to_ms(Utc::now())).execute(&mut *tx).await?;
+            .bind(dt_to_ms(Utc::now())).bind(i64::from(update_hc)).bind(next_hc_json.as_deref())
+            .execute(&mut *tx).await?;
         tx.commit().await?;
         if renamed {
             self.notify_outbox();

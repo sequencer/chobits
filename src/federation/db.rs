@@ -475,6 +475,24 @@ impl FedDb {
         .execute(&mut *tx)
         .await?;
 
+        // `agents.harness_config` & `thread_agent_reservations.harness_config`: per-agent harness options JSON.
+        for (tbl, ddl) in [
+            ("agents", "ALTER TABLE agents ADD COLUMN harness_config TEXT"),
+            (
+                "thread_agent_reservations",
+                "ALTER TABLE thread_agent_reservations ADD COLUMN harness_config TEXT",
+            ),
+        ] {
+            let has_col: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{tbl}') WHERE name = 'harness_config')"
+            ))
+            .fetch_one(&mut *tx)
+            .await?;
+            if !has_col {
+                sqlx::query(ddl).execute(&mut *tx).await?;
+            }
+        }
+
         // `turn_steers` auto-steer metadata columns (ack-gated wake settlement + full InputSnapshot).
         let steer_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('turn_steers')")

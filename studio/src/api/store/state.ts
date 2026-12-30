@@ -143,6 +143,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   const [newThreadDefaultProjectId, setNewThreadDefaultProjectId] = useState<string | null>(null);
   const [spawnAgentModalOpen, setSpawnAgentModalOpen] = useState(false);
   const [spawnAgentOriginThreadId, setSpawnAgentOriginThreadId] = useState<string | null>(null);
+  const [agentConfigModalAddr, setAgentConfigModalAddr] = useState<string | null>(null);
   const [lastAgentRename, setLastAgentRename] = useState<{ fromAddress: string; toAddress: string; seq: number } | null>(null);
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState(false);
 
@@ -161,7 +162,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, setExecutionHolds,
     setInvitations, setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setSiteConsoleOpenState,
     setNewThreadModalOpen, setNewThreadDefaultProjectId, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
-    setLastAgentRename, setNewProjectModalOpenState,
+    setAgentConfigModalAddr, setLastAgentRename, setNewProjectModalOpenState,
   }), []);
 
   return {
@@ -180,7 +181,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
       activeWikiSlugByProject, wikiDraftMode, wikiDraftGroup, wikiDraftTitle, wikiDraftBody,
       userPinnedByViewer, collapsedProjectsByViewer, userThreadDraftsByViewer, executionHolds, invitations,
       completionModel, executionGatePolicy, identityPopover, siteConsoleOpen, newThreadModalOpen,
-      newThreadDefaultProjectId, spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename,
+      newThreadDefaultProjectId, spawnAgentModalOpen, spawnAgentOriginThreadId, agentConfigModalAddr, lastAgentRename,
       newProjectModalOpen,
     },
   };

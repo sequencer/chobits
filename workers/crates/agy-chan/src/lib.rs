@@ -18,7 +18,8 @@ use chobits_core::{
     HarnessModelSpec, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, SlotBalanceReport, TurnContext,
     TurnResult, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
+    build_logged_out_balance_report, build_native_settings, build_unavailable_balance_report,
+    ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
     parse_agy_usage_json, resolve_slot_home, sha256_hex, slot_home_has_credentials,
@@ -35,11 +36,87 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Prompt-independent runtime options forwarded to `agy acp` / pipe mode.
+const AGY_SETTINGS: &[&str] = &[
+    "artifactReviewPolicy",
+    "allowNonWorkspaceAccess",
+    "useG1Credits",
+    "orchestrator.planner",
+    "orchestrator.executor",
+    "verbosity",
+];
+
+/// Prompt-independent runtime options derived from per-agent `harnessConfig`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct AgyHarnessOptions {
+    /// Permission tier after applying the agent's `mode`.
+    pub(crate) permission: String,
     pub(crate) require_approval: bool,
+    /// Flags supported by both `agy acp` and one-shot pipe mode.
     pub(crate) acp_args: Vec<String>,
+    /// Flags accepted only by `agy`'s print/pipe CLI (`agy acp` rejects them).
+    pub(crate) pipe_only_args: Vec<String>,
+}
+
+fn agy_harness_options(ctx: &TurnContext) -> Result<AgyHarnessOptions, String> {
+    let options = ctx.harness_config();
+    let text = |key: &str| {
+        options
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let mut out = AgyHarnessOptions {
+        permission: ctx.effective_permission.clone(),
+        require_approval: false,
+        acp_args: Vec::new(),
+        pipe_only_args: Vec::new(),
+    };
+    match text("mode") {
+        Some("plan") => out.permission = "read-only".to_owned(),
+        Some("accept-edits") if out.permission == "full-access" => {
+            out.permission = "workspace-write".to_owned();
+        }
+        _ => {}
+    }
+    if let Some(adv) = ctx.harness_advanced() {
+        out.require_approval = adv.get("requireApproval").and_then(Value::as_bool) == Some(true);
+        match adv.get("serverMode").and_then(Value::as_str) {
+            Some("embedded") => out.pipe_only_args.push("--no-server".to_owned()),
+            Some("shared") => out.pipe_only_args.push("--server".to_owned()),
+            _ => {}
+        }
+        if let Some(raw_schema) = adv.get("jsonSchema").and_then(Value::as_str) {
+            let schema = serde_json::from_str::<Value>(raw_schema)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or("Invalid agy jsonSchema configuration")?;
+            out.pipe_only_args.push(format!("--json-schema={schema}"));
+        }
+        let settings = build_native_settings(adv, AGY_SETTINGS, &[]);
+        if !settings.is_empty() {
+            out.pipe_only_args
+                .push(format!("--settings={}", Value::Object(settings)));
+        }
+    }
+    if let Some(agent_name) = text("agent") {
+        out.acp_args.push(format!("--agent={agent_name}"));
+    }
+    if let Some(secs) = options
+        .and_then(|o| o.get("timeoutSeconds"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        out.pipe_only_args.push(format!("--print-timeout={secs}s"));
+    }
+    if options
+        .and_then(|o| o.get("sandbox"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        out.acp_args.push("--sandbox".to_owned());
+    }
+    Ok(out)
 }
 
 /// Canonical ordering for effort suffixes parsed from `agy models` IDs.
@@ -1415,10 +1492,14 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn execute_turn(&self, ctx: &TurnContext) -> TurnResult {
-        if resolve_agy_transport(&self.cfg) == "pipe" {
-            self.execute_turn_pipe(ctx)
+        let opts = match agy_harness_options(ctx) {
+            Ok(o) => o,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
+        if resolve_agy_transport(&self.cfg) == "pipe" || !opts.pipe_only_args.is_empty() {
+            self.execute_turn_pipe(ctx, &opts)
         } else {
-            self.execute_turn_acp(ctx, &AgyHarnessOptions::default())
+            self.execute_turn_acp(ctx, &opts)
         }
     }
 
@@ -1853,7 +1934,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
 }
 
 impl AgyWorkerAdapter {
-    fn execute_turn_pipe(&self, ctx: &TurnContext) -> TurnResult {
+    fn execute_turn_pipe(&self, ctx: &TurnContext, opts: &AgyHarnessOptions) -> TurnResult {
         // 1. Non-prompt pre-flight checks strictly BEFORE ctx.enter_running()
         let Some(resolved_bin) = which(&self.agy_bin) else {
             return TurnResult::failed(
@@ -1865,7 +1946,15 @@ impl AgyWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let perm_flags = pipe_flags();
+        let mut perm_flags = pipe_flags();
+        let explicit_plan = ctx
+            .harness_config()
+            .and_then(|o| o.get("mode"))
+            .and_then(Value::as_str)
+            == Some("plan");
+        if explicit_plan || opts.require_approval {
+            perm_flags.retain(|f| f != "--dangerously-skip-permissions");
+        }
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
         let active_slot_home = match self.resolve_active_slot_home(ctx) {
@@ -1876,9 +1965,13 @@ impl AgyWorkerAdapter {
 
         let (cli_model, cli_effort) =
             self.resolve_cli_model_and_effort(ctx.model_hint().as_deref(), effort_val.as_deref());
-        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 7);
+        let mut raw_cmd = Vec::with_capacity(
+            perm_flags.len() + opts.acp_args.len() + opts.pipe_only_args.len() + 7,
+        );
         raw_cmd.push(resolved_bin.to_string_lossy().into_owned());
         raw_cmd.extend(perm_flags);
+        raw_cmd.extend(opts.acp_args.iter().cloned());
+        raw_cmd.extend(opts.pipe_only_args.iter().cloned());
         if is_resume {
             raw_cmd.push("--conversation".to_owned());
             raw_cmd.push(bound_sid.clone());
@@ -2470,6 +2563,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
             account_slot_id: None,
+            harness_config: None,
             secret_leases: Default::default(),
         }
     }
@@ -4726,6 +4820,27 @@ for raw in sys.stdin:
         .unwrap();
         assert_eq!(res_ro.state, "completed");
 
+        // 2) Full-access with requireApproval=true -> default mode, no --dangerously-skip-permissions, denies permission.
+        api.clear();
+        let mut req_approval_turn = default_turn("a-req", "", json!({"permission": "full-access"}));
+        req_approval_turn.harness_config = Some(json!({
+            "kind": "agy",
+            "advanced": { "requireApproval": true }
+        }));
+        let res_req = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            req_approval_turn,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_req.state, "completed");
+
         // 3) Full-access default -> auto mode, --dangerously-skip-permissions, allows permission.
         api.clear();
         let res_fa = execute_claimed_attempt(
@@ -4755,12 +4870,12 @@ for raw in sys.stdin:
             .iter()
             .filter_map(|e| e.get("mode").and_then(Value::as_str))
             .collect();
-        assert_eq!(modes, vec!["plan", "auto"]);
+        assert_eq!(modes, vec!["plan", "default", "auto"]);
         let decisions: Vec<&str> = entries
             .iter()
             .filter_map(|e| e.get("decision").and_then(Value::as_str))
             .collect();
-        assert_eq!(decisions, vec!["deny", "allow"]);
+        assert_eq!(decisions, vec!["deny", "deny", "allow"]);
         adapter.shutdown();
     }
 

@@ -407,6 +407,8 @@ pub struct ReserveAgentReq {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<super::agent_config::AgentHarnessConfig>,
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -436,6 +438,8 @@ pub struct SpawnAgentDirectReq {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<super::agent_config::AgentHarnessConfig>,
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -6519,7 +6523,14 @@ impl FederationEngine {
             let display_name: String = r.get("display_name");
             let name: String = r.get("name");
             let can_manage = actor.is_human && (is_admin || is_creator || role.is_some_and(|(_, r)| r.can_admin()));
-            identities.push(json!({
+            let harness_config = if can_manage {
+                super::agent_config::parse_stored_harness_config(
+                    r.try_get::<Option<&str>, _>("harness_config").ok().flatten(),
+                )
+            } else {
+                None
+            };
+            let mut item = json!({
                 "address": r.get::<String, _>("address"), "name": name,
                 "displayName": if display_name.is_empty() { name } else { display_name },
                 "kind": "agent", "site": self.site_id(), "status": status,
@@ -6534,7 +6545,11 @@ impl FederationEngine {
                 "originThreadTitle": r.get::<Option<String>, _>("title"),
                 "creator": creator, "archived": archived, "archivedAt": r.get::<Option<String>, _>("archived_at"),
                 "canManage": can_manage, "canRename": can_manage && tref.home_site == self.site_id(),
-            }));
+            });
+            if let Some(cfg) = harness_config {
+                item["harnessConfig"] = serde_json::to_value(cfg)?;
+            }
+            identities.push(item);
         }
 
         // Include active unmaterialized reservations so Studio autocomplete/roster/editing works seamlessly.
@@ -6565,7 +6580,14 @@ impl FederationEngine {
             let display_name: String = r.get("display_name");
             let target_site: String = r.get("target_site");
             let can_manage = actor.is_human && (is_admin || is_creator || role.is_some_and(|(_, r)| r.can_admin()));
-            identities.push(json!({
+            let harness_config = if can_manage {
+                super::agent_config::parse_stored_harness_config(
+                    r.try_get::<Option<&str>, _>("harness_config").ok().flatten(),
+                )
+            } else {
+                None
+            };
+            let mut item = json!({
                 "address": r.get::<String, _>("address"),
                 "name": name,
                 "displayName": if display_name.is_empty() { name } else { display_name },
@@ -6590,7 +6612,11 @@ impl FederationEngine {
                 "archived": false,
                 "canManage": can_manage,
                 "canRename": can_manage && tref.home_site == self.site_id(),
-            }));
+            });
+            if let Some(cfg) = harness_config {
+                item["harnessConfig"] = serde_json::to_value(cfg)?;
+            }
+            identities.push(item);
         }
         Ok(identities)
     }
@@ -7368,14 +7394,21 @@ impl FederationEngine {
         .fetch_optional(&mut **tx)
         .await?;
 
+        let harness_config_json: Option<String> = prepared
+            .harness_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| FedError::BadRequest(format!("Invalid harnessConfig: {e}")))?;
+
         sqlx::query(
             "INSERT INTO thread_agent_reservations (
                 id, site_id, home_site, thread_id, agent_id, address, name, display_name,
-                worker_address, target_site, harness, model, reasoning_effort, sandbox_mode,
-                account_slot_id, trigger_policy, reason, requester_address,
+                worker_address, target_site, harness, model, reasoning_effort, harness_config,
+                sandbox_mode, account_slot_id, trigger_policy, reason, requester_address,
                 requester_membership_id, requester_is_human, source_hop_depth, status,
                 created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'mention', '', $16, $17, 1, 0, 'reserved', $18, $18)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'mention', '', $17, $18, 1, 0, 'reserved', $19, $19)",
         )
         .bind(&res_id)
         .bind(self.site_id())
@@ -7390,6 +7423,7 @@ impl FederationEngine {
         .bind(&prepared.harness)
         .bind(&prepared.model)
         .bind(effort_opt.as_deref())
+        .bind(harness_config_json.as_deref())
         .bind(&prepared.sandbox)
         .bind(&bound_slot_id)
         .bind(actor.address.as_canonical())
@@ -7405,7 +7439,7 @@ impl FederationEngine {
             }
         }
 
-        Ok(json!({
+        let mut out = json!({
             "id": res_id,
             "reservationId": res_id,
             "address": addr.as_canonical(),
@@ -7430,7 +7464,11 @@ impl FederationEngine {
             "homeSite": tref.home_site,
             "threadId": tref.thread_id,
             "membershipId": Value::Null,
-        }))
+        });
+        if let Some(cfg) = &prepared.harness_config {
+            out["harnessConfig"] = serde_json::to_value(cfg)?;
+        }
+        Ok(out)
     }
 
     /// Atomically materialize a local reservation into `agents` (empty `session_id`) and
@@ -7500,14 +7538,26 @@ impl FederationEngine {
             "permission": final_sandbox,
         }))?;
 
+        let res_harness_config: Option<String> = sqlx::query_scalar(
+            "SELECT harness_config FROM thread_agent_reservations
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(&res.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+
         sqlx::query(
             "INSERT INTO agents (
                 address, site_id, agent_id, name, display_name, home_site, thread_id,
-                worker_address, harness, model, reasoning_effort, sandbox_mode,
+                worker_address, harness, model, reasoning_effort, harness_config, sandbox_mode,
                 permission_policy_version, permission_updated_at, creator_address,
                 account_slot_id, provision_request_id, harness_binding_json,
                 archived, retired, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, $13, $14, $15, $16, $17, 0, 0, $18, $18)",
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, $15, $16, $17, $18, 0, 0, $19, $19)",
         )
         .bind(final_addr.as_canonical())
         .bind(self.site_id())
@@ -7520,6 +7570,7 @@ impl FederationEngine {
         .bind(&res.harness)
         .bind(&final_model)
         .bind(&final_effort)
+        .bind(res_harness_config.as_deref())
         .bind(&final_sandbox)
         .bind(now_ms)
         .bind(&res.requester_address)
