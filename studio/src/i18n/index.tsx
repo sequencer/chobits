@@ -1,37 +1,39 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import { COMMON_MESSAGES, interpolate, type CommonKey, type Locale, type SliceCatalog, type TranslationParams } from './common';
+import { useBrowserLocale } from '../lib/browserPreferences';
+import type { UserPreferences } from '../types/models';
+
+type LocalePreference = UserPreferences['locale'];
 
 export interface I18nContextValue {
+  localePreference: LocalePreference;
   locale: Locale;
-  setLocale: (locale: Locale) => void;
-  syncLocale: (locale: Locale) => void;
+  setLocale: (locale: LocalePreference) => void;
+  syncLocale: (locale: LocalePreference) => void;
   toggleLocale: () => void;
-  subscribeUserLocaleChange: (listener: (locale: Locale) => void) => () => void;
+  subscribeUserLocaleChange: (listener: (locale: LocalePreference) => void) => () => void;
   tc: (key: CommonKey, params?: TranslationParams) => string;
 }
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocaleState] = useState<Locale>('zh-CN');
-  const listenersRef = useRef(new Set<(locale: Locale) => void>());
+  const [localePreference, setLocaleState] = useState<LocalePreference>('auto');
+  const locale = useBrowserLocale(localePreference);
+  const listenersRef = useRef(new Set<(locale: LocalePreference) => void>());
 
-  useEffect(() => {
-    if (typeof document !== 'undefined') document.documentElement.lang = locale;
-  }, [locale]);
-
-  const notifyUserChange = useCallback((next: Locale) => {
+  const notifyUserChange = useCallback((next: LocalePreference) => {
     for (const listener of listenersRef.current) {
       try { listener(next); } catch { /* ignore listener errors */ }
     }
   }, []);
 
-  const setLocale = useCallback((next: Locale) => {
+  const setLocale = useCallback((next: LocalePreference) => {
     setLocaleState(next);
     notifyUserChange(next);
   }, [notifyUserChange]);
 
-  const syncLocale = useCallback((next: Locale) => {
+  const syncLocale = useCallback((next: LocalePreference) => {
     setLocaleState(next);
   }, []);
 
@@ -39,13 +41,13 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN');
   }, [locale, setLocale]);
 
-  const subscribeUserLocaleChange = useCallback((listener: (locale: Locale) => void) => {
+  const subscribeUserLocaleChange = useCallback((listener: (locale: LocalePreference) => void) => {
     listenersRef.current.add(listener);
     return () => { listenersRef.current.delete(listener); };
   }, []);
 
   const tc = useCallback((key: CommonKey, params?: TranslationParams): string => interpolate(COMMON_MESSAGES[locale][key], params), [locale]);
-  const value = useMemo<I18nContextValue>(() => ({ locale, setLocale, syncLocale, toggleLocale, subscribeUserLocaleChange, tc }), [locale, setLocale, syncLocale, toggleLocale, subscribeUserLocaleChange, tc]);
+  const value = useMemo<I18nContextValue>(() => ({ locale, localePreference, setLocale, syncLocale, toggleLocale, subscribeUserLocaleChange, tc }), [locale, localePreference, setLocale, syncLocale, toggleLocale, subscribeUserLocaleChange, tc]);
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }

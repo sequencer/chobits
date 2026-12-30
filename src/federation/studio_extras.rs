@@ -2664,7 +2664,7 @@ impl FederationEngine {
                 r.get::<i64, _>(2) != 0,
                 r.get::<i64, _>(3) != 0,
             ),
-            None => ("light".to_owned(), "zh-CN".to_owned(), false, true),
+            None => ("auto".to_owned(), "auto".to_owned(), false, true),
         };
         let theme = req.theme.as_deref().unwrap_or(&cur_theme);
         let locale = req.locale.as_deref().unwrap_or(&cur_locale);

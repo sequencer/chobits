@@ -55,7 +55,7 @@ export interface DemoWorldState {
   loginSessions: Record<string, WorkerLoginSession>;
 }
 
-const DEFAULT_PREFS: UserPreferences = { theme: 'light', locale: 'zh-CN', editorWordWrap: false, compareSideBySide: true };
+const DEFAULT_PREFS: UserPreferences = { theme: 'auto', locale: 'auto', editorWordWrap: false, compareSideBySide: true };
 
 export function sameDemoIdentity(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;

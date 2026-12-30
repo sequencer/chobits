@@ -447,7 +447,7 @@ export interface ResourceShare {
 }
 
 export interface UserPreferences {
-  theme: ThemeMode; locale: 'zh-CN' | 'en'; editorWordWrap: boolean; compareSideBySide: boolean;
+  theme: ThemeMode | 'auto'; locale: 'zh-CN' | 'en' | 'auto'; editorWordWrap: boolean; compareSideBySide: boolean;
 }
 
 export interface SlotPeerDelegation { peerSiteId: string; custodianAddress: string; }

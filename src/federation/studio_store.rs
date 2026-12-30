@@ -7819,7 +7819,7 @@ impl FederationEngine {
                 "compareSideBySide": r.get::<i64, _>(3) != 0,
             })
         })
-        .unwrap_or_else(|| json!({ "theme": "light", "locale": "zh-CN", "editorWordWrap": false, "compareSideBySide": true }));
+        .unwrap_or_else(|| json!({ "theme": "auto", "locale": "auto", "editorWordWrap": false, "compareSideBySide": true }));
 
         let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
         let pin_rows = sqlx::query(

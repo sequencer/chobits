@@ -306,6 +306,7 @@ export default defineConfig(({ mode }) => {
     test: {
       include: ['src/**/*.test.{ts,tsx}'],
       environment: 'node',
+      setupFiles: ['./src/__tests__/browserDefaults.ts'],
       clearMocks: true,
       restoreMocks: true,
     },

@@ -6119,6 +6119,10 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
         json!([])
     );
 
+    let defaults = engine.update_preferences(&bob, Default::default()).await.unwrap();
+    assert_eq!(defaults["theme"], "auto");
+    assert_eq!(defaults["locale"], "auto");
+
     // R16: partial preference PATCH preserves previously set locale.
     engine
         .update_preferences(
