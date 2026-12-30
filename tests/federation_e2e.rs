@@ -492,6 +492,36 @@ async fn seed_host_blob(engine: &FederationEngine, name: &str, media_type: &str,
     }
 }
 
+async fn mint_api_key(site: &FederationEngine, owner: &Actor, tid: &str, value: &str) -> String {
+    let secret = site
+        .create_user_secret(
+            owner,
+            chobits::federation::secrets::CreateUserSecretReq {
+                name: "API_KEY".into(),
+                description: String::new(),
+                value: value.into(),
+            },
+        )
+        .await
+        .unwrap();
+    let minted = site
+        .mint_secret_leases(
+            owner,
+            chobits::federation::secrets::MintSecretLeasesReq {
+                secret_ids: vec![secret.id],
+                ttl: "1h".into(),
+                max_uses: 5,
+                thread_id: Some(tid.to_owned()),
+                target_agent_address: None,
+                wake_id: None,
+                post_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+    minted[0].lease_id.clone()
+}
+
 async fn invite_and_accept_remote(
     home: &FederationEngine,
     inviter: &Actor,
@@ -638,6 +668,53 @@ async fn e2e_legacy_db_refused_without_mutation() {
     assert_eq!(solo.identity.site_uuid().get_version_num(), 8);
     assert_eq!(derive_deleted_uuid(&solo.public_key_b64()).get_version_num(), 8);
     abort_all(handles);
+}
+
+#[tokio::test]
+async fn thread_secret_upgrade_preserves_history_without_widening_old_grants() {
+    let dir = EphemeralDir::start();
+    let path = dir.db_path("old-thread-leases");
+    let pool = open_sqlite_pool(&path).await.unwrap();
+    sqlx::raw_sql(include_str!("../sql/001_chobits_v3.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO user_secrets (
+            id, site_id, owner_address, name, value_ciphertext_b64, nonce_b64, created_at, updated_at
+         ) VALUES ('key', 'home', 'alice', 'API_KEY', 'ciphertext', 'nonce', 't', 't');
+         INSERT INTO secret_leases (
+            id, site_id, secret_id, secret_name, owner_address, token_hash, max_uses, used_count,
+            expires_at_ms, home_site, thread_id, target_agent_address, wake_id, post_seq, created_at
+         ) VALUES
+            ('bound', 'home', 'key', 'API_KEY', 'alice', 'hash1', 5, 1, 9999999999999,
+             'home', 'thread', 'bot', 'wake', 2, 't'),
+            ('draft', 'home', 'key', 'API_KEY', 'alice', 'hash2', 5, 0, 9999999999999,
+             'home', 'thread', NULL, NULL, NULL, 't');
+         INSERT INTO secret_access_logs (
+            id, site_id, secret_id, lease_id, accessed_at, source_ip, worker_id,
+            harness, agent_address, turn_id, attempt_id
+         ) VALUES ('log', 'home', 'key', 'bound', 't', '127.0.0.1', 'w', 'codex', 'bot', 'turn', 'attempt');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    for _ in 0..2 {
+        let db = FedDb::open(&path).await.unwrap();
+        let revoked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM secret_leases WHERE revoked = 1 AND granted_at IS NULL",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(revoked, 2);
+        let preserved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM secret_access_logs a JOIN user_secrets s ON a.secret_id = s.id
+             WHERE a.lease_id = 'bound' AND a.agent_address = 'bot' AND a.outcome = 'granted'
+               AND a.thread_id = 'thread' AND s.value_ciphertext_b64 = 'ciphertext'",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(preserved, 1);
+        db.pool().close().await;
+    }
 }
 
 // ============================================================================
@@ -1097,8 +1174,8 @@ async fn e2e_same_thread_id_at_two_homes_disjoint_state() {
 #[tokio::test]
 async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_reconnect() {
     let dir = EphemeralDir::start();
-    let (home, _uh, _ph, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
-    let (exec, _ue, pe, he) = spawn_federation_site_split("exec", &dir, 2, None, |_| {}).await;
+    let (home, home_url, home_peer, hh) = spawn_federation_site_split("home", &dir, 1, None, |_| {}).await;
+    let (exec, exec_url, pe, he) = spawn_federation_site_split("exec", &dir, 2, None, |_| {}).await;
     poll_idle_worker(&exec, "codex").await;
     pair_spiffe_sites(&home, &exec, &pe).await;
 
@@ -1210,13 +1287,17 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
     .unwrap();
     exec.sync_remote_thread(&tref).await.unwrap();
 
+    // Even an explicit mention of an agent at another site cannot export a local grant.
+    let home_lease = mint_api_key(&home, &alice, &tid, "home-test-value").await;
+
     // Commit post #2 on home mentioning the remote agent, without pushing revision first.
     let p2 = home
         .submit_studio_post(
             &alice,
             &tid,
             SubmitPostReq {
-                text: Some(format!("@{} please answer", agent_addr.as_canonical())),
+                text: Some(format!("@{} please answer about 🔒$API_KEY", agent_addr.as_canonical())),
+                secret_lease_ids: vec![home_lease.clone()],
                 ..Default::default()
             },
             None,
@@ -1321,6 +1402,121 @@ async fn e2e_wake_before_revision_duplicate_dropped_ack_and_stale_snapshot_recon
         .await
         .unwrap()
         .unwrap();
+    assert!(!claimed.secret_leases.contains_key("API_KEY"));
+    let wire = serde_json::to_string(&claimed).unwrap();
+    assert!(!wire.contains("home-test-value") && !wire.contains(&home_lease));
+    let http = reqwest::Client::new();
+    let redeem = |name: &str| {
+        http.get(format!("{exec_url}/fed/v1/agent/secrets/{name}"))
+            .bearer_auth(&claimed.agent_token)
+    };
+    assert_eq!(redeem("API_KEY@home").send().await.unwrap().status(), 403);
+
+    // Only explicit owner consent enables use through the pinned mTLS peer.
+    let allow_sites = |sites: &[&str], expected: &[&str]| {
+        http.put(format!("{home_url}/fed/v1/me/secret-leases/{home_lease}/sites"))
+            .header("x-auth-issuer", "iss")
+            .header("x-auth-subject", "alice")
+            .json(&json!({"allowedSites": sites, "expectedAllowedSites": expected}))
+    };
+    assert_eq!(allow_sites(&["other"], &[]).send().await.unwrap().status(), 403);
+    assert_eq!(allow_sites(&["exec"], &[]).send().await.unwrap().status(), 204);
+    assert_eq!(allow_sites(&[], &[]).send().await.unwrap().status(), 409);
+    let operation_id = new_uuid_v4();
+    let signed = exec.identity.sign_thread_op(ThreadOpPayload {
+        version: PROTOCOL_VERSION,
+        operation_id,
+        origin_site: "exec".into(),
+        destination_site: "home".into(),
+        thread: tref.clone(),
+        actor: Some(agent_addr.clone()),
+        membership_id: Some(Uuid::parse_str(&agent_mid).unwrap()),
+        kind: "secret_redeem".into(),
+        issued_at: Utc::now(),
+        body: json!({
+            "name": "API_KEY",
+            "wake_id": wake_id,
+            "turn_id": claimed.turn_id,
+            "attempt_id": claimed.attempt_id,
+            "expires": claimed.lease_expires_at,
+            "harness": "codex",
+            "worker_id": "w-exec",
+        }),
+    }).unwrap();
+    let header_only = http
+        .post(format!("{home_url}/fed/v1/peer/threads/secret"))
+        .header("x-chobits-peer-site", "exec")
+        .json(&signed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(header_only.status(), 403);
+    let mtls = spiffe_client_for(&exec, "home").await;
+    let peer_request = || mtls.post(format!("{home_peer}/fed/v1/peer/threads/secret")).json(&signed);
+    let first = peer_request().send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(first.text().await.unwrap(), "home-test-value");
+    assert_eq!(peer_request().send().await.unwrap().status(), 403);
+    let receipt: String = sqlx::query_scalar("SELECT receipt_json FROM peer_operations WHERE operation_id=$1")
+        .bind(operation_id.to_string())
+        .fetch_one(home.db.pool())
+        .await
+        .unwrap();
+    assert!(!receipt.contains("home-test-value"));
+    assert_eq!(redeem("API_KEY").send().await.unwrap().status(), 403);
+    let permitted = redeem("API_KEY@home").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(permitted.text().await.unwrap(), "home-test-value");
+    assert_eq!(allow_sites(&[], &["exec"]).send().await.unwrap().status(), 204);
+    assert_eq!(redeem("API_KEY@home").send().await.unwrap().status(), 403);
+
+    let audit: (i64, i64) = sqlx::query_as(
+        "SELECT SUM(outcome='granted'), SUM(outcome='denied') FROM secret_access_logs
+         WHERE site_id='home' AND executing_site='exec' AND thread_id=$1 AND agent_address=$2
+           AND requester_address=$3 AND attempt_id=$4 AND secret_name='API_KEY'",
+    )
+    .bind(&tid)
+    .bind(agent_addr.as_canonical())
+    .bind(alice.address.as_canonical())
+    .bind(claimed.attempt_id.to_string())
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit, (2, 2), "only live signed redemptions reach the grant");
+
+    // A human at the executing site can grant their own credential in this same thread.
+    // The home commits the post. Only the executing site gets the grant.
+    let (_, local_id) = invite_and_accept_remote(&home, &alice, &tid, &exec, &exec_admin, "talk").await;
+    exec.sync_remote_thread(&tref).await.unwrap();
+    let exec_lease = mint_api_key(&exec, &exec_admin, &local_id, "exec-test-value").await;
+    let grant = exec
+        .submit_studio_post(
+            &exec_admin,
+            &local_id,
+            SubmitPostReq {
+                body: Some("Use 🔒$API_KEY here".into()),
+                secret_lease_ids: vec![exec_lease.clone()],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(grant["status"].as_str(), Some("committed" | "pending")));
+    wait_until(Duration::from_secs(5), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM secret_leases WHERE id = $1 AND granted_at IS NOT NULL AND post_seq = 3",
+        )
+        .bind(&exec_lease)
+        .fetch_one(exec.db.pool())
+        .await
+        .unwrap() == 1
+    }).await;
+    exec.sync_remote_thread(&tref).await.unwrap();
+    let local = redeem("API_KEY").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(local.text().await.unwrap(), "exec-test-value");
+    let home_detail = home.get_studio_thread_detail(&alice, &tid, true).await.unwrap().to_string();
+    assert!(!home_detail.contains("exec-test-value") && !home_detail.contains(&exec_lease));
+
     let _ = exec
         .process_checkpoint(
             claimed.attempt_id,
@@ -3884,50 +4080,6 @@ async fn e2e_r07_r15_cross_home_thread_id_isolation_and_home_derived_hop_depth()
     .await
     .unwrap();
     assert_eq!(paused_count, 1, "home must ignore spoofed peer hop_depth=0 and pause at hop limit");
-
-    // R07: Secret lease binding rejects missing recipient binding on submit_studio_post.
-    let secret = site_a
-        .create_user_secret(
-            &alice,
-            chobits::federation::secrets::CreateUserSecretReq {
-                name: "API_KEY".into(),
-                description: "r07 test".into(),
-                value: "super-secret-value".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let minted = site_a
-        .mint_secret_leases(
-            &alice,
-            chobits::federation::secrets::MintSecretLeasesReq {
-                secret_ids: vec![secret.id.clone()],
-                ttl: "1h".into(),
-                max_uses: 5,
-                thread_id: Some(home_tid.clone()),
-                target_agent_address: None,
-                wake_id: None,
-                post_seq: None,
-            },
-        )
-        .await
-        .unwrap();
-    let lease_ids: Vec<String> = minted.iter().map(|v| v.lease_id.clone()).collect();
-    assert!(!lease_ids.is_empty());
-    let bind_res = site_a
-        .submit_studio_post(
-            &alice,
-            &home_tid,
-            SubmitPostReq {
-                body: Some("no agent mentioned with secret lease".into()),
-                secret_lease_ids: lease_ids,
-                ..Default::default()
-            },
-            None,
-            0,
-        )
-        .await;
-    assert!(bind_res.is_err(), "binding secret lease without explicit recipient must fail");
 
     abort_all(ha);
     abort_all(hb);

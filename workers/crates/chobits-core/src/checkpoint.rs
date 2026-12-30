@@ -16,7 +16,35 @@ use std::time::{Duration, Instant};
 
 pub type AbortCallback = Arc<dyn Fn() + Send + Sync>;
 pub type FatalCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type SteerSecretSink = Arc<dyn Fn(&[(String, String)]) + Send + Sync>;
+/// Per-attempt best-effort protection for text leaving the worker. Values are
+/// registered before the bridge hands them to a harness and wiped on drop.
+#[derive(Clone, Default)]
+pub struct SecretRedactor(Arc<Mutex<Vec<zeroize::Zeroizing<String>>>>);
+
+impl std::fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretRedactor")
+    }
+}
+
+impl SecretRedactor {
+    pub(crate) fn register(&self, value: &str) {
+        let mut values = lock_unpoisoned(&self.0);
+        if !value.is_empty() && !values.iter().any(|v| v.as_str() == value) {
+            values.push(zeroize::Zeroizing::new(value.to_owned()));
+            values.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+
+    pub(crate) fn scrub(&self, mut text: String) -> String {
+        for value in lock_unpoisoned(&self.0).iter() {
+            if text.contains(value.as_str()) {
+                text = text.replace(value.as_str(), "[REDACTED]");
+            }
+        }
+        text
+    }
+}
 
 /// Retry timing configuration for `AttemptCheckpointer`.
 #[derive(Debug, Clone)]
@@ -199,7 +227,7 @@ pub struct AttemptCheckpointer {
     http_inflight_mu: Mutex<()>,
     controls: ControlQueue,
     wake: WakeSignal,
-    steer_secret_sink: Mutex<Option<SteerSecretSink>>,
+    pub(crate) redactor: SecretRedactor,
 }
 
 impl AttemptCheckpointer {
@@ -252,7 +280,7 @@ impl AttemptCheckpointer {
             http_inflight_mu: Mutex::new(()),
             controls: ControlQueue::new(),
             wake: WakeSignal::new(),
-            steer_secret_sink: Mutex::new(None),
+            redactor: SecretRedactor::default(),
         }
     }
 
@@ -286,10 +314,6 @@ impl AttemptCheckpointer {
 
     pub fn set_abort_handler(&self, cb: Option<AbortCallback>) {
         lock_unpoisoned(&self.state_mu).abort_handler = cb;
-    }
-
-    pub fn set_steer_secret_sink(&self, sink: Option<SteerSecretSink>) {
-        *lock_unpoisoned(&self.steer_secret_sink) = sink;
     }
 
     /// Return the underlying [`WorkerApi`] transport handle.
@@ -370,7 +394,7 @@ impl AttemptCheckpointer {
 
     pub fn emit_frames(&self, lines: &[String]) {
         for raw_line in lines {
-            let line = truncate_valid_utf8(raw_line, MAX_FRAME_LINE_BYTES);
+            let line = truncate_valid_utf8(&self.redactor.scrub(raw_line.clone()), MAX_FRAME_LINE_BYTES);
             let line_bytes = line.len();
             let mut st = lock_unpoisoned(&self.state_mu);
             while !matches!(st.phase, Phase::Committing | Phase::Terminated)
@@ -396,7 +420,9 @@ impl AttemptCheckpointer {
         }
     }
 
-    pub fn emit_status_event(&self, event: WorkerStatusEvent) {
+    pub fn emit_status_event(&self, mut event: WorkerStatusEvent) {
+        event.label = self.redactor.scrub(event.label);
+        event.detail = self.redactor.scrub(event.detail);
         let label = event.label.trim();
         if label.is_empty() {
             return;
@@ -714,8 +740,8 @@ impl AttemptCheckpointer {
         summary: &str,
         retry_timeout: Option<Duration>,
     ) -> Result<Option<CheckpointResponse>, WorkerError> {
-        let mut final_text = final_text.to_owned();
-        let mut summary = summary.to_owned();
+        let mut final_text = self.redactor.scrub(final_text.to_owned());
+        let mut summary = self.redactor.scrub(summary.to_owned());
 
         let (was_running, has_sealed) = {
             let mut st = lock_unpoisoned(&self.state_mu);
@@ -1056,16 +1082,11 @@ impl AttemptCheckpointer {
         for s in steers {
             if s.steer_seq > st.max_enqueued_steer_seq {
                 st.max_enqueued_steer_seq = s.steer_seq;
-                let leases = crate::prompt::extract_secret_lease_tokens(&s.instruction);
-                if !leases.is_empty() {
-                    let sink = lock_unpoisoned(&self.steer_secret_sink).clone();
-                    if let Some(cb) = sink {
-                        cb(&leases);
-                    }
-                }
                 let rewritten = if let Some(ref snap) = s.input_snapshot {
                     let mut steer_claimed = self.claimed_turn.clone();
                     steer_claimed.input_snapshot = snap.clone();
+                    // Claim-time discovery can be stale. A steer carries no new grant snapshot.
+                    steer_claimed.secret_leases.clear();
                     let cur_sid = st.pending_session_id.as_deref().unwrap_or(&st.session_id);
                     if !cur_sid.trim().is_empty() {
                         steer_claimed.harness_binding.session_id = cur_sid.to_owned();
@@ -1838,6 +1859,26 @@ mod tests {
         cp.checkpoint_loop_tick().unwrap();
         t.join().unwrap();
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn redeemed_secrets_are_scrubbed_before_sealing_checkpoints() {
+        let api = MockApi::new();
+        let cp = AttemptCheckpointer::new(
+            WorkerConfig::test_default("codex", "http://127.0.0.1:8787"),
+            api.clone(), make_claimed("att-secret", ""), "workspace-write".into(),
+            false, true, None, None, fast_opts(),
+        );
+        assert!(cp.enter_running().unwrap());
+        let value = "example-sensitive-value";
+        cp.redactor.register(value);
+        cp.emit_frames(&[format!("tool printed {value}")]);
+        cp.emit_status_event(make_status_event(None, "tool", "done", value, value, None, None));
+        cp.commit_terminal(TurnState::Completed, cp.current_binding(""), value, value, None).unwrap();
+        let wire = serde_json::to_string(&api.parsed_json()).unwrap();
+        assert!(!wire.contains(value));
+        assert!(wire.matches("[REDACTED]").count() >= 4);
+        assert!(!format!("{:?}", cp.redactor).contains(value));
     }
 
     #[test]

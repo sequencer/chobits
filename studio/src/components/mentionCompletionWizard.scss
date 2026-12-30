@@ -171,7 +171,14 @@
   &.is-checked { background: var(--cds-interactive); border-color: var(--cds-interactive); }
 }
 
-.cb-slash-lease-form { display: flex; flex-direction: column; gap: $spacing-04; padding-block-start: $spacing-03; }
+.cb-slash-lease-form { display: flex; flex-direction: column; gap: $spacing-04; padding-block-start: $spacing-03; max-block-size: 58dvh; overflow-y: auto; }
+.cb-slash-grant-warning {
+  @include type.type-style('body-compact-01');
+  margin: 0 $spacing-04;
+  padding-inline-start: $spacing-03;
+  border-inline-start: $spacing-02 solid var(--cds-support-warning);
+  color: var(--cds-text-primary);
+}
 .cb-slash-field { display: flex; flex-direction: column; gap: $spacing-02; padding-inline: $spacing-04; }
 .cb-slash-field-label { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
 .cb-slash-field-hint { @include type.type-style('helper-text-01'); color: var(--cds-text-helper); }

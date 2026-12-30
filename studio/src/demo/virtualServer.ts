@@ -874,6 +874,18 @@ export class DemoVirtualServer {
     if (method === 'POST' && sub.length === 0) return this.handleCreateThread(body);
     const thread = this.findThread(sub[0]);
     if (!thread) return err(404, 'Thread not found');
+    if (sub[1] === 'secret-grants' && method === 'GET') {
+      if (thread.status !== 'open') return ok([]);
+      return ok((this.state.secrets ?? []).flatMap(({ id, ownerAddress }) =>
+        (this.state.secretLeasesBySecret?.[id] ?? []).filter((lease) =>
+          lease.threadId === thread.id && lease.status === 'active' && Date.parse(lease.expiresAt) > Date.now()
+        ).map(({ id: leaseId, secretName, maxUses, usedCount, expiresAt, postSeq }) => ({
+          ...(sameDemoIdentity(ownerAddress, this.state.viewer) ? { leaseId } : {}),
+          ownerAddress, secretName, maxUses, usedCount, expiresAt, postSeq,
+          homeSite: thread.hostSite, siteId: parseIdentityAddress(ownerAddress).site, allowedSites: [], eligibleSites: [],
+        })),
+      ));
+    }
     if (sub[1] === 'previews') return this.handleThreadPreviews(thread, method, sub.slice(2), body);
     if (sub.length === 1 && method === 'GET') return ok(thread);
     if (sub.length === 1 && method === 'PATCH') {
@@ -1380,6 +1392,7 @@ export class DemoVirtualServer {
     }
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
     if (firstPost) {
+      this.bindDemoSecretGrants(thread, firstPost.seq, body.secretLeaseIds);
       for (const m of mentions) {
         const id = this.findIdentity(m);
         if (id?.kind === 'agent') { const run = this.createRunningItem(thread, id.address, 1); firstPost.triggeredRuns.push(run.runId); thread.items.push(run); this.scheduleSimulatedAgentRun(threadId, run.runId, id.address, 1, firstPost.body); }
@@ -1437,6 +1450,7 @@ export class DemoVirtualServer {
         this.state.executionHolds.push(hold); createdHolds.push(hold);
       } else { const run = this.createRunningItem(thread, agent.address, nextSeq); newPost.triggeredRuns.push(run.runId); createdRuns.push(run); }
     }
+    this.bindDemoSecretGrants(thread, nextSeq, body.secretLeaseIds);
     thread.items.push(newPost, ...createdRuns); thread.updatedAt = createdAt;
     this.predictRuntime.observeIfHydrated(this.personaPredictKey(this.state.viewer), newPost.body);
     this.persist();
@@ -1710,10 +1724,40 @@ export class DemoVirtualServer {
     return err(404, 'Unknown cronjobs route');
   }
 
+  private bindDemoSecretGrants(thread: Thread, postSeq: number, ids: unknown) {
+    if (!Array.isArray(ids)) return;
+    for (const secret of this.state.secrets ?? []) {
+      if (!sameDemoIdentity(secret.ownerAddress, this.state.viewer)) continue;
+      const leases = this.state.secretLeasesBySecret?.[secret.id] ?? [];
+      const grant = leases.find((l) => ids.includes(l.id) && l.status === 'pending'
+        && (!l.threadId || l.threadId === thread.id) && Date.parse(l.expiresAt) > Date.now());
+      if (!grant) continue;
+      for (const old of leases) {
+        if (old.threadId === thread.id && old.status === 'active') {
+          old.revoked = true;
+          old.status = 'revoked';
+        }
+      }
+      Object.assign(grant, { status: 'active', grantedAt: nowIso(), threadId: thread.id, homeSite: thread.hostSite, postSeq });
+      secret.activeLeaseCount = leases.filter((l) => l.status === 'active').length;
+      this.emitSse('secret_updated', secret);
+    }
+  }
+
   private handleDemoSecretsRoute(method: string, sub: string[], body: Record<string, unknown>): VirtualHttpResponse {
     const viewer = this.state.viewer, secrets = this.state.secrets ?? (this.state.secrets = []);
     const leasesBySecret = this.state.secretLeasesBySecret ?? (this.state.secretLeasesBySecret = {});
     const accessesBySecret = this.state.secretAccessesBySecret ?? (this.state.secretAccessesBySecret = {});
+    for (const secret of secrets) {
+      const grants = leasesBySecret[secret.id] ?? [];
+      for (const grant of grants) {
+        if (grant.revoked) grant.status = 'revoked';
+        else if (grant.usedCount >= grant.maxUses) grant.status = 'exhausted';
+        else if (Date.parse(grant.expiresAt) <= Date.now()) grant.status = 'expired';
+        else grant.status = grant.grantedAt ? 'active' : 'pending';
+      }
+      secret.activeLeaseCount = grants.filter((g) => g.status === 'active').length;
+    }
     if (sub[0] === 'secret-leases' && sub[1] && sub[2] === 'revoke' && method === 'POST') {
       for (const sec of secrets) {
         if (!sameDemoIdentity(sec.ownerAddress, viewer)) continue;
@@ -1741,7 +1785,7 @@ export class DemoVirtualServer {
       const now = nowIso(), expiresAt = new Date(Date.now() + ttlMs).toISOString(), minted = [];
       for (const sid of secretIds) {
         const sec = secrets.find((s) => s.id === sid && sameDemoIdentity(s.ownerAddress, viewer)); if (!sec) return err(404, `Secret '${sid}' not found`);
-        const leaseId = `lease-${randomHex(8)}`, lease: SecretLease = { id: leaseId, secretId: sec.id, secretName: sec.name, ttlSpec: ttl, maxUses, usedCount: 0, expiresAt, revoked: false, status: 'active', createdAt: now };
+        const leaseId = `lease-${randomHex(8)}`, lease: SecretLease = { id: leaseId, secretId: sec.id, secretName: sec.name, ttlSpec: ttl, maxUses, usedCount: 0, expiresAt, revoked: false, status: 'pending', createdAt: now, threadId: typeof body.threadId === 'string' ? body.threadId : null };
         const list = leasesBySecret[sec.id] ?? (leasesBySecret[sec.id] = []);
         list.unshift(lease); sec.totalLeaseCount = list.length; sec.activeLeaseCount = list.filter((l) => l.status === 'active').length;
         this.emitSse('secret_updated', sec);
@@ -1753,13 +1797,20 @@ export class DemoVirtualServer {
     if (!sec) return err(404, 'Secret not found');
     if (method === 'GET' && sub[2] === 'accesses') return ok({ secretId: sec.id, leases: leasesBySecret[sec.id] ?? [], accesses: accessesBySecret[sec.id] ?? [] });
     if (method === 'PATCH' && sub.length === 2) {
-      if (typeof body.name === 'string') { const nextName = body.name.trim(); if (!SECRET_NAME_RE.test(nextName)) return err(400, 'Invalid secret name'); sec.name = nextName; }
+      if (typeof body.name === 'string') {
+        const nextName = body.name.trim();
+        if (!SECRET_NAME_RE.test(nextName)) return err(400, 'Invalid secret name');
+        if (sec.name !== nextName) {
+          for (const grant of leasesBySecret[sec.id] ?? []) if (!grant.grantedAt) grant.revoked = true;
+          sec.name = nextName;
+        }
+      }
       if (typeof body.description === 'string') sec.description = body.description.trim();
       if (typeof body.value === 'string' && body.value.trim()) sec.needsUpdate = false;
       sec.updatedAt = nowIso(); this.emitSse('secret_updated', sec); return ok(sec);
     }
     if (method === 'DELETE' && sub.length === 2) {
-      this.state.secrets = secrets.filter((s) => s.id !== sec.id); delete leasesBySecret[sec.id]; delete accessesBySecret[sec.id];
+      this.state.secrets = secrets.filter((s) => s.id !== sec.id); delete leasesBySecret[sec.id];
       this.emitSse('secret_deleted', { id: sec.id, ownerAddress: sec.ownerAddress }); return ok({ id: sec.id, deleted: true });
     }
     return err(404, 'Unknown secrets route');

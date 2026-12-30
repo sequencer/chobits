@@ -1025,7 +1025,6 @@ struct TurnCleanup<'a> {
 impl Drop for TurnCleanup<'_> {
     fn drop(&mut self) {
         self.ctx.set_abort_handler(None);
-        self.ctx.set_steer_secret_sink(None);
         self.adapter.unregister_abort(self.abort_tok);
         if try_wait_proc_slot(&self.proc_slot).is_none() {
             terminate_proc_slot(&self.proc_slot);
@@ -1655,7 +1654,6 @@ impl PtyTurnCleanup<'_> {
 impl Drop for PtyTurnCleanup<'_> {
     fn drop(&mut self) {
         self.ctx.set_abort_handler(None);
-        self.ctx.set_steer_secret_sink(None);
         self.adapter.unregister_abort(self.abort_tok);
         if let Some(w) = self.warm.take() {
             w.close();
@@ -2133,7 +2131,6 @@ impl HarnessAdapter for AgyWorkerAdapter {
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
         let agent_turn_guard =
             agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
-        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -2718,7 +2715,6 @@ impl AgyWorkerAdapter {
         let agent_turn_guard = warm
             .agent_session
             .activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
-        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         cleanup._agent_turn_guard = Some(agent_turn_guard);
 
         if aborted.load(Ordering::Acquire) {
@@ -3533,7 +3529,6 @@ impl AgyWorkerAdapter {
         let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
         let agent_turn_guard =
             agent_session.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
-        ctx.set_steer_secret_sink(Some(agent_turn_guard.secret_sink()));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,

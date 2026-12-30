@@ -62,6 +62,7 @@ async function mount(initialThread = thread, invitations: ThreadInvitation[] = [
   document.body.appendChild(container);
   root = createRoot(container);
   vi.spyOn(api, 'openStudioEventStream').mockReturnValue(() => {});
+  if (!vi.isMockFunction(api.fetchThreadSecretGrants)) vi.spyOn(api, 'fetchThreadSecretGrants').mockResolvedValue([]);
   await act(async () => {
     root.render(
       <I18nProvider>
@@ -79,6 +80,38 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.restoreAllMocks();
+});
+
+it('shows thread grants and requires confirmation before trusting a remote execution site', async () => {
+  const grant = {
+    ownerAddress: viewer, siteId: 'laptop', homeSite: 'laptop', leaseId: 'g1', secretName: 'REPO_TOKEN',
+    postSeq: 17, maxUses: 5, usedCount: 2, expiresAt: '2099-01-01T00:00:00Z', allowedSites: [] as string[], eligibleSites: ['other'],
+  };
+  const peerGrant = { ...grant, leaseId: undefined, eligibleSites: undefined, ownerAddress: 'bob@laptop', secretName: 'OTHER_TOKEN' };
+  let revoked = false;
+  vi.spyOn(api, 'fetchThreadSecretGrants').mockImplementation(async () => revoked ? [peerGrant] : [grant, peerGrant]);
+  const sites = vi.spyOn(api, 'apiSetSecretGrantSites').mockImplementation(async (_, allowed) => { grant.allowedSites = allowed; });
+  const revoke = vi.spyOn(api, 'apiRevokeSecretLease').mockImplementation(async (id) => {
+    revoked = true;
+    return { ...grant, id, secretId: 'secret', ttlSpec: '1h', revoked: true, status: 'revoked', createdAt: '2026-01-01T00:00:00Z' };
+  });
+  vi.spyOn(api, 'fetchUserSecrets').mockResolvedValue([]);
+  await mount();
+  expect(container.textContent).toContain('Granted by alice@laptop · #17');
+  expect(container.textContent).toContain('2/5 reads');
+  expect(container.querySelectorAll('[aria-label^="Revoke thread access"]')).toHaveLength(1);
+  await click('Trust other');
+  expect(container.textContent).toContain('Revoking access cannot recall copies');
+  expect(sites).not.toHaveBeenCalled();
+  await click('Allow access');
+  expect(sites).toHaveBeenCalledWith('g1', ['other'], []);
+  expect(container.textContent).toContain('erza secret REPO_TOKEN@laptop');
+  await click('Remove other');
+  expect(sites).toHaveBeenLastCalledWith('g1', [], ['other']);
+  await click('Revoke');
+  expect(revoke).toHaveBeenCalledWith('g1');
+  expect(container.textContent).not.toContain('REPO_TOKEN');
+  expect(container.textContent).toContain('OTHER_TOKEN');
 });
 
 it('shows every member and live status, and keeps unsubscribing separate from leaving', async () => {

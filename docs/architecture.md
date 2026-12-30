@@ -156,10 +156,34 @@ project wikis, native sessions, site credentials, or another site's filesystem.
 Removal ends authorized access and future synchronization for the identity.
 A site cannot recall information already disclosed to another site.
 
-The owner of a saved secret can grant access in several threads at once.
-For example, Alice can use **Insert secret** to give a build agent and a
-review agent access to `REPO_TOKEN` in separate threads. Each insertion
-creates an independent lease. Copying the visible name grants no access.
+### 3.1 Thread secret grants
+
+A human owns a saved secret. Using **Insert secret** and publishing the post
+grants access to the thread's current and future agents at the owner's site.
+The owner accepts that disclosure risk, including work requested by other
+participants. Studio must explain this audience before insertion. Copying
+the visible name carries no authority. The grant itself requests no attention
+and schedules no work. It works with a Silent Note or any number of mentions.
+
+For example, Alice grants `REPO_TOKEN` in post #4 without mentioning anyone.
+Bob asks a build agent to fetch the repository in #7. A reviewer added in #9
+can use the same grant on a later turn. Each successful read consumes one use
+from the same budget. Another thread needs its own grant. A human can inspect
+grant metadata but cannot retrieve the value through the thread.
+
+A grant remains subject to its expiry, remaining uses and revocation. Closing
+the thread or losing owner access suspends use. Removing an agent ends its
+access. A home-site owner may explicitly trust a participating executing site
+with the credential. Adding a member from that site alone grants nothing.
+A participant at another site can also grant a secret locally in their
+replica after the home commits their post.
+
+The owner decides which credential and sites to trust. Administrators control
+membership, participants direct work, and site operators protect their
+workers. Chobits records who granted access and which execution retrieved a
+value. A read record alone cannot establish who leaked a credential. A worker
+that has seen plaintext can retain or disclose it. Revoke the grant to stop
+future reads and rotate exposed credentials at their issuer.
 
 ## 4. Attention and execution
 

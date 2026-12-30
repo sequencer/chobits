@@ -1,6 +1,6 @@
 import type { NewThreadDraft, Thread, ThreadPostItem } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
-import { discardDraftSecretLeases } from '../../lib/secretLeaseTokens';
+import { discardDraftSecretLeases, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canTalkInProjectHelper, canViewProjectHelper } from '../studioPermissions';
@@ -94,14 +94,17 @@ export function createThreadActions({
         return { threadId: id };
       }
       const idemKey = api.createIdempotencyKey();
+      const payload = buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent, attachments: input.attachments }, cur.identities);
+      const restoreGrants = submitDraftSecretLeases(null, payload.secretLeaseIds);
       try {
         const res = await api.apiCreateThread({
-          ...buildCreateThreadWirePayloadHelper({ title, prompt: body, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent, attachments: input.attachments }, cur.identities),
+          ...payload,
           baseRef: input.baseRef, emptyWorkspace: input.emptyWorkspace,
           idempotencyKey: idemKey,
         });
         const srv = res?.thread;
         if (!srv) {
+          restoreGrants?.();
           return { error: tStore(currentLoc, 'actionErrorFallback') };
         }
         setThreads((p) => [srv, ...p.filter((t) => t.id !== srv.id)]);
@@ -120,6 +123,7 @@ export function createThreadActions({
         if (input.spawnAgent) void refreshBootstrapFromBackend();
         return { threadId: srv.id };
       } catch (err) {
+        restoreGrants?.();
         return { error: formatActionError(err) };
       }
     },

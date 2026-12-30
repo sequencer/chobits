@@ -65,7 +65,7 @@ it.each([
   expect(el.placeholder).toContain('@ 提及成员');
   expect(el.placeholder).toContain('/ 使用命令');
   if (stage === 'secrets') {
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="/ 插入密钥租约"]')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="/ 插入密钥"]')!.click());
   } else {
     await input(trigger);
   }

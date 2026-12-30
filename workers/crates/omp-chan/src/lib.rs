@@ -1849,7 +1849,6 @@ impl Drop for ExecuteTurnGuard<'_> {
     fn drop(&mut self) {
         self.adapter.unregister_abort(&self.abort_key);
         self.ctx.set_abort_handler(None);
-        self.ctx.set_steer_secret_sink(None);
         if let Some(child) = self.child_opt.take() {
             child.set_frame_callback(None);
             let clean_completed = self.outcome == TurnState::Completed
@@ -1891,7 +1890,6 @@ struct ExecuteBtwGuard<'a> {
 impl ExecuteBtwGuard<'_> {
     fn replace_child(&mut self, new_child: Option<OmpRpcProcess>) {
         self.agent_turn_guard = None;
-        self.ctx.set_steer_secret_sink(None);
         let old = {
             let mut slot = lock_unpoisoned(&self.child_ref);
             std::mem::replace(&mut *slot, new_child.clone())
@@ -1903,7 +1901,6 @@ impl ExecuteBtwGuard<'_> {
         if let Some(new_c) = new_child {
             if let Some(s) = new_c.agent_session() {
                 let guard = s.activate_turn(ActiveAgentTurn::from_turn_context(self.ctx, true));
-                self.ctx.set_steer_secret_sink(Some(guard.secret_sink()));
                 self.agent_turn_guard = Some(guard);
             }
             let ctx_for_frame = self.ctx.clone();
@@ -1918,7 +1915,6 @@ impl Drop for ExecuteBtwGuard<'_> {
     fn drop(&mut self) {
         self.adapter.unregister_abort(&self.abort_key);
         self.ctx.set_abort_handler(None);
-        self.ctx.set_steer_secret_sink(None);
         self.agent_turn_guard = None;
         self.replace_child(None);
         for tmp_file in self.temp_session_files.drain(..) {
@@ -2138,9 +2134,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
 
         guard.child_opt = Some(child.clone());
         guard._agent_turn_guard = child.agent_session().map(|s| {
-            let turn_guard = s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
-            ctx.set_steer_secret_sink(Some(turn_guard.secret_sink()));
-            turn_guard
+            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false))
         });
 
         let child_for_abort = child.clone();

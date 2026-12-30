@@ -27,10 +27,25 @@ export const clearMintedSecretLeases = (): void => pending.clear();
 registerSessionCleanup(clearMintedSecretLeases);
 export const formatSecretMagicPlaceholder = (secretName: string): string => `${SECRET_MAGIC_PREFIX}${secretName}`;
 
-/** Take the draft's leases once, ignoring deleted placeholders and Markdown code. */
+/** Detach a submitted draft. A retry must not resurrect grants after logout,
+ * discard, or insertion into a newer draft while the request is in flight. */
+export function submitDraftSecretLeases(threadId: string | null, ids: readonly string[] = []) {
+  const previous = pending.get(threadId);
+  if (!previous || !ids.length) {
+    pending.delete(threadId);
+    return undefined;
+  }
+  const next = new Map<string, string>();
+  pending.set(threadId, next);
+  return () => {
+    if (pending.get(threadId) !== next || next.size) return;
+    for (const [name, id] of previous) if (ids.includes(id)) next.set(name, id);
+  };
+}
+
+/** Read only the grants referenced outside Markdown code in this draft. */
 export function collectSecretLeaseIdsForText(threadId: string | null, text: string): string[] {
   const byName = pending.get(threadId);
-  pending.delete(threadId);
   if (!byName || !text.includes(SECRET_MAGIC_PREFIX)) return [];
   const codeRanges = findMarkdownCodeRanges(text);
   const prefixLen = SECRET_MAGIC_PREFIX.length;

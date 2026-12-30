@@ -41,6 +41,11 @@
 .cb-wb-card { @include col($spacing-03); padding: $spacing-04; border: 1px solid var(--cds-border-subtle-01); background: var(--cds-layer-01); min-width: 0; flex-shrink: 0; }
 .cb-wb-card-head, .cb-wb-row-between { @include row($spacing-03); justify-content: space-between; min-width: 0; }
 .cb-wb-card-title { @include irow($spacing-02); @include type.type-style('heading-compact-01'); color: var(--cds-text-primary); min-width: 0; }
+.cb-thread-secret {
+  @include col($spacing-02);
+  overflow-wrap: anywhere;
+  button { max-inline-size: 100%; white-space: normal; }
+}
 .cb-wb-card-title-truncate { @include ellipsis; min-width: 0; }
 .cb-wb-card-sub { @include type.type-style('code-01'); color: var(--cds-text-helper); @include ellipsis; min-width: 0; }
 

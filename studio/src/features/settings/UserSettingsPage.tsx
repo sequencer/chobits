@@ -1,5 +1,5 @@
 import { matchesThreadIdentity } from '../../types/models';
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
 import {
   Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
   StructuredListBody, StructuredListCell, StructuredListHead,
@@ -49,12 +49,17 @@ const POLICY_LABEL_KEY: Record<string, ShellKey> = {
   always_ask: 'settingsResPolicyAlwaysAsk',
 };
 
-const LEASE_STATUS_META: Record<string, { type: 'green' | 'purple' | 'red' | 'cool-gray'; key: ShellKey }> = {
-  active: { type: 'green', key: 'settingsSecretsLeaseStatusActive' },
-  exhausted: { type: 'purple', key: 'settingsSecretsLeaseStatusExhausted' },
-  revoked: { type: 'red', key: 'settingsSecretsLeaseStatusRevoked' },
-  expired: { type: 'cool-gray', key: 'settingsSecretsLeaseStatusExpired' },
-};
+const LEASE_STATUS_META = {
+  pending: { kind: 'pending', key: 'settingsSecretsLeaseStatusPending' },
+  active: { kind: 'succeeded', key: 'settingsSecretsLeaseStatusActive' },
+  exhausted: { kind: 'incomplete', key: 'settingsSecretsLeaseStatusExhausted' },
+  revoked: { kind: 'failed', key: 'settingsSecretsLeaseStatusRevoked' },
+  expired: { kind: 'not-started', key: 'settingsSecretsLeaseStatusExpired' },
+} as const;
+
+function grantLocation({ homeSite, threadId, postSeq }: Pick<SecretLease, 'homeSite' | 'threadId' | 'postSeq'>) {
+  return threadId ? `${homeSite ? `${homeSite}/` : ''}${threadId}${postSeq ? ` #${postSeq}` : ''}` : '—';
+}
 
 function sameAddr(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
@@ -120,11 +125,11 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const t = useSliceT(SHELL_MESSAGES);
   const tp = useSliceT(PANEL_MESSAGES);
   const {
-    centerView, settingsSection, theme, viewer, isSiteAdmin, sites, identities, workerResources,
+    centerView, settingsSection, backendConnected, theme, viewer, isSiteAdmin, sites, identities, workerResources,
     resourceShares, approvalHistory, secrets, getIdentity, threads,
   } = useStudioSelector(
     (s) => ({
-      centerView: s.centerView, settingsSection: s.settingsSection, theme: s.theme, viewer: s.viewer,
+      centerView: s.centerView, settingsSection: s.settingsSection, backendConnected: s.backendConnected, theme: s.theme, viewer: s.viewer,
       isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities, workerResources: s.workerResources,
       resourceShares: s.resourceShares, approvalHistory: s.approvalHistory, secrets: s.secrets,
       getIdentity: s.getIdentity, threads: s.threads,
@@ -134,7 +139,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const {
     setTheme, openDashboard, openUserSettings, openThread,
     archiveAgent, unarchiveAgent, deleteAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
-    fetchUserSecretAccesses, revokeSecretLease,
+    fetchUserSecretAccesses, revokeSecretLease, refreshUserSecrets,
   } = useStudioActions();
 
   const [agentFilter, setAgentFilter] = useState('');
@@ -176,6 +181,11 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     expandedSecretIdsRef.current = expandedSecretIds;
   }, [expandedSecretIds]);
   const prevSecretStampsRef = useRef<Map<string, string>>(new Map());
+  // Publication, remote settlement and expiry can change counts without a credential update.
+  const refreshGrantCounts = useEffectEvent(refreshUserSecrets);
+  useEffect(() => {
+    if (backendConnected && centerView === 'settings' && settingsSection === 'secrets') refreshGrantCounts();
+  }, [backendConnected, centerView, settingsSection, viewer]);
 
   const loadSecretDetail = useCallback(async (secretId: string) => {
     const seq = (requestSeqBySecretRef.current[secretId] ?? 0) + 1;
@@ -808,6 +818,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
           onRequestSubmit={() => void handleSaveSecret()}
         >
           <div className="cb-secret-modal-stack">
+            {editingSecret && <p className="cb-text-secondary">{t('settingsSecretsEditHint')}</p>}
             {formError && <InlineNotification kind="error" lowContrast title={t('settingsTabSecrets')} subtitle={formError} onCloseButtonClick={() => setFormError(null)} />}
             <TextInput id="secret-form-name" labelText={t('settingsSecretsNameLabel')} placeholder={t('settingsSecretsNamePlaceholder')} helperText={t('settingsSecretsNameHint')} value={formName} onChange={(e) => setFormName(e.target.value)} data-modal-primary-focus />
             <TextInput id="secret-form-desc" labelText={t('settingsSecretsDescLabel')} placeholder={t('settingsSecretsDescPlaceholder')} value={formDesc} onChange={(e) => setFormDesc(e.target.value)} />
@@ -899,9 +910,9 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const expandLabel = t('settingsSecretsExpandAria', { name: sec.name });
-  const renderLeaseTag = (lease: SecretLease) => {
-    const meta = LEASE_STATUS_META[lease.status] ?? LEASE_STATUS_META.expired!;
-    return <Tag type={meta.type} size="sm">{t(meta.key)}</Tag>;
+  const renderGrantStatus = (lease: SecretLease) => {
+    const meta = LEASE_STATUS_META[lease.status] ?? LEASE_STATUS_META.expired;
+    return <IconIndicator kind={meta.kind} label={t(meta.key)} />;
   };
 
   return (
@@ -943,12 +954,13 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
               <>
                 <div className="cb-secret-audit-section">
                   <h4 className="cb-secret-audit-heading">{t('settingsSecretsLeasesTitle', { count: detail?.leases.length ?? 0 })}</h4>
+                  <p className="cb-text-secondary">{t('settingsSecretsGrantRules')}</p>
                   {detail && detail.leases.length > 0 ? (
                     <div className="cb-secret-audit-table-wrap">
-                      <Table size="sm" aria-label={t('settingsSecretsColLeases')}>
+                      <Table size="sm" aria-label={t('settingsSecretsLeasesTitle', { count: detail.leases.length })}>
                         <TableHead>
                           <TableRow>
-                            {(['settingsSecretsLeaseColStatus', 'settingsSecretsLeaseColUsage', 'settingsSecretsLeaseColTtl', 'settingsSecretsLeaseColExpires', 'settingsSecretsLeaseColCreated', 'settingsSecretsLeaseColAction'] as const).map((k) => (
+                            {(['settingsSecretsLeaseColStatus', 'settingsSecretsGrantThread', 'settingsSecretsColName', 'settingsSecretsLeaseColUsage', 'settingsSecretsLeaseColTtl', 'settingsSecretsLeaseColExpires', 'settingsSecretsLeaseColCreated', 'settingsSecretsLeaseColAction'] as const).map((k) => (
                               <TableHeader key={k}>{t(k)}</TableHeader>
                             ))}
                           </TableRow>
@@ -956,13 +968,15 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
                         <TableBody>
                           {detail.leases.map((lease) => (
                             <TableRow key={lease.id}>
-                              <TableCell>{renderLeaseTag(lease)}</TableCell>
+                              <TableCell>{renderGrantStatus(lease)}</TableCell>
+                              <TableCell><span className="cb-mono-meta">{grantLocation(lease)}</span></TableCell>
+                              <TableCell><span className="cb-mono-meta">{lease.secretName}</span></TableCell>
                               <TableCell><span className="cb-mono-meta">{lease.usedCount} / {lease.maxUses}</span></TableCell>
                               <TableCell><span className="cb-mono-meta">{lease.ttlSpec || '—'}</span></TableCell>
                               <TableCell><time className="cb-mono-meta">{formatLocalDateTime(lease.expiresAt)}</time></TableCell>
                               <TableCell><time className="cb-mono-meta">{formatLocalDateTime(lease.createdAt)}</time></TableCell>
                               <TableCell>
-                                {lease.status === 'active' ? (
+                                {lease.status === 'active' || lease.status === 'pending' ? (
                                   <Button kind="danger--ghost" size="sm" renderIcon={StopOutline} onClick={() => onRevokeLease(lease.id)}>{t('settingsSecretsLeaseRevokeBtn')}</Button>
                                 ) : <span className="cb-text-helper">—</span>}
                               </TableCell>
@@ -981,7 +995,7 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
                       <Table size="sm" aria-label={t('settingsSecretsColAccesses')}>
                         <TableHead>
                           <TableRow>
-                            {(['settingsSecretsAccessColTime', 'settingsSecretsAccessColAgent', 'settingsSecretsAccessColWorker', 'settingsSecretsAccessColHarness', 'settingsSecretsAccessColIp', 'settingsSecretsAccessColTurn', 'settingsSecretsAccessColQuota'] as const).map((k) => (
+                            {(['settingsSecretsAccessColTime', 'settingsSecretsAccessColAgent', 'settingsSecretsRequester', 'settingsSecretsGrantThread', 'settingsSecretsAccessColWorker', 'settingsSecretsAccessColHarness', 'settingsSecretsAccessColIp', 'settingsSecretsAccessColTurn', 'settingsSecretsAccessColQuota'] as const).map((k) => (
                               <TableHeader key={k}>{t(k)}</TableHeader>
                             ))}
                           </TableRow>
@@ -991,7 +1005,9 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
                             <TableRow key={acc.id}>
                               <TableCell><time className="cb-mono-meta">{formatLocalDateTime(acc.accessedAt)}</time></TableCell>
                               <TableCell><IdentityBadge address={acc.agentAddress} alwaysFull /></TableCell>
-                              <TableCell><span className="cb-mono-meta">{acc.workerId}</span></TableCell>
+                              <TableCell>{acc.requesterAddress ? <IdentityBadge address={acc.requesterAddress} alwaysFull /> : '—'}</TableCell>
+                              <TableCell><span className="cb-mono-meta">{grantLocation(acc)}</span></TableCell>
+                              <TableCell><span className="cb-mono-meta">{acc.siteId ? `${acc.siteId}/` : ''}{acc.workerId}</span></TableCell>
                               <TableCell><Tag type="cyan" size="sm">{acc.harness}</Tag></TableCell>
                               <TableCell><span className="cb-mono-meta">{acc.sourceIp}</span></TableCell>
                               <TableCell><span className="cb-mono-meta">{acc.turnId.slice(0, 8)}{acc.userAgent ? ` · ${acc.userAgent}` : ''}</span></TableCell>

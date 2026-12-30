@@ -43,6 +43,7 @@ export interface StudioApi {
   createUserSecret(input: CreateUserSecretInput): Promise<{ secret?: UserSecret; error?: string }>;
   updateUserSecret(secretId: string, patch: UpdateUserSecretInput): Promise<{ secret?: UserSecret; error?: string }>;
   deleteUserSecret(secretId: string): Promise<{ deleted?: boolean; error?: string }>;
+  refreshUserSecrets(): void;
   fetchUserSecretAccesses(secretId: string): Promise<{ detail?: SecretAccessDetail; error?: string }>;
   mintSecretLeases(input: MintSecretLeasesInput): Promise<{ leases?: MintedSecretLease[]; error?: string }>;
   revokeSecretLease(leaseId: string): Promise<{ lease?: SecretLease; error?: string }>;

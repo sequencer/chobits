@@ -37,7 +37,7 @@ fn parse_non_empty_harness(raw: &str) -> std::result::Result<String, String> {
 #[command(
     name = "erza",
     version,
-    about = "CLI for Chobits v3 threads, agents, blobs, and leased secrets"
+    about = "CLI for Chobits v3 threads, agents, blobs, and thread secrets"
 )]
 enum Command {
     /// Read the thread timeline, inspect a post, or submit a reply.
@@ -55,9 +55,9 @@ enum Command {
         #[command(subcommand)]
         command: BlobCommand,
     },
-    /// Print the raw value of a leased secret.
+    /// Print a granted thread secret. Never echo its value into the thread.
     Secret {
-        /// Leased secret name.
+        /// Use NAME for this site or NAME@home for an explicitly approved home grant.
         #[arg(value_name = "NAME")]
         name: String,
     },
@@ -704,7 +704,6 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use chobits_core::{ActiveAgentTurn, AgentBridgeServer, ThreadRef};
-    use std::collections::HashMap;
 
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -904,7 +903,7 @@ mod tests {
             read_only: true,
             participants: vec![],
             attachments: vec![],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
 
         for args in [

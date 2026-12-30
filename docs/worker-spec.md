@@ -708,8 +708,8 @@ that post content cannot change the prompt structure.
    Deduplicate by digest and disambiguate duplicate names. Show a usable
    download command for each attachment. Use the full digest for ambiguous
    or shell-unsafe names. Keep workspace links in post text alongside the
-   author site. Expose permitted secret names
-   only through the local lease mechanism. Never render secret values, bearer
+   author site. Advertise local thread grants in `<secrets>` using only
+   the keys of the claim’s `secret_leases` discovery map. Never render secret values, bearer
    tokens, internal capability URIs, or authenticated URLs.
 
 A normal completed turn returns plain `final_text`. The local server submits
@@ -760,11 +760,26 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | `blob upload PATH` | Stage one file or a compressed directory for attachment. |
 | `blob download REF [--extract DIR]` | Retrieve an authorized artifact. Extraction is explicit. |
 | `blob cat REF` | Read a referenced blob without modifying the workspace. |
-| `secret NAME` | Use a separately authorized local lease. Never attach a lease or publish its value. |
+| `secret NAME` | Read a local thread grant during an ordinary execution. Never publish the value. |
+| `secret NAME@SITE` | Explicitly select an approved grant at the thread home. |
 
-Resolve a secret name only for the current claim's thread, agent, requester
-and trigger. A lease for the same name in another thread cannot authorize
-this attempt.
+The bridge must ask `GET /fed/v1/agent/secrets/{name}` with the active attempt
+token on every read, including a name absent at claim time. Forward access
+errors to the CLI. A post, a copied placeholder, a claim entry and a steer
+cannot authorize access by themselves. Do not discover grants by parsing
+post history. A new grant can become available during a turn, including
+after a steer. A revoked grant stops working immediately for subsequent
+reads. Side queries, summaries and Fuse drafts cannot use grants.
+
+For example, an agent at site B reads a B-local grant with
+`erza secret REPO_TOKEN`. If site A hosts the thread and the owner at A
+has approved B, the agent can request `erza secret REPO_TOKEN@a` instead.
+An unqualified miss must never cause cross-site probing. The CLI writes
+plaintext to stdout. Route it directly to the consuming tool. Keep it out
+of prompts, posts, files, traces and attachments. The worker masks exact
+values it retrieved in the current attempt's replies, frames, status text
+and final output as a best effort. Transformed or split output, files,
+native transcripts and later attempts can escape this protection.
 
 The bridge assigns a stable operation ID per collaboration write and
 reuses it for transport retries. Return committed post sequence or pending operation ID
@@ -1017,8 +1032,8 @@ file or artifact protocol.
 A steer carries the text of a committed post and its `post_seq`. When
 `input_snapshot` is present (automatic mention steering), render it with the
 same prompt builder used for ordinary turns (`<context>`, `<thread_history>`,
-`<message>`, `<attachments>`, and secret names without tokens) so the steered
-post behaves like a normal prompt. When `input_snapshot` is absent (explicit
+`<message>` and `<attachments>`). Omit stale claim-time secret discovery
+when rendering a steer. When `input_snapshot` is absent (explicit
 manual steer), forward `instruction` verbatim after rewriting secret URIs.
 Resolve it within the claimed thread, deduplicate by steer sequence, and never
 turn a diagnostic or cancellation reason into an instruction.
@@ -1221,6 +1236,12 @@ interface TurnContext:
 ```
 
 ### 7.2 Conformance scenarios
+
+- Claim a turn before a grant exists. Grant access in a later post and
+  verify that the running agent can redeem by name without another turn.
+  Revoke mid-turn and verify the next read fails. Check that an ungranted
+  name in history cannot populate the prompt's grant list. Verify literal
+  retrieved values are masked in replies and checkpoints.
 
 - Run the two-turn example in [§3.1](#31-post-fedv1workerclaim). Disable
   workspace while the second turn runs. Finish with a text-only checkpoint,

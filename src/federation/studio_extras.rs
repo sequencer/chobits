@@ -1999,7 +1999,6 @@ impl FederationEngine {
                 "UPDATE resource_shares SET grantor_address = $3 WHERE site_id = $1 AND grantor_address = $2",
                 "UPDATE resource_shares SET grantee_address = $3 WHERE site_id = $1 AND grantee_address = $2",
                 "UPDATE cronjobs SET agent_address = $3 WHERE site_id = $1 AND agent_address = $2",
-                "UPDATE secret_leases SET target_agent_address = $3 WHERE site_id = $1 AND target_agent_address = $2 AND revoked = 0",
             ] {
                 sqlx::query(statement).bind(self.site_id()).bind(&old_address).bind(&address).execute(&mut *tx).await?;
             }

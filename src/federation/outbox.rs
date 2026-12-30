@@ -712,6 +712,10 @@ impl FederationEngine {
             .execute(&mut *tx)
             .await?;
 
+            if op.kind == "post" && item.path == "/threads/submit" {
+                self.settle_remote_grants_tx(tx, op, committed_seq).await?;
+            }
+
             // Settle any local idempotency_keys row waiting on this peer operation (R12, S §4.4).
             let settled_resp = json!({
                 "operationId": item.operation_id.to_string(),
@@ -1014,6 +1018,7 @@ impl FederationEngine {
         .bind(&now_str)
         .execute(&mut *tx)
         .await?;
+        self.reject_pending_grants_tx(tx, operation_id).await?;
         let rej_resp = json!({
             "operationId": operation_id.to_string(),
             "status": "rejected",

@@ -5,7 +5,7 @@ use crate::account_pool::{
     wipe_dir_contents_safe,
 };
 use crate::checkpoint::{
-    AbortCallback, AttemptCheckpointer, CheckpointerOptions, FatalCallback, SteerSecretSink,
+    AbortCallback, AttemptCheckpointer, CheckpointerOptions, FatalCallback,
 };
 use crate::client::WorkerApi;
 use crate::config::{WorkerConfig, resolve_effective_permission, resolve_turn_workspace};
@@ -292,8 +292,8 @@ impl TurnContext {
         self.checkpointer.set_abort_handler(cb);
     }
 
-    pub fn set_steer_secret_sink(&self, sink: Option<SteerSecretSink>) {
-        self.checkpointer.set_steer_secret_sink(sink);
+    pub(crate) fn secret_redactor(&self) -> crate::checkpoint::SecretRedactor {
+        self.checkpointer.redactor.clone()
     }
 
     pub fn make_binding(&self, session_id_override: &str) -> HarnessBinding {

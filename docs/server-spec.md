@@ -341,13 +341,69 @@ Studio bootstrap includes the viewer-authorized `workerAccounts`, `teams`,
 entries contain metadata only. The cronjob, secret, lease minting and gate
 hold list responses are JSON arrays.
 
-An owner can mint independent leases for the same saved secret through
-`POST /fed/v1/me/secrets/leases`. Studio supplies the destination
-`threadId` for a reply and omits it for a new thread. It sends
-`secretLeaseIds` separately from post text. Each draft uses the most
-recently minted lease for each referenced name. Submitting the draft
-clears its pending leases. A lease binds to one thread, target agent and
-trigger. Reject attempts to move it to another thread or post.
+#### Thread secret grants
+
+Only the local human owner may prepare a grant with
+`POST /fed/v1/me/secrets/leases`. Studio supplies `threadId` for a reply
+and omits it for a new thread. For example, a draft for five shared reads
+over one hour uses this request.
+
+```json
+{"secretIds":["saved-id"],"threadId":"t1","ttl":"1h","maxUses":5}
+```
+
+Expiry starts at minting. The response contains draft IDs and safe names.
+Reject agent, wake and post restrictions. A draft confers no access. Studio
+uses the latest draft ID per name referenced outside code, preserves IDs on
+a failed submit when restoring the same draft, and sends IDs separately
+from the text. Never put a value or bearer token in a post.
+
+```json
+{"body":"Use 🔒$REPO_TOKEN for this review.","secretLeaseIds":["draft-id"]}
+```
+
+The home commits its local grants with the post. Bind each draft once to the
+canonical thread and record the author, sequence and grant time. Include
+the draft IDs in the idempotency comparison. A new grant of the same saved
+secret replaces the old grant and resets site approvals. Reject collisions
+with other active grants under the same case-insensitive name at the same
+site. A rename preserves existing grant names. A value rotation changes the
+value used on subsequent reads. On upgrade revoke old execution leases and
+drafts, preserving saved secrets and audit history.
+
+For a remote home, keep draft IDs at the owner's site and associate them with
+the pending operation. Activate only on a verified committed receipt with
+the post sequence. A rejection revokes the staged drafts. A draft revoked,
+expired or superseded in flight cannot block settlement or restore access.
+Require a confirmed, synchronized replica for use.
+
+| Operation | Behavior |
+|---|---|
+| `GET /fed/v1/threads/{thread_id}/secret-grants` | Thread readers see active local names, owner, source post, grant time, issuing and approved sites, expiry and usage. Only the owner sees the lease ID and eligible sites. |
+| `POST /fed/v1/me/secret-leases/{lease_id}/revoke` | Owner revokes a draft or grant and receives the updated metadata. |
+| `PUT /fed/v1/me/secret-leases/{lease_id}/sites` | Home grant owner replaces extra executing sites with `allowedSites`. Compare `expectedAllowedSites` (default empty) with current approvals and reject stale updates with 409. Return 204 on success. |
+| `GET /fed/v1/agent/secrets/{name}` | Authenticate the current agent attempt and return plaintext with `Cache-Control: no-store` only on success. |
+| `POST /fed/v1/peer/threads/secret` | Live redemption of an explicitly approved home grant by a participating executing site. |
+
+Require an active ordinary execution, active agent membership, an open thread,
+continued owner access, and an unrevoked, unexpired grant with uses left.
+Check permission and decrement the remaining budget atomically. Record
+successful and denied lookups at the grant service with thread, executing
+site, agent, turn, attempt and available requester attribution. Never use
+the requester or the granting post as an execution restriction. Keep grant
+metadata available to the owner in Settings. Avoid recording arbitrary
+lookup strings or secret values.
+
+Unqualified names stay local. For `NAME@home`, the executing site verifies
+the attempt and sends a signed `secret_redeem` operation directly over pinned
+SPIFFE mTLS. The home verifies the origin, active membership, ordinary wake,
+freshness (30 seconds), unexpired attempt attestation and explicit site
+approval. Reject replays and header-only identities. Store only a spent
+operation receipt. Return the value on the authenticated connection, never
+via the outbox or thread replication. This trusts the approved executing site
+to attest its own attempts and protect the plaintext.
+
+#### Thread activity
 
 Thread summaries include the visible post count, running agents, unread
 count and unhandled mention sequences. Each unhandled mention also includes
@@ -885,7 +941,8 @@ blocking until the active turn finishes. Run the same membership, trigger, and
 Execution Gate checks first. Fall back to leaving the wake `waiting` for a
 separate turn if the active turn is `queued`, `reconciling`, cancelling,
 ephemeral, non-steerable, belongs to another thread, has a different authorized
-permission tier, or if the triggering post carries bound secret leases.
+permission tier, or otherwise cannot accept steering. A secret grant does
+not affect steering eligibility.
 Construct the steer's `input_snapshot` identically to an ordinary turn,
 chaining the context cursor after the active turn and any earlier steers on
 that attempt. Keep the steered wake `waiting` until the worker acknowledges
@@ -2119,6 +2176,14 @@ cases both locally and across a peer link.
 - Insert the same secret in a reply and a new thread. Submit the opening
   post first. Verify distinct lease IDs, reject reuse of either ID in the
   other thread and confirm exhausting one leaves the other usable.
+- Grant without a mention. Have a different participant wake two agents
+  and check shared usage across turns. Verify revocation during execution,
+  owner removal, thread closure, expiry and name conflicts. Ensure old
+  execution leases do not become active grants on upgrade.
+- Verify a peer cannot read a home secret until explicit approval. Verify
+  mTLS identity checks, replay rejection, stale approval conflicts and
+  immediate removal. Grant locally on a replica and verify the signed home
+  receipt activates access only at the issuer.
 - Start two sites with peering configured and verify neither initiates pairing.
   Run `peer pair`, deny self-approval, reject from the receiving site and check
   the initiator exits with failure. Repeat with approval and check both pins.

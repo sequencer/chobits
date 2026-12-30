@@ -24,7 +24,7 @@ export type WorkerLoginPhase = 'initializing' | 'device_code' | 'oauth_code' | '
 export type CronjobTriggerKind = 'cron' | 'url_poll';
 export type CronjobTargetMode = 'existing_thread' | 'new_thread';
 export type CronjobPollCondition = 'on_change' | 'non_empty_2xx' | 'contains' | 'json_match';
-export type SecretLeaseStatus = 'active' | 'expired' | 'exhausted' | 'revoked';
+export type SecretLeaseStatus = 'pending' | 'active' | 'expired' | 'exhausted' | 'revoked';
 
 export type ProjectSection = 'threads' | 'board' | 'settings';
 export const UNCATEGORIZED_PROJECT_ID = 'uncategorized';
@@ -449,12 +449,21 @@ export interface UserSecret {
 export interface SecretLease {
   id: string; secretId: string; secretName: string; ttlSpec: string; maxUses: number; usedCount: number;
   expiresAt: string; revoked: boolean; status: SecretLeaseStatus; createdAt: string;
+  homeSite?: string | null; threadId?: string | null; postSeq?: number | null; grantedAt?: string | null;
+}
+
+export interface ThreadSecretGrant {
+  leaseId?: string | null; secretName: string; ownerAddress: string; postSeq: number;
+  expiresAt: string; maxUses: number; usedCount: number;
+  siteId: string; homeSite: string; allowedSites: string[]; eligibleSites?: string[];
 }
 
 export interface SecretAccessLog {
   id: string; secretId: string; leaseId: string; accessedAt: string; sourceIp: string; workerId: string;
   harness: string; agentAddress: string; turnId: string; attemptId: string; userAgent: string;
   leaseUsedCount: number; leaseMaxUses: number;
+  requesterAddress?: string | null; siteId?: string | null;
+  homeSite?: string | null; threadId?: string | null; postSeq?: number | null;
 }
 
 export interface SecretAccessDetail { secretId: string; leases: SecretLease[]; accesses: SecretAccessLog[]; }
@@ -471,6 +480,4 @@ export interface MintSecretLeasesInput {
   ttl: string;
   maxUses: number;
   threadId?: string;
-  targetAgentAddress?: string;
-  wakeId?: string;
 }

@@ -607,128 +607,6 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Look up `(target_address, wake_id)` pairs for scheduled wake IDs within a thread (R07).
-    pub(crate) async fn resolve_wake_targets_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        thread: &ThreadRef,
-        wake_ids: &[String],
-    ) -> FedResult<Vec<(String, String)>> {
-        let mut out = Vec::with_capacity(wake_ids.len());
-        for wid in wake_ids {
-            if let Some(addr) = sqlx::query_scalar::<_, String>(
-                "SELECT target_address FROM thread_wakes
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
-            )
-            .bind(self.site_id())
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .bind(wid)
-            .fetch_optional(&mut *tx)
-            .await?
-            {
-                out.push((addr, wid.clone()));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Bind actor-owned local secret leases out-of-band to a concrete thread, post/wake, and recipient (R07, S §2.1).
-    pub(crate) async fn bind_secret_leases_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        actor: &Actor,
-        thread: &ThreadRef,
-        post_seq: Option<i64>,
-        wake_targets: &[(String, String)],
-        lease_ids: &[String],
-    ) -> FedResult<()> {
-        if lease_ids.is_empty() {
-            return Ok(());
-        }
-        let owner = actor.address.as_canonical();
-        for lid in lease_ids {
-            let trimmed = lid.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let row = sqlx::query(
-                "SELECT home_site, thread_id, post_seq, target_agent_address, wake_id
-                 FROM secret_leases
-                 WHERE site_id = $1 AND id = $2 AND lower(owner_address) = lower($3) AND revoked = 0",
-            )
-            .bind(self.site_id())
-            .bind(trimmed)
-            .bind(&owner)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| {
-                FedError::Forbidden(format!(
-                    "Secret lease '{trimmed}' does not exist, is revoked, or is not owned by caller"
-                ))
-            })?;
-            let existing_hs: Option<String> = row.try_get("home_site")?;
-            let existing_tid: Option<String> = row.try_get("thread_id")?;
-            let existing_seq: Option<i64> = row.try_get("post_seq")?;
-            let existing_target: Option<String> = row.try_get("target_agent_address")?;
-            let existing_wake: Option<String> = row.try_get("wake_id")?;
-
-            // Never allow re-binding a lease to a different thread or different post_seq (R07).
-            if let (Some(ehs), Some(etid)) = (existing_hs.as_deref(), existing_tid.as_deref())
-                && (ehs != thread.home_site || etid != thread.thread_id)
-            {
-                return Err(FedError::conflict(format!(
-                    "Secret lease '{trimmed}' is already bound to a different thread"
-                )));
-            }
-            if let (Some(es), Some(ps)) = (existing_seq, post_seq)
-                && es != ps
-            {
-                return Err(FedError::conflict(format!(
-                    "Secret lease '{trimmed}' is already bound to post #{es}"
-                )));
-            }
-
-            let (bind_target, bind_wake) = if let Some(ref cur_t) = existing_target {
-                let matched_wake = wake_targets
-                    .iter()
-                    .find(|(addr, _)| addr.eq_ignore_ascii_case(cur_t))
-                    .map(|(_, wid)| wid.clone());
-                (cur_t.clone(), existing_wake.or(matched_wake))
-            } else if wake_targets.len() == 1 {
-                (wake_targets[0].0.clone(), Some(wake_targets[0].1.clone()))
-            } else if wake_targets.is_empty() {
-                return Err(FedError::BadRequest(format!(
-                    "Secret lease '{trimmed}' requires an explicit target agent recipient"
-                )));
-            } else {
-                return Err(FedError::conflict(format!(
-                    "Secret lease '{trimmed}' is ambiguous across multiple target agents; specify targetAgentAddress when minting"
-                )));
-            };
-
-            sqlx::query(
-                "UPDATE secret_leases
-                 SET home_site = $4, thread_id = $5,
-                     post_seq = COALESCE($6, post_seq),
-                     target_agent_address = $7,
-                     wake_id = COALESCE($8, wake_id)
-                 WHERE site_id = $1 AND id = $2 AND lower(owner_address) = lower($3) AND revoked = 0",
-            )
-            .bind(self.site_id())
-            .bind(trimmed)
-            .bind(&owner)
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .bind(post_seq)
-            .bind(&bind_target)
-            .bind(bind_wake.as_deref())
-            .execute(&mut *tx)
-            .await?;
-        }
-        Ok(())
-    }
-
     /// Validate and resolve structured attachment manifests against private actor+thread staging
     /// or prior publication in the exact same ThreadRef (`server-spec.md` §7.2).
     /// Retired string `attach_refs` (e.g. `chobits-blob://`) are rejected with `400 BadRequest`.
@@ -1147,6 +1025,12 @@ impl FederationEngine {
             .as_bytes(),
         );
 
+        let intent_hash = if req.secret_lease_ids.is_empty() {
+            intent_hash
+        } else {
+            sha256_hex(to_json(&(intent_hash, &req.secret_lease_ids))?.as_bytes())
+        };
+
         // Validate optional spawnAgent before opening DB write lock so invalid selections
         // cannot leave an orphan thread (R14).
         let prepared_spawn = if let Some(ref spawn_req) = req.spawn_agent {
@@ -1440,7 +1324,6 @@ impl FederationEngine {
         // Optional opening post.
         let mut wake_admit = false;
         let mut first_seq: Option<i64> = None;
-        let mut first_wakes: Vec<String> = Vec::new();
         if !initial_body.is_empty() || !validated_atts.is_empty() {
             let (seq, _, wakes) = self
                 .commit_home_post_tx(
@@ -1461,7 +1344,6 @@ impl FederationEngine {
                 .await?;
             first_seq = Some(seq);
             wake_admit = !wakes.is_empty();
-            first_wakes = wakes;
             // Consume pre-thread staging rows so they cannot be reused on another thread.
             for att in &validated_atts {
                 sqlx::query(
@@ -1477,15 +1359,13 @@ impl FederationEngine {
             }
         }
         if !req.secret_lease_ids.is_empty() {
-            let wake_targets = self
-                .resolve_wake_targets_tx(&mut *tx, &tref, &first_wakes)
-                .await?;
             self.bind_secret_leases_tx(
-                &mut *tx,
-                actor,
+                &mut tx,
+                &actor_canon,
                 &tref,
-                first_seq,
-                &wake_targets,
+                first_seq.ok_or_else(|| FedError::BadRequest(
+                    "A secret grant requires an opening post".into(),
+                ))?,
                 &req.secret_lease_ids,
             )
             .await?;
@@ -3719,6 +3599,12 @@ impl FederationEngine {
         if !req.skipped_targets.is_empty() {
             intent["skipped_targets"] = json!(req.skipped_targets);
         }
+        if !req.secret_lease_ids.is_empty() {
+            if !actor.is_human || actor.address.site != self.site_id() {
+                return Err(FedError::Forbidden("Only local humans may grant secrets".into()));
+            }
+            intent["secret_lease_ids"] = json!(req.secret_lease_ids);
+        }
         let intent_hash = sha256_hex(to_json(&intent)?.as_bytes());
         let route_key = if source_wake_id.is_some() { "agent-reply" } else { "post" };
         let actor_canon = actor.address.as_canonical();
@@ -3802,15 +3688,11 @@ impl FederationEngine {
                 )
                 .await?;
             if !req.secret_lease_ids.is_empty() {
-                let wake_targets = self
-                    .resolve_wake_targets_tx(&mut *tx, &tref, &wakes)
-                    .await?;
                 self.bind_secret_leases_tx(
-                    &mut *tx,
-                    actor,
+                    &mut tx,
+                    &actor_canon,
                     &tref,
-                    Some(seq),
-                    &wake_targets,
+                    seq,
                     &req.secret_lease_ids,
                 )
                 .await?;
@@ -3948,7 +3830,7 @@ impl FederationEngine {
             .await?;
         }
         if !req.secret_lease_ids.is_empty() {
-            self.bind_secret_leases_tx(&mut *tx, actor, &tref, None, &[], &req.secret_lease_ids)
+            self.stage_remote_grants_tx(&mut tx, &tref, &actor_canon, op_id, &req.secret_lease_ids)
                 .await?;
         }
 

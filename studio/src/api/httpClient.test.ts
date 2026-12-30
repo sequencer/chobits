@@ -11,6 +11,8 @@ import {
   apiHandleAllMentions,
   apiListGateHolds,
   apiMintSecretLeases,
+  apiSetSecretGrantSites,
+  fetchThreadSecretGrants,
   fetchCronjobs,
   fetchUserSecrets,
   apiMarkAllRead,
@@ -60,6 +62,18 @@ describe('httpClient v2 wire contracts', () => {
     expect(await fetchUserSecrets()).toEqual([{ id: 'secret' }]);
     expect(await apiMintSecretLeases({ secretIds: ['secret'], ttl: '1h', maxUses: 1 })).toEqual([{ leaseId: 'lease' }]);
     expect(await apiListGateHolds()).toMatchObject([{ id: 'hold', accountBorrow: true, homeSite: 'site' }]);
+  });
+
+  it('lists thread grants and checks the previous site set when changing trust', async () => {
+    const requests = vi.fn().mockResolvedValueOnce(Response.json([{ secretName: 'TOKEN' }]))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    globalThis.fetch = requests;
+    expect(await fetchThreadSecretGrants('home/123')).toEqual([{ secretName: 'TOKEN' }]);
+    expect(requests.mock.calls[0]![0]).toBe('/fed/v1/threads/home%2F123/secret-grants');
+    await apiSetSecretGrantSites('lease', ['new'], ['old']);
+    expect(requests.mock.calls[1]![0]).toBe('/fed/v1/me/secret-leases/lease/sites');
+    expect(requests.mock.calls[1]![1].method).toBe('PUT');
+    expect(JSON.parse(requests.mock.calls[1]![1].body)).toEqual({ allowedSites: ['new'], expectedAllowedSites: ['old'] });
   });
 
   it('sends selected skip targets and Silent Note intent on post submissions', async () => {

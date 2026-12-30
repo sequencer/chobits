@@ -1706,7 +1706,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             fn drop(&mut self) {
                 self.adapter.unregister_abort(self.abort_key);
                 self.ctx.set_abort_handler(None);
-                self.ctx.set_steer_secret_sink(None);
                 if let Some(child) = self.child.take() {
                     child.set_frame_callback(None);
                     let (state, clean_completed, thread_id) =
@@ -1737,9 +1736,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let agent_turn_guard = child.agent_session().map(|s| {
-            let guard = s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false));
-            ctx.set_steer_secret_sink(Some(guard.secret_sink()));
-            guard
+            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, false))
         });
 
         let mut guard = TurnCleanupGuard {
@@ -2257,7 +2254,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             fn drop(&mut self) {
                 self.adapter.unregister_abort(self.abort_key);
                 self.ctx.set_abort_handler(None);
-                self.ctx.set_steer_secret_sink(None);
                 if let Some(child) = self.child.take() {
                     child.set_frame_callback(None);
                     child.close();
@@ -2266,9 +2262,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let agent_turn_guard = child.agent_session().map(|s| {
-            let guard = s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true));
-            ctx.set_steer_secret_sink(Some(guard.secret_sink()));
-            guard
+            s.activate_turn(ActiveAgentTurn::from_turn_context(ctx, true))
         });
 
         let guard = BtwCleanupGuard {

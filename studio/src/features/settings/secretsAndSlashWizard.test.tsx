@@ -27,6 +27,7 @@ import {
   collectSecretLeaseIdsForText,
   discardDraftSecretLeases,
   recordMintedSecretLeases,
+  submitDraftSecretLeases,
 } from '../../lib/secretLeaseTokens';
 import { buildStudioUrl, parseStudioLocation } from '../../lib/studioRouter';
 import type { SettingsSection, UserSecret } from '../../types/models';
@@ -64,6 +65,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
       'Clone with 🔒$GITEA_TOKEN, reuse 🔒$GITEA_TOKEN and publish with 🔒$NPM_TOKEN.',
     ].join('\n');
     expect(collectSecretLeaseIdsForText('a', input)).toEqual(['new', 'npm']);
+    submitDraftSecretLeases('a', ['new', 'npm']);
     expect(collectSecretLeaseIdsForText('a', '🔒$GITEA_TOKEN 🔒$OTHER')).toEqual([]);
   });
 
@@ -79,13 +81,32 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
 
     expect(post('c').secretLeaseIds).toBeUndefined();
     expect(post('b')).toMatchObject({ body, secretLeaseIds: ['lease-b'] });
+    submitDraftSecretLeases('b', ['lease-b']);
     const opening = buildCreateThreadWirePayloadHelper(
       { title: 'Repo setup', prompt: body, projectId: null, summaryAgent: null }, INITIAL_IDENTITIES,
     );
     expect(opening).toMatchObject({ prompt: body, secretLeaseIds: ['opening'] });
+    submitDraftSecretLeases(null, opening.secretLeaseIds);
     expect(post('a')).toMatchObject({ body, secretLeaseIds: ['lease-a'] });
+    submitDraftSecretLeases('a', ['lease-a']);
     expect(post('a').secretLeaseIds).toBeUndefined();
     expect(collectSecretLeaseIdsForText(null, body)).toEqual([]);
+  });
+
+  it('restores only submitted opening grants and never overrides a new draft or logout', () => {
+    recordMintedSecretLeases(null, [lease('a'), lease('b', 'OTHER')]);
+    const retry = submitDraftSecretLeases(null, ['a']);
+    retry?.();
+    const text = '🔒$GITEA_TOKEN 🔒$OTHER';
+    expect(collectSecretLeaseIdsForText(null, text)).toEqual(['a']);
+    const old = submitDraftSecretLeases(null, ['a']);
+    recordMintedSecretLeases(null, [lease('new')]);
+    old?.();
+    expect(collectSecretLeaseIdsForText(null, text)).toEqual(['new']);
+    const late = submitDraftSecretLeases(null, ['new']);
+    clearMintedSecretLeases();
+    late?.();
+    expect(collectSecretLeaseIdsForText(null, text)).toEqual([]);
   });
 
   it('discards a new thread draft without losing the open thread’s pending lease', () => {
@@ -343,6 +364,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
       </I18nProvider>,
     );
     expect(stage3Html).toContain('test-slash-lease-form');
+    expect(stage3Html).toMatch(/current and future local agents|现有和新加入的智能体/);
     expect(stage3Html).toContain('value="1mo1w1d1h30m"');
     expect(stage3Html).toContain('value="3"');
     expect(stage3Html).toContain('🔒$GITEA_TOKEN');
@@ -369,6 +391,14 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     const leases = leaseRes.body as Array<{ leaseId: string; uri: string }>;
     expect(leases).toHaveLength(1);
     expect(leases[0]!.uri).toBe('chobits-secret-ref://GITEA_TOKEN');
+    const detail = () => server.handleRequest('GET', `/fed/v1/me/secrets/${created.id}/accesses`);
+    expect((await detail()).body).toMatchObject({ leases: [{ status: 'pending' }] });
+    const thread = await server.handleRequest('POST', '/fed/v1/threads', {
+      title: 'No mentions', prompt: 'Use 🔒$GITEA_TOKEN', secretLeaseIds: [leases[0]!.leaseId],
+    });
+    const list = () => server.handleRequest('GET', `/fed/v1/threads/${(thread.body as { thread: { id: string } }).thread.id}/secret-grants`);
+    expect((await list()).body).toMatchObject([{ leaseId: leases[0]!.leaseId, postSeq: 1, secretName: 'GITEA_TOKEN', usedCount: 0 }]);
+    expect((await detail()).body).toMatchObject({ leases: [{ status: 'active' }] });
 
     const revokeRes = await server.handleRequest(
       'POST',
@@ -377,5 +407,7 @@ describe('Native User Secrets, 2x Grid Settings, Slash Lease Expansion & Lock Pi
     );
     expect(revokeRes.status).toBe(200);
     expect((revokeRes.body as { status: string }).status).toBe('revoked');
+    expect((await list()).body).toEqual([]);
+    expect((await detail()).body).toMatchObject({ leases: [{ status: 'revoked' }] });
   });
 });

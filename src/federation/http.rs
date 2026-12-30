@@ -173,7 +173,6 @@ fn agent_only_routes_inner(engine: FederationEngine) -> Router<FederationEngine>
         .route("/fed/v1/agent/secrets/{name}", get(agent_redeem_secret_by_name))
         .route("/fed/v1/agent/workers", get(agent_list_workers))
         .route("/fed/v1/agent/spawn", post(agent_spawn_reserve))
-        .route("/fed/v1/secret-leases/{lease_token}", get(redeem_secret_lease))
         .route_layer(middleware::from_fn_with_state(
             engine,
             authenticate_agent_middleware,
@@ -462,6 +461,8 @@ fn human_routes_inner() -> Router<FederationEngine> {
             get(list_my_secrets).post(create_my_secret),
         )
         .route("/fed/v1/me/secrets/leases", post(mint_my_secret_leases))
+        .route("/fed/v1/threads/{thread_id}/secret-grants", get(thread_secret_grants))
+        .route("/fed/v1/me/secret-leases/{lease_id}/sites", put(set_secret_sites))
         .route(
             "/fed/v1/me/secrets/{secret_id}",
             patch(update_my_secret).delete(delete_my_secret),
@@ -479,6 +480,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
 fn peer_only_routes(engine: FederationEngine) -> Router {
     Router::new()
         .route("/fed/v1/peer/pair", post(peer_pair_receive))
+        .route("/fed/v1/peer/threads/secret", post(peer_thread_secret).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/fed/v1/peer/pair/ack", post(peer_pair_ack))
         .route(
             "/fed/v1/peer/threads/invite",
@@ -1061,16 +1063,8 @@ async fn agent_redeem_secret_by_name(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let val = engine
-        .redeem_bound_secret_by_name(&name, &ctx, "127.0.0.1", ua)
-        .await?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(val.to_string()))
-        .unwrap())
+    let val = engine.resolve_agent_secret(&name, &ctx, ua).await?;
+    Ok(secret_response(val))
 }
 
 #[derive(Deserialize)]
@@ -1123,25 +1117,6 @@ async fn agent_spawn_reserve(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(created)))
-}
-
-async fn redeem_secret_lease(
-    State(engine): State<FederationEngine>,
-    Extension(ctx): Extension<AttemptTokenContext>,
-    headers: HeaderMap,
-    Path(lease_token): Path<String>,
-) -> FedResult<Response> {
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let val = engine.redeem_secret_lease(&lease_token, &ctx, "127.0.0.1", ua).await?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(val.to_string()))
-        .unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -2953,6 +2928,52 @@ async fn revoke_my_secret_lease(
     Extension(actor): Extension<Actor>,
     Path(lease_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    engine.revoke_secret_lease(&actor, &lease_id).await?;
-    Ok(Json(json!({ "revoked": true })))
+    Ok(Json(serde_json::to_value(engine.revoke_secret_lease(&actor, &lease_id).await?)?))
+}
+
+async fn thread_secret_grants(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Vec<Value>>> {
+    Ok(Json(engine.list_thread_secret_grants(&actor, &thread_id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SecretSites {
+    allowed_sites: Vec<String>,
+    #[serde(default)]
+    expected_allowed_sites: Vec<String>,
+}
+
+async fn set_secret_sites(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    Json(input): Json<SecretSites>,
+) -> FedResult<StatusCode> {
+    engine.set_secret_sites(&actor, &id, input.allowed_sites, input.expected_allowed_sites).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn peer_thread_secret(
+    State(engine): State<FederationEngine>,
+    peer: Option<Extension<VerifiedPeerInfo>>,
+    body: String,
+) -> FedResult<Response> {
+    let Extension(peer) = peer.filter(|p| !p.spiffe_id.is_empty())
+        .ok_or_else(|| FedError::Forbidden("Verified SPIFFE mTLS peer required".into()))?;
+    let (op, hash) = verify_incoming_thread_op(&engine, &body, Some(&peer.site_id)).await?;
+    let val = engine.redeem_peer_secret(op, &hash, &peer.trust_domain).await?;
+    Ok(secret_response(val))
+}
+
+fn secret_response(mut value: zeroize::Zeroizing<String>) -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(std::mem::take(&mut *value)))
+        .unwrap()
 }

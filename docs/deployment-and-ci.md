@@ -113,6 +113,17 @@ for new peers. Remove `services.chobits.spiffe.peers` from NixOS settings.
 Run `chobits serve --check` with the site's credentials to check
 its startup settings without starting listeners.
 
+### Upgrading to thread secret grants
+
+Upgrade Core, Studio and workers together. Reload open Studio tabs so owners
+see the new sharing warning. An older worker can still reject a grant made
+after its turn started. The [database migration](../sql/006_thread_secret_grants.sql)
+preserves encrypted secrets and prior reads and revokes all previous leases
+and drafts. Owners must use **Insert secret** again in each intended thread.
+Review [who can use a grant](architecture.md#31-thread-secret-grants) before
+doing so. A local grant requires no federation configuration. Approving an
+additional executing site requires pinned SPIFFE mTLS at both sites.
+
 ### Worker token
 
 Supply a non-empty worker token at runtime via `services.chobits.workerTokenFile` (loaded into systemd as `$CREDENTIALS_DIRECTORY/worker-token`). Keep the source file owned by root with mode `0600`.

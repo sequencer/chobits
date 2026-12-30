@@ -8,7 +8,7 @@
 //! - Summary refresh (`summary_refresh` not consuming agent cursor).
 //! - Fuse review/revise/commit, overlapping draft superseding, and folded isolation.
 //! - Cronjobs & conditional ETag / `json_match` URL polling with background scheduler.
-//! - Encrypted `user_secrets`, leased capability redemption (`agent_token`), and audit logs.
+//! - Encrypted `user_secrets`, thread secret grants (`agent_token`), and audit logs.
 //! - Bounded `session_lost` recovery resetting cursor and redelivering thread history.
 //! - Agent spawn requests (`Idempotency-Key`, approval with initial post, rejection) & discover filtering.
 
@@ -2793,7 +2793,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
 }
 
 // ============================================================================
-// Test 10: User Secrets CRUD, Leased Capability Redemption & Audit Logs
+// Test 10: User Secrets CRUD, Thread Grants & Audit Logs
 // ============================================================================
 
 #[tokio::test]
@@ -2907,7 +2907,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
     assert_eq!(bob_detail.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 2. Create thread & agent first so secret leases can be strictly bound (Finding 5).
+    // 2. Reserve a local agent and prepare two grants for this thread.
     let th = engine
         .create_studio_thread(
             &alice,
@@ -2950,7 +2950,21 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
     assert_eq!(bad_ttl.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // Mint multi-select leases bound to this thread + target agent; URI must NOT leak raw token.
+    // Do not silently widen a caller's request for narrower access.
+    let targeted = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "secretIds": [gitea_id], "ttl": "1h", "maxUses": 1,
+            "threadId": thread_id, "targetAgentAddress": coder_addr,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(targeted.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Minting returns safe references. Only the committed post activates the grants.
     let minted: Value = http
         .post(format!("{url}/fed/v1/me/secrets/leases"))
         .header("x-auth-issuer", "idp")
@@ -2960,7 +2974,6 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
             "ttl": "1mo1w1d1h30m",
             "maxUses": 2,
             "threadId": thread_id,
-            "targetAgentAddress": coder_addr,
         }))
         .send()
         .await
@@ -3072,7 +3085,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     assert_ne!(reviewer_lease_id, gitea_lease_id);
     opening_post(reviewer_lease_id).send().await.unwrap().error_for_status().unwrap();
 
-    // Redeem twice with active bound agent_token -> 200 OK; 3rd -> 404/410 (exhausted).
+    // Two uses exhaust the grant, even within the same attempt.
     for _ in 0..2 {
         let resp = http
             .get(&redeem_gitea_url)
@@ -3123,43 +3136,6 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         "unexpected status {npm_status}"
     );
 
-    // Short TTL lease expires cleanly -> denied.
-    let short_lease: Value = http
-        .post(format!("{url}/fed/v1/me/secrets/leases"))
-        .header("x-auth-issuer", "idp")
-        .header("x-auth-subject", "sub-alice")
-        .json(&json!({
-            "secretIds": [gitea_id],
-            "ttl": "40ms",
-            "maxUses": 5,
-            "threadId": thread_id,
-            "targetAgentAddress": coder_addr,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(short_lease[0]["uri"].as_str().unwrap(), "chobits-secret-ref://GITEA_TOKEN");
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let exp_status = http
-        .get(&redeem_gitea_url)
-        .bearer_auth(&claimed.agent_token)
-        .send()
-        .await
-        .unwrap()
-        .status();
-    assert!(
-        matches!(
-            exp_status,
-            reqwest::StatusCode::GONE | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN
-        ),
-        "unexpected status {exp_status}"
-    );
-
     let audit: Value = http
         .get(format!("{url}/fed/v1/me/secrets/{gitea_id}/accesses"))
         .header("x-auth-issuer", "idp")
@@ -3183,6 +3159,69 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     assert_eq!(accesses[0]["leaseUsedCount"], 2);
     assert_eq!(accesses[0]["leaseMaxUses"], 2);
 
+    // Expire an active replacement grant deterministically, without relying on sleeps.
+    let short_lease: Value = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "secretIds": [gitea_id],
+            "ttl": "1h",
+            "maxUses": 5,
+            "threadId": thread_id,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(short_lease[0]["uri"].as_str().unwrap(), "chobits-secret-ref://GITEA_TOKEN");
+    let short_id = short_lease[0]["leaseId"].as_str().unwrap();
+    let grant = engine
+        .submit_studio_post(
+            &alice,
+            &thread_id,
+            SubmitPostReq {
+                body: Some("Use 🔒$GITEA_TOKEN again.".into()),
+                secret_lease_ids: vec![short_id.into()],
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant["wakes"], json!([]));
+    let active = http
+        .get(&redeem_gitea_url)
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(active.status(), reqwest::StatusCode::OK);
+    sqlx::query("UPDATE secret_leases SET expires_at_ms = 0 WHERE id = $1")
+        .bind(short_id)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    let exp_status = http
+        .get(&redeem_gitea_url)
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(
+        matches!(
+            exp_status,
+            reqwest::StatusCode::GONE | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN
+        ),
+        "unexpected status {exp_status}"
+    );
+
     complete_turn(&worker_client, &claimed, "codex-sec-1", "Done.", "Done").await;
 
     // Exhausting the first lease leaves the reviewer's single use intact.
@@ -3201,6 +3240,243 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
     agent_srv.abort();
     for h in handles {
         h.abort();
+    }
+}
+
+#[tokio::test]
+async fn thread_secret_grants_follow_the_thread_and_owner_access() {
+    use chobits::federation::studio_store::CreateInvitationReq;
+
+    async fn json_response(req: reqwest::RequestBuilder) -> Value {
+        req.send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(dir.path(), "grants", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+    let alice = engine
+        .ensure_human_user("idp", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "bob", "bob", "Bob")
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let as_user = |req: reqwest::RequestBuilder, who: &str| {
+        req.header("x-auth-issuer", "idp")
+            .header("x-auth-subject", who)
+    };
+    let thread = json_response(
+        as_user(http.post(format!("{url}/fed/v1/threads")), "alice")
+            .json(&json!({"title":"Team build", "prompt":"Set up a build"})),
+    )
+    .await;
+    let tid = thread["id"].as_str().unwrap();
+    let thread_url = format!("{url}/fed/v1/threads/{tid}");
+    let invitation = engine
+        .create_invitation(
+            &alice,
+            tid,
+            CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                disclose_history_confirmed: true,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .decide_invitation(&bob, invitation["invitationId"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+
+    let create = |who: &str, value: &str| {
+        as_user(http.post(format!("{url}/fed/v1/me/secrets")), who)
+            .json(&json!({"name":"BUILD_KEY","value":value}))
+    };
+    let mint = |who: &str, id: &Value| {
+        as_user(http.post(format!("{url}/fed/v1/me/secrets/leases")), who)
+            .json(&json!({"secretIds":[id], "threadId":tid, "ttl":"1h", "maxUses":8}))
+    };
+    let grants = |who: &str| as_user(http.get(format!("{thread_url}/secret-grants")), who);
+    let post = |who: &str, body: &str, ids: Value| {
+        as_user(http.post(format!("{thread_url}/posts")), who)
+            .json(&json!({"body":body, "secretLeaseIds":ids}))
+    };
+    let redeem = |turn: &ClaimedTurn| {
+        http.get(format!("{url}/fed/v1/agent/secrets/BUILD_KEY"))
+            .bearer_auth(&turn.agent_token)
+    };
+    let worker = WorkerClient::new(&url, Some(WORKER_TOKEN.into())).unwrap();
+    let claim = ClaimTurnRequest {
+        worker_id: "w-build".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: true,
+        lease_seconds: 60,
+        wait_ms: 0,
+    };
+
+    // Only Bob can publish his grant. A copied placeholder and a pending draft grant do nothing.
+    let secret = json_response(create("bob", "bob-build-key")).await;
+    let bob_leases = json_response(mint("bob", &secret["id"])).await;
+    let bob_id = &bob_leases[0]["leaseId"];
+    assert_eq!(json_response(grants("bob")).await, json!([]));
+    let spoof = post("alice", "Use 🔒$BUILD_KEY", json!([bob_id]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof.status(), 403);
+    json_response(post("alice", "🔒$BUILD_KEY", json!([]))).await;
+    assert_eq!(json_response(grants("alice")).await, json!([]));
+
+    // No agent or wake exists yet. Committing the post activates the grant.
+    let publish = |ids| post("bob", "Use 🔒$BUILD_KEY", ids).header("Idempotency-Key", "grant-1");
+    let submitted = json_response(publish(json!([bob_id]))).await;
+    assert_eq!(json_response(publish(json!([bob_id]))).await, submitted);
+    assert_eq!(publish(json!([])).send().await.unwrap().status(), 409);
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+    let owned = json_response(grants("bob")).await;
+    assert_eq!(owned[0]["leaseId"], *bob_id);
+    let shared = json_response(grants("alice")).await;
+    assert_eq!(shared[0]["ownerAddress"], bob.address.as_canonical());
+    assert_eq!(shared[0]["postSeq"], submitted["seq"]);
+    assert_eq!(shared[0]["secretName"], "BUILD_KEY");
+    assert_eq!(shared[0]["usedCount"], 0);
+    assert_eq!(shared[0]["maxUses"], 8);
+    assert!(!shared.to_string().contains("bob-build-key"));
+    assert!(shared[0].get("leaseId").is_none());
+
+    // Another thread cannot redeem by name while Bob's grant is active.
+    json_response(
+        as_user(http.post(format!("{url}/fed/v1/threads")), "alice").json(&json!({
+            "title": "Independent work",
+            "prompt": "@other@grants inspect 🔒$BUILD_KEY",
+            "spawnAgent": { "workerAddress": "codex@grants", "name": "other" },
+        })),
+    )
+    .await;
+    let unrelated = worker.claim(&claim).await.unwrap().unwrap();
+    assert_ne!(unrelated.thread.thread_id, tid);
+    assert!(!unrelated.secret_leases.contains_key("BUILD_KEY"));
+    assert_eq!(redeem(&unrelated).send().await.unwrap().status(), 403);
+    complete_turn(&worker, &unrelated, "independent", "Done", "Done").await;
+
+    // A different owner cannot silently replace Bob's credential under the same name.
+    let other = json_response(create("alice", "alice-build-key")).await;
+    let alice_leases = json_response(mint("alice", &other["id"])).await;
+    let alice_id = &alice_leases[0]["leaseId"];
+    let collision = post("alice", "Use 🔒$BUILD_KEY", json!([alice_id]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(collision.status(), 409);
+
+    let mut addresses = Vec::new();
+    for name in ["builder", "reviewer"] {
+        let agent = engine
+            .spawn_direct_agent(
+                &alice,
+                SpawnAgentDirectReq {
+                    thread_id: tid.into(),
+                    harness: Some("codex".into()),
+                    name: Some(name.into()),
+                    sandbox_mode: Some("workspace-write".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        addresses.push(agent["address"].as_str().unwrap().to_owned());
+    }
+    let request = format!("@{} @{} verify the build", addresses[0], addresses[1]);
+    json_response(post("alice", &request, json!([]))).await;
+    for session in ["build-1", "build-2"] {
+        let turn = worker.claim(&claim).await.unwrap().unwrap();
+        assert!(turn.secret_leases.contains_key("BUILD_KEY"));
+        assert!(
+            !serde_json::to_string(&turn)
+                .unwrap()
+                .contains("bob-build-key")
+        );
+        let response = redeem(&turn)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "bob-build-key");
+        complete_turn(&worker, &turn, session, "Done", "Done").await;
+    }
+    let logs = json_response(as_user(
+        http.get(format!(
+            "{url}/fed/v1/me/secrets/{}/accesses",
+            secret["id"].as_str().unwrap()
+        )),
+        "bob",
+    ))
+    .await;
+    for address in &addresses {
+        assert!(logs["accesses"].as_array().unwrap().iter().any(|log| {
+            log["agentAddress"] == address.as_str()
+                && log["requesterAddress"] == alice.address.as_canonical()
+                && log["threadId"] == tid
+                && log["postSeq"] == submitted["seq"]
+                && log["siteId"] == "grants"
+        }));
+    }
+    assert_eq!(json_response(grants("alice")).await[0]["usedCount"], 2);
+
+    // A later claim still sees the grant. Owner removal must fence even that live attempt.
+    json_response(post(
+        "alice",
+        &format!("@{} retry", addresses[0]),
+        json!([]),
+    ))
+    .await;
+    let turn = worker.claim(&claim).await.unwrap().unwrap();
+    assert!(turn.secret_leases.contains_key("BUILD_KEY"));
+    engine
+        .remove_thread_participant(&alice, tid, &bob.address.as_canonical())
+        .await
+        .unwrap();
+    assert_eq!(redeem(&turn).send().await.unwrap().status(), 403);
+    assert_eq!(json_response(grants("alice")).await, json!([]));
+    assert_eq!(grants("bob").send().await.unwrap().status(), 403);
+
+    // A suspended grant keeps its name until its owner explicitly retires it.
+    engine.revoke_secret_lease(&bob, bob_id.as_str().unwrap()).await.unwrap();
+
+    // Closing the thread suspends active grants and invalidates the attempt.
+    json_response(post("alice", "Use 🔒$BUILD_KEY", json!([alice_id]))).await;
+    let active = redeem(&turn)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(active.text().await.unwrap(), "alice-build-key");
+    let status =
+        |value: &str| as_user(http.patch(&thread_url), "alice").json(&json!({"status":value}));
+    json_response(status("closed")).await;
+    assert_eq!(redeem(&turn).send().await.unwrap().status(), 401);
+    assert_eq!(json_response(grants("alice")).await, json!([]));
+    json_response(status("open")).await;
+    assert_eq!(
+        json_response(grants("alice")).await[0]["leaseId"],
+        *alice_id
+    );
+    for handle in handles {
+        handle.abort();
     }
 }
 
@@ -6192,7 +6468,7 @@ exec git upload-pack "$(dirname "$0")/origin"
 #[tokio::test]
 async fn e2e_default_auto_steer_and_unacked_fallback() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, _url, handles) = spawn_local_site(tmp.path(), "steer-site", |_| {}).await;
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "steer-site", |_| {}).await;
     poll_idle_worker(&engine, "codex").await;
 
     let alice = engine
@@ -6617,7 +6893,7 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
         .await
         .unwrap();
 
-    // --- 5. Guards: Execution Gate hold/release + Secret lease + Ephemeral side query ---
+    // --- 5. Execution Gate hold/release, thread secret grant, and ephemeral side query ---
     let cg = claim(true).await.expect("expected p_nosteer turn");
     engine
         .process_checkpoint(
@@ -6697,7 +6973,7 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
     .unwrap();
     assert_eq!(released_steers, 1, "releasing a hold while turn is running must auto-steer");
 
-    // Secret lease guard: mention with bound secret lease MUST wait for a separate turn.
+    // A grant no longer changes steering. The running attempt can use it immediately.
     let secret = engine
         .create_user_secret(
             &alice,
@@ -6715,7 +6991,7 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
             chobits::federation::secrets::MintSecretLeasesReq {
                 secret_ids: vec![secret.id],
                 thread_id: Some(tid.clone()),
-                target_agent_address: Some(ag_addr.clone()),
+                target_agent_address: None,
                 ttl: "1h".into(),
                 max_uses: 1,
                 wake_id: None,
@@ -6730,7 +7006,7 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
             &alice,
             &tid,
             SubmitPostReq {
-                body: Some(format!("@{ag_addr} Use $AUTO_STEER_TOK")),
+                body: Some(format!("@{ag_addr} Use 🔒$AUTO_STEER_TOK")),
                 secret_lease_ids: vec![lease_id],
                 ..Default::default()
             },
@@ -6748,7 +7024,16 @@ async fn e2e_default_auto_steer_and_unacked_fallback() {
     .fetch_one(engine.db.pool())
     .await
     .unwrap();
-    assert_eq!(sec_steers, 0, "post with bound secret lease must wait for a separate turn");
+    assert_eq!(sec_steers, 1, "a grant should not prevent ordinary steering");
+    let token = reqwest::Client::new()
+        .get(format!("{url}/fed/v1/agent/secrets/AUTO_STEER_TOK"))
+        .bearer_auth(&cg.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(token.text().await.unwrap(), "super-secret-value");
 
     // Ephemeral side query must not steer into an active ordinary turn.
     let eph_wid = Uuid::new_v4().hyphenated().to_string();

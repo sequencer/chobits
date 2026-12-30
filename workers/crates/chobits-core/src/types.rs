@@ -436,7 +436,7 @@ pub struct ClaimedTurn {
     pub lease_expires_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_slot_id: Option<String>,
-    /// Bound secret names mapped to lease IDs for this execution (no raw capability tokens).
+    /// Local thread grant names at claim time. Redemption always checks live access.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secret_leases: std::collections::BTreeMap<String, String>,
 }

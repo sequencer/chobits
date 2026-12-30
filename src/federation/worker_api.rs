@@ -1434,22 +1434,6 @@ impl FederationEngine {
                 if active_perm != Some(effective_perm) {
                     continue;
                 }
-                // Secret lease guard: fall back to a normal turn when this trigger carries secret leases.
-                let bound_leases = self
-                    .list_authorized_secret_leases_tx(
-                        &mut *tx,
-                        thread,
-                        &target_addr.as_canonical(),
-                        &wake_id,
-                        trigger_seq,
-                        &trigger_from.as_canonical(),
-                        None,
-                        now_ms,
-                    )
-                    .await?;
-                if !bound_leases.is_empty() {
-                    continue;
-                }
             }
 
             let perm_auth = PermissionAuthorization {
@@ -2366,29 +2350,14 @@ impl FederationEngine {
                 obj.insert("permission".into(), json!(eff_perm));
             }
 
-            // Populate active bound secret leases using the EXACT same predicate as redemption (R07).
-            let mut secret_leases = BTreeMap::new();
-            let requester_addr_str = snapshot.permission_auth.requester.as_canonical();
-            let claim_post_seq = snapshot
-                .payload
-                .metadata
-                .get("post_seq")
-                .and_then(Value::as_i64);
-            let authorized_leases = self
-                .list_authorized_secret_leases_tx(
-                    &mut *tx,
-                    &thread,
-                    &conv_addr.as_canonical(),
-                    &wake_id_str,
-                    claim_post_seq,
-                    &requester_addr_str,
-                    None,
-                    now_ms,
-                )
-                .await?;
-            for (lid, _sid, sname, _owner, _ct, _nonce) in authorized_leases {
-                secret_leases.entry(sname).or_insert(lid);
-            }
+            // Claim names are discovery hints. Each retrieval checks current
+            // grants, including grants added while the turn was running.
+            let secret_leases = if is_ephemeral {
+                BTreeMap::new()
+            } else {
+                self.list_authorized_secret_leases_tx(&mut tx, &thread, &conv_addr, &target_mid, now_ms)
+                    .await?
+            };
 
             // Check workspace initialization WITHOUT doing filesystem/Git work inside the DB write lock (R01).
             let ws_state = sqlx::query(

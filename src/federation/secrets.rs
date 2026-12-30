@@ -1,16 +1,10 @@
-//! Native encrypted-at-rest user secrets and time-/count-bounded capability lease URLs.
-//!
-//! Secrets are encrypted at rest with AES-256-GCM under the site secrets key (`site-secrets.key`
-//! or `CHOBITS_SECRETS_KEY_FILE` / `$CREDENTIALS_DIRECTORY/secrets-key`), bound via AEAD AAD to
-//! `(site_id, secret_id, owner_address)`. Lease tokens are 256-bit CSPRNG URL-safe base64 tokens
-//! stored strictly as SHA-256 digests (`token_hash`) and redeemed exclusively on the worker/agent
-//! listener with an active `Authorization: Bearer <agent_token>`, recording verified
-//! `(worker_id, harness, agent_address, turn_id, attempt_id, source_ip, user_agent)` audit logs.
+//! Encrypted saved secrets and time-/use-bounded thread grants.
+//! Draft lease IDs carry no authorization. A committed post establishes the
+//! grant, and each retrieval checks the current thread and execution.
 
 use crate::federation::FederationEngine;
-use crate::federation::crypto::sha256_hex;
 use crate::federation::db::{dt_to_ms, ms_to_dt};
-use crate::federation::types::{Actor, FedError, FedResult, new_uuid_v4_string};
+use crate::federation::types::{Actor, Address, FedError, FedResult, ThreadRef, new_uuid_v4_string};
 use crate::federation::worker_api::AttemptTokenContext;
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
@@ -26,6 +20,7 @@ use jiff::{Span, Timestamp, fmt::friendly::SpanParser, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Row, SqliteConnection};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -192,9 +187,9 @@ pub fn validate_secret_name(raw: &str) -> FedResult<String> {
     if !(first.is_ascii_alphabetic() || first == b'_')
         || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(FedError::BadRequest(format!(
-            "Invalid secret name '{trimmed}': must match [A-Za-z_][A-Za-z0-9_]* (e.g. GITEA_TOKEN)"
-        )));
+        return Err(FedError::BadRequest(
+            "Invalid secret name. Use [A-Za-z_][A-Za-z0-9_]* (e.g. GITEA_TOKEN)".into(),
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -268,12 +263,6 @@ pub fn parse_lease_ttl_expires_ms(raw_ttl: &str, now_ms: i64) -> FedResult<(Stri
     Ok((trimmed.to_owned(), expires_ms))
 }
 
-fn generate_lease_token() -> String {
-    let mut raw = Zeroizing::new([0u8; 32]);
-    rand::fill(&mut raw[..]);
-    URL_SAFE_NO_PAD.encode(&*raw)
-}
-
 fn fmt_rfc3339(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -297,7 +286,30 @@ pub struct UserSecretDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadSecretGrantDto {
+    // The owner-only handle is explicitly added at the Studio boundary.
+    #[serde(skip)]
+    pub id: String,
+    pub secret_name: String,
+    pub owner_address: String,
+    pub site_id: String,
+    pub home_site: String,
+    pub thread_id: String,
+    pub post_seq: i64,
+    pub granted_at: String,
+    pub expires_at: String,
+    pub used_count: i64,
+    pub max_uses: i64,
+    pub allowed_sites: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecretLeaseDto {
+    pub home_site: Option<String>,
+    pub thread_id: Option<String>,
+    pub post_seq: Option<i64>,
+    pub granted_at: Option<String>,
     pub id: String,
     pub secret_id: String,
     pub secret_name: String,
@@ -313,6 +325,11 @@ pub struct SecretLeaseDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretAccessLogDto {
+    pub home_site: Option<String>,
+    pub thread_id: Option<String>,
+    pub post_seq: Option<i64>,
+    pub site_id: String,
+    pub requester_address: Option<String>,
     pub id: String,
     pub secret_id: String,
     pub lease_id: String,
@@ -357,7 +374,7 @@ pub struct UpdateUserSecretReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MintSecretLeasesReq {
     pub secret_ids: Vec<String>,
     pub ttl: String,
@@ -409,7 +426,7 @@ impl FederationEngine {
                     s.value_ciphertext_b64, s.nonce_b64, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM secret_leases l
                      WHERE l.site_id = s.site_id AND l.secret_id = s.id
-                       AND l.revoked = 0 AND l.used_count < l.max_uses AND l.expires_at_ms > $4),
+                       AND l.granted_at IS NOT NULL AND l.revoked = 0 AND l.used_count < l.max_uses AND l.expires_at_ms > $4),
                     (SELECT COUNT(*) FROM secret_leases l
                      WHERE l.site_id = s.site_id AND l.secret_id = s.id),
                     (SELECT COUNT(*) FROM secret_access_logs a
@@ -472,7 +489,7 @@ impl FederationEngine {
                     s.value_ciphertext_b64, s.nonce_b64, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM secret_leases l
                      WHERE l.site_id = s.site_id AND l.secret_id = s.id
-                       AND l.revoked = 0 AND l.used_count < l.max_uses AND l.expires_at_ms > $3),
+                       AND l.granted_at IS NOT NULL AND l.revoked = 0 AND l.used_count < l.max_uses AND l.expires_at_ms > $3),
                     (SELECT COUNT(*) FROM secret_leases l
                      WHERE l.site_id = s.site_id AND l.secret_id = s.id),
                     (SELECT COUNT(*) FROM secret_access_logs a
@@ -659,14 +676,15 @@ impl FederationEngine {
         .await?;
 
         if target_name != cur_name {
+            // Published names are immutable. A draft showing the old name must
+            // be reinserted after the owner changes it in Settings.
             sqlx::query(
-                "UPDATE secret_leases SET secret_name = $4
-                 WHERE site_id = $1 AND owner_address = $2 AND secret_id = $3",
+                "UPDATE secret_leases SET revoked=1
+                 WHERE site_id = $1 AND owner_address = $2 AND secret_id = $3 AND granted_at IS NULL",
             )
             .bind(self.site_id())
             .bind(&owner)
             .bind(secret_id)
-            .bind(&target_name)
             .execute(&mut *tx)
             .await?;
         }
@@ -759,7 +777,7 @@ impl FederationEngine {
 
         let lease_rows = sqlx::query(
             "SELECT id, secret_id, secret_name, ttl_spec, max_uses, used_count,
-                    expires_at_ms, revoked, created_at
+                    expires_at_ms, revoked, created_at, home_site, thread_id, post_seq, granted_at
              FROM secret_leases
              WHERE site_id = $1 AND owner_address = $2 AND secret_id = $3
              ORDER BY created_at DESC
@@ -778,7 +796,18 @@ impl FederationEngine {
                 let used_count: i64 = r.get(5);
                 let expires_at_ms: i64 = r.get(6);
                 let revoked = r.get::<i64, _>(7) != 0;
+                let granted_at: Option<String> = r.get("granted_at");
+                let status = lease_status(revoked, used_count, max_uses, expires_at_ms, now_ms);
                 SecretLeaseDto {
+                    home_site: r.get("home_site"),
+                    thread_id: r.get("thread_id"),
+                    post_seq: r.get("post_seq"),
+                    status: if status == "active" && granted_at.is_none() {
+                        "pending".to_owned()
+                    } else {
+                        status.to_owned()
+                    },
+                    granted_at,
                     id: r.get(0),
                     secret_id: r.get(1),
                     secret_name: r.get(2),
@@ -787,8 +816,6 @@ impl FederationEngine {
                     used_count,
                     expires_at: fmt_rfc3339(ms_to_dt(expires_at_ms)),
                     revoked,
-                    status: lease_status(revoked, used_count, max_uses, expires_at_ms, now_ms)
-                        .to_owned(),
                     created_at: r.get(8),
                 }
             })
@@ -797,7 +824,8 @@ impl FederationEngine {
         let access_rows = sqlx::query(
             "SELECT a.id, a.secret_id, a.lease_id, a.accessed_at, a.source_ip,
                     a.worker_id, a.harness, a.agent_address, a.turn_id, a.attempt_id,
-                    a.user_agent, l.used_count, l.max_uses
+                    a.user_agent, l.used_count, l.max_uses, a.executing_site, a.requester_address,
+                    a.home_site, a.thread_id, a.post_seq
              FROM secret_access_logs a
              JOIN secret_leases l ON l.id = a.lease_id
              WHERE a.site_id = $1 AND a.secret_id = $2
@@ -812,6 +840,11 @@ impl FederationEngine {
         let accesses = access_rows
             .into_iter()
             .map(|r| SecretAccessLogDto {
+                home_site: r.get("home_site"),
+                thread_id: r.get("thread_id"),
+                post_seq: r.get("post_seq"),
+                site_id: r.get("executing_site"),
+                requester_address: r.get("requester_address"),
                 id: r.get(0),
                 secret_id: r.get(1),
                 lease_id: r.get(2),
@@ -889,18 +922,14 @@ impl FederationEngine {
                 bound_thread_id = Some(tref.thread_id);
             }
         }
-        let target_agent = req
-            .target_agent_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let bound_wake = req
-            .wake_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        if actor.address.site != self.site_id() {
+            return Err(FedError::Forbidden("Only local owners can grant secrets".into()));
+        }
+        if req.target_agent_address.is_some() || req.wake_id.is_some() || req.post_seq.is_some() {
+            return Err(FedError::BadRequest(
+                "Thread grants do not accept agent, wake or post restrictions".into(),
+            ));
+        }
 
         let mut minted = Vec::with_capacity(req.secret_ids.len());
         let mut updated_dtos = Vec::with_capacity(req.secret_ids.len());
@@ -933,30 +962,22 @@ impl FederationEngine {
             }
 
             let lease_id = new_uuid_v4_string();
-            let raw_token = generate_lease_token();
-            let token_hash = sha256_hex(raw_token.as_bytes());
-
             sqlx::query(
                 "INSERT INTO secret_leases (
-                    id, site_id, secret_id, secret_name, owner_address, token_hash,
-                    ttl_spec, max_uses, used_count, expires_at_ms, revoked,
-                    home_site, thread_id, target_agent_address, wake_id, post_seq, created_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, 0, $10, $11, $12, $13, $14, $15)",
+                    id, site_id, secret_id, secret_name, owner_address, ttl_spec,
+                    max_uses, expires_at_ms, home_site, thread_id, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             )
             .bind(&lease_id)
             .bind(self.site_id())
             .bind(sid)
             .bind(&secret_name)
             .bind(&owner)
-            .bind(&token_hash)
             .bind(&ttl_spec)
             .bind(req.max_uses)
             .bind(expires_at_ms)
             .bind(bound_home_site.as_deref())
             .bind(bound_thread_id.as_deref())
-            .bind(target_agent.as_deref())
-            .bind(bound_wake.as_deref())
-            .bind(req.post_seq)
             .bind(&now_str)
             .execute(&mut *tx)
             .await?;
@@ -964,7 +985,6 @@ impl FederationEngine {
             minted.push(MintedSecretLeaseDto {
                 lease_id,
                 secret_id: sid.to_owned(),
-                // Return safe reference only; raw capability tokens stay local to bound executions (Finding 5).
                 uri: format!("chobits-secret-ref://{secret_name}"),
                 secret_name,
                 ttl_spec: ttl_spec.clone(),
@@ -1010,7 +1030,7 @@ impl FederationEngine {
         let mut tx = self.db.begin_write().await?;
         let row = sqlx::query(
             "SELECT id, secret_id, secret_name, ttl_spec, max_uses, used_count,
-                    expires_at_ms, created_at
+                    expires_at_ms, created_at, home_site, thread_id, post_seq, granted_at
              FROM secret_leases
              WHERE site_id = $1 AND owner_address = $2 AND id = $3",
         )
@@ -1055,6 +1075,10 @@ impl FederationEngine {
         }
 
         Ok(SecretLeaseDto {
+            home_site: row.get("home_site"),
+            thread_id: row.get("thread_id"),
+            post_seq: row.get("post_seq"),
+            granted_at: row.get("granted_at"),
             id: row.get(0),
             secret_id,
             secret_name: row.get(2),
@@ -1068,388 +1092,286 @@ impl FederationEngine {
         })
     }
 
-    /// Redeem a leased secret capability token on the worker/agent listener, requiring a live
-    /// attempt-scoped `AttemptTokenContext` (`Authorization: Bearer <agent_token>`).
-    pub async fn redeem_secret_lease(
+    /// A local home commit or authenticated home receipt activates the draft.
+    /// The author and sequence are provenance, independent of agent scheduling.
+    pub(crate) async fn bind_secret_leases_tx(
         &self,
-        lease_token: &str,
-        attempt: &AttemptTokenContext,
-        source_ip: &str,
-        user_agent: &str,
-    ) -> FedResult<Zeroizing<String>> {
-        let trimmed = lease_token.trim();
-        if trimmed.len() < 16 || trimmed.len() > 128 {
-            return Err(FedError::NotFound("Secret lease not found".into()));
+        tx: &mut SqliteConnection,
+        owner: &str,
+        thread: &ThreadRef,
+        post_seq: i64,
+        lease_ids: &[String],
+    ) -> FedResult<()> {
+        if lease_ids.len() > MAX_SECRET_LEASE_BATCH || post_seq <= 0 {
+            return Err(FedError::BadRequest(
+                "Invalid thread secret grant batch".into(),
+            ));
         }
-        let token_hash = sha256_hex(trimmed.as_bytes());
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
-        let now_str = fmt_rfc3339(now);
-
-        let mut tx = self.db.begin_write().await?;
-        let lease_row = sqlx::query(
-            "SELECT l.id, l.secret_id, l.owner_address, l.max_uses, l.used_count,
-                    l.expires_at_ms, l.revoked, l.home_site, l.thread_id,
-                    l.target_agent_address, l.wake_id, l.post_seq,
-                    s.value_ciphertext_b64, s.nonce_b64
-             FROM secret_leases l
-             JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
-             WHERE l.site_id = $1 AND l.token_hash = $2",
-        )
-        .bind(self.site_id())
-        .bind(&token_hash)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound("Secret lease not found".into()))?;
-
-        let lease_id: String = lease_row.get(0);
-        let secret_id: String = lease_row.get(1);
-        let owner_address: String = lease_row.get(2);
-        let max_uses: i64 = lease_row.get(3);
-        let used_count: i64 = lease_row.get(4);
-        let expires_at_ms: i64 = lease_row.get(5);
-        let revoked = lease_row.get::<i64, _>(6) != 0;
-        let bound_home: Option<String> = lease_row.get(7);
-        let bound_tid: Option<String> = lease_row.get(8);
-        let bound_agent: Option<String> = lease_row.get(9);
-        let bound_wake: Option<String> = lease_row.get(10);
-        let bound_post_seq: Option<i64> = lease_row.get(11);
-        let ct: &str = lease_row.get(12);
-        let nonce: &str = lease_row.get(13);
-
-        if revoked {
-            return Err(FedError::Gone("Secret lease has been revoked".into()));
-        }
-        if now_ms >= expires_at_ms {
-            return Err(FedError::Gone("Secret lease has expired".into()));
-        }
-        if used_count >= max_uses {
-            return Err(FedError::Gone(
-                "Secret lease access count limit has been reached".into(),
-            ));
-        }
-        // Unified strict recipient, owner, ThreadRef, and trigger binding (R07, S §§1.1, 2.1).
-        match (bound_home.as_deref(), bound_tid.as_deref()) {
-            (Some(hs), Some(tid))
-                if hs == attempt.thread.home_site && tid == attempt.thread.thread_id => {}
-            _ => {
-                return Err(FedError::Forbidden(
-                    "Secret lease is not bound to this executing thread".into(),
+        let mut names = BTreeSet::new();
+        for id in lease_ids {
+            let draft = sqlx::query(
+                "SELECT secret_id, secret_name, home_site, thread_id, post_seq, pending_operation_id
+                 FROM secret_leases
+                 WHERE site_id=$1 AND owner_address=$2 AND id=$3 AND revoked=0 AND expires_at_ms>$4",
+            )
+            .bind(self.site_id())
+            .bind(owner)
+            .bind(id)
+            .bind(now_ms)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| FedError::Forbidden("Secret draft unavailable, expired or revoked".into()))?;
+            let home: Option<String> = draft.get("home_site");
+            let tid: Option<String> = draft.get("thread_id");
+            if home.as_ref().is_some_and(|h| h != &thread.home_site)
+                || tid.as_ref().is_some_and(|t| t != &thread.thread_id)
+                || draft.get::<Option<i64>, _>("post_seq").is_some()
+                || draft
+                    .get::<Option<String>, _>("pending_operation_id")
+                    .is_some()
+            {
+                return Err(FedError::conflict(
+                    "Secret draft already bound to another thread or post",
                 ));
             }
-        }
-        let Some(ref req_agent) = bound_agent else {
-            return Err(FedError::Forbidden(
-                "Secret lease must specify an explicit target agent recipient".into(),
-            ));
-        };
-        if !req_agent.eq_ignore_ascii_case(&attempt.conversation_address.as_canonical()) {
-            return Err(FedError::Forbidden(
-                "Secret lease is not authorized for this executing agent".into(),
-            ));
-        }
-        let wake_str = attempt.wake_id.hyphenated().to_string();
-        if bound_wake.is_none() && bound_post_seq.is_none() {
-            return Err(FedError::Forbidden(
-                "Secret lease is not bound to a concrete triggering wake or post".into(),
-            ));
-        }
-        if let Some(ref req_wake) = bound_wake
-            && req_wake != &wake_str
-        {
-            return Err(FedError::Forbidden(
-                "Secret lease is not bound to this wake".into(),
-            ));
-        }
-        if let Some(req_seq) = bound_post_seq
-            && attempt.post_seq != Some(req_seq)
-        {
-            return Err(FedError::Forbidden(
-                "Secret lease is not bound to this triggering post".into(),
-            ));
-        }
-        let requester_addr: String = sqlx::query_scalar(
-            "SELECT requester_address FROM thread_wakes
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
-        )
-        .bind(self.site_id())
-        .bind(&attempt.thread.home_site)
-        .bind(&attempt.thread.thread_id)
-        .bind(&wake_str)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::Forbidden("Originating wake not found".into()))?;
-        if !owner_address.eq_ignore_ascii_case(&requester_addr) {
-            return Err(FedError::Forbidden(
-                "Secret lease owner does not match the triggering post author".into(),
-            ));
-        }
-        let active_member: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM thread_memberships
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND lower(member_address) = lower($4) AND active = 1
-             LIMIT 1",
-        )
-        .bind(self.site_id())
-        .bind(&attempt.thread.home_site)
-        .bind(&attempt.thread.thread_id)
-        .bind(attempt.conversation_address.as_canonical())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if active_member.is_none()
-            || !self
-                .owner_has_active_thread_access_tx(&mut *tx, &attempt.thread, &owner_address)
-                .await?
-        {
-            return Err(FedError::Forbidden(
-                "Secret lease owner or agent no longer has active thread access".into(),
-            ));
-        }
 
-        let aad = secret_aad(self.site_id(), &secret_id, &owner_address);
-        let raw_bytes = self.secrets_key.decrypt(ct, nonce, &aad).map_err(|_| {
-            FedError::conflict(
-                "Secret cannot be decrypted with the current site secrets key; owner must rotate its value",
-            )
-        })?;
-        let raw_secret = Zeroizing::new(
-            std::str::from_utf8(&raw_bytes)
-                .map_err(|e| FedError::Internal(anyhow::anyhow!("Invalid UTF-8 secret: {e}")))?
-                .to_owned(),
-        );
-
-        let upd = sqlx::query(
-            "UPDATE secret_leases
-             SET used_count = used_count + 1
-             WHERE site_id = $1 AND id = $2
-               AND revoked = 0 AND expires_at_ms > $3 AND used_count < max_uses",
-        )
-        .bind(self.site_id())
-        .bind(&lease_id)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
-        if upd.rows_affected() == 0 {
-            return Err(FedError::Gone(
-                "Secret lease expired or exhausted".into(),
-            ));
-        }
-
-        let log_id = new_uuid_v4_string();
-        let ua_clean: String = user_agent
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(256)
-            .collect();
-        sqlx::query(
-            "INSERT INTO secret_access_logs (
-                id, site_id, secret_id, lease_id, accessed_at, source_ip,
-                worker_id, harness, agent_address, turn_id, attempt_id, user_agent
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-        )
-        .bind(&log_id)
-        .bind(self.site_id())
-        .bind(&secret_id)
-        .bind(&lease_id)
-        .bind(&now_str)
-        .bind(source_ip)
-        .bind(&attempt.worker_id)
-        .bind(&attempt.harness)
-        .bind(attempt.conversation_address.as_canonical())
-        .bind(attempt.turn_id.hyphenated().to_string())
-        .bind(attempt.attempt_id.hyphenated().to_string())
-        .bind(&ua_clean)
-        .execute(&mut *tx)
-        .await?;
-
-        let updated_secret = self
-            .load_user_secret_dto_tx(&mut *tx, &owner_address, &secret_id, now_ms)
-            .await?;
-        tx.commit().await?;
-
-        if let Some(dto) = updated_secret
-            && let Ok(payload) = serde_json::to_value(&dto)
-        {
-            self.publish_studio_event_with_audience(
-                "secret_updated",
-                None,
-                None,
-                &payload,
-                crate::federation::EventAudience::user(&owner_address),
-            );
-        }
-
-        Ok(raw_secret)
-    }
-
-    /// Check whether `owner_address` currently holds active thread access (creator, active member,
-    /// or home project role) without relying on cached grants (R07).
-    pub(crate) async fn owner_has_active_thread_access_tx(
-        &self,
-        tx: &mut sqlx::SqliteConnection,
-        thread: &crate::federation::types::ThreadRef,
-        owner_address: &str,
-    ) -> FedResult<bool> {
-        let active_mem: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM thread_memberships
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND lower(member_address) = lower($4) AND active = 1
-             LIMIT 1",
-        )
-        .bind(self.site_id())
-        .bind(&thread.home_site)
-        .bind(&thread.thread_id)
-        .bind(owner_address)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if active_mem.is_some() {
-            return Ok(true);
-        }
-        if thread.home_site == self.site_id() {
-            let trow = sqlx::query(
-                "SELECT creator, project_id FROM threads
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+            let name: String = draft.get("secret_name");
+            let sid: String = draft.get("secret_id");
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(FedError::conflict("Duplicate secret name in post"));
+            }
+            // Reserve names even while the owner has temporarily lost access.
+            // An older grant must not silently shadow or replace a newer one.
+            let collision: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM secret_leases
+                 WHERE site_id=$1 AND home_site=$2 AND thread_id=$3 AND secret_name=$4 COLLATE NOCASE
+                   AND granted_at IS NOT NULL AND revoked=0 AND expires_at_ms>$5 AND used_count<max_uses
+                   AND (secret_id<>$6 OR post_seq>=$7))",
             )
             .bind(self.site_id())
             .bind(&thread.home_site)
             .bind(&thread.thread_id)
-            .fetch_optional(&mut *tx)
+            .bind(&name)
+            .bind(now_ms)
+            .bind(&sid)
+            .bind(post_seq)
+            .fetch_one(&mut *tx)
             .await?;
-            if let Some(tr) = trow {
-                let creator: String = tr.try_get("creator")?;
-                if creator.eq_ignore_ascii_case(owner_address) {
-                    return Ok(true);
+            if collision {
+                return Err(FedError::conflict(format!(
+                    "A thread grant already uses '{name}'"
+                )));
+            }
+            sqlx::query(
+                "UPDATE secret_leases SET revoked=1
+                 WHERE site_id=$1 AND home_site=$2 AND thread_id=$3 AND secret_id=$4
+                   AND granted_at IS NOT NULL AND revoked=0 AND used_count<max_uses AND expires_at_ms>$5",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(&sid)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE secret_leases SET home_site=$2, thread_id=$3, post_seq=$4, granted_at=$5
+                 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(post_seq)
+            .bind(fmt_rfc3339(now))
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn owner_has_active_thread_access_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        owner_address: &str,
+    ) -> FedResult<bool> {
+        let Ok(address) = owner_address.parse::<Address>() else {
+            return Ok(false);
+        };
+        if address.site != self.site_id() {
+            return Ok(false);
+        }
+        let actor = Actor {
+            user_id: address.id_uuid(),
+            address,
+            is_human: true,
+        };
+        Ok(self
+            .get_actor_thread_role_tx(tx, thread, &actor)
+            .await?
+            .is_some())
+    }
+
+    /// Shared eligibility for Studio, worker discovery and every redemption.
+    pub(crate) async fn active_thread_grants_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        now_ms: i64,
+    ) -> FedResult<Vec<ThreadSecretGrantDto>> {
+        if thread.home_site != self.site_id() && !self.is_remote_thread_confirmed(thread) {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT l.id, l.secret_name, l.owner_address, l.post_seq, l.granted_at,
+                    l.expires_at_ms, l.used_count, l.max_uses, l.allowed_sites_json
+             FROM secret_leases l
+             JOIN threads t USING (site_id, home_site, thread_id)
+             JOIN users u ON u.site_id=l.site_id AND u.address=l.owner_address
+             WHERE l.site_id=$1 AND l.home_site=$2 AND l.thread_id=$3
+               AND t.status='open' AND (t.site_id=t.home_site OR
+                 (t.sync_state='synced' AND t.needs_snapshot=0 AND t.next_sync_at IS NULL))
+               AND u.archived=0 AND u.retired=0
+               AND l.granted_at IS NOT NULL AND l.revoked=0
+               AND l.expires_at_ms>$4 AND l.used_count<l.max_uses
+             ORDER BY l.secret_name COLLATE NOCASE",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(now_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut grants = Vec::new();
+        let mut owners = BTreeMap::new();
+        for row in rows {
+            let owner_address: String = row.get("owner_address");
+            let authorized = match owners.get(&owner_address) {
+                Some(active) => *active,
+                None => {
+                    let active = self
+                        .owner_has_active_thread_access_tx(tx, thread, &owner_address)
+                        .await?;
+                    owners.insert(owner_address.clone(), active);
+                    active
                 }
-                let pid: Option<String> = tr.try_get("project_id")?;
-                if let Some(pid) = pid.filter(|s| !s.trim().is_empty()) {
-                    let pm: Option<i64> = sqlx::query_scalar(
-                        "SELECT 1 FROM project_members
-                         WHERE project_id = $1 AND lower(address) = lower($2)
-                         LIMIT 1",
-                    )
-                    .bind(&pid)
-                    .bind(owner_address)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    if pm.is_some() {
-                        return Ok(true);
-                    }
+            };
+            if authorized {
+                grants.push(ThreadSecretGrantDto {
+                    id: row.get("id"),
+                    secret_name: row.get("secret_name"),
+                    owner_address,
+                    site_id: self.site_id().to_owned(),
+                    home_site: thread.home_site.clone(),
+                    thread_id: thread.thread_id.clone(),
+                    post_seq: row.get("post_seq"),
+                    granted_at: row.get("granted_at"),
+                    expires_at: fmt_rfc3339(ms_to_dt(row.get("expires_at_ms"))),
+                    used_count: row.get("used_count"),
+                    max_uses: row.get("max_uses"),
+                    allowed_sites: serde_json::from_str(row.get("allowed_sites_json"))?,
+                });
+            }
+        }
+        Ok(grants)
+    }
+
+    pub(crate) async fn list_authorized_secret_leases_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        agent: &Address,
+        membership_id: &str,
+        now_ms: i64,
+    ) -> FedResult<BTreeMap<String, String>> {
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM thread_memberships
+             WHERE site_id=$1 AND home_site=$2 AND thread_id=$3 AND member_site=$4
+               AND member_address=$5 COLLATE NOCASE AND membership_id=$6
+               AND member_kind='agent' AND active=1)",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(&agent.site)
+        .bind(agent.as_canonical())
+        .bind(membership_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut available = BTreeMap::new();
+        if member {
+            for grant in self.active_thread_grants_tx(tx, thread, now_ms).await? {
+                if agent.site == self.site_id()
+                    || (thread.home_site == self.site_id()
+                        && grant.allowed_sites.contains(&agent.site))
+                {
+                    available.insert(grant.secret_name, grant.id);
                 }
             }
         }
-        Ok(false)
+        Ok(available)
     }
 
-    /// Single shared authorization predicate for BOTH listing secret leases on `/worker/claim`
-    /// AND redeeming secret leases via `/agent/secrets/*` (R07, S §§1.1, 2.1).
-    /// Requires explicit recipient (`target_agent_address` non-null, NO wildcard), matching owner
-    /// (triggering requester), active owner & agent membership, and concrete trigger binding
-    /// (`wake_id` or `post_seq`).
-    pub(crate) async fn list_authorized_secret_leases_tx(
+    /// Recheck the local attempt and read the requester solely for auditing.
+    async fn local_secret_requester_tx(
         &self,
-        tx: &mut sqlx::SqliteConnection,
-        thread: &crate::federation::types::ThreadRef,
-        agent_address: &str,
-        wake_id: &str,
-        post_seq: Option<i64>,
-        requester_address: &str,
-        name_filter: Option<&str>,
+        tx: &mut SqliteConnection,
+        attempt: &AttemptTokenContext,
         now_ms: i64,
-    ) -> FedResult<Vec<(String, String, String, String, String, String)>> {
-        let active_member: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM thread_memberships
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND lower(member_address) = lower($4) AND active = 1
-             LIMIT 1",
-        )
-        .bind(self.site_id())
-        .bind(&thread.home_site)
-        .bind(&thread.thread_id)
-        .bind(agent_address)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if active_member.is_none() {
-            return Ok(Vec::new());
-        }
-        if !self
-            .owner_has_active_thread_access_tx(tx, thread, requester_address)
-            .await?
+    ) -> FedResult<String> {
+        if attempt.conversation_address.site != self.site_id()
+            || (attempt.thread.home_site != self.site_id()
+                && !self.is_remote_thread_confirmed(&attempt.thread))
         {
-            return Ok(Vec::new());
-        }
-
-        let rows = if let Some(name) = name_filter {
-            sqlx::query(
-                "SELECT l.id, l.secret_id, l.secret_name, l.owner_address, s.value_ciphertext_b64, s.nonce_b64
-                 FROM secret_leases l
-                 JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
-                 WHERE l.site_id = $1
-                   AND l.home_site = $2 AND l.thread_id = $3
-                   AND lower(l.secret_name) = lower($4)
-                   AND l.revoked = 0 AND l.expires_at_ms > $5 AND l.used_count < l.max_uses
-                   AND l.target_agent_address IS NOT NULL
-                   AND lower(l.target_agent_address) = lower($6)
-                   AND lower(l.owner_address) = lower($7)
-                   AND (l.wake_id IS NOT NULL OR l.post_seq IS NOT NULL)
-                   AND (l.wake_id IS NULL OR l.wake_id = $8)
-                   AND (l.post_seq IS NULL OR ($9 IS NOT NULL AND l.post_seq = $9))
-                 ORDER BY l.created_at DESC",
-            )
-            .bind(self.site_id())
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .bind(name)
-            .bind(now_ms)
-            .bind(agent_address)
-            .bind(requester_address)
-            .bind(wake_id)
-            .bind(post_seq)
-            .fetch_all(&mut *tx)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT l.id, l.secret_id, l.secret_name, l.owner_address, s.value_ciphertext_b64, s.nonce_b64
-                 FROM secret_leases l
-                 JOIN user_secrets s ON s.id = l.secret_id AND s.site_id = l.site_id
-                 WHERE l.site_id = $1
-                   AND l.home_site = $2 AND l.thread_id = $3
-                   AND l.revoked = 0 AND l.expires_at_ms > $4 AND l.used_count < l.max_uses
-                   AND l.target_agent_address IS NOT NULL
-                   AND lower(l.target_agent_address) = lower($5)
-                   AND lower(l.owner_address) = lower($6)
-                   AND (l.wake_id IS NOT NULL OR l.post_seq IS NOT NULL)
-                   AND (l.wake_id IS NULL OR l.wake_id = $7)
-                   AND (l.post_seq IS NULL OR ($8 IS NOT NULL AND l.post_seq = $8))
-                 ORDER BY l.created_at DESC",
-            )
-            .bind(self.site_id())
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .bind(now_ms)
-            .bind(agent_address)
-            .bind(requester_address)
-            .bind(wake_id)
-            .bind(post_seq)
-            .fetch_all(&mut *tx)
-            .await?
-        };
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push((
-                r.try_get("id")?,
-                r.try_get("secret_id")?,
-                r.try_get("secret_name")?,
-                r.try_get("owner_address")?,
-                r.try_get("value_ciphertext_b64")?,
-                r.try_get("nonce_b64")?,
+            return Err(FedError::Forbidden(
+                "A confirmed local execution is required".into(),
             ));
         }
-        Ok(out)
+        sqlx::query_scalar(
+            "SELECT w.requester_address
+             FROM turn_attempts a
+             JOIN turns t ON t.site_id=a.site_id AND t.id=a.turn_id AND t.current_attempt_id=a.id
+             JOIN thread_wakes w USING (site_id, home_site, thread_id, wake_id)
+             JOIN threads th USING (site_id, home_site, thread_id)
+             JOIN agents ag ON ag.site_id=t.site_id AND ag.address=t.conversation_address
+             JOIN harness_worker_leases h ON h.site_id=a.site_id AND h.harness=a.harness COLLATE NOCASE
+             JOIN thread_memberships m ON m.site_id=t.site_id AND m.home_site=t.home_site
+                AND m.thread_id=t.thread_id AND m.membership_id=t.membership_id
+             WHERE a.site_id=$1 AND a.id=$2 AND a.lease_expires_at>$3
+               AND t.home_site=$4 AND t.thread_id=$5 AND t.conversation_address=$6
+               AND t.membership_id=$7 AND t.id=$8 AND t.wake_id=$9
+               AND h.worker_instance_id=a.worker_instance_id AND h.lease_expires_at>$3
+               AND a.status IN ('claimed','running') AND t.status IN ('claimed','running')
+               AND w.wake_mode='thread_wake' AND t.cancel_requested_at IS NULL
+               AND ag.archived=0 AND ag.retired=0 AND m.active=1
+               AND th.status='open' AND (th.site_id=th.home_site OR
+                   (th.sync_state='synced' AND th.needs_snapshot=0 AND th.next_sync_at IS NULL))",
+        )
+        .bind(self.site_id())
+        .bind(attempt.attempt_id.to_string())
+        .bind(now_ms)
+        .bind(&attempt.thread.home_site)
+        .bind(&attempt.thread.thread_id)
+        .bind(attempt.conversation_address.as_canonical())
+        .bind(&attempt.membership_id)
+        .bind(attempt.turn_id.to_string())
+        .bind(attempt.wake_id.to_string())
+        .fetch_optional(tx)
+        .await?
+        .ok_or_else(|| FedError::Forbidden("Active ordinary thread execution required".into()))
     }
 
-    /// Redeem an active secret lease strictly bound to `(ThreadRef, agent, owner/requester, trigger)`
-    /// by secret name, using the exact same authorization predicate as `/worker/claim` (R07).
+    pub(crate) async fn local_secret_requester(
+        &self,
+        attempt: &AttemptTokenContext,
+    ) -> FedResult<String> {
+        let mut conn = self.db.pool().acquire().await?;
+        self.local_secret_requester_tx(&mut conn, attempt, dt_to_ms(Utc::now()))
+            .await
+    }
+
     pub async fn redeem_bound_secret_by_name(
         &self,
         secret_name: &str,
@@ -1457,118 +1379,177 @@ impl FederationEngine {
         source_ip: &str,
         user_agent: &str,
     ) -> FedResult<Zeroizing<String>> {
-        let name = secret_name.trim().trim_start_matches('$');
-        if name.is_empty() || name.len() > 128 {
-            return Err(FedError::BadRequest("Invalid secret name".into()));
+        if attempt.conversation_address.site != self.site_id() {
+            return Err(FedError::Forbidden("Local execution required".into()));
         }
+        self.redeem_thread_secret(secret_name, attempt, "", source_ip, user_agent)
+            .await
+    }
+
+    async fn consume_secret_grant_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        id: &str,
+    ) -> FedResult<(Zeroizing<String>, String, String)> {
+        let row = sqlx::query(
+            "SELECT l.secret_id, l.owner_address, s.value_ciphertext_b64, s.nonce_b64
+             FROM secret_leases l JOIN user_secrets s ON s.site_id=l.site_id
+               AND s.id=l.secret_id AND s.owner_address=l.owner_address
+             WHERE l.site_id=$1 AND l.id=$2",
+        )
+        .bind(self.site_id())
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let sid: String = row.get("secret_id");
+        let owner: String = row.get("owner_address");
+        let aad = secret_aad(self.site_id(), &sid, &owner);
+        let bytes = self
+            .secrets_key
+            .decrypt(row.get("value_ciphertext_b64"), row.get("nonce_b64"), &aad)
+            .map_err(|_| FedError::conflict("Owner must update the secret value"))?;
+        let plaintext = std::str::from_utf8(&bytes)
+            .map_err(|_| FedError::Internal(anyhow::anyhow!("Invalid secret encoding")))?;
+        let updated = sqlx::query(
+            "UPDATE secret_leases SET used_count=used_count+1
+             WHERE site_id=$1 AND id=$2 AND revoked=0 AND expires_at_ms>$3 AND used_count<max_uses",
+        )
+        .bind(self.site_id())
+        .bind(id)
+        .bind(dt_to_ms(Utc::now()))
+        .execute(tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(FedError::Gone("Secret grant expired or exhausted".into()));
+        }
+        Ok((Zeroizing::new(plaintext.to_owned()), sid, owner))
+    }
+
+    /// A remote execution must already have been verified by the peer endpoint.
+    /// Check eligibility and consumption under one lock to serialize revocations.
+    pub(crate) async fn redeem_thread_secret(
+        &self,
+        secret_name: &str,
+        attempt: &AttemptTokenContext,
+        requester_address: &str,
+        source_ip: &str,
+        user_agent: &str,
+    ) -> FedResult<Zeroizing<String>> {
+        let name = validate_secret_name(secret_name.trim().trim_start_matches('$'))?;
+        let mut tx = self.db.begin_write().await?;
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
-        let now_str = fmt_rfc3339(now);
-        let wake_str = attempt.wake_id.hyphenated().to_string();
-        let agent_canon = attempt.conversation_address.as_canonical();
-
-        let mut tx = self.db.begin_write().await?;
-        let requester_addr: String = sqlx::query_scalar(
-            "SELECT requester_address FROM thread_wakes
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+        let agent = &attempt.conversation_address;
+        let requester = if agent.site == self.site_id() {
+            self.local_secret_requester_tx(&mut tx, attempt, now_ms)
+                .await
+        } else {
+            // A peer receipt spends the nonce before this transaction. Recheck
+            // mutable peer and wake state under the grant's consumption lock.
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM thread_wakes w
+                 JOIN peer_sites p ON p.site_id=w.site_id AND p.remote_site_id=w.executing_site
+                 JOIN site_pins s ON s.site_id=p.site_id AND s.remote_site_id=p.remote_site_id
+                 WHERE w.site_id=$1 AND w.home_site=$1 AND w.thread_id=$2 AND w.wake_id=$3
+                   AND w.executing_site=$4 AND w.target_membership_id=$5 AND w.requester_address=$6
+                   AND w.wake_mode='thread_wake' AND w.status IN ('waiting','admitted')
+                   AND p.blocked=0 AND length(s.trust_domain)>0)",
+            )
+            .bind(self.site_id())
+            .bind(&attempt.thread.thread_id)
+            .bind(attempt.wake_id.to_string())
+            .bind(&agent.site)
+            .bind(&attempt.membership_id)
+            .bind(requester_address)
+            .fetch_one(&mut *tx)
+            .await?;
+            if live && attempt.lease_expires_at > now {
+                Ok(requester_address.to_owned())
+            } else {
+                Err(FedError::Forbidden("Remote execution unavailable".into()))
+            }
+        };
+        let id = if requester.is_ok() {
+            self.list_authorized_secret_leases_tx(
+                &mut tx,
+                &attempt.thread,
+                agent,
+                &attempt.membership_id,
+                now_ms,
+            )
+            .await?
+            .into_iter()
+            .find_map(|(n, id)| n.eq_ignore_ascii_case(&name).then_some(id))
+        } else {
+            None
+        };
+        let result = if let Some(id) = id.as_ref() {
+            self.consume_secret_grant_tx(&mut tx, id).await
+        } else {
+            Err(FedError::Forbidden(
+                "No active thread grant for this execution".into(),
+            ))
+        };
+        // Only log a known grant name, never an arbitrary caller-supplied lookup.
+        let audit = sqlx::query(
+            "SELECT secret_name, owner_address, post_seq FROM secret_leases
+             WHERE site_id=$1 AND home_site=$2 AND thread_id=$3
+               AND granted_at IS NOT NULL AND secret_name=$4 COLLATE NOCASE
+               AND ($5 IS NULL OR id=$5)
+             ORDER BY post_seq DESC LIMIT 1",
         )
         .bind(self.site_id())
         .bind(&attempt.thread.home_site)
         .bind(&attempt.thread.thread_id)
-        .bind(&wake_str)
+        .bind(&name)
+        .bind(&id)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::Forbidden("Originating wake not found".into()))?;
-
-        let matches = self
-            .list_authorized_secret_leases_tx(
-                &mut *tx,
-                &attempt.thread,
-                &agent_canon,
-                &wake_str,
-                attempt.post_seq,
-                &requester_addr,
-                Some(name),
-                now_ms,
-            )
-            .await?;
-
-        if matches.is_empty() {
-            return Err(FedError::Forbidden(format!(
-                "No active secret lease for '{name}' is bound to this execution"
-            )));
-        }
-        if matches.len() > 1 {
-            return Err(FedError::with_code(
-                409,
-                "ambiguous_secret_name",
-                format!("Multiple active secret leases match '{name}' for this execution"),
-                None,
-            ));
-        }
-
-        let (lease_id, secret_id, _sname, owner_address, ct, nonce) = matches.into_iter().next().unwrap();
-
-        let aad = secret_aad(self.site_id(), &secret_id, &owner_address);
-        let raw_bytes = self.secrets_key.decrypt(&ct, &nonce, &aad).map_err(|_| {
-            FedError::conflict(
-                "Secret cannot be decrypted with the current site secrets key; owner must rotate its value",
-            )
-        })?;
-        let raw_secret = Zeroizing::new(
-            std::str::from_utf8(&raw_bytes)
-                .map_err(|e| FedError::Internal(anyhow::anyhow!("Invalid UTF-8 secret: {e}")))?
-                .to_owned(),
-        );
-
-        let upd = sqlx::query(
-            "UPDATE secret_leases
-             SET used_count = used_count + 1
-             WHERE site_id = $1 AND id = $2
-               AND revoked = 0 AND expires_at_ms > $3 AND used_count < max_uses",
-        )
-        .bind(self.site_id())
-        .bind(&lease_id)
-        .bind(now_ms)
-        .execute(&mut *tx)
         .await?;
-        if upd.rows_affected() == 0 {
-            return Err(FedError::Gone("Secret lease expired or exhausted".into()));
-        }
-
-        let log_id = new_uuid_v4_string();
-        let ua_clean: String = user_agent
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(256)
-            .collect();
+        let ua_clean: String = match &result {
+            Ok((value, _, _)) if !user_agent.contains(value.as_str()) => user_agent
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect(),
+            _ => String::new(),
+        };
         sqlx::query(
             "INSERT INTO secret_access_logs (
-                id, site_id, secret_id, lease_id, accessed_at, source_ip,
-                worker_id, harness, agent_address, turn_id, attempt_id, user_agent
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                id, site_id, secret_id, lease_id, accessed_at, source_ip, worker_id,
+                harness, agent_address, turn_id, attempt_id, user_agent, executing_site,
+                home_site, thread_id, requester_address, owner_address, post_seq, secret_name, outcome
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
         )
-        .bind(&log_id)
+        .bind(new_uuid_v4_string())
         .bind(self.site_id())
-        .bind(&secret_id)
-        .bind(&lease_id)
-        .bind(&now_str)
+        .bind(result.as_ref().ok().map(|(_, sid, _)| sid))
+        .bind(id)
+        .bind(fmt_rfc3339(now))
         .bind(source_ip)
         .bind(&attempt.worker_id)
         .bind(&attempt.harness)
-        .bind(&agent_canon)
-        .bind(attempt.turn_id.hyphenated().to_string())
-        .bind(attempt.attempt_id.hyphenated().to_string())
-        .bind(&ua_clean)
+        .bind(agent.as_canonical())
+        .bind(attempt.turn_id.to_string())
+        .bind(attempt.attempt_id.to_string())
+        .bind(ua_clean)
+        .bind(&agent.site)
+        .bind(&attempt.thread.home_site)
+        .bind(&attempt.thread.thread_id)
+        .bind(requester.as_deref().ok())
+        .bind(audit.as_ref().map(|r| r.get::<&str, _>("owner_address")))
+        .bind(audit.as_ref().map(|r| r.get::<i64, _>("post_seq")))
+        .bind(audit.as_ref().map_or("[unknown]", |r| r.get("secret_name")))
+        .bind(if result.is_ok() { "granted" } else { "denied" })
         .execute(&mut *tx)
         .await?;
-
-        let updated_secret = self
-            .load_user_secret_dto_tx(&mut *tx, &owner_address, &secret_id, now_ms)
-            .await?;
+        let updated = if let Ok((_, sid, owner)) = &result {
+            self.load_user_secret_dto_tx(&mut tx, owner, sid, now_ms)
+                .await?
+        } else {
+            None
+        };
         tx.commit().await?;
-
-        if let Some(dto) = updated_secret
+        if let Some(dto) = updated
             && let Ok(payload) = serde_json::to_value(&dto)
         {
             self.publish_studio_event_with_audience(
@@ -1576,11 +1557,10 @@ impl FederationEngine {
                 None,
                 None,
                 &payload,
-                crate::federation::EventAudience::user(&owner_address),
+                crate::federation::EventAudience::user(&dto.owner_address),
             );
         }
-
-        Ok(raw_secret)
+        result.map(|(value, _, _)| value)
     }
 }
 

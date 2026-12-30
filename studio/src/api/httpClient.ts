@@ -23,6 +23,7 @@ import type {
   ResourceSharePolicy,
   SecretAccessDetail,
   SecretLease,
+  ThreadSecretGrant,
   SiteInfo,
   SlotExternalPolicy,
   SlotLocalPolicy,
@@ -1511,7 +1512,11 @@ export const apiDeleteCronjob = (jobId: string) =>
 export const apiRunCronjobNow = (jobId: string, forcePrompt = false) =>
   post<CronjobRunNowApiResponse>(`/fed/v1/cronjobs/${enc(jobId)}/run`, { forcePrompt });
 
-// Encrypted User Secrets & Bounded Capability Leases
+// Encrypted user secrets and thread grants
+export const fetchThreadSecretGrants = (threadId: string) =>
+  get<ThreadSecretGrant[]>(`/fed/v1/threads/${enc(threadId)}/secret-grants`);
+export const apiSetSecretGrantSites = (leaseId: string, allowedSites: string[], expectedAllowedSites: string[]) =>
+  put<void>(`/fed/v1/me/secret-leases/${enc(leaseId)}/sites`, { allowedSites, expectedAllowedSites });
 export const fetchUserSecrets = async (): Promise<UserSecret[]> =>
   get<UserSecret[]>('/fed/v1/me/secrets');
 export const apiCreateUserSecret = (input: CreateUserSecretInput) =>

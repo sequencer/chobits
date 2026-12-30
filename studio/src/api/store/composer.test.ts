@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_IDENTITIES, INITIAL_THREADS } from '../../__tests__/fixtures';
+import { recordMintedSecretLeases } from '../../lib/secretLeaseTokens';
 import type { Attachment, Thread } from '../../types/models';
 import * as api from '../httpClient';
 import { createComposerActions } from './composer';
@@ -71,6 +72,25 @@ function fixture(
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each([false, true])('retries a failed secret grant, then leaves copied names inert (remote: %s)', async (remote) => {
+  const post = vi.spyOn(api, 'apiCreatePost').mockRejectedValueOnce(new Error('Rejected'))
+    .mockResolvedValueOnce({ status: 'rejected', error: 'Try again' }).mockResolvedValue({ status: 'pending' });
+  const body = 'Use 🔒$REPO_TOKEN';
+  const { actions, thread, getDraft } = fixture(remote, body);
+  recordMintedSecretLeases(thread.id, [{
+    secretName: 'REPO_TOKEN', leaseId: 'grant', secretId: 'secret', ttlSpec: '1h',
+    maxUses: 5, expiresAt: '2099-01-01T00:00:00Z', uri: 'chobits-secret-ref://REPO_TOKEN',
+  }]);
+  expect((await actions.submitPost(thread.id, undefined)).ok).toBe(false);
+  expect(getDraft()).toBe(body);
+  expect((await actions.submitPost(thread.id, undefined)).ok).toBe(false);
+  expect(getDraft()).toBe(body);
+  expect((await actions.submitPost(thread.id, { silent: true })).ok).toBe(true);
+  actions.setComposerDraft(thread.id, body);
+  await actions.submitPost(thread.id, undefined);
+  expect(post.mock.calls.map(([, payload]) => payload.secretLeaseIds)).toEqual([['grant'], ['grant'], ['grant'], undefined]);
+});
 
 it.each([false, true])('submits explicit Silent Note intent even with an empty wake plan (remote: %s)', async (remote) => {
   const post = vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'pending', pending: true });

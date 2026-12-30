@@ -13,10 +13,10 @@ use crate::artifacts::{
     extract_tar_zst_safe, hash_file_streaming, package_directory_tar_zst, validate_rel_components,
     validate_single_file_for_upload, write_file_noreplace_in_workspace,
 };
-use crate::checkpoint::SteerSecretSink;
+use crate::checkpoint::SecretRedactor;
 use crate::config::realpath_best_effort;
 use crate::prompt::{
-    ParticipantDirectory, extract_secret_lease_tokens, rewrite_secrets_for_cli,
+    ParticipantDirectory, rewrite_secrets_for_cli,
     unique_attachments, xml_escape, xml_escape_attr,
 };
 use crate::runtime::TurnContext;
@@ -86,36 +86,15 @@ pub struct ActiveAgentTurn {
     pub read_only: bool,
     pub participants: Vec<(String, String)>,
     pub attachments: Vec<AttachmentManifest>,
-    pub secret_leases: HashMap<String, String>,
+    pub redactor: SecretRedactor,
 }
 
 impl ActiveAgentTurn {
     /// Construct active turn state strictly from a claimed v3 [`TurnContext`].
     pub fn from_turn_context(ctx: &TurnContext, read_only: bool) -> Self {
         let snap = &ctx.claimed.input_snapshot;
-        let meta = snap.payload.metadata_map();
         let participants_dir = ParticipantDirectory::from_claimed(&ctx.claimed);
         let attachments = unique_attachments(snap);
-
-        let mut secret_leases = HashMap::new();
-        for (name, ref_or_lease) in &ctx.claimed.secret_leases {
-            let clean_name = name.trim();
-            if !clean_name.is_empty() {
-                secret_leases.insert(clean_name.to_owned(), ref_or_lease.clone());
-            }
-        }
-        let mut scan_secrets = |text: &str| {
-            for (name, token) in extract_secret_lease_tokens(text) {
-                secret_leases.entry(name).or_insert(token);
-            }
-        };
-        for p in &snap.thread_context {
-            scan_secrets(&p.body);
-        }
-        scan_secrets(&snap.payload.text);
-        if let Some(q) = meta.and_then(|m| m.get("quote")).and_then(Value::as_str) {
-            scan_secrets(q);
-        }
 
         let effective_ro = read_only
             || ctx.is_btw()
@@ -129,7 +108,7 @@ impl ActiveAgentTurn {
             read_only: effective_ro,
             participants: participants_dir.ordered().to_vec(),
             attachments,
-            secret_leases,
+            redactor: ctx.secret_redactor(),
         }
     }
 
@@ -166,17 +145,6 @@ impl ActiveAgentTurn {
             sha256: sha,
             ..att
         });
-    }
-
-    fn register_secret_leases(&mut self, leases: &[(String, String)]) {
-        for (name, token) in leases {
-            let clean_name = name.trim();
-            let clean_tok = token.trim();
-            if !clean_name.is_empty() && !clean_tok.is_empty() {
-                self.secret_leases
-                    .insert(clean_name.to_owned(), clean_tok.to_owned());
-            }
-        }
     }
 }
 
@@ -406,33 +374,6 @@ impl AgentSessionHandle {
             url_file_path,
         }
     }
-
-    pub fn register_secret_leases(&self, leases: &[(String, String)]) {
-        if leases.is_empty() {
-            return;
-        }
-        let slot_opt = lock_unpoisoned(&self.current_slot).clone();
-        if let Some(slot) = slot_opt
-            && let Some(active) = lock_unpoisoned(&slot.active_turn).as_mut()
-        {
-            active.register_secret_leases(leases);
-        }
-    }
-
-    pub fn secret_sink(&self) -> SteerSecretSink {
-        let current_slot = Arc::clone(&self.current_slot);
-        Arc::new(move |leases: &[(String, String)]| {
-            if leases.is_empty() {
-                return;
-            }
-            let slot_opt = lock_unpoisoned(&current_slot).clone();
-            if let Some(slot) = slot_opt
-                && let Some(active) = lock_unpoisoned(&slot.active_turn).as_mut()
-            {
-                active.register_secret_leases(leases);
-            }
-        })
-    }
 }
 
 impl Drop for AgentSessionHandle {
@@ -460,18 +401,6 @@ impl ActiveTurnGuard {
             self.server.port(),
             self.slot.token
         )
-    }
-
-    pub fn secret_sink(&self) -> SteerSecretSink {
-        let slot = Arc::clone(&self.slot);
-        Arc::new(move |leases: &[(String, String)]| {
-            if leases.is_empty() {
-                return;
-            }
-            if let Some(active) = lock_unpoisoned(&slot.active_turn).as_mut() {
-                active.register_secret_leases(leases);
-            }
-        })
     }
 }
 
@@ -901,7 +830,7 @@ fn dispatch_request(inner: &ServerInner, req: ParsedHttpRequest) -> BridgeRespon
         }
         ("GET", p) if p.starts_with("/secret/") => {
             let name = p.trim_start_matches("/secret/");
-            handle_get_secret(inner, &active, name)
+            handle_get_secret(inner, &active, &percent_decode_path_segment(name))
         }
         _ => BridgeResponse::err(
             404,
@@ -1068,30 +997,9 @@ fn post_idempotent_upstream(
     ))
 }
 
-fn scrub_text_and_collect_secrets(
-    raw: &str,
-    discovered_secrets: &mut Vec<(String, String)>,
-    seen_secrets: &mut HashSet<(String, String)>,
-) -> String {
-    for (name, tok) in extract_secret_lease_tokens(raw) {
-        if seen_secrets.insert((name.clone(), tok.clone())) {
-            discovered_secrets.push((name, tok));
-        }
-    }
-    let step1 = rewrite_secrets_for_cli(raw);
-
+fn scrub_secret_references(raw: &str) -> String {
     HTTP_SECRET_URL_RE
-        .replace_all(&step1, |caps: &regex::Captures<'_>| {
-            let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let tok = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            if !name.is_empty()
-                && !tok.is_empty()
-                && seen_secrets.insert((name.to_owned(), tok.to_owned()))
-            {
-                discovered_secrets.push((name.to_owned(), tok.to_owned()));
-            }
-            format!("${name}")
-        })
+        .replace_all(&rewrite_secrets_for_cli(raw), "$$$1")
         .into_owned()
 }
 
@@ -1133,13 +1041,9 @@ fn record_attachments_from_json(active: &mut ActiveAgentTurn, val: &Value) {
     }
 }
 
-fn scrub_post_body_in_place(
-    post: &mut Value,
-    discovered_secrets: &mut Vec<(String, String)>,
-    seen_secrets: &mut HashSet<(String, String)>,
-) {
+fn scrub_post_body_in_place(post: &mut Value) {
     if let Some(body) = post.get("body").and_then(Value::as_str).map(ToOwned::to_owned) {
-        let clean = scrub_text_and_collect_secrets(&body, discovered_secrets, seen_secrets);
+        let clean = scrub_secret_references(&body);
         if let Some(obj) = post.as_object_mut() {
             obj.insert("body".into(), Value::String(clean));
         }
@@ -1177,15 +1081,8 @@ fn scrub_posts_and_roster(
     }
 
     let participants = ParticipantDirectory::from_addresses(addrs.iter().map(String::as_str));
-    let mut discovered_secrets = Vec::new();
-    let mut seen_secrets = HashSet::new();
-
     if let Some(summary) = raw_json.get("summary").and_then(Value::as_str).map(ToOwned::to_owned) {
-        let clean = scrub_text_and_collect_secrets(
-            &summary,
-            &mut discovered_secrets,
-            &mut seen_secrets,
-        );
+        let clean = scrub_secret_references(&summary);
         if let Some(obj) = raw_json.as_object_mut() {
             obj.insert("summary".into(), Value::String(clean));
         }
@@ -1196,22 +1093,21 @@ fn scrub_posts_and_roster(
         if let Some(arr) = raw_json.get_mut(key).and_then(Value::as_array_mut) {
             scrubbed_any_nested = true;
             for p in arr {
-                scrub_post_body_in_place(p, &mut discovered_secrets, &mut seen_secrets);
+                scrub_post_body_in_place(p);
             }
         }
     }
     if let Some(post) = raw_json.get_mut("post").filter(|v| v.is_object()) {
         scrubbed_any_nested = true;
-        scrub_post_body_in_place(post, &mut discovered_secrets, &mut seen_secrets);
+        scrub_post_body_in_place(post);
     }
     if !scrubbed_any_nested {
-        scrub_post_body_in_place(raw_json, &mut discovered_secrets, &mut seen_secrets);
+        scrub_post_body_in_place(raw_json);
     }
 
-    if (!discovered_secrets.is_empty() || !active.attachments.is_empty())
+    if !active.attachments.is_empty()
         && let Some(guard_active) = lock_unpoisoned(&state.active_turn).as_mut()
     {
-        guard_active.register_secret_leases(&discovered_secrets);
         for att in &active.attachments {
             guard_active.merge_attachment(att.clone());
         }
@@ -1591,7 +1487,7 @@ fn handle_post_reply(
 
     let mut payload = Map::new();
     payload.insert("inReplyTo".into(), json!(req.to));
-    payload.insert("text".into(), Value::String(req.text));
+    payload.insert("text".into(), Value::String(active.redactor.scrub(req.text)));
     if !resolved_manifests.is_empty() {
         payload.insert("attachments".into(), json!(resolved_manifests));
     }
@@ -2892,15 +2788,12 @@ fn handle_get_secret(
     if name.is_empty() {
         return BridgeResponse::err(400, "Secret name is required");
     }
-    let has_lease = active
-        .secret_leases
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case(name));
-    if !has_lease {
-        return BridgeResponse::err(
-            404,
-            format!("Secret '{name}' is not leased in the current turn"),
-        );
+    // Grants can change during a turn. The server checks the active attempt,
+    // membership, site consent and remaining uses on every request.
+    if !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'-'))
+    {
+        return BridgeResponse::err(400, "Invalid secret reference");
     }
     let encoded_name: String = form_urlencoded::byte_serialize(name.as_bytes()).collect();
     let url = format!("{}/fed/v1/agent/secrets/{encoded_name}", inner.server_url);
@@ -2920,11 +2813,15 @@ fn handle_get_secret(
     if !(200..300).contains(&status) {
         return upstream_error_response(status, &bytes, false);
     }
+    let Ok(value) = std::str::from_utf8(&bytes) else {
+        return BridgeResponse::err(502, "Invalid upstream secret response");
+    };
+    active.redactor.register(value);
     BridgeResponse {
         status: 200,
         reason: "OK",
         content_type: "text/plain; charset=utf-8".to_owned(),
-        extra_headers: Vec::new(),
+        extra_headers: vec![("Cache-Control".into(), "no-store".into())],
         body: BridgeBody::Bytes(bytes.to_vec()),
     }
 }
@@ -3059,7 +2956,7 @@ mod tests {
             read_only: false,
             participants: vec![],
             attachments: vec![],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
         let url1 = guard.url();
         assert_eq!(fs::read_to_string(session.url_file_path()).unwrap().trim(), url1);
@@ -3082,7 +2979,7 @@ mod tests {
             read_only: false,
             participants: vec![],
             attachments: vec![],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
         assert_ne!(guard2.url(), url1);
         assert_eq!(client.get(format!("{url1}/thread")).send().unwrap().status().as_u16(), 401);
@@ -3162,6 +3059,9 @@ mod tests {
                     }))
                     .unwrap(),
                 ),
+                ("GET", "/fed/v1/agent/secrets/API_KEY%40home") => {
+                    (200, "text/plain", b"remote-value".to_vec())
+                }
                 ("GET", "/fed/v1/agent/secrets/API_KEY") => {
                     assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer tok"));
                     (200, "text/plain", b"super-secret".to_vec())
@@ -3195,8 +3095,6 @@ mod tests {
         let bridge = AgentBridgeServer::bind(&up.addr).unwrap();
         let session = bridge.register_session();
         let dir = tempfile::tempdir().unwrap();
-        let mut secrets = HashMap::new();
-        secrets.insert("API_KEY".to_owned(), "chobits-secret-ref://API_KEY".to_owned());
         let guard = session.activate_turn(ActiveAgentTurn {
             agent_token: "tok".to_owned(),
             conversation_address: "coder@site-a~11111111-2222-4333-8444-555555555555".to_owned(),
@@ -3205,7 +3103,7 @@ mod tests {
             read_only: false,
             participants: vec![],
             attachments: vec![],
-            secret_leases: secrets,
+            redactor: Default::default(),
         });
 
         let client = Client::new();
@@ -3220,10 +3118,20 @@ mod tests {
         let reply_xml = reply.text().unwrap();
         assert!(reply_xml.contains("post_seq=\"19\""));
 
-        // Bound secret redemption calls /fed/v1/agent/secrets/API_KEY
+        // A new grant can be redeemed after the turn has started. Always call /fed/v1/agent/secrets/API_KEY
         let sec = client.get(format!("{}/secret/API_KEY", guard.url())).send().unwrap();
         assert_eq!(sec.status().as_u16(), 200);
         assert_eq!(sec.text().unwrap(), "super-secret");
+        let remote = client.get(format!("{}/secret/API_KEY%40home", guard.url())).send().unwrap();
+        assert_eq!(remote.text().unwrap(), "remote-value");
+        let reply = client.post(format!("{}/reply", guard.url()))
+            .body(serde_json::to_vec(&json!({"to": 12, "text": "super-secret remote-value"})).unwrap())
+            .send().unwrap();
+        assert!(reply.status().is_success());
+        let bodies = up.bodies.lock().unwrap();
+        let body: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+        assert_eq!(body["text"], "[REDACTED] [REDACTED]");
+        drop(bodies);
 
         // Post detail handles {chain, post, replies}
         let post_xml = client
@@ -3350,7 +3258,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
 
         let client = Client::new();
@@ -3528,7 +3436,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
 
         let client = Client::new();
@@ -3810,7 +3718,7 @@ mod tests {
                 sha256: dl_sha.clone(),
                 ..Default::default()
             }],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
 
         let client = Client::new();
@@ -3909,7 +3817,7 @@ mod tests {
                 sha256: dl_sha.clone(),
                 ..Default::default()
             }],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
         let redir_res = client
             .get(format!("{}/download?ref=input.txt&format=json", redir_guard.url()))
@@ -3980,7 +3888,7 @@ mod tests {
                 sha256: dl_sha.clone(),
                 ..Default::default()
             }],
-            secret_leases: HashMap::new(),
+            redactor: Default::default(),
         });
 
         // 503 babylon_unavailable on upload (JSON + text)

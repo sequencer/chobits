@@ -198,9 +198,9 @@ export function useSlashCommandWizard({
   const confirmLease = async () => {
     if (!wizard || wizard.stage !== 'lease' || mintingLease) return;
     const ttlTrimmed = wizard.ttl.trim();
-    const parsedMaxUses = Number.parseInt(wizard.maxUses.trim(), 10);
+    const parsedMaxUses = Number(wizard.maxUses.trim());
     if (!ttlTrimmed) { core.patchState({ error: t('slashSecretInvalidTtl') }); return; }
-    if (!Number.isInteger(parsedMaxUses) || parsedMaxUses < 1) { core.patchState({ error: t('slashSecretInvalidCount') }); return; }
+    if (!Number.isInteger(parsedMaxUses) || parsedMaxUses < 1 || parsedMaxUses > 10000) { core.patchState({ error: t('slashSecretInvalidCount') }); return; }
     setMintingLease(true);
     core.patchState({ error: null });
     const res = await mintSecretLeases({
@@ -251,7 +251,7 @@ export function useSlashCommandWizard({
   const openAtAnchor = (anchorStart: number, anchorEnd: number, stage: SlashWizardStage, el?: HTMLTextAreaElement | null) =>
     setWizard({
       anchorStart, anchorEnd, coords: core.measureAnchor(anchorStart, el), stage,
-      fuzzyQuery: '', activeKey: '', selectedSecretIds: [], ttl: '1h', maxUses: '1', transitionPhase: 'entering', error: null,
+      fuzzyQuery: '', activeKey: '', selectedSecretIds: [], ttl: '1h', maxUses: '5', transitionPhase: 'entering', error: null,
     });
 
   return {
@@ -404,6 +404,7 @@ export const SlashCommandMenu = memo(function SlashCommandMenu({
         </>
       ) : (
         <div className="cb-slash-lease-form" onKeyDown={onLeaseKeyDown} data-testid={`${testIdPrefix}-lease-form`}>
+          <p className="cb-slash-grant-warning" role="alert">{t('slashGrantWarning')}</p>
           <div className="cb-slash-selected-chips">
             {selectedSecrets.map((sec) => <Tag key={sec.id} type="teal" size="sm">🔒${sec.name}</Tag>)}
           </div>

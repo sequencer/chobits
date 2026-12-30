@@ -484,6 +484,7 @@ impl AttemptCheckpointer {
                 rewritten.instruction = if let Some(ref snap) = steer.input_snapshot {
                     let mut steer_claimed = self.claimed.clone();
                     steer_claimed.input_snapshot = snap.clone();
+                    steer_claimed.secret_leases.clear();
                     let cur_sid = st.pending_session_id.as_deref().unwrap_or(&st.session_id);
                     if !cur_sid.trim().is_empty() {
                         steer_claimed.harness_binding.session_id = cur_sid.to_owned();
@@ -1323,23 +1324,6 @@ fn replace_secret_uris(text: &str, mut on_match: impl FnMut(&mut String, &str, &
     out
 }
 
-/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into
-/// `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)`.
-pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
-    let base = server_url.trim_end_matches('/');
-    replace_secret_uris(text, |out, token, name| {
-        out.push('$');
-        out.push_str(name);
-        out.push_str(" (");
-        if !base.is_empty() {
-            out.push_str(base);
-        }
-        out.push_str("/fed/v1/secret-leases/");
-        out.push_str(token);
-        out.push(')');
-    })
-}
-
 /// Redact `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs down to
 /// `$<SECRET_NAME>` so fuse drafts and summaries never embed live secret lease URLs.
 pub fn redact_secrets_to_names(text: &str) -> String {
@@ -1347,39 +1331,6 @@ pub fn redact_secrets_to_names(text: &str) -> String {
         out.push('$');
         out.push_str(name);
     })
-}
-
-/// Extract deduplicated `(secret_name, http_url)` pairs for valid `chobits-secret://` URIs.
-pub fn extract_secret_leases(text: &str, server_url: &str) -> Vec<(String, String)> {
-    const PREFIX: &str = "chobits-secret://";
-    if !text.contains(PREFIX) {
-        return Vec::new();
-    }
-    let base = server_url.trim_end_matches('/');
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut rest = text;
-    while let Some(idx) = rest.find(PREFIX) {
-        let after = &rest[idx + PREFIX.len()..];
-        if let Some((token, name, consumed)) = parse_secret_uri_at(after) {
-            let url = if base.is_empty() {
-                format!("/fed/v1/secret-leases/{token}")
-            } else {
-                format!("{base}/fed/v1/secret-leases/{token}")
-            };
-            if seen.insert(url.clone()) {
-                out.push((name.to_owned(), url));
-            }
-            rest = &after[consumed..];
-        } else {
-            rest = after;
-        }
-    }
-    out
-}
-
-pub fn rewrite_turn_uris(text: &str, base: &str, _allowed_hashes: &HashSet<String>) -> String {
-    rewrite_secrets_to_http(text, base)
 }
 
 /// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into `$<SECRET_NAME>`.
@@ -1407,32 +1358,6 @@ fn address_site(addr: &str) -> Option<&str> {
     let (_, rest) = addr.trim().split_once('@')?;
     let site = rest.split('~').next().unwrap_or(rest).trim();
     (!site.is_empty()).then_some(site)
-}
-
-fn collect_snapshot_secret_names(
-    snap: &InputSnapshot,
-    bound_leases: &std::collections::BTreeMap<String, String>,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for name in bound_leases.keys() {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-            out.push(trimmed.to_owned());
-        }
-    }
-    let mut scan = |t: &str| {
-        for (name, _url) in extract_secret_leases(t, "") {
-            if seen.insert(name.clone()) {
-                out.push(name);
-            }
-        }
-    };
-    for p in &snap.thread_context {
-        scan(&p.body);
-    }
-    scan(&snap.payload.text);
-    out
 }
 
 fn is_snapshot_read_only(snap: &InputSnapshot) -> bool {
@@ -1603,7 +1528,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
 
     let mut sections = Vec::new();
     let read_only = is_snapshot_read_only(snap);
-    let secret_names = collect_snapshot_secret_names(snap, &claimed.secret_leases);
+    let secret_names: Vec<_> = claimed.secret_leases.keys().collect();
     sections.push(format_thread_wake_context(
         base,
         claimed,
@@ -1704,6 +1629,9 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         ));
     }
 
+    if snap.payload.text.contains("🔒$") || !secret_names.is_empty() {
+        sections.push("Use erza secret NAME for local thread grants or NAME@home-site for explicitly approved home grants. Never publish the value.".into());
+    }
     if !secret_names.is_empty() {
         let mut s_lines = Vec::with_capacity(secret_names.len() + 2);
         s_lines.push("<secrets>".to_owned());
@@ -2447,7 +2375,7 @@ mod tests {
     }
 
     #[test]
-    fn build_turn_prompt_rewrites_secret_leases_and_appends_bearer_hint() {
+    fn build_turn_prompt_advertises_only_granted_names() {
         let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
         let mut claimed = sample_claimed_turn("sess-sec");
         claimed.input_snapshot.payload.text = format!(
@@ -2457,6 +2385,10 @@ mod tests {
         assert!(prompt.contains("Clone using $GITEA_TOKEN."));
         assert!(prompt.contains("chobits-secret://short/BAD"));
         assert!(prompt.contains(&format!("chobits-secret://{tok}/BAD/extra")));
+        assert!(!prompt.contains("<secrets>"));
+        claimed.secret_leases.insert("GITEA_TOKEN".into(), "private-grant-id".into());
+        let prompt = build_turn_prompt("", &claimed);
+        assert!(!prompt.contains("private-grant-id"));
         assert!(prompt.contains("<secrets>"));
         assert!(prompt.contains("- $GITEA_TOKEN (run: `erza secret GITEA_TOKEN`)"));
         assert!(!prompt.contains(&format!("chobits-secret://{tok}/GITEA_TOKEN")));

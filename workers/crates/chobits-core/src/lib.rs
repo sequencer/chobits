@@ -60,9 +60,9 @@ pub use hook_bridge::{
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{
     BTW_PURPOSES, BTW_WAKE_MODES, BtwRequest, build_btw_prompt, build_turn_prompt,
-    extract_secret_lease_tokens, extract_secret_leases, format_thread_wake_context,
-    normalize_btw_purpose, parse_btw_request, rewrite_secrets_for_cli, rewrite_secrets_to_http,
-    rewrite_turn_uris, rewrite_turn_uris_for_cli, unique_attachments, xml_escape, xml_escape_attr,
+    format_thread_wake_context,
+    normalize_btw_purpose, parse_btw_request, rewrite_secrets_for_cli,
+    rewrite_turn_uris_for_cli, unique_attachments, xml_escape, xml_escape_attr,
 };
 pub use pty::{PtyConfig, PtyError, PtySession, ScreenSnapshot, TerminalKey, VirtualTerminal};
 pub use runtime::{

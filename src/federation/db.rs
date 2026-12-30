@@ -375,6 +375,18 @@ impl FedDb {
             .execute(&mut *tx)
             .await?;
 
+        let has_thread_grants: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('secret_leases') WHERE name = 'granted_at')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_thread_grants {
+            sqlx::raw_sql(include_str!("../../sql/006_thread_secret_grants.sql"))
+                .execute(&mut *tx)
+                .await
+                .context("Migrating thread secret grants")?;
+        }
+
         // `threads.summary_author`: record committed summary authorship for workspace link resolution.
         let threads_has_summary_author: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'summary_author')",

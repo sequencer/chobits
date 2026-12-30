@@ -3,6 +3,7 @@ import { updateThreadActivity } from '../../lib/threadActivity';
 import { formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
+import { submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
@@ -135,6 +136,7 @@ export function createComposerActions({
       const payload = override?.secretLeaseIds?.length
         ? { ...basePayload, secretLeaseIds: override.secretLeaseIds }
         : basePayload;
+      const restoreGrants = isDirect ? undefined : submitDraftSecretLeases(threadId, payload.secretLeaseIds);
 
       // Capture unsent composer state so recoverable failures (409 stage_expired,
       // 503 babylon_unavailable / aigis_unavailable) never silently drop drafts.
@@ -149,6 +151,7 @@ export function createComposerActions({
         api.isAigisUnavailableError(err);
       const restoreComposerDraft = () => {
         if (isDirect) return;
+        if (!readDraft(threadId)?.trim()) restoreGrants?.();
         updateDrafts((p) => (p[threadId]?.trim() ? p : { ...p, [threadId]: savedDraft }));
         if (savedAttachments.length > 0) {
           setComposerAttachmentsByThread((p) => {
@@ -214,6 +217,7 @@ export function createComposerActions({
             ...payload,
             idempotencyKey: api.createIdempotencyKey(),
           });
+          if (res?.status === 'rejected' && restoreGrants) throw new Error(res.error ?? tStore(currentLoc, 'actionErrorFallback'));
           const durableOpId = res?.operationId ?? pendingOp.operationId;
           if (res?.thread?.id) {
             setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
@@ -253,7 +257,7 @@ export function createComposerActions({
           return { ok: true };
         } catch (err) {
           const error = formatActionError(err);
-          if (shouldPreserveDraftOnError(err)) {
+          if (restoreGrants || shouldPreserveDraftOnError(err)) {
             mapThread(threadId, (t) => ({
               ...t,
               pendingSubmissions: (t.pendingSubmissions ?? []).filter((s) => s.id !== pendingOp.id),
@@ -313,6 +317,7 @@ export function createComposerActions({
       }
       try {
         const res = await api.apiCreatePost(threadId, payload);
+        if (res?.status === 'rejected') throw new Error(res.error ?? tStore(currentLoc, 'actionErrorFallback'));
         if (res?.thread?.id) {
           setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
         } else if (res?.status === 'pending' || res?.pending) {

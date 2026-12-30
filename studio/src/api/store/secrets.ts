@@ -14,6 +14,7 @@ export function createSecretActions({ setSecrets }: Dependencies) {
   };
 
   return {
+    refreshUserSecrets: refreshSecretsBg,
     createUserSecret: (input) => runCatch(async () => {
       const secret = await api.apiCreateUserSecret(input);
       setSecrets((p) => upsertById(p, secret).sort((a, b) => a.name.localeCompare(b.name)));

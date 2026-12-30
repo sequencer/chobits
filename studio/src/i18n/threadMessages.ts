@@ -89,7 +89,7 @@ export const THREAD_MESSAGES = definePairs({
   readonlyTitle: ["只读权限：", "Read-only access:"], readonlyProjectBefore: ["你在项目", "has read permission on project"],
   readonlyProjectMiddle: ["中的权限为只读（管理员：", "(managed by"], readonlyProjectAfter: ["），无法在此话题发言。", ")."],
   readonlyNoProject: ["无法在此话题中发言。", "cannot post in this thread."], openProjectPermissions: ["打开项目与权限", "Open project & permissions"],
-  tabWrite: ["编写", "Write"], tabPreview: ["预览", "Preview"], btnMention: ["@ 提及", "@ Mention"], btnInsertSecret: ["/ 插入密钥租约", "/ Insert secret lease"],
+  tabWrite: ["编写", "Write"], tabPreview: ["预览", "Preview"], btnMention: ["@ 提及", "@ Mention"], btnInsertSecret: ["/ 插入密钥", "/ Insert secret"],
   btnAttachFile: ["附加文件", "Attach file"], btnInsertWorkspaceLink: ["插入工作区链接", "Insert workspace link"], noWorkspaceFiles: ["暂无可用的工作区文件。", "No workspace files available."],
   uploadingFile: ["上传中…", "Uploading…"], uploadFileError: ["文件上传失败：{error}", "File upload failed: {error}"],
   insertWorkspaceLinkHeading: ["插入工作区实时文件链接 (file:///)", "Insert live workspace file link (file:///)"],
