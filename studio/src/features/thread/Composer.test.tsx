@@ -125,7 +125,9 @@ it('allows a grant-only opening and keeps grant attachments out of saved drafts'
     </I18nProvider>,
   ));
   await click('#open');
-  expect(document.querySelector('[data-testid="new-thread-exit-btn"]')).toBeNull();
+  await click('[data-testid="new-thread-exit-btn"]');
+  expect(document.querySelector('[data-testid="new-thread-floating-modal"]')).toBeNull();
+  await click('#open');
   await act(async () => { beginDraftSecretMint(null)([grant]); });
   const create = document.querySelector<HTMLButtonElement>('[data-testid="new-thread-create-btn"]')!;
   expect(create.disabled).toBe(false);
@@ -148,6 +150,9 @@ it('allows a grant-only opening and keeps grant attachments out of saved drafts'
   expect(prompt().value).toBe(text);
   expect(document.querySelector('.cb-slash-attached-grants')).toBeNull();
   await act(async () => { beginDraftSecretMint(null)([grant]); });
+  await click('[data-testid="new-thread-exit-btn"]');
+  await click('[data-testid="new-thread-draft-keep-btn"]');
+  expect(prompt().value).toBe(text);
   const backdrop = document.querySelector<HTMLElement>('[data-testid="new-thread-floating-modal"]')!;
   await act(async () => {
     backdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));

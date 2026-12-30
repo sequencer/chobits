@@ -238,7 +238,7 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     const modalEl = document.querySelector('[data-testid="new-thread-floating-modal"]')!;
     expect(modalEl.textContent).not.toContain('Clean scratchpad by default');
     expect(modalEl.textContent).not.toContain('默认空白暂存目录');
-    expect(document.querySelector('[data-testid="new-thread-exit-btn"]')).toBeNull();
+    expect(modalEl.querySelector('[data-testid="new-thread-exit-btn"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="new-thread-repo-panel"]')).toBeNull();
 
     const bottomBar = document.querySelector('[data-testid="new-thread-bottom-bar"]')!;

@@ -469,6 +469,20 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
             onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
             onDrop={handleCanvasDrop}
           >
+            <div className="cb-nt-exit">
+              <IconButton
+                kind="ghost"
+                size="lg"
+                align="bottom-end"
+                className="cb-nt-tool-btn"
+                label={t('newThreadExitBtn')}
+                disabled={attachingCopy || submitting || draftActionBusy || mentionWizard.spawningAgent || slashWizard.mintingLease}
+                data-testid="new-thread-exit-btn"
+                onClick={requestExit}
+              >
+                <Close size={20} />
+              </IconButton>
+            </div>
             <GhostMirrorOverlay text={prompt} cursor={ghostCompletion.cursor} ghostSuffix={ghostCompletion.ghostSuffix} onAccept={ghostCompletion.acceptSuggestion} mirrorRef={ghostCompletion.mirrorRef} className="cb-nt-ghost-mirror" testId="new-thread-ghost" />
             <textarea
               id="new-thread-prompt-input" ref={promptRef} className="cb-nt-borderless-textarea" disabled={submitting}

@@ -199,8 +199,16 @@
   &.is-compact .cb-nt-borderless-textarea { min-block-size: 9rem; }
 }
 
+.cb-nt-exit {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  z-index: 2;
+}
+
 .cb-nt-borderless-textarea, .cb-nt-ghost-mirror {
-  padding: $spacing-07;
+  padding: var(--cb-prompt-padding, #{$spacing-07});
+  padding-inline-end: $spacing-10;
   overflow-wrap: break-word;
   word-break: break-word;
   @include type.type-style('body-02');
@@ -368,14 +376,8 @@ html[data-vv-keyboard='true'] {
     overflow-y: auto;
   }
 
-  .cb-nt-borderless-textarea {
-    min-block-size: 5rem;
-    padding: $spacing-04;
-  }
-
-  .cb-nt-ghost-mirror {
-    padding: $spacing-04;
-  }
+  .cb-nt-canvas { --cb-prompt-padding: #{$spacing-04}; }
+  .cb-nt-borderless-textarea { min-block-size: 5rem; }
 }
 
 .cb-identity-popover {
@@ -447,8 +449,8 @@ html[data-vv-keyboard='true'] {
   .cb-connect-shell { grid-template-columns: minmax(0, 1fr); }
   .cb-connect-sidebar { border-inline-end: none; border-block-end: 1px solid var(--cds-border-subtle-01); padding: $spacing-05; }
   .cb-connect-content { padding: $spacing-04 $spacing-05 $spacing-06; }
-  .cb-nt-borderless-textarea { min-block-size: 17rem; padding: $spacing-05; }
-  .cb-nt-ghost-mirror { padding: $spacing-05; }
+  .cb-nt-canvas { --cb-prompt-padding: #{$spacing-05}; }
+  .cb-nt-borderless-textarea { min-block-size: 17rem; }
 
   .cb-nt-floating-container.cb-nt-floating-container,
   .cb-nt-floating-body.cds--modal-content {
