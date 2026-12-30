@@ -179,6 +179,67 @@ describe('git marks and workspace git status', () => {
     expect(multi.marks.get('/workspaces/ws/scratch/tmp.txt', false)).toBeUndefined();
     expect(multi.getLineStats(multi.repos[0]!, 'a.txt', 'a1', 'a2')).toEqual({ added: 3, removed: 1 });
   });
+
+  it('does not synthesize phantom deleted entries when authoritative statusByPath is present', () => {
+    // Simulate a newly attached repo whose files are empty or truncated at the 500-entry listing cap,
+    // while headFiles contains tracked paths and statusByPath is authoritatively empty `{}`.
+    const clean = deriveWorkspaceGitRepos('/workspaces/ws', [], {
+      isGitRepo: false,
+      branch: '',
+      commit: '',
+      headFiles: {},
+      repos: [
+        {
+          root: 'app',
+          branch: 'main',
+          commit: 'abcdef1',
+          headFiles: {
+            'README.md': '# App\n',
+            'target/fixture.txt': 'tracked under target\n',
+            'symlink.txt': 'README.md',
+          },
+          statusByPath: {},
+        },
+      ],
+    });
+    expect(clean.repos).toHaveLength(1);
+    expect(clean.repos[0]!.status.changes).toEqual([]);
+    expect(clean.marks.get('/workspaces/ws/app', true)).toBeUndefined();
+    expect(clean.marks.get('/workspaces/ws/app/README.md', false)).toBeUndefined();
+    expect(clean.isPathDeleted('app/README.md', false)).toBe(false);
+
+    // Real server-reported deletion and rename still resolve properly.
+    const dirty = deriveWorkspaceGitRepos('/workspaces/ws', [], {
+      isGitRepo: false,
+      branch: '',
+      commit: '',
+      headFiles: {},
+      repos: [
+        {
+          root: 'app',
+          branch: 'main',
+          commit: 'abcdef1',
+          headFiles: {
+            'deleted.rs': 'fn old() {}\n',
+            'old.rs': 'fn moved() {}\n',
+          },
+          renamedFrom: { 'new.rs': 'old.rs' },
+          statusByPath: {
+            'deleted.rs': 'deleted',
+            'new.rs': 'renamed',
+          },
+        },
+      ],
+    });
+    expect(dirty.repos[0]!.status.changes).toEqual([
+      { path: 'deleted.rs', kind: 'deleted' },
+      { path: 'new.rs', kind: 'renamed', from: 'old.rs' },
+    ]);
+    expect(dirty.isPathDeleted('app/deleted.rs', false)).toBe(true);
+    expect(dirty.isPathDeleted('app/new.rs', false)).toBe(false);
+    expect(dirty.getHeadText('app/deleted.rs')).toBe('fn old() {}\n');
+    expect(dirty.getHeadText('app/new.rs')).toBe('fn moved() {}\n');
+  });
 });
 
 describe('tree-model & workspace listings', () => {

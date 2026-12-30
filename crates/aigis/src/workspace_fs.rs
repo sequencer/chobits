@@ -2099,22 +2099,6 @@ async fn inspect_single_git_repo(
 
     let mut head_files = BTreeMap::new();
     if has_head {
-        if let Some(ls_out) = run_git_non_executing(
-            workspaces_dir,
-            repo_dir,
-            &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
-        )
-        .await
-            && ls_out.status.success()
-        {
-            let ls_text = String::from_utf8_lossy(&ls_out.stdout);
-            for path in ls_text.split('\0').filter(|s| !s.is_empty()) {
-                if !head_candidate_paths.iter().any(|p| p == path) {
-                    head_candidate_paths.push(path.to_string());
-                }
-            }
-        }
-
         head_candidate_paths.sort();
         head_candidate_paths.dedup();
         for rel_path in head_candidate_paths
@@ -2878,6 +2862,75 @@ mod tests {
             .await
             .unwrap();
         assert!(!head_plain.exists);
+    }
+
+    #[tokio::test]
+    async fn clean_large_repo_has_empty_status_and_preserves_dirty_head_baselines() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let tid = "large-clean";
+        let ws = ensure_thread_workspace_dir(root, tid, Some("Large clean"), None)
+            .await
+            .unwrap();
+
+        let repo_dir = ws.join("app");
+        std::fs::create_dir_all(repo_dir.join("target")).unwrap();
+        git_sync(&repo_dir, &["init", "-b", "main"]);
+        git_sync(&repo_dir, &["config", "user.email", "test@chobits.local"]);
+        git_sync(&repo_dir, &["config", "user.name", "Chobits Test"]);
+
+        // Create > MAX_WORKSPACE_TREE_ENTRIES clean files, a tracked file inside `target/`,
+        // and a tracked symlink, plus two tail files that sort after the first 500 entries.
+        for i in 0..(MAX_WORKSPACE_TREE_ENTRIES + 20) {
+            std::fs::write(repo_dir.join(format!("a_{i:04}.txt")), format!("v{i}\n")).unwrap();
+        }
+        std::fs::write(repo_dir.join("target/fixture.txt"), "tracked under target\n").unwrap();
+        std::os::unix::fs::symlink("a_0000.txt", repo_dir.join("link_to_a.txt")).unwrap();
+        std::fs::write(repo_dir.join("z_last.txt"), "original tail\n").unwrap();
+        std::fs::write(repo_dir.join("z_gone.txt"), "will be deleted\n").unwrap();
+        git_sync(&repo_dir, &["add", "."]);
+        git_sync(&repo_dir, &["commit", "-m", "initial"]);
+
+        // Clean repository reports zero status entries and zero head_files baselines.
+        let clean = get_workspace_git_repo(root, tid).await.unwrap();
+        assert_eq!(clean.repos.len(), 1);
+        let entry = &clean.repos[0];
+        assert_eq!(entry.root, "app");
+        assert!(
+            entry.status_by_path.is_empty(),
+            "expected clean status_by_path, got: {:?}",
+            entry.status_by_path
+        );
+        assert!(
+            entry.head_files.is_empty(),
+            "clean repo should not load unchanged files into head_files"
+        );
+
+        // Modifying and deleting files sorting after the first 500 clean files must preserve
+        // their HEAD baselines in head_files and report exact status_by_path entries.
+        std::fs::write(repo_dir.join("z_last.txt"), "edited tail\n").unwrap();
+        std::fs::remove_file(repo_dir.join("z_gone.txt")).unwrap();
+
+        let dirty = get_workspace_git_repo(root, tid).await.unwrap();
+        let dirty_entry = &dirty.repos[0];
+        assert_eq!(
+            dirty_entry.status_by_path.get("z_last.txt").map(String::as_str),
+            Some("modified")
+        );
+        assert_eq!(
+            dirty_entry.status_by_path.get("z_gone.txt").map(String::as_str),
+            Some("deleted")
+        );
+        assert_eq!(dirty_entry.status_by_path.len(), 2);
+        assert_eq!(
+            dirty_entry.head_files.get("z_last.txt").map(String::as_str),
+            Some("original tail\n")
+        );
+        assert_eq!(
+            dirty_entry.head_files.get("z_gone.txt").map(String::as_str),
+            Some("will be deleted\n")
+        );
+        assert_eq!(dirty_entry.head_files.len(), 2);
     }
 
     #[tokio::test]

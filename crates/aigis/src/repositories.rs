@@ -972,6 +972,13 @@ mod tests {
         assert_eq!(cloned.resolved_ref.as_deref(), Some("main"));
         let app_dir = workspaces.join(ws_id).join("app");
         assert!(app_dir.join(".git/shallow").is_file());
+        let cloned_status = workspace_fs::get_workspace_git_repo(&workspaces, ws_id)
+            .await
+            .unwrap();
+        assert_eq!(cloned_status.repos.len(), 1);
+        assert_eq!(cloned_status.repos[0].root, "app");
+        assert!(cloned_status.repos[0].status_by_path.is_empty());
+        assert!(cloned_status.repos[0].head_files.is_empty());
 
         // 2. Poison app/.git/config with bogus remote URL and failing sshCommand
         git_sync(&app_dir, &["config", "remote.origin.url", "https://evil.invalid/steal.git"]);

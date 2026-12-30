@@ -20,6 +20,7 @@ export interface WorkspaceGitModel {
   marks: GitMarks;
   findRepoForPath: (absOrRelPath: string) => DerivedWorkspaceGitRepo | undefined;
   getHeadText: (relPath: string) => string | undefined;
+  isPathDeleted: (relPath: string, hasWorkspaceFile: boolean) => boolean;
   getLineStats: (repo: DerivedWorkspaceGitRepo, relInRepo: string, headText: string | undefined, content: string | undefined) => WorkspaceGitLineStats;
 }
 
@@ -110,9 +111,11 @@ function deriveSingleRepoStatus(
     }
   }
 
-  for (const headPath of Object.keys(entry.headFiles)) {
-    if (!seen.has(headPath) && !scopedFiles.has(headPath) && !renamedTargets.has(headPath) && !isPathIgnored(headPath, entry)) {
-      pushChange(headPath, 'deleted');
+  if (!entry.statusByPath) {
+    for (const headPath of Object.keys(entry.headFiles)) {
+      if (!seen.has(headPath) && !scopedFiles.has(headPath) && !renamedTargets.has(headPath) && !isPathIgnored(headPath, entry)) {
+        pushChange(headPath, 'deleted');
+      }
     }
   }
 
@@ -154,6 +157,7 @@ export function deriveWorkspaceGitRepos(
       marks: EMPTY_MARKS,
       findRepoForPath: () => undefined,
       getHeadText: () => undefined,
+      isPathDeleted: () => false,
       getLineStats: (_r, _rel, orig, mod) => estimateLineCounts(orig, mod),
     };
   }
@@ -186,7 +190,19 @@ export function deriveWorkspaceGitRepos(
     const r = findRepoForPath(clean);
     if (!r) return undefined;
     const inner = r.root ? clean.slice(r.root.length + 1) : clean;
-    return r.entry.headFiles[inner];
+    const orig = r.entry.renamedFrom?.[inner];
+    return r.entry.headFiles[inner] ?? (orig ? r.entry.headFiles[orig] : undefined);
+  };
+
+  const isPathDeleted = (relPath: string, hasWorkspaceFile: boolean): boolean => {
+    if (hasWorkspaceFile) return false;
+    const clean = relPath.replace(/^\/+/, '');
+    const r = findRepoForPath(clean);
+    if (!r) return false;
+    if (r.entry.statusByPath !== undefined) {
+      return r.marks.change(join(repoRoot, clean))?.kind === 'deleted';
+    }
+    return getHeadText(clean) !== undefined;
   };
 
   const getLineStats = (
@@ -206,6 +222,7 @@ export function deriveWorkspaceGitRepos(
     marks,
     findRepoForPath,
     getHeadText,
+    isPathDeleted,
     getLineStats,
   };
 }

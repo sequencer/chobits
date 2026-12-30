@@ -259,7 +259,7 @@ export function createWorkspaceActions({
 
       const existing = (cur.filesByThread[threadId] ?? []).find((f) => f.path === cleanPath);
       const gitModel = deriveWorkspaceGitRepos('/workspaces', cur.filesByThread[threadId] ?? [], cur.gitByThread[threadId]);
-      const inHead = gitModel.getHeadText(cleanPath) !== undefined;
+      const knownDeleted = gitModel.isPathDeleted(cleanPath, Boolean(existing));
 
       const openTab = () => {
         dispatchTabs({ type: 'open', threadId, path: cleanPath, preview: options?.preview });
@@ -284,7 +284,7 @@ export function createWorkspaceActions({
         return;
       }
 
-      if (!existing && inHead) {
+      if (knownDeleted) {
         openTab();
         void loadThreadWorkspace(threadId);
         return;
@@ -427,12 +427,47 @@ export function createWorkspaceActions({
         setGitByThread((p) => {
           const repo = p[threadId];
           if (!repo) return p;
-          const nextRenamed = { ...(repo.renamedFrom ?? {}) };
-          for (const f of existingFiles) {
-            const n = remap(f.path);
-            if (n !== f.path) { const orig = nextRenamed[f.path] ?? (repo.headFiles[f.path] !== undefined ? f.path : undefined); delete nextRenamed[f.path]; if (orig && orig !== n) nextRenamed[n] = orig; }
-          }
-          return { ...p, [threadId]: { ...repo, renamedFrom: nextRenamed } };
+          const remapRenamed = (
+            renamed: Record<string, string> | undefined,
+            headFiles: Record<string, string>,
+            rootPrefix: string,
+          ) => {
+            const nextRenamed = { ...(renamed ?? {}) };
+            for (const f of existingFiles) {
+              const n = remap(f.path);
+              if (n === f.path) continue;
+              if (rootPrefix) {
+                if (!f.path.startsWith(rootPrefix) || !n.startsWith(rootPrefix)) continue;
+                const oldInner = f.path.slice(rootPrefix.length);
+                const newInner = n.slice(rootPrefix.length);
+                const orig = nextRenamed[oldInner] ?? (headFiles[oldInner] !== undefined ? oldInner : undefined);
+                delete nextRenamed[oldInner];
+                if (orig && orig !== newInner) nextRenamed[newInner] = orig;
+              } else {
+                const orig = nextRenamed[f.path] ?? (headFiles[f.path] !== undefined ? f.path : undefined);
+                delete nextRenamed[f.path];
+                if (orig && orig !== n) nextRenamed[n] = orig;
+              }
+            }
+            return nextRenamed;
+          };
+          const nextRenamed = remapRenamed(repo.renamedFrom, repo.headFiles, '');
+          const nextRepos = repo.repos?.map((entry) => {
+            const cleanRoot = entry.root.replace(/^\/+|\/+$/g, '');
+            const prefix = cleanRoot ? `${cleanRoot}/` : '';
+            return {
+              ...entry,
+              renamedFrom: remapRenamed(entry.renamedFrom, entry.headFiles, prefix),
+            };
+          });
+          return {
+            ...p,
+            [threadId]: {
+              ...repo,
+              renamedFrom: nextRenamed,
+              ...(nextRepos ? { repos: nextRepos } : {}),
+            },
+          };
         });
         dispatchTabs({ type: 'rename', threadId, from, to });
       };

@@ -276,7 +276,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const activeFile = activePath ? (fileByPath.get(activePath) ?? null) : null;
   const enclosingRepo = activePath ? gitModel.findRepoForPath(activePath) : undefined;
   const activeHead = activePath && enclosingRepo ? gitModel.getHeadText(activePath) : undefined;
-  const activeDeleted = Boolean(activePath && !activeFile && activeHead !== undefined);
+  const activeDeleted = Boolean(activePath && gitModel.isPathDeleted(activePath, Boolean(activeFile)));
   const isNonTextOrOversized = Boolean(activeFile && (activeFile.isBinary || activeFile.tooLarge));
   const activeMedia = useMemo(
     () => (activePath && activeFile && !activeDeleted ? resolveSafeMediaInfo(activePath) : null),
@@ -494,7 +494,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
           const file = fileByPath.get(tabPath);
           const isSelected = tabPath === activePath;
           const isPreview = tabPath === s.previewTab;
-          const isDeleted = !file && gitModel.getHeadText(tabPath) !== undefined;
+          const isDeleted = gitModel.isPathDeleted(tabPath, Boolean(file));
           const tabRepo = gitModel.findRepoForPath(tabPath);
           const tabMark = tabRepo ? tabRepo.marks.get(`${repoRoot}/${tabPath}`, false) : undefined;
 

@@ -193,6 +193,14 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
     });
     vi.spyOn(api, 'fetchThreadRepositories').mockResolvedValue([]);
     vi.spyOn(api, 'fetchGitCloneHistory').mockResolvedValue(INITIAL_GIT_CLONE_HISTORY['alice@laptop']!);
+    vi.spyOn(api, 'apiListWorkspaceFiles').mockResolvedValue({ files: [], folders: [] });
+    vi.spyOn(api, 'apiGetWorkspaceGitStatus').mockResolvedValue({
+      isGitRepo: false,
+      branch: '',
+      commit: '',
+      headFiles: {},
+      repos: [],
+    });
 
     function ModalOpener() {
       const actions = useStudioActions();
@@ -255,5 +263,74 @@ describe('Standalone Git panel, pure FileBrowser, per-file editor Git status, an
         autoClone: true,
       }),
     ]);
+  });
+
+  it('shows no working tree changes for a newly attached clean repository even before filesByThread is populated', async () => {
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const cleanBootstrap = {
+      ...baseBootstrap,
+      filesByThread: {
+        ...baseBootstrap.filesByThread,
+        [th42.id]: [],
+      },
+      gitByThread: {
+        ...baseBootstrap.gitByThread,
+        [th42.id]: {
+          isGitRepo: false,
+          branch: '',
+          commit: '',
+          headFiles: {},
+          repos: [
+            {
+              root: 'fresh-repo',
+              branch: 'main',
+              commit: '1234567',
+              headFiles: { 'README.md': '# Fresh\n', 'src/lib.rs': 'pub fn ok() {}\n' },
+              statusByPath: {},
+            },
+          ],
+        },
+      },
+      threadRepositoriesByThread: {
+        ...baseBootstrap.threadRepositoriesByThread,
+        [th42.id]: [
+          {
+            dir: 'fresh-repo',
+            repoUrl: 'https://git.chobits.internal/org/fresh-repo.git',
+            baseRef: 'main',
+            resolvedRef: 'main',
+            headCommit: '1234567',
+            shallow: true,
+            auth: 'none' as const,
+            hasCredential: false,
+            credentialHealthy: true,
+            ownerAddress: 'alice@laptop',
+            isCredentialOwner: true,
+            accessMode: 'readOnly' as const,
+            allowForcePush: false,
+            autoClone: true,
+            cloneStatus: 'cloned' as const,
+            lastError: null,
+            updatedAt: Date.now(),
+          },
+        ],
+      },
+    };
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={cleanBootstrap}>
+            <GitSidebar thread={th42} />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="git-repo-card-fresh-repo"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="git-no-changes"]')).not.toBeNull();
+    expect(container.querySelector('[data-git="deleted"]')).toBeNull();
   });
 });

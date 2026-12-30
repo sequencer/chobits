@@ -13,7 +13,7 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadRepositories' | 'refreshBootstrapFromBackend' | 'showThread'
+  | 'connected' | 'loc' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadRepositories' | 'loadThreadWorkspace' | 'refreshBootstrapFromBackend' | 'showThread'
   | 'mapThread' | 'syncThread' | 'withCanTalk' | 'withCanAdmin' | 'setThreads'
   | 'setFilesByThread' | 'setGitByThread' | 'setGitCloneHistory' | 'setUserPinnedByViewer' | 'setUserThreadDraftsByViewer'
   | 'setNewThreadModalOpen'
@@ -23,7 +23,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createThreadActions({
-  read, connected, loc, formatActionError, handleMutationFailure, loadThreadRepositories, refreshBootstrapFromBackend, showThread,
+  read, connected, loc, formatActionError, handleMutationFailure, loadThreadRepositories, loadThreadWorkspace, refreshBootstrapFromBackend, showThread,
   mapThread, syncThread, withCanTalk, withCanAdmin, setThreads, setFilesByThread, setGitByThread, setGitCloneHistory,
   setUserPinnedByViewer, setUserThreadDraftsByViewer, setNewThreadModalOpen,
 }: Dependencies) {
@@ -117,6 +117,7 @@ export function createThreadActions({
         if (res.git) setGitByThread((p) => ({ ...p, [srv.id]: res.git! }));
         if (input.repositories?.length) {
           void loadThreadRepositories(srv.id, true);
+          void loadThreadWorkspace(srv.id, true);
           void api.fetchGitCloneHistory().then((history) => {
             if (Array.isArray(history)) setGitCloneHistory(history);
           }).catch(() => {});

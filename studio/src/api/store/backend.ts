@@ -49,24 +49,25 @@ function useWorkspaceLoader(
     requestByThread.current.set(threadId, request);
     loadedWorkspacesRef.current.add(threadId);
     setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: true } }));
-    // A failed checkout should trigger only one attempt per click.
-    const [filesRes] = await Promise.allSettled([api.apiListWorkspaceFiles(threadId)]);
+    const [filesRes, gitRes] = await Promise.allSettled([
+      api.apiListWorkspaceFiles(threadId),
+      api.apiGetWorkspaceGitStatus(threadId),
+    ]);
     if (requestByThread.current.get(threadId) !== request) return;
     if (filesRes.status === 'fulfilled' && filesRes.value) {
       setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false } }));
       const serverFiles = filesRes.value.files ?? [];
       setFilesByThread((prev) => ({ ...prev, [threadId]: mergeWorkspaceFiles(prev[threadId] ?? [], serverFiles) }));
       if (filesRes.value.folders) setFoldersByThread((prev) => ({ ...prev, [threadId]: filesRes.value.folders! }));
+      if (gitRes.status === 'fulfilled' && gitRes.value) {
+        setGitByThread((prev) => ({ ...prev, [threadId]: gitRes.value }));
+      }
     } else {
       loadedWorkspacesRef.current.delete(threadId);
       if (filesRes.status === 'rejected') observeServiceError(filesRes.reason);
       const error = filesRes.status === 'rejected' ? formatServiceErrorMessage(filesRes.reason, loc()) : '';
       setWorkspaceLoad((prev) => ({ ...prev, [threadId]: { pending: false, error } }));
-      return;
     }
-    const [gitRes] = await Promise.allSettled([api.apiGetWorkspaceGitStatus(threadId)]);
-    if (requestByThread.current.get(threadId) !== request) return;
-    if (gitRes.status === 'fulfilled' && gitRes.value) setGitByThread((prev) => ({ ...prev, [threadId]: gitRes.value }));
   }, [connected, loc, observeServiceError, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad]);
 }
 

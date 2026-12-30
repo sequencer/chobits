@@ -6,7 +6,7 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loadThreadWorkspace' | 'navigate' | 'showThread' | 'focusThread' | 'nextScrollNonce'
+  | 'connected' | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'navigate' | 'showThread' | 'focusThread' | 'nextScrollNonce'
   | 'mapThread' | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
   | 'setRightPanelMode' | 'setSelectedRunIdByThread' | 'setActiveWikiSlugByProject' | 'setWikiDraftMode'
 > & ReadState<
@@ -15,7 +15,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createNavigationActions({
-  read, connected, loadThreadWorkspace, navigate, showThread, focusThread, nextScrollNonce, mapThread,
+  read, connected, loadThreadWorkspace, loadThreadRepositories, navigate, showThread, focusThread, nextScrollNonce, mapThread,
   setSettingsSection, setScrollTargetSeq, setThreadFocusSeqState, setRightPanelOpen, setRightPanelMode,
   setSelectedRunIdByThread, setActiveWikiSlugByProject, setWikiDraftMode,
 }: Dependencies) {
@@ -50,7 +50,10 @@ export function createNavigationActions({
         void api.apiMarkThreadRead(threadId, getMaxSeq(target.items)).catch((err) => {
           console.warn('Failed to mark thread read:', err);
         });
-        if (cur.rightPanelOpen && cur.rightPanelMode === 'editor') void loadThreadWorkspace(threadId);
+        if (cur.rightPanelOpen && (cur.rightPanelMode === 'editor' || cur.rightPanelMode === 'git')) {
+          void loadThreadWorkspace(threadId);
+          if (cur.rightPanelMode === 'git') void loadThreadRepositories(threadId);
+        }
       }
     },
     setThreadFocusSeq: focusThread,
