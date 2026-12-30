@@ -18,7 +18,7 @@ import type { ReadState, ActionServices } from './services';
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loc' | 'formatActionError' | 'updateDrafts' | 'readDraft' | 'mapThread' | 'setThreads'
   | 'setComposerAttachmentsByThread' | 'setReplyTargetByThread' | 'setComposerQuotesByThread'
-  | 'setComposerQuoteModeByThread' | 'setSkippedWakeByThread' | 'setExecutionHolds'
+  | 'setComposerQuoteModeByThread' | 'setComposerFocusRequestByThread' | 'setSkippedWakeByThread' | 'setExecutionHolds'
 > & ReadState<
   | 'composerAttachmentsByThread' | 'composerQuoteModeByThread' | 'composerQuotesByThread'
   | 'getThreadAccess' | 'identities' | 'replyTargetByThread' | 'skippedWakeByThread' | 'threadsById'
@@ -28,8 +28,11 @@ type Dependencies = Pick<ActionServices,
 export function createComposerActions({
   read, connected, loc, formatActionError, updateDrafts, readDraft, mapThread, setThreads,
   setComposerAttachmentsByThread, setReplyTargetByThread, setComposerQuotesByThread,
-  setComposerQuoteModeByThread, setSkippedWakeByThread, setExecutionHolds,
+  setComposerQuoteModeByThread, setComposerFocusRequestByThread, setSkippedWakeByThread, setExecutionHolds,
 }: Dependencies) {
+  const requestComposerFocus = (threadId: string) => {
+    setComposerFocusRequestByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? 0) + 1 }));
+  };
   return {
     setComposerDraft(threadId, draft) {
       // The editor normalizes committed text. Preserve IME preedit text verbatim.
@@ -45,6 +48,7 @@ export function createComposerActions({
         const sep = cur.length === 0 || /[\s\n]$/.test(cur) ? '' : ' ';
         return { ...prev, [threadId]: prettifyComposerText(`${cur}${sep}${clean}`) };
       });
+      requestComposerFocus(threadId);
     },
     addComposerAttachment(threadId, attachment) {
       cancelDraftSecretRetry(threadId);
@@ -59,7 +63,10 @@ export function createComposerActions({
     setReplyTarget(threadId, target) {
       if (target) cancelDraftSecretRetry(threadId);
       setReplyTargetByThread((prev) => ({ ...prev, [threadId]: target }));
-      if (target) setComposerQuotesByThread((prev) => ((prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev));
+      if (target) {
+        setComposerQuotesByThread((prev) => ((prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev));
+        requestComposerFocus(threadId);
+      }
     },
     addComposerQuote(threadId, item, inlineFormattedBlock) {
       const cleanExcerpt = item.excerpt.trim();
@@ -73,6 +80,7 @@ export function createComposerActions({
         const block = inlineFormattedBlock ?? `${formatStructuredQuoteBlock(item)}\n\n`;
         updateDrafts((p) => { const c = p[threadId] ?? ''; return { ...p, [threadId]: `${c}${c.length === 0 || /\n\n$/.test(c) ? '' : /\n$/.test(c) ? '\n' : '\n\n'}${block}` }; });
       }
+      requestComposerFocus(threadId);
     },
     removeComposerQuote(threadId, quoteId) { setComposerQuotesByThread((p) => ({ ...p, [threadId]: (p[threadId] ?? []).filter((q) => q.id !== quoteId) })); },
     clearComposerQuotes(threadId) { setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] })); },

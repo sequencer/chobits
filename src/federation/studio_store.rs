@@ -42,6 +42,14 @@ pub fn validate_idempotency_key_header(raw: Option<&str>) -> FedResult<Option<St
     Ok(Some(trimmed.to_owned()))
 }
 
+struct ViewerThreadAttention {
+    unread_count: i64,
+    post_count: usize,
+    read_up_to_seq: i64,
+    first_unread_seq: Option<i64>,
+    mentions: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioLiveEvent {
@@ -4180,7 +4188,7 @@ impl FederationEngine {
                 home_site: home_site.clone(),
                 thread_id: thread_id.clone(),
             };
-            let (unread_count, post_count, mentions) = self
+            let attention = self
                 .compute_viewer_thread_unread_and_mentions(&tref_item, &actor.address)
                 .await?;
             out.push(json!({
@@ -4212,11 +4220,13 @@ impl FederationEngine {
                 "pinnedAt": r.try_get::<Option<String>, _>("pinned_at")?.filter(|_| can_view_project),
                 "pinnedBy": r.try_get::<Option<String>, _>("pinned_by")?.filter(|_| can_view_project),
                 "viewerSubscribed": r.try_get::<i64, _>("viewer_subscribed")? != 0,
-                "unreadCount": unread_count,
-                "postCount": post_count,
+                "unreadCount": attention.unread_count,
+                "readUpToSeq": attention.read_up_to_seq,
+                "firstUnreadSeq": attention.first_unread_seq,
+                "postCount": attention.post_count,
                 "runningAgents": parse_json(&r.try_get::<String, _>("running_agents")?)?,
-                "unhandledMentionSeqs": mentions.iter().map(|p| &p["seq"]).collect::<Vec<_>>(),
-                "unhandledMentions": mentions,
+                "unhandledMentionSeqs": attention.mentions.iter().map(|p| &p["seq"]).collect::<Vec<_>>(),
+                "unhandledMentions": attention.mentions,
             }));
         }
         Ok(out)
@@ -4429,14 +4439,16 @@ impl FederationEngine {
         .fetch_optional(self.db.pool())
         .await?;
 
-        let (unread_count, post_count, mentions) = self
+        let attention = self
             .compute_viewer_thread_unread_and_mentions(&tref, &actor.address)
             .await?;
         Ok(json!({
-            "unreadCount": unread_count,
-            "postCount": post_count,
-            "unhandledMentionSeqs": mentions.iter().map(|p| &p["seq"]).collect::<Vec<_>>(),
-            "unhandledMentions": mentions,
+            "unreadCount": attention.unread_count,
+            "readUpToSeq": attention.read_up_to_seq,
+            "firstUnreadSeq": attention.first_unread_seq,
+            "postCount": attention.post_count,
+            "unhandledMentionSeqs": attention.mentions.iter().map(|p| &p["seq"]).collect::<Vec<_>>(),
+            "unhandledMentions": attention.mentions,
             "id": local_id,
             "localSiteId": self.site_id(),
             "homeSite": tref.home_site,
@@ -4474,11 +4486,11 @@ impl FederationEngine {
         }))
     }
 
-    pub(crate) async fn compute_viewer_thread_unread_and_mentions(
+    async fn compute_viewer_thread_unread_and_mentions(
         &self,
         tref: &ThreadRef,
         viewer: &Address,
-    ) -> FedResult<(i64, usize, Vec<Value>)> {
+    ) -> FedResult<ViewerThreadAttention> {
         let viewer_lc = viewer.as_canonical().to_ascii_lowercase();
         let watermark: i64 = sqlx::query_scalar::<_, i64>(
             "SELECT read_up_to_seq FROM user_thread_read_watermarks
@@ -4526,6 +4538,7 @@ impl FederationEngine {
 
         let post_count = rows.len();
         let mut unread = 0i64;
+        let mut first_unread_seq: Option<i64> = None;
         let mut mentions = Vec::new();
         for r in rows {
             let seq: i64 = r.try_get("seq")?;
@@ -4546,6 +4559,8 @@ impl FederationEngine {
             let is_read = seq <= watermark || read_at.is_some() || row_unread == Some(0);
             if !is_read {
                 unread += 1;
+                // Rows span the whole thread in ascending order, even for paged detail.
+                first_unread_seq.get_or_insert(seq);
             }
             let mentions_vec: Vec<String> =
                 serde_json::from_str(&r.try_get::<String, _>("mentions_json")?).unwrap_or_default();
@@ -4566,7 +4581,13 @@ impl FederationEngine {
                 }));
             }
         }
-        Ok((unread, post_count, mentions))
+        Ok(ViewerThreadAttention {
+            unread_count: unread,
+            post_count,
+            read_up_to_seq: watermark,
+            first_unread_seq,
+            mentions,
+        })
     }
 
     pub async fn decorate_posts_with_viewer_receipts(

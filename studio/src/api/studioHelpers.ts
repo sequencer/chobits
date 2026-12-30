@@ -143,12 +143,21 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
   const threadId = nextThread.threadId ?? prevThread.threadId;
   const viewerRole = nextThread.viewerRole ?? prevThread.viewerRole;
   const unreadCount = nextThread.unreadCount ?? prevThread.unreadCount;
+  const readUpToSeq = nextThread.readUpToSeq ?? prevThread.readUpToSeq;
+  const firstUnreadSeq =
+    nextThread.firstUnreadSeq !== undefined
+      ? nextThread.firstUnreadSeq
+      : nextThread.unreadCount === 0
+        ? null
+        : prevThread.firstUnreadSeq;
   const unhandledMentionSeqs = nextThread.unhandledMentionSeqs ?? prevThread.unhandledMentionSeqs;
   const fuseDrafts = nextThread.fuseDrafts ?? prevThread.fuseDrafts;
   const metaChanged =
     threadId !== nextThread.threadId ||
     viewerRole !== nextThread.viewerRole ||
     unreadCount !== nextThread.unreadCount ||
+    readUpToSeq !== nextThread.readUpToSeq ||
+    firstUnreadSeq !== nextThread.firstUnreadSeq ||
     unhandledMentionSeqs !== nextThread.unhandledMentionSeqs ||
     fuseDrafts !== nextThread.fuseDrafts;
 
@@ -158,6 +167,8 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
     ...(threadId !== undefined ? { threadId } : {}),
     ...(viewerRole !== undefined ? { viewerRole } : {}),
     ...(unreadCount !== undefined ? { unreadCount } : {}),
+    ...(readUpToSeq !== undefined ? { readUpToSeq } : {}),
+    ...(firstUnreadSeq !== undefined ? { firstUnreadSeq } : {}),
     ...(unhandledMentionSeqs !== undefined ? { unhandledMentionSeqs } : {}),
     ...(fuseDrafts !== undefined ? { fuseDrafts } : {}),
     ...(refreshed?.postHistory ? { postHistory: refreshed.postHistory } : {}),

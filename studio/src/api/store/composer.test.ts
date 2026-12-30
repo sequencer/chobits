@@ -58,6 +58,7 @@ function fixture(
     setReplyTargetByThread: vi.fn(),
     setComposerQuotesByThread: vi.fn(),
     setComposerQuoteModeByThread: vi.fn(),
+    setComposerFocusRequestByThread: vi.fn(),
     setSkippedWakeByThread: vi.fn(),
     setExecutionHolds: vi.fn(),
   });

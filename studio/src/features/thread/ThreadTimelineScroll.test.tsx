@@ -9,8 +9,9 @@ import {
   INITIAL_PROJECTS,
   INITIAL_THREADS,
 } from '../../__tests__/fixtures';
-import { useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { type StudioApi, useStudio, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioDomProvider } from '../../api/studioDomContext';
+import { createStudioInputs, StudioSubscriptions } from '../../api/studioSubscriptions';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import type { StreamTimelineUnit } from '../../lib/threadStream';
@@ -159,10 +160,141 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     vi.restoreAllMocks();
   });
 
+  function landingFixture(thread: Thread, backend?: Partial<StudioApi>, post?: number) {
+    const inputs = createStudioInputs();
+    function Timeline({ current }: { current: Thread }) {
+      const state = useStudio();
+      const actions = useStudioActions();
+      return (
+        <StudioSubscriptions inputs={inputs} actions={{ ...actions, ...backend }} state={{
+          ...state, backendConnected: !!backend, scrollTargetSeq: post ? { nonce: 1, seq: post } : null,
+        }}>
+          <ThreadTimeline thread={current} />
+        </StudioSubscriptions>
+      );
+    }
+    const geometry = { scrollHeight: 5000, clientHeight: 600, scrollTop: 0 };
+    const scrollTo = vi.fn();
+    host.className = 'gl-scroll';
+    defineScrollGeometry(host, geometry, scrollTo);
+    const activeRoot = mountOn(host);
+    const render = (next: Thread) => act(async () => {
+      activeRoot.render(
+        <I18nProvider>
+          <StudioProvider initialBootstrap={{
+            viewer: 'alice@laptop', identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS,
+            threads: [thread],
+          }}>
+            <Timeline current={next} />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    return { render, geometry, scrollTo };
+  }
+
+  it.each([
+    { readUpToSeq: 0, firstUnreadSeq: 2, unreadCount: 10 },
+    { readUpToSeq: 30, firstUnreadSeq: null, unreadCount: 0 },
+  ])('lands at the tail once after detail loads with progress $readUpToSeq', async (progress) => {
+    const thread = { ...makeThread('th-tail', 30), ...progress };
+    const { render, geometry, scrollTo } = landingFixture(thread);
+    await render({ ...thread, detailLoaded: false });
+    expect(scrollTo).not.toHaveBeenCalled();
+    await render(thread);
+    expect(scrollTo).toHaveBeenCalledWith(geometry.scrollHeight);
+    geometry.scrollTop = 150;
+    await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    await render({ ...thread, items: [...thread.items, makePost(31)] });
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+    expect(geometry.scrollTop).toBe(150);
+  });
+
+  it('restores the live page before scrolling a previously detached thread to latest', async () => {
+    const full = { ...makeThread('th-detached', 100), readUpToSeq: 100, firstUnreadSeq: null };
+    const returnToLatest = vi.fn();
+    const { render, scrollTo, geometry } = landingFixture(full, { returnToLatest });
+    await render({ ...full, postHistory: { hasEarlier: false, endSeq: 35, includeFolded: false } });
+    expect(returnToLatest).toHaveBeenCalledExactlyOnceWith(full.id);
+    expect(scrollTo).not.toHaveBeenCalled();
+    await render(full);
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith(geometry.scrollHeight);
+  });
+
+  it('reveals the first unread outside the default eight replies with context', async () => {
+    const thread = { ...makeThread('th-unread', 40), readUpToSeq: 7, firstUnreadSeq: 10, unreadCount: 16 };
+    const { render, scrollTo } = landingFixture(thread);
+    vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.dataset.postSeq === '10' ? 1200 : 0;
+    });
+    await render(thread);
+    expect(host.querySelector('[data-post-seq="10"]')).not.toBeNull();
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith(1104);
+  });
+
+  it('keeps the replies after the first cached unread post visible at a page boundary', async () => {
+    const full = makeThread('th-boundary', 100);
+    const thread = { ...full, items: full.items.slice(-50), readUpToSeq: 50, firstUnreadSeq: 51, unreadCount: 50 };
+    const { render, scrollTo } = landingFixture(thread);
+    await render(thread);
+    expect(host.querySelector('[data-post-seq="51"]')).not.toBeNull();
+    expect(host.querySelector('[data-post-seq="52"]')).not.toBeNull();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches the global unread page and waits for the store to publish it', async () => {
+    const full = makeThread('th-paged', 200);
+    const tail = { ...full, items: full.items.slice(-50), readUpToSeq: 65, firstUnreadSeq: 70 };
+    const loadThreadPage = vi.fn().mockResolvedValue({ loaded: 50 });
+    const { render, scrollTo } = landingFixture(tail, { loadThreadPage });
+    await render(tail);
+    expect(loadThreadPage).toHaveBeenCalledExactlyOnceWith(tail.id, 'replace', false, 70, true);
+    expect(scrollTo).not.toHaveBeenCalled();
+    await render({ ...tail, items: [...full.items.slice(45, 95), ...tail.items],
+      postHistory: { hasEarlier: true, endSeq: 95, includeFolded: false } });
+    expect(host.querySelector('[data-post-seq="70"]')).not.toBeNull();
+    expect(host.querySelector('[data-post-seq="71"]')).not.toBeNull();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a pending unread replacement when the reader starts scrolling', async () => {
+    const full = makeThread('th-cancel', 200);
+    const tail = { ...full, items: full.items.slice(-50), readUpToSeq: 65, firstUnreadSeq: 70 };
+    let finish!: (value: { loaded: number }) => void;
+    const page = new Promise<{ loaded: number }>((resolve) => { finish = resolve; });
+    const returnToLatest = vi.fn();
+    const { render, scrollTo } = landingFixture(tail, { loadThreadPage: () => page, returnToLatest });
+    await render(tail);
+    await act(async () => { host.dispatchEvent(new Event('wheel')); });
+    expect(returnToLatest).toHaveBeenCalledExactlyOnceWith(tail.id);
+    await act(async () => { finish({ loaded: 50 }); });
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it('gives a direct post link precedence over the first unread', async () => {
+    const thread = { ...makeThread('th-link', 70), readUpToSeq: 5, firstUnreadSeq: 6 };
+    const { render, scrollTo } = landingFixture(thread, undefined, 42);
+    await render(thread);
+    expect(host.querySelector('[data-post-seq="42"]')).not.toBeNull();
+    expect(host.querySelector('[data-post-seq="6"]')).toBeNull();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects manual scrolling while waiting for detail', async () => {
+    const thread = makeThread('th-manual', 12);
+    const { render, scrollTo, geometry } = landingFixture(thread);
+    await render({ ...thread, detailLoaded: false });
+    await act(async () => { host.dispatchEvent(new Event('wheel')); });
+    geometry.scrollTop = 440;
+    await render(thread);
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(geometry.scrollTop).toBe(440);
+  });
+
   it('clears the summary badge only after viewing the live tail in a focused tab', async () => {
     vi.useFakeTimers();
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    const thread = { ...makeThread('th-read', 10), unreadCount: 3, currentSeq: 10 };
+    const thread = { ...makeThread('th-read', 10), readUpToSeq: 7, firstUnreadSeq: 8, unreadCount: 3, currentSeq: 10 };
     const geometry = { scrollHeight: 2000, clientHeight: 600, scrollTop: 0 };
     host.className = 'gl-scroll';
     defineScrollGeometry(host, geometry);
@@ -483,6 +615,11 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
 
     const initialPosts = mountHost.querySelectorAll('[data-post-seq]').length;
 
+    // Start at the upper bound after the initial jump to latest, away from the paging trigger.
+    earlierWrapper.getBoundingClientRect = () => makeDomRect(-500, 40);
+    scrollState.scrollTop = 0;
+    await act(async () => { scroller.dispatchEvent(new Event('scroll')); });
+    earlierWrapper.getBoundingClientRect = () => makeDomRect(10, 40);
     scrollState.scrollTop = -45;
     await act(async () => {
       scroller.dispatchEvent(new Event('scroll'));
@@ -554,7 +691,7 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     expect(mountHost.querySelector('.is-central-chain')).not.toBeNull();
     expect(mountHost.querySelectorAll('.is-central-chain [data-post-seq]').length).toBe(4);
     const initialScrollCalls = scrollToCalls.length;
-    expect(initialScrollCalls).toBe(1);
+    expect(initialScrollCalls).toBe(2); // Initial tail landing, then the chain focus.
 
     scrollState.scrollTop = 360;
 

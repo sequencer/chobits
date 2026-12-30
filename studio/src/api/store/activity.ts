@@ -11,19 +11,35 @@ function acknowledgeMentions(thread: Thread, viewer: string, target: number | 'a
   const matches = (seq: number) => target === 'all' ? seq <= upToSeq : seq === target;
   const unread = thread.unhandledMentions?.filter((post) =>
     matches(post.seq) && post.unreadFor?.includes(viewer)).length ?? 0;
+  const unreadCount = thread.unreadCount === undefined ? undefined : Math.max(0, thread.unreadCount - unread);
+  const items = updateThreadActivity(thread.items, viewer, { handleMentions: target, upToSeq });
+  let firstUnreadSeq = thread.firstUnreadSeq;
+  let detailLoaded = thread.detailLoaded;
+  if (firstUnreadSeq != null && matches(firstUnreadSeq) && thread.unhandledMentionSeqs?.includes(firstUnreadSeq)) {
+    // Only choose a replacement locally when the cache accounts for every
+    // unread post. Otherwise refresh detail on open to resolve gaps between pages.
+    const remaining = items.flatMap((p) => p.type === 'post' && p.unreadFor?.includes(viewer) ? [p.seq] : []);
+    firstUnreadSeq = unreadCount === 0 ? null : remaining.length === unreadCount ? remaining[0] : undefined;
+    if (firstUnreadSeq === undefined) detailLoaded = false;
+  }
   return {
     ...thread,
-    unreadCount: thread.unreadCount === undefined ? undefined : Math.max(0, thread.unreadCount - unread),
+    unreadCount,
+    firstUnreadSeq,
+    detailLoaded,
     unhandledMentionSeqs: thread.unhandledMentionSeqs?.filter((seq) => !matches(seq)),
     unhandledMentions: thread.unhandledMentions?.filter((post) => !matches(post.seq)),
-    items: updateThreadActivity(thread.items, viewer, { handleMentions: target, upToSeq }),
+    items,
   };
 }
 
 function markRead(thread: Thread, viewer: string): Thread {
+  const nextReadUpTo = Math.max(thread.readUpToSeq ?? 0, latestSeq(thread));
   return {
     ...thread,
     unreadCount: 0,
+    ...(nextReadUpTo > 0 ? { readUpToSeq: nextReadUpTo } : {}),
+    firstUnreadSeq: null,
     unhandledMentions: thread.unhandledMentions?.map((post) => ({ ...post, unreadFor: [] })),
     items: markPostsReadForViewer(thread.items, viewer),
   };

@@ -106,6 +106,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   const [replyTargetByThread, setReplyTargetByThread] = useState<Record<string, ReplyTarget | null>>({});
   const [composerQuotesByThread, setComposerQuotesByThread] = useState<Record<string, ComposerQuoteItem[]>>({});
   const [composerQuoteModeByThread, setComposerQuoteModeByThread] = useState<Record<string, MultiQuoteMode>>({});
+  const [composerFocusRequestByThread, setComposerFocusRequestByThread] = useState<Record<string, number>>({});
   const [skippedWakeByThread, setSkippedWakeByThread] = useState<Record<string, Record<string, boolean>>>({});
   const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(() => seedBootstrap.wikiByProject ?? {});
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(() =>
@@ -157,7 +158,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setSelectedRunIdByThread, dispatchTabs, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad,
     setCompareFileByThread, setLanguageOverridesByThread, setMarkdownPreviewByThread, setRevealFileRequest,
     setEditorWordWrapState, setCompareSideBySideState, setComposerAttachmentsByThread, setReplyTargetByThread,
-    setComposerQuotesByThread, setComposerQuoteModeByThread, setSkippedWakeByThread, setWikiByProject,
+    setComposerQuotesByThread, setComposerQuoteModeByThread, setComposerFocusRequestByThread, setSkippedWakeByThread, setWikiByProject,
     setActiveWikiSlugByProject, setWikiDraftMode, setWikiDraftGroup, setWikiDraftTitle, setWikiDraftBody,
     setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, setExecutionHolds,
     setInvitations, setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setSiteConsoleOpenState,
@@ -178,7 +179,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,
       foldersByThread, gitByThread, workspaceLoad, compareFileByThread, languageOverridesByThread, markdownPreviewByThread,
       revealFileRequest, editorWordWrap, compareSideBySide, composerAttachmentsByThread, replyTargetByThread,
-      composerQuotesByThread, composerQuoteModeByThread, skippedWakeByThread, wikiByProject,
+      composerQuotesByThread, composerQuoteModeByThread, composerFocusRequestByThread, skippedWakeByThread, wikiByProject,
       activeWikiSlugByProject, wikiDraftMode, wikiDraftGroup, wikiDraftTitle, wikiDraftBody,
       userPinnedByViewer, collapsedProjectsByViewer, userThreadDraftsByViewer, executionHolds, invitations,
       completionModel, executionGatePolicy, identityPopover, siteConsoleOpen, newThreadModalOpen,

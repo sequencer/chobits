@@ -10,9 +10,11 @@ export interface StudioDomContextValue {
   registerChatRoot: (el: HTMLElement | null) => void;
   composerTextareaRef: RefObject<HTMLTextAreaElement | null>;
   registerComposerTextarea: (el: HTMLTextAreaElement | null) => void;
+  consumeComposerFocusRequest: (threadId: string, nonce: number) => boolean;
 }
 
 const NOOP_REGISTER = () => {};
+const NOOP_CONSUME_FOCUS = () => false;
 
 const FALLBACK_DOM_CONTEXT: StudioDomContextValue = {
   scrollContainerRef: { current: null },
@@ -23,6 +25,7 @@ const FALLBACK_DOM_CONTEXT: StudioDomContextValue = {
   registerChatRoot: NOOP_REGISTER,
   composerTextareaRef: { current: null },
   registerComposerTextarea: NOOP_REGISTER,
+  consumeComposerFocusRequest: NOOP_CONSUME_FOCUS,
 };
 
 const StudioDomContext = createContext<StudioDomContextValue>(FALLBACK_DOM_CONTEXT);
@@ -32,6 +35,7 @@ export function StudioDomProvider({ children }: { children: ReactNode }) {
   const centerContainerRef = useRef<HTMLElement | null>(null);
   const chatRootRef = useRef<HTMLElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const consumedComposerFocusRef = useRef<Map<string, number>>(new Map());
 
   const registerScrollContainer = useCallback((el: HTMLElement | null) => {
     scrollContainerRef.current = el;
@@ -49,6 +53,14 @@ export function StudioDomProvider({ children }: { children: ReactNode }) {
     composerTextareaRef.current = el;
   }, []);
 
+  const consumeComposerFocusRequest = useCallback((threadId: string, nonce: number): boolean => {
+    if (nonce <= 0) return false;
+    const lastConsumed = consumedComposerFocusRef.current.get(threadId) ?? 0;
+    if (nonce <= lastConsumed) return false;
+    consumedComposerFocusRef.current.set(threadId, nonce);
+    return true;
+  }, []);
+
   const value = useMemo<StudioDomContextValue>(
     () => ({
       scrollContainerRef,
@@ -59,8 +71,15 @@ export function StudioDomProvider({ children }: { children: ReactNode }) {
       registerChatRoot,
       composerTextareaRef,
       registerComposerTextarea,
+      consumeComposerFocusRequest,
     }),
-    [registerChatRoot, registerCenterContainer, registerComposerTextarea, registerScrollContainer],
+    [
+      consumeComposerFocusRequest,
+      registerChatRoot,
+      registerCenterContainer,
+      registerComposerTextarea,
+      registerScrollContainer,
+    ],
   );
 
   return <StudioDomContext.Provider value={value}>{children}</StudioDomContext.Provider>;

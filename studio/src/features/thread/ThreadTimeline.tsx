@@ -30,7 +30,11 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
+import { runProgrammaticScroll } from '../../lib/programmaticScroll';
 import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
+import {
+  computeUnreadContextScrollTop, resolveInitialThreadLanding,
+} from '../../lib/threadLanding';
 import {
   LATEST_REPLIES, REVEAL_MORE_STEP, buildStreamUnits, createThreadStreamBuilder,
   moveReplyWindow, replyRange, windowAroundPost, type ReplyWindow,
@@ -761,7 +765,10 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const jumpLatestRef = useRef(false);
   const wasNearBottomRef = useRef(false);
   const prevLatestSeqRef = useRef<number | undefined>(undefined);
+  const landingStartedRef = useRef(false);
+  const unreadLandingRef = useRef<number | null>(null);
 
+  const [landingPending, setLandingPending] = useState(true);
   const [replyWindow, setReplyWindow] = useState<ReplyWindow>(LATEST_REPLIES);
   const [windowAnchorNonce, setWindowAnchorNonce] = useState(0);
   const [flashingSeq, setFlashingSeq] = useState<number | null>(null);
@@ -815,7 +822,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     (thread.postHistory?.hasEarlier ?? (streamData.posts[0]?.seq ?? 1) > 1);
   const canFoldBack = postsCount > LATEST_REPLIES.size + 1 && replyWindow.size > LATEST_REPLIES.size;
   const isInChain = threadFocusSeq !== null;
-  const readableTail = hasUnread && !isInChain && !detached && !paging && range.newer === 0 &&
+  const readableTail = hasUnread && !isInChain && !detached && !paging && !landingPending && !pageError &&
+    pendingScrollSeq === null && range.newer === 0 &&
     thread.detailLoaded !== false && latestSeq !== undefined && latestSeq >= (thread.currentSeq ?? 0);
   useMarkVisibleThreadRead(thread.id, readableTail ? latestSeq : undefined, getScroller);
 
@@ -824,7 +832,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     prevLatestSeqRef.current = latestSeq;
     const scroller = getScroller();
     if (!scroller || isInChain) return;
-    const following = !paging && wasNearBottomRef.current && range.newer === 0 && prev !== undefined;
+    const following = !landingPending && !paging && wasNearBottomRef.current && range.newer === 0 && prev !== undefined;
     if (detached) wasNearBottomRef.current = false;
     if (detached && following && latestSeq === prev && !jumpLatestRef.current) {
       // A full cache rolled over while the reader was following live posts.
@@ -832,13 +840,15 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       actions.returnToLatest(thread.id);
     } else if (!detached && (jumpLatestRef.current || (following && latestSeq !== undefined && latestSeq > prev))) {
       jumpLatestRef.current = false;
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
+      runProgrammaticScroll(scroller, () => {
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
+      });
       lastScrollTopRef.current = clampScrollTop(scroller);
       wasNearBottomRef.current = true;
     } else if (prev === undefined) {
       wasNearBottomRef.current = !detached && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= NEAR_BOTTOM_PX;
     }
-  }, [actions, detached, getScroller, paging, isInChain, latestSeq, range.newer, replyWindow, thread.id]);
+  }, [actions, detached, getScroller, landingPending, paging, isInChain, latestSeq, range.newer, replyWindow, thread.id]);
 
   const getTurnElements = useCallback(() => turnRefs.current, []);
   const handleScrollAdjusted = useCallback(
@@ -894,10 +904,12 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     wasNearBottomRef.current = false;
     setPaging(true);
     setPageError(null);
-    const result = await actions.loadThreadPage(thread.id, direction, false, target);
+    const unread = direction === 'replace' && target === unreadLandingRef.current;
+    const result = await actions.loadThreadPage(thread.id, direction, false, target, unread);
     if (pageRequest.current !== request) return;
     setPaging(false);
     if (result.error || (target !== undefined && !result.loaded)) {
+      if (unread) setLandingPending(false);
       setPageError({ message: result.error ?? '', retry: { direction, target } });
       return;
     }
@@ -921,6 +933,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
 
   const jumpLatest = () => {
     pageRequest.current++;
+    landingStartedRef.current = true;
+    unreadLandingRef.current = null;
+    setLandingPending(false);
     setPageMove(null);
     setPaging(false);
     setPageError(null);
@@ -970,8 +985,25 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     };
   }, [detached, getScroller, isInChain, latestSeq, moveWindow, range.newer, range.start, range.end]);
 
+  const cancelLanding = useCallback(() => {
+    landingStartedRef.current = true;
+    setLandingPending(false);
+    if (unreadLandingRef.current !== null) {
+      unreadLandingRef.current = null;
+      setPendingScrollSeq(null);
+      if (paging) {
+        pageRequest.current++;
+        setPaging(false);
+        // Also invalidate the in-flight replace in the store before it can
+        // swap out the page the user started reading.
+        actions.returnToLatest(thread.id);
+      }
+    }
+  }, [actions, paging, thread.id]);
+
   const jumpToPostInMain = useCallback((seq: number) => {
     if (!seq) return;
+    cancelLanding();
     const data = streamDataRef.current;
     if (!data.entryBySeq.has(seq)) seq = data.resolvedAgreementBySeq.get(seq) ?? seq;
     if (!data.entryBySeq.has(seq)) {
@@ -983,9 +1015,51 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     setFlashingSeq(seq);
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => setFlashingSeq((cur) => (cur === seq ? null : cur)), 1600);
-  }, [backendConnected, fetchPage]);
+  }, [backendConnected, cancelLanding, fetchPage]);
 
   useEffect(() => {
+    if (!landingPending) return;
+    const scroller = getScroller();
+    if (!scroller) return;
+    const events = ['touchmove', 'wheel', 'pointerdown', 'keydown'];
+    for (const event of events) scroller.addEventListener(event, cancelLanding, { passive: true });
+    return () => {
+      for (const event of events) scroller.removeEventListener(event, cancelLanding);
+    };
+  }, [cancelLanding, getScroller, landingPending]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!landingPending) return;
+    const decision = resolveInitialThreadLanding(thread, postsCount > 0, !!scrollTargetSeq || isInChain);
+    if (decision.kind === 'skip') {
+      cancelLanding();
+      return;
+    }
+    if (landingStartedRef.current || decision.kind === 'wait') return;
+    if (!getScroller()) return;
+    landingStartedRef.current = true;
+    if (decision.kind === 'post') {
+      const seq = streamData.resolvedAgreementBySeq.get(decision.seq) ?? decision.seq;
+      const loaded = streamData.entryBySeq.has(seq);
+      if (loaded || backendConnected) {
+        wasNearBottomRef.current = false;
+        unreadLandingRef.current = seq;
+        if (loaded) {
+          setPendingScrollSeq(seq);
+        } else {
+          void fetchPage('replace', seq);
+        }
+        return;
+      }
+    }
+    // Reuse the live-tail layout effect after the store restores the latest page.
+    jumpLatestRef.current = true;
+    if (detached) actions.returnToLatest(thread.id);
+    setLandingPending(false);
+  }, [actions, backendConnected, cancelLanding, detached, fetchPage, getScroller, isInChain,
+    landingPending, postsCount, scrollTargetSeq, streamData, thread]);
+
+  useIsomorphicLayoutEffect(() => {
     if (!scrollTargetSeq || handledScrollNonceRef.current === scrollTargetSeq.nonce) return;
     if (thread.detailLoaded === false) return;
     handledScrollNonceRef.current = scrollTargetSeq.nonce;
@@ -993,7 +1067,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   }, [scrollTargetSeq, jumpToPostInMain, thread.detailLoaded]);
 
   const requestedFocusRef = useRef<number | null>(null);
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!backendConnected || thread.detailLoaded === false || requestedFocusRef.current === threadFocusSeq) return;
     requestedFocusRef.current = threadFocusSeq;
     if (threadFocusSeq !== null && !streamData.entryBySeq.has(threadFocusSeq)) {
@@ -1001,18 +1075,45 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     }
   }, [backendConnected, jumpToPostInMain, streamData, thread.detailLoaded, threadFocusSeq]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (isChainOpen || pendingScrollSeq === null) return;
+    const unread = unreadLandingRef.current === pendingScrollSeq;
+    // A replace can resolve before the store publishes its page. A pinned
+    // mention may already have a DOM node even though its neighbors are folded.
+    const index = streamData.entryBySeq.get(pendingScrollSeq)?.index;
+    if (index === undefined) return;
+    if (unread && index === 0 && range.start > 1) {
+      // The first loaded post is always rendered separately from the reply window.
+      setReplyWindow(windowAroundPost(streamData, streamData.posts[1]!.seq));
+      return;
+    }
+    if (index > 0 && (index < range.start || index >= range.end)) {
+      setReplyWindow(windowAroundPost(streamData, pendingScrollSeq));
+      return;
+    }
     const el = turnRefs.current.get(pendingScrollSeq);
     if (!el) return;
+    if (unread) {
+      unreadLandingRef.current = null;
+      setLandingPending(false);
+    }
     const scroller = getScroller();
     if (scroller) {
-      scroller.scrollTo({ top: Math.max(0, Math.round(getOffsetTopWithinScroller(el, scroller) - Math.max(24, (scroller.clientHeight - el.offsetHeight) * 0.3))), behavior: 'auto' });
-      lastScrollTopRef.current = clampScrollTop(scroller);
+      const elTop = getOffsetTopWithinScroller(el, scroller);
+      const nextTop = unread
+        ? computeUnreadContextScrollTop(elTop, scroller.clientHeight)
+        : Math.max(0, Math.round(elTop - Math.max(24, (scroller.clientHeight - el.offsetHeight) * 0.3)));
+      runProgrammaticScroll(scroller, () => {
+        scroller.scrollTo({ top: nextTop, behavior: 'auto' });
+      });
+      const clamped = clampScrollTop(scroller);
+      lastScrollTopRef.current = clamped;
+      wasNearBottomRef.current = !detached && range.newer === 0 &&
+        scroller.scrollHeight - clamped - scroller.clientHeight <= NEAR_BOTTOM_PX;
     } else if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'auto', block: 'center' });
     savedMainScrollRef.current = null;
     setPendingScrollSeq(null);
-  }, [getScroller, isChainOpen, pendingScrollSeq, units, timelineFilter]);
+  }, [detached, getScroller, isChainOpen, pendingScrollSeq, range.newer, range.start, range.end, streamData, units, timelineFilter]);
 
   useIsomorphicLayoutEffect(() => {
     const wasOpen = prevChainOpenRef.current;
@@ -1031,7 +1132,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           const top = targetEl.offsetHeight <= usableH * 0.85
             ? targetTop - headerH - (usableH - targetEl.offsetHeight) / 2
             : targetTop - headerH - 24;
-          scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior: 'instant' });
+          runProgrammaticScroll(scroller, () => {
+            scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior: 'instant' });
+          });
           lastScrollTopRef.current = clampScrollTop(scroller);
         }
       }
@@ -1039,7 +1142,10 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       lastScrolledChainFocusRef.current = null;
       setReturningFromChain(true);
       if (pendingScrollSeq === null && savedMainScrollRef.current !== null) {
-        scroller.scrollTo({ top: savedMainScrollRef.current, behavior: 'instant' });
+        const restoreTop = savedMainScrollRef.current;
+        runProgrammaticScroll(scroller, () => {
+          scroller.scrollTo({ top: restoreTop, behavior: 'instant' });
+        });
         lastScrollTopRef.current = clampScrollTop(scroller);
         savedMainScrollRef.current = null;
       }

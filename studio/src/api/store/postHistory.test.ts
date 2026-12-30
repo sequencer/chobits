@@ -179,3 +179,28 @@ it('ignores an older response after a new target wins, and keeps folded paging e
   expect(list).toHaveBeenLastCalledWith(state.id, { before: 451, limit: 50, includeFolded: true });
   expect(state.visible()).toEqual(page(500, 100));
 });
+
+it('fetches context on both sides of an unread target across folded gaps and retains earlier paging', async () => {
+  const state = historyFixture(page(500));
+  const list = vi.spyOn(api, 'apiListThreadPosts')
+    .mockResolvedValueOnce({ posts: page(100, 25, 2) })
+    .mockResolvedValueOnce({ posts: page(150, 25, 2) });
+  await state.loadThreadPage(state.id, 'replace', false, 100, true);
+  expect(list).toHaveBeenCalledWith(state.id, { before: 101, limit: 25, includeFolded: false });
+  expect(list).toHaveBeenCalledWith(state.id, { after: 100, limit: 25, includeFolded: false });
+  expect(state.visible()).toEqual(page(150, 50, 2));
+  expect(state.read().postHistory).toMatchObject({ hasEarlier: true, endSeq: 150 });
+  state.returnToLatest(state.id);
+  expect(state.visible()).toEqual(page(500));
+});
+
+it('ignores both halves of a late unread seek after a return to latest', async () => {
+  const state = historyFixture(page(500));
+  vi.spyOn(api, 'apiListThreadPosts')
+    .mockResolvedValueOnce({ posts: page(10, 10) })
+    .mockResolvedValueOnce({ posts: page(35, 25) });
+  const pending = state.loadThreadPage(state.id, 'replace', false, 10, true);
+  state.returnToLatest(state.id);
+  await pending;
+  expect(state.visible()).toEqual(page(500));
+});

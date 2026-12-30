@@ -40,6 +40,7 @@ export type PageDirection = 'earlier' | 'newer' | 'replace';
 
 export function mergeHistoryPage(
   thread: Thread, page: ThreadPostItem[], direction: PageDirection, includeFolded: boolean,
+  fullPage = page.length === POST_PAGE_SIZE,
 ): Thread {
   const current = postsOf(timelineThread(thread));
   const previous = thread.postHistory;
@@ -50,7 +51,7 @@ export function mergeHistoryPage(
   const detached = last !== undefined && last < (tail.at(-1)?.seq ?? 0);
   const hasEarlier = (window[0]?.seq ?? 1) > 1 && (direction === 'newer'
     ? posts.length > HISTORY_LIMIT || (previous?.hasEarlier ?? true)
-    : page.length === POST_PAGE_SIZE);
+    : fullPage);
   return {
     ...thread,
     postHistory: { hasEarlier, includeFolded, endSeq: detached ? last : undefined },

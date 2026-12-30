@@ -241,6 +241,8 @@ export interface Thread {
   viewerRole?: ThreadRole;
   viewerSubscribed?: boolean;
   unreadCount?: number;
+  readUpToSeq?: number;
+  firstUnreadSeq?: number | null;
   unhandledMentionSeqs?: number[];
   unhandledMentions?: ThreadPostItem[];
   runningAgents?: string[];

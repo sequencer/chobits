@@ -3,15 +3,18 @@ import '../../lib/carbonSetup';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
+import { INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import * as api from '../../api/httpClient';
 import { setPhrasePreference } from '../../lib/phraseCompletion';
+import { runProgrammaticScroll } from '../../lib/programmaticScroll';
 import { clearMediaObjectUrlCache } from '../../lib/mediaPreview';
 import { useStudioActions, useStudioChannelSelector } from '../../api/studioContext';
 import { beginDraftSecretMint, clearMintedSecretLeases, getDraftSecretGrants } from '../../lib/secretLeaseTokens';
+import { StudioDomProvider, useStudioDom } from '../../api/studioDomContext';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import { Composer } from './Composer';
+import { ThreadTimeline } from './ThreadTimeline';
 import { NewThreadModal } from '../modals/NewThreadModal';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -696,4 +699,420 @@ it('renders a Carbon progress bar while uploading attachments in Composer and cl
     });
   });
   expect(container.querySelector('[data-testid="composer-upload-progress"]')).toBeNull();
+});
+
+async function setViewportWidth(width: number) {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+  await act(async () => {
+    window.dispatchEvent(new Event('resize'));
+  });
+}
+
+async function mountMobileComposerShell(initialWidth: number) {
+  await setViewportWidth(initialWidth);
+  vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
+  const scrollState = { scrollHeight: 2800, clientHeight: 700, scrollTop: 2100 };
+
+  function Shell() {
+    const actions = useStudioActions();
+    const { registerCenterContainer, registerScrollContainer } = useStudioDom();
+    return (
+      <div ref={registerCenterContainer} className="gl-center">
+        <div
+          ref={(el) => {
+            registerScrollContainer(el);
+            if (!el) return;
+            Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollState.scrollHeight });
+            Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => scrollState.clientHeight });
+            Object.defineProperty(el, 'scrollTop', {
+              configurable: true,
+              get: () => scrollState.scrollTop,
+              set: (v: number) => { scrollState.scrollTop = v; },
+            });
+          }}
+          className="gl-scroll has-docked-composer"
+          data-testid="mobile-scroller"
+        />
+        <button
+          type="button"
+          data-testid="trigger-reply-target"
+          onClick={() => actions.setReplyTarget(thread.id, { seq: 7, author: 'codex-5.3@laptop' })}
+        >
+          reply
+        </button>
+        <button
+          type="button"
+          data-testid="trigger-chain-mode"
+          onClick={() => actions.setThreadFocusSeq(7)}
+        >
+          chain
+        </button>
+        <Composer thread={thread} />
+        <Draft />
+      </div>
+    );
+  }
+
+  root = createRoot(container);
+  await act(async () => root.render(
+    <I18nProvider>
+      <StudioDomProvider>
+        <StudioProvider initialBootstrap={{
+          viewer: 'alice@laptop',
+          identities: INITIAL_IDENTITIES,
+          projects: INITIAL_PROJECTS,
+          threads: [thread],
+        }}>
+          <Shell />
+        </StudioProvider>
+      </StudioDomProvider>
+    </I18nProvider>,
+  ));
+
+  const scroller = container.querySelector<HTMLElement>('[data-testid="mobile-scroller"]')!;
+  const center = container.querySelector<HTMLElement>('.gl-center')!;
+  const wrap = () => container.querySelector<HTMLElement>('.dl-composer-wrap')!;
+  const inner = () => container.querySelector<HTMLElement>('.cb-composer-inner')!;
+  const restoreBtn = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-restore-btn"]')!;
+  const textarea = () => container.querySelector<HTMLTextAreaElement>('[data-composer-input]')!;
+
+  const scrollToPos = async (nextTop: number) => {
+    scrollState.scrollTop = nextTop;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+  };
+
+  return { scroller, center, wrap, inner, restoreBtn, textarea, scrollState, scrollToPos };
+}
+
+it('auto-collapses the composer on large mobile scroll, restores via button, and re-opens/focuses on repeated reply to the same post', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { center, wrap, inner, restoreBtn, textarea, scrollToPos } = await mountMobileComposerShell(390);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    expect(inner().hasAttribute('inert')).toBe(false);
+    expect(restoreBtn().tabIndex).toBe(-1);
+
+    // Small scroll (< 196px threshold for 700px viewport) keeps composer expanded.
+    await scrollToPos(2010);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // Large continuous scroll collapses the composer.
+    await scrollToPos(1780);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+    expect(inner().hasAttribute('inert')).toBe(true);
+    expect(inner().getAttribute('aria-hidden')).toBe('true');
+    expect(restoreBtn().tabIndex).toBe(0);
+    expect(restoreBtn().textContent).toBe('展开');
+    expect(restoreBtn().getAttribute('aria-label')).toBe('展开输入框');
+    expect(restoreBtn().querySelector('.cb-composer-restore-dot')).toBeNull();
+    expect(center.style.getPropertyValue('--cb-composer-height')).toBe('64px');
+
+    // Clicking the restore button brings the composer back immediately (no timeout lockout).
+    await act(async () => { restoreBtn().click(); });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    expect(inner().hasAttribute('inert')).toBe(false);
+    expect(restoreBtn().tabIndex).toBe(-1);
+
+    // Reply to #7, write a draft, blur, then scroll to collapse.
+    const replyBtn = container.querySelector<HTMLButtonElement>('[data-testid="trigger-reply-target"]')!;
+    await act(async () => { replyBtn.click(); });
+    expect(document.activeElement).toBe(textarea());
+
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea(), 'Draft note');
+    await act(async () => {
+      textarea().dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    });
+    await scrollToPos(1500);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+    expect(inner().hasAttribute('inert')).toBe(true);
+    expect(document.activeElement).not.toBe(textarea());
+    expect(restoreBtn().textContent).toBe('展开');
+    expect(restoreBtn().getAttribute('aria-label')).toBe('继续输入');
+    expect(restoreBtn().querySelector('.cb-composer-restore-dot')).not.toBeNull();
+    expect(textarea().value).toBe('Draft note');
+
+    // Clicking reply on the SAME post #7 again restores the composer, preserves the draft, and focuses the textarea.
+    await act(async () => { replyBtn.click(); });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    expect(inner().hasAttribute('inert')).toBe(false);
+    expect(textarea().value).toBe('Draft note');
+    expect(document.activeElement).toBe(textarea());
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('ignores cross-screen and delayed programmatic jumps with unchanged height, then collapses on immediate manual scroll', async () => {
+  vi.useFakeTimers();
+  const prevWidth = window.innerWidth;
+  try {
+    const { scroller, wrap, scrollState, scrollToPos } = await mountMobileComposerShell(390);
+
+    // 1. Cross-screen programmatic jump with UNCHANGED scrollHeight (2800 -> 2800) does not collapse.
+    await act(async () => {
+      runProgrammaticScroll(scroller, () => {
+        scrollState.scrollTop = 400;
+      });
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // 2. Manual scroll immediately after the jump (16ms later, no cooldown lockout) collapses.
+    await act(async () => { vi.advanceTimersByTime(16); });
+    await scrollToPos(150);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+
+    // Restore for delayed-jump test.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="composer-restore-btn"]')!.click();
+    });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // 3. Delayed programmatic jump (> 1200ms after trigger, simulating async pagination + jumpToPostInMain)
+    //    with unchanged scrollHeight does not collapse.
+    await act(async () => { vi.advanceTimersByTime(1200); });
+    await act(async () => {
+      runProgrammaticScroll(scroller, () => {
+        scrollState.scrollTop = 1800;
+        scroller.dispatchEvent(new Event('scroll'));
+      });
+      // Browser may also dispatch an async follow-up scroll at the jumped coordinate.
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // 4. Smooth programmatic scroll ignores intermediate animation frames, then manual scroll after arrival collapses.
+    await act(async () => {
+      runProgrammaticScroll(
+        scroller,
+        () => {
+          // Simulate browser smooth scroll starting at 1800 toward 2100 without instant jump.
+        },
+        { smooth: true, targetTop: 2100 },
+      );
+    });
+    await act(async () => { vi.advanceTimersByTime(16); });
+    await scrollToPos(1950);
+    await act(async () => { vi.advanceTimersByTime(16); });
+    await scrollToPos(2100);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // Manual scroll right after smooth arrival collapses cleanly.
+    await act(async () => { vi.advanceTimersByTime(16); });
+    await scrollToPos(1850);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('does not collapse when ThreadTimeline performs an internal jumpToPostInMain with unchanged scrollHeight, then collapses on immediate manual scroll', async () => {
+  const prevWidth = window.innerWidth;
+  await setViewportWidth(390);
+  vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
+  const scrollState = { scrollHeight: 2800, clientHeight: 700, scrollTop: 2100 };
+  const hold = {
+    ...INITIAL_EXECUTION_HOLDS[0]!,
+    threadId: thread.id,
+    triggerPostSeq: 1,
+    status: 'pending' as const,
+  };
+
+  try {
+    function TimelineComposerShell() {
+      const { registerCenterContainer, registerScrollContainer } = useStudioDom();
+      return (
+        <div ref={registerCenterContainer} className="gl-center">
+          <div
+            ref={(el) => {
+              registerScrollContainer(el);
+              if (!el) return;
+              Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollState.scrollHeight });
+              Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => scrollState.clientHeight });
+              Object.defineProperty(el, 'scrollTop', {
+                configurable: true,
+                get: () => scrollState.scrollTop,
+                set: (v: number) => { scrollState.scrollTop = v; },
+              });
+              el.scrollTo = ((arg?: ScrollToOptions | number, y?: number) => {
+                const next = typeof arg === 'number' ? (y ?? arg) : (arg?.top ?? scrollState.scrollTop);
+                scrollState.scrollTop = next;
+                el.dispatchEvent(new Event('scroll'));
+              }) as typeof el.scrollTo;
+            }}
+            className="gl-scroll has-docked-composer"
+            data-testid="timeline-mobile-scroller"
+          >
+            <ThreadTimeline thread={thread} />
+          </div>
+          <Composer thread={thread} />
+        </div>
+      );
+    }
+
+    root = createRoot(container);
+    await act(async () => root.render(
+      <I18nProvider>
+        <StudioDomProvider>
+          <StudioProvider initialBootstrap={{
+            viewer: 'alice@laptop',
+            identities: INITIAL_IDENTITIES,
+            projects: INITIAL_PROJECTS,
+            threads: [thread],
+            executionHolds: [hold],
+          }}>
+            <TimelineComposerShell />
+          </StudioProvider>
+        </StudioDomProvider>
+      </I18nProvider>,
+    ));
+
+    const scroller = container.querySelector<HTMLElement>('[data-testid="timeline-mobile-scroller"]')!;
+    const wrap = () => container.querySelector<HTMLElement>('.dl-composer-wrap')!;
+    const jumpBtn = container.querySelector<HTMLButtonElement>('.cb-gate-jump-btn')!;
+    expect(jumpBtn).toBeTruthy();
+
+    // Clicking the gate jump strip invokes ThreadTimeline's internal jumpToPostInMain directly.
+    await act(async () => { jumpBtn.click(); });
+    expect(scrollState.scrollTop).toBe(0);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // Manual scroll immediately following the internal jump collapses the composer.
+    scrollState.scrollTop = 260;
+    await act(async () => { scroller.dispatchEvent(new Event('scroll')); });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('does not auto-collapse on desktop widths or while the mobile virtual keyboard is open, and defers to chain mode', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    // Desktop viewport never auto-collapses
+    const desktop = await mountMobileComposerShell(1280);
+    await desktop.scrollToPos(1500);
+    expect(desktop.wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    await act(async () => root.unmount());
+
+    // Mobile viewport with virtual keyboard open does not auto-collapse
+    const mobile = await mountMobileComposerShell(390);
+    document.documentElement.setAttribute('data-vv-keyboard', 'true');
+    await mobile.scrollToPos(1600);
+    expect(mobile.wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    document.documentElement.removeAttribute('data-vv-keyboard');
+
+    // Large scroll now collapses
+    await mobile.scrollToPos(1300);
+    expect(mobile.wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+
+    // Entering chain mode hides the restore dock in favor of the chain exit dock
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="trigger-chain-mode"]')!.click();
+    });
+    expect(mobile.wrap().classList.contains('is-chain-mode')).toBe(true);
+    expect(mobile.wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    expect(mobile.restoreBtn().tabIndex).toBe(-1);
+  } finally {
+    document.documentElement.removeAttribute('data-vv-keyboard');
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('consumes composer focus requests once across thread switches while still focusing on reply-from-chain', async () => {
+  const other = INITIAL_THREADS.find((t) => t.id === 'th-58')!;
+  vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
+
+  function DualThreadShell({ active }: { active: typeof thread }) {
+    const actions = useStudioActions();
+    return (
+      <>
+        <button
+          type="button"
+          data-testid="dual-reply-btn"
+          onClick={() => actions.setReplyTarget(active.id, { seq: 7, author: 'codex-5.3@laptop' })}
+        >
+          reply
+        </button>
+        <button
+          type="button"
+          data-testid="dual-enter-chain-btn"
+          onClick={() => actions.setThreadFocusSeq(7)}
+        >
+          chain
+        </button>
+        <button
+          type="button"
+          data-testid="dual-reply-from-chain-btn"
+          onClick={() => {
+            actions.setReplyTarget(active.id, { seq: 7, author: 'codex-5.3@laptop' });
+            actions.setThreadFocusSeq(null);
+          }}
+        >
+          reply-from-chain
+        </button>
+        <Composer key={active.id} thread={active} />
+      </>
+    );
+  }
+
+  root = createRoot(container);
+  const renderActive = (active: typeof thread) =>
+    act(async () =>
+      root.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread, other],
+            }}
+          >
+            <DualThreadShell active={active} />
+          </StudioProvider>
+        </I18nProvider>,
+      ),
+    );
+
+  await renderActive(thread);
+  const textarea = () => container.querySelector<HTMLTextAreaElement>('[data-composer-input]')!;
+
+  // 1. Reply in thread A -> focuses A's textarea.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="dual-reply-btn"]')!.click();
+  });
+  expect(document.activeElement).toBe(textarea());
+
+  // 2. Cancel reply target in thread A (blurring textarea as well).
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[aria-label="取消回复对象"]')!.click();
+    textarea().blur();
+  });
+  expect(document.activeElement).not.toBe(textarea());
+
+  // 3. Switch to thread B and back to thread A (remounting Composer with key={active.id}):
+  //    historical consumed focus request must NOT steal focus.
+  await renderActive(other);
+  await renderActive(thread);
+  expect(document.activeElement).not.toBe(textarea());
+
+  // 4. Enter reply chain in A and click reply-from-chain -> exits chain and focuses A's textarea once.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="dual-enter-chain-btn"]')!.click();
+  });
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="dual-reply-from-chain-btn"]')!.click();
+  });
+  expect(document.activeElement).toBe(textarea());
+
+  // 5. Switch to B and back to A again -> consumed reply-from-chain request must NOT re-focus.
+  await act(async () => {
+    textarea().blur();
+  });
+  await renderActive(other);
+  await renderActive(thread);
+  expect(document.activeElement).not.toBe(textarea());
 });

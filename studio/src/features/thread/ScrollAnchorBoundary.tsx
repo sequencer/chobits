@@ -1,4 +1,5 @@
 import { Component, type ReactNode } from 'react';
+import { runProgrammaticScroll } from '../../lib/programmaticScroll';
 import type { StreamTimelineUnit } from '../../lib/threadStream';
 
 export interface ScrollAnchorSnapshot {
@@ -97,7 +98,9 @@ export class ScrollAnchorBoundary extends Component<
     if (!scroller || !el) return;
     const delta = (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - snapshot.topOffset;
     if (Math.abs(delta) >= 1) {
-      scroller.scrollTop += delta;
+      runProgrammaticScroll(scroller, () => {
+        scroller.scrollTop += delta;
+      });
     }
     this.props.onScrollAdjusted(scroller.scrollTop);
   }

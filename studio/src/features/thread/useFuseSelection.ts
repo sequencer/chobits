@@ -6,6 +6,7 @@ import { useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useIsomorphicLayoutEffect } from '../../components/completionPopup';
 import { useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { runProgrammaticScroll } from '../../lib/programmaticScroll';
 import {
   computeFusibleReplyChain,
   findBestFuseChainSubset,
@@ -294,9 +295,13 @@ export function useFuseSelection({
       if (scroller) {
         const viewportH = window.innerHeight || 900;
         if (ev.clientY < AUTO_SCROLL_EDGE_PX) {
-          scroller.scrollTop = Math.max(0, scroller.scrollTop - AUTO_SCROLL_STEP_PX);
+          runProgrammaticScroll(scroller, () => {
+            scroller.scrollTop = Math.max(0, scroller.scrollTop - AUTO_SCROLL_STEP_PX);
+          });
         } else if (ev.clientY > viewportH - AUTO_SCROLL_EDGE_PX) {
-          scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + AUTO_SCROLL_STEP_PX);
+          runProgrammaticScroll(scroller, () => {
+            scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + AUTO_SCROLL_STEP_PX);
+          });
         }
       }
       updateSweep(ev.clientX, lastClientY);

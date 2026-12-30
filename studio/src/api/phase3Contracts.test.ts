@@ -42,6 +42,8 @@ describe('Phase 3 v3 wire contracts (R08, R09, R10, R12, R16, R17)', () => {
           syncState: 'synced',
           role: 'talk',
           unreadCount: 2,
+          readUpToSeq: 1,
+          firstUnreadSeq: 2,
           unhandledMentionSeqs: [3],
           createdAt: '2026-12-26T00:00:00Z',
           updatedAt: '2026-12-26T00:01:00Z',
@@ -56,7 +58,7 @@ describe('Phase 3 v3 wire contracts (R08, R09, R10, R12, R16, R17)', () => {
     expect(th.threadId).toBe('th-shared-42');
     expect(th.hostSite).toBe('site-a');
     expect(th.viewerRole).toBe('talk');
-    expect(th.unreadCount).toBe(2);
+    expect(th).toMatchObject({ unreadCount: 2, readUpToSeq: 1, firstUnreadSeq: 2 });
     expect(th.unhandledMentionSeqs).toEqual([3]);
 
     const access = getThreadAccessHelper(th, null, boot.viewer, false);
@@ -144,6 +146,17 @@ describe('Phase 3 v3 wire contracts (R08, R09, R10, R12, R16, R17)', () => {
     expect(commitHeaders.get('Idempotency-Key')).toBe('idem-commit-1');
     expect(bodies[2]).toEqual({ reason: 'focus on tests', postSeq: 7 });
     expect('post_seq' in bodies[2]).toBe(false);
+  });
+
+  it('keeps the global unread position across partial updates and clears it on an explicit read receipt', () => {
+    const base = { id: 'th-1', homeSite: 'site-a', title: 'Long thread', status: 'open' };
+    const summary = normalizeThread({ ...base, readUpToSeq: 5, firstUnreadSeq: 8, unreadCount: 2 });
+    const detail = normalizeThread({ ...base, posts: [{ seq: 58, author: 'alice@site-a', body: 'tail' }] });
+    const merged = mergeThreadPreservingLiveRuns(summary, detail);
+    expect(merged).toMatchObject({ readUpToSeq: 5, firstUnreadSeq: 8, unreadCount: 2 });
+    const read = normalizeThread({ ...base, readUpToSeq: 58, firstUnreadSeq: null, unreadCount: 0 });
+    expect(read.firstUnreadSeq).toBeNull();
+    expect(mergeThreadPreservingLiveRuns(merged, read)).toMatchObject({ readUpToSeq: 58, firstUnreadSeq: null });
   });
 
   it('R10: mergeThreadPreservingLiveRuns preserves already-loaded older/folded posts and canonical metadata', () => {

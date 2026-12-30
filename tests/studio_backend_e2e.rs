@@ -6248,6 +6248,32 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     let bob_th = bob_list.iter().find(|t| t["id"] == tid).unwrap();
     assert_eq!(bob_th["unreadCount"], 55);
     assert_eq!(bob_th["unhandledMentionSeqs"], json!([55]));
+    assert_eq!(bob_th["readUpToSeq"], 0);
+    assert_eq!(bob_th["firstUnreadSeq"], 1);
+    let author_detail = engine.get_studio_thread_detail(&alice, &tid, false).await.unwrap();
+    assert_eq!(author_detail.get("firstUnreadSeq"), Some(&Value::Null));
+
+    // A previously read post can follow the watermark. The first remaining unread
+    // post must still be returned even when it precedes the first loaded page.
+    sqlx::query(
+        "INSERT INTO user_post_receipts (site_id, home_site, thread_id, post_seq, viewer_address, unread)
+         VALUES ('p3-site', 'p3-site', $1, 3, $2, 0)",
+    )
+    .bind(&tid)
+    .bind(bob.address.as_canonical().to_ascii_lowercase())
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    http.post(format!("{url}/api/v1/threads/{tid}/read"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .json(&json!({ "up_to_seq": 2 }))
+        .send().await.unwrap().error_for_status().unwrap();
+    let partial = engine.get_studio_thread_detail(&bob, &tid, false).await.unwrap();
+    assert_eq!(partial["posts"][0]["seq"], 6);
+    assert_eq!(partial["readUpToSeq"], 2);
+    assert_eq!(partial["firstUnreadSeq"], 4);
+    assert_eq!(partial["unreadCount"], 52);
     http.post(format!("{url}/api/v1/threads/{tid}/read"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
@@ -6260,6 +6286,8 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
     let bob_list2 = engine.list_studio_threads(&bob).await.unwrap();
     let bob_th2 = bob_list2.iter().find(|t| t["id"] == tid).unwrap();
     assert_eq!(bob_th2["unreadCount"], 5);
+    assert_eq!(bob_th2["readUpToSeq"], 50);
+    assert_eq!(bob_th2["firstUnreadSeq"], 51);
     let rev_after: i64 = sqlx::query_scalar(
         "SELECT current_revision FROM threads WHERE site_id = 'p3-site' AND thread_id = $1",
     )

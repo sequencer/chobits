@@ -502,6 +502,10 @@ export function normalizeThread(raw: unknown): Thread {
     ...(viewerRole ? { viewerRole } : {}),
     ...(typeof obj.viewerSubscribed === 'boolean' ? { viewerSubscribed: obj.viewerSubscribed } : {}),
     ...(typeof obj.unreadCount === 'number' ? { unreadCount: obj.unreadCount } : {}),
+    ...(typeof obj.readUpToSeq === 'number' ? { readUpToSeq: obj.readUpToSeq } : {}),
+    ...(typeof obj.firstUnreadSeq === 'number' || obj.firstUnreadSeq === null
+      ? { firstUnreadSeq: obj.firstUnreadSeq }
+      : {}),
     ...(unhandledMentionSeqs ? { unhandledMentionSeqs } : {}),
     ...(Array.isArray(obj.unhandledMentions) ? { unhandledMentions: obj.unhandledMentions.map(normalizePostFromWire) } : {}),
     ...(Array.isArray(obj.runningAgents) ? { runningAgents: obj.runningAgents.filter((a): a is string => typeof a === 'string') } : {}),

@@ -124,6 +124,22 @@ export function usePanelSizes() {
   return { sizes, viewportWidth, setPanelSize, resetPanelSize };
 }
 
+export function useIsMobileViewport(): boolean {
+  const [mobile, setMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? isMobileViewport(window.innerWidth) : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onResize = () => setMobile(isMobileViewport(window.innerWidth));
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  return mobile;
+}
+
 const NON_TEXT_INPUT_TYPES = new Set([
   'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit',
 ]);

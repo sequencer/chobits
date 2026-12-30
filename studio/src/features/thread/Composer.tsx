@@ -8,7 +8,7 @@ import {
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastOperationalTag as OperationalTag } from '../../components/FastCarbon';
 import {
-  Add, At, Attachment as AttachmentIcon, Close, Flash, FolderOpen,
+  Add, At, Attachment as AttachmentIcon, ChevronUp, Close, Flash, FolderOpen,
   Locked, NotificationOff, Return, SendAlt, View,
 } from '@carbon/icons-react';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
@@ -34,7 +34,9 @@ import {
 } from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
+import { runProgrammaticScroll } from '../../lib/programmaticScroll';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
+import { useMobileComposerCollapse } from '../../lib/useMobileComposerScroll';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
 import { ComposerAttachments } from './ComposerAttachments';
@@ -50,6 +52,7 @@ const EMPTY_FILES: WorkspaceFile[] = [];
 const EMPTY_WHISPERS = { whisperAgents: [] as WakeEntry[], whisperHumans: [] as WakeEntry[] };
 const MIN_TEXTAREA_HEIGHT = 80;
 const MAX_TEXTAREA_HEIGHT = 208;
+const COLLAPSED_RESTORE_FALLBACK_PX = 64;
 const WAKE_REASON_KEY: Record<WakeEntry['reason'], 'reasonMention' | 'reasonAutoSubscribe' | 'reasonSubscriber'> = {
   mention: 'reasonMention', 'auto-subscribe': 'reasonAutoSubscribe', subscriber: 'reasonSubscriber',
 };
@@ -58,7 +61,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const draft = useStudioChannelSelector('draft', (s) => s.composerDraftByThread[thread.id] ?? '');
   const {
     viewer, completionModel, identities, attachments, replyTarget, pendingQuotes,
-    quoteMode, workspaceFiles, skippedMap, threadFocusSeq, canTalk, accessProject,
+    quoteMode, workspaceFiles, skippedMap, threadFocusSeq, composerFocusNonce, canTalk, accessProject,
   } = useStudioSelector((s) => {
     const access = s.getThreadAccess(thread);
     return {
@@ -70,6 +73,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       workspaceFiles: s.filesByThread[thread.id] ?? EMPTY_FILES,
       skippedMap: s.skippedWakeByThread[thread.id],
       threadFocusSeq: s.threadFocusSeq,
+      composerFocusNonce: s.composerFocusRequestByThread[thread.id] ?? 0,
       canTalk: thread.status === 'open' && access.canTalk, accessProject: access.project,
     };
   }, shallowEqual);
@@ -84,6 +88,9 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const capsuleRef = useRef<HTMLDivElement | null>(null);
   const composerInnerRef = useRef<HTMLDivElement | null>(null);
+  const restoreDockRef = useRef<HTMLDivElement | null>(null);
+  const lastComposerHeightRef = useRef(-1);
+  const isComposingRef = useRef(false);
   const ghostRef = useRef<GhostWordCompletionBinding | null>(null);
   const sizeStateRef = useRef({ height: -1, val: '' });
   const submitSeqRef = useRef(0);
@@ -130,11 +137,47 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const { centerContainerRef, scrollContainerRef, registerComposerTextarea } = useStudioDom();
   const hasReplyTarget = Boolean(replyTarget);
   const replySeq = replyTarget?.seq;
-  const replyQuoteText = replyTarget?.quoteText;
   const mentionOpen = mentionWizard.isOpen;
   const closeMention = mentionWizard.closeReset;
   const slashOpen = slashWizard.isOpen;
   const closeSlash = slashWizard.closeReset;
+
+  const getScroller = useCallback(
+    () =>
+      scrollContainerRef.current ??
+      centerContainerRef.current?.querySelector<HTMLElement>(':scope > .gl-scroll') ??
+      composerInnerRef.current?.closest<HTMLElement>('.gl-center')?.querySelector<HTMLElement>(':scope > .gl-scroll') ??
+      null,
+    [centerContainerRef, scrollContainerRef],
+  );
+
+  const { isCollapsed: isMobileCollapsed, restore: handleRestoreComposer } = useMobileComposerCollapse({
+    threadId: thread.id,
+    canTalk,
+    isChainMode,
+    focusIntentNonce: composerFocusNonce,
+    getScroller,
+    composerInnerRef,
+    textareaRef,
+    canAutoCollapse: () => {
+      if (
+        mentionOpen ||
+        slashOpen ||
+        wsLinkOpen ||
+        previewOpen ||
+        uploadingFiles ||
+        submitting ||
+        dragActive ||
+        isComposingRef.current
+      ) {
+        return false;
+      }
+      if (typeof document !== 'undefined' && document.documentElement.getAttribute('data-vv-keyboard') === 'true') {
+        return false;
+      }
+      return true;
+    },
+  });
 
   useIsomorphicLayoutEffect(() => {
     const el = textareaRef.current;
@@ -168,12 +211,6 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   }, [thread.id]);
 
   useEffect(() => {
-    if ((hasReplyTarget || pendingQuotes.length > 0) && canTalk) {
-      focusNoScroll(textareaRef.current);
-    }
-  }, [hasReplyTarget, replySeq, replyQuoteText, pendingQuotes.length, canTalk]);
-
-  useEffect(() => {
     if (!wsLinkOpen && !mentionOpen && !slashOpen) return undefined;
     const onDocMouseDown = (e: MouseEvent) => {
       if (capsuleRef.current && !capsuleRef.current.contains(e.target as Node)) {
@@ -188,19 +225,23 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     const inner = composerInnerRef.current;
     const center = centerContainerRef.current ?? inner?.closest<HTMLElement>('.gl-center') ?? null;
     if (!inner || !center) return undefined;
-    let lastH = -1;
     const sync = () => {
       if (isChainMode) return;
-      const nextH = Math.ceil(inner.getBoundingClientRect().height);
-      if (nextH <= 0 || nextH === lastH) return;
-      const delta = lastH > 0 ? nextH - lastH : 0;
-      lastH = nextH;
+      const nextH = isMobileCollapsed
+        ? restoreDockRef.current?.offsetHeight || COLLAPSED_RESTORE_FALLBACK_PX
+        : inner.offsetHeight;
+      if (nextH <= 0 || nextH === lastComposerHeightRef.current) return;
+      const prevH = lastComposerHeightRef.current;
+      const delta = prevH > 0 ? nextH - prevH : 0;
+      lastComposerHeightRef.current = nextH;
       center.style.setProperty('--cb-composer-height', `${nextH}px`);
-      const scroller = scrollContainerRef.current;
-      if (delta > 0 && scroller) {
+      const scroller = getScroller();
+      if (!isMobileCollapsed && delta > 0 && scroller) {
         const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
         if (distFromBottom <= delta + 48) {
-          scroller.scrollTop += delta;
+          runProgrammaticScroll(scroller, () => {
+            scroller.scrollTop += delta;
+          });
         }
       }
     };
@@ -208,11 +249,19 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     if (typeof ResizeObserver === 'undefined') return undefined;
     const obs = new ResizeObserver(sync);
     obs.observe(inner);
+    if (restoreDockRef.current) obs.observe(restoreDockRef.current);
     return () => {
       obs.disconnect();
-      center.style.removeProperty('--cb-composer-height');
     };
-  }, [canTalk, centerContainerRef, isChainMode, scrollContainerRef, thread.id]);
+  }, [canTalk, centerContainerRef, getScroller, isChainMode, isMobileCollapsed, thread.id]);
+
+  useEffect(() => {
+    const center = centerContainerRef.current ?? composerInnerRef.current?.closest<HTMLElement>('.gl-center') ?? null;
+    return () => {
+      lastComposerHeightRef.current = -1;
+      center?.style.removeProperty('--cb-composer-height');
+    };
+  }, [centerContainerRef, thread.id]);
 
   useEffect(() => {
     if (!isChainMode) return undefined;
@@ -434,10 +483,17 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     setPreviewOpen(false); setWsLinkOpen(false);
     if (typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
-        const scroller = scrollContainerRef.current;
+        const scroller = getScroller();
         if (!scroller) return;
-        if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
-        else scroller.scrollTop = scroller.scrollHeight;
+        const targetTop = scroller.scrollHeight;
+        runProgrammaticScroll(
+          scroller,
+          () => {
+            if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+            else scroller.scrollTop = targetTop;
+          },
+          { smooth: typeof scroller.scrollTo === 'function', targetTop },
+        );
       });
     }
   };
@@ -494,11 +550,40 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
         : replyTarget ? t('composerPlaceholderReply', { name: formatVisibleName(replyTarget.author), seq: replyTarget.seq })
           : t('composerPlaceholderDirect', { iid: thread.iid });
   const viewerSite = extractSiteFromAddress(viewer);
+  const hasUnsentContent =
+    Boolean(draft.trim()) ||
+    attachments.length > 0 ||
+    grants.length > 0 ||
+    hasReplyTarget ||
+    pendingQuotes.length > 0;
+
+  const mobileRestoreDock = (
+    <div
+      ref={restoreDockRef}
+      className="cb-composer-restore-dock"
+      data-carbon-surface-state={isMobileCollapsed ? 'enter' : 'exit'}
+      aria-hidden={!isMobileCollapsed}
+    >
+      <button
+        type="button"
+        className="cb-composer-restore-btn"
+        aria-label={t(hasUnsentContent ? 'restoreComposerDraftBtn' : 'restoreComposerHint')}
+        tabIndex={isMobileCollapsed ? 0 : -1}
+        title={t('restoreComposerHint')}
+        data-testid="composer-restore-btn"
+        onClick={handleRestoreComposer}
+      >
+        {hasUnsentContent && <span className="cb-composer-restore-dot" aria-hidden="true" />}
+        <ChevronUp size={16} aria-hidden="true" />
+        {t('restoreComposerBtn')}
+      </button>
+    </div>
+  );
 
   return (
-    <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}`}>
+    <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}${isMobileCollapsed ? ' is-mobile-collapsed' : ''}`}>
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
-      <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode}>
+      <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode || isMobileCollapsed}>
         <div className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}>
           {pendingQuotes.length > 0 ? (
             <div className="dl-refs-stack">
@@ -595,7 +680,8 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                       onChange={ghostCompletion.handleChange} onKeyDown={handleKeyDown} onPaste={handleTextareaPaste}
                       onFocus={() => { setPreviewOpen(false); ghostCompletion.handleFocus(); }}
                       onBlur={ghostCompletion.handleBlur} onSelect={ghostCompletion.handleSelect} onScroll={ghostCompletion.handleScroll}
-                      onCompositionStart={ghostCompletion.handleCompositionStart} onCompositionEnd={ghostCompletion.handleCompositionEnd}
+                      onCompositionStart={() => { isComposingRef.current = true; ghostCompletion.handleCompositionStart(); }}
+                      onCompositionEnd={(e) => { isComposingRef.current = false; ghostCompletion.handleCompositionEnd(e); }}
                       onMouseDown={() => { if (mentionOpen) closeMention(); if (slashOpen) closeSlash(); }}
                     />
                   </div>
@@ -751,6 +837,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
           </div>
         </div>
       </div>
+      {mobileRestoreDock}
       {chainExitDock}
     </Layer>
   );

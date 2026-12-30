@@ -94,7 +94,7 @@ export interface StudioApi {
   commitFuseDraft(threadId: string, draftId: string, draftMarkdown?: string, options?: { expectedVersion?: number; idempotencyKey?: string }): Promise<{ status?: 'committed' | 'pending' | 'rejected'; thread?: Thread; error?: string }>;
   discardFuseDraft(threadId: string, draftId: string): Promise<{ error?: string }>;
   loadOlderThreadPosts(threadId: string): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
-  loadThreadPage(threadId: string, direction: 'earlier' | 'newer' | 'replace', includeFolded: boolean, target?: number): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
+  loadThreadPage(threadId: string, direction: 'earlier' | 'newer' | 'replace', includeFolded: boolean, target?: number, withContext?: boolean): Promise<{ loaded?: number; hasMore?: boolean; error?: string }>;
   returnToLatest(threadId: string): void;
   loadThreadPostSources(threadId: string, seqs: number[]): Promise<{ posts?: ThreadPostItem[]; error?: string }>;
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): Promise<{ error?: string }>;
@@ -201,6 +201,7 @@ export interface StudioContextValue extends StudioApi {
   composerDraftByThread: Record<string, string>; composerAttachmentsByThread: Record<string, Attachment[]>;
   replyTargetByThread: Record<string, ReplyTarget | null>; composerQuotesByThread: Record<string, ComposerQuoteItem[]>;
   composerQuoteModeByThread: Record<string, MultiQuoteMode>;
+  composerFocusRequestByThread: Record<string, number>;
   skippedWakeByThread: Record<string, Record<string, boolean>>;
   wikiByProject: Record<string, ProjectWikiPage[]>; activeWikiSlugByProject: Record<string, string>;
   wikiDraftMode: 'view' | 'edit' | 'new'; wikiDraftGroup: string; wikiDraftTitle: string; wikiDraftBody: string;

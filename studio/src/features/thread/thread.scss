@@ -831,6 +831,29 @@
         border-color $duration-fast-02 motion(standard, productive);
     }
   }
+
+  &.is-mobile-collapsed:not(.is-chain-mode) {
+    .cb-composer-dock-shelf, .cb-composer-inner {
+      transform: scale(0.24, 0.25);
+      opacity: 0;
+      pointer-events: none;
+      visibility: hidden;
+      transition:
+        transform $duration-moderate-02 motion(standard, expressive),
+        opacity $duration-moderate-01 motion(exit, productive),
+        visibility 0ms linear $duration-moderate-02;
+    }
+    .cb-composer-restore-dock {
+      visibility: visible;
+      opacity: 1;
+      transform: translateY(0);
+      transition:
+        opacity $duration-moderate-01 motion(entrance, expressive) $duration-fast-01,
+        transform $duration-moderate-01 motion(entrance, expressive) $duration-fast-01,
+        visibility 0ms linear 0ms;
+    }
+    .cb-composer-restore-btn { pointer-events: auto; }
+  }
 }
 
 .cb-composer-dock-shelf {
@@ -839,7 +862,12 @@
   background: var(--cds-background);
   border-top: 1px solid var(--cds-border-subtle-00);
   pointer-events: auto;
-  transition: clip-path $duration-moderate-02 motion(entrance, expressive) $duration-fast-01;
+  transform-origin: center calc(100% - 2.125rem - env(safe-area-inset-bottom, 0px));
+  opacity: 1;
+  transition:
+    clip-path $duration-moderate-02 motion(entrance, expressive) $duration-fast-01,
+    transform $duration-moderate-01 motion(entrance, expressive),
+    opacity $duration-fast-02 motion(entrance, productive);
 }
 
 .cb-composer-inner {
@@ -851,9 +879,62 @@
   padding: $spacing-03 $spacing-04 calc(#{$spacing-04} + env(safe-area-inset-bottom, 0px));
   pointer-events: auto;
   visibility: visible;
-  transition: visibility 0ms linear 0ms;
+  transform-origin: center calc(100% - 2.125rem - env(safe-area-inset-bottom, 0px));
+  opacity: 1;
+  transition:
+    transform $duration-moderate-01 motion(entrance, expressive),
+    opacity $duration-fast-02 motion(entrance, productive),
+    visibility 0ms linear 0ms;
   @container gl-center (min-width: 34rem) { padding: $spacing-04 $spacing-06 $spacing-05; }
   @container gl-center (min-width: 48rem) { padding: $spacing-04 clamp(2rem, 5cqi, 4rem) $spacing-05; }
+}
+
+.cb-composer-restore-dock {
+  position: absolute;
+  inset-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  bottom: 0;
+  padding-block: $spacing-03 calc(#{$spacing-04} + env(safe-area-inset-bottom, 0px));
+  z-index: 2;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  visibility: hidden;
+  opacity: 0;
+  transform: scale(0.8);
+  transition:
+    opacity $duration-fast-02 motion(exit, productive),
+    transform $duration-fast-02 motion(exit, productive),
+    visibility 0ms linear $duration-fast-02;
+}
+
+.cb-composer-restore-btn {
+  @include irow($spacing-02);
+  @include type.type-style('label-02');
+  position: relative;
+  min-block-size: 2.75rem;
+  padding-inline: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+  border-radius: 999px;
+  background: var(--cds-layer-01);
+  color: var(--cds-text-primary);
+  box-shadow: 0 2px 12px rgb(0 0 0 / 16%);
+  cursor: pointer;
+  @supports (backdrop-filter: blur(1px)) {
+    background: color-mix(in srgb, var(--cds-layer-01) 85%, transparent);
+    backdrop-filter: blur(16px);
+  }
+  &:focus-visible { @include focus-ring; }
+  &:active { background: var(--cds-layer-active-01); }
+}
+
+.cb-composer-restore-dot {
+  position: absolute;
+  inset-inline-end: $spacing-03;
+  top: $spacing-03;
+  inline-size: 0.375rem;
+  block-size: 0.375rem;
+  border-radius: 50%;
+  background: var(--cds-link-primary);
 }
 
 .cb-chain-exit-dock {
@@ -1131,7 +1212,10 @@ html[data-vv-keyboard='true'] {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cb-composer-dock-shelf, .cb-composer-inner,
+  .dl-composer-wrap.is-mobile-collapsed:not(.is-chain-mode) {
+    .cb-composer-dock-shelf, .cb-composer-inner, .cb-composer-restore-dock { transition: none; }
+  }
+  .cb-composer-dock-shelf, .cb-composer-inner, .cb-composer-restore-dock,
   .dl-composer-wrap .dl-row > .dl-avatar-col, .dl-composer-wrap .dl-refs-stack,
   .dl-composer-wrap .gl-editor-body, .dl-composer-wrap .cb-composer-atts,
   .dl-composer-wrap .cb-whisper-bar, .dl-composer-wrap .cb-composer-readonly,
